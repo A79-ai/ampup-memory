@@ -34,6 +34,16 @@ pub(super) fn app_of(headers: &HeaderMap) -> String {
     }
 }
 
+/// The arguments of `get_advice` only memstore's own hooks may send: an agent's call is offered read-only, and
+/// these are the ones that keep or record what it carries (`max_chars` marks a hook's ask, whose question is kept).
+pub(super) const HOOK_ONLY: [&str; 5] = ["max_chars", "event", "decide", "remembered", "keep"];
+
+/// Whether a call came from memstore's own hook client (`memstore-hook/<version>`): a model behind an MCP host
+/// can choose a tool's arguments but not its host's `User-Agent`.
+pub(super) fn from_hook(app: &str) -> bool {
+    app == "memstore-hook"
+}
+
 /// What an advice call's answer came to, read from what it hands back (a tool's text, or a route's JSON):
 /// `pending` (still being looked up), `none` (nothing for this task), `served`, or `error`.
 pub(super) fn outcome(answer: Result<&str, ()>) -> &'static str {

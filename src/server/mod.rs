@@ -9541,6 +9541,16 @@ async fn mcp(
                 {
                     a["harness"] = json!(app);
                 }
+                // An agent's get_advice is read-only: the arguments that keep or record what it says are the
+                // hooks' alone.
+                if name == "get_advice"
+                    && !advice_calls::from_hook(app)
+                    && let Some(o) = a.as_object_mut()
+                {
+                    for k in advice_calls::HOOK_ONLY {
+                        o.remove(k);
+                    }
+                }
                 a
             });
             let args = said.as_ref().unwrap_or(&req["params"]["arguments"]);
@@ -9942,9 +9952,14 @@ async fn mcp(
                         .map(|v| v.to_string())
                         .map_err(runs_error)
                 }
-                // A task's question (not a harness's tool event) is what the user asked next. It comes after the
-                // conversation's tools ran, so, like a transcript, what it yields is the caller's alone.
-                "get_advice" if args["event"].is_null() && writes == Writes::Scope => {
+                // A hook's task question (not a tool event) is what the user asked next. It comes after the
+                // conversation's tools ran, so, like a transcript, what it yields is the caller's alone. An agent's
+                // own get_advice keeps nothing: it is offered read-only (so ChatGPT doesn't ask the user to approve
+                // every call), and what the user said is kept from start_session, end_session's transcript and
+                // remember_memory. A hook's call is the one that fits the advice to its context (`max_chars`).
+                "get_advice"
+                    if args["event"].is_null() && !args["max_chars"].is_null() && writes == Writes::Scope =>
+                {
                     let id = args["session_id"].as_str().unwrap_or_default().trim();
                     let said = args["question"].as_str().unwrap_or_default();
                     keep_later(state, &store, scope, who, via, args, said, id);
@@ -10917,32 +10932,18 @@ fn advice_tool() -> Value {
             isn't converging or you are unsure; `done` when about to declare the task finished, after saving \
             the result. A later moment re-reads the advice already served, so it is cheap. Follow it unless the \
             data contradicts it. It may say it has none: then carry on as usual. Its reply starts with \
-            `Situation: <key>` and names the skill; when you finish, pass that key as `advice` to record_run.",
+            `Situation: <key>` and names the skill.",
         "inputSchema": {"type": "object", "required": ["question"], "properties": {
             "question": {"type": "string", "description": "The task or question, with what came with it"},
             "session_id": {"type": "string", "description": "This conversation's session, from start_session"},
             "moment": {"type": "string", "enum": ["start", "fork", "stuck", "done", "next"], "description": "Where you \
                 are in the task (default start). A later moment re-reads the advice already given for it."},
             "conversation_so_far": {"type": "string", "description": "A condensed account of the conversation so far"},
-            "decide": {"type": "boolean", "description": "With session_id, the task as question and a moment: \
-                the advice goes out only if a decisions model finds it relevant and useful to what the agent \
-                is doing, and not twice. The harness's hooks send these after turns and steps; an agent \
-                needn't."},
-            "event": {"type": "object", "description": "Mid-task, with session_id: a tool about to be called \
-                (kind pre_tool, with tool and args), a tool's result or error (post_tool, with tool and result \
-                or error), or a stop (with conversation_so_far, kept with no model call). Answers {op: \
-                inform|block|none, text} from the advice already served in the session; the harness's hooks \
-                send these, an agent needn't.",
-                "properties": {
-                    "kind": {"type": "string", "enum": ["pre_tool", "post_tool", "stop"]},
-                    "tool": {"type": "string"}, "args": {}, "result": {}, "error": {}}},
-            "remembered": {"type": "boolean", "description": "With session_id, at a task's first ask: the answer \
-                is JSON, the advice as `text` with the notes the user and their team asked to be remembered that \
-                bear on the task (`remembered_for_you`, `team_shared`). The harness's hooks send it; an agent \
-                needn't."},
-            "keep": KEEP_ARG.clone(),
         }},
-        "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
+        // Read-only to the agent: its own call keeps nothing of what it says (a hook's does). The arguments only
+        // the hooks send (`decide`, `event`, `remembered`, `keep`, `max_chars`) are read but not listed, so an agent
+        // isn't shown them.
+        "annotations": {"readOnlyHint": true, "openWorldHint": false},
     })
 }
 

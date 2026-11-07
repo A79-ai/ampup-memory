@@ -241,6 +241,9 @@ impl Client {
         self.http.get_or_init(|| {
             reqwest::Client::builder()
                 .timeout(self.timeout)
+                // The server takes hook-only arguments (an advice ask's `max_chars`, a tool event) from this
+                // client alone, not from an agent's own call.
+                .user_agent(concat!("memstore-hook/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .expect("http client")
         })
