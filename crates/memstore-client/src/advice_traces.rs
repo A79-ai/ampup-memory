@@ -2,8 +2,8 @@
 //! transcript of the session and of each of its subagents that asked for advice, with a record of each ask: a call
 //! to the advisor (`server_tool_use` named `advisor`), to memstore's `get_advice` (an MCP tool named
 //! `…__get_advice`), or advice memstore's own hooks handed the agent (a `hook_additional_context` attachment
-//! beginning [`super::ADVICE_LEAD`]). Sent once a
-//! transcript holds an answered call not sent yet, only where the org keeps them (asked once, then remembered for
+//! beginning [`super::ADVICE_LEAD`]). Each Stop that finds an answered call not sent yet sends a part of the
+//! session's one trace: what each transcript gained since the last part (its new lines and calls); only where the org keeps them (asked once, then remembered for
 //! [`OFF_FOR`] where it doesn't), never with `MEMSTORE_CAPTURE=off`.
 //!
 //! What leaves the machine: the user and assistant lines, their text, tool calls and tool results (each cut to
@@ -31,8 +31,8 @@ const SMALLER_CAPS: [usize; 2] = [2_000, 500];
 const MAX_SEND: usize = 14 << 20;
 /// How long an org that keeps none is not asked again.
 const OFF_FOR: Duration = Duration::from_secs(6 * 3600);
-/// Most lines and calls of one transcript the server takes (`memstore::advice_traces`).
-const MAX_LINES: usize = 20_000;
+/// Most lines and calls one part holds (`memstore::advice_traces`).
+const MAX_LINES: usize = 50_000;
 const MAX_CALLS: usize = 2_000;
 /// Longest `get_advice` answer kept with its call.
 const ADVICE_CAP: usize = 20_000;
@@ -236,7 +236,11 @@ fn fresh(m: &Path, d: Duration) -> bool {
         .is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() < d)
 }
 
-/// Sends the session's transcripts that hold answered calls not sent yet.
+/// One transcript's share of a part: its name, how many lines it has, its lines and calls not sent yet.
+type Part = (String, usize, Vec<Value>, Vec<Value>);
+
+/// Sends a part of the session's trace: what its transcripts gained since the last part, once they hold an answered
+/// call not sent yet.
 pub(super) async fn send(client: &Client, input: &Value, harness: Harness) -> Result<()> {
     if harness != Harness::ClaudeCode
         || std::env::var("MEMSTORE_CAPTURE").unwrap_or_default() == "off"
@@ -260,7 +264,8 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness) -> Re
         return Ok(());
     }
     let session = session_of(input);
-    let mut asked = false;
+    // Every transcript of the session holding an ask, the session's own first: sent together as its one trace.
+    let mut found_files = vec![];
     for path in transcripts(&main) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
@@ -285,72 +290,137 @@ pub(super) async fn send(client: &Client, input: &Value, harness: Harness) -> Re
             .and_then(|s| s.to_str())
             .unwrap_or_default()
             .to_string();
-        let sent = marker("advice-traces", &format!("{session}-{file}"));
-        let before: usize = sent
-            .as_ref()
-            .and_then(|m| std::fs::read_to_string(m).ok())
-            .and_then(|n| n.trim().parse().ok())
-            .unwrap_or(0);
-        if found.len() <= before {
-            continue;
+        found_files.push((file, entries, found));
+    }
+    // What earlier parts sent, per transcript: how many of its lines, and which calls.
+    let sent = marker("advice-traces", &format!("{session}-{place}"));
+    let mut had: Value = sent
+        .as_ref()
+        .and_then(|m| std::fs::read_to_string(m).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let id = |c: &Value| c["call_id"].as_str().unwrap_or_default().to_string();
+    // This part: per transcript, the lines and calls not sent yet.
+    let mut parts: Vec<Part> = found_files
+        .into_iter()
+        .map(|(file, entries, found)| {
+            let from = had[&file]["lines"].as_u64().unwrap_or(0) as usize;
+            let from = from.min(entries.len());
+            let old: Vec<&str> = had[&file]["calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let new: Vec<Value> = found
+                .into_iter()
+                .filter(|c| !old.contains(&id(c).as_str()))
+                .collect();
+            let n = entries.len();
+            (file, n, entries.into_iter().skip(from).collect(), new)
+        })
+        .collect();
+    if parts.iter().all(|(_, _, _, c)| c.is_empty()) {
+        return Ok(());
+    }
+    let mark = |had: &mut Value, parts: &[Part]| {
+        for (file, n, _, calls) in parts {
+            let f = &mut had[file.as_str()];
+            f["lines"] = json!(n);
+            let mut ids: Vec<Value> = f["calls"].as_array().cloned().unwrap_or_default();
+            ids.extend(calls.iter().map(|c| json!(id(c))));
+            f["calls"] = json!(ids);
         }
-        let done = |n: usize| {
-            if let Some(m) = &sent {
-                let _ = std::fs::write(m, n.to_string());
-            }
-        };
-        if entries.len() > MAX_LINES || found.len() > MAX_CALLS {
-            warn(format!("advice trace {file} is too long to send"));
-            done(found.len());
-            continue;
+        if let Some(m) = &sent {
+            let _ = std::fs::write(m, had.to_string());
         }
-        // Whether the org keeps them, before sending megabytes it would refuse.
-        if !asked {
-            asked = true;
-            let v = client
-                .post("/advice-traces", &json!({"check": true}))
-                .await?;
-            if v["off"] == true {
-                if let Some(m) = &off {
-                    let _ = std::fs::write(m, "");
-                }
-                return Ok(());
-            }
+    };
+    // Within the server's bounds: the session's own transcript first, then its subagents' while they fit; what
+    // doesn't fit is never sent.
+    let (mut lines_n, mut calls_n) = (0, 0);
+    let mut over = vec![];
+    for p in std::mem::take(&mut parts) {
+        if lines_n + p.2.len() <= MAX_LINES && calls_n + p.3.len() <= MAX_CALLS {
+            (lines_n, calls_n) = (lines_n + p.2.len(), calls_n + p.3.len());
+            parts.push(p);
+        } else {
+            over.push(p);
         }
-        let mut body = None;
+    }
+    // Whether the org keeps them, before sending megabytes it would refuse.
+    let v = client
+        .post("/advice-traces", &json!({"check": true}))
+        .await?;
+    if v["off"] == true {
+        if let Some(m) = &off {
+            let _ = std::fs::write(m, "");
+        }
+        return Ok(());
+    }
+    // Smaller tool results first; still too big, the subagents' transcripts from the last, never the session's own.
+    let mut body = None;
+    while body.is_none() && !parts.is_empty() {
         for cap in std::iter::once(RESULT_CAP).chain(SMALLER_CAPS) {
-            let b = json!({"session_id": session, "file": file, "harness": "claude_code",
-                           "lines": lines(&entries, cap), "calls": found});
+            let files: Vec<Value> = parts
+                .iter()
+                .filter(|(_, _, l, c)| !l.is_empty() || !c.is_empty())
+                .map(|(file, _, entries, calls)| {
+                    json!({"file": file, "lines": lines(entries, cap), "calls": calls})
+                })
+                .collect();
+            let b = json!({"session_id": session, "harness": "claude_code", "files": files});
             if b.to_string().len() <= MAX_SEND {
                 body = Some(b);
                 break;
             }
         }
-        let Some(body) = body else {
-            warn(format!("advice trace {file} is too big to send"));
-            done(found.len());
-            continue;
-        };
-        let v = match client.post("/advice-traces", &body).await {
-            Ok(v) => v,
-            // Unreached: the next Stop sends it again. Refused: it would be refused again, so it isn't.
-            Err(e) => {
-                if !worth_retrying(&e) {
-                    done(found.len());
-                }
-                warn(format!("advice trace {file} wasn't sent: {e:#}"));
-                continue;
+        if body.is_none() {
+            if parts.len() == 1 {
+                break;
             }
-        };
-        if v["off"] == true {
-            if let Some(m) = &off {
-                let _ = std::fs::write(m, "");
+            over.extend(parts.pop());
+        }
+    }
+    if !over.is_empty() {
+        warn(format!(
+            "advice trace {session}: {} of its transcripts are too big to send",
+            over.len()
+        ));
+        mark(&mut had, &over);
+    }
+    let Some(body) = body else {
+        mark(&mut had, &parts);
+        return Ok(());
+    };
+    if body["files"].as_array().is_none_or(|f| {
+        f.iter()
+            .all(|f| f["calls"].as_array().is_none_or(Vec::is_empty))
+    }) {
+        // Only the new calls that didn't fit: nothing left to send.
+        mark(&mut had, &parts);
+        return Ok(());
+    }
+    let v = match client.post("/advice-traces", &body).await {
+        Ok(v) => v,
+        // Unreached, or past the day's most: the next Stop sends it again. Refused: it would be refused again, so
+        // it isn't.
+        Err(e) => {
+            if !worth_retrying(&e) {
+                mark(&mut had, &parts);
             }
+            warn(format!("advice trace {session} wasn't sent: {e:#}"));
             return Ok(());
         }
-        if v["kept"] == true {
-            done(found.len());
+    };
+    if v["off"] == true {
+        if let Some(m) = &off {
+            let _ = std::fs::write(m, "");
         }
+        return Ok(());
+    }
+    if v["kept"] == true {
+        mark(&mut had, &parts);
     }
     Ok(())
 }

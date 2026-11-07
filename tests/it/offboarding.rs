@@ -1094,23 +1094,43 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         in_files("xqencryptedadvice").is_empty(),
         "an encrypted reply is never kept"
     );
-    // Sent again as the session goes on: the newer send replaces the older, which isn't exported twice.
-    let mut longer = trace.clone();
-    longer["lines"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"type": "user", "uuid": "u5", "parentUuid": "a4",
-        "message": {"role": "user", "content": "thanks"}}));
-    let (status, body) = post(&format!("{s}/advice-traces?org=acme"), &carol, &longer).await;
+    // As the session goes on, the next part carries only what it gained (the first came as a client from before
+    // sends a transcript, whole); a part sent again is kept once; the export merges a session's parts, so the second
+    // ask's conversation reaches back into the first part.
+    let (status, body) = post(&format!("{s}/advice-traces?org=acme"), &carol, &trace).await;
+    assert_eq!(status, 200, "{body}");
+    let more = json!({"session_id": "s-xqtrace", "files": [{"file": "s-xqtrace", "lines": [
+        {"type": "user", "uuid": "u5", "parentUuid": "a4", "message": {"role": "user", "content": "now ship it"}},
+        {"type": "assistant", "uuid": "a5", "parentUuid": "u5", "message": {"role": "assistant", "content": [
+            {"type": "server_tool_use", "id": "v2", "name": "advisor", "input": {}}]}},
+        {"type": "assistant", "uuid": "a6", "parentUuid": "a5", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "shipping"}]}}],
+        "calls": [{"kind": "advisor", "call_id": "v2", "line_uuid": "a5", "result_uuid": "a5", "status": "encrypted"}]}]});
+    let (status, body) = post(&format!("{s}/advice-traces?org=acme"), &carol, &more).await;
+    assert_eq!(status, 200, "{body}");
+    // Bob sends a trace under her session's id: it is his own, and neither joins nor hides hers.
+    let bobs: Value =
+        serde_json::from_str(&trace.to_string().replace("xqcarol", "xqbobtrace")).unwrap();
+    let (status, body) = post(&format!("{s}/advice-traces?org=acme"), &bob, &bobs).await;
     assert_eq!(status, 200, "{body}");
     let export = json!({"op": "advice_traces", "org": "acme"});
     let (status, body) = admin_as(s, &alice, export.clone()).await;
     assert_eq!(status, 200, "{body}");
     let ex: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(ex["examples"].as_array().map(Vec::len), Some(1), "{body}");
-    let first = &ex["examples"][0];
-    assert_eq!(first["author"], "carol@acme.com", "{body}");
+    assert_eq!(ex["examples"].as_array().map(Vec::len), Some(3), "{body}");
+    let by = |who: &str, call: &str| {
+        ex["examples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["author"] == who && e["call_id"] == call)
+            .cloned()
+    };
+    assert!(by("bob@acme.com", "v1").is_some(), "{body}");
+    let first = by("carol@acme.com", "v1").expect("Bob's trace hid Carol's");
     assert_eq!(first["prefix"].as_array().map(Vec::len), Some(4), "{body}");
+    let second = by("carol@acme.com", "v2").expect("her second part");
+    assert_eq!(second["prefix"].as_array().map(Vec::len), Some(8), "{body}");
     assert!(
         body.contains("xqcarolprefix") && body.contains("xqcarolnextturn"),
         "{body}"
@@ -1129,7 +1149,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     .await;
     assert_eq!(status, 200, "{body}");
     let done: Value = serde_json::from_str(&body).unwrap();
-    // Her four notes and both sends of her advice trace.
+    // Her four notes and both parts of her advice trace.
     assert_eq!(done["forgotten"]["acme"]["episodes"], 6, "{body}");
     assert_eq!(done["forgotten"]["acme"]["facts"], 3, "{body}");
     // Her ownership, her decision and the proposal built on her note are in no file; the entity is unowned, the
@@ -1146,8 +1166,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let (status, body) = admin_as(s, &alice, export.clone()).await;
     assert_eq!(status, 200, "{body}");
     assert!(
-        body.contains(r#""examples":[]"#),
-        "her advice traces outlived her: {body}"
+        !body.contains("carol@acme.com") && body.contains("xqbobtrace"),
+        "her advice traces outlived her, or took Bob's with them: {body}"
     );
     let (status, body) = admin_as(s, &alice, json!({"op": "entity_owners", "org": "acme"})).await;
     assert_eq!(status, 200, "{body}");

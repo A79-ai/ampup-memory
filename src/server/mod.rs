@@ -5758,6 +5758,10 @@ async fn handle(
         };
         return Ok(match done {
             Ok(v) => reply(StatusCode::OK, v),
+            Err(e) if e.downcast_ref::<crate::advice_traces::Limited>().is_some() => reply(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error": e.to_string()}),
+            ),
             Err(e) => match (
                 e.downcast_ref::<crate::advice_traces::Refused>(),
                 e.downcast_ref::<crate::runs::Refused>(),
