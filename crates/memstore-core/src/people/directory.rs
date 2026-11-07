@@ -809,6 +809,13 @@ pub struct Settings {
     /// unless set true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub train_log: Option<bool>,
+    /// Whether the plugin's hooks upload the transcripts of sessions that called Claude Code's advisor or memstore's get_advice, tool calls
+    /// and results included (redacted, each result capped), with a record of each call, to train an advice model
+    /// on the conversation at each call (`crate::advice_traces`). Each is an episode of its author's own, which
+    /// forgetting, retention and offboarding remove as any other; only the org's admins export them. More of a
+    /// session than memstore keeps otherwise, so the operator's to set, and off unless set true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice_traces: Option<bool>,
     /// Whether fact search in the scope ranks as it did before the current ranking (`search::Rank::classic`):
     /// keyword (BM25 over a fact's subject, predicate and value alike) and meaning fused by reciprocal rank,
     /// each scaled by recency as of the search's date, with no groups, no near-duplicate folding and no time
@@ -898,6 +905,7 @@ impl Settings {
             && self.error_leads.is_none()
             && self.extract.is_none()
             && self.train_log.is_none()
+            && self.advice_traces.is_none()
             && self.classic_ranking.is_none()
             && self.freshness.is_none()
             && self.advice_curation.is_none()
@@ -967,6 +975,9 @@ impl Settings {
         }
         if other.train_log.is_some() {
             self.train_log = other.train_log;
+        }
+        if other.advice_traces.is_some() {
+            self.advice_traces = other.advice_traces;
         }
         if other.classic_ranking.is_some() {
             self.classic_ranking = other.classic_ranking;
@@ -2014,6 +2025,19 @@ impl Directory {
         self.setting(scope, |s| s.train_log, false)
     }
 
+    /// Whether the hooks upload `scope`'s advisor and get_advice transcripts (`Settings::advice_traces`): its team's
+    /// setting, else its org's; None where neither sets it, and in a scope the directory doesn't hold.
+    pub fn keeps_advice_traces(&self, scope: &crate::Scope) -> Option<bool> {
+        let org = scope.org_name().and_then(|o| self.orgs.get(o))?;
+        let team = match scope {
+            crate::Scope::Team(id) => Some(id.split_once('/').map_or(id.as_str(), |(_, t)| t)),
+            _ => None,
+        };
+        team.and_then(|t| org.team_settings.get(t))
+            .and_then(|s| s.advice_traces)
+            .or(org.settings.advice_traces)
+    }
+
     /// Whether text written into `scope` has personal identifiers replaced first (`Settings::pii`): its team's
     /// setting, else its org's; off where neither sets it, and in a scope the directory doesn't hold.
     pub fn redacts_pii(&self, scope: &crate::Scope) -> bool {
@@ -2496,7 +2520,10 @@ impl Change {
             // An org's models, its training log and which scopes its readers also search, and nothing else of
             // its settings.
             Change::SetSettings { settings, .. } => {
-                (settings.sets_models() || settings.train_log.is_some() || settings.reads.is_some())
+                (settings.sets_models()
+                    || settings.train_log.is_some()
+                    || settings.advice_traces.is_some()
+                    || settings.reads.is_some())
                     && settings.compile.is_none()
                     && settings.advice.is_none()
                     && settings.advice_procedures.is_none()
@@ -3038,7 +3065,7 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             }
             if settings.is_empty() {
                 refuse!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"freshness\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"profile\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {
@@ -3097,6 +3124,12 @@ pub fn plan(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Event
             if settings.train_log.is_some() && !superuser {
                 refuse!(
                     "{me} may not set org {org_name}'s training log: it keeps the org's model calls whole, so only the operator (an admin key or an operator sign-in) may"
+                );
+            }
+            // The uploads keep sessions' tool calls and results, more than memstore keeps otherwise: the operator's.
+            if settings.advice_traces.is_some() && !superuser {
+                refuse!(
+                    "{me} may not set org {org_name}'s advice traces: they keep sessions' tool calls and results, so only the operator (an admin key or an operator sign-in) may"
                 );
             }
             // Which other scopes a scope's readers search decides who reads what: the operator's to set, and only

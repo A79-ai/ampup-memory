@@ -39,6 +39,7 @@ pub mod advice_lookups;
 pub mod advice_loop;
 pub mod advice_requests;
 pub mod advice_route;
+pub mod advice_traces;
 pub mod agent;
 pub mod aggregate;
 pub mod alerts;

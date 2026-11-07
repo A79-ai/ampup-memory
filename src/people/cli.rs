@@ -302,6 +302,10 @@ pub enum OrgCmd {
         /// own models from (the operator only; default false)
         #[arg(long)]
         train_log: Option<bool>,
+        /// Have the plugin's hooks upload the transcripts of sessions that called the advisor or get_advice, to train an advice
+        /// model from (the operator only; default false)
+        #[arg(long)]
+        advice_traces: Option<bool>,
         /// Rank fact search as before the current ranking: reciprocal-rank fusion with recency, no groups (default
         /// false)
         #[arg(long)]
@@ -1125,6 +1129,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             compile_model,
             aip_model,
             train_log,
+            advice_traces,
             classic_ranking,
             freshness,
             advice_curation,
@@ -1162,6 +1167,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 compile_model: compile_model.clone(),
                 aip_model: aip_model.clone(),
                 train_log: *train_log,
+                advice_traces: *advice_traces,
                 classic_ranking: *classic_ranking,
                 freshness: *freshness,
                 advice_curation: *advice_curation,

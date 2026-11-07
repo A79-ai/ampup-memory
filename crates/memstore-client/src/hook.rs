@@ -69,6 +69,9 @@ const MAX_ADVICE: usize = 7_500;
 /// Set on the copy of a session-end hook that runs on after the hook itself returned.
 const DETACHED: &str = "MEMSTORE_HOOK_DETACHED";
 
+#[path = "advice_traces.rs"]
+mod advice_traces;
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -916,7 +919,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         "session-end" => remember_session(&client, &input, 0, harness).await,
         "stop" if detached => {
             let keep = keep_due(&input);
-            let (remembered, kept, advised) = tokio::join!(
+            let (remembered, kept, advised, traced) = tokio::join!(
                 remember_session(&client, &input, EVERY, harness),
                 async {
                     match keep {
@@ -930,8 +933,12 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                         true => decide_advice(&client, &input, harness).await,
                         false => Ok(None),
                     }
-                }
+                },
+                advice_traces::send(&client, &input, harness)
             );
+            if let Err(e) = traced {
+                warn(format!("the session's advice traces weren't sent: {e:#}"));
+            }
             if let Err(e) = kept {
                 warn(format!("the session's conversation wasn't kept: {e:#}"));
             }
@@ -1917,7 +1924,7 @@ fn take_inbox(session: &str, budget: usize) -> Option<String> {
 }
 
 /// How served advice begins.
-const ADVICE_LEAD: &str =
+pub(crate) const ADVICE_LEAD: &str =
     "Advice from the team memory (memstore), learned from past sessions like this one";
 
 /// The memstore session this harness session opened (`start_session`), kept in a marker.

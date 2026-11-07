@@ -1056,6 +1056,70 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in ["xqgovsource", "xqgovvalue", "xqgovnote"] {
         assert!(!in_files(t).is_empty(), "{t} is stored before the forget");
     }
+    // Advice traces ahead of the forget. Off until the operator turns them on (an org admin may not): Carol's hook
+    // is told so and nothing is kept. On, her session's transcript is kept, tool results and all but an advisor's
+    // encrypted reply; acme's admin exports it as one example per call, and neither a plain member nor another
+    // org's admin may. The forget below takes it out of every file.
+    let trace = json!({"session_id": "s-xqtrace", "file": "s-xqtrace", "lines": [
+        {"type": "user", "uuid": "u1", "parentUuid": null, "message": {"role": "user", "content": "fix the launch"}},
+        {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cat plan"}}]}},
+        {"type": "user", "uuid": "u2", "parentUuid": "a1", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "xqcarolprefix launch plan"}]}},
+        {"type": "assistant", "uuid": "a2", "parentUuid": "u2", "message": {"role": "assistant", "content": [
+            {"type": "server_tool_use", "id": "v1", "name": "advisor", "input": {}}]}},
+        {"type": "assistant", "uuid": "a3", "parentUuid": "a2", "message": {"role": "assistant", "content": [
+            {"type": "advisor_tool_result", "tool_use_id": "v1", "content":
+                {"type": "advisor_redacted_result", "encrypted_content": "xqencryptedadvice"}}]}},
+        {"type": "assistant", "uuid": "a4", "parentUuid": "a3", "message": {"role": "assistant", "content": [
+            {"type": "text", "text": "xqcarolnextturn on it"}]}}],
+        "calls": [{"kind": "advisor", "call_id": "v1", "line_uuid": "a2", "result_uuid": "a3", "status": "encrypted"}]});
+    let (status, body) = post(&format!("{s}/advice-traces?org=acme"), &carol, &trace).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""off":true"#), "{body}");
+    assert!(in_files("xqcarolprefix").is_empty());
+    let traces_on =
+        json!({"op": "set_settings", "org": "acme", "settings": {"advice_traces": true}});
+    let (status, body) = admin_as(s, &alice, traces_on.clone()).await;
+    assert_eq!(
+        status, 403,
+        "an org admin may not turn advice traces on: {body}"
+    );
+    admin(s, traces_on).await;
+    let (status, body) = post(&format!("{s}/advice-traces?org=acme"), &carol, &trace).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(r#""kept":true"#), "{body}");
+    assert!(!in_files("xqcarolprefix").is_empty());
+    assert!(
+        in_files("xqencryptedadvice").is_empty(),
+        "an encrypted reply is never kept"
+    );
+    // Sent again as the session goes on: the newer send replaces the older, which isn't exported twice.
+    let mut longer = trace.clone();
+    longer["lines"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "user", "uuid": "u5", "parentUuid": "a4",
+        "message": {"role": "user", "content": "thanks"}}));
+    let (status, body) = post(&format!("{s}/advice-traces?org=acme"), &carol, &longer).await;
+    assert_eq!(status, 200, "{body}");
+    let export = json!({"op": "advice_traces", "org": "acme"});
+    let (status, body) = admin_as(s, &alice, export.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    let ex: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(ex["examples"].as_array().map(Vec::len), Some(1), "{body}");
+    let first = &ex["examples"][0];
+    assert_eq!(first["author"], "carol@acme.com", "{body}");
+    assert_eq!(first["prefix"].as_array().map(Vec::len), Some(4), "{body}");
+    assert!(
+        body.contains("xqcarolprefix") && body.contains("xqcarolnextturn"),
+        "{body}"
+    );
+    for (who, what) in [(&bob, "a plain member"), (&gary, "another org's admin")] {
+        let (status, body) = admin_as(s, who, export.clone()).await;
+        assert_eq!(status, 403, "{what} reads acme's advice traces: {body}");
+        assert!(!body.contains("xqcarolprefix"), "{body}");
+    }
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,
@@ -1065,13 +1129,26 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     .await;
     assert_eq!(status, 200, "{body}");
     let done: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 4, "{body}");
+    // Her four notes and both sends of her advice trace.
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 6, "{body}");
     assert_eq!(done["forgotten"]["acme"]["facts"], 3, "{body}");
     // Her ownership, her decision and the proposal built on her note are in no file; the entity is unowned, the
     // inbox doesn't list the proposal, and a change to the entity publishes without review.
-    for t in ["xqgovsource", "xqgovvalue", "xqgovnote"] {
+    for t in [
+        "xqgovsource",
+        "xqgovvalue",
+        "xqgovnote",
+        "xqcarolprefix",
+        "xqcarolnextturn",
+    ] {
         assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t} still stored");
     }
+    let (status, body) = admin_as(s, &alice, export.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(r#""examples":[]"#),
+        "her advice traces outlived her: {body}"
+    );
     let (status, body) = admin_as(s, &alice, json!({"op": "entity_owners", "org": "acme"})).await;
     assert_eq!(status, 200, "{body}");
     assert!(!body.contains("deal:xqgov"), "{body}");

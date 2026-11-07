@@ -4488,6 +4488,13 @@ async fn handle(
             json!({"error": "POST {task, trace, used, outcome?} (or {runs: [...]}) to /runs, {run_id, reward, reason?} (or {rewards: [...]}) to /runs/reward"}),
         ));
     }
+    let traces_route = !internal && path == "/advice-traces";
+    if traces_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {session_id, file, lines, calls} (or {check: true}) to /advice-traces"}),
+        ));
+    }
     let sessions_route =
         !internal && (path == "/sessions" || path == "/sessions/end" || path == "/sessions/prs");
     if sessions_route && req.method() != hyper::Method::POST {
@@ -4564,6 +4571,7 @@ async fn handle(
         && !log_route
         && !feedback_route
         && !runs_route
+        && !traces_route
         && !sessions_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
@@ -4579,7 +4587,7 @@ async fn handle(
     // `/remember` carries a hook's whole session.
     let max_body = if ingest || remember_route {
         MAX_INGEST_BODY
-    } else if runs_route {
+    } else if runs_route || traces_route {
         MAX_RUNS_BODY
     } else {
         MAX_BODY
@@ -5716,6 +5724,49 @@ async fn handle(
                     reply(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({"error": "runs failed"}),
+                    )
+                }
+            },
+        });
+    }
+    if traces_route {
+        let who = who.expect("public port");
+        let writes = writes_for(
+            &state,
+            &via,
+            &scope,
+            sel_org.as_deref(),
+            sel_team.as_deref(),
+        );
+        if !via.may_write() || writes != Writes::Scope || !view.is_main() {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("advice traces on {scope} aren't kept here: keep them where its memory is written, on main")}),
+            ));
+        }
+        let store = state.store.read().unwrap().clone();
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let done = match own_acl(&state, &who, &via, "advice trace") {
+            Ok(acl) => {
+                crate::advice_traces::keep(&store, &scope, &who, &acl, &provenance(&who, ""), &args)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        return Ok(match done {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) => match (
+                e.downcast_ref::<crate::advice_traces::Refused>(),
+                e.downcast_ref::<crate::runs::Refused>(),
+            ) {
+                (Some(r), _) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
+                (_, Some(r)) => reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()})),
+                _ => {
+                    eprintln!("advice traces failed: {e:#}");
+                    crate::report::failure("advice_traces", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "advice traces failed"}),
                     )
                 }
             },
@@ -7168,6 +7219,42 @@ async fn directory_change(
         warnings.extend(more);
         let events: Vec<Value> = events.iter().map(|e| e.to_json()).collect();
         return Ok(json!({"org": org, "events": events, "warnings": warnings}));
+    }
+    if req["op"] == "advice_traces" {
+        // The conversations people asked for advice in, every word and tool result of them, to train an advice
+        // model on: the org's admins (and the operator), never a service key. What was kept stays theirs to read
+        // after the org stops keeping more, until forgotten.
+        if via.file_key.is_some() {
+            return Err(Refused(format!(
+                "{} is a service key: it doesn't read people's advice traces",
+                who.user()
+            ))
+            .into());
+        }
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Refused(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not read org {org}'s advice traces (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Refused(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Refused(e.to_string()))?,
+        };
+        let offset = req["offset"].as_u64().unwrap_or(0) as usize;
+        let limit = req["limit"].as_u64().unwrap_or(20).clamp(1, 50) as usize;
+        eprintln!("advice_traces: {} read {scope}'s from {offset}", who.user());
+        let mut v = crate::advice_traces::export(&store, &scope, offset, limit).await?;
+        v["org"] = json!(org);
+        v["scope"] = json!(scope.to_string());
+        return Ok(v);
     }
     if req["op"] == "activity" || req["op"] == "conversation" || req["op"] == "user_facts" {
         // Each person's activity in the org's memory (or a team's), every word of it, one entry's transcript
