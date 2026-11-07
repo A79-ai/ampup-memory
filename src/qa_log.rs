@@ -553,7 +553,9 @@ pub async fn review(
 ) -> Result<Logged> {
     let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
     if reward != 1.0 && reward != -1.0 {
-        return Err(refuse(format!("a review's reward is 1 or -1, not {reward}")));
+        return Err(refuse(format!(
+            "a review's reward is 1 or -1, not {reward}"
+        )));
     }
     let reason = reason.map(str::trim).filter(|r| !r.is_empty());
     if reason.is_some_and(|r| r.chars().count() > REVIEW_REASON) {

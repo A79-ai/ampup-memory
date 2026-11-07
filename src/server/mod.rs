@@ -7314,10 +7314,7 @@ async fn directory_change(
             Some(r) => Refused(r.0.clone()).into(),
             None => e,
         })?;
-        eprintln!(
-            "review: {} gave {id} in {scope} {reward:+}",
-            who.user()
-        );
+        eprintln!("review: {} gave {id} in {scope} {reward:+}", who.user());
         return Ok(json!({"org": org, "scope": scope.to_string(), "id": id,
                          "reward": l.reward, "reward_reason": l.reward_reason}));
     }
