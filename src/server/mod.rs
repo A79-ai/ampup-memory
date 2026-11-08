@@ -6063,7 +6063,18 @@ async fn handle(
             let served = served.map(|s| served_json(&s));
             logged(served.as_ref().map_err(|_| ()), Some(id));
             return Ok(match served {
-                Ok(served) => reply(StatusCode::OK, with_leads(served, &leads)),
+                Ok(served) => {
+                    let suggestions =
+                        public_suggestions(&store, &scope, &who, Some(id), &args).await;
+                    reply(
+                        StatusCode::OK,
+                        crate::public_capabilities::append_json(
+                            with_leads(served, &leads),
+                            suggestions,
+                            &args,
+                        ),
+                    )
+                }
                 Err(e) if e.downcast_ref::<ToolError>().is_some() => reply(
                     StatusCode::SERVICE_UNAVAILABLE,
                     json!({"error": e.to_string()}),
@@ -6095,7 +6106,17 @@ async fn handle(
         let found = found.map(crate::advice::served);
         logged(found.as_ref().map_err(|_| ()), None);
         return Ok(match found {
-            Ok(found) => reply(StatusCode::OK, with_leads(found, &leads)),
+            Ok(found) => {
+                let suggestions = public_suggestions(&store, &scope, &who, None, &args).await;
+                reply(
+                    StatusCode::OK,
+                    crate::public_capabilities::append_json(
+                        with_leads(found, &leads),
+                        suggestions,
+                        &args,
+                    ),
+                )
+            }
             Err(e) => match e.downcast_ref::<ToolError>() {
                 Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
                 None => {
@@ -10960,13 +10981,17 @@ fn advice_tool() -> Value {
             isn't converging or you are unsure; `done` when about to declare the task finished, after saving \
             the result. A later moment re-reads the advice already served, so it is cheap. Follow it unless the \
             data contradicts it. It may say it has none: then carry on as usual. Its reply starts with \
-            `Situation: <key>` and names the skill.",
+            `Situation: <key>` and names the skill. When procedural help or tool access is missing, it may also \
+            suggest a public skill, plugin or MCP server, with its source and requirements. Public suggestions \
+            are separate from learned lessons and require review before installation.",
         "inputSchema": {"type": "object", "required": ["question"], "properties": {
             "question": {"type": "string", "description": "The task or question, with what came with it"},
             "session_id": {"type": "string", "description": "This conversation's session, from start_session"},
             "moment": {"type": "string", "enum": ["start", "fork", "stuck", "done", "next"], "description": "Where you \
                 are in the task (default start). A later moment re-reads the advice already given for it."},
             "conversation_so_far": {"type": "string", "description": "A condensed account of the conversation so far"},
+            "available_capabilities": {"type": "array", "maxItems": 128, "items": {"type": "string", "maxLength": 256}, "description": "Already available tools, skills, plugins or MCPs (catalog IDs, names or source URLs); include equivalent capabilities to avoid redundant suggestions"},
+            "public_capabilities": {"type": "boolean", "description": "Allow public capability suggestions (default true); false keeps only organizational advice"},
         }},
         // Read-only to the agent: its own call keeps nothing of what it says (a hook's does). The arguments only
         // the hooks send (`decide`, `event`, `remembered`, `keep`, `max_chars`) are read but not listed, so an agent
@@ -11495,6 +11520,29 @@ async fn session_moment(
     })
 }
 
+/// Public capabilities never enter the learned-advice ledger or a holdout session. This runs only
+/// after the ordinary advice route succeeded, and uses the same caller to resolve session ownership.
+async fn public_suggestions(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: Option<&str>,
+    args: &Value,
+) -> Vec<Value> {
+    if !crate::public_capabilities::enabled(args) {
+        return vec![];
+    }
+    if let Some(id) = id.filter(|s| !s.trim().is_empty()) {
+        let Ok(logged) = crate::sessions::find(store, scope, who, id).await else {
+            return vec![];
+        };
+        if logged.session.as_ref().is_none_or(|s| s.arm == "holdout") {
+            return vec![];
+        }
+    }
+    crate::public_capabilities::suggest(args).await
+}
+
 /// The `get_advice` tool. Advice a harness's hooks asked for with `decide` is checked once more before it goes
 /// out: a decisions model says whether it is relevant to what the agent is doing and would help it next
 /// (`crate::sessions::useful`), and what isn't is answered as no new advice.
@@ -11588,6 +11636,15 @@ async fn advise_tool(
         }
     );
     let text = text?;
+    let suggestions = public_suggestions(
+        store,
+        scope,
+        who,
+        resolved.as_deref().or_else(|| args["session_id"].as_str()),
+        args,
+    )
+    .await;
+    let text = crate::public_capabilities::append_text(text, &suggestions, args);
     if let Some(notes) = notes {
         let question = args["question"].as_str().unwrap_or_default();
         let (mine, team) = crate::keep::bearing_on(question, notes).await;
@@ -11814,6 +11871,7 @@ async fn get_advice_step(
         );
         started
             .map(|(l, served)| {
+                *resolved_out = Some(l.answer_id.clone());
                 format!(
                     "{}\n\nsession_id: {} (this conversation's session: pass it to get_advice \
                      and end_session from now on)",

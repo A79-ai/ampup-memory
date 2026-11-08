@@ -67,6 +67,7 @@ pub mod pii;
 pub mod preflight;
 pub mod profile;
 pub mod provision;
+pub mod public_capabilities;
 pub mod qa_log;
 pub mod report;
 pub mod runs;
