@@ -4788,7 +4788,7 @@ async fn handle(
             .ok()
             .and_then(|v| v["sessionUser"].as_str().map(String::from));
         let Some(source) = source else {
-            eprintln!("refused {path} (header user {user}): no caller credential");
+            eprintln!("refused {path} (header user {user}): no caller credential (app {app})");
             refused(None, "-", 401, audit::Reason::NoCredential);
             return Ok(unauthorized("unauthorized"));
         };
@@ -4815,7 +4815,7 @@ async fn handle(
                 return Ok(r);
             }
             Err(e) => {
-                eprintln!("refused {path} (header user {user}): {e:#}");
+                eprintln!("refused {path} (header user {user}): {e:#} (app {app})");
                 refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
                 return Ok(unauthorized("unauthorized"));
             }
@@ -4945,7 +4945,7 @@ async fn handle(
             k.user(),
             k.org
         );
-        eprintln!("refused {path} for {}: {why}", w.user());
+        eprintln!("refused {path} for {}: {why} (app {app})", w.user());
         let mine = member_org(&state, Some(w), &via, None).await;
         refused(mine, w.user(), 403, audit::Reason::DirectoryKeyData);
         return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
@@ -5066,14 +5066,16 @@ async fn handle(
                 && let Some(lobby) =
                     mcp_lobby(&state, w, &via, sel_org.as_deref(), sel_team.as_deref()).await
             {
-                eprintln!("{path} for {user}: no org settled ({e:#}), answered from the lobby");
+                eprintln!(
+                    "{path} for {user}: no org settled ({e:#}), answered from the lobby (app {app})"
+                );
                 refused(None, w.user(), 403, audit::Reason::NotMember);
                 return Ok(match lobby::answer(&state, w, &via, &lobby, &body).await {
                     Some(v) => reply(StatusCode::OK, v),
                     None => reply(StatusCode::ACCEPTED, json!({})),
                 });
             }
-            eprintln!("refused {path} for {user}: {e:#}");
+            eprintln!("refused {path} for {user}: {e:#} (app {app})");
             let why = if e.to_string().contains("own identity provider") {
                 audit::Reason::ProviderRequired
             } else {
@@ -5280,7 +5282,7 @@ async fn handle(
             let why = format!(
                 "{who} may not retract in {scope}: its admins may, and its own ingest key what it writes"
             );
-            eprintln!("refused {path} for {who}: {why}");
+            eprintln!("refused {path} for {who}: {why} (app {app})");
             let mine = member_org(&state, None, &via, scope.org_name()).await;
             refused(mine, &who, 403, audit::Reason::AdminDenied);
             return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
@@ -5333,7 +5335,7 @@ async fn handle(
             (Some(_), _) => Some(format!("{who} ingests into its own org's memory only")),
         };
         if let Some(why) = refusal {
-            eprintln!("refused {path} for {who}: {why}");
+            eprintln!("refused {path} for {who}: {why} (app {app})");
             let mine = member_org(&state, None, &via, None).await;
             let reason = match &via.key {
                 Some(k) if k.role == KeyRole::Reader => audit::Reason::NotAdminKey,
@@ -5385,7 +5387,7 @@ async fn handle(
             } else {
                 format!("{} only reads: it is a reader key", who.user())
             };
-            eprintln!("refused {path} for {}: {why}", who.user());
+            eprintln!("refused {path} for {}: {why} (app {app})", who.user());
             return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
         }
         if let Some(((org, i), key)) = key_caller(&state, &via, &scope).await {
@@ -5556,7 +5558,7 @@ async fn handle(
     {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("refused {path}: {e:#}");
+            eprintln!("refused {path}: {e:#} (app {app})");
             return Ok(reply(
                 StatusCode::BAD_REQUEST,
                 json!({"error": e.to_string()}),
@@ -5599,6 +5601,7 @@ async fn handle(
             }
             _ => Reads::alone(session),
         };
+        let began = Instant::now();
         let answer = mcp(
             &state,
             &reads,
@@ -5609,6 +5612,15 @@ async fn handle(
             &body,
         )
         .await;
+        advice_calls::mcp_call(
+            scope.org_name(),
+            who.user(),
+            &app,
+            if hook { "/mcp/hook" } else { "/mcp" },
+            &body,
+            answer.as_ref(),
+            began.elapsed(),
+        );
         // A tool that read memory and answered: who read what is audited (`audit::Kind::Read`).
         if let (Some(v), Some((path, false))) = (&answer, tool_call(&body))
             && !["/mcp skills", "/mcp log_answer", "/mcp get_advice"].contains(&path)
@@ -5625,7 +5637,7 @@ async fn handle(
     // `/search`, `/query`, `/episode` and `/browse` all read: an ingest key gets none of them.
     if !via.may_read() {
         let who = who.as_ref().map_or("-", |w| w.user());
-        eprintln!("refused {path} for {who}: an ingest key");
+        eprintln!("refused {path} for {who}: an ingest key (app {app})");
         let mine = member_org(&state, None, &via, None).await;
         refused(mine, who, 403, audit::Reason::IngestRead);
         return Ok(reply(

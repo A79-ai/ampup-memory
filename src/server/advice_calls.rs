@@ -76,16 +76,52 @@ pub(super) fn session_named(text: &str) -> Option<String> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
-/// A caller-given value as the log may show it: up to 80 characters of `[A-Za-z0-9._:-]`, else `-`, so a
+/// A caller-given value as the log may show it: up to 80 characters of `[A-Za-z0-9._:/-]`, else `-`, so a
 /// session id or moment can't forge or split a line.
 fn token(v: Option<&str>) -> &str {
     v.filter(|v| {
         !v.is_empty()
             && v.len() <= 80
             && v.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
     })
     .unwrap_or("-")
+}
+
+/// Logs one MCP request, whatever it asked (`initialize`, `tools/list`, a tool), so a client that connects but
+/// never asks for advice (one that only lists the tools, or only searches) still shows, with its app:
+///
+/// `mcp call: org=ampup user=a@x.com app=openai-mcp via=/mcp method=tools/call tool=search_memory outcome=ok 812 ms`
+///
+/// `outcome` is `ok`, `error` (a JSON-RPC error), `tool-error` (the tool answered `isError`) or `-` (a
+/// notification, which has no answer).
+pub(super) fn mcp_call(
+    org: Option<&str>,
+    user: &str,
+    app: &str,
+    via: &str,
+    body: &[u8],
+    answer: Option<&Value>,
+    took: Duration,
+) {
+    let req: Value = serde_json::from_slice(body).unwrap_or_default();
+    let method = token(req["method"].as_str());
+    let tool = token(
+        req["params"]["name"]
+            .as_str()
+            .filter(|_| method == "tools/call"),
+    );
+    let outcome = match answer {
+        None => "-",
+        Some(v) if !v["error"].is_null() => "error",
+        Some(v) if v["result"]["isError"] == true => "tool-error",
+        Some(_) => "ok",
+    };
+    eprintln!(
+        "mcp call: org={} user={user} app={app} via={via} method={method} tool={tool} outcome={outcome} {} ms",
+        org.unwrap_or("-"),
+        took.as_millis()
+    );
 }
 
 /// Logs one advice call (the module's line).
