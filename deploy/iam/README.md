@@ -10,6 +10,15 @@ it are in [docs/privileges.md](../../docs/privileges.md).
 | BYOC | VPC, cluster, workloads | the project or account | [`gcp/byoc`](gcp/byoc) | [`aws/byoc`](aws/byoc) |
 | BYOVPC | cluster, workloads | VPC and subnets | [`gcp/byovpc`](gcp/byovpc) | [`aws/byovpc`](aws/byovpc) |
 
+The installer never creates the bucket or the dataset: `deploy/gcp/terraform` adopts this module's, passed as
+`terraform output -raw terraform_vars` (`-var existing_bucket=… -var existing_dataset=…`). See
+[Who creates the bucket and the dataset](../../docs/privileges.md#who-creates-the-bucket-and-the-dataset). On GCP
+with `cloud_run = true` that output also names this module's accounts
+(`-var existing_engine_sa=… -var existing_ingest_sa=…`), and the install then runs on the vendor role alone: it
+enables no API, creates no account and makes no grant, and checks this module's instead. (The `init_flags` output
+is the same for the hosted service's onboarding wizard, which is not part of this repo.) See
+[Installing as the vendor role alone](../../docs/privileges.md#installing-as-the-vendor-role-alone).
+
 `gcp/modules` and `aws/modules` hold the shared parts: `runtime` (workload identities and data stores) and
 `vendor` (the management identity; its network permissions differ by variant).
 

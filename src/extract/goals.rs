@@ -786,7 +786,7 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
             } else {
                 format!(
                     "{}; and a {} the text talks about, named `<type>:<name>` by its name as it is usually \
-                     written (`deal:globex_capital`, `topic:q4_pricing`), never our own company and never an id",
+                     written (`deal:northwind_traders`, `topic:q4_pricing`), never our own company and never an id",
                     known.join(", "),
                     named.join(" or ")
                 )
@@ -809,7 +809,7 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
     })
 }
 
-/// A ref value written as a bare address (`dana@prospect.com`) where a person is expected, as the id the engine
+/// A ref value written as a bare address (`sam@prospect.com`) where a person is expected, as the id the engine
 /// names people by: `rep:<address>` when the episode is about that rep (one of ours), else `contact:<address>`.
 /// None when the predicate isn't a ref to a rep or contact, or the value isn't one address.
 fn person_ref(pd: &schema::PredicateDef, value: &str, known: &[String]) -> Option<String> {
@@ -893,7 +893,7 @@ fn discovered(
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect();
-    // A name is what the text calls it, never an id: `9876543210` or `hs-1` would pass for a CRM record. A
+    // A name is what the text calls it, never an id: `1234567890` or `hs-1` would pass for a CRM record. A
     // number beside words is part of a name (`pr_431`, `light_july_4_week`, `q2_2027_review`); a name of numbers
     // only, or one holding a run of 9 or more digits, is a record's id or a timestamp (CRM record ids run 9 to 12
     // digits, a Unix time 10 to 13), while a year, a day, a PR or ticket number or a compact date
@@ -922,7 +922,7 @@ const PERSON_TYPES: [&str; 3] = ["rep", "contact", "user"];
 /// The types an episode's facts may name by what they are: those its schema discovers, and the offered types
 /// that aren't items or people, such as the deal, account or topic the text talks about, whatever the episode is
 /// about. The content discovers the subjects, as memory providers generally let it; a discovered subject is
-/// stored by its name (`deal:globex_capital`), never as a record's id ([`discovered`]), and its facts are readable
+/// stored by its name (`deal:northwind_traders`), never as a record's id ([`discovered`]), and its facts are readable
 /// only by those who may read the episode, so text from outside steers nothing onto a CRM record.
 fn nameable(offer: &Offer) -> Vec<String> {
     let items = offer.items();
@@ -942,7 +942,7 @@ fn nameable(offer: &Offer) -> Vec<String> {
 
 /// The subjects a scope already holds facts about or pointing to, of the types its episodes may name by what they
 /// are ([`nameable`]), read once per batch: each episode is shown those its text names ([`Listing::named_in`]), so
-/// the model reuses `deal:globex_capital` instead of making up `deal:globex_capital_group` in the next thread.
+/// the model reuses `deal:northwind_traders` instead of making up `deal:northwind_traders_group` in the next thread.
 pub(super) struct Listing {
     vis: Arc<crate::Vis>,
     /// Each subject and the facts that name it (as their entity or their ref value), as (commit, fact).
@@ -1086,10 +1086,10 @@ impl Listing {
     }
 }
 
-/// How far a subject's name (`claude_usage_limits`, `lee_whitman_hart`) is said by a text, given the
+/// How far a subject's name (`claude_usage_limits`, `sam_reyes`) is said by a text, given the
 /// text's words as the index stems them: the share (percent) and count of the name's informative words the text
-/// holds, when it holds at least half of them. Stemming makes `limit` say `limits`; half the words makes "Sam
-/// Lee" say `lee_whitman_hart` and a thread about the Claude usage limit say `claude_usage_limits`, so
+/// holds, when it holds at least half of them. Stemming makes `limit` say `limits`; half the words makes "Dana
+/// Reyes" say `sam_reyes` and a thread about the Claude usage limit say `claude_usage_limits`, so
 /// the model is shown the id to reuse instead of coining `claude_session_limit` beside it. A name with no
 /// informative word, or one the text says less than half of, is not said.
 pub(super) fn name_said_by(name: &str, stems: &HashSet<String>) -> Option<(usize, usize)> {
@@ -1113,13 +1113,13 @@ mod listing_tests {
     #[test]
     fn a_name_is_said_by_half_its_words_stemmed() {
         let text =
-            stems("Sanjay hit the Claude Code session limit again; Victor made a new account");
+            stems("Ana hit the Claude Code session limit again; Ben asked for a higher quota");
         assert_eq!(name_said_by("claude_usage_limits", &text), Some((66, 2)));
         assert_eq!(name_said_by("claude_session_limit", &text), Some((100, 3)));
         assert_eq!(name_said_by("daytona_runtime", &text), None);
-        let email = stems("Robin, I reviewed the pilot proposal. Best regards, Sam Lee");
-        assert_eq!(name_said_by("lee_whitman_hart", &email), None);
-        assert_eq!(name_said_by("dana_lee", &email), Some((50, 1)));
+        let email = stems("Ana, I reviewed the pilot proposal. Best regards, Dana Reyes");
+        assert_eq!(name_said_by("reyes_morgan_hill", &email), None);
+        assert_eq!(name_said_by("sam_reyes", &email), Some((50, 1)));
         assert_eq!(name_said_by("the_and_of", &email), None);
     }
 }

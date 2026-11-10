@@ -8,14 +8,18 @@ This directory is written for you. It names nothing of the vendor's own infrastr
 project will reach (the control plane and the image registry), and everything it asks you to run is printed
 before it runs.
 
-## The six steps
+## The five steps
 
 | | You run | What it does | Writes to your project |
 |---|---|---|---|
 | 1 | `memstore preflight gcp --project …` | checks the project and names every blocker with its fix | nothing |
 | 2 | `terraform apply` in `deploy/iam/gcp/byoc` (or `byovpc`) | creates the vendor's management identity, the runtime identities, the bucket | yes, as you |
-| 5 | `memstore preflight gcp --installed --cosign-key …` | checks the running engine: Ready, private, healthy, its image signed by the vendor's key, the data stores private, the enrollment live | nothing |
-| 6 | policy, support, offboarding | see [operations](operations.md) | as you choose |
+| 3 | `terraform apply` in `deploy/gcp/terraform` | installs the engine, as the vendor identity from step 2 | yes, as the vendor role |
+| 4 | `memstore preflight gcp --installed --cosign-key …` | checks the running engine: Ready, private, healthy, its image signed by the vendor's key, the data stores private, the enrollment live | nothing |
+| 5 | policy, support, offboarding | see [operations](operations.md) | as you choose |
+
+When the vendor runs memstore for you as a managed service, it pairs and installs with its own onboarding wizard,
+which is part of the hosted service and not in this repo; step 3 is then the vendor's.
 
 ## What you need before step 1
 
@@ -50,14 +54,25 @@ prints what every check reads and when it fails ([preflight.md](preflight.md) is
 Exit codes: 0 all pass, 1 warnings only, 2 any failure, 3 the preflight itself couldn't run (no `gcloud`, nobody
 signed in, the project unreadable).
 
-## Step 5: verify
+## Step 4: verify
 
 ```sh
 memstore preflight gcp --project <project> --installed --bucket <bucket> \
   --cosign-key cosign.pub --signature-repository <from the vendor>
 ```
 
-## Steps 2 to 4
+The same report, against what runs: the engine service is Ready, runs as its own account with internal ingress,
+nobody public may invoke it, `/health` answers, the running image carries the vendor's cosign signature, the
+bucket has versioning and uniform access with public access prevented, the dataset has no public entry, and the
+deployment credential is accepted by the control plane.
+
+## Steps 2 and 3
+
+Step 2 is in [`deploy/iam/gcp/byoc/README.md`](../../deploy/iam/gcp/byoc/README.md) (or `byovpc`); every
+permission it grants, who holds it, why, and what breaks without it is in [privileges.md](../privileges.md).
+Step 3 is in [`deploy/gcp/README.md`](../../deploy/gcp/README.md), "Production". The template's `terraform_vars`
+output is what step 3 takes, so the install adopts your bucket and dataset and runs on the vendor role alone (see
+[Installing as the vendor role alone](../privileges.md#installing-as-the-vendor-role-alone)).
 
 ## What the vendor can and can't do
 

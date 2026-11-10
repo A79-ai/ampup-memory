@@ -52,11 +52,11 @@ fn k8s(port: u16) -> Kubernetes {
         None,
         None,
         "acme".into(),
-        "memstore-a".into(),
+        "memory".into(),
         "memstore".into(),
     )
     .unwrap()
-    .with_also(vec!["memstore-b".into()])
+    .with_also(vec!["memory-cell-b".into()])
     .unwrap()
 }
 
@@ -80,8 +80,8 @@ async fn a_version_change_goes_to_every_cells_deployment() {
     assert_eq!(
         lines,
         [
-            "PATCH /apis/apps/v1/namespaces/acme/deployments/memstore-a HTTP/1.1",
-            "PATCH /apis/apps/v1/namespaces/acme/deployments/memstore-b HTTP/1.1",
+            "PATCH /apis/apps/v1/namespaces/acme/deployments/memory HTTP/1.1",
+            "PATCH /apis/apps/v1/namespaces/acme/deployments/memory-cell-b HTTP/1.1",
         ]
     );
     for r in &got {
@@ -113,10 +113,10 @@ async fn a_cell_left_on_another_version_is_brought_to_the_engines() {
     );
     let behind = deployment(
         "repo/memstore@sha256:old",
-        serde_json::json!([{"name": "MEMSTORE_FLAG_Y", "value": "2"}, {"name": "MEMSTORE_CELL", "value": "ampup"}]),
+        serde_json::json!([{"name": "MEMSTORE_FLAG_Y", "value": "2"}, {"name": "MEMSTORE_CELL", "value": "cell-b"}]),
     );
     let (port, mut rx) =
-        fake_api(serde_json::json!({"memstore-a": engine, "memstore-b": behind})).await;
+        fake_api(serde_json::json!({"memory": engine, "memory-cell-b": behind})).await;
     k8s(port).sync_also().await.unwrap();
     let patches: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
         .filter(|r| r.starts_with("PATCH "))
@@ -124,7 +124,7 @@ async fn a_cell_left_on_another_version_is_brought_to_the_engines() {
     assert_eq!(patches.len(), 1, "{patches:?}");
     let p = &patches[0];
     assert!(
-        p.starts_with("PATCH /apis/apps/v1/namespaces/acme/deployments/memstore-b "),
+        p.starts_with("PATCH /apis/apps/v1/namespaces/acme/deployments/memory-cell-b "),
         "{p}"
     );
     let body: serde_json::Value =
@@ -149,7 +149,7 @@ async fn a_cell_left_on_another_version_is_brought_to_the_engines() {
         serde_json::json!([{"name": "MEMSTORE_FLAG_X", "value": "1"}]),
     );
     let (port, mut rx) =
-        fake_api(serde_json::json!({"memstore-a": alike, "memstore-b": alike})).await;
+        fake_api(serde_json::json!({"memory": alike, "memory-cell-b": alike})).await;
     k8s(port).sync_also().await.unwrap();
     assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|r| r.starts_with("PATCH ")));
 }

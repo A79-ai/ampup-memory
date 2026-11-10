@@ -32,8 +32,8 @@ const DAY_US: i64 = 86_400_000_000;
 pub const ENV: &str = "MEMSTORE_FRESHNESS";
 
 /// Which kinds of mark reads give where marks are on (`MEMSTORE_FRESHNESS_MARKS=later,overdue,stale`): `later` and
-/// `overdue` unless it says. `stale` is asked for by name: on LongMemEval (cbb results/longmemeval/
-/// 2026-10-28-freshness-v2) it marked most facts a reader sees, said nothing their dates don't, and cost answers.
+/// `overdue` unless it says. `stale` is asked for by name: on LongMemEval it
+/// marked most facts a reader sees, said nothing their dates don't, and cost answers.
 pub const KINDS_ENV: &str = "MEMSTORE_FRESHNESS_MARKS";
 
 /// How much of a newer value a `later` mark quotes.

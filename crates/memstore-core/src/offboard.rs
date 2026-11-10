@@ -446,7 +446,7 @@ impl Store {
 
     /// Compact a scope's summaries ([`Store::compact_table`]), as [`Store::compact_ledger`] does the ledger: a
     /// summariser pass commits its runs to `aggregates` as it goes, and every read of a brief plans and loads all
-    /// of the table's files (ampup's had 4,800, and a cold `list_briefs` took 90 s). The older runs no reader
+    /// of the table's files (one production scope's had 4,800, and a cold `list_briefs` took 90 s). The older runs no reader
     /// can be served go on the way ([`Store::aggregates_keep`]). None if the scope has no summaries.
     pub async fn compact_aggregates(
         &self,

@@ -7,7 +7,7 @@
 //! Sentry feed's `path:N in f`). A question with none of these is answered as before.
 //!
 //! **From what.** The `sentry:` episodes the caller may read, here and in the scopes this one reads (`reads`), one
-//! per issue in webapp's Sentry feed's format: `# <title> (sentry <project>, …)`, `<short ID> · <link>`,
+//! per issue in the Sentry feed format: `# <title> (sentry <project>, …)`, `<short ID> · <link>`,
 //! `Culprit:`, `## Stack trace` (in-app frames, `path:line in function`, most recent call last) and `## Fixed by`
 //! (`### <repo>#<n>: <title> (merged <day>)`, `Files changed:` and the PR's description). And the merged PRs among
 //! the caller's `github:` episodes whose title or description names a Sentry issue (by a short ID of a project
@@ -16,7 +16,7 @@
 //! names; one naming only issues no `sentry:` episode holds (older than Sentry keeps) is a lead of its own. Long
 //! episodes are read whole again where the corpus split them into overlapping chunks.
 //!
-//! **Matched** as webapp's `/sentry-similar` (#13710) matches, two rankings fused by reciprocal rank (k 10; a tie
+//! **Matched** as a `/sentry-similar` lookup matches, two rankings fused by reciprocal rank (k 10; a tie
 //! goes to the first):
 //! - deterministic: a past error with the same exception type and culprit (3), the same message once ids,
 //!   numbers and quoted values are left out (2), shared in-app frames (1 each; else shared files, 0.5 each) and the
@@ -26,7 +26,7 @@
 //!   or changed by more than a tenth of the fixes, and more than 3) count for neither. A match needs a reason.
 //!   Best first, the newer fix on a tie;
 //! - by words: BM25 over the words the full-text index keeps, the error's title, culprit and nearest three frames
-//!   against each past error's text and its fixes', where #13710 searched memstore. No embedding: the lookup
+//!   against each past error's text and its fixes'. No embedding: the lookup
 //!   adds no model call to `get_advice`.
 //!
 //! Each takes its best 3, and the fused best 3 are served. The question's own issue, and a fix naming it, are never
@@ -46,7 +46,7 @@ use crate::{Principal, Session, Store};
 pub const MAX_LEADS: usize = 3;
 /// How long a call waits for a scope's episodes to be read before it is answered without leads.
 pub const READ_WAIT: Duration = Duration::from_secs(5);
-/// Reciprocal rank fusion's constant, as #13710 has it.
+/// Reciprocal rank fusion's constant.
 const RRF_K: f32 = 10.0;
 /// BM25's parameters, as the full-text index (and advice routing) has them.
 const K1: f32 = 1.2;
@@ -61,9 +61,9 @@ const KEPT_DESCRIPTION: usize = 1_500;
 const READ_BATCH: usize = 500;
 /// Parsed episodes kept; cleared past this.
 const PARSED_MAX: usize = 400_000;
-/// The search text's length at most, as #13710's.
+/// The search text's length at most.
 const QUERY_CHARS: usize = 600;
-/// The corpus format's chunks (webapp `memstore_eng`): 6,000 characters, each overlapping the last by 500.
+/// The corpus format's chunks: 6,000 characters, each overlapping the last by 500.
 const CHUNK: usize = 6_000;
 const OVERLAP: usize = 500;
 

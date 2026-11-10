@@ -16,8 +16,7 @@
 //! Unset, nothing compiles: a compile is the learning model reading every source, so a scope's admins choose
 //! it. No goal is read. The library used to be compiled per goal, from the goal's statement and guidance;
 //! on ORCA-bench, SWE-ContextBench and τ²-bench banking a neutral goal's library served advice as well as the
-//! task's own goal's (benchmarks `evals/advice/GOAL-EXPERIMENTS.md`), so the prompt is the
-//! neutral one.
+//! task's own goal's in our benchmark runs, so the prompt is the neutral one.
 //!
 //! **As episodes come in.** `memstore serve` runs this after extraction, on its own timer
 //! (`MEMSTORE_COMPILE_SECS`, default 60), in every scope that has compile sources and doesn't turn

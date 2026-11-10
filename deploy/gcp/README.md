@@ -30,10 +30,7 @@ terraform apply -var project=$P -var bucket=$P-memstore-trial -var image=<engine
 # A first apply can fail with a 403 from BigLake while the new IAM bindings propagate: apply again a minute later.
 # The engine then refuses callers for up to 5 minutes, until it has confirmed Cloud Run IAM verifies them.
 
-gcloud secrets create memstore-deployment --data-file=./deployment.json && rm ./deployment.json
-terraform apply ... -var deployment_credential_secret=memstore-deployment   # the same -var flags as step 2
-
-# 4. An org to write to (episodes sent to the deployment's default org come only from ingest), then connect an
+# 3. An org to write to (episodes sent to the deployment's default org come only from ingest), then connect an
 #    agent: the engine is private; callers need roles/run.invoker on it, and send `x-memstore-org: <org>`.
 MEMSTORE_PLATFORM=gcp GCP_PROJECT=$P GCS_BUCKET=$P-memstore-trial memstore org create <org> --admin <you> --direct
 terraform output mcp
@@ -61,3 +58,25 @@ What the trial is and isn't:
   labels.memstore-trial=true` finds trials. Nothing deletes one on its own yet. To end it:
   `terraform destroy`, which also deletes the bucket and its data.
 - **Leaves out the production module's BigQuery surface** (remote functions, inbox, scheduled ingest).
+
+## Production: `terraform/`
+
+```bash
+cd deploy/gcp/terraform
+terraform init
+terraform apply -var project=$P -var bucket=<globally unique> -var image=<engine image>
+```
+
+It makes the bucket and its BigLake catalog, the engine on Cloud Run, the load and scheduled-ingest jobs, and the
+BigQuery surface (remote functions, inbox, `remember`, `ask`). Every name carries `-var name=…` (default
+`memstore`), so several installs can share a project.
+
+To adopt a bucket and dataset you already own (as `deploy/iam`'s templates make them), pass
+`-var existing_bucket=B -var existing_dataset=D` and leave `bucket` unset: the module reads and checks them and
+never creates, changes or deletes them; its routines and inbox go in that dataset. See
+[Who creates the bucket and the dataset](../../docs/privileges.md#who-creates-the-bucket-and-the-dataset).
+
+To run on a template's vendor role alone, also pass `-var existing_engine_sa=… -var existing_ingest_sa=…` (the
+template's `terraform_vars` output gives all four): the module then enables no API, creates no account and makes
+no grant, and its `template_grants` check warns until the template's second apply. See
+[Installing as the vendor role alone](../../docs/privileges.md#installing-as-the-vendor-role-alone).

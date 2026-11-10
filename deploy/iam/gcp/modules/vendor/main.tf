@@ -1,3 +1,15 @@
+# The vendor management identity: a service account in the customer's project that the vendor's own principal may
+# impersonate, and only while var.vendor_access_enabled is true. Its roles let it build and run memstore's
+# infrastructure (GKE or Cloud Run, the BigQuery surface, the network in BYOC) and nothing else:
+#
+#   - no IAM admin: it can't grant a role to anyone, itself included (no setIamPolicy anywhere);
+#   - no data: it can't read or write the memory bucket's objects (beyond the ingest script under _bin/), read
+#     BigQuery table data, or read a secret's value;
+#   - no deletion of data stores: the bucket and dataset belong to the customer (../runtime), not to it.
+#
+# Every permission is listed with its scope and reason in docs/privileges.md. Together with ../runtime it is all
+# deploy/gcp/terraform (existing_engine_sa) needs, as does the hosted service's onboarding wizard (not part of this
+# repo): they enable no API, create no service account and make no grant, and check (read) what this module made.
 
 locals {
   id = replace(var.name, "-", "_")
@@ -45,6 +57,8 @@ locals {
     "bigquery.connections.get", "bigquery.connections.update",
     "bigquery.jobs.create",
     "biglake.catalogs.create", "biglake.catalogs.get",
+    # Reads, so the hosted onboarding wizard (not in this repo) can check this module's work instead of redoing it:
+    # which APIs are on, and that the grants below and in ../runtime were made. Neither changes anything.
     "serviceusage.services.list", "resourcemanager.projects.getIamPolicy",
   ]
 

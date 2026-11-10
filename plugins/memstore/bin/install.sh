@@ -1,15 +1,20 @@
 #!/bin/sh
 # Installs memstore-client, what the memstore plugins run (the sign-in, the hooks and the MCP bridge, a few MB), from
-# the public releases of A79-ai/ampup-memory, for this machine: Apple Silicon macOS, or Linux on arm64 or x86_64.
+# the public GitHub releases of A79-ai/ampup-memory, for this machine: Apple Silicon macOS, or Linux on arm64 or
+# x86_64. Client releases are the tags client-v* (the server's are v*); with no version named, it installs the newest
+# client release that has a build for this machine (pre-releases only when named).
 #
-#   curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/plugins/memstore/bin/install.sh | sh
+#   sh install.sh --latest   prints the newest client release's tag (client-v0.1.0) and installs nothing
 #
-#   MEMSTORE_VERSION      a release tag such as v0.1.0 (default: the latest release)
+#   MEMSTORE_VERSION      a client release tag such as client-v0.1.0 (v0.1.0 means the same; default: the newest)
 #   MEMSTORE_INSTALL_DIR  where it goes (default: ~/.local/bin)
-#   MEMSTORE_CLIENT_REPO  the repository whose releases hold it (default: A79-ai/ampup-memory)
+#   MEMSTORE_CLIENT_REPO  the repository whose releases hold it (default: MEMSTORE_REPO, else A79-ai/ampup-memory)
 #   MEMSTORE_INSTALL_FROM a directory holding the release's files, instead of downloading them (for tests)
+#   GITHUB_TOKEN          optional, and only sent to GitHub's API when looking up the newest release: without it the
+#                         API allows 60 lookups an hour from one address
 set -eu
-repo=${MEMSTORE_CLIENT_REPO:-A79-ai/ampup-memory}
+repo=${MEMSTORE_CLIENT_REPO:-${MEMSTORE_REPO:-A79-ai/ampup-memory}}
 dir=${MEMSTORE_INSTALL_DIR:-$HOME/.local/bin}
 
 case "$(uname -s)" in
@@ -33,15 +38,50 @@ if [ "$os" = apple-darwin ] && [ "$arch" = x86_64 ]; then
 fi
 asset=memstore-client-$arch-$os.tar.gz
 
+# A GitHub API response (the path after https://api.github.com/) on stdout, with GITHUB_TOKEN when it is set.
+api() {
+  url=https://api.github.com/$1
+  if command -v curl >/dev/null; then
+    if [ -n "${GITHUB_TOKEN:-}" ]; then
+      curl -fsSL --retry 3 --max-time 20 -H 'Accept: application/vnd.github+json' -H "Authorization: Bearer $GITHUB_TOKEN" "$url"
+    else
+      curl -fsSL --retry 3 --max-time 20 -H 'Accept: application/vnd.github+json' "$url"
+    fi
+  elif [ -n "${GITHUB_TOKEN:-}" ]; then
+    wget -q -T 20 -O - --header='Accept: application/vnd.github+json' --header="Authorization: Bearer $GITHUB_TOKEN" "$url"
+  else
+    wget -q -T 20 -O - --header='Accept: application/vnd.github+json' "$url"
+  fi
+}
+
+# The newest client release (client-v<digits and dots>: no pre-release) with a build for this machine. No jq: each
+# asset's download URL names its tag (.../releases/download/<tag>/<asset>), and GitHub lists releases newest first.
+newest() {
+  api "repos/$repo/releases?per_page=100" | tr ',' '\n' |
+    sed -n "s#.*\"browser_download_url\": *\"https://github.com/[^\"]*/releases/download/\\(client-v[0-9][0-9.]*\\)/$asset\".*#\\1#p" |
+    head -n1
+}
+
+if [ "${1:-}" = --latest ]; then
+  tag=$(newest) && [ -n "$tag" ] && echo "$tag"
+  exit $?
+fi
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 if [ -n "${MEMSTORE_INSTALL_FROM:-}" ]; then
   cp "$MEMSTORE_INSTALL_FROM/$asset" "$MEMSTORE_INSTALL_FROM/$asset.sha256" "$tmp/"
 else
-  case "${MEMSTORE_VERSION:-latest}" in
-    latest) base=https://github.com/$repo/releases/latest/download ;;
-    *) base=https://github.com/$repo/releases/download/$MEMSTORE_VERSION ;;
+  version=${MEMSTORE_VERSION:-}
+  case "$version" in
+    "") version=$(newest) || version=""
+      [ -n "$version" ] || {
+        echo "found no client release of $repo with $asset (https://github.com/$repo/releases): is the repository public and spelled right (MEMSTORE_CLIENT_REPO)? Over GitHub's unauthenticated limit, set GITHUB_TOKEN or name a release with MEMSTORE_VERSION" >&2
+        exit 1
+      } ;;
+    v*) version=client-$version ;;
   esac
+  base=https://github.com/$repo/releases/download/$version
   for f in "$asset" "$asset.sha256"; do
     if command -v curl >/dev/null; then
       curl -fsSL --retry 3 -o "$tmp/$f" "$base/$f"
@@ -73,4 +113,4 @@ case ":$PATH:" in
   *":$dir:"*) ;;
   *) echo "(the plugins find it there; to run it yourself, add $dir to your PATH)" ;;
 esac
-echo "next: sign in with /memstore:login in Claude Code, or memstore-client join <your team's server> --org <your org>"
+echo "next: memstore-client join <your team's server> --org <your org>, or run a local server (memstore serve --local), which needs no sign-in"

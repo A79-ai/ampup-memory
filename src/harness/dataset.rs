@@ -2,7 +2,7 @@
 //! `<root>/<name>/<version>/` with a `manifest.json` (each file's path, size and SHA-256) and
 //! `<root>/<name>/LATEST` naming the newest version. `get` downloads what is missing or differs and
 //! checks every hash; `put` uploads a directory as a new version. The root is `MEMSTORE_DATASETS`
-//! (default `gs://memstore-test-example/datasets`); access is the caller's Google credentials,
+//! (required, e.g. `gs://example-bucket/datasets`); access is the caller's Google credentials,
 //! so a private bucket keeps internal corpora internal.
 
 use std::path::{Path, PathBuf};
@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
-
-const DEFAULT_ROOT: &str = "gs://memstore-test-example/datasets";
 
 #[derive(Serialize, Deserialize)]
 pub struct Manifest {
@@ -35,7 +33,8 @@ struct Root {
 }
 
 fn root() -> Result<Root> {
-    let r = std::env::var("MEMSTORE_DATASETS").unwrap_or_else(|_| DEFAULT_ROOT.into());
+    let r = std::env::var("MEMSTORE_DATASETS")
+        .context("set MEMSTORE_DATASETS to the datasets root, gs://bucket/prefix")?;
     let rest = r
         .strip_prefix("gs://")
         .context("MEMSTORE_DATASETS must be gs://bucket/prefix")?;

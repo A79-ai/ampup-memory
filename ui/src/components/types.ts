@@ -79,7 +79,7 @@ export type Me = {
   memberships: Record<string, { teams?: string[] } | unknown>;
 };
 
-/** Which memstore (a `memstore-*` namespace on GKE) and, within it, which org or team. */
+/** Which memstore (a `memstore-*` namespace on Kubernetes) and, within it, which org or team. */
 export type Selection = { ns?: string; scope?: string; org?: string; team?: string; branch?: string };
 
 export type Namespace = { namespace: string; serving: boolean };

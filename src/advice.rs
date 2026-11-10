@@ -35,14 +35,14 @@
 //! showed, against a success they showed, or successes they showed from two people; and its backed runs come from
 //! the people bar's worth of people. A note that falls short is held, served to no one, and written again once it
 //! passes. Each lesson must cite backed runs of enough people, and a pitfall a backed failure ([`backed_only`]). On
-//! ampup on 2026-11-05, 192 of the 436 runs behind its 31 notes were the judge's alone, which said 4% of sessions
+//! one production org, 192 of the 436 runs behind its 31 notes were the judge's alone, which said 4% of sessions
 //! failed where people corrected the agent in twice as many; 16 notes had never seen a failure.
 //!
 //! **No goal is read.** What success means comes from the runs' rewards and their reasons, never from a goal's
 //! statement: no prompt here (sorting, linking, writing a note) is shown the scope's goals. On τ²-bench banking,
 //! ORCA-bench, SWE-ContextBench and LongMemEval, advice learned under each task's own goal scored no better than
-//! advice learned under a neutral one, pooled −1.6 points [−4.9, +1.7] (benchmarks
-//! `evals/advice/GOAL-EXPERIMENTS.md`): the rewards already say what the goal would. The one exception is the
+//! advice learned under a neutral one, pooled −1.6 points [−4.9, +1.7] in our
+//! benchmark runs: the rewards already say what the goal would. The one exception is the
 //! decisions model's judgements of what is the same kind of task (filing a run, confirming a merge): their state
 //! holds what the scope's memory is for (its schema's description, [`Deciding`]), so how finely work is told
 //! apart follows what this organization keeps memory for.
@@ -72,7 +72,7 @@
 //! scope's own, so no session of the caller's counts it.
 //!
 //! Why the note alone. On ORCA-bench's mini (132 tasks, Claude Haiku 5.5 as the agent, the notes learned from its
-//! own practice runs on 2 day folds, session `2026-10-21-mini-orca-passages-split`), by what `get_advice` served:
+//! own practice runs on 2 day folds), by what `get_advice` served:
 //!
 //! | served                                   | neutral goal | task goal |
 //! |------------------------------------------|--------------|-----------|
@@ -1105,9 +1105,9 @@ pub struct Serving {
 /// (the scope's `advice_skills` setting).
 ///
 /// On one list, the compiled skills crowd the kinds of task out. A compile writes a skill per change its sources
-/// describe, so ampup's library held 621 skills (317 resting on one source, 372 on one PR) against 131 kinds of task,
+/// describe, so one production org's library held 621 skills (317 resting on one source, 372 on one PR) against 131 kinds of task,
 /// and the 20 best-ranked lines the decisions model weighed held 4 kinds of task on average, none in about half the
-/// lookups. Of the people's lookups routed to a skill (11-03 to 11-05), 32 were served and 163 judged off-task.
+/// lookups. Of the people's lookups routed to a skill over three days, 32 were served and 163 judged off-task.
 /// Replaying those 1,579 lookups with the kinds of task weighed alone, every one of them, served 225 notes where 118
 /// notes and 32 skills had been. A skill's sources don't say whether it is reused: the skills served came as often
 /// from one PR as from several.
@@ -3025,7 +3025,7 @@ fn kinds_only(note: &str, today: chrono::NaiveDate) -> (Option<String>, usize) {
 
 /// The lines of `note` (by index) in a section whose items carry a kind ([`KINDED`]) that are no part of any item, as
 /// [`map_items`] reads items: neither an item's first line nor one of its continuation lines. A lesson dropped before
-/// its second paragraph was kept with it (#547) left that paragraph behind like this, and a model can write a sentence
+/// its second paragraph was kept with it left that paragraph behind like this, and a model can write a sentence
 /// outside its items. Such a line was never checked as an item is (its kind, what it rests on), and an agent reads it
 /// as a step with its subject missing.
 fn strays(note: &str) -> Vec<(usize, &'static str)> {
@@ -5202,8 +5202,8 @@ pub fn served(found: Option<Advised>) -> Value {
 
 /// Embeds the lines advice routing ranks in `scope` now, so no lookup waits on them ([`crate::advice_route::warm`]);
 /// how many there are. A server warms them as it warms the scope's indexes, and again every few minutes for the lines
-/// learning and compiling add. Unwarmed, a new pod's first lookups ranked by keyword alone: on ampup (Nov 3-5 2026)
-/// 154 routing calls did, waiting on a cold library of 771 lines, most in a pod's first minutes. Read as the engine
+/// learning and compiling add. Unwarmed, a new pod's first lookups ranked by keyword alone: on one production org over
+/// three days 154 routing calls did, waiting on a cold library of 771 lines, most in a pod's first minutes. Read as the engine
 /// (only vectors are kept, in this process, by text): every map's situations (the team's and each person's) as
 /// `<category>: <situation>: <when>`, and every compiled skill as `<slug in words>: <when>`, as [`route`] shows them.
 /// A reader's lines are some of these.

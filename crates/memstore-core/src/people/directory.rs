@@ -863,7 +863,7 @@ pub struct Settings {
     /// How advice routes over the skills compiled from the scope's documents (`crate::advice`): `fallback` (the
     /// default) weighs the kinds of task learned from runs first, every one of them, and the compiled skills only
     /// when none fits; `together` weighs both on one list, as advice did before; `off` never serves a compiled
-    /// skill. On ampup (11-03 to 11-05, 1,579 people's lookups replayed) one list of 131 kinds of task and 621
+    /// skill. On a production deployment (three days, 1,579 people's lookups replayed) one list of 131 kinds of task and 621
     /// skills left 4 kinds of task in the 20 lines weighed, on average: weighed alone, 225 notes were served
     /// where 118 notes and 32 skills had been.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -935,7 +935,7 @@ pub struct Settings {
     /// Whether advice is routed for sessions a program runs (a harness named `:sdk`: `claude -p`, an SDK run, a
     /// review bot, an eval's generator). Off unless set true: advice is learned from people's sessions only, so a
     /// program's own kind of task never has a note, and routing its lookups only costs model calls and seconds (on
-    /// ampup, Nov 3-5 2026, 1,561 of them were served 6).
+    /// a production deployment, over three days, 1,561 of them were served 6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_automated: Option<bool>,
     /// Whether each person's own notes in the scope are folded into one deduplicated, capped profile (the newer
@@ -3286,7 +3286,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                 for p in sources {
                     if p.trim().is_empty() || p.trim() != p || p.len() > 200 {
                         refuse!(
-                            "invalid compile source {p:?}: a source prefix (kb:, github:A79-ai/) or * for every source"
+                            "invalid compile source {p:?}: a source prefix (kb:, github:acme/) or * for every source"
                         );
                     }
                 }

@@ -2,11 +2,18 @@
 # The memory on GCP: BigLake Iceberg catalog on a private bucket, the engine on Cloud Run (a load
 # job and a warm search service, as a dedicated service account), BigQuery remote function over
 # the service, and Gemini answers via AI.GENERATE. Mirror of deploy/native (Snowflake).
-#   deploy/gcp/setup.sh            # one-time setup; the image is built by deploy/gcp/README notes
+#   GCP_PROJECT=<project> GCS_BUCKET=<bucket> deploy/gcp/setup.sh   # one-time setup; the image is built by deploy/gcp/README notes
+#
+#   GCP_PROJECT     the project to set it up in (required)
+#   GCS_BUCKET      the memory's bucket, created if missing (required)
+#   GCP_REGION      default us-central1
+#   MEMSTORE_GROUP  the group every caller reads as (default: team); share a memory with it as group:<it>
 set -euo pipefail
-P=${GCP_PROJECT:-example-project}
+P=${GCP_PROJECT:?set GCP_PROJECT to the project to set memstore up in}
 R=${GCP_REGION:-us-central1}
-B=${GCS_BUCKET:-memstore-corpus-example}
+B=${GCS_BUCKET:?set GCS_BUCKET to the bucket for the memory (created if missing)}
+G=${MEMSTORE_GROUP:-team}
+[[ $G =~ ^[A-Za-z0-9_.@-]+$ ]] || { echo "bad MEMSTORE_GROUP"; exit 1; }
 SA=memstore-engine@$P.iam.gserviceaccount.com
 I=$R-docker.pkg.dev/$P/memstore/memstore:dev
 
@@ -26,10 +33,10 @@ ENV=MEMSTORE_PLATFORM=gcp,GCP_PROJECT=$P,GCS_BUCKET=$B
 gcloud run jobs create memstore-load --project "$P" --region "$R" --image "$I" --service-account "$SA" \
   --memory 8Gi --cpu 4 --task-timeout 3600 --max-retries 0 --set-env-vars "$ENV" \
   --add-volume name=corpora,type=cloud-storage,bucket="$B",readonly=true \
-  --add-volume-mount volume=corpora,mount-path=/data --args=load,/data/_corpora/sample,1000 || true
+  --add-volume-mount volume=corpora,mount-path=/data --args=load,/data/_corpora/first,1000 || true
 # Search service: private (IAM only), warm, index on GCS.
 gcloud run deploy memstore-engine --project "$P" --region "$R" --image "$I" --service-account "$SA" \
-  --no-allow-unauthenticated --args=serve,org,8080,a79 \
+  --no-allow-unauthenticated --args=serve,org,8080,"$G" \
   --set-env-vars "$ENV,MEMSTORE_SERVE_BIND=0.0.0.0,MEMSTORE_INDEX_URI=gs://$B/_index" \
   --memory 4Gi --cpu 2 --min-instances 1 --max-instances 1 --no-cpu-throttling --quiet
 
@@ -83,7 +90,7 @@ gcloud services enable cloudscheduler.googleapis.com --project "$P"
 gcloud iam service-accounts create memstore-ingest --project "$P" --display-name "memstore scheduled ingest" || true
 gcloud storage cp "$(dirname "$0")/ingest.sh" "gs://$B/_bin/ingest.sh"
 # A new service account takes a few seconds to be usable in IAM policies.
-for i in $(seq 12); do
+for _ in $(seq 12); do
   gcloud storage buckets add-iam-policy-binding "gs://$B" --member "serviceAccount:$ISA" --role roles/storage.objectAdmin >/dev/null 2>&1 && break
   sleep 5
 done
@@ -105,7 +112,7 @@ gcloud scheduler jobs create http memstore-ingest --project "$P" --location "$R"
 gcloud scheduler jobs update http memstore-ingest --project "$P" --location "$R" --schedule "*/$EVERY * * * *"
 
 cat <<EOF
-Remember:   CALL memstore_api.remember('slack:#eng', 'We decided ...', NULL, ['group:acme']);
+Remember:   CALL memstore_api.remember('slack:#eng', 'We decided ...', NULL, ['group:$G']);
             (ingested every $EVERY min; now: gcloud run jobs execute memstore-ingest --region $R --wait)
 Ask:        CALL memstore_api.ask('Who owns X?', TRUE);   -- FALSE = facts only
 Search:     SELECT memstore_api.search('who owns X', 10);

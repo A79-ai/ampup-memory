@@ -412,7 +412,7 @@ pub fn apply_with(
     let verb = if remove { "removed" } else { "added" };
     match harness {
         Harness::ClaudeCode => bail!(
-            "Claude Code installs memstore as a plugin: run /plugin marketplace add A79-ai/ampup-memory, then \
+            "Claude Code installs memstore as a plugin: run /plugin marketplace add {MARKETPLACE_REPO}, then \
              /plugin install memstore@memstore, in Claude Code"
         ),
         Harness::Codex => {
@@ -569,8 +569,8 @@ const PLUGIN: &str = "memstore@memstore";
 
 /// Declares the memstore plugin in Claude Code's user settings (`~/.claude/settings.json`): its marketplace in
 /// `extraKnownMarketplaces` and the plugin in `enabledPlugins`. At its next start Claude Code clones the
-/// marketplace (with the machine's git credentials: the repository is private) and installs the plugin, with no
-/// prompt. With `remove`, takes both out. Everything else in the file is kept, and it's backed up first.
+/// marketplace (a public repository) and installs the plugin, with no prompt. With `remove`, takes both out.
+/// Everything else in the file is kept, and it's backed up first.
 pub fn claude_code(remove: bool, dry: bool) -> Result<Vec<Change>> {
     let path = home()?.join(".claude/settings.json");
     let mut doc = read_json(&path)?;

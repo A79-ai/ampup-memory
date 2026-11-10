@@ -47,6 +47,9 @@ pub mod audit_sink;
 pub mod auto_review;
 pub mod brief;
 pub mod browse;
+#[cfg(feature = "control-plane")]
+#[rustfmt::skip] // not in this repository; rustfmt would look for it
+pub mod cloud;
 pub mod compile;
 pub mod cosign;
 pub mod decide;
@@ -61,6 +64,9 @@ pub use memstore_client::hook;
 pub mod hook_install;
 pub mod keep;
 pub mod mail;
+#[cfg(feature = "control-plane")]
+#[rustfmt::skip] // not in this repository; rustfmt would look for it
+pub mod onboard;
 pub mod people;
 pub mod phases;
 pub mod pii;

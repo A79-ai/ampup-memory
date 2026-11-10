@@ -10,6 +10,7 @@ The failures seen in real installs, each with what you see, why, and what to do.
 | A grant to the vendor principal fails: "not a member of the allowed domains" | domain-restricted sharing | an org-policy exception on the project for `iam.allowedPolicyMemberDomains` with the vendor's customer id | `org-policy` |
 | A first install fails with a 403 from BigLake | new IAM bindings take up to a minute to propagate | apply again a minute later | |
 | The engine answers 403 to everyone for a few minutes after install | it refuses callers until it has confirmed Cloud Run IAM verifies them (up to 5 minutes) | wait; `--installed` shows `health` 200 once it does | `health` |
+| The IAM template or the install module stops at a custom role: "already exists" or the id is reserved | GCP keeps a deleted custom role's id for 37 days | `-var name=<another prefix>`, or wait | `names` |
 | `--installed` says the engine runs as another account or ingress `all` | an install made by hand, or an older module | apply the module again | `engine` |
 | `signature_missing` from the agent, or `--installed` FAIL on `signature` | the image isn't signed with the key you pinned | the agent applies nothing: the vendor rolls a signed image; check the key's fingerprint against the one on your org page | `signature` |
 | The console shows the deployment stale | the agent or engine hasn't reported in 10 minutes | egress to the control plane from the engine's subnet ([network.md](network.md)); on Cloud Run, the engine reports itself, so check its logs | `egress`, `enrolled` |

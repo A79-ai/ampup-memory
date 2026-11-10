@@ -1,7 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  // A self-contained server for the GKE gateway's image (Dockerfile); Vercel builds as usual.
+  // A self-contained server for the Kubernetes gateway's image (Dockerfile); Vercel builds as usual.
   output: "standalone",
   /* config options here */
   cacheComponents: true,

@@ -19,7 +19,7 @@ These are `POST /admin` operations for signed-in people. Pass `org` and optional
 | `review_proposal` | `proposal`, `digest`, `decision`: `approve` or `reject`, optional `note` (≤ 2000 bytes) | Records the authenticated owner's decision (a rejection's note is kept with it). The last required approval publishes the reviewed branch through the ordinary merge gate. |
 | `entity_graph` | None | The entities of main as the caller may read them: each with type, owner, how many facts hold now and the open proposals that change it; an edge wherever a fact names another entity, and a `pending` edge for a link an open proposal would add. |
 
-The Studio's Review and Graph sections (control-plane) are built on these, through its `POST /orgs/:org/memory/review` route.
+A review UI can be built on these tools alone.
 
 For example, an org admin assigns `policy:refund-window` to a support owner. A writer stages a new fact on a draft branch and submits that branch. Normal main reads continue to see the published fact. The owner reviews the proposal digest and approves it; all required owners must agree before publication. A changed draft, base memory, or ownership policy requires a new proposal. Approval retries after successful publication are idempotent.
 

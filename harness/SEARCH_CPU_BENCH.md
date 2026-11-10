@@ -5,7 +5,8 @@ baseline through the real local `search_memory` endpoint. It keeps the corpus,
 queries, binaries, indexes, raw responses and timings so a later change can be
 tested against the same inputs.
 
-The retained fixture lives at `output/retrieval-cpu-v1` in the main checkout. Its
+The retained fixture (`retrieval-cpu-v1`) is not shipped in this repository; pass the
+directory of yours as `--root`. Its
 manifest hashes two corpora and 36 query/filter combinations. The Dolphin sample
 has 600 episodes and 5,112 facts. The mixed stress fixture adds 5,100 artificial
 email distractors. Each of 12 questions has a broad, document-only and

@@ -60,7 +60,7 @@ const SHARED: [(&str, &str); 9] = [
     ),
     (
         "account",
-        "A company we deal with that isn't a deal of ours: a customer's org, a partner, a vendor, an event host, e.g. account:umbrella.",
+        "A company we deal with that isn't a deal of ours: a customer's org, a partner, a vendor, an event host, e.g. account:contoso.",
     ),
     (
         "contact",
@@ -356,7 +356,7 @@ pub(super) fn prompts(f: &Frame, units: &[Unit]) -> Vec<String> {
                  fact, a bug with what it breaks is one fact. Don't split one statement into several facts; don't \
                  merge unrelated ones.\n\
                  - subject: the one thing the fact is mostly about: an id from the list below, or `<type>:<name>` \
-                 for a {nameable} the text talks about, named as it is usually written (`deal:globex_capital`, \
+                 for a {nameable} the text talks about, named as it is usually written (`deal:northwind_traders`, \
                  `issue:gemini_flash_loop`, `feature:public_roleplay`), never our own company and never a record's \
                  id. A fact about one of the people is about their id.\n\
                  - kind: one of the kinds below; note when none fits.\n\

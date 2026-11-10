@@ -244,7 +244,7 @@ impl Default for Budget {
             names: 25,
             parallel: 8,
             until: None,
-            // About a minute of a busy scope's pass (ampup's: ~90 decisions a minute, a commit ~4 s), so a pod
+            // About a minute of a busy scope's pass (one production org's: ~90 decisions a minute, a commit ~4 s), so a pod
             // replaced midway loses a minute or two, not the pass.
             commit_every: 100,
             commit_secs: Duration::from_secs(120),
@@ -316,7 +316,7 @@ fn positive(var: &str, default: usize) -> Result<usize> {
     }
 }
 
-/// The scopes the server dreams over: `MEMSTORE_DREAM_ON`, comma-separated scopes (`org:ampup`, `team:ampup/eng`),
+/// The scopes the server dreams over: `MEMSTORE_DREAM_ON`, comma-separated scopes (`org:acme`, `team:acme/eng`),
 /// org names (each of its scopes) or `*`. Unset or empty, none: dreaming is off.
 #[derive(Clone, Debug)]
 pub struct On(Vec<String>);
@@ -1278,8 +1278,8 @@ fn one_valued(schema: Option<&crate::query::schema::Schema>, f: &Fact) -> bool {
 
 /// Release every record whose facts its audience may no longer read, and every name today's rules refuse
 /// ([`refused_names`]): re-ACL it to no one, so its closure, link or alias stops applying for everyone. All of them in
-/// one commit (one per 500 records), not a commit each: a source re-ACLing thousands of episodes left ampup's passes
-/// hundreds to release, at about 4 s a commit. Returns whether any was.
+/// one commit (one per 500 records), not a commit each: a source re-ACLing thousands of episodes left one production org's
+/// passes hundreds to release, at about 4 s a commit. Returns whether any was.
 async fn release(
     store: &Store,
     scope: &Scope,

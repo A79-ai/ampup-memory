@@ -6,6 +6,8 @@ plane signed, and only an image signed with the vendor's key you were given.
 
 ## Policy
 
+Set it in the control plane's console, as an admin of your org:
+
 | Setting | Values | Means |
 |---|---|---|
 | channel | `canary`, `early`, `ga` | which releases you're offered; `ga` is the default |
@@ -17,9 +19,16 @@ plane signed, and only an image signed with the vendor's key you were given.
 
 ## Upgrading
 
+**Cloud Run today:** the deployment agent runs on Kubernetes only, so on Cloud Run the policy is recorded but not
+acted on. An upgrade is you applying the install module again with the new `image` the console offers, and a
+rollback is the same with the previous one; Cloud Run keeps the old revision.
+The engine still reports its state and version to the console, so "stale" and "offered update" are shown. A
+Cloud Run agent target is in the plan.
+
 **GKE:** an upgrade replaces the engine's image at the next window (auto) or when you approve (manual). The agent reads
 the new image's signature first; an image not signed with the vendor's key is refused and reported, whatever the
-control plane says. The previous image stays in the registry for a rollback.
+control plane says. The previous image stays in the registry for a rollback. The console shows the version
+running and its history, and rolls back to the previous generation.
 
 Rollback is the previous generation's image; the memory is unchanged (the engine reads an append-only ledger
 and the index is rebuilt from it if the layout changed). After any change, `memstore preflight gcp --installed`
@@ -34,6 +43,9 @@ Two logs, both yours:
   admin key: `memstore audit --operator`, or `--kind support` for support alone.
 - **Cloud Audit Logs** in your project record what the vendor's management identity did through GCP IAM:
   filter `protoPayload.authenticationInfo.principalEmail="<vendor management service account>"`.
+
+The control plane keeps its own audit of what was asked (in the console); it
+records the request, your engine's audit records what ran.
 
 ## Monitoring
 

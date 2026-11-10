@@ -4,7 +4,7 @@
 //!
 //! - Unset, both teams rank the same way: the near-duplicates fold into one hit, which brings the third fact as a
 //!   group, and the newer note doesn't move it ahead as of any date.
-//! - Set on `classic`, that team ranks as before #273: no groups, every fact its own hit, scored by reciprocal
+//! - Set on `classic`, that team ranks as before the current ranking: no groups, every fact its own hit, scored by reciprocal
 //!   rank (k = 60) over the keyword and meaning lists, each scaled by recency as of the search's date. As of a
 //!   month after the newer note it leads both lists; as of now both notes are past four months old, equally
 //!   scaled, and the older fact leads on the tie.

@@ -306,7 +306,7 @@ pub enum OrgCmd {
         /// model from (the operator only; default false)
         #[arg(long)]
         advice_traces: Option<bool>,
-        /// Rank fact search as before the current ranking: reciprocal-rank fusion with recency, no groups (default
+        /// Rank fact search the earlier way: reciprocal-rank fusion with recency, no groups (default
         /// false)
         #[arg(long)]
         classic_ranking: Option<bool>,
@@ -352,7 +352,7 @@ pub enum OrgCmd {
         pii: Option<bool>,
     },
     /// Bind the org to an Auth0 Organization (the operator only): a sign-in through the platform's Auth0
-    /// tenant counts in the org only from that Organization (for an AmpUp org, its webapp org id)
+    /// tenant counts in the org only from that Organization (for example, the host application's org id)
     BindAuth0 {
         org: String,
         /// The Organization's id, org_…
@@ -706,7 +706,7 @@ pub enum ApikeyCmd {
         name: String,
         #[arg(long)]
         org: Option<String>,
-        /// Comma-separated prefixes (e.g. email:,ampup:meeting:,slack:ampup:)
+        /// Comma-separated prefixes (e.g. email:,ampup:meeting:,slack:acme:)
         #[arg(required_unless_present = "any", conflicts_with = "any")]
         sources: Option<String>,
         /// Drop the key's prefixes: it writes any source it may

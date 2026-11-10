@@ -13,7 +13,7 @@
 //! embedded once, not per call. Ties go to the earlier line, so the same question on the same library is shown the
 //! same lines. With no embedder (it fails, or the lines' vectors aren't back within [`EMBED_WAIT`]), the ranking is
 //! by keyword alone; after a failure the embedder is left alone for [`EMBED_REST`]. At or below the threshold
-//! nothing changes: the router sees every line, as it did. On a library compiled from one repository's merged PRs (90
+//! nothing changes: the router sees every line, as it did. On a library compiled from one app's merged PRs (90
 //! skills, 24 later PRs asked about, the local embedder), the 60 shown held all 21 skills judged relevant, and the
 //! best 20 held one for every PR that had one; the routing call went from about 12,200 input tokens to 8,500.
 //!
@@ -170,9 +170,9 @@ pub const DECIDE_LINES: usize = 20;
 
 /// Kinds of task learned from runs a decisions model is asked about at once (`MEMSTORE_ADVICE_DECIDE_KINDS`, default
 /// 150), weighed on their own before any compiled skill (`crate::advice`'s `advice_skills`): every one, where a scope
-/// has no more, else the best ranked. A scope learns a few hundred kinds of task at most (ampup: 131), and asking about
-/// all 131 took 0.36 s at the median against 0.31 s for 20 (ten calls each, 11-06), at about $0.0004 a call. Ranked
-/// first, the right kind of task can miss the cut: on ampup, with 621 compiled skills on the same list, the 20 lines
+/// has no more, else the best ranked. A scope learns a few hundred kinds of task at most (one production org: 131), and asking about
+/// all 131 took 0.36 s at the median against 0.31 s for 20 (ten calls each), at about $0.0004 a call. Ranked
+/// first, the right kind of task can miss the cut: on that org, with 621 compiled skills on the same list, the 20 lines
 /// weighed held 4 kinds of task on average, and none at all in about half the lookups.
 pub fn kinds_cap() -> usize {
     std::env::var("MEMSTORE_ADVICE_DECIDE_KINDS")
@@ -287,7 +287,7 @@ pub fn fit_min() -> f64 {
 /// Whether `advice`, which [`decide`] routed `question` to, is for that very task, as the decisions model judges it
 /// reading the advice whole. [`decide`] asks of each line's one-line description whether the question is that kind
 /// of task, and a skill for another change in the same area, on the same files or about the same feature passes that
-/// as readily as the right one: replaying 8 real Claude Code sessions on the ampup org, all 5 compiled skills served
+/// as readily as the right one: replaying 8 real Claude Code sessions from one team, all 5 compiled skills served
 /// were of that kind, picked at 0.67 to 0.93. A model that fails or is slow serves nothing.
 pub async fn fits(d: &crate::decide::Decider, question: &str, advice: &str) -> bool {
     let head: String = advice.chars().take(3_000).collect();

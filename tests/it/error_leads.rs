@@ -1,5 +1,5 @@
 //! Error leads (`Settings::error_leads`): a real `memstore serve` over HTTP, org acme and its team eng, eng holding
-//! Sentry issues in webapp's feed format and merged PRs in the eng corpus's. The routing model is a local stand-in
+//! Sentry issues in the host application's feed format and merged PRs in the eng corpus's. The routing model is a local stand-in
 //! that counts its calls: neither scope has a skill or a note, so advice routes nothing, and the leads add no call.
 //!
 //! Unset, a question about an error is answered exactly as before. Set on team eng, `POST /advice` and MCP
@@ -50,7 +50,7 @@ async fn router(calls: Arc<AtomicUsize>) -> u16 {
     port
 }
 
-/// A Sentry issue as webapp's feed writes it (`memstore_sentry.texts`, in the eng corpus's format).
+/// A Sentry issue as the host application's feed writes it (`memstore_sentry.texts`, in the eng corpus's format).
 fn issue(
     short: &str,
     id: u64,

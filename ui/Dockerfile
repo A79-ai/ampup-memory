@@ -1,6 +1,6 @@
-# The memory UI as the GKE gateway (deploy/gke/gateway): the Next.js server plus kubectl, which reaches each
-# memstore-* namespace's memstore-serve through port-forwards with the pod's service account. Built in Cloud
-# Build with this directory as the context (deploy/gke/gateway/deploy.sh).
+# The memory UI as a gateway inside a cluster (README, "One memstore, as the signed-in person"): the Next.js
+# server plus kubectl, which reaches each memstore-* namespace's memstore-serve through port-forwards with the
+# pod's service account. Build with this directory as the context: docker build -t memstore-ui ui
 FROM node:22-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./

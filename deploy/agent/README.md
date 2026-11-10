@@ -1,6 +1,6 @@
 # The deployment agent
 
-`memstore agent` keeps a customer's engine at the version our control plane wants and runs the few
+`memstore agent` keeps a customer's engine at the version its control plane wants and runs the few
 actions the control plane may ask for. It is a process of its own: the engine never upgrades itself.
 Like everything else a deployment does, it only calls out. Every 30 seconds, give or take a fifth, it
 makes three signed requests. `GET /v1/desired` returns the generation to run: an image tag and digest,
@@ -24,9 +24,10 @@ agent already acted on is never applied.
 
 ## Image signatures
 
-The control plane's signature says which image to run; it doesn't make the image ours. Before the agent
-sets `<repository>:<tag>@<digest>`, it checks that the digest carries a cosign signature made by a key
-pinned in the agent. A control plane that is compromised can't make it run an image we didn't sign.
+The control plane's signature says which image to run; it doesn't make the image a trusted release. Before
+the agent sets `<repository>:<tag>@<digest>`, it checks that the digest carries a cosign signature made by a
+key pinned in the agent. A control plane that is compromised can't make it run an image the release key
+didn't sign.
 
 Images are signed with cosign v2 in its classic format, with a Cloud KMS `EC_SIGN_P256_SHA256` key
 and no transparency log:
@@ -39,8 +40,8 @@ cosign sign --key gcpkms://projects/P/locations/L/keyRings/R/cryptoKeys/K/crypto
 That writes a manifest tagged `sha256-<hex>.sig` beside the image. With `COSIGN_REPOSITORY` set when
 signing, the manifest goes to that repository instead, and the agent must be told the same
 repository with `MEMSTORE_AGENT_SIGNATURE_REPOSITORY` (or `--signature-repository`). It defaults to
-the image repository. Staging signs with
-`COSIGN_REPOSITORY=us-central1-docker.pkg.dev/example-project/memstore-signatures/memstore`. The agent
+the image repository (for example
+`COSIGN_REPOSITORY=REGION-docker.pkg.dev/PROJECT/SIGNATURES-REPO/memstore`). The agent
 reads both repositories with the same registry auth, and the payload's
 `critical.identity.docker-reference` still names the image repository. Each of its layers is a JSON
 payload naming the image's digest, with its signature in the annotation
@@ -64,17 +65,7 @@ gcloud kms keys versions get-public-key 1 --key=K --keyring=R --location=L --pro
   --output-file=cosign.pub
 ```
 
-Staging's key, for example, is the Cloud KMS key
-(EC P-256):
-
-```
------BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE8XUWb8g9SfW2ubRruKX6huWacoJm
-vLVdr1VQE3Sa5XkkDPq9pTCe6Aend0YkeOK4mYocGPqsCHk4uw9GvmkKTA==
------END PUBLIC KEY-----
-```
-
-The agent logs the key's fingerprint at start. What it reports when the check fails:
+The file is a PEM `PUBLIC KEY` block (EC P-256). The agent logs the key's fingerprint at start. What it reports when the check fails:
 
 | Code | What happened | Tried again? |
 |---|---|---|
@@ -251,6 +242,20 @@ The agent refuses any other kind, or arguments that don't match the kind (`unkno
 runs no actions while the customer's policy turns them off.
 
 ## Support sessions
+
+A support session is break-glass access for the vendor's engineers: read-only diagnostics, asked for through the
+control plane and approved there for one deployment for a limited time. The agent asks
+`GET /v1/support` (a signed request) every round, and every 5 seconds while a session is open. The
+answer is checked like the desired state and the actions: it must be signed by the pinned control plane
+key as the `support` kind (`memstore-support\n<deployment id>\n<payload>`), name this deployment, and be
+at most 10 minutes old. A forged, replayed or stale payload runs nothing.
+
+The customer's policy comes first. With `support: off` in the desired state's policy (set in the control
+plane's console), the agent answers every command of any session it is handed with
+`refused`, code `support_off`, logs the session as refused by policy and audits it the same way, so both sides
+see it was asked and not run; the control plane refuses to open a session for that deployment too. `on-request`
+(the default, and what a control plane from before the setting means) is a session an engineer asked for and one
+of the customer's own admins approved.
 
 A session lists commands, each a diagnostic by name. Each command id runs at most once: the agent keeps
 the ids and results in its state, and posts the result to `POST /v1/support/<id>/result` again until the

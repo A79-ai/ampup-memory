@@ -12,7 +12,7 @@
 //!
 //! The checks are one table, [`CHECKS`], and `--explain` prints it as the docs page (`docs/gcp/preflight.md`), so
 //! the guide and the code can't drift. What they look for comes from what the IAM templates (`deploy/iam/gcp`) and
-//! `memstore init` (`provision.rs`) already declare: the APIs, the names, the permissions.
+//! the plan's apply (`provision.rs`) already declare: the APIs, the names, the permissions.
 
 use std::fmt;
 use std::net::{TcpStream, ToSocketAddrs};
@@ -24,6 +24,24 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::provision::{Cmd, Runner};
+
+// The fixes that apply or enroll the install: `memstore init` too where it is built in (the `control-plane`
+// feature).
+const APPLY_AGAIN: &str = if cfg!(feature = "control-plane") {
+    "apply deploy/gcp/terraform again, or memstore init --apply"
+} else {
+    "apply deploy/gcp/terraform again"
+};
+const APPLY: &str = if cfg!(feature = "control-plane") {
+    "memstore init --apply <session>, or terraform apply in deploy/gcp/terraform"
+} else {
+    "terraform apply in deploy/gcp/terraform"
+};
+const ENROLL: &str = if cfg!(feature = "control-plane") {
+    "the install enrolled: `memstore init`, or `memstore deployment enroll`; or --credential <file>"
+} else {
+    "the install enrolled: `memstore deployment enroll`; or --credential <file>"
+};
 
 /// Which template the admin will apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -77,7 +95,7 @@ impl Target {
     }
 
     /// The APIs the templates enable (`deploy/iam/gcp/*/main.tf`, `google_project_service.apis`) plus the ones
-    /// `memstore init` checks (`provision::apis`).
+    /// the plan's apply checks (`provision::apis`).
     fn apis(&self) -> Vec<&'static str> {
         let mut v = vec![
             "iam",
@@ -1248,7 +1266,7 @@ pub async fn run_installed(
                     findings.push(
                         Finding::new("engine", Outcome::Warn, found)
                             .required(format!("runs as {sa}, ingress internal"))
-                            .fix("apply deploy/gcp/terraform again, or memstore init --apply"),
+                            .fix(APPLY_AGAIN),
                     );
                 } else {
                     findings.push(Finding::new("engine", Outcome::Pass, found));
@@ -1271,7 +1289,7 @@ pub async fn run_installed(
             Err(e) => {
                 findings.push(
                     Finding::new("engine", Outcome::Fail, format!("{service}: {e}"))
-                        .fix("memstore init --apply <session>, or terraform apply in deploy/gcp/terraform"),
+                        .fix(APPLY),
                 );
             }
         }
@@ -1496,7 +1514,11 @@ pub async fn run_installed(
     match crate::deployment::Credential::load(&path) {
         Ok(c) => {
             if !quiet {
-                eprintln!("  GET {}/v1/whoami (signed as {})", c.control_plane, c.deployment.as_str());
+                eprintln!(
+                    "  GET {}/v1/whoami (signed as {})",
+                    c.control_plane,
+                    c.deployment.as_str()
+                );
             }
             findings.push(match c.call("GET", "/v1/whoami", &Value::Null).await {
                 Ok((200, v)) => Finding::new(
@@ -1506,29 +1528,47 @@ pub async fn run_installed(
                         "deployment {} is enrolled with {}{}",
                         c.deployment.as_str(),
                         c.control_plane,
-                        v["org"].as_str().map(|o| format!(" for org {o}")).unwrap_or_default()
+                        v["org"]
+                            .as_str()
+                            .map(|o| format!(" for org {o}"))
+                            .unwrap_or_default()
                     ),
                 ),
                 Ok((status, v)) => Finding::new(
                     "enrolled",
                     Outcome::Fail,
-                    format!("{} answered {status} for deployment {}: {}", c.control_plane, c.deployment.as_str(), v["error"].as_str().unwrap_or("")),
+                    format!(
+                        "{} answered {status} for deployment {}: {}",
+                        c.control_plane,
+                        c.deployment.as_str(),
+                        v["error"].as_str().unwrap_or("")
+                    ),
                 )
-                .fix("memstore deployment enroll --token <a new enrollment token from the console>"),
-                Err(e) => Finding::new("enrolled", Outcome::Warn, format!("{}: {e:#}", c.control_plane))
-                    .required("outbound 443 to the control plane from here"),
+                .fix(
+                    "memstore deployment enroll --token <a new enrollment token from the console>",
+                ),
+                Err(e) => Finding::new(
+                    "enrolled",
+                    Outcome::Warn,
+                    format!("{}: {e:#}", c.control_plane),
+                )
+                .required("outbound 443 to the control plane from here"),
             });
         }
         Err(_) => findings.push(
-            Finding::new("enrolled", Outcome::Skip, format!("no deployment credential at {}", path.display()))
-                .required("the install enrolled: `memstore init`, or `memstore deployment enroll`; or --credential <file>"),
+            Finding::new(
+                "enrolled",
+                Outcome::Skip,
+                format!("no deployment credential at {}", path.display()),
+            )
+            .required(ENROLL),
         ),
     }
 
     Ok(report(t, account, findings))
 }
 
-/// The strict checks `memstore init --apply` runs before it creates anything: the project is readable and
+/// The strict checks a plan's apply runs before it creates anything: the project is readable and
 /// active, billing is on, the region is up. Prints each row; `Err` on a FAIL.
 pub fn gate(project: &str, region: &str, runner: &mut dyn Runner) -> Result<()> {
     let mut r = ReadOnly {

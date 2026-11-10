@@ -4,7 +4,7 @@
 //! ([`check_namespace`]): whatever the call path, another cell's memory is never read, written or loaded here.
 //!
 //! - `MEMSTORE_CELL`: this process's cell (default `default`).
-//! - `MEMSTORE_CELL_MAP`: JSON, org to cell (`{"ampup": "ampup"}`); an org not named is the default cell's.
+//! - `MEMSTORE_CELL_MAP`: JSON, org to cell (`{"acme": "acme"}`); an org not named is the default cell's.
 //!
 //! Without a map (one cell, the CLI, a laptop) every org is this cell's and nothing is refused. The system
 //! namespace (the directory, the ledger, the audit) and a person's own scope (`memory_user_*`) are every cell's.

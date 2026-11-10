@@ -1,7 +1,7 @@
 //! The nightly maintenance window: the only time `serve` rewrites storage.
 //!
 //! A rewrite (a compaction of a table, `compaction`) reads a whole table and writes it again. Run on
-//! a timer at any hour, they landed in the working day (ampup's summaries: 428 MB rewritten at 13:45 Pacific), and
+//! a timer at any hour, they landed in the working day (one org's summaries: 428 MB rewritten at 13:45 Pacific), and
 //! right after a start every scope's ran at once, and object storage answered the burst with 429s. So every rewrite
 //! runs in one announced window a night, `MEMSTORE_MAINTAIN_WINDOW` (default `02:00-06:00 America/Los_Angeles`;
 //! `<HH:MM>-<HH:MM> [<IANA zone>]`, the zone America/Los_Angeles when not given; a window may cross midnight):
@@ -36,7 +36,7 @@
 //!    (`"reindex"`, one index update at a time on a server, reusing the vectors they hold), not left to scan the
 //!    whole table until the day's refresh. Then the indexes are tidied for the night (`"index_tidy"`,
 //!    `search::tidy_night`): the deltas the day's updates left beside each index merged into it, which an update
-//!    leaves alone (merging it every few updates rewrote ampup's whole vector index, 1.2 GB, for a dozen rows),
+//!    leaves alone (merging it every few updates rewrote one org's whole vector index, 1.2 GB, for a dozen rows),
 //!    their files compacted once there are too many, and rows written twice dropped;
 //! 3. the sweep: every table's snapshots past the newest `MEMSTORE_MAINTAIN_KEEP` expired, and the manifest lists
 //!    and metadata files only they named deleted.

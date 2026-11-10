@@ -1,4 +1,4 @@
-//! Holes the security review of the hardening PRs found, each driven end to end on a real
+//! Holes found in hardening the server, each driven end to end on a real
 //! `memstore serve` over HTTP and a local catalog, with the caller who must be refused refused:
 //!
 //! - a file key the keys file gives an org admin's name manages nothing: no keys, no members, no
@@ -759,7 +759,7 @@ async fn start_tricky_idp() -> String {
     base
 }
 
-/// with providers on this machine allowed (as these tests run them), a provider's own answers
+/// With providers on this machine allowed (as these tests run them), a provider's own answers
 /// still can't send the server to the private network or the metadata service: not through the keys'
 /// URL its discovery document names (maybe on another host), nor through a redirect. Each hop is vetted,
 /// so a redirect to a good place is still followed.

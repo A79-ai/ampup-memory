@@ -44,9 +44,9 @@ its outcome:
 memstore audit --operator --kind support
 ```
 
-A session exists only because one of your admins approved it: an engineer asks, the control plane refuses our
-own approval, and nothing runs until your admin says yes. To end one, end it in the console. To refuse support
-altogether:
+A session exists only because one of your admins approved it: an engineer asks, the control plane refuses the
+vendor's own approval, and nothing runs until your admin says yes. To end one, end it in the console. To refuse support
+altogether, set the deployment's support policy to `off` in the console.
 
 No session can then be asked for, and the agent answers anything it is sent with `refused` (`support_off`),
 audited in your engine. Back on with `on-request`.

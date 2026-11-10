@@ -2,11 +2,11 @@
 # source change, a corpus loaded into one scope and `memstore serve` with MCP at /mcp.
 #
 #   tilt up                                   # an empty memory: no corpus is loaded
-#   tilt up -- --corpus ~/Downloads/corpus     # a corpus of your own (episodes.jsonl, facts.jsonl)
+#   tilt up -- --corpus ~/my-corpus           # a corpus dir (episodes.jsonl, facts.jsonl)
 #   tilt down                                 # stops the stack; it keeps no volumes, so data goes too
 #
 # Locally there is no caller identity: every request reads as group --group, so serve stays on
-# 127.0.0.1 (see README, "Engineering brain on a laptop").
+# 127.0.0.1.
 
 config.define_string('corpus', usage='corpus dir with episodes.jsonl and facts.jsonl; default: none, nothing is loaded')
 config.define_string('scope', usage='scope to index and serve (default org)')
@@ -19,7 +19,7 @@ port = cfg.get('port', '8080')
 group = cfg.get('group', 'local')
 corpus = cfg.get('corpus', '')
 
-state = 'claude_corpora/tilt'
+state = 'corpora/tilt'
 B = './target/release/memstore'
 # harness/env.sh points the engine at the stack; the index lives apart from ~/.cache/memstore/index.
 engine = '. harness/env.sh && export MEMSTORE_INDEX_URI=$PWD/%s/index && ' % state

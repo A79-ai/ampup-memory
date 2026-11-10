@@ -1,10 +1,10 @@
-# Standalone stack for the verification harness (spec M7.0): Apache Polaris as the Iceberg REST
+# Standalone stack for the verification harness: Apache Polaris as the Iceberg REST
 # catalog over an S3-compatible store. Only the seams the engine uses today are here; Keycloak (OIDC/SCIM),
 # Redpanda (events), and OpenTelemetry/Prometheus join when those seams are built.
 services:
   s3:
     # SeaweedFS's S3 gateway. RustFS (the first choice, since MinIO no longer publishes public
-    # images) returned persistent 500s under 50 concurrent writers in the M7 checks.
+    # images) returned persistent 500s under 50 concurrent writers in the concurrent-commit checks.
     image: chrislusf/seaweedfs:latest
     command: server -dir=/data -s3 -s3.port=9000 -s3.config=/etc/seaweedfs/s3.json -volume.max=0
     volumes: ["./s3.json:/etc/seaweedfs/s3.json:ro"]

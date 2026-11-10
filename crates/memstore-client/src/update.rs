@@ -4,9 +4,14 @@
 //! new binary: a fix to signing in reaches the person at the moment they sign in. Whatever plugin version runs it,
 //! a client keeps itself current from then on.
 //!
-//! The install is the public repository's `install.sh` at the release's tag (the plugin's own copy where a hook
-//! names `CLAUDE_PLUGIN_ROOT`), which checks the archive's checksum and moves the binary into place whole. A build
-//! that isn't a release (`cargo build`), a pinned `MEMSTORE_VERSION`, or `MEMSTORE_CLIENT_UPDATE=off` is left as it is.
+//! Client releases are the repository's `client-v*` tags (`client-v0.1.7`, built as `v0.1.7`); its `v*` tags are
+//! server releases, which this never installs. The newest is the highest `client-v` version among its releases,
+//! leaving out drafts and pre-releases.
+//!
+//! The install is the repository's `install.sh` at the release's tag (the plugin's own copy where a hook names
+//! `CLAUDE_PLUGIN_ROOT`), with `MEMSTORE_INSTALL=client`, which checks the archive's checksum and moves the binary
+//! into place whole. A build that isn't a release (`cargo build`), a pinned `MEMSTORE_VERSION`, or
+//! `MEMSTORE_CLIENT_UPDATE=off` is left as it is.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,8 +20,33 @@ use std::time::{Duration, SystemTime};
 /// Set in the binary a sign-in runs after updating, so it doesn't update again.
 const UPDATED: &str = "MEMSTORE_CLIENT_UPDATED";
 
+/// The repository whose releases hold the client (`MEMSTORE_CLIENT_REPO`, for a fork).
 fn repo() -> String {
     std::env::var("MEMSTORE_CLIENT_REPO").unwrap_or_else(|_| "A79-ai/ampup-memory".into())
+}
+
+/// The tag prefix of a client release.
+const CLIENT_TAG: &str = "client-";
+
+/// `v1.2.3` (or `1.2.3`) as numbers; None for anything else, a pre-release (`v1.2.3-rc.1`) too.
+fn version(v: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = v.strip_prefix('v').unwrap_or(v).split('.');
+    let n = |p: Option<&str>| p?.parse::<u64>().ok();
+    let got = (n(parts.next())?, n(parts.next())?, n(parts.next())?);
+    parts.next().is_none().then_some(got)
+}
+
+/// The newest client release among a releases listing's (`GET /repos/{repo}/releases`): its tag and version.
+fn newest_client(releases: &serde_json::Value) -> Option<(String, (u64, u64, u64))> {
+    releases
+        .as_array()?
+        .iter()
+        .filter(|r| r["draft"] != true && r["prerelease"] != true)
+        .filter_map(|r| {
+            let tag = r["tag_name"].as_str()?;
+            Some((tag.to_string(), version(tag.strip_prefix(CLIENT_TAG)?)?))
+        })
+        .max_by_key(|(_, v)| *v)
 }
 
 /// A client release (`v0.1.7`) only: not a build that isn't one, nor the copy a server release bundles
@@ -38,21 +68,29 @@ fn stamp() -> PathBuf {
     cache.join("memstore").join("update-checked")
 }
 
-/// The newest release's tag: where GitHub's `releases/latest` redirects.
-async fn latest() -> Option<String> {
+/// The newest client release: its tag (`client-v0.1.7`) and version, from GitHub's list of the repository's releases
+/// (its newest 100 releases, server and client together).
+async fn latest() -> Option<(String, (u64, u64, u64))> {
     let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(10))
+        .user_agent("memstore-client")
         .build()
         .ok()?;
-    let r = http
-        .get(format!("https://github.com/{}/releases/latest", repo()))
+    let releases: serde_json::Value = http
+        .get(format!(
+            "https://api.github.com/repos/{}/releases?per_page=100",
+            repo()
+        ))
+        .header("accept", "application/vnd.github+json")
         .send()
         .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .await
         .ok()?;
-    let to = r.headers().get("location")?.to_str().ok()?;
-    let tag = to.rsplit_once("/releases/tag/")?.1;
-    (!tag.is_empty()).then(|| tag.to_string())
+    newest_client(&releases)
 }
 
 /// Installs release `tag` into `dir`; whether it did.
@@ -70,6 +108,9 @@ fn install(tag: &str, dir: &Path) -> bool {
     Command::new("sh")
         .args(["-c", &script])
         .env("MEMSTORE_VERSION", tag)
+        .env("MEMSTORE_INSTALL", "client")
+        .env("MEMSTORE_REPO", repo())
+        .env("MEMSTORE_CLIENT_REPO", repo())
         .env("MEMSTORE_INSTALL_DIR", dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -78,7 +119,8 @@ fn install(tag: &str, dir: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Checks for a newer release than `current` and installs it over this binary; the binary installed, if it did.
+/// Checks for a newer client release than `current` and installs it over this binary; the binary installed, if it
+/// did.
 pub async fn now(current: &str) -> Option<PathBuf> {
     if !enabled(current) {
         return None;
@@ -88,8 +130,8 @@ pub async fn now(current: &str) -> Option<PathBuf> {
         let _ = std::fs::create_dir_all(d);
     }
     let _ = std::fs::write(&stamp, b"");
-    let tag = latest().await?;
-    if tag == current {
+    let (tag, newest) = latest().await?;
+    if Some(newest) <= version(current) {
         return None;
     }
     let exe = std::env::current_exe().ok()?;

@@ -6951,7 +6951,7 @@ pub async fn smoke(store: &Store, scope: &Scope) -> Result<String> {
     let chat = Episode::new(
         "slack:smoke",
         format!("[{tag}] Acme moved renewal to Dec 1").as_bytes(),
-        &["user:riley"],
+        &["user:alice"],
     );
     let crm = Episode::new(
         "note:crm-smoke",
@@ -6986,11 +6986,11 @@ pub async fn smoke(store: &Store, scope: &Scope) -> Result<String> {
 
     let ids =
         |facts: Vec<Fact>| -> HashSet<String> { facts.into_iter().map(|f| f.fact_id).collect() };
-    let riley = Principal::new("riley", &[]);
-    let riley_sales = Principal::new("riley", &["sales"]);
+    let alice = Principal::new("alice", &[]);
+    let alice_sales = Principal::new("alice", &["sales"]);
     let bob = Principal::new("bob", &["eng"]);
 
-    let seen = ids(store.read(scope, &riley, None).await?);
+    let seen = ids(store.read(scope, &alice, None).await?);
     ensure!(
         seen.contains(&renewal.fact_id),
         "committed fact not visible to its reader"
@@ -7003,7 +7003,7 @@ pub async fn smoke(store: &Store, scope: &Scope) -> Result<String> {
         !seen.contains(&arr.fact_id),
         "fact visible without access to all its source episodes"
     );
-    let seen = ids(store.read(scope, &riley_sales, None).await?);
+    let seen = ids(store.read(scope, &alice_sales, None).await?);
     ensure!(
         seen.contains(&renewal.fact_id) && seen.contains(&arr.fact_id),
         "fact hidden from a principal who can see all its sources"
@@ -7014,7 +7014,7 @@ pub async fn smoke(store: &Store, scope: &Scope) -> Result<String> {
         "facts leaked to a principal without access to their sources"
     );
     let before = ids(store
-        .read(scope, &riley, Some(renewal.valid_from - 1))
+        .read(scope, &alice, Some(renewal.valid_from - 1))
         .await?);
     ensure!(
         !before.contains(&renewal.fact_id),
@@ -7022,7 +7022,7 @@ pub async fn smoke(store: &Store, scope: &Scope) -> Result<String> {
     );
 
     ensure!(
-        store.episode_body(scope, &riley, &chat.episode_id).await? == Some(chat.body.clone()),
+        store.episode_body(scope, &alice, &chat.episode_id).await? == Some(chat.body.clone()),
         "episode body did not round-trip"
     );
     ensure!(
@@ -7034,7 +7034,7 @@ pub async fn smoke(store: &Store, scope: &Scope) -> Result<String> {
     );
     ensure!(
         store
-            .episode_body(scope, &riley, &orphan_ep.episode_id)
+            .episode_body(scope, &alice, &orphan_ep.episode_id)
             .await?
             .is_none(),
         "uncommitted episode body is readable"

@@ -432,7 +432,7 @@ pub async fn serve_with(
     if let Some(base) = &options.index_base {
         store = store.with_index_base(base.clone());
     }
-    // A fresh install has no tables yet. A cell other than the served scope's (`serve org` on the ampup cell)
+    // A fresh install has no tables yet. A cell other than the served scope's (`serve org` on an org's own cell)
     // never opens it: that memory is the default cell's.
     match memstore_core::cell::holds(&scope) {
         true => store.ensure_scope(&scope).await?,
@@ -1460,7 +1460,7 @@ pub async fn serve_with(
                 eprintln!("refresh failed (serving the previous store): {e:#}");
             }
             // Memory freed since (the last index update's reads and writes, tables dropped from the cache) stays
-            // in glibc's arenas until trimmed: on staging that was 0.9 to 1.4 GB of an 8 GiB pod.
+            // in glibc's arenas until trimmed: on one deployment that was 0.9 to 1.4 GB of an 8 GiB pod.
             let _ = tokio::task::spawn_blocking(crate::metrics::trim_allocator).await;
             tokio::time::sleep(every).await;
         }
@@ -2504,7 +2504,7 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
             // This deployment as the resource MCP clients ask the tenant for (what the protected-resource
             // metadata names): an access token for it signs in like an ID token for the CLI's client.
             // TODO: confirm with the tenant's owner that resource-audience tokens from dynamically
-            // registered clients are wanted on every deployment, not just staging.
+            // registered clients are wanted on every deployment, not just a staging one.
             let resources = var("MEMSTORE_PUBLIC_URL")
                 .map(|u| vec![format!("{}/mcp", u.trim_end_matches('/'))])
                 .unwrap_or_default();
@@ -3686,7 +3686,7 @@ fn background_parallel() -> Result<usize> {
 }
 
 /// How long the start's warm-up may hold `/ready` at 503: `MEMSTORE_READY_TIMEOUT_SECS`, default 300 (the
-/// ledger alone took two minutes cold on staging).
+/// ledger alone took two minutes cold on one deployment).
 fn ready_timeout() -> Duration {
     Duration::from_secs(
         std::env::var("MEMSTORE_READY_TIMEOUT_SECS")
@@ -3770,7 +3770,7 @@ async fn warm_needed(st: &State) -> Result<()> {
         }
         sync_closures(st).await?;
     }
-    // The served scope, where it is this cell's (on the ampup cell `serve org`'s is the default cell's).
+    // The served scope, where it is this cell's (on an org's own cell `serve org`'s is the default cell's).
     if memstore_core::cell::holds(&st.scope) {
         store
             .pin(&st.scope, crate::MAIN)
@@ -3880,7 +3880,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
 /// How often a server touches the scopes it serves so that a read never finds them cold (`MEMSTORE_KEEP_WARM_SECS`,
 /// default 20, 0 never). A scope's table plan and visibility state are kept for `MEMSTORE_MAX_STALENESS_MS` and
 /// refreshed behind a read, but past `MEMSTORE_HARD_STALENESS_MS` (60 s) a read waits for them: on a busy org that
-/// is a catalog walk and the unindexed files read from object storage, 30 s on ampup's. A scope read now and then
+/// is a catalog walk and the unindexed files read from object storage, 30 s on one production deployment. A scope read now and then
 /// went past 60 s between reads, so its next reader paid for it; touched every 20 s it never does. The scopes
 /// touched are the served one, those the start's warm-up loaded (so a new server, ready when it has warmed, is as
 /// warm for its first caller as the old one was for its last) and those a request has selected since, a few at a time.
@@ -9328,7 +9328,7 @@ fn uncited_passages(
         {
             continue;
         }
-        // A whole thread or call kept as JSON reads as its lines (`[0] Jordan Hale: …`).
+        // A whole thread or call kept as JSON reads as its lines (`[0] Dana Reyes: …`).
         let text = kind
             .and_then(|k| crate::episode_types::by_name(k).ok())
             .filter(|_| p.passage.text.trim_start().starts_with('{'))
@@ -9587,7 +9587,7 @@ async fn facts(
     };
     let session: &Session = &reads;
     let now = session.now();
-    // The scope's admins may have asked for the ranking from before #273 (`Settings::classic_ranking`).
+    // The scope's admins may have asked for the earlier ranking (`Settings::classic_ranking`).
     let classic = store
         .directory()
         .await
@@ -11715,8 +11715,8 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
 
 /// Whether advice is routed for session `l`: not for one a program runs (its harness named `:sdk`,
 /// [`crate::sessions::automated`]: `claude -p`, an SDK run, a review bot, an eval's generator), unless its scope's
-/// `advice_automated` setting asks. Advice is learned from people's sessions only (#490), so a program's own kind of
-/// task never has a note: on ampup, Nov 3-5 2026, 1,561 lookups by review bots, summarizers, autocode and evals were
+/// `advice_automated` setting asks. Advice is learned from people's sessions only, so a program's own kind of
+/// task never has a note: on one production deployment over three days, 1,561 lookups by automated programs were
 /// served 6, each costing the decisions model's calls and 1 to 12 s.
 async fn routes_for(store: &Store, scope: &Scope, l: &crate::qa_log::Logged) -> bool {
     if !crate::sessions::automated(l) {

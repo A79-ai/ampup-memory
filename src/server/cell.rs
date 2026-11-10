@@ -4,8 +4,8 @@
 //! cell's servers forward a request that selects another cell's org to that cell.
 //!
 //! - `MEMSTORE_CELL`: this server's cell (default `default`).
-//! - `MEMSTORE_CELL_MAP`: JSON, org to cell (`{"ampup": "ampup"}`); an org not named is the default cell's.
-//! - `MEMSTORE_CELL_URLS`: JSON, cell to the URL the default cell forwards to (`{"ampup": "http://memstore-ampup"}`).
+//! - `MEMSTORE_CELL_MAP`: JSON, org to cell (`{"acme": "acme"}`); an org not named is the default cell's.
+//! - `MEMSTORE_CELL_URLS`: JSON, cell to the URL the default cell forwards to (`{"acme": "http://memstore-acme"}`).
 //!
 //! A user's own scope's background work and the catalog-wide work (the ledger's compaction) are the default
 //! cell's. Only the default cell forwards, so a request never goes round in a loop. Another cell's org is never

@@ -1,6 +1,6 @@
 {
   "name": "memstore",
-  "owner": { "name": "A79" },
+  "owner": { "name": "AmpUp" },
   "plugins": [
     {
       "name": "memstore",

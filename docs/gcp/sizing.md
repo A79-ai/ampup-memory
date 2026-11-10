@@ -7,6 +7,7 @@ preflight gcp` checks the quota of the **team** size unless told otherwise.
 | | Trial | Team (default) | Org |
 |---|---|---|---|
 | Who it's for | one person trying memstore for 30 days | a team, always on | several teams, scheduled ingest from your sources |
+| Module | `deploy/gcp/trial` | `deploy/gcp/terraform` | `deploy/gcp/terraform` with a bigger engine |
 | Engine | Cloud Run, 1 vCPU / 2 GiB, scales to zero | Cloud Run, 2 vCPU / 4 GiB, one instance always on | Cloud Run, 4 vCPU / 8 GiB, one instance always on |
 | Load job (first index of a corpus) | none | Cloud Run job, 4 vCPU / 8 GiB, runs on demand | the same |
 | Ingest job (scheduled) | none | Cloud Run job, 1 vCPU / 1 GiB, on the schedule you set | the same |

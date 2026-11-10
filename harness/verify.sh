@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# M7.0 verification: runs every harness check and writes reports/m7.0.json.
+# Storage and search verification on the local Docker stack (harness/docker-compose.yml), on synthetic corpora from
+# `memstore gen`: runs every check and writes reports/m7.0.json.
 # Exit code is 0 only when every check passes. Run from the repo root.
 set -uo pipefail
 # Many concurrent writers each hold HTTP connection pools; the default 1024 open files is
 # not enough (the concurrent-commits check hits EMFILE on stock Ubuntu).
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 B=./target/release/memstore
-C=claude_corpora
+C=corpora
 mkdir -p reports "$C"
 cargo build --release -q || exit 1
 results=()
@@ -68,7 +69,7 @@ search_after_delete() {
   $B index org && ! $B search org anyone p000042 role | grep -q "p000042 role"
 }
 # Lexical search through the Lance index (plus unindexed tail): recall@10 >= 0.95 on the
-# single-hop, as-of and freshness gold questions, p95 under NFR-1's 200 ms.
+# single-hop, as-of and freshness gold questions, p95 under 200 ms.
 search_on_stack() {
   source harness/env.sh
   export MEMSTORE_INDEX_URI="$PWD/$C/index-verify"

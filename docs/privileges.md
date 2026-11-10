@@ -43,26 +43,73 @@ else's.
 
 The vendor's role can read the memory bucket's metadata (`storage.buckets.get`) and the dataset
 (`bigquery.datasets.get`), and can't create, change or delete either. So with these templates the customer's
-module creates them, and the vendor's tooling **adopts** them by name:
+module creates them, and the install **adopts** them by name:
 
 | Variant | Bucket | BigQuery dataset | Who creates them |
 |---|---|---|---|
 | `deploy/iam/gcp/byoc`, `byovpc` | `var.bucket` | `<name>_api` (`memstore_api` by default), only with `cloud_run = true` | the customer, applying the template |
 | `deploy/gcp/terraform` with `existing_bucket`, `existing_dataset` | adopted (`data` sources) | adopted | nobody: the module checks and uses them |
+| the same, with the template's accounts too (`existing_engine_sa`, `existing_ingest_sa`) | adopted | adopted | nobody, and the whole install runs on the vendor role: see [Installing as the vendor role alone](#installing-as-the-vendor-role-alone) |
+| `deploy/gcp/terraform` without them (`bucket`) | created | created | whoever runs it (a project owner, not the vendor role) |
 
-The template's outputs are those inputs, ready to pass:
+The template's `terraform_vars` output is those inputs, ready to pass:
 
 ```sh
 terraform -chdir=deploy/iam/gcp/byoc output -raw terraform_vars
+#   -var project=acme-memstore -var region=us-central1 -var name=memstore -var existing_bucket=acme-memstore-memory
+#   -var existing_dataset=memstore_api -var existing_engine_sa=memstore-engine@acme-memstore.iam.gserviceaccount.com
+#   -var existing_ingest_sa=memstore-ingest@acme-memstore.iam.gserviceaccount.com
 terraform -chdir=deploy/gcp/terraform apply -var image=<engine image> $(terraform -chdir=deploy/iam/gcp/byoc output -raw terraform_vars)
 ```
 
+(Without `cloud_run = true` the template makes no dataset and its outputs are the bucket alone. Its `init_flags`
+output carries the same inputs as flags for the hosted service's onboarding wizard, which is not part of this
+repo.)
+
+Routines the hosted onboarding wizard creates carry its marker as their description
+(`Created by memstore init; replaced on each apply.`); in an adopted dataset it replaces only routines carrying
+it, and stops rather than replace a `search`, `episode` or `_whoami` without it. `deploy/gcp/terraform` manages
+only the routines in its own state. The BigQuery connection is created by the install and named after `name`.
+
+Adopting checks and never changes. The bucket must exist, be readable as whoever runs the module, and have uniform
+bucket-level access with public access prevented; the dataset must exist, be readable, and be in `var.region` (the
+remote functions call the connection there). Otherwise `deploy/gcp/terraform` refuses at plan (its `data` sources
+fail to read, or their postconditions fail with the command that fixes it, for the resource's owner to run:
+`gcloud storage buckets update …` when public, `bq mk --dataset …` when in another region). An account that can't
+read them needs a read grant (`roles/storage.bucketViewer` on the bucket, `roles/bigquery.metadataViewer` on the
+dataset). With the template's accounts the module makes no grant on the bucket; the
+engine's object access there is the template's `<name>_engine_objects` grant. Re-running it changes nothing once
+applied.
+
+The module names its resources after `name` (default `memstore`): `<name>-engine`, `<name>-load`,
+`<name>-ingest`, the connection `<name>`, the names the template's Cloud Run grants are made on, so pass the
+template's `name` (its `terraform_vars` does).
 
 ## Installing as the vendor role alone
 
+With the template applied with `cloud_run = true`, `deploy/gcp/terraform` with `existing_engine_sa` and
+`existing_ingest_sa` (in the template's `terraform_vars`) runs on `<name>-vendor@` and needs no project owner. The
+template has already done what needs one, so the module doesn't redo it:
+
 | | Without the template's accounts | With them (vendor role alone) |
 |---|---|---|
+| APIs | enabled (`google_project_service`) | none enabled (the template's) |
+| Engine (and ingest) account | created | the template's `<name>-engine@` (and `<name>-ingest@`), read, never created |
+| Project grants to the engine | made (`roles/biglake.editor`, `roles/bigquery.jobUser`, `roles/aiplatform.user`) | none made: the template's `<name>_engine_catalog`, `<name>_model_predict`, `<name>_bq_connection_use` and `roles/bigquery.jobUser` |
+| Grants on the engine service, the jobs, and to the connection's account | made | the template's second apply (`cloud_run_deployed = true`, `bigquery_connection_service_account`), once the vendor has deployed; the module's `template_grants` check reads the service's policy (`run.services.getIamPolicy`) and warns until they are there, and its `template_next` output is the two `-var`s |
+| The org (`memstore org create … --direct`, run after the apply) | created by whoever installs | **the customer's**: it writes the memory catalog, which the vendor role can't read or write by design. The project's owner runs it as themselves |
 
+The module runs scheduled ingest, so the template is applied with `scheduled_ingest = true` (the default; the
+module refuses `existing_engine_sa` without `existing_ingest_sa`). In order:
+
+1. The customer applies the template, then gives the vendor `vendor_service_account` and `terraform_vars`.
+2. The vendor runs `terraform apply` in `deploy/gcp/terraform` as `<name>-vendor@`. It creates the catalog, the
+   service, the jobs, the connection, the routines, the inbox, the scheduler and `_bin/ingest.sh`; the
+   `template_grants` check warns that the engine refuses callers until step 3.
+3. The customer applies the template again with `after_vendor_deploys` added (`-var cloud_run_deployed=true
+   -var bigquery_connection_service_account=<the connection's account>`; the module's `template_next` output has
+   it).
+4. The customer creates the org (`memstore org create <org> --admin <you> --direct`), as themselves.
 
 ## Revoking access
 
@@ -136,6 +183,8 @@ With `cloud_run = true` it also holds:
 | `bigquery.connections.delegate` | project | Required to create a remote function on the connection | Remote functions can't be created |
 | `bigquery.jobs.create` | project | Run the DDL that creates the routines and the inbox (`deploy/gcp/sql`) | SQL surface can't be (re)created |
 | `biglake.catalogs.create`, `.get` | project | The BigLake Iceberg catalog over the memory bucket. No catalog update or delete | No catalog: the engine can't start on a new install |
+| `serviceusage.services.list` | project | Read which APIs are enabled, so the hosted onboarding wizard (not part of this repo) checks the template enabled them rather than enabling any (no `serviceusage.services.enable`). `deploy/gcp/terraform` doesn't read it | the hosted wizard stops at its first row |
+| `resourcemanager.projects.getIamPolicy` | project | Read the project's IAM policy, so the hosted onboarding wizard (not part of this repo) checks the template's grants to the engine and the connection's account rather than making them. Read-only: the vendor still can't change a policy | the hosted wizard stops at the service account |
 
 **`<name>_vendor_cluster`** (GKE), project, condition:
 `resource.type == "container.googleapis.com/Cluster" && resource.name.extract("/clusters/{c}") == "<name>"`.
@@ -154,6 +203,7 @@ the project. That is one reason the project must be memstore's own. (The earlier
 |---|---|---|
 | `run.services.create`, `.delete`, `.get`, `.update` | The engine service | No installs or upgrades on Cloud Run |
 | `run.jobs.create`, `.delete`, `.get`, `.update` | The load and ingest jobs. No `run`, `runWithOverrides` or `setIamPolicy`: the vendor can't execute a job or open a service to callers | Jobs can't be changed |
+| `run.services.getIamPolicy` | Read the engine service's policy: it must not be public, and the template's grants on it must be there (`deploy/gcp/terraform`'s `template_grants` check, and the hosted onboarding wizard). Read-only | the `template_grants` check can't confirm the grants (the hosted wizard stops at the Cloud Run service) |
 
 **`<name>_vendor_secrets`**, project, condition: the resource is a secret or a secret version, and its name starts
 with `projects/<project number>/secrets/<secret_prefix>`.
@@ -231,6 +281,8 @@ admin gives the engine's account the **Groups Reader** admin role. Without it, c
 rights, never more).
 
 ### Ingest `<name>-ingest@` (Cloud Run with `scheduled_ingest`, the default)
+
+Set `scheduled_ingest = false` (for an install that runs no scheduled ingest; `deploy/gcp/terraform` always runs it) and none of this exists.
 
 | Permissions | Scope | Why | If revoked |
 |---|---|---|---|
@@ -378,9 +430,9 @@ can't assume it even if an association names it.
 |---|---|---|---|---|
 | `s3:ListBucket` | the memory bucket | none | List table and index files | The engine can't read memory |
 | `s3:AbortMultipartUpload`, `DeleteObject`, `GetObject`, `PutObject` | the memory bucket's objects | none | Iceberg data and metadata, episode bodies, the Lance index | Same |
-| `glue:CreateDatabase`, `DeleteDatabase`, `GetDatabase`, `GetDatabases`, `UpdateDatabase`, `CreateTable`, `DeleteTable`, `GetTable`, `GetTables`, `UpdateTable` | the account's catalog, `database/<glue_database_prefix>*`, `table/<glue_database_prefix>*/*` | none | The Iceberg catalog on Glue (PLAN_AWS.md, A0); `UpdateTable` is the commit | No commits |
+| `glue:CreateDatabase`, `DeleteDatabase`, `GetDatabase`, `GetDatabases`, `UpdateDatabase`, `CreateTable`, `DeleteTable`, `GetTable`, `GetTables`, `UpdateTable` | the account's catalog, `database/<glue_database_prefix>*`, `table/<glue_database_prefix>*/*` | none | The Iceberg catalog on Glue (planned AWS adapter); `UpdateTable` is the commit | No commits |
 | `secretsmanager:DescribeSecret`, `GetSecretValue` | `secret:<secret_prefix>*` | none | The deployment credential and model API keys | Engine can't start with them |
-| `bedrock:InvokeModel`, `InvokeModelWithResponseStream` | `bedrock_model_arns` (none by default) | none | Extraction and answers on Bedrock with the role's own credentials (PLAN_AWS.md, A3) | No Bedrock calls |
+| `bedrock:InvokeModel`, `InvokeModelWithResponseStream` | `bedrock_model_arns` (none by default) | none | Extraction and answers on Bedrock with the role's own credentials (planned AWS adapter) | No Bedrock calls |
 | `kms:Decrypt`, `GenerateDataKey` (only with `kms_key_arn`) | that key | `kms:ViaService = s3.<region>.amazonaws.com` | SSE-KMS on the bucket | The engine can't read or write memory |
 
 The bucket's policy also denies every S3 action over plain HTTP (`Deny`, `s3:*`, `aws:SecureTransport = false`).
@@ -439,9 +491,14 @@ account, driven by the vendor role, is what will show any permission that is mis
 - **Disabling a GCP service account** to cut off access tokens already minted: expected, not confirmed or timed here.
 - **AWS Pod Identity trust** with session-tag conditions on `sts:TagSession`; **EKS tag-on-create** for node
   groups and add-ons may also want `eks:TagResource` on those resources.
-- **The AWS engine adapter isn't built** (PLAN_AWS.md A0–A1). The engine role is what that plan needs; its Glue
+- **The AWS engine adapter isn't built.** The engine role is what that adapter will need; its Glue
   namespaces must use `glue_database_prefix`, and today's Bedrock path authenticates with an API key
   (`AWS_BEARER_TOKEN_BEDROCK`), not the role. The agent can't yet authenticate to ECR (`gcp-metadata`,
   `anonymous` and `none` only).
-- **Not covered:** a load balancer in front of the engine (GCP Ingress, AWS ALB from PLAN_AWS.md A2) and ECS
+- **Not covered:** a load balancer in front of the engine (GCP Ingress, an AWS ALB) and ECS
   instead of EKS.
+- **`deploy/gcp/terraform` as the vendor role** ([above](#installing-as-the-vendor-role-alone))
+  is tested with offline plans (`terraform test`); not yet run in a project. In particular: whether creating a new
+  Cloud Run service reads or sets its IAM policy anyway; whether creating the BigQuery connection needs more than
+  `bigquery.connections.create`. (The engine, started before the template's second apply, refuses
+  callers until its periodic refresh can read its service's policy, then accepts them.)

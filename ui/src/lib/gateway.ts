@@ -2,13 +2,13 @@ import "server-only";
 
 import { door, verifyGoogle } from "./google-token";
 
-// The GKE gateway: this same app, deployed in the dev cluster, where it reaches
+// The gateway: this same app, deployed in the cluster (see Dockerfile), where it reaches
 // every memstore-* namespace through port-forwards as on a laptop. Exposed publicly, so every API call must
 // carry a Google ID token minted for the UI's OAuth client, for an allowed domain; the hosted UI on Vercel
 // forwards the signed-in person's own.
 //
 //   GATEWAY_AUDIENCE      the UI's OAuth client ID; set, this app is the gateway
-//   AUTH_ALLOWED_DOMAINS  who may call it (e.g. example.com,ampup.ai)
+//   AUTH_ALLOWED_DOMAINS  who may call it (e.g. example.com,example.org)
 //
 // And on the hosted UI:
 //   MEMSTORE_GATEWAY_URL  the gateway's public URL: its namespaces are listed next to MEMSTORE_URL's memstore
@@ -46,7 +46,7 @@ export async function gatewayCall(path: string, token: string, body?: unknown): 
       cache: "no-store",
     });
   } catch {
-    return Response.json({ error: "the GKE gateway isn't answering" }, { status: 502 });
+    return Response.json({ error: "the Kubernetes gateway isn't answering" }, { status: 502 });
   }
   const v = await r.json().catch(() => ({ error: `gateway answered ${r.status}` }));
   return Response.json(v, { status: r.status });

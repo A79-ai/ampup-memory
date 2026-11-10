@@ -75,7 +75,7 @@ variable "dedicated_project" {
   default     = false
 }
 variable "scheduled_ingest" {
-  description = "Cloud Run only: scheduled ingest runs (deploy/gcp/terraform). Set false for the hosted onboarding wizard (not part of this repo), which deploys the engine and the load job only: no ingest account, no <name>-ingest grants, no Cloud Scheduler for the vendor."
+  description = "Cloud Run only: scheduled ingest runs (deploy/gcp/terraform). Set false for an install that deploys the engine and the load job only: no ingest account, no <name>-ingest grants, no Cloud Scheduler for the vendor."
   type        = bool
   default     = true
 }

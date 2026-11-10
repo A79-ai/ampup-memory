@@ -7,16 +7,16 @@ import { baseUrl, forget, validNamespace } from "./gke";
 // The memstores this UI reads, called only from route handlers (the browser never talks to memstore, so
 // memstore needs no CORS):
 // - hosted (e.g. on Vercel), as the signed-in person with their own Google ID token (./auth.ts): the memstore
-//   at `MEMSTORE_URL`, and the GKE dev loop's namespaces through the gateway at `MEMSTORE_GATEWAY_URL`
+//   at `MEMSTORE_URL`, and a Kubernetes cluster's namespaces through the gateway at `MEMSTORE_GATEWAY_URL`
 //   (./gateway.ts), either or both;
-// - otherwise the GKE dev loop's, one per `memstore-*` namespace, through port-forwards from where this runs
+// - otherwise a Kubernetes cluster's, one per `memstore-*` namespace, through port-forwards from where this runs
 //   (./gke.ts): a laptop, or the gateway itself.
 const HOSTED = process.env.MEMSTORE_URL?.replace(/\/$/, "");
 
 /** How this UI reaches memstore, as the page needs to know it. */
 export function mode(): { hosted: boolean; label: string } {
   if (HOSTED) return { hosted: true, label: process.env.MEMSTORE_LABEL ?? new URL(HOSTED).host };
-  return { hosted: viaGateway(), label: "GKE" };
+  return { hosted: viaGateway(), label: "Kubernetes" };
 }
 
 /** The namespace value that names `MEMSTORE_URL`'s memstore, beside the gateway's memstore-* ones. */

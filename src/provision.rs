@@ -1,4 +1,7 @@
-//! Applying the wizard's plan in the customer's own cloud, for `memstore init`.
+//! Applying a deployment plan in the customer's own cloud (`init` below: the apply step of a managed onboarding,
+//! whose wizard is the hosted control plane's and whose CLI command, `memstore init`, is built only with the
+//! `control-plane` feature; self-hosters use `deploy/gcp/terraform`, which this mirrors). [`Cmd`], [`Runner`] and
+//! [`Shell`] are also what `memstore preflight` runs its read-only checks through.
 //!
 //! Each row of the plan is a resource: check whether it exists, adopt it once
 //! it is shown compatible (or fix what isn't), else create it. Everything goes through `gcloud` and `bq` as the
@@ -144,7 +147,7 @@ pub struct Failed {
     pub fix: String,
 }
 
-/// The GCP rows, in the wizard's order (`targets.ts`, gcp), before `Org` and `Deployment`.
+/// The GCP rows, in the plan's order, before `Org` and `Deployment`.
 pub const GCP_ROWS: [&str; 7] = [
     "Bucket",
     "BigLake catalog",
@@ -155,7 +158,7 @@ pub const GCP_ROWS: [&str; 7] = [
     "BigQuery functions",
 ];
 
-/// The rows of the targets `init` can't apply yet (`targets.ts`), before the enrollment.
+/// The rows of the targets `init` can't apply yet, before the enrollment.
 pub fn rows_not_yet(target: &str) -> Option<&'static [&'static str]> {
     Some(match target {
         "gke" => &["Namespace", "Deployment", "Bucket", "Org"],

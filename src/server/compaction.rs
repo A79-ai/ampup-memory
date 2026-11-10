@@ -3,7 +3,7 @@
 //!
 //! Every commit appends a data file and a manifest to each table it writes, and a cold read reads them all: the
 //! ledger at each server's start (thousands of files made a start take minutes), a scope's summaries at every brief
-//! read (ampup's grew to 4,800 files, and a cold `list_briefs` took 90 s), a scope's facts and episodes at every
+//! read (one org's grew to 4,800 files, and a cold `list_briefs` took 90 s), a scope's facts and episodes at every
 //! first read of the scope. A compaction ([`crate::Store::compact_in`], as `memstore compact-ledger` does the
 //! ledger) rewrites a table into as few files as it takes (512 MB each) in one compare-and-set swap, writers'
 //! commits landing meanwhile carried over, the rows counted and checksummed as read, carried over and written,
@@ -78,7 +78,7 @@ impl Config {
     }
 
     /// Each scope's summaries': `MEMSTORE_AGGREGATES_COMPACT*`. Fewer files before a compaction than the
-    /// ledger's (a brief read loads them all, and the table is small), and a higher ceiling: ampup's had
+    /// ledger's (a brief read loads them all, and the table is small), and a higher ceiling: one org's had
     /// 4,800 files and 1.2 GB, which one run in the window merges in minutes.
     pub fn aggregates_from_env() -> Result<Self> {
         Self::read(

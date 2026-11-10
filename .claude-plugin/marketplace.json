@@ -1,7 +1,7 @@
 {
   "name": "memstore",
   "description": "Team memory for coding agents",
-  "owner": { "name": "A79" },
+  "owner": { "name": "AmpUp" },
   "plugins": [
     {
       "name": "memstore",

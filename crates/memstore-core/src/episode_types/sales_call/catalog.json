@@ -1,7 +1,7 @@
 {
  "name": "sales_call",
  "version": 1,
- "description": "What a recorded sales call can state: one simple fact per thing said, about the deal, the people, the account, and the commitments and objections it opens. Status is never extracted; aggregation derives it. Learned from the X Roofing & Solar calls (hill-climb round 1, 2026-10-15).",
+ "description": "What a recorded sales call can state: one simple fact per thing said, about the deal, the people, the account, and the commitments and objections it opens. Status is never extracted; aggregation derives it. Tuned on a set of recorded discovery and demo calls.",
  "mode": "strict",
  "types": {
   "deal": {
@@ -132,7 +132,7 @@
     "product_line": {
      "type": "string",
      "card": "many",
-     "description": "a line of business, including the business mix ('mostly insurance claims') and lines they no longer sell"
+     "description": "a line of business, including the business mix ('mostly commercial accounts') and lines they no longer sell"
     },
     "team_count": {
      "type": "number",

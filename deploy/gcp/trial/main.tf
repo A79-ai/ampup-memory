@@ -67,7 +67,7 @@ variable "expires" {
   }
 }
 variable "deployment_credential_secret" {
-  description = "Optional: a secret holding the credential the hosted onboarding wizard (not part of this repo) wrote; the engine then reports its state to the control plane."
+  description = "Optional: a secret holding a deployment credential from the hosted service's onboarding (not part of this repo); the engine then reports its state to that control plane. Leave empty to self-host."
   type        = string
   default     = ""
 }

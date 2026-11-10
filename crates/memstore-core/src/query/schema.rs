@@ -84,10 +84,10 @@ pub struct Extract {
     pub outcomes: Outcomes,
     /// Who writes the episodes, when one person writes them all (a personal memory's notes): the id their facts
     /// are about, and the names the text may call them by. Facts the model files under an id made from one of those
-    /// names (`person:alex` for `"names": ["Alex Valdez"]`) are filed under `id`, so the writer is one subject.
+    /// names (`person:alex` for `"names": ["Alex Moreno"]`) are filed under `id`, so the writer is one subject.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer: Option<Writer>,
-    /// A cap once set on how many subjects not yet in memory one episode may name (#285, taken back in #288):
+    /// A cap once set on how many subjects not yet in memory one episode may name:
     /// read so a schema version that set it still parses, never applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_subjects_per_episode: Option<u32>,
@@ -104,7 +104,7 @@ pub struct Writer {
 
 impl Writer {
     /// `id` when `other` is an id of the writer's type made from one of their names: a name's words joined with
-    /// `_`, or its first word (`person:alex`, `person:alex_vance`), in any case. None for any other id, and for
+    /// `_`, or its first word (`person:alex`, `person:alex_moreno`), in any case. None for any other id, and for
     /// the writer's own.
     pub fn of(&self, other: &str) -> Option<&str> {
         let (ty, _) = self.id.split_once(':')?;
@@ -168,14 +168,14 @@ mod outcomes_tests {
     fn a_flag_or_source_prefixes() {
         let parse = |j: &str| serde_json::from_str::<Outcomes>(j).unwrap();
         assert!(parse("true").asked_for("ampup:meeting:1"));
-        assert!(!parse("false").asked_for("slack:ampup:thread:C1:2"));
+        assert!(!parse("false").asked_for("slack:acme:thread:C1:2"));
         let threads = parse(r#"["slack:"]"#);
-        assert!(threads.asked_for("slack:ampup:thread:C1:2"));
+        assert!(threads.asked_for("slack:acme:thread:C1:2"));
         assert!(!threads.asked_for("ampup:meeting:1"));
         assert!(!threads.is_off() && parse("[]").is_off() && Outcomes::default().is_off());
     }
 
-    /// A schema version that set the cap #288 took back still parses (staging held one).
+    /// A schema version that set the since-dropped subject cap still parses.
     #[test]
     fn a_schema_that_set_the_old_subject_cap_still_parses() {
         let e: super::Extract =

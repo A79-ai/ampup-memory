@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# M7 (portable core) verification: runs every M7 check on the harness stack and writes
-# reports/m7.json. Exit code is 0 only when every check passes. Meant for the GCP VM
-# (harness/vm.sh run 'harness/verify-m7.sh'); sizes are env-tunable for a laptop.
+# Portable-core verification: runs every portable-core check (`memstore check`, src/harness/checks.rs) on synthetic
+# `memstore gen` corpora against the local Docker stack (harness/docker-compose.yml) and writes
+# reports/m7.json. Exit code is 0 only when every check passes. The default sizes (M7_EPISODES, a million
+# episodes) want a large Linux machine (16 vCPU); they are env-tunable for a laptop.
 set -uo pipefail
 # Many concurrent writers each hold HTTP connection pools; the default 1024 open files is
 # not enough (the concurrent-commits check hits EMFILE on stock Ubuntu).
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 B=./target/release/memstore
-C=claude_corpora
+C=corpora
 N=${M7_EPISODES:-1000000}
 mkdir -p reports "$C"
 cargo build --release -q || exit 1
@@ -29,7 +30,7 @@ stack_reset() {
   done
   return 1
 }
-# Peak RSS via GNU time where available (the VM); plain run elsewhere.
+# Peak RSS via GNU time where available (Linux); plain run elsewhere.
 with_rss() {
   if /usr/bin/time -f "%M" true >/dev/null 2>&1; then /usr/bin/time -f "max_rss_kb=%M" "$@"; else "$@"; fi
 }
@@ -37,7 +38,7 @@ with_rss() {
 # Eval at scale: the gold questions of an N-episode corpus, every category, as their
 # principals, after loading org plus every scope a question is asked in. Pass: every key
 # answer right (incl. the owner control on permission questions), search recall@10 >= 0.95,
-# warm p95 under NFR-1 (200 ms) for search and lookups.
+# warm p95 under 200 ms for search and lookups.
 eval_corpus() { # episodes, label
   local n=$1 dir="$C/c$1"
   [ -f "$dir/manifest.json" ] || $B gen 42 "$n" "$dir" >/dev/null || return 1
@@ -59,19 +60,19 @@ wrong = {c: n - ok for c, (ok, n) in j["by_category"].items() if ok != n}
 hit, n = j["search_recall_at_10"]
 assert not wrong, f"wrong answers: {wrong} {j['failures'][:5]}"
 assert hit >= 0.95 * n, f"search recall {hit}/{n}"
-assert j["search_p95_ms"] < 200 and j["p95_ms"] < 200, "p95 over NFR-1"
+assert j["search_p95_ms"] < 200 and j["p95_ms"] < 200, "p95 over 200 ms"
 PY
 }
 scopes_of() { python3 -c "import json;print(' '.join(sorted({json.loads(l)['scope'] for l in open('$1/questions.jsonl')}|{'org'})))"; }
 
 eval_at_scale() { eval_corpus "$N"; }
 
-# Source permission fidelity (D-6), on the corpus eval-at-scale just loaded: for sampled
+# Source permission fidelity, on the corpus eval-at-scale just loaded: for sampled
 # facts (half with restricted sources) and their principals, visible exactly when ground
 # truth says every source episode is visible to them.
 source_acl() { $B check source-acl "$C/c$N" "${M7_ACL_SAMPLE:-2000}" 42; }
 
-# Rebuild time (NFR-10): rebuild every derived index of the loaded corpus from the facts
+# Rebuild time: rebuild every derived index of the loaded corpus from the facts
 # tables into an empty location. Pass: projects to under 24 hours.
 rebuild_time() {
   export MEMSTORE_INDEX_URI="$PWD/$C/index-m7-rebuild"; rm -rf "$MEMSTORE_INDEX_URI"
@@ -82,7 +83,7 @@ rebuild_time() {
   [ "$secs" -lt 86400 ]
 }
 
-# NFR-1/NFR-2 at the spec's 10M current facts: the same eval on a larger corpus.
+# The same eval on a larger corpus (about 10M current facts).
 eval_at_10m() { eval_corpus "${M7_10M_EPISODES:-1400000}"; }
 
 concurrent() { $B check concurrent team:m7conc "${M7_WRITERS:-50}" "${M7_COMMITS:-4}"; }

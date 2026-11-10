@@ -55,6 +55,6 @@ variable "cloud_run_deployed" {
   type        = bool
 }
 variable "scheduled_ingest" {
-  description = "Cloud Run only: the scheduled-ingest job runs (<name>-ingest, as <name>-ingest@). deploy/gcp/terraform runs it; the hosted onboarding wizard (not part of this repo) deploys only the engine and the load job."
+  description = "Cloud Run only: the scheduled-ingest job runs (<name>-ingest, as <name>-ingest@). deploy/gcp/terraform runs it; false for an install that deploys only the engine and the load job."
   type        = bool
 }

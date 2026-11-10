@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the engine image (on a linux/amd64 host with Docker, e.g. the bench VM) with the embedding
+# Build the engine image (on a linux/amd64 host with Docker) with the embedding
 # model baked in, and prove the model loads with no network as the image's non-root user.
 #   deploy/spcs/build.sh [image tag]   (default memstore:local)
 set -euo pipefail

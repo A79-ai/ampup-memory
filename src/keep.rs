@@ -627,8 +627,8 @@ const BEARING: usize = 8;
 /// ones that bear on `task`, newest first, at most [`BEARING`] of each: the ones a decisions model finds the agent
 /// should know or honour doing it (one request for all of them), or, with no decisions model or when it fails, the
 /// ones that share a word with the task. Handed whole, the newest twenty were mostly about other work: replaying 8
-/// real Claude Code sessions on the ampup org, each began with the same 13, from competitor positioning to a blog's
-/// tone, whatever the task was.
+/// real Claude Code sessions from one team, each began with the same 13, on topics far from the task, whatever the
+/// task was.
 pub async fn bearing_on(
     task: &str,
     (mine, team): (Vec<String>, Vec<String>),

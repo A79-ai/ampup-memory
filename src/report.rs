@@ -1,6 +1,6 @@
-//! Errors to Sentry, for A79's own deployments only. Nothing is sent unless `SENTRY_DSN` is set, which is never
-//! compiled in (a customer's memstore has none), and `SENTRY_ENVIRONMENT` isn't `local`; the alerts match `staging`
-//! and `prod` exactly. Only the server and the deployment agent turn it on.
+//! Errors to Sentry, for an operator who wants them in their own Sentry project. Nothing is sent unless
+//! `SENTRY_DSN` is set, which is never compiled in (a default install has none), and `SENTRY_ENVIRONMENT` isn't
+//! `local`; the alerts match `staging` and `prod` exactly. Only the server and the deployment agent turn it on.
 
 /// Starts Sentry when the environment asks for it; reporting stops when the guard drops (flushing what's queued).
 pub fn init() -> Option<sentry::ClientInitGuard> {

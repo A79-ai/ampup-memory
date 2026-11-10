@@ -3,6 +3,12 @@ members = ["crates/memstore-core", "crates/memstore-client"]
 # `cargo test`, `cargo clippy` and `cargo build` cover every crate.
 default-members = [".", "crates/memstore-core", "crates/memstore-client"]
 
+# Shared by every crate (`license.workspace = true` and so on).
+[workspace.package]
+license = "Apache-2.0"
+repository = "https://github.com/A79-ai/ampup-memory"
+homepage = "https://github.com/A79-ai/ampup-memory"
+
 [workspace.dependencies]
 aes-gcm = "0.10"
 base64 = "0.22"
@@ -75,7 +81,11 @@ tempfile = "3.27.0"
 name = "memstore"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
+description = "AmpUp Memory: a memory store and server for AI agents and the teams that run them"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+# Released as binaries (GitHub Releases), not to crates.io: the crates depend on each other by path alone.
 publish = false
 
 # No doctests (the doc code blocks are text and json), and the binary has no unit tests of its own: without
@@ -89,6 +99,10 @@ path = "src/main.rs"
 test = false
 
 [features]
+default = []
+# `memstore cloud` and `memstore init`, the CLI of the hosted control plane (src/cloud, src/onboard.rs). A build
+# without them is the self-hosted engine; a checkout without those files builds only without them.
+control-plane = []
 # Dev builds: link the dependencies from one dylib (crates/memstore-deps). Release builds stay static.
 dylib = ["dep:memstore-deps"]
 

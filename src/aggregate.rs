@@ -1128,7 +1128,7 @@ async fn summarise_scope(
 }
 
 /// Runs a pass writes in one commit, at most: each commit is a data file and a manifest of the aggregates
-/// table, which every read of it plans and loads (a commit per run had grown ampup's to 4,800 files, and a cold
+/// table, which every read of it plans and loads (a commit per run had grown one org's to 4,800 files, and a cold
 /// `list_briefs` to 90 s). A pass that fails partway loses its unwritten runs, which the next pass does again.
 const RUNS_PER_COMMIT: usize = 50;
 

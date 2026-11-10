@@ -79,7 +79,7 @@ pub struct Rank {
     /// episodes (and the other items of its list, the same entity and predicate) as [`Hit::group`], and a
     /// group is one of the `k` hits. 0 doesn't group. Passages ignore it.
     pub group: usize,
-    /// Rank facts as before #273, for a scope whose admins asked (`Settings::classic_ranking`): one keyword
+    /// Rank facts as before the current ranking, for a scope whose admins asked (`Settings::classic_ranking`): one keyword
     /// ranking (BM25 over a fact's subject, predicate and value alike, any of the terms) and the nearest ones,
     /// fused by reciprocal rank, each scaled by recency as of `as_of`; a pool of `FETCH_MULTIPLE` rows per hit
     /// asked for; no keyword rescoring of vector-only candidates, no time window, no near-duplicate folding and
@@ -121,7 +121,7 @@ pub fn recency_bias(at: i64, as_of: Option<i64>) -> f32 {
 /// Parts with at least this many rows get a vector index; smaller ones are scanned.
 pub const VEC_INDEX_ROWS: usize = 20_000;
 /// The vector index a part gets: IVF_SQ, about sqrt(rows) partitions, each vector held as one byte a
-/// dimension. It replaced IVF_FLAT (four bytes a dimension), whose index of staging's ampup facts (868k rows,
+/// dimension. It replaced IVF_FLAT (four bytes a dimension), whose index of a production deployment's facts (868k rows,
 /// 5.3 GB) outgrew the index cache, so each search read it again from object storage: 7–28 s.
 pub fn vec_index(rows: usize) -> lance::index::vector::VectorIndexParams {
     lance::index::vector::VectorIndexParams::with_ivf_sq_params(
@@ -132,7 +132,7 @@ pub fn vec_index(rows: usize) -> lance::index::vector::VectorIndexParams {
 }
 /// What Lance names the index [`vec_index`] builds; a part whose vector index is another kind is rebuilt.
 pub const VEC_INDEX_KIND: &str = "IVF_SQ";
-/// IVF partitions a vector search probes (`MEMSTORE_INDEX_NPROBES`): all of them. Measured on a copy of ampup's
+/// IVF partitions a vector search probes (`MEMSTORE_INDEX_NPROBES`): all of them. Measured on a copy of a production
 /// 868k facts with 38 real asks and 200 facts as queries: 40 ms, and 0.97 of the exact top 15 (0.99 of the top
 /// 300); probing 320 of 931 partitions took 15 ms but kept 0.935 of an ask's top 15.
 const NPROBES: usize = 1 << 20;
@@ -898,7 +898,7 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
 /// Load a part's keyword postings into the index cache, as one read of every file at once
 /// (`MEMSTORE_INDEX_PREWARM=0` leaves them to the searches). A keyword search loads the postings it needs a
 /// term, field and file at a time, so on a part an update or merge just rewrote a long query waited for one
-/// object-storage round trip after another (ampup's facts: 10 to 30 s); loaded here, while reads still use the
+/// object-storage round trip after another (a production deployment's facts: 10 to 30 s); loaded here, while reads still use the
 /// index they have, it takes 20 to 40 ms. Parts already loaded return at once. Best effort: what doesn't load is
 /// loaded by the searches that need it.
 async fn warm_keywords(ds: &Dataset) {
@@ -988,7 +988,7 @@ fn drop_open(drop: impl Fn(&str) -> bool) {
 /// One at a time per index: one that waited for its turn takes what the one before it opened, if that one
 /// finished after it asked, rather than open the same version again. Opening a new version loads its keyword
 /// postings first ([`warm_keywords`]), and readers past the hard staleness limit each ran a check of their
-/// own: on ampup on Nov 3, with agent sessions searching it ~20 times a minute, 70 such loads overlapped,
+/// own: on a production deployment one day, with agent sessions searching it ~20 times a minute, 70 such loads overlapped,
 /// took a median 68 s and up to 20 minutes, and every search of the org waited on one until its caller gave
 /// up.
 async fn recheck(
@@ -1071,8 +1071,8 @@ pub fn in_list(keys: &[String]) -> String {
 /// The one Lance session every index dataset in this process opens with, so its index and metadata caches
 /// are bounded once: `MEMSTORE_INDEX_CACHE_BYTES` (default 1 GiB) and `MEMSTORE_INDEX_METADATA_BYTES`
 /// (default 256 MiB). Opened on its own, each dataset got a session of its own, of up to 6 GiB and 1 GiB:
-/// with every scope's index held open, a server's memory had no bound, and staging's 8 GiB pod was
-/// OOM-killed once ampup's indexes grew. The index cache keeps half its room for what was just read
+/// with every scope's index held open, a server's memory had no bound, and an 8 GiB pod was
+/// OOM-killed once a production deployment's indexes grew. The index cache keeps half its room for what was just read
 /// ([`cache`]).
 pub(crate) fn session() -> Arc<lance::session::Session> {
     SESSION.read().unwrap().clone()
@@ -1105,7 +1105,7 @@ pub fn session_budget() -> (usize, usize) {
 /// gone), by text, read from the index as it was before the clear. A rewrite mostly carries the same texts, and
 /// embedding is the slow part of an update. Only where each text's row is is held (a hash of the text and the
 /// row's id, under 40 bytes a row); each chunk of the update takes the vectors it needs as it is written.
-/// Holding the vectors themselves OOM-killed the 8 GiB server (#313), and capping them at 1 GiB had ampup's
+/// Holding the vectors themselves OOM-killed the 8 GiB server, and capping them at 1 GiB had a production
 /// facts index, 432k rows, embed 285k of them again after each nightly rewrite: 20 minutes of model calls, the
 /// index's turn held throughout.
 pub(crate) struct Reuse {
@@ -1163,7 +1163,7 @@ impl Reuse {
             }
         }
         // In row order, a run of nearby rows a take, several takes at once: a take of rows spread over the part
-        // waits on one object-store read after another (5,000 of ampup's from GCS: 13 s alone, 4 s as 16 at once).
+        // waits on one object-store read after another (5,000 of a production deployment's from GCS: 13 s alone, 4 s as 16 at once).
         let mut takes: Vec<(Dataset, Vec<(u64, String)>)> = vec![];
         for (d, mut rows) in self.parts.iter().zip(wanted) {
             rows.sort_unstable_by_key(|r| r.0);
@@ -1442,7 +1442,7 @@ pub(crate) async fn build_index(
         eprintln!("memstore: rebuilding index {name} of {uri} as {VEC_INDEX_KIND}");
     } else if !mine.is_empty() {
         // Index only the new rows, into a delta beside the existing index. A rebuild trains on every row:
-        // for staging's ampup passages (1.2 GiB of vectors) that OOM-killed the 8 GiB server each update.
+        // for a production deployment's passages (1.2 GiB of vectors) that OOM-killed the 8 GiB server each update.
         // Deltas accumulate, one per update, until `tidy` merges them.
         return retrying(&format!("index {name} of {uri} (new rows)"), || {
             let ds = ds.clone();
@@ -1481,7 +1481,7 @@ pub enum Tidy {
 }
 
 /// Keeps an index part quick to search as updates add to it. Every update appends a few small files and a
-/// delta to each of its indexes, and a search reads all of them (staging's ampup passages: 20 deltas over 247
+/// delta to each of its indexes, and a search reads all of them (a production deployment's passages: 20 deltas over 247
 /// files, 15 s a search). Past `MEMSTORE_INDEX_MAX_FRAGMENTS` files (32) they are compacted into few, and an
 /// index past `MEMSTORE_INDEX_MAX_DELTAS` deltas (4) has its deltas merged. A merge keeps the vector index's
 /// partitions (no training, unlike a rebuild) and compaction runs one task at a time, so neither needs the
@@ -1489,7 +1489,7 @@ pub enum Tidy {
 ///
 /// An update's tidy leaves each index's oldest segment, which the last night's merged everything into, and
 /// the files it covers alone: it merges the newer deltas into one beside it and compacts only files no oldest
-/// segment covers. Merging the oldest segment too rewrote the whole index every few updates (ampup's vector
+/// segment covers. Merging the oldest segment too rewrote the whole index every few updates (a production deployment's vector
 /// index of 405k facts: 1.2 GB, of its passages 1.4 GB, for a dozen new rows), and compaction then took every
 /// file the merged index covered, rows and indexes rewritten again (8 GB of passages). The nightly window's
 /// tidy ([`tidy_night`]) merges every index into one and compacts all its files once there are too many.
@@ -1647,10 +1647,10 @@ pub(crate) const FACT_KEY: &[&str] = &["data_file", "commit_id", "fact_id"];
 pub(crate) const PASSAGE_KEY: &[&str] = &["data_file", "episode_id", "chunk"];
 
 /// Drops every row of `ds` but the first that shares `key` with another: a copy written twice. Two updates
-/// of one index that once ran at once (before #526) both wrote the files new to them, and ampup's facts index
+/// of one index that once ran at once both wrote the files new to them, and a production facts index
 /// held 743k rows for 413k facts, every posting list nearly twice as long and a search's candidates spent on
 /// copies. A passage update also once wrote an episode's passages for each of its rows in a file (an episode
-/// written again is another row), and the nightly rewrite puts every row in one file: ampup's reindex wrote
+/// written again is another row), and the nightly rewrite puts every row in one file: one production reindex wrote
 /// 157k copies a night. Read once, the keys hashed (16 bytes a row), and the copies deleted by row id in
 /// ranges. Returns how many went.
 pub(crate) async fn drop_duplicates(ds: &mut Dataset, key: &[&str]) -> Result<usize> {
@@ -1733,7 +1733,7 @@ pub(crate) async fn drop_duplicates(ds: &mut Dataset, key: &[&str]) -> Result<us
 
 /// Deletes the versions of an index part that stopped being current more than
 /// `MEMSTORE_INDEX_KEEP_VERSIONS_SECS` ago (an hour), and the files only they used: every update leaves one
-/// behind, with the index files a compaction or merge replaced (staging's ampup facts index: 942 versions, 94
+/// behind, with the index files a compaction or merge replaced (a production facts index: 942 versions, 94
 /// GB of index files over 2 GB of rows). A reader is pinned to the version of `part` its index manifest (in
 /// `dir`) names, and reopens as the manifest moves on: every version a record of the last hour names, or the
 /// one before them did, is kept, with every version made since the oldest of them. A snapshot's versions are
@@ -1782,8 +1782,8 @@ pub(crate) async fn drop_old_versions(ds: &Dataset, dir: &str, part: &str) {
 }
 
 /// [`drop_old_versions`] after an update that had nothing to write, at most once an hour per part: an index
-/// no longer updated would otherwise keep what it left behind before old versions were dropped (staging's
-/// ampup facts index: 942 versions, 94 GB), and listing a part's files every round costs as much as an idle
+/// no longer updated would otherwise keep what it left behind before old versions were dropped (a
+/// production facts index: 942 versions, 94 GB), and listing a part's files every round costs as much as an idle
 /// update.
 pub(crate) async fn drop_old_versions_idle(ds: &Dataset, dir: &str, part: &str) {
     static LAST: std::sync::LazyLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
@@ -2639,7 +2639,7 @@ impl PreparedCandidates {
 #[cfg(test)]
 mod candidate_tests;
 
-/// Fact rows read from index parts (see [`rows`]): about 4 KB each with the embedding (ampup's on dev), so at
+/// Fact rows read from index parts (see [`rows`]): about 4 KB each with the embedding (on a production deployment), so at
 /// most a few hundred MB. `MEMSTORE_INDEX_FACT_ROWS` overrides.
 const FACT_ROWS_MAX: usize = 100_000;
 
@@ -2983,7 +2983,7 @@ fn max_terms() -> usize {
 /// (`MEMSTORE_RANK_TERM_ROWS`, default 1.5): its terms' rows, summed over the terms and the fields ([`fewest`]).
 /// On the relevance set (126 judged queries as asked, and the same inside long prompts as the hook trims
 /// them), 2 and 1.5 changed no ranking of a query as asked, and 1.5 raised the trimmed prompts' R@8 from
-/// 0.290 to 0.295 and MRR from 0.361 to 0.376; 1 lowered R@8 to 0.286, and 0.5 to 0.245. On ampup's facts,
+/// 0.290 to 0.295 and MRR from 0.361 to 0.376; 1 lowered R@8 to 0.286, and 0.5 to 0.245. On a production deployment's facts,
 /// 1.5 cut a trimmed prompt's list from 0.55-0.87 s to 0.45-0.6 s on an idle machine.
 fn term_rows_budget() -> f64 {
     f64::from(knob("TERM_ROWS", 1.5).max(0.0))
@@ -2993,13 +2993,13 @@ fn term_rows_budget() -> f64 {
 /// ([`term_rows`]), at most `max`, and past the rarest only while the rows they reach together stay within
 /// `budget` times the rows `ds` holds; None when that is every one of them. A fact search's keyword list
 /// scores every row holding any of its terms (Lance's combined-fields search prunes none), so its time is in
-/// the rows its terms reach, about half a second per index's worth on ampup's facts (441k) on an idle
+/// the rows its terms reach, about half a second per index's worth on a production deployment's facts (441k) on an idle
 /// machine: a session's whole first prompt, which the memstore plugin's hook searched for (95 distinct words
-/// at the median in ampup's qa_log, cut at 256), took 6-10 s a list there, and a burst of agent sessions held
+/// at the median in a production qa_log, cut at 256), took 6-10 s a list there, and a burst of agent sessions held
 /// every core of the pod with them, so that searches of the org waited until their callers gave up. Cut to
-/// its 64 rarest words (#536), such a list reaches a fourteenth of the index at the median (40 ms). Cut to
-/// its first and last characters by the hook instead (#539), a prompt keeps its common words, each in 5-12%
-/// of ampup's facts ("step", "agent", "issue"; "2026" is in every fact's date), and its list reached 1.3
+/// its 64 rarest words, such a list reaches a fourteenth of the index at the median (40 ms). Cut to
+/// its first and last characters by the hook instead, a prompt keeps its common words, each in 5-12%
+/// of a production deployment's facts ("step", "agent", "issue"; "2026" is in every fact's date), and its list reached 1.3
 /// times the index at the median and 2.7 at most: 0.55-1.2 s idle, 1.3-2.6 s on the busy pod. The commonest
 /// words weigh least in BM25 and cost most; the rarest (names, paths, ids) are what a keyword match is for.
 /// When the counts can't be read, the first `max` terms are searched.
@@ -3106,7 +3106,7 @@ async fn term_rows(ds: &Dataset, cols: &[&str], terms: &[String]) -> Result<Vec<
 /// keyword score: BM25F over the fields ([`FTS_FIELDS`]) with any of the terms, the same with all of them
 /// (`MEMSTORE_RANK_AND`), and neighbouring terms as phrases (one word between allowed) in the value or quote
 /// (`MEMSTORE_RANK_PHRASE`). A [`Rank::classic`] search runs the one any-terms query, over the subject, predicate
-/// and value alike, as BM25 over their text together did before #273.
+/// and value alike, as BM25 over their text together did before the current ranking.
 fn keyword_queries(
     terms: &[String],
     classic: bool,
@@ -3274,7 +3274,7 @@ pub async fn search_with(
     filter: Option<&Filter>,
     rank: Rank,
 ) -> Result<Vec<Hit>> {
-    // A classic ranking's pool grows with `k`, as its lists did before #273.
+    // A classic ranking's pool grows with `k`, as its lists did before the current ranking.
     let mut pool = match rank.classic {
         true => k * FETCH_MULTIPLE,
         false => knob("POOL", FACT_POOL as f32) as usize,

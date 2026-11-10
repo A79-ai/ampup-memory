@@ -1,6 +1,6 @@
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 
-// Checks a Google ID token as the GKE gateway accepts it: signed by Google, minted for the UI's OAuth client,
+// Checks a Google ID token as the Kubernetes gateway accepts it: signed by Google, minted for the UI's OAuth client,
 // for a verified email in an allowed domain. No import of server-only, so tests can run it directly.
 
 const GOOGLE_JWKS = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));

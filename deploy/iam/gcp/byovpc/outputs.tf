@@ -10,15 +10,15 @@ output "bucket" {
   value       = module.runtime.bucket
 }
 output "dataset" {
-  description = "The BigQuery dataset (cloud_run = true only), the customer's: adopted the same way (--existing-dataset, existing_dataset)."
+  description = "The BigQuery dataset (cloud_run = true only), the customer's: adopted the same way (deploy/gcp/terraform existing_dataset)."
   value       = module.runtime.dataset
 }
 output "init_flags" {
-  description = "Give this to whoever runs the hosted onboarding wizard (not part of this repo): it adopts this module's bucket and dataset, and with cloud_run = true runs as the vendor role alone (--iam-template): no API enabled, no account created, no grant made; it checks this module's instead."
+  description = "Flags for the hosted service's onboarding wizard (not part of this repo): they adopt this module's bucket and dataset, and with cloud_run = true run as the vendor role alone. Self-hosted installs use terraform_vars."
   value       = "--existing-bucket ${module.runtime.bucket}${module.runtime.dataset == null ? "" : " --existing-dataset ${module.runtime.dataset} --iam-template ${var.name}"}"
 }
 output "terraform_vars" {
-  description = "The same, for deploy/gcp/terraform: -var flags that adopt this module's bucket and dataset, and with cloud_run = true its engine and ingest accounts (vendor role alone)."
+  description = "For deploy/gcp/terraform: -var flags that adopt this module's bucket and dataset, and with cloud_run = true its engine and ingest accounts (vendor role alone)."
   value = join(" ", concat(
     module.runtime.dataset == null ? [] : ["-var project=${var.project}", "-var region=${var.region}", "-var name=${var.name}"],
     ["-var existing_bucket=${module.runtime.bucket}"],

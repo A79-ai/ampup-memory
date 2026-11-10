@@ -3,10 +3,10 @@
 //!
 //! The routed answer ([`crate::advice::get`]) serves the one skill whose task is most like the question: on a code
 //! review, the how-to for a similar change. A reviewer needs something else: what earlier changes to the same files
-//! broke, and which invariants they rest on. On the benchmarks code-review screen (the 65 test pairs
+//! broke, and which invariants they rest on. On our code-review benchmark (the 65 test pairs
 //! whose library held a skill relevant to the bug, 2 runs, the bot's `regress-all` prompt), the routed procedure
 //! raised catches from 14.6% to 18.5%, these checks to 19.2% with 22% fewer concerns, and the checks with the PR's
-//! linked Linear issue to 19.2% (benchmarks PR #122; no difference significant on 65 pairs).
+//! linked Linear issue to 19.2% (no difference significant on 65 pairs).
 //!
 //! How a change's checks are made:
 //! 1. **Candidates.** Each skill the caller may read whose source pull requests (its sources' names,
@@ -28,7 +28,7 @@
 //! reads them all, at most [`READS`] at once, and later answers only the new ones (episode ids name their content,
 //! so a body read once is kept by id, and served only to a caller the session lets see that id).
 //!
-//! The condensing call is nearly all of an answer's time (on staging, 6 to 15 s of a 7 to 16 s answer: Claude Haiku
+//! The condensing call is nearly all of an answer's time (on one deployment, 6 to 15 s of a 7 to 16 s answer: Claude Haiku
 //! 5.5 thinks before it writes, about two thirds of the tokens it returns). A process keeps the last [`KEPT`]
 //! condensing replies by the request that asked for them (the routing model and the whole prompt: the change's
 //! title, number and files, and each skill's slug, sources and text at the version the caller sees), so the same

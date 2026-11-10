@@ -135,6 +135,10 @@ enum Cmd {
     /// The deployment agent: a process apart from the engine that applies the control plane's signed
     /// desired state (image, flags) to the engine's workload and runs its allowlisted actions
     Agent(Box<AgentArgs>),
+    /// Set up this install with the onboarding wizard: print a pairing code; once paired and planned, create
+    /// (or adopt) what the plan lists in your cloud and enroll
+    #[cfg(feature = "control-plane")]
+    Init(memstore::onboard::InitArgs),
     /// Run a typed query (JSON, or @file)
     Query {
         scope: String,
@@ -459,6 +463,9 @@ enum Cmd {
     Workspace(WorkspaceCmd),
     #[command(flatten)]
     People(memstore::people::cli::PeopleCmd),
+    /// The control plane's API: orgs, deployments, desired versions, members, audit, releases (docs/cloud-cli.md)
+    #[cfg(feature = "control-plane")]
+    Cloud(memstore::cloud::CloudArgs),
 }
 
 #[derive(Subcommand)]
@@ -672,7 +679,7 @@ struct AgentArgs {
     #[arg(long, env = "MEMSTORE_AGENT_POLL_SECONDS", default_value_t = 30)]
     poll_seconds: u64,
     /// Seconds a rollout may take before it is rolled back. Longer than a rollout Kubernetes still counts as
-    /// progressing (`progressDeadlineSeconds`, 900 on staging): an engine is ready only once the ledger has
+    /// progressing (`progressDeadlineSeconds`, e.g. 900): an engine is ready only once the ledger has
     /// loaded (minutes cold) and the rest has warmed or `MEMSTORE_READY_TIMEOUT_SECS` (300) has passed, and
     /// a stall is caught as `rollout_stalled` anyway
     #[arg(
@@ -873,7 +880,7 @@ enum DatasetCmd {
     /// Fetch `name` or `name@version`; files already present with the right hash are kept
     Get {
         spec: String,
-        /// Where to put it (default claude_corpora/<name>)
+        /// Where to put it (default corpora/<name>)
         dir: Option<PathBuf>,
     },
     /// Upload a directory as a new version and make it the latest
@@ -955,7 +962,7 @@ enum CheckCmd {
     },
 }
 
-/// jemalloc, not glibc's malloc: glibc keeps freed memory in its per-thread arenas (staging's server held
+/// jemalloc, not glibc's malloc: glibc keeps freed memory in its per-thread arenas (one deployment's server held
 /// 0.7 to 1 GB "free but held" with `malloc_trim` every 5 minutes), where jemalloc returns it as it decays.
 /// Not in a dylib build: the dependencies' dylib allocates with the system allocator, and memory one allocator
 /// hands out and the other frees aborts the process at startup.
@@ -988,9 +995,9 @@ fn jemalloc_stats() -> String {
 fn main() -> Result<()> {
     // Lance scores every index search (keyword, vector, fact and passage lists) on one pool of the CPUs it counts
     // less 2 it holds back for I/O (`LANCE_IO_CORE_RESERVATION`), which memstore's I/O, on its own runtime, doesn't
-    // use: 2 threads in a 3.5-CPU pod, 1 in a smaller one. A search's four to six lists
-    // queued for them, so its vector lists took as long as its slowest keyword list, about 2 s, while the pod used
-    // 2 of its CPUs, unthrottled (11-03). The pool gets every CPU the process may use, unless either is set.
+    // use: 2 threads in a pod limited to 3.5 CPUs, 1 in a smaller one. A search's four to six lists queued for
+    // them, so its vector lists took as long as its slowest keyword list, about 2 s, while the pod used 2 of its
+    // CPUs, unthrottled. The pool gets every CPU the process may use, unless either is set.
     if std::env::var_os("LANCE_CPU_THREADS").is_none()
         && std::env::var_os("LANCE_IO_CORE_RESERVATION").is_none()
     {
@@ -1987,6 +1994,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             }
             std::process::exit(report.exit_code());
         }
+        #[cfg(feature = "control-plane")]
+        Cmd::Cloud(c) => return memstore::cloud::run(c).await,
         Cmd::People(p) if !memstore::people::cli::needs_catalog(p, direct)? => {
             return memstore::people::cli::run(p, None).await;
         }
@@ -2025,6 +2034,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             }
             return Ok(());
         }
+        #[cfg(feature = "control-plane")]
+        Cmd::Init(a) => return memstore::onboard::init(a).await,
         Cmd::Deployment(d) => {
             use memstore::deployment::{self, Credential};
             let path = |c: &Option<PathBuf>| c.clone().unwrap_or_else(Credential::default_path);
@@ -2564,6 +2575,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Agent(_) => {
             unreachable!("handled before the catalog")
         }
+        #[cfg(feature = "control-plane")]
+        Cmd::Cloud(_) | Cmd::Init(_) => unreachable!("handled before the catalog"),
     }
     Ok(())
 }
@@ -2836,7 +2849,7 @@ async fn dataset(d: &DatasetCmd) -> Result<()> {
             let name = spec.split('@').next().unwrap_or(spec);
             let dir = dir
                 .clone()
-                .unwrap_or_else(|| PathBuf::from(format!("claude_corpora/{name}")));
+                .unwrap_or_else(|| PathBuf::from(format!("corpora/{name}")));
             let (fetched, kept) = memstore::harness::dataset::get(spec, &dir).await?;
             println!(
                 "{spec} -> {}: {fetched} fetched, {kept} already there",
@@ -3011,14 +3024,21 @@ async fn bench(store: &Store, scope: &Scope, n: usize, gap: u64) -> Result<()> {
 
 /// One warm process for many searches (benchmarks): each input line is
 /// {"id", "scope", "query", "k", "snippet_chars"?, "snippet_episodes"?}; each output line has the
-/// hits, the best-matching passage of the top distinct source episodes, and the time.
+/// hits, the best-matching passage of the top distinct source episodes, and the time. The searches run as user
+/// `eval` in the groups `MEMSTORE_EVAL_GROUPS` names (comma-separated; none by default).
 async fn search_batch(
     store: &Store,
     input: &std::path::Path,
     output: &std::path::Path,
 ) -> Result<()> {
     use std::io::{BufRead, Write};
-    let who = Principal::new("eval", &["acme"]);
+    let groups = std::env::var("MEMSTORE_EVAL_GROUPS").unwrap_or_default();
+    let groups: Vec<&str> = groups
+        .split(',')
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .collect();
+    let who = Principal::new("eval", &groups);
     let mut out = std::io::BufWriter::new(std::fs::File::create(output)?);
     for line in std::io::BufReader::new(std::fs::File::open(input)?).lines() {
         let r: serde_json::Value = serde_json::from_str(&line?)?;

@@ -25,7 +25,7 @@ gcloud storage cp -r gs://<bucket> gs://<your archive bucket>/memstore-$(date +%
 
 ## 3. Revoke the deployment in the control plane
 
-So the console stops expecting it and no upgrade is offered:
+Revoke the deployment in the console, so it stops expecting it and no upgrade is offered.
 
 ## 4. Remove the install
 
@@ -34,6 +34,11 @@ With the module you installed with:
 ```sh
 terraform -chdir=deploy/gcp/terraform destroy <the same -var flags as the install>
 ```
+
+or, for an install made by the hosted service's onboarding wizard (not part of this repo), delete what it
+created: the `<name>-engine` service, the `<name>-load` job, the BigQuery connection and the functions in
+`<name>_api`, and the BigLake catalog. Each is labelled
+`memstore-install=<name>`:
 
 ```sh
 gcloud run services list --project <project> --filter labels.memstore-install=<name>

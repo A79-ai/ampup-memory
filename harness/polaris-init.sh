@@ -1,6 +1,6 @@
 #!/bin/sh
 # Create the `memstore` catalog on the local S3 store and give the root principal full access to it.
-# S3_ENDPOINT is the store as the engine reaches it: localhost from the laptop, s3 inside GKE.
+# S3_ENDPOINT is the store as the engine reaches it: localhost from the laptop, s3 inside a cluster.
 # Deleting memory (`org delete`, `workspace delete`, `users forget`) drops tables with purge and rewrites a
 # table by putting a new one at the old one's location; Polaris refuses both unless the catalog allows them.
 set -e

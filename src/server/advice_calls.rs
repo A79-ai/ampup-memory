@@ -4,7 +4,7 @@
 //! and how long it took, so the log answers "who asks for advice, from which app, and what do they get" without
 //! joining anything:
 //!
-//! `advice call: org=ampup user=a@x.com app=openai-mcp via=mcp:get_advice session=… moment=agent outcome=served 4210 ms`
+//! `advice call: org=acme user=a@x.com app=openai-mcp via=mcp:get_advice session=… moment=agent outcome=served 4210 ms`
 
 use std::time::Duration;
 
@@ -91,7 +91,7 @@ fn token(v: Option<&str>) -> &str {
 /// Logs one MCP request, whatever it asked (`initialize`, `tools/list`, a tool), so a client that connects but
 /// never asks for advice (one that only lists the tools, or only searches) still shows, with its app:
 ///
-/// `mcp call: org=ampup user=a@x.com app=openai-mcp via=/mcp method=tools/call tool=search_memory outcome=ok 812 ms`
+/// `mcp call: org=acme user=a@x.com app=openai-mcp via=/mcp method=tools/call tool=search_memory outcome=ok 812 ms`
 ///
 /// `outcome` is `ok`, `error` (a JSON-RPC error), `tool-error` (the tool answered `isError`) or `-` (a
 /// notification, which has no answer).

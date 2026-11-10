@@ -2,7 +2,7 @@
   "name": "memstore",
   "version": "0.4.10",
   "description": "Team memory for Cursor: what the org's memory knows recalled at a session's start, each session recorded as a run to learn from, and skills to search the memory, follow its advice, see where things stand and remember what lasts.",
-  "author": { "name": "A79" },
+  "author": { "name": "AmpUp" },
   "repository": "https://github.com/A79-ai/ampup-memory",
   "keywords": ["memory", "team memory", "mcp"],
   "skills": "./skills/",

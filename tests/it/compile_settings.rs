@@ -2,8 +2,8 @@
 //! records every prompt, answers each C2S round with one skill per source and each AIP call with a graph.
 //!
 //! A scope that sets neither compiles as it did before they existed: the same prompt, under the same compiler id.
-//! The id is pinned here as org ampup's library was compiled under it on staging (`compile:<sources hash>:<model>@
-//! <prompt hash>`): a change to it compiles every such library's history again, so it changes only on purpose.
+//! The id is pinned here as a deployed library is compiled under it (`compile:<sources hash>:<model>@<prompt hash>`):
+//! a change to it compiles every such library's history again, so it changes only on purpose.
 //! A team that sets both compiles in its own batches with the error-report line, under an id of its own; a team
 //! that sets neither takes its org's batch size, which changes no id. Each setting is refused out of range and
 //! unset by its empty value.
@@ -16,9 +16,9 @@ use memstore::{Episode, Scope};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The id org ampup's skills carry on staging: its sources (`github:acme/webapp#`, `linear:acme/`), its models,
-/// and the prompts' hash before compile settings existed.
-const PINNED: &str = "compile:278e7da3:qwen/qwen3.7-plus+aip=anthropic/claude-haiku-5.5@c9c188c4";
+/// The id an org's skills carry: its sources (`github:acme/app#`, `linear:acme/`), its models, and the prompts'
+/// hash before compile settings existed.
+const PINNED: &str = "compile:2fb52ee4:qwen/qwen3.7-plus+aip=anthropic/claude-haiku-5.5@c9c188c4";
 /// What `compile_kind: errors` adds to the prompt.
 const ERRORS_LINE: &str = "the sources are error reports";
 
@@ -181,10 +181,7 @@ async fn compile_settings_change_only_the_scopes_that_set_them() {
         Scope::team("acme", "eng").unwrap(),
         Scope::team("acme", "ops").unwrap(),
     );
-    let org_sources = vec![
-        "github:acme/webapp#".to_string(),
-        "linear:acme/".to_string(),
-    ];
+    let org_sources = vec!["github:acme/app#".to_string(), "linear:acme/".to_string()];
 
     // Org acme sets nothing yet: its options are the default, its id the pinned one.
     let d = Directory::load(&store).await.unwrap();
@@ -241,8 +238,8 @@ async fn compile_settings_change_only_the_scopes_that_set_them() {
     assert_ne!(&eng_id[eng_id.len() - 8..], &PINNED[PINNED.len() - 8..]);
 
     // The org compiles its 5 PRs and tickets in batches of 4, with the prompt as it was, under the pinned id.
-    let mut org_eps = sources("github:acme/webapp#", 3);
-    org_eps.extend(sources("linear:acme/PDE-", 2));
+    let mut org_eps = sources("github:acme/app#", 3);
+    org_eps.extend(sources("linear:acme/ENG-", 2));
     store.ensure_scope(&acme).await.unwrap();
     store.commit(&acme, "test", &org_eps, &[]).await.unwrap();
     let r = compile::run_with(
@@ -268,7 +265,7 @@ async fn compile_settings_change_only_the_scopes_that_set_them() {
 
     // Eng compiles its 5 Sentry issues in batches of 2, each round's prompt with the error-report line, under its
     // own id; nothing of eng's is recorded under the id an unset scope would have.
-    let eng_eps = sources("sentry:https://example.sentry.io/issues/", 5);
+    let eng_eps = sources("sentry:https://acme.sentry.io/issues/", 5);
     store.ensure_scope(&eng).await.unwrap();
     store.commit(&eng, "test", &eng_eps, &[]).await.unwrap();
     let r = compile::run_with(

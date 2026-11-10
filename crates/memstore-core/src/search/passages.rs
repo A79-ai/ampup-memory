@@ -376,7 +376,7 @@ fn rows_at(b: &RecordBatch, unindexed: bool) -> Vec<(usize, EpisodeRow)> {
 /// written from, by position among all its rows: each episode's newest indexed row there. An episode written
 /// again (ingested with a new ACL, or back after a newer version of its source superseded it) is another row
 /// with the same id and body, so the same passages: a file holding several of them, as a rewrite's one file
-/// holds every row of the scope (ampup's: 40,288 rows of 22,263 episodes, one 34 times), would otherwise
+/// holds every row of the scope (one production scope's: 40,288 rows of 22,263 episodes, one 34 times), would otherwise
 /// write each of its passages as many times.
 fn passage_rows(batches: &[RecordBatch]) -> HashSet<usize> {
     let mut newest: HashMap<String, (i64, usize)> = HashMap::new();
@@ -890,7 +890,7 @@ async fn recheck(
                     let ds = open(&p_uri).await?;
                     // Its keyword postings first, as for the facts index (`search::warm_keywords`): left to the
                     // searches, a cold keyword list read them a term at a time from object storage, 0.6 s at the
-                    // median and up to 5.7 s for a trimmed prompt on ampup's passages, against 25 ms loaded.
+                    // median and up to 5.7 s for a trimmed prompt on a production deployment's passages, against 25 ms loaded.
                     if let Some(ds) = &ds {
                         let t0 = std::time::Instant::now();
                         search::warm_keyword_indexes(ds, &["passages_text"]).await;
@@ -1170,12 +1170,12 @@ pub async fn search(
     let mut fts: Vec<String> = q_terms.iter().cloned().collect();
     fts.sort_unstable();
     // Of a longer query, the keyword list searches the `MEMSTORE_RANK_PASSAGE_MAX_TERMS` (default 256) terms
-    // the fewest passages hold ([`search::fewest`]), as a fact search does its 64: on ampup's busy pod, where
+    // the fewest passages hold ([`search::fewest`]), as a fact search does its 64: on a busy production pod, where
     // agents searched with prompts of 900 words and more, passage lists took 1.4 s at the median and up to
     // 11 s, and a 400-word query's took half as long at 256 terms. Fewer cost relevance: at 64, whole prompts
     // of about 250 words found a relevant episode for 13 of 369 judged queries instead of 18. No budget of the
     // rows reached, as a fact search has: a passage list costs little a row (a trimmed prompt's words, in 4
-    // times ampup's passages, 20 ms), and one changed which passages it found more than it saved.
+    // times a production deployment's passages, 20 ms), and one changed which passages it found more than it saved.
     let max = (search::knob("PASSAGE_MAX_TERMS", 256.0) as usize).max(1);
     let keep = search::fewest(index.passages.as_ref(), &["text"], &fts, max, f64::INFINITY).await;
     let searched = keep.as_ref().map_or(fts.len(), HashSet::len);

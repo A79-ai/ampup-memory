@@ -7,11 +7,12 @@
 # Each episode is visible to the union of the ACLs it was queued with (entries: *, user:<id>,
 # group:<id>; others are dropped). A row with no ACL uses MEMSTORE_DEFAULT_ACL (e.g. group:team) if
 # set, and is skipped otherwise: nothing becomes visible to an audience nobody chose.
-#   deploy/gcp/ingest.sh [gemini model]
+#   GCP_PROJECT=<project> GCS_BUCKET=<bucket> deploy/gcp/ingest.sh [gemini model]
+# The ingest job that setup.sh and terraform/ create sets GCP_PROJECT and GCS_BUCKET (both required) for it.
 set -euo pipefail
-P=${GCP_PROJECT:-example-project}
+P=${GCP_PROJECT:?set GCP_PROJECT to the project of the memory}
 R=${GCP_REGION:-us-central1}
-B=${GCS_BUCKET:-memstore-corpus-example}
+B=${GCS_BUCKET:?set GCS_BUCKET to the bucket of the memory}
 MODEL=${1:-gemini-2.5-flash}
 DEFAULT_ACL=${MEMSTORE_DEFAULT_ACL:-}
 DS=${MEMSTORE_DATASET:-memstore_api}            # several installs can share a project
@@ -68,7 +69,7 @@ SELECT GENERATE_UUID() AS fact_id, 'org' AS scope, LOWER(TRIM(JSON_VALUE(r, '\$.
 FROM replies, UNNEST(JSON_QUERY_ARRAY(SAFE.PARSE_JSON(REGEXP_EXTRACT(reply, r'(?s)\{.*\}')), '\$.rows')) AS r
 WHERE JSON_VALUE(r, '\$.kind') IN ('decision','issue','owner','how_it_works','how_to_enable','supports','shipped_in','changed_in','requested_by')
   AND NULLIF(TRIM(JSON_VALUE(r, '\$.feature')), '') IS NOT NULL
-  -- Grounding: a real quote (an empty one is "found" in anything) that occurs in the text.
+  -- Grounding: a real quote (an empty one would match anything) that occurs in the text.
   AND LENGTH(TRIM(REGEXP_REPLACE(LOWER(JSON_VALUE(r, '\$.quote')), r'[^a-z0-9]+', ' '))) >= 12
   AND STRPOS(REGEXP_REPLACE(LOWER(body), r'[^a-z0-9]+', ' '),
              TRIM(REGEXP_REPLACE(LOWER(JSON_VALUE(r, '\$.quote')), r'[^a-z0-9]+', ' '))) > 0;

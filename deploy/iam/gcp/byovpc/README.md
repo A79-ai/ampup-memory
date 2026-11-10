@@ -16,8 +16,7 @@ terraform apply \
   -var subnetwork=memstore-nodes \
   -var dedicated_project=true
 terraform output vendor_service_account   # send to the vendor, with the subnet's name and its secondary ranges
-terraform output -raw init_flags          # and these: the bucket and dataset made here, for the vendor to adopt
-terraform output -raw terraform_vars
+terraform output -raw terraform_vars      # and this: the bucket and dataset made here, for deploy/gcp/terraform to adopt
 ```
 
 For GKE the subnet needs secondary ranges for pods and services, and Cloud NAT (or another egress) so private

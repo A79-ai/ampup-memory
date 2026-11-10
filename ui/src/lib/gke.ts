@@ -3,15 +3,13 @@ import "server-only";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 
-// The memstores of the GKE dev loop (deploy/gke): one per `memstore-*` namespace, each serving on its pod's
+// The memstores of a Kubernetes cluster: one per `memstore-*` namespace, each serving on its pod's
 // own 127.0.0.1 with no sign-in, so the only way in is a port-forward. This runs `kubectl` with the
-// developer's own credentials: they see the namespaces their GKE access allows, nothing more.
+// developer's own credentials: they see the namespaces their cluster access allows, nothing more.
 //
-//   MEMSTORE_KUBE_CONTEXT  default gke_my-project_us-central1_my-cluster
+//   MEMSTORE_KUBE_CONTEXT  the kubectl context to use (default: kubectl's current context)
 // Inside the cluster (the gateway) kubectl uses the pod's service account instead of a context.
-const CONTEXT = process.env.KUBERNETES_SERVICE_HOST
-  ? null
-  : (process.env.MEMSTORE_KUBE_CONTEXT ?? "gke_my-project_us-central1_my-cluster");
+const CONTEXT = process.env.KUBERNETES_SERVICE_HOST ? null : (process.env.MEMSTORE_KUBE_CONTEXT ?? null);
 const ctx = (): string[] => (CONTEXT ? ["--context", CONTEXT] : []);
 const PREFIX = "memstore-";
 const run = promisify(execFile);

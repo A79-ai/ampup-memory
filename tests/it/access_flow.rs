@@ -1403,7 +1403,7 @@ async fn the_same_text_from_another_source_cannot_take_over_an_episodes_acl() {
             "/ingest",
             Some(OPS_KEY),
             json!({"episodes": [
-                wire("github:A79-ai/ampup-memory#15", "ok, ship it", &["group:o1"]),
+                wire("github:acme/app#15", "ok, ship it", &["group:o1"]),
                 wire("slack:C01:1.0", "ok, ship it", &["group:o1.slack.C01"]),
             ]}),
         )

@@ -417,7 +417,7 @@ pub fn memory_limit() -> Option<u64> {
 }
 
 /// A memory budget's default: `default`, or `share` of [`memory_limit`] where that is less. The defaults were
-/// set for a large host; on staging's 8 GiB pod the table cache (3 GiB), the index caches (1.25 GiB) and an
+/// set for a large host; on an 8 GiB pod the table cache (3 GiB), the index caches (1.25 GiB) and an
 /// update's known vectors (1 GiB) together left too little for the server's own working memory and an
 /// index update, and it was OOM-killed.
 pub fn sized(default: usize, share: f64) -> usize {

@@ -19,6 +19,7 @@ locals {
   load_job       = "${var.name}-load"
   ingest_job     = "${var.name}-ingest"
   run_bound      = var.cloud_run && var.cloud_run_deployed
+  # The scheduled-ingest account and its grants: deploy/gcp/terraform runs it; off with scheduled_ingest = false.
   ingest = var.cloud_run && var.scheduled_ingest
 }
 

@@ -37,7 +37,7 @@
         "status": {"type": "enum"},
         "owner": {"type": "ref", "to": ["rep"]},
         "current_process": {"type": "string", "card": "many", "list": true, "description": "one step of how they onboard, train or coach reps today, e.g. 'two weeks shadowing a senior rep before taking calls'"},
-        "product_line": {"type": "string", "card": "many", "list": true, "description": "a line of business, including the business mix ('mostly insurance claims') and lines they no longer sell"},
+        "product_line": {"type": "string", "card": "many", "list": true, "description": "a line of business, including the business mix ('mostly commercial accounts') and lines they no longer sell"},
         "sales_language": {"type": "string", "card": "many", "list": true, "description": "a language their reps sell in"}
       }
     },

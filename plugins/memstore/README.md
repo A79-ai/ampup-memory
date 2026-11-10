@@ -6,7 +6,7 @@ skills in [`skills/`](skills):
 | | Claude Code | Cursor | Codex | ChatGPT |
 |---|---|---|---|---|
 | Manifest | `.claude-plugin/plugin.json` | `.cursor-plugin/plugin.json` | `plugin.json` (Agent Plugins 1.0) | `plugin.json` (the same) |
-| MCP server | `memstore-client mcp` (stdio, signed in as the CLI is; `memstore mcp` where only memstore is installed) | `memstore mcp` | the team's server over HTTPS, OAuth sign-in | the same |
+| MCP server | `memstore-client mcp` (stdio, signed in as the CLI is; `memstore mcp` where only memstore is installed) | `memstore mcp` | `mcp.json`'s server: a local one by default, a team's over HTTPS with OAuth sign-in | a team's server over HTTPS, OAuth sign-in |
 | Hooks | every session event, below | session start, stop, compaction, end | through `memstore hooks install --harness codex` | none |
 | Commands | `/memstore:login`, `outcome`, `remember`, `search`, `brief`, `forget`, `status` | `memstore-search`, `memstore-remember`, `memstore-brief` | none | none |
 
@@ -48,9 +48,10 @@ Words that look like secrets are redacted from everything the hooks send: notes,
 
 ## Install
 
-The plugin and `memstore-client`, the binary it runs (the sign-in, the hooks and the MCP bridge, a few MB, for
-macOS on Apple Silicon and Linux on arm64 or x86_64), are published in the public
-[A79-ai/ampup-memory](https://github.com/A79-ai/ampup-memory) repository:
+The plugin is in the public [A79-ai/ampup-memory](https://github.com/A79-ai/ampup-memory) repository, whose root is
+its marketplace. `memstore-client`, the binary it runs (the sign-in, the hooks and the MCP bridge, a few MB, for
+macOS on Apple Silicon and Linux on arm64 or x86_64), is published in that repository's GitHub releases, as the
+`client-v*` tags (the server's are `v*`):
 
 ```text
 /plugin marketplace add A79-ai/ampup-memory
@@ -58,9 +59,12 @@ macOS on Apple Silicon and Linux on arm64 or x86_64), are published in the publi
 /memstore:login https://memstore.example.com --org acme
 ```
 
+With no team server, skip the sign-in and run a local one (below): the plugin uses `http://127.0.0.1:8080` when
+nothing else is set.
+
 You don't install the binary yourself. Everything the plugin runs goes through
 [`bin/memstore-client`](bin/memstore-client), which runs `memstore-client` from `~/.local/bin` or your `PATH`
-(never a full `memstore` instead, which may be older than the plugin). Where it isn't installed, it installs it from the public releases,
+(never a full `memstore` instead, which may be older than the plugin). Where it isn't installed, it installs the newest client release,
 checking its checksum ([`bin/install.sh`](bin/install.sh)). A session's start installs it in the background and
 tells Claude to say once that memory is on from the next session. The other hooks do nothing until then, so a turn
 never waits on a download. The MCP server and the commands install it first and then run.
@@ -69,8 +73,8 @@ never waits on a download. The MCP server and the commands install it first and 
 the CLI renews the sign-in. The server then says which orgs hold you: one, and you're in it; several, and
 `/memstore:login --org <org>` names one; none yet, and `/memstore:login --org <org>` asks to join that org: its admins
 are emailed a link that approves you (or they run `memstore requests` and `memstore invite`), and the next
-`/memstore:login` gets in. With no server named it signs in to `MEMSTORE_URL`, else ampup's; `MEMSTORE_ORG` names the
-org for everyone. An organization can set the server and org for everyone, together with
+`/memstore:login` gets in. With no server named it signs in to `MEMSTORE_URL`; with neither, it says the memory is the local server, which
+needs no sign-in. `MEMSTORE_ORG` names the org for everyone. An organization can set the server and org for everyone, together with
 the plugin itself, in Claude Code's managed settings:
 
 ```json
@@ -89,7 +93,7 @@ memory on. `/memstore:status` (`memstore-client doctor` in a terminal) checks it
 To install the binary by hand (for Cursor, a terminal, or CI):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh   # to ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | MEMSTORE_INSTALL=client sh   # to ~/.local/bin
 memstore-client join https://memstore.example.com --org acme
 ```
 
@@ -126,20 +130,22 @@ both, or every session's hooks run twice.
 Codex reads the portable manifest (`plugin.json`, `mcp.json`, `skills/`):
 
 ```bash
-codex plugin marketplace add A79-ai/ampup-memory  # .agents/plugins/marketplace.json
+codex plugin marketplace add A79-ai/ampup-memory      # .agents/plugins/marketplace.json
 codex plugin add memstore@memstore
-codex mcp login memstore                            # OAuth sign-in to the team's server
+codex mcp login memstore                            # OAuth sign-in, once mcp.json names the team's server
 ```
 
-The plugin declares no hooks (Codex runs a plugin's hooks only in its desktop app, after you trust them). For
+`mcp.json` names a local server (`http://127.0.0.1:8080/mcp`, `memstore serve --local`), which needs no sign-in;
+a team running its own server changes that URL. The plugin declares no hooks (Codex runs a plugin's hooks only in
+its desktop app, after you trust them). For
 sessions recorded as runs and advice at the first prompt, also run `memstore hooks install --harness codex`.
 
 ## In ChatGPT
 
 ChatGPT reads the same portable manifest. A workspace admin imports the plugin from this repository (**Admin** >
 **Plugins**) and chooses who gets it. Each person signs in to the team's server with OAuth when they first use it.
-ChatGPT runs no hooks, so the `memstore-advice` skill opens and ends each session. `mcp.json` names A79's hosted
-server; a team running its own changes that URL.
+ChatGPT runs no hooks, so the `memstore-advice` skill opens and ends each session. ChatGPT can't reach a server on
+your machine, so the workspace's copy of `mcp.json` must name the team's server over HTTPS instead of the local one.
 
 Without hooks, what the user tells the agent outlasts the conversation only if it's written down. Two things make
 sure it is. The `memstore-remember` skill and the server's instructions ask the agent to call `remember_memory` in

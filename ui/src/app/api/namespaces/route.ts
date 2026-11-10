@@ -4,7 +4,7 @@ import { namespaces, type Namespace } from "@/lib/gke";
 import { hostedLabel, mode } from "@/lib/memstore";
 
 // GET: where this UI reads memory. Hosted: MEMSTORE_URL's memstore and, through the gateway, every memstore-
-// namespace on the GKE dev cluster (once signed in). Otherwise (a laptop, or the gateway itself) the namespaces,
+// namespace on the gateway's Kubernetes cluster (once signed in). Otherwise (a laptop, or the gateway itself) the namespaces,
 // listed with kubectl, and whether each one's memstore is serving.
 export async function GET(req: Request) {
   const refused = await guard(req);
@@ -20,7 +20,7 @@ export async function GET(req: Request) {
       const r = await gatewayCall("/api/namespaces", token);
       const v = await r.json();
       if (r.ok) list.push(...(v.namespaces as Namespace[]));
-      else error = `GKE namespaces: ${v.error ?? r.status}`;
+      else error = `Kubernetes namespaces: ${v.error ?? r.status}`;
     }
     return Response.json({ hosted: true, namespaces: list, error });
   }

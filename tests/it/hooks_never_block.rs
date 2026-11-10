@@ -377,7 +377,7 @@ fn a_prompt_hands_on_the_open_session_at_once() {
         "prompt",
         input(sid, cwd, json!({"prompt": "and the worker"})),
     );
-    // The advice comes, and the line doesn't again: the first prompt handed it on, and it is handed on once (#381).
+    // The advice comes, and the line doesn't again: the first prompt handed it on, and it is handed on once.
     assert!(said.contains("Situation: deploy"), "no advice: {said}");
     assert_eq!(
         said.matches("memstore session: s-1").count(),

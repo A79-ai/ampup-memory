@@ -16,7 +16,7 @@ import type { Branch, Focus, Me, Namespace, Selection } from "./types";
 //   #/t/<tool>              the Tools tab, a tool picked
 //   #/c                     the Schema tab
 // Each segment is URI-encoded, so one may hold `/`. `?ns=` picks the memstore (a `memstore-*` namespace on
-// GKE), `?org=&team=` (or `?scope=`) the memory within it and `?branch=` the branch read (main by default).
+// Kubernetes), `?org=&team=` (or `?scope=`) the memory within it and `?branch=` the branch read (main by default).
 function toHash(f: Focus | null): string {
   if (!f) return "";
   const enc = (p: string[]) => p.map(encodeURIComponent).join("/");
@@ -102,7 +102,7 @@ export function Browser() {
   const [branches, setBranches] = useState<{ key: string; list: Branch[] | null } | null>(null);
   const memoryKey = JSON.stringify([sel.ns, sel.scope, sel.org, sel.team]);
 
-  // The memstore- namespaces on GKE; with none picked, the first one serving.
+  // The memstore- namespaces on Kubernetes; with none picked, the first one serving.
   useEffect(() => {
     loadNamespaces<{ namespaces: Namespace[]; hosted: boolean; error?: string }>().then(
       (r) => {
@@ -428,13 +428,13 @@ function SignIn({ loading }: { loading: boolean }) {
   );
 }
 
-/** Every memstore on GKE, before one is picked. */
+/** Every memstore on Kubernetes, before one is picked. */
 function Namespaces({ list, onPick }: { list?: Namespace[]; onPick: (ns: string) => void }) {
-  if (!list) return <div className="pad muted">Looking for memstore- namespaces on GKE…</div>;
+  if (!list) return <div className="pad muted">Looking for memstore- namespaces on Kubernetes…</div>;
   if (!list.length) return <div className="pad muted">No memstore- namespaces on the cluster.</div>;
   return (
     <div className="pad">
-      <h2 className="title">Memstores on GKE</h2>
+      <h2 className="title">Memstores on Kubernetes</h2>
       <p className="muted">
         One per <span className="mono">memstore-*</span> namespace. A namespace whose memstore-serve isn&apos;t
         running has nothing to show until it is (trigger it in its Tilt).
