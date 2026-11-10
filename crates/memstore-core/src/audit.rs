@@ -64,6 +64,10 @@ pub const MAX_PENDING: usize = 10_000;
 /// Buffered `read` rows a server holds at most, apart from [`MAX_PENDING`] so a burst of reads can't push
 /// out sign-ins and refusals.
 pub const MAX_READS: usize = 10_000;
+/// Distinct callers one org's identity provider has refusals of in the buffer, each a row of their own; past
+/// them, its callers' refusals are counted together in one row under the provider ([`Recorder::refusal_via`]).
+/// The provider can mint any name, so its names alone can't take the refusals' half from everyone else's.
+pub const MAX_REFUSED_PER_PROVIDER: usize = 100;
 /// Episode ids one `read` row names at most; its item count says how many there were.
 pub const MAX_READ_IDS: usize = 100;
 /// How often a server writes its buffered events, unless `MEMSTORE_AUDIT_FLUSH_SECS` says otherwise.
@@ -574,6 +578,8 @@ type KeyUseKey = (
 #[derive(Default)]
 struct Pending {
     refusals: HashMap<RefusalKey, (i64, i64)>,
+    /// Refusal rows of their own each provider's callers hold ([`MAX_REFUSED_PER_PROVIDER`]).
+    vouched: HashMap<String, usize>,
     signins: Vec<Entry>,
     /// (user, org) first seen in `seen_hour`.
     seen: std::collections::HashSet<(String, Option<(String, i64)>)>,
@@ -665,13 +671,45 @@ impl Recorder {
     /// A 401 or 403. `org`: the org the caller is authenticated as belonging to, if the refusal is about
     /// it (none otherwise). `actor` is `-` when no credential proved who the caller is.
     pub fn refusal(&self, org: OrgOf, actor: &str, route: &'static str, status: u16, why: Reason) {
+        self.refusal_via(org, actor, None, route, status, why)
+    }
+
+    /// [`Recorder::refusal`] of a caller `provider` vouched for (an org's own identity provider, as
+    /// `idp:<org>`): once that provider's callers hold [`MAX_REFUSED_PER_PROVIDER`] rows, the refusals of
+    /// any other caller of it are counted in one row whose caller is `provider`.
+    pub fn refusal_via(
+        &self,
+        org: OrgOf,
+        actor: &str,
+        provider: Option<&str>,
+        route: &'static str,
+        status: u16,
+        why: Reason,
+    ) {
         let org = if actor == "-" { None } else { org_name(org) };
         let key = (org, clean(actor), route, status as i64, why);
         let mut p = self.pending.lock().unwrap();
         if let Some((_, n)) = p.refusals.get_mut(&key) {
             *n += 1;
+            return;
+        }
+        let provider = provider.filter(|_| actor != "-").map(clean);
+        let full = provider.as_ref().is_some_and(|v| {
+            p.vouched
+                .get(v)
+                .is_some_and(|n| *n >= MAX_REFUSED_PER_PROVIDER)
+        });
+        let (key, own) = match provider {
+            Some(v) if full => ((key.0, v, route, status as i64, why), None),
+            v => (key, v),
+        };
+        if let Some((_, n)) = p.refusals.get_mut(&key) {
+            *n += 1;
         } else if p.room(true) {
             p.refusals.insert(key, (now_us(), 1));
+            if let Some(v) = own {
+                *p.vouched.entry(v).or_default() += 1;
+            }
         }
     }
 
@@ -826,6 +864,7 @@ impl Recorder {
         p.support.clear();
         p.reads.clear();
         p.refusals.clear();
+        p.vouched.clear();
         p.keys.clear();
         (rows, retried, std::mem::take(&mut p.dropped))
     }

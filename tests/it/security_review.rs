@@ -23,7 +23,14 @@
 //! - a member's view of their org is themselves, the whole view is its admins';
 //! - closure groups pushed for an email don't reach a sign-in through an org's own provider, which
 //!   says what the email is;
-//! - an email that only lower-cases to a member's by Unicode rules (a Kelvin sign for k) is not that member.
+//! - an email that only lower-cases to a member's by Unicode rules (a Kelvin sign for k) is not that member;
+//! - a request's body is read only once its headers prove who sent it: an unknown caller is refused with the
+//!   body unread, here and for an org another cell serves;
+//! - a batch costs its rows in rate-limit tokens, and how many requests a caller (and the server) has under
+//!   way at once is capped;
+//! - an org's identity provider, which can mint any name, can't fill the audit's refusals with its names;
+//! - sign-in discovery names the server's configured URL, never the request's `Host`, and a server with
+//!   sign-in won't start beyond this machine without one.
 
 use std::time::{Duration, Instant};
 
@@ -143,9 +150,31 @@ async fn start_with(local_issuers: bool) -> (String, String, tempfile::TempDir) 
     (s, issuer, dir)
 }
 
+/// [`start_with`], its options as `tune` makes them.
+async fn start_tuned(
+    local_issuers: bool,
+    tune: impl FnOnce(Options) -> Options,
+) -> (String, String, tempfile::TempDir) {
+    let (s, issuer, dir, _) = start_on_tuned(local_issuers, tune).await;
+    (s, issuer, dir)
+}
+
 /// [`start_with`], also returning the catalog (to start another server on).
 async fn start_on(
     local_issuers: bool,
+) -> (
+    String,
+    String,
+    tempfile::TempDir,
+    std::sync::Arc<dyn iceberg::Catalog>,
+) {
+    start_on_tuned(local_issuers, |o| o).await
+}
+
+/// [`start_on`], its options as `tune` makes them.
+async fn start_on_tuned(
+    local_issuers: bool,
+    tune: impl FnOnce(Options) -> Options,
 ) -> (
     String,
     String,
@@ -168,6 +197,7 @@ async fn start_on(
         &keys_file_rows(),
         &issuer,
         local_issuers,
+        tune,
     )
     .await;
     for change in [
@@ -204,6 +234,7 @@ async fn serve_on(
     keys: &Value,
     issuer: &str,
     local_issuers: bool,
+    tune: impl FnOnce(Options) -> Options,
 ) -> String {
     let path = dir.join(file);
     std::fs::write(&path, keys.to_string()).unwrap();
@@ -228,7 +259,7 @@ async fn serve_on(
         port,
         Scope::Org,
         vec![],
-        Options {
+        tune(Options {
             catalog: Some(catalog.clone()),
             token_auth: Some(token_auth),
             secret_env: Some(
@@ -239,7 +270,7 @@ async fn serve_on(
                 .into(),
             ),
             ..Default::default()
-        },
+        }),
     ));
     let s = format!("http://127.0.0.1:{port}");
     let up = Instant::now();
@@ -881,6 +912,7 @@ async fn one_bearer_is_one_caller_on_every_server() {
         &json!([{"id": "platform", "sha256": sha(ADMIN_KEY), "user": "svc:platform", "admin": true}]),
         &issuer,
         true,
+        |o| o,
     )
     .await;
     assert_eq!(post(&other, "/me", CAROL_FILE_KEY, &json!({})).await.0, 401);
@@ -1212,4 +1244,364 @@ async fn an_email_that_only_folds_into_a_members_is_not_that_member() {
     }
     let (_, me) = me_in(&s, &id_token(&issuer, "Kim@Acme.com"), "acme").await;
     assert_eq!(me["scope"], "org:acme", "{me}");
+}
+
+/// A request written by hand: `head` (its request line and headers, ending in a blank line), then `sent`, the
+/// start of a body that never ends. What the server answers within `wait` (its status line and headers), or
+/// None; the connection stays open until then, so the server is still waiting for the rest.
+async fn answer_to(server: &str, head: &str, sent: &[u8], wait: Duration) -> Option<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut c = tokio::net::TcpStream::connect(server.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    c.write_all(head.as_bytes()).await.unwrap();
+    c.write_all(sent).await.unwrap();
+    let mut buf = vec![0u8; 8192];
+    let n = tokio::time::timeout(wait, c.read(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+/// A request's head: `POST path` with `content-length: len` and these headers.
+fn head(server: &str, path: &str, len: usize, headers: &[(&str, &str)]) -> String {
+    let host = server.trim_start_matches("http://");
+    let mut h = format!(
+        "POST {path} HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\ncontent-length: {len}\r\n"
+    );
+    for (k, v) in headers {
+        h.push_str(&format!("{k}: {v}\r\n"));
+    }
+    h.push_str("\r\n");
+    h
+}
+
+/// A request's head that is still sending its body (it never ends) keeps `server` waiting: the connection,
+/// held open, is a request under way.
+async fn under_way(server: &str, path: &str, headers: &[(&str, &str)]) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let mut c = tokio::net::TcpStream::connect(server.trim_start_matches("http://"))
+        .await
+        .unwrap();
+    c.write_all(head(server, path, 1000, headers).as_bytes())
+        .await
+        .unwrap();
+    c.write_all(b"{").await.unwrap();
+    c
+}
+
+/// A `/search` of `rows` queries in acme, as `bearer`: the status and the `retry-after` header.
+async fn search_rows(server: &str, bearer: &str, rows: usize) -> (u16, Option<String>) {
+    let data: Vec<Value> = (0..rows).map(|i| json!([i, "who owns billing"])).collect();
+    let r = reqwest::Client::new()
+        .post(format!("{server}/search"))
+        .bearer_auth(bearer)
+        .header("x-memstore-org", "acme")
+        .json(&json!({ "data": data }))
+        .send()
+        .await
+        .unwrap();
+    let retry = r
+        .headers()
+        .get("retry-after")
+        .map(|v| v.to_str().unwrap().to_string());
+    (r.status().as_u16(), retry)
+}
+
+/// Nobody's body is read before their headers prove who they are: a POST that says it carries most of a
+/// megabyte (most of eight on `/ingest`) and never sends it is refused at once without a credential, with a key
+/// nobody holds or with a forged token, while a signed-in member's same request is waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_is_read_only_once_its_sender_is_known() {
+    let (s, issuer, _dir) = start().await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let forged = id_token("http://127.0.0.1:9/not-an-issuer", "alice@acme.com");
+    let unknown = [
+        vec![],
+        vec![("authorization", "Bearer msk_no_one_holds_this_key_at_all")],
+        vec![("authorization", format!("Bearer {forged}").leak() as &str)],
+    ];
+    for (path, len) in [
+        ("/search", 900_000),
+        ("/mcp", 900_000),
+        ("/ingest", 7_000_000),
+    ] {
+        for headers in &unknown {
+            let got = answer_to(
+                &s,
+                &head(&s, path, len, headers),
+                b"{\"data\": [",
+                Duration::from_secs(5),
+            )
+            .await;
+            let got =
+                got.unwrap_or_else(|| panic!("{path} {headers:?}: the server waited for the body"));
+            assert!(got.starts_with("HTTP/1.1 401"), "{path} {headers:?}: {got}");
+        }
+    }
+    // A member is known from her headers: the server takes her body.
+    let bearer = format!("Bearer {alice}");
+    let got = answer_to(
+        &s,
+        &head(
+            &s,
+            "/search",
+            900_000,
+            &[("authorization", &bearer), ("x-memstore-org", "acme")],
+        ),
+        b"{\"data\": [",
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(got, None, "a member's body was not waited for");
+}
+
+/// A batch costs its rows: with five requests a minute, a `/search` of five queries spends alice's minute and
+/// her next query waits, while bob's bucket is his own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_costs_a_token_per_query() {
+    let (s, issuer, _dir) = start_tuned(true, |o| Options {
+        rate_limit: Some("5/min".into()),
+        ..o
+    })
+    .await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let bob = id_token(&issuer, "bob@acme.com");
+    let (status, _) = search_rows(&s, &alice, 5).await;
+    assert_eq!(status, 200);
+    let (status, retry) = search_rows(&s, &alice, 1).await;
+    assert_eq!(status, 429, "five queries cost one token");
+    assert!(retry.is_some_and(|r| r.parse::<u64>().unwrap() >= 1));
+    // A batch larger than a whole bucket still gets through once, at the bucket's whole cost.
+    let (status, _) = search_rows(&s, &bob, 50).await;
+    assert_eq!(status, 200);
+    let (status, _) = search_rows(&s, &bob, 1).await;
+    assert_eq!(status, 429);
+}
+
+/// How much is under way at once is capped, each refusal answered at once with when to retry: two requests per
+/// caller (a third is 429) and three on the server (a fourth is 503), the readiness probe always answered. A
+/// body for an org another cell serves is read here only once its sender is known, too: an unknown sender is
+/// refused without that cell hearing of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_under_way_are_capped_and_another_cell_s_body_waits_for_its_sender() {
+    if !crate::own_process(
+        "security_review::requests_under_way_are_capped_and_another_cell_s_body_waits_for_its_sender",
+    ) {
+        return;
+    }
+    let (far, heard) = counting_listener("127.0.0.1:0").await.unwrap();
+    // SAFETY: this test runs in a process of its own (`own_process`), before the server reads them.
+    unsafe {
+        std::env::set_var("MEMSTORE_MAX_IN_FLIGHT_PER_CALLER", "2");
+        std::env::set_var("MEMSTORE_MAX_IN_FLIGHT", "3");
+        std::env::set_var("MEMSTORE_CELL_MAP", r#"{"farco": "far"}"#);
+        std::env::set_var(
+            "MEMSTORE_CELL_URLS",
+            format!(r#"{{"far": "http://127.0.0.1:{far}"}}"#),
+        );
+    }
+    let (s, issuer, _dir) = start().await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let bob = id_token(&issuer, "bob@acme.com");
+    let carol = id_token(&issuer, "carol@acme.com");
+    let as_alice = format!("Bearer {alice}");
+    let alices = [
+        ("authorization", as_alice.as_str()),
+        ("x-memstore-org", "acme"),
+    ];
+
+    let held = [
+        under_way(&s, "/search", &alices).await,
+        under_way(&s, "/search", &alices).await,
+    ];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, retry) = search_rows(&s, &alice, 1).await;
+    assert_eq!(status, 429, "a third request of alice's at once");
+    assert_eq!(retry.as_deref(), Some("1"));
+    let (status, _) = search_rows(&s, &bob, 1).await;
+    assert_eq!(status, 200, "bob's requests are his own");
+
+    let as_bob = format!("Bearer {bob}");
+    let _bobs = under_way(
+        &s,
+        "/search",
+        &[("authorization", &as_bob), ("x-memstore-org", "acme")],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, retry) = search_rows(&s, &carol, 1).await;
+    assert_eq!(status, 503, "a fourth request on the server at once");
+    assert_eq!(retry.as_deref(), Some("1"));
+    let ready: Value = reqwest::get(format!("{s}/ready"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        ready.get("ready").is_some(),
+        "the probe is answered whatever is under way: {ready}"
+    );
+
+    drop(held);
+    drop(_bobs);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (status, _) = search_rows(&s, &alice, 1).await;
+    assert_eq!(status, 200, "once alice's requests are done");
+
+    // Farco is another cell's: a body for it from nobody known is refused here, and that cell never hears of it.
+    let got = answer_to(
+        &s,
+        &head(&s, "/search", 900_000, &[("x-memstore-org", "farco")]),
+        b"{\"data\": [",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("the server waited for the body of a request for another cell");
+    assert!(got.starts_with("HTTP/1.1 401"), "{got}");
+    assert_eq!(heard.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// Acme's own identity provider can sign in any name it likes, and each one it signs in that acme doesn't hold
+/// is refused and audited (under no org: they aren't acme's). Past a hundred of them, the rest are counted in one
+/// row under the provider, so its names can't take the audit's room for refusals from anyone else's: an
+/// outsider's refusal is still there, and so is bob's in acme's own audit.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_s_provider_can_t_fill_the_audit_with_names_it_mints() {
+    let (s, issuer, _dir) = start().await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let bob = id_token(&issuer, "bob@acme.com");
+    let acme_idp = start_idp().await;
+    let (status, body) = post(
+        &s,
+        "/admin",
+        &alice,
+        &json!({"op": "set_provider", "org": "acme", "provider": {"kind": "oidc", "issuer": acme_idp,
+                "client_ids": [CLIENT_ID], "groups_claim": "groups"}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    for i in 0..150 {
+        let minted = id_token(&acme_idp, &format!("minted{i}@acme.com"));
+        let (status, _) = search_rows(&s, &minted, 1).await;
+        assert_eq!(status, 403, "minted{i}");
+    }
+    let dave = id_token(&issuer, "dave@elsewhere.com");
+    let (status, _) = search_rows(&s, &dave, 1).await;
+    assert_eq!(status, 403);
+    let (status, body) = post(
+        &s,
+        "/admin",
+        &bob,
+        &json!({"op": "create_key", "org": "acme", "name": "bobs", "role": "reader"}),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+
+    let refusals_in = |audit: &Value| -> Vec<Value> {
+        audit["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "refusal")
+            .cloned()
+            .collect()
+    };
+    let (status, acme) = post(&s, "/admin", &alice, &json!({"op": "audit", "org": "acme"})).await;
+    assert_eq!(status, 200, "{acme}");
+    assert!(
+        refusals_in(&acme)
+            .iter()
+            .any(|e| e["actor"] == "bob@acme.com"),
+        "{acme}"
+    );
+    let (status, audit) = post(
+        &s,
+        "/admin",
+        ADMIN_KEY,
+        &json!({"op": "audit", "operator": true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{audit}");
+    let refusals = refusals_in(&audit);
+    let minted = refusals
+        .iter()
+        .filter(|e| e["actor"].as_str().unwrap().starts_with("minted"))
+        .count();
+    assert_eq!(minted, 100, "{refusals:?}");
+    let pooled: i64 = refusals
+        .iter()
+        .filter(|e| e["actor"] == "idp:acme")
+        .map(|e| e["count"].as_i64().unwrap())
+        .sum();
+    assert_eq!(pooled, 50, "{refusals:?}");
+    assert!(
+        refusals.iter().any(|e| e["actor"] == "dave@elsewhere.com"),
+        "{refusals:?}"
+    );
+}
+
+/// Sign-in discovery names the URL the server was given, never the one a request's `Host` claims, and a
+/// server with sign-in won't listen beyond this machine without being given one (MEMSTORE_PUBLIC_URL).
+#[tokio::test(flavor = "multi_thread")]
+async fn sign_in_discovery_never_names_the_caller_s_host() {
+    let (s, _issuer, _dir) = start().await;
+    let port = s.rsplit(':').next().unwrap();
+    let forged = "GET /.well-known/oauth-protected-resource HTTP/1.1\r\nhost: evil.example\r\n\r\n";
+    let got = answer_to(&s, forged, b"", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(
+        got.contains(&format!("http://127.0.0.1:{port}/mcp")),
+        "{got}"
+    );
+    assert!(!got.contains("evil.example"), "{got}");
+    let refused = head(&s, "/mcp", 2, &[]).replacen(
+        &format!("host: 127.0.0.1:{port}"),
+        "host: evil.example",
+        1,
+    );
+    let got = answer_to(&s, &refused, b"{}", Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(got.starts_with("HTTP/1.1 401"), "{got}");
+    assert!(
+        got.contains(&format!(
+            "resource_metadata=\"http://127.0.0.1:{port}/.well-known/oauth-protected-resource\""
+        )),
+        "{got}"
+    );
+    assert!(!got.contains("evil.example"), "{got}");
+
+    // Beyond this machine, a server with sign-in and no URL of its own refuses to start.
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let keys = json!([{"id": "platform", "sha256": sha(ADMIN_KEY), "user": "svc:platform", "admin": true}]);
+    let started = tokio::time::timeout(
+        Duration::from_secs(20),
+        serve_with(
+            free_port(),
+            Scope::Org,
+            vec![],
+            Options {
+                catalog: Some(catalog),
+                token_auth: Some(TokenAuth::new(Some(&keys.to_string()), None).unwrap()),
+                bind: Some("0.0.0.0".into()),
+                ..Default::default()
+            },
+        ),
+    )
+    .await;
+    let err = match started {
+        Ok(Err(e)) => format!("{e:#}"),
+        Ok(Ok(())) => panic!("the server stopped without an error"),
+        Err(_) => {
+            panic!("a server with sign-in listened on every interface without MEMSTORE_PUBLIC_URL")
+        }
+    };
+    assert!(err.contains("MEMSTORE_PUBLIC_URL"), "{err}");
 }
