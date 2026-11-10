@@ -2913,13 +2913,27 @@ pub async fn forget_user(
             })
             .await?;
         changes.extend(removal.iter().map(|e| e.describe()));
+        // The rights again before each step that follows, against the directory as it is then: an admin
+        // demoted after the removal deletes nothing more and leaves no tombstone. What is left is safe (the
+        // person is out of the org, nothing of theirs is half-deleted in a scope: each scope's forget is whole)
+        // and the forget can be run again by someone who may.
+        let still = |dir: &Directory| {
+            may_manage(dir, actor, o, &format!("forget {user}")).map_err(|e| {
+                refused(format!(
+                    "{e:#}: {user} is out of org {o}, but what they wrote there is not all deleted yet; \
+                     an admin of {o} can run the forget again to finish it"
+                ))
+            })
+        };
         let mut total = Forgotten::default();
         for ns in store.org_namespaces(o).await? {
+            still(&Directory::fresh(store).await?)?;
             total.add(&store.forget_in(&ns, &user).await?);
         }
         let detail = serde_json::to_string(&total)?;
         let tomb = store
-            .append_directory_with(|_| {
+            .append_directory_with(|dir| {
+                still(dir)?;
                 Ok(vec![
                     Event::new(&me, "member.forget", o)
                         .user(&user)

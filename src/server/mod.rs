@@ -13157,10 +13157,11 @@ async fn commit_remembered(
     Ok((id, readers))
 }
 
-/// Where `remember_memory` and `/remember` write for this caller. The inbox where there is one; else the served
-/// scope on a single person's store ([`Options::writes_here`]); else an org's or team's memory the directory gave
-/// the caller. The default org is the catalog's existing memory, whose episodes carry their sources' ACLs: it is
-/// written through ingest only.
+/// Where `remember_memory` and `/remember` write for this caller. An org's or team's memory the directory gave
+/// the caller takes their writes, inbox or not: the inbox is one per deployment, drained into the default org's
+/// memory (`deploy/gcp/ingest.sh`), so an org's writes never go there. Else the inbox where there is one; else the
+/// served scope on a single person's store ([`Options::writes_here`]). The default org is the catalog's existing
+/// memory, whose episodes carry their sources' ACLs: it is written through ingest (or the inbox) only.
 fn writes_for(
     state: &State,
     via: &SignIn,
@@ -13169,15 +13170,16 @@ fn writes_for(
     sel_team: Option<&str>,
 ) -> Writes {
     // A person's own scope (`?scope=mine`, the only way a person reaches a user scope but on the dev
-    // loop's server) takes their writes directly, whatever else this server writes to.
-    if matches!(scope, Scope::User(_)) && (via.person || state.fixed()) {
-        Writes::Scope
-    } else if inbox_table().is_some() {
-        Writes::Inbox
-    } else if state.writes_here
+    // loop's server) takes their writes directly, whatever else this server writes to; so does an org's or
+    // team's memory the directory routed the caller to.
+    if (matches!(scope, Scope::User(_)) && (via.person || state.fixed()))
         || (through_directory(state, via, sel_org, sel_team)
             && scope.org_name().is_some_and(|o| o != crate::DEFAULT_ORG))
     {
+        Writes::Scope
+    } else if inbox_table().is_some() {
+        Writes::Inbox
+    } else if state.writes_here {
         Writes::Scope
     } else {
         Writes::No
