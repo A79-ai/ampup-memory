@@ -2,6 +2,7 @@
 name = "memstore-client"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 publish = false
 
 # What runs on a person's machine to reach a team's memory: the sign-in and contexts (`client`), and the coding

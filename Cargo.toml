@@ -75,6 +75,8 @@ tempfile = "3.27.0"
 name = "memstore"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
+publish = false
 
 # No doctests (the doc code blocks are text and json), and the binary has no unit tests of its own: without
 # these `cargo test` would run rustdoc over the crate and link an empty test binary as big as the server.

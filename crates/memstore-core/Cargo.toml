@@ -2,6 +2,7 @@
 name = "memstore-core"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 publish = false
 
 # The store and what it is built on: storage (Iceberg, Lance), search, query, auth and people. The memstore crate

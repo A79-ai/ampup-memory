@@ -2,6 +2,7 @@
 name = "memstore-deps"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
 publish = false
 
 # Dev builds only (memstore's `dylib` feature): every runtime dependency of the workspace in one dynamic library, so
