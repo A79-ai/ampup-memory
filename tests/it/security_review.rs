@@ -11,7 +11,19 @@
 //!   the cloud's metadata service) through their provider's issuer, its keys' URL or a redirect, and the
 //!   refusal reads the same whether or not the host is up;
 //! - an org's schema is read by its members and set only by its admins (not a member, another org's admin
-//!   or a service key), over `/admin`, `/browse` and the CLI; a dry run sets nothing.
+//!   or a service key), over `/admin`, `/browse` and the CLI; a dry run sets nothing;
+//! - the keys file is read again when it changes: a key taken out stops working within seconds, a new one
+//!   works, and a file that doesn't parse keeps the keys last read and says so;
+//! - one bearer is one caller on every server: a directory key made with a file key's plaintext (through a
+//!   server whose keys file doesn't hold it) leaves the bearer refused where the file does hold it;
+//! - removing a person (from the org or a team, or forgetting them) revokes the keys imported in their name,
+//!   and a key whose person a planner from before left behind reads nothing;
+//! - an org that requires its own provider takes no other sign-in: not the server's provider, an app's
+//!   JWT or a file key, only its provider and its own keys; and file keys aren't imported into it;
+//! - a member's view of their org is themselves, the whole view is its admins';
+//! - closure groups pushed for an email don't reach a sign-in through an org's own provider, which
+//!   says what the email is;
+//! - an email that only lower-cases to a member's by Unicode rules (a Kelvin sign for k) is not that member.
 
 use std::time::{Duration, Instant};
 
@@ -27,6 +39,14 @@ const CLIENT_ID: &str = "memstore-cli";
 const ADMIN_KEY: &str = "msk_platform_admin_for_security_review";
 /// A plain (non-admin) file key the operator's keys file gives alice's name.
 const ALICE_FILE_KEY: &str = "msk_file_key_in_alices_name_for_review";
+/// File keys in bob's, carol's, dan's and erin's names (acme's members).
+const BOB_FILE_KEY: &str = "msk_file_key_in_bobs_name_for_the_review";
+const CAROL_FILE_KEY: &str = "msk_file_key_in_carols_name_for_the_review";
+const DAN_FILE_KEY: &str = "msk_file_key_in_dans_name_for_the_review";
+const ERIN_FILE_KEY: &str = "msk_file_key_in_erins_name_for_the_review";
+/// The app's JWTs (`MEMSTORE_JWT_SECRET`): its users' identity, passed on.
+const APP_SECRET: &str = "the-app-jwt-secret-for-the-security-review";
+const APP_ISSUER: &str = "https://app.example";
 const ACME_SECRET: &str = "acme-cli-client-secret-value";
 
 fn free_port() -> u16 {
@@ -41,8 +61,13 @@ fn sha(k: &str) -> String {
     auth::hex(&sha2::Sha256::digest(k.as_bytes()))
 }
 
-/// A person's ID token from the stand-in identity provider.
+/// A person's ID token from the stand-in identity provider, for the server's own client.
 fn id_token(issuer: &str, user: &str) -> String {
+    id_token_for(issuer, user, CLIENT_ID)
+}
+
+/// A person's ID token from the stand-in identity provider, issued to client `aud` (an org's own).
+fn id_token_for(issuer: &str, user: &str, aud: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -51,7 +76,7 @@ fn id_token(issuer: &str, user: &str) -> String {
     header.kid = Some("k1".into());
     jsonwebtoken::encode(
         &header,
-        &json!({"iss": issuer, "aud": CLIENT_ID, "sub": format!("sub-{user}"), "email": user,
+        &json!({"iss": issuer, "aud": aud, "sub": format!("sub-{user}"), "email": user,
                 "email_verified": true, "iat": now, "exp": now + 3600}),
         &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("../fixtures/idp_key.pem"))
             .unwrap(),
@@ -114,6 +139,19 @@ async fn start() -> (String, String, tempfile::TempDir) {
 
 /// [`start`]; `local_issuers`: orgs' providers may be on this machine (`MEMSTORE_ALLOW_LOCAL_ISSUERS`).
 async fn start_with(local_issuers: bool) -> (String, String, tempfile::TempDir) {
+    let (s, issuer, dir, _) = start_on(local_issuers).await;
+    (s, issuer, dir)
+}
+
+/// [`start_with`], also returning the catalog (to start another server on).
+async fn start_on(
+    local_issuers: bool,
+) -> (
+    String,
+    String,
+    tempfile::TempDir,
+    std::sync::Arc<dyn iceberg::Catalog>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let issuer = start_idp().await;
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
@@ -123,16 +161,65 @@ async fn start_with(local_issuers: bool) -> (String, String, tempfile::TempDir) 
         .ensure_scope(&Scope::Org)
         .await
         .unwrap();
-    let keys = json!([
+    let s = serve_on(
+        &catalog,
+        dir.path(),
+        "keys.json",
+        &keys_file_rows(),
+        &issuer,
+        local_issuers,
+    )
+    .await;
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [
+            {"user": "bob@acme.com"}, {"user": "carol@acme.com"},
+            {"user": "dan@acme.com"}, {"user": "erin@acme.com"}]}),
+        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
+    ] {
+        let (status, body) = post(&s, "/admin", ADMIN_KEY, &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+    (s, issuer, dir, catalog)
+}
+
+/// The keys file's rows: the operator's admin key and a plain file key in each of acme's people's names.
+fn keys_file_rows() -> Value {
+    json!([
         {"id": "platform", "sha256": sha(ADMIN_KEY), "user": "svc:platform", "admin": true},
         {"id": "alicefile", "sha256": sha(ALICE_FILE_KEY), "user": "alice@acme.com"},
-    ]);
-    let mut token_auth = TokenAuth::new(Some(&keys.to_string()), None).unwrap();
+        {"id": "bobfile", "sha256": sha(BOB_FILE_KEY), "user": "bob@acme.com"},
+        {"id": "carolfile", "sha256": sha(CAROL_FILE_KEY), "user": "carol@acme.com"},
+        {"id": "danfile", "sha256": sha(DAN_FILE_KEY), "user": "dan@acme.com"},
+        {"id": "erinfile", "sha256": sha(ERIN_FILE_KEY), "user": "erin@acme.com"},
+    ])
+}
+
+/// A server on `catalog` whose keys file (`file` in `dir`, holding `keys`, looked at every 200 ms) is its own,
+/// signing people in through `issuer` and taking the app's JWTs. Returns its URL once it answers.
+async fn serve_on(
+    catalog: &std::sync::Arc<dyn iceberg::Catalog>,
+    dir: &std::path::Path,
+    file: &str,
+    keys: &Value,
+    issuer: &str,
+    local_issuers: bool,
+) -> String {
+    let path = dir.join(file);
+    std::fs::write(&path, keys.to_string()).unwrap();
+    let jwt = auth::JwtConfig::new(
+        auth::KeySource::Secret(APP_SECRET.into()),
+        auth::JwtOptions::new(APP_ISSUER, "memstore"),
+    )
+    .unwrap();
+    let mut token_auth = TokenAuth::from_keys_file(&path, Some(jwt))
+        .unwrap()
+        .reload_every(Duration::from_millis(200));
     if local_issuers {
         token_auth = token_auth.allow_local_issuers();
     }
     let token_auth = token_auth.with_oidc(
-        OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+        OidcConfig::discover(issuer, vec![CLIENT_ID.into()])
             .await
             .unwrap(),
     );
@@ -142,7 +229,7 @@ async fn start_with(local_issuers: bool) -> (String, String, tempfile::TempDir) 
         Scope::Org,
         vec![],
         Options {
-            catalog: Some(catalog),
+            catalog: Some(catalog.clone()),
             token_auth: Some(token_auth),
             secret_env: Some(
                 [(
@@ -163,16 +250,39 @@ async fn start_with(local_issuers: bool) -> (String, String, tempfile::TempDir) 
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    for change in [
-        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
-        json!({"op": "invite", "org": "acme", "members": [
-            {"user": "bob@acme.com"}, {"user": "carol@acme.com"}]}),
-        json!({"op": "create_org", "org": "globex", "admin": "gary@globex.com"}),
-    ] {
-        let (status, body) = post(&s, "/admin", ADMIN_KEY, &change).await;
-        assert_eq!(status, 200, "{change}: {body}");
+    s
+}
+
+/// An app's JWT for `user` (the app passes on who its user is).
+fn app_jwt(user: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &json!({"iss": APP_ISSUER, "aud": "memstore", "sub": user, "email": user, "exp": now + 3600}),
+        &jsonwebtoken::EncodingKey::from_secret(APP_SECRET.as_bytes()),
+    )
+    .unwrap()
+}
+
+/// `/me` with `bearer`, selecting org `org`: its status and answer (`scope` is the scope it gets, `refused`
+/// why not).
+async fn me_in(server: &str, bearer: &str, org: &str) -> (u16, Value) {
+    post(server, &format!("/me?org={org}"), bearer, &json!({})).await
+}
+
+/// Poll `check` every 100 ms until it holds, for at most 10 s; whether it did.
+async fn within<F: std::future::Future<Output = bool>>(mut check: impl FnMut() -> F) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if check().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    (s, issuer, dir)
+    false
 }
 
 /// A POST with `bearer`: the HTTP status and the JSON answer.
@@ -665,4 +775,441 @@ async fn a_provider_s_answers_can_t_send_the_server_to_internal_hosts() {
     // A redirect on this machine is vetted and followed, and the provider works.
     let (status, body) = post(&s, "/admin", &alice, &set(format!("{idp}/hop"))).await;
     assert_eq!(status, 200, "{body}");
+}
+
+/// The keys file is read again when it changes, on a running server: a key taken out of it is refused within
+/// seconds, one put in works, and a file that doesn't parse (or is gone) keeps the keys last read, with
+/// `memstore_keys_file_failing` at 1 until it reads again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_keys_file_is_read_again_when_it_changes() {
+    let (s, _issuer, dir) = start().await;
+    let path = dir.path().join("keys.json");
+    let me_status = |bearer: &'static str| {
+        let s = s.clone();
+        async move { post(&s, "/me", bearer, &json!({})).await.0 }
+    };
+    assert_eq!(me_status(BOB_FILE_KEY).await, 200);
+    const NEW_KEY: &str = "msk_a_key_put_in_the_file_while_serving";
+    assert_eq!(me_status(NEW_KEY).await, 401);
+
+    // Bob's key taken out, a new one put in: no restart.
+    let mut rows: Vec<Value> = keys_file_rows()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["id"] != "bobfile")
+        .cloned()
+        .collect();
+    rows.push(json!({"id": "newfile", "sha256": sha(NEW_KEY), "user": "carol@acme.com"}));
+    std::fs::write(&path, json!(rows).to_string()).unwrap();
+    assert!(
+        within(|| async { me_status(BOB_FILE_KEY).await == 401 }).await,
+        "a key taken out of the keys file still works"
+    );
+    assert!(
+        within(|| async { me_status(NEW_KEY).await == 200 }).await,
+        "a key put in the keys file doesn't work"
+    );
+
+    // Half-written, then gone: the keys last read stay, and the server says the file is failing.
+    let failing = || {
+        let s = s.clone();
+        async move {
+            let r = reqwest::Client::new()
+                .get(format!("{s}/metrics"))
+                .bearer_auth(ADMIN_KEY)
+                .send()
+                .await
+                .unwrap();
+            r.text()
+                .await
+                .unwrap()
+                .lines()
+                .any(|l| l == "memstore_keys_file_failing 1")
+        }
+    };
+    for broken in [Some("[{\"id\": \"platform\", \"sha256\": "), None] {
+        match broken {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        }
+        assert!(within(failing).await, "a broken keys file isn't reported");
+        assert_eq!(
+            me_status(NEW_KEY).await,
+            200,
+            "a broken keys file dropped the keys"
+        );
+        assert_eq!(
+            me_status(BOB_FILE_KEY).await,
+            401,
+            "a broken keys file brought a key back"
+        );
+    }
+    std::fs::write(&path, json!(rows).to_string()).unwrap();
+    assert!(
+        within(|| async { !failing().await }).await,
+        "the keys file reads again, but is still reported failing"
+    );
+}
+
+/// A bearer is one caller on every server. Where the keys file holds a key, no directory key is made with it.
+/// One made anyway, through a server whose keys file doesn't hold it, is that directory key there; where the
+/// keys file holds it, the bearer then names two callers, and is refused rather than served as the file key.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_bearer_is_one_caller_on_every_server() {
+    let (s, issuer, dir, catalog) = start_on(true).await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let create = |key: &str| json!({"op": "create_key", "org": "acme", "name": "twin", "role": "reader", "key": key});
+    // Where the keys file holds it (an admin key above all), it isn't made.
+    for key in [CAROL_FILE_KEY, ADMIN_KEY] {
+        let (status, body) = post(&s, "/admin", &alice, &create(key)).await;
+        assert_eq!(status, 403, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("already in use"),
+            "{body}"
+        );
+    }
+    let (_, me) = me_in(&s, CAROL_FILE_KEY, "acme").await;
+    assert_eq!(me["user"], "carol@acme.com", "{me}");
+
+    // A second server on the same catalog, whose keys file holds the admin key only: there, carol's file key
+    // is nobody's, and alice makes a directory key of it.
+    let other = serve_on(
+        &catalog,
+        dir.path(),
+        "other-keys.json",
+        &json!([{"id": "platform", "sha256": sha(ADMIN_KEY), "user": "svc:platform", "admin": true}]),
+        &issuer,
+        true,
+    )
+    .await;
+    assert_eq!(post(&other, "/me", CAROL_FILE_KEY, &json!({})).await.0, 401);
+    let (status, body) = post(&other, "/admin", &alice, &create(CAROL_FILE_KEY)).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, me) = me_in(&other, CAROL_FILE_KEY, "acme").await;
+    assert_eq!(me["user"], "key:acme/twin", "{me}");
+
+    // Where the keys file holds it, the bearer is now two callers: neither (once the first server sees the
+    // key, within its 5 s cache), never carol there and the key here.
+    assert!(
+        within(|| async { post(&s, "/me", CAROL_FILE_KEY, &json!({})).await.0 == 401 }).await,
+        "a bearer that is a file key here and a directory key there is served as the file key here"
+    );
+    let (status, me) = me_in(&s, CAROL_FILE_KEY, "acme").await;
+    assert_eq!(status, 401, "{me}");
+
+    // Revoked, the file key is the file's again.
+    let (status, body) = post(
+        &other,
+        "/admin",
+        &alice,
+        &json!({"op": "revoke_key", "org": "acme", "name": "twin"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        within(|| async { me_in(&s, CAROL_FILE_KEY, "acme").await.1["user"] == "carol@acme.com" })
+            .await,
+        "the file key stayed refused after the directory key was revoked"
+    );
+}
+
+/// A file key imported into the directory reads no more than its person does. Removing them from the org, or
+/// from the team the key reads, or forgetting them, revokes it in the same commit (and its file twin with it);
+/// and a key whose person a planner from before this left behind (a removal with no revoke) reads nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_person_revokes_the_keys_imported_in_their_name() {
+    let (s, issuer, _dir, catalog) = start_on(true).await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    for change in [
+        json!({"op": "create_team", "org": "acme", "team": "deals"}),
+        json!({"op": "add_to_team", "org": "acme", "team": "deals", "users": ["carol@acme.com"]}),
+    ] {
+        let (status, body) = post(&s, "/admin", &alice, &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+    // Each person's file key imports itself: carol's into her team, the others' into the org.
+    for (key, team) in [
+        (BOB_FILE_KEY, None),
+        (CAROL_FILE_KEY, Some("deals")),
+        (DAN_FILE_KEY, None),
+        (ERIN_FILE_KEY, None),
+    ] {
+        let (status, body) = post(
+            &s,
+            "/admin",
+            key,
+            &json!({"op": "import_keys", "org": "acme", "team": team, "role": "reader", "self": true}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    // A key selecting nothing gets its own scope.
+    let scope_of = |key: &'static str| {
+        let s = s.clone();
+        async move { post(&s, "/me", key, &json!({})).await.1["scope"].clone() }
+    };
+    assert_eq!(scope_of(BOB_FILE_KEY).await, "org:acme");
+    assert_eq!(scope_of(CAROL_FILE_KEY).await, "team:acme/deals");
+    let keys = || {
+        let s = s.clone();
+        async move {
+            let (_, v) = post(
+                &s,
+                "/admin",
+                ADMIN_KEY,
+                &json!({"op": "show", "org": "acme"}),
+            )
+            .await;
+            v["view"]["keys"]
+                .as_object()
+                .map(|k| k.keys().cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        }
+    };
+    assert_eq!(
+        keys().await,
+        ["bobfile", "carolfile", "danfile", "erinfile"]
+    );
+
+    // Bob out of the org, carol out of her team, dan forgotten: their keys go in the same change.
+    for (change, gone) in [
+        (
+            json!({"op": "remove_member", "org": "acme", "user": "bob@acme.com"}),
+            "bobfile",
+        ),
+        (
+            json!({"op": "remove_from_team", "org": "acme", "team": "deals", "users": ["carol@acme.com"]}),
+            "carolfile",
+        ),
+        (
+            json!({"op": "forget_user", "org": "acme", "user": "dan@acme.com"}),
+            "danfile",
+        ),
+    ] {
+        let (status, body) = post(&s, "/admin", &alice, &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+        assert!(
+            body["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str().unwrap().contains(&format!("revoke key {gone}"))),
+            "{change} left the key imported in their name: {body}"
+        );
+        assert!(!keys().await.contains(&gone.to_string()), "{change}");
+    }
+    // Refused (within the 5 s key cache), the file twin too: the revoke retired its hash, so it is not read
+    // as the person any more either.
+    for key in [BOB_FILE_KEY, CAROL_FILE_KEY, DAN_FILE_KEY] {
+        assert!(
+            within(|| async { post(&s, "/me", key, &json!({})).await.0 == 401 }).await,
+            "a key imported in a removed person's name still signs in"
+        );
+    }
+    let (status, body) = post(
+        &s,
+        "/admin",
+        BOB_FILE_KEY,
+        &json!({"op": "import_keys", "org": "acme", "role": "reader", "self": true}),
+    )
+    .await;
+    assert_eq!(status, 401, "a revoked key imported itself again: {body}");
+
+    // Erin removed by a planner from before this (a removal, and no revoke): her key reads nothing.
+    Store::new(catalog)
+        .append_directory_with(|_| {
+            Ok(vec![
+                memstore::people::directory::Event::new("old-cli", "member.remove", "acme")
+                    .user("erin@acme.com"),
+            ])
+        })
+        .await
+        .unwrap();
+    assert!(
+        within(|| async { scope_of(ERIN_FILE_KEY).await.is_null() }).await,
+        "a key imported in a removed person's name still reads the org"
+    );
+    let (_, me) = post(&s, "/me", ERIN_FILE_KEY, &json!({})).await;
+    assert!(me["memberships"].as_object().unwrap().is_empty(), "{me}");
+}
+
+/// An org that requires its own identity provider takes no other way in, a person's or a service's: not the
+/// server's provider, not an app's JWT, not a file key in a member's name. Its provider and its own keys get
+/// in; a file key isn't imported into it. Its members see themselves in its view, its admins the whole of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_that_requires_its_provider_takes_no_other_sign_in() {
+    let (s, issuer, _dir) = start().await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let carol = id_token(&issuer, "carol@acme.com");
+    // Acme's own provider: another issuer.
+    let acme_idp = start_idp().await;
+    let carol_own = id_token_for(&acme_idp, "carol@acme.com", "acme-cli");
+    let carol_app = app_jwt("carol@acme.com");
+    let provider = |required: bool| {
+        json!({"op": "set_provider", "org": "acme", "provider": {"kind": "oidc", "issuer": acme_idp,
+               "client_ids": ["acme-cli"], "groups_claim": "groups", "required": required}})
+    };
+    let (status, body) = post(&s, "/admin", &alice, &provider(false)).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(
+        &s,
+        "/admin",
+        &alice,
+        &json!({"op": "create_key", "org": "acme", "name": "svc", "role": "reader",
+                "key": "msk_acmes_own_reader_key_for_the_review_x"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let ways: [(&str, &str); 5] = [
+        ("the server's provider", &carol),
+        ("an app's JWT", &carol_app),
+        ("a file key", CAROL_FILE_KEY),
+        ("acme's provider", &carol_own),
+        (
+            "acme's own key",
+            "msk_acmes_own_reader_key_for_the_review_x",
+        ),
+    ];
+    // Not required: every way in reads acme.
+    for (way, bearer) in ways {
+        let (status, me) = me_in(&s, bearer, "acme").await;
+        assert_eq!(status, 200, "{way}: {me}");
+        assert!(me["scope"].is_string(), "{way}: {me}");
+    }
+
+    // Required: its provider and its keys only.
+    let (status, body) = post(&s, "/admin", &alice, &provider(true)).await;
+    assert_eq!(status, 200, "{body}");
+    for (way, bearer) in ways {
+        let (status, me) = me_in(&s, bearer, "acme").await;
+        assert_eq!(status, 200, "{way}: {me}");
+        let gets_in = matches!(way, "acme's provider" | "acme's own key");
+        assert_eq!(me["scope"].is_string(), gets_in, "{way}: {me}");
+        if !gets_in {
+            assert!(
+                me["refused"]
+                    .as_str()
+                    .unwrap()
+                    .contains("own identity provider only"),
+                "{way}: {me}"
+            );
+        }
+    }
+    // A file key isn't imported into it: the import would read more than the key does.
+    let (status, body) = post(
+        &s,
+        "/admin",
+        CAROL_FILE_KEY,
+        &json!({"op": "import_keys", "org": "acme", "role": "reader", "self": true}),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("own identity provider only"),
+        "{body}"
+    );
+
+    // The org's view: a member (through its provider) sees themselves; its admin the whole org.
+    let alice_own = id_token_for(&acme_idp, "alice@acme.com", "acme-cli");
+    let show = json!({"op": "show", "org": "acme"});
+    let (status, body) = post(&s, "/admin", &carol_own, &show).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["view"]["members"],
+        json!({"carol@acme.com": "member"}),
+        "{body}"
+    );
+    for hidden in ["keys", "provider", "domains", "pending"] {
+        assert!(body["view"].get(hidden).is_none(), "{hidden}: {body}");
+    }
+    let (status, body) = post(&s, "/admin", &alice_own, &show).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["view"]["members"]["bob@acme.com"].is_string(),
+        "{body}"
+    );
+    assert!(body["view"]["keys"]["svc"].is_object(), "{body}");
+}
+
+/// Closure groups (`/closure`) are pushed for an email. A sign-in through an org's own provider, which says
+/// what the email is, doesn't get them: only one through the server's provider (or a key, an app's JWT, a
+/// gateway) does.
+#[tokio::test(flavor = "multi_thread")]
+async fn closure_groups_don_t_reach_a_sign_in_through_an_org_s_own_provider() {
+    let (s, issuer, _dir) = start().await;
+    let alice = id_token(&issuer, "alice@acme.com");
+    let acme_idp = start_idp().await;
+    let (status, body) = post(
+        &s,
+        "/admin",
+        &alice,
+        &json!({"op": "set_provider", "org": "acme", "provider": {"kind": "oidc", "issuer": acme_idp,
+               "client_ids": ["acme-cli"], "groups_claim": "groups"}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // Gary's groups, pushed for his email. Acme's provider could put that email in a token of its own.
+    let (status, body) = post(
+        &s,
+        "/closure",
+        ADMIN_KEY,
+        &json!({"user": "gary@globex.com", "add": ["group:board"], "remove": []}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let groups = |bearer: String| {
+        let s = s.clone();
+        async move {
+            let (status, me) = post(&s, "/me", &bearer, &json!({})).await;
+            assert_eq!(status, 200, "{me}");
+            me["groups"].clone()
+        }
+    };
+    let held = groups(id_token(&issuer, "gary@globex.com")).await;
+    assert!(
+        held.as_array().unwrap().contains(&json!("group:board")),
+        "{held}"
+    );
+    let posed = groups(id_token_for(&acme_idp, "gary@globex.com", "acme-cli")).await;
+    assert!(
+        !posed.as_array().unwrap().contains(&json!("group:board")),
+        "acme's provider got gary's pushed groups: {posed}"
+    );
+}
+
+/// User ids fold ASCII letters only: an email that only Unicode case rules fold into a member's (a Kelvin sign
+/// for k) signs in as someone else, who is not that member.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_email_that_only_folds_into_a_members_is_not_that_member() {
+    let (s, issuer, _dir) = start().await;
+    let (status, me) = me_in(&s, &id_token(&issuer, "BOB@ACME.COM"), "acme").await;
+    assert_eq!(status, 200, "{me}");
+    assert_eq!(
+        me["scope"], "org:acme",
+        "an upper-case email is the member: {me}"
+    );
+    let (status, body) = post(
+        &s,
+        "/admin",
+        ADMIN_KEY,
+        &json!({"op": "add_member", "org": "acme", "user": "kim@acme.com"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // U+212A KELVIN SIGN lower-cases to a plain k by Unicode rules.
+    for spoof in ["\u{212A}im@acme.com", "\u{212A}IM@ACME.COM"] {
+        let (status, me) = me_in(&s, &id_token(&issuer, spoof), "acme").await;
+        assert_eq!(status, 200, "{me}");
+        assert!(me["scope"].is_null(), "{spoof:?} signed in as kim: {me}");
+        assert!(
+            me["memberships"].as_object().unwrap().is_empty(),
+            "{spoof:?}: {me}"
+        );
+    }
+    let (_, me) = me_in(&s, &id_token(&issuer, "Kim@Acme.com"), "acme").await;
+    assert_eq!(me["scope"], "org:acme", "{me}");
 }

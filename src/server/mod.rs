@@ -488,6 +488,8 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::extract::cache::CALLS.clone()));
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
     metrics.register(Box::new(crate::metrics::EXPIRED_KEY_REFUSALS.clone()));
+    metrics.register(Box::new(crate::metrics::KEYS_FILE_FAILING.clone()));
+    metrics.register(Box::new(crate::metrics::KEYS_FILE_RELOADS.clone()));
     metrics.register(Box::new(routing::SLOW_ROUTES.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
@@ -592,6 +594,9 @@ pub async fn serve_with(
         }
     }
     tokio::spawn(flush_key_uses(state.clone()));
+    if state.token_auth().is_some_and(|a| a.keys_file().is_some()) {
+        tokio::spawn(keys_file_watch(state.clone()));
+    }
     // Session rows are committed in batches, never per step (`crate::sessions::flush`).
     tokio::spawn(crate::sessions::flush_every());
     // What this process counts (usage, alert readings), written for whichever process sends telemetry.
@@ -1964,6 +1969,16 @@ async fn request_principal(
                                 "api key {} was revoked from the directory",
                                 f.id
                             );
+                            // A directory key made with this bearer (on a server whose keys file
+                            // doesn't hold it, or with --direct) is another caller: the bearer names
+                            // two, so it names neither, here or there (where it is that key alone,
+                            // and is refused here: never one caller on one server and another
+                            // elsewhere).
+                            anyhow::ensure!(
+                                !d.keys.iter().any(|k| k.sha256 == f.sha256),
+                                "api key {} is also a directory key: it names two callers, so neither",
+                                f.id
+                            );
                             as_file_key = Some(f.sha256.clone());
                             auth.authenticate(token).await?
                         } else {
@@ -2000,7 +2015,17 @@ async fn request_principal(
             let who = if c.person || via.key.is_some() {
                 // Anyone an identity provider knows can sign in, and an org's key reads its own scope:
                 // they hold nothing until the directory says so, not even the deployment's groups.
-                Principal::from_parts(c.user.clone(), state.closures.apply(&c.user, vec![]))
+                // Closures (`/closure`, the team csv) name people by their email alone, so they hold only
+                // for a sign-in whose email the deployment trusts: its own provider, the Auth0 tenant's own
+                // connections, a key. An org's own provider (or an Auth0 Organization's enterprise
+                // connection) says what the email is, and could name anyone's to get their groups.
+                let org_says_who =
+                    via.key.is_none() && via.orgs.is_some() && !(via.auth0 && via.verified_email);
+                let groups = match org_says_who {
+                    true => vec![],
+                    false => state.closures.apply(&c.user, vec![]),
+                };
+                Principal::from_parts(c.user.clone(), groups)
             } else {
                 token_principal(state, c.user, c.groups)
             };
@@ -2024,6 +2049,34 @@ async fn request_principal(
         cache.insert(key, (std::time::Instant::now(), p.clone()));
     }
     Ok(plain(p))
+}
+
+/// Reads the keys file again whenever it changes, for as long as the server runs: its keys take effect at once,
+/// whole, so a key taken out of the file is refused here within a poll. One that can't be read or doesn't
+/// parse keeps the keys last read, and says so (the log, `memstore_keys_file_failing`).
+async fn keys_file_watch(state: Arc<State>) {
+    let Some((path, every)) = state
+        .token_auth()
+        .and_then(|a| a.keys_file())
+        .map(|(p, e)| (p.display().to_string(), e))
+    else {
+        return;
+    };
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let Some(auth) = state.token_auth() else {
+            return;
+        };
+        match auth.reload_keys_file() {
+            Ok(Some((keys, admins))) => {
+                eprintln!("keys file {path} changed: {keys} keys now ({admins} admin)")
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("ALERT keys file {path}: {e:#}"),
+        }
+    }
 }
 
 /// The identity providers orgs connected (`memstore auth setup`) and their service keys (`memstore
@@ -2200,14 +2253,11 @@ async fn token_auth_from_env() -> Result<auth::TokenAuth> {
             Some(auth::JwtConfig::new(keys, opts)?)
         }
     };
-    let keys = match var("MEMSTORE_API_KEYS") {
-        Some(path) => Some(
-            std::fs::read_to_string(&path)
-                .map_err(|e| anyhow::anyhow!("MEMSTORE_API_KEYS {path}: {e}"))?,
-        ),
-        None => None,
+    // Read again whenever it changes (`keys_file_watch`): a key taken out of it stops working with no restart.
+    let mut auth = match var("MEMSTORE_API_KEYS") {
+        Some(path) => auth::TokenAuth::from_keys_file(std::path::Path::new(&path), jwt)?,
+        None => auth::TokenAuth::new(None, jwt)?,
     };
-    let mut auth = auth::TokenAuth::new(keys.as_deref(), jwt)?;
     if var("MEMSTORE_ALLOW_LOCAL_ISSUERS").is_some_and(|v| v == "1") {
         auth = auth.allow_local_issuers();
     }
@@ -7182,9 +7232,24 @@ async fn directory_change(
             .with_usage(&state.key_usage(&store).await);
         let access = dir.access(who.user(), via);
         let mine = |o: &str| superuser || via.operator || access.contains_key(o);
+        // The whole org: the operator, its admins (a person: a file key in an admin's name manages nothing),
+        // and its directory key (a SCIM bridge syncs its members). Anyone else in it sees themselves.
+        let whole = |o: &str| {
+            superuser
+                || via.operator
+                || access.get(o).is_some_and(|a| {
+                    via.directory_key().is_some()
+                        || (via.file_key.is_none()
+                            && a.role == crate::people::directory::Role::Admin)
+                })
+        };
         return Ok(match req["org"].as_str() {
             None => json!({"view": dir.orgs.keys().filter(|o| mine(o)).collect::<Vec<_>>()}),
-            Some(o) if mine(o) => json!({"view": dir.orgs.get(o)}),
+            Some(o) if whole(o) => json!({"view": dir.orgs.get(o)}),
+            Some(o) if mine(o) => match (dir.orgs.get(o), access.get(o)) {
+                (Some(org), Some(a)) => json!({"view": org.member_view(who.user(), a)}),
+                _ => json!({"view": null}),
+            },
             Some(o) => {
                 return Err(Refused(format!("{} is not a member of org {o}", who.user())).into());
             }
@@ -7869,6 +7934,7 @@ async fn directory_change(
             via: via.clone(),
             owner: false,
             vouched_keys: Default::default(),
+            file_keys: Default::default(),
         };
         let org = req["org"].as_str();
         if req["op"] == "export_org" {
@@ -7961,12 +8027,6 @@ async fn directory_change(
     // An imported row must be the key this server holds under that sha256, if it holds one: nobody can
     // pass off an operator's file key (an admin key above all) as a lesser one and so take it over.
     let mut vouched = std::collections::BTreeSet::new();
-    // One key, one caller: a new key may not be one of this server's file keys.
-    if let (Change::CreateKey { key, .. }, Some(auth)) = (&change, state.token_auth())
-        && auth.file_key(&key.sha256()).is_some()
-    {
-        return Err(Refused("that key is already in use".into()).into());
-    }
     if let (Change::ImportKeys { keys, .. }, Some(auth)) = (&change, state.token_auth()) {
         use crate::people::directory::user_id;
         for k in keys {
@@ -7986,12 +8046,17 @@ async fn directory_change(
             }
         }
     }
+    // One key, one caller: a new key may not be one of this server's file keys (`plan`, `CreateKey`).
     let actor = Actor {
         user: who.user().to_string(),
         superuser,
         via: via.clone(),
         owner: false,
         vouched_keys: vouched,
+        file_keys: state
+            .token_auth()
+            .map(|a| a.file_key_hashes())
+            .unwrap_or_default(),
     };
     let dry_run = req["dry_run"] == true;
     // The operators' Organization makes operators; bound to an org, it would also sign them in there.

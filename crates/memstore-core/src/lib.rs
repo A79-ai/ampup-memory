@@ -35,6 +35,16 @@ pub mod workspace;
 
 /// The tool every `remember_memory` episode's source starts with.
 pub const REMEMBER_SOURCE: &str = "mcp:remember_memory";
+/// Whether `source` is a `remember_memory` note by `user` (`mcp:remember_memory:<user>:…`), their id compared
+/// as user ids are ([`people::directory::user_id`]: ASCII letters folded). A note written before ids were
+/// compared that way names its author as Unicode case rules lower-cased them, and is theirs too (what
+/// forgetting them erased then, it still erases).
+pub fn remembered_by(source: &str, user: &str) -> bool {
+    let ascii = format!("{REMEMBER_SOURCE}:{}:", people::directory::user_id(user));
+    let legacy = format!("{REMEMBER_SOURCE}:{}:", user.trim().to_lowercase());
+    source.to_ascii_lowercase().starts_with(&ascii) || source.to_lowercase().starts_with(&legacy)
+}
+
 /// The source family of one person's own learned advice, `advice:mine:<user id>`: forgetting the person deletes
 /// it, as it does what they wrote ([`REMEMBER_SOURCE`]).
 pub const PERSONAL_ADVICE_SOURCE: &str = "advice:mine:";
@@ -5832,7 +5842,6 @@ impl Store {
             self.rows(&ns, EPISODES),
             self.rows(&ns, FACTS)
         )?;
-        let prefix = format!("{REMEMBER_SOURCE}:{}:", people::directory::user_id(user));
         let mine = format!(
             "{PERSONAL_ADVICE_SOURCE}{}",
             auth::acl::norm_id(user.trim())
@@ -5846,7 +5855,7 @@ impl Store {
             );
             for i in 0..b.num_rows() {
                 if vis.committed.contains(&commit[i])
-                    && (source[i].to_lowercase().starts_with(&prefix) || source[i] == mine)
+                    && (remembered_by(&source[i], user) || source[i] == mine)
                 {
                     from.insert(id[i].clone());
                 }
