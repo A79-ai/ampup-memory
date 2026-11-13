@@ -276,8 +276,13 @@ impl Client {
     /// Whether this calls a team's server with nobody signed in to it: every request would be refused, so the
     /// start says how to sign in rather than the memory going quiet. A server on this machine needs no sign-in.
     fn unsigned_remote(&self) -> bool {
+        matches!(self.auth, Auth::Fixed(None)) && !self.on_this_machine()
+    }
+
+    /// Whether the server is on this machine (`serve --local`), which needs no sign-in.
+    fn on_this_machine(&self) -> bool {
         let local = ["http://127.0.0.1", "http://localhost", "http://[::1]"];
-        matches!(self.auth, Auth::Fixed(None)) && !local.iter().any(|l| self.url.starts_with(l))
+        local.iter().any(|l| self.url.starts_with(l))
     }
 
     /// Who this client calls as, for `status`: the signed-in user, a given token, or nobody.
@@ -1291,6 +1296,11 @@ async fn report(client: &Client) -> Result<()> {
             println!("calling as {}", client.caller().await);
             if how != "down" {
                 println!("sign in again: {}", crate::client::sign_in_hint());
+            } else if client.on_this_machine() {
+                println!(
+                    "start it: `ampup-memory service install` keeps it running in the background \
+                     (`ampup-memory service status` says how it is), or `ampup-memory serve --local` in a terminal"
+                );
             }
             return Err(e);
         }

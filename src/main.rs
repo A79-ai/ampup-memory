@@ -193,7 +193,17 @@ enum Cmd {
         /// AMPUP_MEMORY_SERVE_WORKSPACES=1)
         #[arg(long)]
         workspaces: bool,
+        /// With --local: start it detached (output to DIR/logs/serve.log) and return once it is ready; nothing to do
+        /// where an AmpUp Memory server already answers on the port
+        #[arg(long, requires = "local")]
+        background: bool,
     },
+    /// Keep `serve --local` running in the background, started at login and again if it stops: a LaunchAgent on
+    /// macOS, a systemd user unit on Linux, logging to DIR/logs/serve.log. `install [DIR] [--port p]` (again: rewrites
+    /// it for this binary and restarts it), `uninstall` (stops it; the data stays), `status`, `restart`,
+    /// `logs [-f] [-n lines]`
+    #[command(subcommand)]
+    Service(ServiceCmd),
     /// Expire all but the last `keep` Iceberg snapshots of the system tables and a scope's tables, and delete the
     /// metadata only they named (every commit does this as it goes, and serve on a timer)
     Maintain {
@@ -609,6 +619,39 @@ enum SchemaCmd {
     },
     /// Check a schema (a built-in name or a JSON file) without a catalog; prints its summary
     Check { schema: String },
+}
+
+/// `ampup-memory service`: the local server kept running in the background.
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Install the service and start it (again: rewrite it for this binary and restart it). The model it learns
+    /// with is this environment's key (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY or AMPUP_MEMORY_LLM*),
+    /// kept in DIR/llm.json, readable by you alone, never in the service's file; at a terminal with none set and
+    /// none chosen before, it asks
+    Install {
+        /// Where the memory lives
+        #[arg(value_name = "DIR", default_value = "~/.ampup-memory")]
+        dir: String,
+        /// The port it serves on, on 127.0.0.1 (the hooks call 8080 unless AMPUP_MEMORY_URL says otherwise)
+        #[arg(long, default_value_t = memstore::service::PORT)]
+        port: u16,
+    },
+    /// Stop the service and remove it. The data stays
+    Uninstall,
+    /// Whether it is installed and running: its pid, port, data, log, and whether it answers. Exits non-zero
+    /// when it isn't installed or doesn't answer
+    Status,
+    /// Restart it (after changing DIR/llm.json, say)
+    Restart,
+    /// Its log (DIR/logs/serve.log)
+    Logs {
+        /// Keep printing what it writes
+        #[arg(short, long)]
+        follow: bool,
+        /// How many lines to print first
+        #[arg(short = 'n', long, default_value_t = 50)]
+        lines: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1043,6 +1086,9 @@ fn jemalloc_stats() -> String {
 }
 
 fn main() -> Result<()> {
+    // Under the background service (or `serve --local --background`): this process writes its own log, capped.
+    // SAFETY: first in main: no other thread runs yet.
+    unsafe { memstore::service::own_log_from_env() };
     // The old names (MEMSTORE_*, ~/.memstore) read as the new ones, before anything reads them.
     // SAFETY: first in main: no other thread runs yet.
     unsafe { memstore::naming::startup() };
@@ -1770,10 +1816,31 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             port,
             groups,
             local: Some(dir),
+            background: true,
+            ..
+        } => {
+            Scope::parse(scope)?;
+            let dir = memstore::service::data_dir(dir)?;
+            return memstore::service::background(&dir, scope, *port, groups.as_deref()).await;
+        }
+        Cmd::Serve {
+            scope,
+            port,
+            groups,
+            local: Some(dir),
             ..
         } => {
             let groups = groups.as_deref().map_or(vec![], memstore::split_list);
             return serve_local(dir, *port, Scope::parse(scope)?, groups).await;
+        }
+        Cmd::Service(c) => {
+            return match c {
+                ServiceCmd::Install { dir, port } => memstore::service::install(dir, *port).await,
+                ServiceCmd::Uninstall => memstore::service::uninstall().await,
+                ServiceCmd::Status => memstore::service::status().await,
+                ServiceCmd::Restart => memstore::service::restart().await,
+                ServiceCmd::Logs { follow, lines } => memstore::service::logs(*follow, *lines),
+            };
         }
         Cmd::Index(IndexArgs {
             cmd: None,
@@ -2624,6 +2691,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             groups,
             local,
             workspaces,
+            ..
         } => {
             let groups = groups.map_or(vec![], |g| memstore::split_list(&g));
             anyhow::ensure!(
@@ -2751,6 +2819,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Preflight(_)
         | Cmd::SupportBundle { .. }
         | Cmd::Hooks { .. }
+        | Cmd::Service(_)
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)
@@ -3299,12 +3368,10 @@ fn on_local(dir: &std::path::Path, catalog: std::sync::Arc<dyn iceberg::Catalog>
 /// `memstore serve --local [DIR]`: everything under one directory on this machine. The one caller reads as
 /// the groups given, else `local`; memories shared with `group:local` (or `*`) are theirs.
 async fn serve_local(dir: &str, port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
-    let dir = match dir.strip_prefix("~/") {
-        // The default: the state directory, still ~/.memstore where moving it failed (memstore::naming).
-        Some(memstore::naming::STATE_DIR) => memstore::naming::current_state_dir(),
-        Some(rest) => std::path::PathBuf::from(std::env::var("HOME")?).join(rest),
-        None => std::path::PathBuf::from(dir),
-    };
+    // The default: the state directory, still ~/.memstore where moving it failed (memstore::naming).
+    let dir = memstore::service::data_dir(dir)?;
+    // A port already served (the background service, most likely) is said so, not a bind error after the start.
+    memstore::service::refuse_if_taken(port, &dir).await?;
     // Every request reads as the one local caller, with no sign-in: never reachable from another machine.
     // The bind is fixed below whatever the environment says; a different one asked for is a mistake to report.
     if let Ok(bind) = std::env::var("AMPUP_MEMORY_SERVE_BIND") {

@@ -84,6 +84,7 @@ pub mod qa_log;
 pub mod report;
 pub mod runs;
 pub mod server;
+pub mod service;
 pub mod session_prs;
 pub mod sessions;
 pub mod support_bundle;

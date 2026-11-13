@@ -19,9 +19,34 @@ environment names. Stop the server first: one process owns a directory at a time
 | Command | What it does |
 |---|---|
 | `ampup-memory serve [scope] [port] [groups] [--local [DIR]] [--workspaces]` | The HTTP and MCP server. `scope` defaults to `org`, `port` to 8080. `--local` keeps everything under one directory (default `~/.ampup-memory`), with no sign-in, bound to 127.0.0.1. |
+| `ampup-memory serve --local [DIR] --background` | The same, started detached (output to `DIR/logs/serve.log`). Returns once it is ready; does nothing if an AmpUp Memory server already answers on the port. |
+| `ampup-memory service install [DIR] [--port p]` | Keep `serve --local` running in the background: started now, at login and again if it stops. Run it again to pick up a new binary. |
+| `ampup-memory service status\|restart\|logs [-f] [-n lines]\|uninstall` | How the service is (pid, port, data, log, whether it answers), restart it, read its log, or stop and remove it (the data stays). |
 | `ampup-memory mcp` | The server's MCP endpoint over stdio, signed in as the CLI is. |
 | `ampup-memory doctor` | Whether this machine's memory works. Exits non-zero when the server can't be used. |
 | `ampup-memory identity check` | What `serve` makes of this environment's identity settings. |
+
+### The background service
+
+`ampup-memory service install` is optional: it keeps the local server always on, so no terminal has to stay open.
+
+- On macOS it is a LaunchAgent, `~/Library/LaunchAgents/ai.ampup.memory.plist`. On Linux it is a systemd user
+  unit, `~/.config/systemd/user/ampup-memory.service`. Where there is no systemd user session (a container, WSL
+  without systemd), run `serve --local` in a terminal instead.
+- On Linux it runs while you are logged in. `loginctl enable-linger $USER` keeps it running without a login session.
+- The model it learns with is kept in `DIR/llm.json`, readable by you alone, never in the service's file. Run
+  `install` with `OPENROUTER_API_KEY` (or `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `AMPUP_MEMORY_LLM`...) set to save
+  that key there. Run it in a terminal with none set and nothing chosen before, and it asks, as `serve --local`
+  does. With no terminal it never asks: memory is kept and searched, and nothing is learned until you add a model.
+- Other `AMPUP_MEMORY_*` settings in the environment are carried into the service's file, except keys and tokens.
+  `install` names the ones it carried. Running it again replaces them with that shell's settings, and says which
+  ones are no longer carried. `status` lists them.
+- The server writes its own log, `DIR/logs/serve.log`. Past 20 MB it moves it to `serve.log.1` and keeps three older
+  ones, whoever started it, so a crash loop can't fill the disk.
+- Running it again rewrites the service for the binary you run it with and restarts it, so do that after an
+  upgrade. `uninstall` stops it and removes the file. The memory in `DIR` stays.
+- If something else holds the port, `install` says so and leaves it alone. `serve --local` in a terminal while the
+  service runs says the service is already serving.
 
 ## Writing and reading
 

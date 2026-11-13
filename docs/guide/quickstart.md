@@ -39,6 +39,15 @@ ampup-memory serve --local
 Everything lives under `~/.ampup-memory` (pass a directory to `--local` for another). Nobody signs in; the server binds
 to 127.0.0.1 only. `curl localhost:8080/ready` answers `{"ready":true,…}` once it has warmed up.
 
+To keep the server always on without a terminal open, install it as a background service instead:
+
+```bash
+ampup-memory service install    # starts now, at login, and again if it stops
+ampup-memory service status     # running, pid, port, data, log, and whether it answers
+```
+
+`ampup-memory service uninstall` stops it; the memory stays. See [cli.md](cli.md#the-background-service).
+
 With no model key, the server stores and searches but extracts, compiles and learns nothing. To turn the model work
 on, start it with a key:
 

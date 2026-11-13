@@ -23,6 +23,9 @@ Copilot with one command.
    AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 OPENROUTER_API_KEY=... ampup-memory serve --local
    ```
 
+   Or keep it always on, with no terminal open: `OPENROUTER_API_KEY=... ampup-memory service install`
+   (`ampup-memory service status` checks it, `ampup-memory service uninstall` stops it).
+
    With no server named and no sign-in, the hooks use `http://127.0.0.1:8080`. For a team server, sign in once:
    `ampup-memory-client join https://memory.example.com --org acme`.
 

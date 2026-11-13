@@ -54,6 +54,14 @@ claude mcp add --transport http ampup-memory http://localhost:8080/mcp
 searches but learns nothing; any OpenAI-compatible, Anthropic, Bedrock or Vertex AI endpoint, or a local Ollama,
 works instead of OpenRouter ([configuration](https://docs.ampup.ai/ampup-memory/configuration#models)).
 
+To keep it always on, with no terminal open, install it as a background service (a LaunchAgent on macOS, a systemd
+user unit on Linux). The key is kept in `~/.ampup-memory/llm.json`, readable by you alone:
+
+```bash
+OPENROUTER_API_KEY=... ampup-memory service install   # starts now, at login, and again if it stops
+ampup-memory service status                           # or: logs, restart, uninstall (the data stays)
+```
+
 ### Offline, on your laptop
 
 No key and no network: local embeddings (the default) and a local model through [Ollama](https://ollama.com) for
