@@ -111,6 +111,15 @@ fn now_secs() -> u64 {
 pub async fn bridge() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
     let client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)));
+    // The agent may start its MCP server before its session's start hook runs: where the memory is the local server
+    // by default, the bridge starts it too, and its first answer (`initialize`) waits for a start under way, so the
+    // agent doesn't find the memory down for the whole session.
+    if client.local_by_default() {
+        if let Err(e) = crate::local::autostart() {
+            eprintln!("ampup-memory-client mcp: the local server wasn't started: {e:#}");
+        }
+        crate::local::wait_for_start(Duration::from_secs(20)).await;
+    }
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     // One answer written at a time, each whole on its line.
     let out = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
@@ -187,6 +196,8 @@ pub struct Client {
     scope: Option<String>,
     /// Where `url` came from, for `status`: AMPUP_MEMORY_URL, or which context in which config directory.
     from: String,
+    /// Nothing named a server (no AMPUP_MEMORY_URL, no CLI context): `url` is the local server's default.
+    by_default: bool,
     /// Built on the first request: building one loads the system's root certificates (about 90 ms on macOS),
     /// which a hook with nothing to send (most tool calls, most Stops) never pays.
     http: std::sync::OnceLock<reqwest::Client>,
@@ -207,7 +218,7 @@ impl Client {
         let ctx_server = ctx_get("server").map(|s| s.trim_end_matches('/').to_string());
         let url = var("AMPUP_MEMORY_URL")
             .or_else(|| ctx_server.clone())
-            .unwrap_or_else(|| "http://127.0.0.1:8080".into())
+            .unwrap_or_else(|| crate::local::URL.into())
             .trim_end_matches('/')
             .to_string();
         // `AMPUP_MEMORY_ORG` (and `AMPUP_MEMORY_TEAM`) name them with `AMPUP_MEMORY_URL`; the context's select only on the
@@ -232,6 +243,7 @@ impl Client {
             ),
             None => "the default (no AMPUP_MEMORY_URL, no CLI context)".into(),
         };
+        let by_default = var("AMPUP_MEMORY_URL").is_none() && ctx_server.is_none();
         let given = var("AMPUP_MEMORY_TOKEN");
         if given.is_some() && var("AMPUP_MEMORY_URL").is_none() {
             eprintln!(
@@ -256,6 +268,7 @@ impl Client {
             team,
             scope: var("AMPUP_MEMORY_SCOPE"),
             from,
+            by_default,
             http: std::sync::OnceLock::new(),
             timeout,
         }
@@ -277,6 +290,12 @@ impl Client {
     /// start says how to sign in rather than the memory going quiet. A server on this machine needs no sign-in.
     fn unsigned_remote(&self) -> bool {
         matches!(self.auth, Auth::Fixed(None)) && !self.on_this_machine()
+    }
+
+    /// Whether the memory is the local server only because nothing named another: the one a session's start
+    /// starts where nothing answers ([`crate::local::autostart`]). A local URL someone set is theirs to run.
+    fn local_by_default(&self) -> bool {
+        self.by_default && self.url == crate::local::URL
     }
 
     /// Whether the server is on this machine (`serve --local`), which needs no sign-in.
@@ -445,6 +464,7 @@ impl Client {
             team: field("team"),
             scope: field("scope"),
             from: "the outbox".into(),
+            by_default: false,
             http: std::sync::OnceLock::new(),
             timeout,
         }
@@ -913,6 +933,9 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     // once with what copies of it fetched since (the inbox), and its own calls run on in a copy, whose answer the
     // next hook hands on. A slow or down memory costs the person nothing; what a call finds reaches the agent one
     // hook later.
+    // Where the memory is the local server by default, the start starts it when nothing answers there, or says
+    // how to install it.
+    let mut local_note = None;
     if !detached && matches!(event, "session-start" | "prompt" | "pre-tool" | "post-tool") {
         // Nobody signed in to a team's server: every call would be refused, so the start says how to sign in.
         if event == "session-start" {
@@ -920,6 +943,9 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             if client.unsigned_remote() {
                 let hint = sign_in_hint(&client);
                 return say(harness, &input, harness.event(true), &[Some(hint)]);
+            }
+            if client.local_by_default() {
+                local_note = start_local();
             }
         }
         let session = session_of(&input);
@@ -938,7 +964,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             // What is on this machine already: a continued session's line and what the memory held about the repo
             // when last asked (a harness with no later hook gets nothing else), the open session's line and what its
             // user asked to be remembered, then the inbox, as much as the context takes.
-            let mut parts = vec![];
+            let mut parts = vec![local_note];
             if event == "session-start" {
                 parts.push(continued(&input));
                 parts.push(
@@ -1047,6 +1073,10 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
         "session-start" => {
             if detached {
                 prune_markers();
+                // A server this start (or another session's) is starting: the session opens on it once ready.
+                if client.local_by_default() {
+                    crate::local::wait_for_start(Duration::from_secs(60)).await;
+                }
             }
             // What the memory holds about the repo; outside one, a directory's name finds nothing it's about.
             let repo = git_repo(&input);
@@ -1087,7 +1117,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 harness,
                 &input,
                 harness.event(true),
-                &[opened, recalled_or_none(recalled)],
+                &[local_note, opened, recalled_or_none(recalled)],
             )
         }
         "prompt" => {
@@ -1297,8 +1327,15 @@ async fn report(client: &Client) -> Result<()> {
             if how != "down" {
                 println!("sign in again: {}", crate::client::sign_in_hint());
             } else if client.on_this_machine() {
+                let auto = match client.local_by_default() {
+                    true => format!(
+                        "the next session's start starts it in the background (unless {}=0), or ",
+                        crate::local::AUTOSTART_VAR
+                    ),
+                    false => String::new(),
+                };
                 println!(
-                    "start it: `ampup-memory service install` keeps it running in the background \
+                    "start it: {auto}`ampup-memory service install` keeps it running, at login too \
                      (`ampup-memory service status` says how it is), or `ampup-memory serve --local` in a terminal"
                 );
             }
@@ -1793,6 +1830,29 @@ fn sign_in_hint(client: &Client) -> String {
         client.url,
         crate::client::sign_in_hint()
     )
+}
+
+/// At a session's start where the memory is the local server by default ([`crate::local::autostart`]): the
+/// session's line where its binary isn't installed, or where it started one: the model it saved, or that it has
+/// none; else nothing. A start that failed is a warning, never in the session's way.
+fn start_local() -> Option<String> {
+    match crate::local::autostart() {
+        Ok(crate::local::Start::NotInstalled) => Some(crate::local::install_hint()),
+        Ok(crate::local::Start::Started(pid, model)) => {
+            eprintln!(
+                "ampup-memory-client: starting the local server on {} in the background (pid {pid}; \
+                 {}=0 turns this off)",
+                crate::local::URL,
+                crate::local::AUTOSTART_VAR
+            );
+            crate::local::started_line(&model)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            warn(format!("the local server wasn't started: {e:#}"));
+            None
+        }
+    }
 }
 
 /// Adds `parts` to the session's context, as the harness takes hook `event`'s output; nothing when all are empty.

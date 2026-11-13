@@ -59,6 +59,12 @@ ampup-memory service status     # running, pid, port, data, log, and whether it 
 
 `ampup-memory service uninstall` stops it; the memory stays. See [cli.md](cli.md#the-background-service).
 
+With a coding agent's hooks (the Claude Code plugin, or `ampup-memory hooks install`) you needn't do either: where no
+team server is named, a session's start runs `ampup-memory serve --local --background` when nothing answers on
+port 8080 ([coding-agents.md](coding-agents.md#claude-code); `AMPUP_MEMORY_AUTOSTART=0` turns it off). Where no
+model is saved yet, that first start saves the one the agent's environment names in `~/.ampup-memory/llm.json`, as
+`service install` does.
+
 With no model key, the server stores and searches but extracts, compiles and learns nothing. To turn the model work
 on, start it with a key:
 

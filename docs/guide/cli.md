@@ -23,8 +23,9 @@ environment names. Stop the server first: one process owns a directory at a time
 | Command | What it does |
 |---|---|
 | `ampup-memory serve [scope] [port] [groups] [--local [DIR]] [--workspaces]` | The HTTP and MCP server. `scope` defaults to `org`, `port` to 8080. `--local` keeps everything under one directory (default `~/.ampup-memory`), with no sign-in, bound to 127.0.0.1. |
-| `ampup-memory serve --local [DIR] --background` | The same, started detached (output to `DIR/logs/serve.log`). Returns once it is ready; does nothing if an AmpUp Memory server already answers on the port. |
+| `ampup-memory serve --local [DIR] --background` | The same, started detached (output to `DIR/logs/serve.log`). Returns once it is ready; does nothing if an AmpUp Memory server already answers on the port. A coding agent's session start runs it where no team server is named and nothing answers on port 8080 (`AMPUP_MEMORY_AUTOSTART=0` turns that off). |
 | `ampup-memory service install [DIR] [--port p]` | Keep `serve --local` running in the background: started now, at login and again if it stops. Run it again to pick up a new binary. |
+| `ampup-memory service save-model [DIR]` | Save the model this environment names (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `AMPUP_MEMORY_LLM*`) in `DIR/llm.json`, as `install` does, without installing the service. `serve --local` and the server a coding agent's session starts learn with it from their next start. |
 | `ampup-memory service status\|restart\|logs [-f] [-n lines]\|uninstall` | How the service is (pid, port, data, log, whether it answers), restart it, read its log, or stop and remove it (the data stays). |
 | `ampup-memory mcp` | The server's MCP endpoint over stdio, signed in as the CLI is. |
 | `ampup-memory doctor` | Whether this machine's memory works. Exits non-zero when the server can't be used. |

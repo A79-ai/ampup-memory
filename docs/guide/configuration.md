@@ -35,7 +35,7 @@ over the server's variables where both exist; a team's setting wins over its org
 | Variable | What it does |
 |---|---|
 | `OPENROUTER_API_KEY` | The default backend's key. With no model key at all, nothing is extracted, compiled or learned. |
-| `AMPUP_MEMORY_LLM` | One backend for every role below whose own variable names none: `ollama`, any `AMPUP_MEMORY_EXTRACT` value, or `off`. `serve --local` keeps a choice made at its first run in `llm.json` in its directory, under the variables. `service install` keeps the one in its environment there, key included, since the background service doesn't see your shell. |
+| `AMPUP_MEMORY_LLM` | One backend for every role below whose own variable names none: `ollama`, any `AMPUP_MEMORY_EXTRACT` value, or `off`. `serve --local` keeps a choice made at its first run in `llm.json` in its directory, under the variables. `service install` keeps the one in its environment there, key included, since the background service doesn't see your shell; so do `service save-model` and, where none is saved yet, a coding agent's session start that starts the local server. |
 | `AMPUP_MEMORY_LLM_MODEL`, `AMPUP_MEMORY_LLM_URL`, `AMPUP_MEMORY_LLM_KEY` | One model (the strong roles' too), base URL and key for it. `AMPUP_MEMORY_LLM_URL` alone means `openai` at that URL. |
 | `AMPUP_MEMORY_LLM_CONTEXT` (32768) | The context, in tokens, Ollama loads the model with. |
 | `AMPUP_MEMORY_EXTRACT` | The backend: `openrouter` (default with a key), `openrouter-batch`, `openai`, `anthropic`, `bedrock`, `vertex`, `cortex`, or `off`. |
@@ -169,6 +169,7 @@ Requests carry `X-Title: ampup-memory`, so their spend shows apart on a shared k
 |---|---|
 | `AMPUP_MEMORY_URL`, `AMPUP_MEMORY_ORG`, `AMPUP_MEMORY_TOKEN`, `AMPUP_MEMORY_SCOPE` | Where the hooks and `ampup-memory mcp` send, and as whom. |
 | `AMPUP_MEMORY_CAPTURE=off`, `AMPUP_MEMORY_RECALL=every`, `AMPUP_MEMORY_STARTER=off` | What the hooks send. |
+| `AMPUP_MEMORY_AUTOSTART=0` | Never start the local server. Otherwise, where nothing names a server (no `AMPUP_MEMORY_URL`, no sign-in), a session's start and `ampup-memory-client mcp` start `ampup-memory serve --local --background` when nothing answers on 127.0.0.1:8080. Where `~/.ampup-memory/llm.json` doesn't exist, the first start saves the model the agent's environment names there first (as `service save-model`); the server never gets the key in its environment. |
 | `AMPUP_MEMORY_CONFIG_DIR` | Where contexts and sign-ins are kept (`~/.ampup-memory`). |
 | `AMPUP_MEMORY_CONTEXT` | The context for one command (as `--context`). |
 | `AMPUP_MEMORY_LOGIN_PORT` | The loopback port for browser sign-in. |

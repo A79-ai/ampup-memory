@@ -19,16 +19,17 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::extract::llm;
+// The settings carried into the unit: the same a session's start gives the server it starts, so either serves the
+// same way.
+use memstore_client::local::carried_env;
 
 /// The LaunchAgent's label.
 pub const LABEL: &str = "ai.ampup.memory";
 /// The systemd user unit.
 pub const UNIT: &str = "ampup-memory.service";
-/// The port the hooks and the plugin call when nobody signed in.
-pub const PORT: u16 = 8080;
-/// Names a file a process writes its output (stdout and stderr) to, capped: set by the service's unit and by
-/// `serve --local --background` ([`own_log_from_env`]).
-pub const LOG_VAR: &str = "AMPUP_MEMORY_LOG_FILE";
+/// The port the hooks and the plugin call when nobody signed in, and the variable naming the file a process writes
+/// its output to ([`own_log_from_env`]): the client's, which starts this server at a session's start.
+pub use memstore_client::local::{LOG_VAR, PORT};
 /// A log bigger than this is rotated (`serve.log` to `serve.log.1`, and so on).
 const LOG_KEEP: u64 = 20 << 20;
 /// How many rotated logs are kept beside the current one.
@@ -350,52 +351,6 @@ fn parse_command(file: PathBuf, args: &[String], env: Vec<String>) -> Option<Uni
     })
 }
 
-/// The settings carried into the unit: `AMPUP_MEMORY_*` from this environment, but for the model's (kept in
-/// `llm.json`), the client's own and the installer's; and the names of those left out as secrets.
-fn carried_env() -> (Vec<(String, String)>, Vec<String>) {
-    const NOT_THE_SERVERS: &[&str] = &[
-        "AMPUP_MEMORY_LLM",
-        "AMPUP_MEMORY_LLM_URL",
-        "AMPUP_MEMORY_LLM_MODEL",
-        "AMPUP_MEMORY_LLM_KEY",
-        "AMPUP_MEMORY_URL",
-        "AMPUP_MEMORY_TOKEN",
-        "AMPUP_MEMORY_CONTEXT",
-        "AMPUP_MEMORY_ORG",
-        "AMPUP_MEMORY_TEAM",
-        "AMPUP_MEMORY_CONFIG_DIR",
-        "AMPUP_MEMORY_CLIENT_UPDATE",
-        "AMPUP_MEMORY_SCOPE",
-        "AMPUP_MEMORY_VERSION",
-        "AMPUP_MEMORY_REPO",
-        LOG_VAR,
-    ];
-    let mut carried = vec![];
-    let mut secret = vec![];
-    for (k, v) in std::env::vars() {
-        if !k.starts_with("AMPUP_MEMORY_")
-            || NOT_THE_SERVERS.contains(&k.as_str())
-            || k.starts_with("AMPUP_MEMORY_INSTALL")
-            || v.contains('\n')
-        {
-            continue;
-        }
-        let names_a_file = k.ends_with("_FILE");
-        if !names_a_file
-            && ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL", "DSN"]
-                .iter()
-                .any(|w| k.contains(w))
-        {
-            secret.push(k);
-        } else {
-            carried.push((k, v));
-        }
-    }
-    carried.sort();
-    secret.sort();
-    (carried, secret)
-}
-
 /// `ampup-memory service install [dir] [--port p]`.
 pub async fn install(dir: &str, port: u16) -> Result<()> {
     let dir = data_dir(dir)?;
@@ -491,6 +446,21 @@ pub async fn install(dir: &str, port: u16) -> Result<()> {
     println!(
         "  `ampup-memory service status` says how it is; `ampup-memory service uninstall` stops it (the data stays)"
     );
+    Ok(())
+}
+
+/// `ampup-memory service save-model [dir]`: the model this environment names, kept in `dir/llm.json` as `install`
+/// keeps it ([`llm::adopt_env`]), for whatever serves `dir` later. Prints what it did on stdout (never the key);
+/// nothing there where the environment names no model, which a session's start reads as no model saved.
+pub fn save_model(dir: &str) -> Result<()> {
+    let dir = data_dir(dir)?;
+    match llm::adopt_env(&dir)? {
+        Some(line) => println!("{line}"),
+        None => eprintln!(
+            "model: none in this environment, nothing saved; {}",
+            llm::HOW
+        ),
+    }
     Ok(())
 }
 

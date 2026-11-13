@@ -636,6 +636,15 @@ enum ServiceCmd {
         #[arg(long, default_value_t = memstore::service::PORT)]
         port: u16,
     },
+    /// Save the model this environment names in DIR/llm.json, as `install` does, without installing the service:
+    /// a key (OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY) or AMPUP_MEMORY_LLM*. `serve --local`, the
+    /// service and the server a coding agent's session starts all learn with it. Prints what it saved (never the
+    /// key); nothing where the environment names no model
+    SaveModel {
+        /// Where the memory lives
+        #[arg(value_name = "DIR", default_value = "~/.ampup-memory")]
+        dir: String,
+    },
     /// Stop the service and remove it. The data stays
     Uninstall,
     /// Whether it is installed and running: its pid, port, data, log, and whether it answers. Exits non-zero
@@ -1839,6 +1848,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::Service(c) => {
             return match c {
                 ServiceCmd::Install { dir, port } => memstore::service::install(dir, *port).await,
+                ServiceCmd::SaveModel { dir } => memstore::service::save_model(dir),
                 ServiceCmd::Uninstall => memstore::service::uninstall().await,
                 ServiceCmd::Status => memstore::service::status().await,
                 ServiceCmd::Restart => memstore::service::restart().await,

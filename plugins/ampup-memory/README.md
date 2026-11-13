@@ -61,8 +61,8 @@ the `client-v*` tags (the server's are `v*`):
 /ampup-memory:login https://memory.example.com --org acme
 ```
 
-With no team server, skip the sign-in and run a local one (below): the plugin uses `http://127.0.0.1:8080` when
-nothing else is set.
+With no team server, skip the sign-in: the plugin uses a local server, `http://127.0.0.1:8080`, when nothing else is
+set, and starts it when a session starts (below).
 
 You don't install the binary yourself. Everything the plugin runs goes through
 [`bin/ampup-memory-client`](bin/ampup-memory-client), which runs `ampup-memory-client` from `~/.local/bin` or your `PATH`
@@ -100,11 +100,29 @@ ampup-memory-client join https://memory.example.com --org acme
 ```
 
 `ampup-memory setup <server> --org <org>`, from the full `ampup-memory` install, signs in and sets up the other coding agents
-it finds as well. On a laptop with no team server, run one with goal-blind extraction on (Claude Haiku 5.5 on
-OpenRouter, the default model). With no context, the plugin uses it:
+it finds as well.
+
+With no team server named and nobody signed in, the memory is a local server on `http://127.0.0.1:8080`, and you
+don't start it: a session's start (or the MCP server, if Claude Code starts it first) runs
+`ampup-memory serve --local --background` when nothing answers there, detached, so the session never waits on it.
+Sessions starting together start one. It keeps the memory in `~/.ampup-memory`, logs to
+`~/.ampup-memory/logs/serve.log`, and runs until you stop it or the machine restarts. `AMPUP_MEMORY_AUTOSTART=0`
+turns this off. The plugin downloads only the client, never the server (`ampup-memory`, a much larger download): without it, a
+session's start says how to install it:
 
 ```bash
-AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 OPENROUTER_API_KEY=... ampup-memory serve --local
+uv tool install ampup-memory-cli    # or: curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
+```
+
+It learns with the model kept in `~/.ampup-memory/llm.json`, readable by you alone. Where none is saved yet, the first
+start saves the one Claude Code's environment names (`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or
+`AMPUP_MEMORY_LLM*`), as `ampup-memory service install` does, and the session's start says which (never the key). A
+saved model is never replaced, and the server never gets a key in its environment. With no key there, it keeps and
+searches memory but learns nothing, and the session's start says so: `ampup-memory service save-model` with a key
+set saves one for the server's next start. To keep the server always on, at login too:
+
+```bash
+OPENROUTER_API_KEY=... ampup-memory service install   # ampup-memory service status, ampup-memory service uninstall
 ```
 
 | Variable | Default | What it does |
@@ -115,7 +133,8 @@ AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 OPENROUTER_API_KEY=... ampup-memory serve --lo
 | `AMPUP_MEMORY_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory, which only you can read. |
 | `AMPUP_MEMORY_CAPTURE` | on | Set it to `off` to stop sessions being remembered: no trace when they end, and the server keeps nothing you say in them as your memory (from 0.4.6). Advice and recall still work. |
 | `AMPUP_MEMORY_RECALL` | first prompt | `every` recalls facts on every prompt. Advice comes on the first prompt only. |
-| `AMPUP_MEMORY_INSTALL_DIR` | `~/.local/bin` | Where the plugin looks for `ampup-memory-client` and installs it. |
+| `AMPUP_MEMORY_INSTALL_DIR` | `~/.local/bin` | Where the plugin looks for `ampup-memory-client` and installs it, and for `ampup-memory`, the local server. |
+| `AMPUP_MEMORY_AUTOSTART` | on | `0`: a session's start never starts the local server. |
 | `AMPUP_MEMORY_CLIENT_UPDATE` | on | Once a day a session's start checks, in the background, whether a newer `ampup-memory-client` was released and installs it. `off` keeps the one installed; a set `AMPUP_MEMORY_VERSION` pins it. |
 
 ## Moving from memstore

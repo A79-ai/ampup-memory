@@ -54,6 +54,11 @@ releases if none is installed ([coding agents](https://docs.ampup.ai/ampup-memor
 /plugin install ampup-memory@ampup-memory
 ```
 
+With no team server named, the plugin's memory is the local server, and a session's start runs it
+(`ampup-memory serve --local --background`) when nothing answers on port 8080, so install `ampup-memory` as above
+first (`AMPUP_MEMORY_AUTOSTART=0` turns this off). Where no model is saved yet, the first start saves the one
+Claude Code's environment names in `~/.ampup-memory/llm.json`, as `service install` does.
+
 ## Run it locally
 
 ```bash
