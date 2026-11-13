@@ -25,8 +25,8 @@ ampup-memory serve --local
 
 That puts `ampup-memory` (server and CLI) and `ampup-memory-client` (hooks for coding agents) on your `PATH`, from
 [`ampup-memory-cli`](https://pypi.org/project/ampup-memory-cli/) on PyPI: a wheel per platform holding the two
-binaries, for macOS on Apple Silicon or Linux on arm64/x86_64 (glibc 2.39 or newer). To run it without installing:
-`uvx --from ampup-memory-cli ampup-memory serve --local`.
+binaries, for macOS on Apple Silicon or Intel (13.4 or newer) or Linux on arm64/x86_64 (glibc 2.39 or newer). To run
+it without installing: `uvx --from ampup-memory-cli ampup-memory serve --local`.
 
 Or with the installer, which needs only `curl` (or `wget`) and `tar`, puts both in `~/.local/bin` from the newest
 [release](https://github.com/A79-ai/ampup-memory/releases) (PyPI gets one a week), and with

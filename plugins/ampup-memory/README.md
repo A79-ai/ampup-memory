@@ -52,8 +52,8 @@ Words that look like secrets are redacted from everything the hooks send: notes,
 
 The plugin is in the public [A79-ai/ampup-memory](https://github.com/A79-ai/ampup-memory) repository, whose root is
 its marketplace. `ampup-memory-client`, the binary it runs (the sign-in, the hooks and the MCP bridge, a few MB, for
-macOS on Apple Silicon and Linux on arm64 or x86_64), is published in that repository's GitHub releases, as the
-`client-v*` tags (the server's are `v*`):
+macOS on Apple Silicon or Intel and Linux on arm64 or x86_64), is published in that repository's GitHub releases, as
+the `client-v*` tags (the server's are `v*`):
 
 ```text
 /plugin marketplace add A79-ai/ampup-memory
