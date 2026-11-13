@@ -11145,7 +11145,12 @@ async fn mcp(
                         .map_err(runs_error)
                 }
                 "reward_run" if writes == Writes::Scope => {
-                    crate::runs::reward(&store, scope, who, args)
+                    // A model chooses a tool's arguments: only the route says the person rated it themselves.
+                    let mut args = args.clone();
+                    if let Some(o) = args.as_object_mut() {
+                        o.remove("by");
+                    }
+                    crate::runs::reward(&store, scope, who, &args)
                         .await
                         .map(|id| format!("reward recorded on run {id}"))
                         .map_err(runs_error)

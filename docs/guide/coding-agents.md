@@ -76,6 +76,16 @@ none is installed, and checks once a day for a newer one. With a client built fr
 - **Ended with its trace.** SessionEnd ends the session with a trace (each prompt, each answer shortened, each tool
   call with shortened arguments and the first 200 characters of its result, under 20,000 characters) and Claude's
   last answer as the outcome. Only its person can read the trace.
+- **Rated with one keystroke.** Type `+` or `-` as a prompt (then Enter) to say the session went well or badly. The
+  prompt hook records it as your rating of the session and blocks the prompt, so it never reaches Claude and costs
+  no turn; you see one line saying it was recorded. A later `+` or `-` replaces it. Your rating is the strongest
+  signal advice learns from (after what became of the session's pull requests): it counts as the person's word, and
+  the judge's reading never replaces it. `/ampup-memory:good [why]` and `/ampup-memory:bad [why]` do the same with
+  your reason. A `+` or `-` with words after it (`- fix the test`) is an ordinary prompt.
+- **Asked once.** After the first turn of a session that made five tool calls or more, Stop shows you (not Claude)
+  one line saying `+` or `-` rates it, unless you already did. Never again in that session, never in `claude -p` or
+  an SDK's session. `AMPUP_MEMORY_QUICK_RATE=quiet` hides the line; `off` also lets a bare `+` or `-` through to
+  Claude as a prompt.
 - **Notes.** The session is also remembered as a condensed note every five prompts, before compaction and at the
   end.
 - **Transcripts (opt-in).** Where the org's or team's admins turn `transcripts` on (else the server's
@@ -99,14 +109,17 @@ values of `password=`, `token:` and similar).
 | Command | What it does |
 |---|---|
 | `/ampup-memory:login [<server>] [--org <org>]` | Signs in through the browser. |
-| `/ampup-memory:outcome good\|bad [why]` | Rewards the session +1 or -1; your words are the reason. |
+| `+` or `-` | Rates the session good or bad (typed alone as a prompt; never sent to Claude). |
+| `/ampup-memory:good [why]`, `/ampup-memory:bad [why]` | The same, with your reason. |
+| `/ampup-memory:outcome good\|bad [why]` | The same, as one command. |
 | `/ampup-memory:remember <text>` | Remembers a note. |
 | `/ampup-memory:search <words>` | Searches the memory. |
 | `/ampup-memory:brief <name> [refresh]` | Where a subject stands, where the schema summarises it. |
 | `/ampup-memory:forget <episode id or words>` | Forgets something you remembered. |
 | `/ampup-memory:status` | Whether it all works: server, sign-in, org, what runs there, how the last hook went. |
 
-In a terminal, `ampup-memory-client hook outcome good|bad [why]` rates the last session the hooks opened.
+The prompt hook records a rating command before it expands, so none of them costs a turn. In a terminal,
+`ampup-memory-client hook outcome good|bad [why]` rates the last session the hooks opened.
 
 ### Variables
 
@@ -118,6 +131,7 @@ In a terminal, `ampup-memory-client hook outcome good|bad [why]` rates the last 
 | `AMPUP_MEMORY_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory. |
 | `AMPUP_MEMORY_CAPTURE` | on | `off`: no notes, no session trace, no transcript. Advice and recall still work. |
 | `AMPUP_MEMORY_RECALL` | first prompt | `every` recalls facts on every prompt. |
+| `AMPUP_MEMORY_QUICK_RATE` | on | `quiet`: `+` and `-` still rate the session, but Stop never says so. `off`: neither; a bare `+` or `-` goes to Claude. |
 | `AMPUP_MEMORY_INSTALL_DIR` | `~/.local/bin` | Where the plugin looks for `ampup-memory-client`, and a session's start for `ampup-memory`. |
 | `AMPUP_MEMORY_AUTOSTART` | on | `0`: a session's start never starts the local server. |
 | `AMPUP_MEMORY_CLIENT_UPDATE` | on | `off` keeps the installed client. |
@@ -142,6 +156,10 @@ ampup-memory hooks uninstall --harness codex
 The installer keeps everything else in those files, backs each up before its first change
 (`<file>.ampup-memory-backup`), and changes nothing when run twice. Those transcripts are read for text only, so their
 traces hold no tool calls.
+
+In Codex, a bare `+` or `-` typed as a prompt rates the session as in Claude Code, and Stop says so once, after a
+turn of real work. Gemini CLI, Cursor and Copilot have no way to keep a prompt from the model, so there you rate the
+last session from a terminal: `ampup-memory-client hook outcome good|bad [why]`.
 
 `ampup-memory setup <server> --org <org> [--harness codex,cursor] [--dry-run]` signs in and sets up every agent it
 finds in one go, then runs `ampup-memory doctor`.

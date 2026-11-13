@@ -1448,11 +1448,23 @@ async fn runs_and_overrides(
                 }
                 (_, Some(r), _) if reviewed => (r, Source::Person, l.reward_reason),
                 (Some("run"), Some(r), _) if !judged => (r, Source::Outcome, l.reward_reason),
-                (_, _, Some(rating)) => (
-                    if rating == "helpful" { 1.0 } else { -1.0 },
-                    Source::Person,
-                    Some(format!("the person rated it {}", rating.replace('_', " "))),
-                ),
+                (_, _, Some(rating)) => {
+                    // The words they rated it with (`reward_run` with `by: "person"`), where they gave some.
+                    let why = l
+                        .reward_reason
+                        .as_deref()
+                        .filter(|w| !judged && !w.starts_with(crate::qa_log::REVIEWED))
+                        .map(|w| format!(": {w}"))
+                        .unwrap_or_default();
+                    (
+                        if rating == "helpful" { 1.0 } else { -1.0 },
+                        Source::Person,
+                        Some(format!(
+                            "the person rated it {}{why}",
+                            rating.replace('_', " ")
+                        )),
+                    )
+                }
                 (_, Some(r), _) => (r, Source::Judge, l.reward_reason),
                 (_, None, None) => (-1.0, Source::Judge, l.reward_reason),
             };

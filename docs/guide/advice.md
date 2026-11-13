@@ -32,8 +32,23 @@ A session is one conversation, start to end.
 
 When a session that was served advice ends, a judge model reads its notes and transcript (fenced as data) and says,
 per note, whether the agent applied it and whether it helped, and whether the session succeeded, failed or is
-unclear. A session's judged outcome is its reward when the agent gave none. Each note keeps a tally (served,
+unclear. A session's judged outcome is its reward when nobody gave one. Each note keeps a tally (served,
 applied, helped, not helped), counting each person's latest judged session only.
+
+### The person's rating
+
+The person whose session it was can rate it: in Claude Code or Codex, `+` or `-` typed alone as a prompt (the hooks
+record it and keep it from the agent; see [coding agents](coding-agents.md)), or `/ampup-memory:good|bad [why]`.
+The hooks send `POST /runs/reward {run_id: <session id>, reward: 1 or -1, reason?, by: "person"}`. With `by:
+"person"` the reward is also the session's rating (`helpful` or `not_helpful`), and:
+
+- learning reads it as the person's response, above the judge's reading and a reward the agent gave itself (only
+  what became of the session's PRs and a reviewer's grade rank higher), with their words as the reason;
+- the judge still reads the session, but never replaces its reward;
+- it counts in each note's tally of outcomes people gave (`checked` in the advice trail).
+
+A session open or ended a moment ago takes the rating at once (it is held with the session's row), and a newer one
+replaces it. `by` is taken on the route alone: the `reward_run` MCP tool, whose arguments a model chooses, ignores it.
 
 ### Holdout arm
 
@@ -61,7 +76,8 @@ curl -s localhost:8080/runs/reward -d '{"run_id": "…", "reward": 1, "reason": 
 - `POST /runs {task, trace, used?, outcome?, advice?}`. `trace` is at most 20,000 characters and is the caller's
   own episode. `advice` is the situation key `get_advice` named, so a run says what it was served (several keys
   separated by `; `).
-- `POST /runs/reward {run_id, reward: -1..1, reason?}`. Only the recorder rewards its own run.
+- `POST /runs/reward {run_id, reward: -1..1, reason?, by?}`. Only the recorder rewards its own run or session.
+  `by: "person"` marks it the person's own rating ([above](#the-persons-rating)).
 - **Batches.** `POST /runs {"runs": [...]}` takes up to 1,000 runs and 16 MiB, each with an inline `reward` and
   `reason`. Every run is checked before any is written; one bad run refuses the batch. Batch run ids are derived
   from the runs' content, so loading the same runs into a fresh store gives the same ids.
