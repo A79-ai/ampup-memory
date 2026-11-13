@@ -155,3 +155,182 @@ pub async fn backfill(store: &Store, scope: &Scope) -> Result<usize> {
     }
     Ok(wrote)
 }
+
+/// What [`renote`] found, and did unless it was a dry run.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Renoted {
+    /// Old notes (no fact of their own, or written before the cutoff): deleted unless kept again word for word.
+    pub old_notes: usize,
+    /// Sessions whose person's words are read again.
+    pub sessions: usize,
+    /// The people they are of.
+    pub people: usize,
+}
+
+/// How many people's sessions [`renote`] reads at once (each person's in order, oldest first).
+const RENOTE_PARALLEL: usize = 4;
+
+/// Notes again from what people said: reads each person's sessions again, oldest first, keeping what they show they
+/// want honoured as a note of theirs with its fact, as each session's end would ([`crate::keep::from_user_but`]),
+/// then deletes every note of `scope` with no fact of its own (one written before notes were facts), and with
+/// `written_before` (in microseconds) every note written before it whatever its fact (one a backfill gave its fact),
+/// that the reading didn't keep again word for word (a note's id is its source and text, and a deleted id stays deleted). The notes
+/// to go are not what the reading compares with, so what they said is kept again if the sessions say it. A recorder
+/// key's or a program's session is not read, nor one of someone removed, disabled or whose org is going. The team's
+/// shared notes come back as [`crate::keep::share`] finds them again. With `dry_run` nothing is written: it answers
+/// what it would do. The reading and the deleting run in the background; they log their progress.
+pub async fn renote(
+    store: &crate::Store,
+    scope: &crate::Scope,
+    actor: &str,
+    written_before: Option<i64>,
+    dry_run: bool,
+) -> anyhow::Result<Renoted> {
+    use crate::aggregate::StoreAggregates;
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    let view = store.aggregation_view(scope).await?;
+    let have: BTreeSet<&str> = view
+        .facts
+        .iter()
+        .filter(|f| crate::is_note_fact(f))
+        .flat_map(|f| f.source_episodes.iter().map(String::as_str))
+        .collect();
+    let old: HashSet<String> = view
+        .episodes
+        .iter()
+        .filter(|e| is_note(&e.source))
+        .filter(|e| {
+            !have.contains(e.id.as_str()) || written_before.is_some_and(|t| e.occurred_at < t)
+        })
+        .map(|e| e.id.clone())
+        .collect();
+    // Each session's words: its transcript once it ended (`<signed>memstore:session:<id>`), else the newest of its
+    // conversation so far (`…:conversation`), by the signature it was written under; one forgotten is none.
+    let mut text_of: HashMap<(String, String), (bool, i64, String)> = HashMap::new();
+    for e in &view.episodes {
+        if e.acl.is_empty() || e.acl.iter().any(|a| a == crate::FORGOTTEN) {
+            continue;
+        }
+        let Some((author, rest)) = crate::profile::author_of(&e.source) else {
+            continue;
+        };
+        let Some(rest) = rest.strip_prefix(crate::SESSION_SOURCE) else {
+            continue;
+        };
+        let (id, ended) = match rest.strip_suffix(":conversation") {
+            Some(id) => (id, false),
+            None => (rest, true),
+        };
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            continue;
+        }
+        let key = (author.to_string(), id.to_string());
+        let better = match text_of.get(&key) {
+            None => true,
+            Some((was_ended, at, _)) => (ended, e.occurred_at) > (*was_ended, *at),
+        };
+        if better {
+            text_of.insert(key, (ended, e.occurred_at, e.id.clone()));
+        }
+    }
+    let dir = store.directory().await?;
+    let mut by_person: BTreeMap<String, Vec<(i64, crate::qa_log::Logged, String, String)>> =
+        BTreeMap::new();
+    for l in crate::sessions::list(store, scope).await? {
+        if l.session.is_none()
+            || crate::sessions::recorded(&l)
+            || crate::sessions::automated(&l)
+            || !crate::sessions::still_theirs(&dir.dir, scope, &l)
+        {
+            continue;
+        }
+        // Only what the session's own asker wrote, signed as theirs.
+        let Some((_, _, ep)) = text_of.get(&(l.asker.clone(), l.answer_id.clone())) else {
+            continue;
+        };
+        let (signed, ep) = (
+            format!("{}:{}:", crate::REMEMBER_SOURCE, l.asker),
+            ep.clone(),
+        );
+        by_person
+            .entry(l.asker.clone())
+            .or_default()
+            .push((l.asked_at, l, signed, ep));
+    }
+    let r = Renoted {
+        old_notes: old.len(),
+        sessions: by_person.values().map(Vec::len).sum(),
+        people: by_person.len(),
+    };
+    if dry_run {
+        return Ok(r);
+    }
+    eprintln!(
+        "renote: {scope}: reading {} sessions of {} people again, then deleting {} old notes",
+        r.sessions, r.people, r.old_notes
+    );
+    let (store, scope, actor) = (store.clone(), scope.clone(), actor.to_string());
+    tokio::spawn(async move {
+        use futures::StreamExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let total = r.sessions;
+        let done = AtomicUsize::new(0);
+        let again: std::sync::Mutex<HashSet<String>> = Default::default();
+        futures::stream::iter(by_person.into_values())
+            .for_each_concurrent(RENOTE_PARALLEL, |mut sessions| {
+                let (store, scope, done, again, old) = (&store, &scope, &done, &again, &old);
+                async move {
+                    sessions.sort_by_key(|(at, ..)| *at);
+                    for (_, l, signed, ep) in sessions {
+                        let read = async {
+                            let bodies = store.episode_bodies(scope, vec![ep.clone()]).await?;
+                            let Some(body) = bodies.get(&ep) else {
+                                return anyhow::Ok(vec![]);
+                            };
+                            let typed =
+                                crate::sessions::typed_in(&String::from_utf8_lossy(body), true);
+                            let theirs = |dir: &crate::people::directory::Directory| {
+                                crate::sessions::still_theirs(dir, scope, &l)
+                            };
+                            crate::keep::from_user_but(
+                                store, scope, &l.asker, &signed, typed, theirs, old,
+                            )
+                            .await
+                        };
+                        match read.await {
+                            Ok(ids) => again.lock().unwrap().extend(ids),
+                            Err(e) => eprintln!("renote: {scope}: a session not read: {e:#}"),
+                        }
+                        let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if d % 25 == 0 || d == total {
+                            eprintln!(
+                                "renote: {scope}: read {d} of {total} sessions, kept {} notes",
+                                again.lock().unwrap().len()
+                            );
+                        }
+                    }
+                }
+            })
+            .await;
+        let again = again.into_inner().unwrap();
+        let targets: Vec<crate::AclTarget> = old
+            .iter()
+            .filter(|id| !again.contains(*id))
+            .cloned()
+            .map(crate::AclTarget::Episode)
+            .collect();
+        let n = targets.len();
+        match store.retract_all(&scope, &actor, &targets).await {
+            Ok(_) => eprintln!(
+                "renote: {scope}: done: deleted {n} old notes, {} kept again as they were",
+                old.len() - n
+            ),
+            Err(e) => eprintln!("renote: {scope}: the old notes not deleted: {e:#}"),
+        }
+    });
+    Ok(r)
+}

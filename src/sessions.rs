@@ -935,7 +935,7 @@ async fn settle(done: &[(Key, u64)]) {
 
 /// Whether row `l`'s asker may still have it in `scope`: not disabled, not removed from its org, and the org neither
 /// deleted nor made again since the session opened (a new org of the same name is another tenant).
-fn still_theirs(dir: &Directory, scope: &Scope, l: &Logged) -> bool {
+pub(crate) fn still_theirs(dir: &Directory, scope: &Scope, l: &Logged) -> bool {
     let id = crate::people::directory::user_id(&l.asker);
     if dir.disabled.get(&id) == Some(&true) {
         return false;
@@ -981,7 +981,7 @@ fn same_message(a: &str, b: &str) -> bool {
 /// The person's messages in `text`, each with the end of the reply before it: its `User:` turns where `turns` (a
 /// hook's conversation so far, a transcript), else the text as one message (a session's opening, a hook's
 /// question). An agent's own account of a session, with no turns, holds none of the person's words.
-fn typed_in(text: &str, turns: bool) -> Vec<crate::keep::Typed> {
+pub(crate) fn typed_in(text: &str, turns: bool) -> Vec<crate::keep::Typed> {
     let asks = asks(text);
     if asks.is_empty() && !turns {
         let (said, _) = person_said(text);
