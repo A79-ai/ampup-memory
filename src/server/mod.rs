@@ -124,9 +124,10 @@ struct State {
     directory_only: bool,
     /// Scopes callers have selected, kept indexed alongside `scope`.
     served: std::sync::Mutex<std::collections::BTreeSet<Scope>>,
-    /// Scopes the start's warm-up loaded, which [`keep_warm`] keeps loaded: a new server's first caller finds them
-    /// as warm as the last one found the old server's.
-    warmed: std::sync::Mutex<std::collections::BTreeSet<Scope>>,
+    /// When each scope was last selected by a request (or loaded by the start's warm-up), so [`keep_warm`] keeps
+    /// loaded only the scopes someone reads: a new server's first caller finds them as warm as the last one found
+    /// the old server's, and a scope nobody has read for [`keep_warm_idle`] is left to its next reader.
+    read_at: std::sync::Mutex<HashMap<Scope, Instant>>,
     /// Orgs' identity providers and service keys as last read from the directory, and when.
     providers: std::sync::Mutex<Option<(std::time::Instant, DirectoryAuth)>>,
     /// Seals orgs' provider client secrets for the directory, and opens them (`AMPUP_MEMORY_SECRET_KEY`).
@@ -185,6 +186,14 @@ struct State {
 }
 
 impl State {
+    /// Note that a request read `scope` just now, which keeps it warm for a while ([`keep_warm`]).
+    fn read(&self, scope: &Scope) {
+        self.read_at
+            .lock()
+            .unwrap()
+            .insert(scope.clone(), Instant::now());
+    }
+
     /// The store background work writes through: fenced by the writer lease, so a commit is refused once
     /// this server no longer holds it, however far into a round it is.
     fn writing_store(&self) -> Arc<Store> {
@@ -604,7 +613,7 @@ pub async fn serve_with(
         directory_only: options.directory_only
             || std::env::var("AMPUP_MEMORY_DIRECTORY").is_ok_and(|v| v == "required"),
         served: Default::default(),
-        warmed: Default::default(),
+        read_at: Default::default(),
         providers: Default::default(),
         secret_key,
         secret_env: options.secret_env,
@@ -4047,7 +4056,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     scopes.retain(|s| *s != st.scope && cell::mine(s));
     use futures::StreamExt;
     let store = &store;
-    let warmed = &st.warmed;
+    let read_at = &st.read_at;
     let since = chrono::Utc::now().timestamp_millis() - warm_days() * 86_400_000;
     futures::stream::iter(scopes)
         .for_each_concurrent(4, |scope| async move {
@@ -4065,7 +4074,10 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
                         crate::metrics::process_memory()
                     );
                     warm_advice(store, &scope).await;
-                    warmed.lock().unwrap().insert(scope.clone());
+                    read_at
+                        .lock()
+                        .unwrap()
+                        .insert(scope.clone(), Instant::now());
                 }
                 Err(e) => eprintln!(
                     "warming {scope} failed (reads load it): {}",
@@ -4081,14 +4093,25 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
 /// refreshed behind a read, but past `AMPUP_MEMORY_HARD_STALENESS_MS` (60 s) a read waits for them: on a busy org that
 /// is a catalog walk and the unindexed files read from object storage, 30 s on one production deployment. A scope read now and then
 /// went past 60 s between reads, so its next reader paid for it; touched every 20 s it never does. The scopes
-/// touched are the served one, those the start's warm-up loaded (so a new server, ready when it has warmed, is as
-/// warm for its first caller as the old one was for its last) and those a request has selected since, a few at a time.
+/// touched are the served one, and those a request selected (or the start's warm-up loaded, so a new server, ready
+/// when it has warmed, is as warm for its first caller as the old one was for its last) within [`keep_warm_idle`],
+/// a few at a time. Each touch reloads every table of the scope from the catalog (they are past
+/// `AMPUP_MEMORY_MAX_STALENESS_MS` by then): touching every scope ever selected spent a catalog's read quota on
+/// orgs nobody read (staging, Nov 2026: 2,800 table loads a minute against a 3,000 limit, its test orgs among them).
 fn keep_warm_every() -> Option<Duration> {
     let secs = std::env::var("AMPUP_MEMORY_KEEP_WARM_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(20);
     (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+/// How long after its last read a scope is still kept warm (`AMPUP_MEMORY_KEEP_WARM_IDLE_SECS`, default 1800).
+fn keep_warm_idle() -> Duration {
+    std::env::var("AMPUP_MEMORY_KEEP_WARM_IDLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(Duration::from_secs(1800), Duration::from_secs)
 }
 
 async fn keep_warm(st: Arc<State>) {
@@ -4104,8 +4127,12 @@ async fn keep_warm(st: Arc<State>) {
         tokio::time::sleep(every).await;
         let store = st.store.read().unwrap().clone();
         let mut scopes: Vec<Scope> = vec![st.scope.clone()];
-        scopes.extend(st.warmed.lock().unwrap().iter().cloned());
-        scopes.extend(st.served.lock().unwrap().iter().cloned());
+        {
+            let idle = keep_warm_idle();
+            let mut read_at = st.read_at.lock().unwrap();
+            read_at.retain(|_, at| at.elapsed() < idle);
+            scopes.extend(read_at.keys().cloned());
+        }
         scopes.sort();
         scopes.dedup();
         scopes.retain(cell::mine);
@@ -4331,6 +4358,7 @@ async fn operator_ingest_scope(
         store.ensure_scope(&scope).await?;
         state.served.lock().unwrap().insert(scope.clone());
     }
+    state.read(&scope);
     Ok(scope)
 }
 
@@ -7067,6 +7095,7 @@ async fn mine_scope(state: &State, who: &Principal, via: &SignIn) -> Result<Scop
         store.ensure_scope(&scope).await?;
         state.served.lock().unwrap().insert(scope.clone());
     }
+    state.read(&scope);
     Ok(scope)
 }
 
@@ -7411,6 +7440,7 @@ async fn select_scope(
         store.ensure_scope(&scope).await?;
         state.served.lock().unwrap().insert(scope.clone());
     }
+    state.read(&scope);
     Ok(scope)
 }
 
@@ -7674,6 +7704,7 @@ async fn served_workspace(
         store.ensure_scope(&scope).await?;
         state.served.lock().unwrap().insert(scope.clone());
     }
+    state.read(&scope);
     Ok(scope)
 }
 
