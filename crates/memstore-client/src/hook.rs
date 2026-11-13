@@ -97,6 +97,8 @@ const DETACHED: &str = "AMPUP_MEMORY_HOOK_DETACHED";
 
 #[path = "advice_traces.rs"]
 mod advice_traces;
+#[path = "repo_advice.rs"]
+mod repo_advice;
 #[path = "transcripts.rs"]
 mod transcripts;
 pub use transcripts::without_memory;
@@ -1138,7 +1140,15 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 &input,
                 harness.event(true),
                 &[local_note, opened, recalled_or_none(recalled)],
-            )
+            )?;
+            // In the copy, once a day a repository: what it says about its work, for advice from its first session.
+            if detached {
+                match repo_advice::seed(&client, &input).await {
+                    Ok(line) => say(harness, &input, harness.event(true), &[line])?,
+                    Err(e) => warn(format!("the repository's material wasn't sent: {e:#}")),
+                }
+            }
+            Ok(())
         }
         "prompt" => {
             // Masked before it leaves the machine (the server masks again): a key pasted as a prompt reached the

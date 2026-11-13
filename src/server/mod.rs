@@ -5307,6 +5307,13 @@ async fn handle(
             json!({"error": "POST {session_id, file, lines, calls} (or {check: true}) to /advice-traces"}),
         ));
     }
+    let seed_route = !internal && path == "/advice/seed";
+    if seed_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {repo, sources: [{name, text}]} (or {check: true}) to /advice/seed"}),
+        ));
+    }
     let transcripts_route = !internal && path == "/transcripts";
     if transcripts_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -5399,6 +5406,7 @@ async fn handle(
         && !runs_route
         && !traces_route
         && !transcripts_route
+        && !seed_route
         && !sessions_route
         && !digest_route
     {
@@ -5415,7 +5423,7 @@ async fn handle(
     // The app the call came from, for the advice log (`advice_calls`).
     let app = advice_calls::app_of(req.headers());
     // `/remember` carries a hook's whole session, `/transcripts` a part of one's transcript.
-    let max_body = if ingest || remember_route || transcripts_route {
+    let max_body = if ingest || remember_route || transcripts_route || seed_route {
         MAX_INGEST_BODY
     } else if runs_route || traces_route {
         MAX_RUNS_BODY
@@ -6719,6 +6727,90 @@ async fn handle(
             },
         );
     }
+    if seed_route {
+        let who = who.expect("public port");
+        let writes = writes_for(
+            &state,
+            &via,
+            &scope,
+            sel_org.as_deref(),
+            sel_team.as_deref(),
+        );
+        if !via.may_write() || writes != Writes::Scope || !view.is_main() {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": format!("a repository's material isn't kept on {scope} here: keep it where its memory is written, on main")}),
+            ));
+        }
+        let store = state.store.read().unwrap().clone();
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        // Where no notes can be written or served, nothing is kept: it would serve no advice. Said to whoever asks,
+        // first.
+        if let Some(why) = crate::repo_advice::why_not() {
+            return Ok(reply(StatusCode::OK, json!({"advises": false, "why": why})));
+        }
+        if args["check"].as_bool() == Some(true) {
+            return Ok(reply(StatusCode::OK, json!({"advises": true})));
+        }
+        let acl = match own_acl(&state, &who, &via, "repository's material") {
+            Ok(acl) => acl,
+            Err(e) => {
+                return Ok(reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": e.to_string()}),
+                ));
+            }
+        };
+        let done =
+            crate::repo_advice::keep(&store, &scope, &who, &acl, &provenance(&who, ""), &args)
+                .await;
+        return Ok(match done {
+            Ok(kept) => {
+                // Written again only when a doc changed or several pull requests are new, or where the repository has
+                // no notes yet (an earlier write failed); in the background, after the answer: a learning model's call takes a minute or more.
+                let space = crate::repo_advice::space_for(&who);
+                let has = crate::advice::seeded_repos(&store, &scope, &space, &acl)
+                    .await
+                    .map(|r| r.contains(&kept.repo))
+                    .unwrap_or(false);
+                let writing = match crate::extract::Extractor::advice_from_env() {
+                    Ok(Some(cx)) if !kept.sources.is_empty() && (kept.rewrite || !has) => {
+                        state.background(crate::repo_advice::write_notes(
+                            store.clone(),
+                            scope.clone(),
+                            who.clone(),
+                            acl,
+                            kept.repo.clone(),
+                            kept.sources.clone(),
+                            cx,
+                        ));
+                        true
+                    }
+                    _ => false,
+                };
+                reply(StatusCode::OK, crate::repo_advice::answer(&kept, writing))
+            }
+            Err(e) if e.downcast_ref::<crate::repo_advice::Limited>().is_some() => reply(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error": e.to_string()}),
+            ),
+            Err(e) => match (
+                e.downcast_ref::<crate::repo_advice::Refused>(),
+                e.downcast_ref::<crate::runs::Refused>(),
+            ) {
+                (Some(r), _) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
+                (_, Some(r)) => reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()})),
+                _ => {
+                    eprintln!("repository advice failed: {e:#}");
+                    crate::report::failure("repo_advice", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "repository advice failed"}),
+                    )
+                }
+            },
+        });
+    }
     if transcripts_route {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
@@ -7631,6 +7723,7 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/facts/list",
     "/advice/list",
     "/lessons",
+    "/advice/seed",
     "/brief",
     "/remember",
     "/forget",

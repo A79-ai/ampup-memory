@@ -99,6 +99,12 @@ none is installed, and checks once a day for a newer one. With a client built fr
   `.claude/rules` and `.cursor/rules`, and your Claude Code memory files for the repo, are imported into your own
   memory (`?scope=mine`), which no teammate reads. At most 40 files of up to 64 KB; a file is sent again only when
   it changed. `AMPUP_MEMORY_STARTER=off` imports nothing.
+- **Advice from the first session.** Once a day per repository, the session's start sends the repository's agent
+  instructions, guides, docs, your Claude Code memory files for it and its last 25 merged pull requests (through
+  `gh`, else recent commits) to your own memory, and the server writes notes for the usual coding tasks from them,
+  so `get_advice` has something to serve before any session is rewarded. The first time, the session says what was
+  read. Never code, only files git tracks. `AMPUP_MEMORY_REPO_ADVICE=off` sends nothing
+  ([advice.md](advice.md#advice-from-a-repository-from-the-first-session)).
 - **Never waits on the memory.** A slow or down server costs a session its context, never its time.
 
 Everything the hooks send has secret-looking words redacted (known key prefixes, JWTs, long random strings, the
@@ -132,6 +138,7 @@ The prompt hook records a rating command before it expands, so none of them cost
 | `AMPUP_MEMORY_CAPTURE` | on | `off`: no notes, no session trace, no transcript. Advice and recall still work. |
 | `AMPUP_MEMORY_RECALL` | first prompt | `every` recalls facts on every prompt. |
 | `AMPUP_MEMORY_QUICK_RATE` | on | `quiet`: `+` and `-` still rate the session, but Stop never says so. `off`: neither; a bare `+` or `-` goes to Claude. |
+| `AMPUP_MEMORY_REPO_ADVICE` | on | `off`: a session's start sends no repository's docs and pull requests for first-session advice. |
 | `AMPUP_MEMORY_INSTALL_DIR` | `~/.local/bin` | Where the plugin looks for `ampup-memory-client`, and a session's start for `ampup-memory`. |
 | `AMPUP_MEMORY_AUTOSTART` | on | `0`: a session's start never starts the local server. |
 | `AMPUP_MEMORY_CLIENT_UPDATE` | on | `off` keeps the installed client. |
