@@ -11973,6 +11973,7 @@ fn session_tools() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "context": {"type": "string", "description": "What the user asked, with what came with it"},
                 "harness": {"type": "string", "description": "The client: claude-ai, chatgpt, copilot, ..."},
+                "thread": {"type": "string", "description": "The client's own id for this conversation, if it has one: the sessions one conversation is split into share it, so they read as one"},
                 "keep": KEEP_ARG.clone(),
             }},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},

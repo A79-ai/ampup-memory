@@ -44,6 +44,8 @@ use sha2::Digest as _;
 pub const KIND: &str = "session";
 /// Longest opening context kept, in characters.
 const MAX_CONTEXT: usize = 4_000;
+/// The most of a harness's conversation id a session keeps (`start_session`'s `thread`).
+const MAX_THREAD: usize = 128;
 /// The end of a conversation or transcript kept, in characters.
 const MAX_TRANSCRIPT: usize = 20_000;
 /// Longest outcome kept, in characters.
@@ -395,6 +397,8 @@ pub async fn start(
         .collect();
     crate::phases::mark("sessions today");
     let harness = text(args, "harness").map(|h| head(h, 40));
+    // The harness's own id for its conversation: the sessions it splits one conversation into share it.
+    let thread = text(args, "thread").map(|t| head(t, MAX_THREAD));
     // The log is the catalog owner's to read: secret-looking words never reach it.
     // What a harness says in the user's place (an old client's `Tool loaded.`) is no task: the session takes its
     // first ask later instead.
@@ -420,6 +424,7 @@ pub async fn start(
             harness,
             arm: arm.into(),
             acl: acl.to_vec(),
+            thread,
             ..Default::default()
         }),
         ..Default::default()
