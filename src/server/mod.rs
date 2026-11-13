@@ -8095,6 +8095,42 @@ async fn directory_change(
         v["scope"] = json!(scope.to_string());
         return Ok(v);
     }
+    if req["op"] == "conversation" && !superuser && via.key.is_none() {
+        // A person reads the transcript of a session of their own (the advice page links each one), as its admins
+        // read anyone's: signed in, never a service key, whatever the org's activity setting.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !(dir.is_admin(who.user(), via, org) && dir.shows_activity(org)) {
+            let team = req["team"].as_str().filter(|t| !t.is_empty());
+            let scope = dir
+                .resolve(who.user(), via, Some(org), team)
+                .map_err(|e| Refused(format!("{e:#}")))?;
+            let id = req["id"].as_str().unwrap_or_default();
+            let log = crate::qa_log::list(&store, &scope, None).await?;
+            let theirs = log
+                .iter()
+                .any(|l| l.answer_id == id && l.asker == who.user());
+            let found = match theirs {
+                true => crate::activity::transcript(&store, &scope, &log, id).await?,
+                false => None,
+            };
+            let Some(mut v) = found else {
+                return Err(Refused(format!(
+                    "{} may read only their own sessions in org {org} (its admins read everyone's)",
+                    who.user()
+                ))
+                .into());
+            };
+            eprintln!(
+                "conversation: {} read their own {id} in {scope}",
+                who.user()
+            );
+            v["org"] = json!(org);
+            v["scope"] = json!(scope.to_string());
+            return Ok(v);
+        }
+    }
     if req["op"] == "activity" || req["op"] == "conversation" || req["op"] == "user_facts" {
         // Each person's activity in the org's memory (or a team's), every word of it, one entry's transcript
         // (`conversation`, by `id`), and the facts from what one person wrote or said (`user_facts`, those the
@@ -8400,16 +8436,19 @@ async fn directory_change(
                          "sessions": total, "by_user": counts}),
         );
     }
-    if req["op"] == "hold_advice" {
-        // Team notes held back from everyone (`hold: true`, the default) or served again (`crate::advice::hold`):
-        // the org's admins (or the operator). It writes the advice map, as a learn does: the writer lease's holder,
+    if req["op"] == "hold_advice" || req["op"] == "ratify_advice" {
+        // Team notes held back from everyone (`hold_advice`, `hold: true` the default) or served again
+        // (`crate::advice::hold`), or ratified for everyone (`ratify_advice`, `ratify: true` the default) or no
+        // longer (`crate::advice::ratify`): the org's admins (or the operator). It writes the advice map, as a learn does: the writer lease's holder,
         // while no learn runs in the scope.
         let org = req["org"].as_str().unwrap_or_default();
         crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
         let dir = Directory::load(&store).await?;
+        let ratifying = req["op"] == "ratify_advice";
+        let verb = if ratifying { "ratify" } else { "hold" };
         if !superuser && !dir.is_admin(who.user(), via, org) {
             return Err(Refused(format!(
-                "{} may not hold advice in org {org} (only its admins may)",
+                "{} may not {verb} advice in org {org} (only its admins may)",
                 who.user()
             ))
             .into());
@@ -8431,9 +8470,10 @@ async fn directory_change(
                 .map_err(|_| Invalid("acl is a list of ACL entries, such as group:sales".into()))?,
         };
         let hold = req["hold"].as_bool() != Some(false);
+        let ratify = req["ratify"].as_bool() != Some(false);
         if !cell::mine(&scope) {
             return Err(Refused(format!(
-                "{org} is served by its own cell: select it (?org={org} or x-memstore-org) to hold its advice"
+                "{org} is served by its own cell: select it (?org={org} or x-memstore-org) to {verb} its advice"
             ))
             .into());
         }
@@ -8447,27 +8487,35 @@ async fn directory_change(
                     None => e,
                 })?;
             let r = crate::advice_requests::Request {
-                op: "hold".into(),
+                op: verb.into(),
                 by: who.user().to_string(),
                 at: crate::now_micros(),
                 acl: acl.clone(),
                 keys: keys.clone(),
                 hold,
+                ratify,
                 min_wrong: 0,
                 resort: false,
                 rewrite: Default::default(),
                 force: false,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
+            let doing = match (ratifying, if ratifying { ratify } else { hold }) {
+                (false, true) => "holding",
+                (false, false) => "releasing",
+                (true, true) => "ratifying",
+                (true, false) => "withdrawing the ratification of",
+            };
             eprintln!(
-                "hold_advice: {} queued {} {keys:?} in {scope} for the writer ({id})",
+                "{}: {} queued {doing} {keys:?} in {scope} for the writer ({id})",
+                req["op"].as_str().unwrap_or_default(),
                 who.user(),
-                if hold { "holding" } else { "releasing" }
             );
-            return Ok(
-                json!({"org": org, "scope": scope.to_string(), "queued": id, "keys": keys,
-                             "hold": hold, "applies": QUEUED_FOR_WRITER}),
-            );
+            let mut v = json!({"org": org, "scope": scope.to_string(), "queued": id, "keys": keys,
+                               "applies": QUEUED_FOR_WRITER});
+            v[if ratifying { "ratify" } else { "hold" }] =
+                json!(if ratifying { ratify } else { hold });
+            return Ok(v);
         }
         let Some(_claim) = crate::advice_loop::claim(&scope) else {
             return Err(Refused(format!(
@@ -8475,12 +8523,29 @@ async fn directory_change(
             ))
             .into());
         };
+        let refused = |e: anyhow::Error| match e.downcast_ref::<crate::extract::Refused>() {
+            Some(r) => Refused(r.to_string()).into(),
+            None => e,
+        };
+        if ratifying {
+            let ratified =
+                crate::advice::ratify(&state.writing_store(), &scope, &acl, &keys, ratify)
+                    .await
+                    .map_err(refused)?;
+            eprintln!(
+                "ratify_advice: {} {} {keys:?} in {scope}",
+                who.user(),
+                if ratify {
+                    "ratified"
+                } else {
+                    "withdrew the ratification of"
+                }
+            );
+            return Ok(json!({"org": org, "scope": scope.to_string(), "ratified": ratified}));
+        }
         let held = crate::advice::hold(&state.writing_store(), &scope, &acl, &keys, hold)
             .await
-            .map_err(|e| match e.downcast_ref::<crate::extract::Refused>() {
-                Some(r) => Refused(r.to_string()).into(),
-                None => e,
-            })?;
+            .map_err(refused)?;
         eprintln!(
             "hold_advice: {} {} {keys:?} in {scope}",
             who.user(),
@@ -8555,6 +8620,7 @@ async fn directory_change(
                 acl,
                 keys: Default::default(),
                 hold: false,
+                ratify: false,
                 min_wrong,
                 resort,
                 rewrite,
@@ -12222,6 +12288,15 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
                     format!(
                         "{} {:?}; held now {held:?}",
                         if r.hold { "held" } else { "released" },
+                        r.keys
+                    )
+                }),
+            "ratify" => crate::advice::ratify(store, scope, &r.acl, &r.keys, r.ratify)
+                .await
+                .map(|ratified| {
+                    format!(
+                        "{} {:?}; ratified now {ratified:?}",
+                        if r.ratify { "ratified" } else { "withdrew" },
                         r.keys
                     )
                 }),

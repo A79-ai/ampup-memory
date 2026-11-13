@@ -81,8 +81,9 @@ impl Ep {
     }
 }
 
-/// Who is browsing: the caller, and whether they read every person's notes, not only their own (an org's admins
-/// and the operator, on the org's own memory, where the org shows its people's activity: the server decides).
+/// Who is browsing: the caller, and whether they read every person's notes and sessions, not only their own (an
+/// org's admins and the operator, on the org's own memory, where the org shows its people's activity: the server
+/// decides).
 #[derive(Clone, Copy)]
 pub struct Reader<'a> {
     pub who: &'a Principal,
@@ -101,6 +102,20 @@ pub async fn run(
         // The filterable lists (`crate::listing`): `/facts/list` and `/advice/list` are these ops.
         "facts" => crate::listing::facts(store, session, who, req).await,
         "advice" => crate::listing::advice(store, session, who, req).await,
+        // The advice page: each team note's use, outcomes and sessions, everyone's sessions for those who read
+        // everyone's notes (an org's admins, where it shows people's activity), else the reader's own.
+        "advice_usage" => {
+            let days = match &req["days"] {
+                Value::Null => None,
+                v => Some(
+                    v.as_u64()
+                        .filter(|d| (1..=3650).contains(d))
+                        .ok_or_else(|| bad("days is a whole number of days, 1 to 3650"))?,
+                ),
+            };
+            let since = days.map_or(0, |d| crate::now_micros() - d as i64 * 86_400_000_000);
+            crate::advice::usage(store, session.scope(), who, reader.every_note, since).await
+        }
         "ls" => {
             let path: Vec<String> = match &req["path"] {
                 Value::Null => vec![],
@@ -134,7 +149,7 @@ pub async fn run(
             Ok(json!({"schema": session.schema().as_deref(), "history": history}))
         }
         op => Err(bad(format!(
-            "unknown op {op:?}: ls, episode, branches, schema, facts or advice"
+            "unknown op {op:?}: ls, episode, branches, schema, facts, advice or advice_usage"
         ))),
     }
 }
