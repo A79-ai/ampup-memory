@@ -1524,7 +1524,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // Her four notes, both parts of her advice trace, her session transcript's three versions of two parts (the
     // two she forgot too) and her session's conversation so far.
     assert_eq!(done["forgotten"]["acme"]["episodes"], 10, "{body}");
-    assert_eq!(done["forgotten"]["acme"]["facts"], 3, "{body}");
+    // Her facts: three extracted, and her four notes' own (each note is a fact citing it alone).
+    assert_eq!(done["forgotten"]["acme"]["facts"], 7, "{body}");
     // Her ownership, her decision and the proposal built on her note are in no file; the entity is unowned, the
     // inbox doesn't list the proposal, and a change to the entity publishes without review.
     for t in [

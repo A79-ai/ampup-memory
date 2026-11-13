@@ -759,6 +759,30 @@ pub async fn serve_with(
             }
         });
     }
+    // Each note is a fact too (`crate::note_facts`): the notes written before, or by a path that didn't write their
+    // fact, get it here, each scope checked once every few hours.
+    {
+        let st = state.clone();
+        let bg = st.clone();
+        bg.background(async move {
+            let mut walk = ScopeWalk::default();
+            loop {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                if !st.writer.holds() {
+                    continue;
+                }
+                let store = st.writing_store();
+                for scope in walk.next(&st, &store).await {
+                    if !st.writer.holds() {
+                        break;
+                    }
+                    if let Err(e) = crate::note_facts::backfill(&store, &scope).await {
+                        eprintln!("notes: {scope}: their facts not written yet: {e:#}");
+                    }
+                }
+            }
+        });
+    }
     // Sessions left open end once idle, and ended sessions that were routed advice are judged by the judge model
     // (`crate::sessions`; a small one, `AMPUP_MEMORY_JUDGE_MODEL`), every `AMPUP_MEMORY_SESSION_SWEEP_SECS` (default 60).
     {
@@ -6914,10 +6938,10 @@ async fn handle(
                 json!({"scopes": scopes, "scope": scope.to_string()}),
             ));
         }
-        // Every person's notes, not only the caller's own: an org's admins (and the operator) on the org's own
-        // memory, never a service key or in a team's (isolated from its org's admins), and only where the org shows
-        // its people's activity, as Studio's activity does.
-        let every_note = via.key.is_none()
+        // Every person's sessions on the advice page, not only the caller's own: an org's admins (and the operator)
+        // on the org's own memory, never a service key or in a team's (isolated from its org's admins), and only
+        // where the org shows its people's activity, as Studio's activity does. Notes are read by their ACL alone.
+        let every_session = via.key.is_none()
             && matches!(scope, Scope::Org | Scope::NamedOrg(_))
             && match scope.org_name() {
                 Some(org) => Box::pin(crate::people::directory::Directory::load(&store))
@@ -6929,7 +6953,7 @@ async fn handle(
             };
         let reader = crate::browse::Reader {
             who: &who,
-            every_note,
+            every_session,
         };
         // Boxed: browse's future is large, and inline it would grow the handler's for every request.
         return Ok(
@@ -13990,6 +14014,13 @@ async fn post_facts(
             ))
             .into());
         }
+        // A note's own fact is written with the note (`crate::note_facts`), never posted: none passes as one.
+        if predicate == crate::NOTE && entity.starts_with("note:") {
+            return Err(ToolError(format!(
+                "fact {i}: note:<id> note is a note's own fact, written with the note; remember_memory writes one"
+            ))
+            .into());
+        }
         let cited: Vec<String> = r["source_episodes"]
             .as_array()
             .into_iter()
@@ -14360,15 +14391,17 @@ async fn commit_remembered(
         Some(sid) => crate::sessions::branch_of(store, scope, who, sid, true).await?,
         None => None,
     };
+    // A note is a fact too, citing it alone: read by who reads the note (`crate::note_facts`).
+    let facts = crate::note_facts::facts_of(&eps[..1]);
     let readers = match &branch {
         Some(b) => {
-            store.commit_on(scope, b, who.user(), &eps, &[]).await?;
+            store.commit_on(scope, b, who.user(), &eps, &facts).await?;
             format!(
                 "{readers}, on this session's branch {b} (it merges into main once the session ends)"
             )
         }
         None => {
-            store.commit(scope, who.user(), &eps, &[]).await?;
+            store.commit(scope, who.user(), &eps, &facts).await?;
             readers
         }
     };
