@@ -11,7 +11,7 @@
 //!
 //! What a caller reads is what they may read elsewhere: their own lessons and the team's, and in a trail the runs
 //! and sessions that are their own; everyone else's are only counted. An org's admins on the org's own memory, where
-//! the org shows its people's activity ([`crate::browse::Reader::every_note`], as `notes/` and the advice trail
+//! the org shows its people's activity ([`crate::browse::Reader::every_session`], as `notes/` and the advice trail
 //! decide it), read every person's own lessons and every trail entry in full.
 //!
 //! Request: `{"space"?: "mine" | "team" | "all", "person"?: <user>, "key"?: <lesson key>, "since"?: <time>,
@@ -47,7 +47,7 @@ pub async fn run(
         return Err(bad("space is mine, team or all"));
     }
     let person = match req["person"].as_str().filter(|p| !p.is_empty()) {
-        Some(p) if !reader.every_note && norm_id(p) != me => {
+        Some(p) if !reader.every_session && norm_id(p) != me => {
             return Err(bad("you read only your own lessons and the team's"));
         }
         p => p.map(norm_id),
@@ -75,7 +75,7 @@ pub async fn run(
     let mut people: BTreeSet<String> = BTreeSet::new();
     if space != "team" {
         people.insert(me.clone());
-        if reader.every_note {
+        if reader.every_session {
             people.extend(log.iter().map(|l| norm_id(l.asker.trim())));
         }
         if let Some(p) = &person {
@@ -136,7 +136,7 @@ pub async fn run(
         return Err(crate::browse::NotFound.into());
     }
     Ok(json!({
-        "reader": {"user": reader.who.user(), "everyone": reader.every_note},
+        "reader": {"user": reader.who.user(), "everyone": reader.every_session},
         "people": owners,
         "count": out.len(),
         "lessons": out,
@@ -161,7 +161,7 @@ fn lesson(
         .strip_prefix(crate::advice::MINE_KEY)
         .unwrap_or(&l.key);
     // Whose entries the caller reads in full: their own, or everyone's for a reader of everyone's.
-    let readable = |asker: &str| reader.every_note || norm_id(asker.trim()) == me;
+    let readable = |asker: &str| reader.every_session || norm_id(asker.trim()) == me;
 
     // Learned from: each run or session the situation's runs came from (a session's graded requests are runs of
     // it, `<session>#<offset>`), with how its runs went.
