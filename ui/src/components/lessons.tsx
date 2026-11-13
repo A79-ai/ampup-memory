@@ -27,7 +27,7 @@ const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? o
 const SAID: Record<SaidBy, string> = {
   person: "graded by the person",
   pr: "by what came of its PR",
-  reward: "rewarded",
+  reward: "scored by its reward",
   judge: "judged by a model",
   none: "",
   unknown: "",
