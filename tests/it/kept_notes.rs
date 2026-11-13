@@ -1077,6 +1077,47 @@ async fn advice_learns_from_each_graded_request_and_hands_its_preferences() {
         !text.contains(LEARNED),
         "carol's advice handed to alice: {text}"
     );
+
+    // What it learned (`/lessons`): carol reads her own lesson with the session it came from; alice, the org's
+    // admin, reads it too; dave, a member, neither finds it nor may ask for it.
+    let lessons = |bearer: String, req: Value| {
+        let url = format!("{}/lessons", rig.s);
+        async move { post(&url, &bearer, &[("x-memstore-org", "acme")], &req).await }
+    };
+    let from_her_session = |v: &Value| {
+        v["lessons"].as_array().into_iter().flatten().any(|l| {
+            l["owner"] == "carol@acme.com"
+                && l["learned_from"]["trail"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|e| e["id"] == id.as_str() && e["question"].as_str().is_some())
+        })
+    };
+    let (status, hers) = lessons(carol.clone(), json!({})).await;
+    assert_eq!(status, 200, "{hers}");
+    assert!(from_her_session(&hers), "carol's own lesson: {hers}");
+    let (status, admin) = lessons(rig.token("alice@acme.com"), json!({})).await;
+    assert_eq!(status, 200, "{admin}");
+    assert!(
+        from_her_session(&admin),
+        "alice reads carol's lesson: {admin}"
+    );
+    rig.admin(json!({"op": "invite", "org": "acme", "members": [{"user": "dave@acme.com"}]}))
+        .await;
+    let dave = rig.token("dave@acme.com");
+    let (status, his) = lessons(dave.clone(), json!({})).await;
+    assert_eq!(status, 200, "{his}");
+    assert!(
+        !his["lessons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|l| l["owner"] == "carol@acme.com"),
+        "dave reads carol's lesson: {his}"
+    );
+    let (status, his) = lessons(dave, json!({"person": "carol@acme.com"})).await;
+    assert_eq!(status, 400, "dave asks for carol's lessons: {his}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -4976,6 +4976,7 @@ async fn handle(
     let list_op = match path.as_str() {
         "/facts/list" => Some("facts"),
         "/advice/list" => Some("advice"),
+        "/lessons" => Some("lessons"),
         _ => None,
     };
     let browse = !internal && (path == "/browse" || list_op.is_some());
@@ -4989,7 +4990,7 @@ async fn handle(
     if browse && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {op, path} to /browse, or {filters} to /facts/list or /advice/list"}),
+            json!({"error": "POST {op, path} to /browse, or {filters} to /facts/list, /advice/list or /lessons"}),
         ));
     }
     let retract_route = !internal && path == "/retract";
@@ -7342,6 +7343,7 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/browse",
     "/facts/list",
     "/advice/list",
+    "/lessons",
     "/brief",
     "/remember",
     "/forget",

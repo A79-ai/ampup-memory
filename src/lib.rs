@@ -64,6 +64,7 @@ pub mod error_leads;
 pub mod extract;
 pub mod feedback;
 pub mod harness;
+pub mod lessons;
 pub mod listing;
 pub use memstore_client::hook;
 pub mod hook_install;

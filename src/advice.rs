@@ -1622,6 +1622,25 @@ async fn read_map(
         .and_then(|(_, _, b)| serde_json::from_slice(&b).ok()))
 }
 
+/// Where each run of `space`'s map was sorted, as `who` may read the map: run id → its situation's key (without the
+/// `mine:` tag). Empty when there is no map they may read.
+pub(crate) async fn assigned(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    space: &Space,
+) -> Result<BTreeMap<String, String>> {
+    Ok(read_map(session, store, who, space)
+        .await?
+        .map(|m| {
+            m.assign
+                .into_iter()
+                .map(|(run, (c, s))| (run, key(&c, &s)))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// The notes of `map` served to no one now: those an admin held ([`hold`]), those of situations whose task is the
 /// conversation itself ([`Situation::conversation`]), and those withheld by reward ([`crate::advice_curate`]), which
 /// only while `scope` curates advice, so turning curation off serves them again.

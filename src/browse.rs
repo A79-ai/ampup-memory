@@ -25,7 +25,8 @@
 //! `after` the last name of the previous page) or, at `entities/<type>/<key>`, the entity's facts;
 //! `{"op": "episode", "id": "..."}` reads one episode with the facts that cite it; `{"op": "branches"}` names
 //! the scope's branches, each with how many compiled skills the caller may read there; `{"op": "schema"}` reads
-//! the scope's schema on the branch read, with every version committed there.
+//! the scope's schema on the branch read, with every version committed there; `{"op": "lessons", …}` what it
+//! learned, lesson by lesson, with each one's trail (`crate::lessons`, also `POST /lessons`).
 
 use std::collections::BTreeMap;
 
@@ -116,6 +117,8 @@ pub async fn run(
             let since = days.map_or(0, |d| crate::now_micros() - d as i64 * 86_400_000_000);
             crate::advice::usage(store, session.scope(), who, reader.every_note, since).await
         }
+        // What it learned, lesson by lesson, with where each came from and where it was served (`/lessons`).
+        "lessons" => crate::lessons::run(store, session, reader, req).await,
         "ls" => {
             let path: Vec<String> = match &req["path"] {
                 Value::Null => vec![],
@@ -149,7 +152,7 @@ pub async fn run(
             Ok(json!({"schema": session.schema().as_deref(), "history": history}))
         }
         op => Err(bad(format!(
-            "unknown op {op:?}: ls, episode, branches, schema, facts, advice or advice_usage"
+            "unknown op {op:?}: ls, episode, branches, schema, facts, advice, advice_usage or lessons"
         ))),
     }
 }
