@@ -19,13 +19,24 @@ AmpUp also runs it for you: [hosted AmpUp Memory](https://www.ampup.ai/ampup-mem
 plugin. To run it yourself:
 
 ```bash
+uv tool install ampup-memory-cli      # or: pipx install ampup-memory-cli, or pip install ampup-memory-cli
+ampup-memory serve --local
+```
+
+That puts `ampup-memory` (server and CLI) and `ampup-memory-client` (hooks for coding agents) on your `PATH`, from
+[`ampup-memory-cli`](https://pypi.org/project/ampup-memory-cli/) on PyPI: a wheel per platform holding the two
+binaries, for macOS on Apple Silicon or Linux on arm64/x86_64 (glibc 2.39 or newer). To run it without installing:
+`uvx --from ampup-memory-cli ampup-memory serve --local`.
+
+Or with the installer, which needs only `curl` (or `wget`) and `tar`, puts both in `~/.local/bin` from the newest
+[release](https://github.com/A79-ai/ampup-memory/releases) (PyPI gets one a week), and with
+`AMPUP_MEMORY_INSTALL=client` installs the client alone:
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
 ```
 
-That puts `ampup-memory` (server and CLI) and `ampup-memory-client` (hooks for coding agents) in `~/.local/bin`, from
-the newest [release](https://github.com/A79-ai/ampup-memory/releases), for macOS on Apple Silicon or Linux on
-arm64/x86_64. It needs only `curl` (or `wget`) and `tar`; `AMPUP_MEMORY_INSTALL=client` installs the client alone.
-The command was `memstore` before the rename, and `memstore` still works as a link to it.
+The command was `memstore` before the rename; the installer leaves `memstore` as a link to it.
 
 To build from source instead, you need `rustup` (the toolchain is pinned in `rust-toolchain.toml`) and `protoc` on
 your `PATH`:

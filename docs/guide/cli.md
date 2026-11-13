@@ -6,7 +6,11 @@ Two binaries build from this repository:
 - `ampup-memory-client`: what runs on a person's machine (sign-in, coding-agent hooks, the stdio MCP bridge), a few MB
   (`cargo install --locked --path crates/memstore-client`).
 
-The commands were `memstore` and `memstore-client` before the rename, and those names still work, as links. `ampup-memory <command> --help` documents every flag.
+Both install, prebuilt, with `uv tool install ampup-memory-cli` (or `pipx install`, `pip install`; the
+[quickstart](quickstart.md#1-install) has the installer too).
+
+The commands were `memstore` and `memstore-client` before the rename, and those names still work, as links (the
+installer's; the PyPI package has `memstore-client` alone). `ampup-memory <command> --help` documents every flag.
 
 Global options: `--context <name>` runs one command in another context (or `AMPUP_MEMORY_CONTEXT`); `--direct` sends
 directory commands to the catalog as its owner even when signed in to a server.

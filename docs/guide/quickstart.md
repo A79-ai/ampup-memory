@@ -6,12 +6,23 @@ one machine with no cloud account.
 ## 1. Install
 
 ```bash
+uv tool install ampup-memory-cli      # or: pipx install ampup-memory-cli, or pip install ampup-memory-cli
+```
+
+That installs `ampup-memory` (server and CLI) and `ampup-memory-client` on your `PATH` from
+[`ampup-memory-cli`](https://pypi.org/project/ampup-memory-cli/) on PyPI, a wheel per platform holding the two
+binaries (no Python code runs). `uv tool upgrade ampup-memory-cli` updates them. To try it without installing
+anything, `uvx --from ampup-memory-cli ampup-memory serve --local` runs step 2.
+
+### Or with the installer
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
 ```
 
-That installs `ampup-memory` (server and CLI) and `ampup-memory-client` into `~/.local/bin` from the newest
-[release](https://github.com/A79-ai/ampup-memory/releases), with only `curl` (or `wget`) and `tar`. Set
-`AMPUP_MEMORY_INSTALL_DIR` for another directory, or `AMPUP_MEMORY_VERSION` for a given release.
+That installs the same two into `~/.local/bin` from the newest
+[release](https://github.com/A79-ai/ampup-memory/releases) (PyPI gets one a week), with only `curl` (or `wget`) and
+`tar`. Set `AMPUP_MEMORY_INSTALL_DIR` for another directory, or `AMPUP_MEMORY_VERSION` for a given release.
 
 ### Or build from source
 

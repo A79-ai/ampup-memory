@@ -8,14 +8,20 @@ Copilot with one command.
 
 1. Nothing to build: the plugin runs `ampup-memory-client`, a small binary (sign-in, hooks, MCP bridge), and
    downloads it from the [public releases](https://github.com/A79-ai/ampup-memory/releases) when none is installed.
-   To install it ahead of time, or with the server:
+   To install it ahead of time, with the server:
+
+   ```bash
+   uv tool install ampup-memory-cli    # or pipx install ampup-memory-cli
+   ```
+
+   or with the installer (`AMPUP_MEMORY_INSTALL=client` for the client alone):
 
    ```bash
    curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
    ```
 
    A client built from source (`cargo install --locked --path crates/memstore-client --root ~/.local`) also works;
-   the plugin looks in `~/.local/bin` first.
+   the plugin looks in `~/.local/bin` (where uv and pipx put commands too) first, then your `PATH`.
 
 2. Run a server. On a laptop:
 
