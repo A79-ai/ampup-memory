@@ -1228,32 +1228,35 @@ async fn compile(
         Some(s) => memstore::compile::parse_sources(s),
         None => memstore::compile::sources_for(dir.as_ref(), &scope_),
     };
-    // The scope's batch size and what its sources are, as its settings say, as `serve` compiles it.
-    let opts = memstore::compile::options_for(dir.as_ref(), &scope_);
     anyhow::ensure!(
         !sources.is_empty(),
         "{scope} has no compile sources: pass --sources kb:,file: (or * for every source), or set the org's \
          compile_sources"
     );
-    let r =
-        memstore::compile::run_with(store, &scope_, branch, &sources, &cx, &opts, limit).await?;
-    println!(
-        "{scope} on {branch}: {} with {}: {} sources compiled ({} not compile sources), {} skills and {} AIP graphs written, {} dropped, {} failed ({} with the API down); {}",
-        sources.join(","),
-        cx.model(),
-        r.episodes,
-        r.skipped,
-        r.skills,
-        r.aip,
-        r.dropped,
-        r.failed,
-        r.unavailable,
-        cx.calls()
-    );
+    // The scope's batch size and what its sources are, as its settings say, as `serve` compiles it: a group of
+    // sources per prompt.
+    let mut down = 0;
+    for (sources, opts) in memstore::compile::plan(dir.as_ref(), &scope_, &sources) {
+        let r = memstore::compile::run_with(store, &scope_, branch, &sources, &cx, &opts, limit)
+            .await?;
+        println!(
+            "{scope} on {branch}: {} with {}: {} sources compiled ({} not compile sources), {} skills and {} AIP graphs written, {} dropped, {} failed ({} with the API down); {}",
+            sources.join(","),
+            cx.model(),
+            r.episodes,
+            r.skipped,
+            r.skills,
+            r.aip,
+            r.dropped,
+            r.failed,
+            r.unavailable,
+            cx.calls()
+        );
+        down += r.unavailable;
+    }
     anyhow::ensure!(
-        r.unavailable == 0,
-        "the compile API was down for {} sources; run again",
-        r.unavailable
+        down == 0,
+        "the compile API was down for {down} sources; run again"
     );
     Ok(())
 }

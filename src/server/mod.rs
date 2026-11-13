@@ -1185,30 +1185,38 @@ pub async fn serve_with(
                     }
                     // The org's (or team's) models, where the operator chose them (`set_settings`).
                     let cx = scoped_models(&cx, dir.as_ref(), &scope);
-                    // Its batch size and what its sources are, where its admins said (`set_settings`).
-                    let opts = crate::compile::options_for(dir.as_ref(), &scope);
-                    match crate::compile::run_with(
-                        &store,
-                        &scope,
-                        crate::MAIN,
-                        &sources,
-                        &cx,
-                        &opts,
-                        100,
-                    )
-                    .await
-                    {
-                        Ok(r) => {
-                            if r.episodes + r.failed > 0 {
-                                eprintln!(
-                                    "compiled {scope}: {} sources, {} skills, {} AIP graphs ({} dropped), {} failed ({} with the API down)",
-                                    r.episodes, r.skills, r.aip, r.dropped, r.failed, r.unavailable
-                                );
+                    // Its batch size and what its sources are, where its admins said (`set_settings`): a group
+                    // of sources per prompt.
+                    for (sources, opts) in crate::compile::plan(dir.as_ref(), &scope, &sources) {
+                        match crate::compile::run_with(
+                            &store,
+                            &scope,
+                            crate::MAIN,
+                            &sources,
+                            &cx,
+                            &opts,
+                            100,
+                        )
+                        .await
+                        {
+                            Ok(r) => {
+                                if r.episodes + r.failed > 0 {
+                                    eprintln!(
+                                        "compiled {scope} ({}): {} sources, {} skills, {} AIP graphs ({} dropped), {} failed ({} with the API down)",
+                                        sources.join(","),
+                                        r.episodes,
+                                        r.skills,
+                                        r.aip,
+                                        r.dropped,
+                                        r.failed,
+                                        r.unavailable
+                                    );
+                                }
+                                read += r.episodes;
+                                down += r.unavailable;
                             }
-                            read += r.episodes;
-                            down += r.unavailable;
+                            Err(e) => eprintln!("compiling {scope} failed: {e:#}"),
                         }
-                        Err(e) => eprintln!("compiling {scope} failed: {e:#}"),
                     }
                 }
                 wait = if down > 0 && read == 0 {

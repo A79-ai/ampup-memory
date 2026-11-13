@@ -260,6 +260,10 @@ pub enum OrgCmd {
         /// message) ("" unsets it)
         #[arg(long)]
         compile_kind: Option<String>,
+        /// The compile sources compile_kind is about (sentry:); the others compile with the usual prompt, under
+        /// a compiler id of their own ("" unsets it: the kind is about every compile source)
+        #[arg(long)]
+        compile_kind_sources: Option<String>,
         /// Learn advice from rewarded runs and judged sessions on its own (default true; false turns it off)
         #[arg(long)]
         advice: Option<bool>,
@@ -1145,6 +1149,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             compile_sources,
             compile_batch,
             compile_kind,
+            compile_kind_sources,
             advice,
             advice_procedures,
             advice_evidence,
@@ -1183,6 +1188,9 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                     .map(crate::compile::parse_sources),
                 compile_batch: *compile_batch,
                 compile_kind: compile_kind.clone(),
+                compile_kind_sources: compile_kind_sources
+                    .as_deref()
+                    .map(crate::compile::parse_sources),
                 advice: *advice,
                 advice_procedures: *advice_procedures,
                 advice_evidence: *advice_evidence,
