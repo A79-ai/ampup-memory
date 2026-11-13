@@ -384,6 +384,10 @@ pub enum OrgCmd {
         /// written from now on with [card], [ssn], [iban] and [phone] before it is stored (default false)
         #[arg(long)]
         pii: Option<bool>,
+        /// Whether the org's people are mailed a weekly digest of what their memory learned and how their sessions
+        /// went, where the server sends mail (default true; each person can still unsubscribe)
+        #[arg(long)]
+        digest: Option<bool>,
     },
     /// Bind the org to an Auth0 Organization (the operator only): a sign-in through the platform's Auth0
     /// tenant counts in the org only from that Organization (for example, the host application's org id)
@@ -1180,6 +1184,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             session_branches,
             auto_review,
             pii,
+            digest,
         }) => {
             let settings = directory::Settings {
                 compile: *compile,
@@ -1233,6 +1238,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 session_branches: *session_branches,
                 auto_review: *auto_review,
                 pii: *pii,
+                digest: *digest,
             };
             if settings.is_empty() {
                 let view = to.view(Some(org)).await?;

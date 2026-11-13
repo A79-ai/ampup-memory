@@ -1166,6 +1166,11 @@ pub struct Settings {
     /// unless set true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pii: Option<bool>,
+    /// Whether the org's people are mailed a weekly digest of what their memory learned and how their sessions
+    /// went (`memstore::digest`), where the server sends mail. An org setting (a team's is refused); on unless set
+    /// false. Each person can still unsubscribe themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<bool>,
 }
 
 impl Settings {
@@ -1202,6 +1207,7 @@ impl Settings {
             && self.session_branches.is_none()
             && self.auto_review.is_none()
             && self.pii.is_none()
+            && self.digest.is_none()
             && !self.sets_models()
     }
     /// Whether it names a model (the operator's to set).
@@ -1239,6 +1245,9 @@ impl Settings {
         }
         if other.pii.is_some() {
             self.pii = other.pii;
+        }
+        if other.digest.is_some() {
+            self.digest = other.digest;
         }
         if other.advice_procedures.is_some() {
             self.advice_procedures = other.advice_procedures;
@@ -2338,6 +2347,14 @@ impl Directory {
             .unwrap_or(false)
     }
 
+    /// Whether `org`'s people are mailed the weekly digest (its `digest` setting): on unless the org set it false.
+    pub fn digest(&self, org: &str) -> bool {
+        self.orgs
+            .get(org)
+            .and_then(|o| o.settings.digest)
+            .unwrap_or(true)
+    }
+
     /// Whether `org`'s owner reviews are decided by a decisions model (its `auto_review` setting): on unless the org
     /// set it false.
     pub fn auto_review(&self, org: &str) -> bool {
@@ -3076,6 +3093,7 @@ impl Change {
                     && settings.session_branches.is_none()
                     && settings.auto_review.is_none()
                     && settings.pii.is_none()
+                    && settings.digest.is_none()
             }
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
             Change::RevokeKey { org, name } | Change::SetKeySources { org, name, .. } => dir
@@ -3760,9 +3778,12 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             if team.is_some() && settings.auto_review.is_some() {
                 invalid!("auto_review is the org's setting, not a team's: set it without a team");
             }
+            if team.is_some() && settings.digest.is_some() {
+                invalid!("digest is the org's setting, not a team's: set it without a team");
+            }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"compile_kind_sources\": [\"<source prefix>\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"compile_kind_sources\": [\"<source prefix>\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"digest\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {

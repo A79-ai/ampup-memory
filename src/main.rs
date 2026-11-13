@@ -413,6 +413,10 @@ enum Cmd {
     /// Runs for advice to learn from: `runs load` records a file of them, scored or not, in one batch
     #[command(subcommand)]
     Runs(RunsCmd),
+    /// The weekly digest each active person is mailed: `preview` renders one without sending it, `send` sends a
+    /// week's now (each person's once, as `serve` does from Monday on)
+    #[command(subcommand)]
+    Digest(DigestCmd),
     /// The training log (`AMPUP_MEMORY_TRAIN_LOG`): every model call kept whole, so a smaller model can be trained on
     /// it. `sweep` removes what the memory has since forgotten; `export` writes training examples
     #[command(subcommand)]
@@ -874,6 +878,166 @@ enum IndexCmd {
     List { scope: String },
     /// Delete an index of another configuration (a directory `index list` shows)
     Drop { scope: String, dir: String },
+}
+
+#[derive(Clone, Subcommand)]
+enum DigestCmd {
+    /// Print a person's digest of a week (its subject and text), sending nothing; `--html` writes the HTML part
+    Preview {
+        /// The person, by email
+        #[arg(long)]
+        person: String,
+        /// The org (from the directory); without it, a `serve --local` store's own scope
+        #[arg(long)]
+        org: Option<String>,
+        /// `last`, `this`, an ISO week (2026-W46) or any day in it (2026-11-12)
+        #[arg(long, default_value = "last")]
+        week: String,
+        /// Without --org, the groups the person reads as (a `serve --local` caller's: local)
+        #[arg(long, value_delimiter = ',', default_value = "local")]
+        groups: Vec<String>,
+        /// Write the HTML part to this file
+        #[arg(long)]
+        html: Option<PathBuf>,
+        /// Print what the digest holds as JSON instead
+        #[arg(long)]
+        json: bool,
+        /// Ask this running server (its `/digest/preview`; `AMPUP_MEMORY_TOKEN` as the bearer, if set): a
+        /// `serve --local` one previews anyone's, another the caller's own or, for an org admin, a member's
+        #[arg(long, conflicts_with = "local")]
+        server: Option<String>,
+        /// A `serve --local` directory (stopped), instead of the catalog the environment names
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
+    /// Send a week's digests now through the mail the environment configures: each active, subscribed person's,
+    /// once (a digest already sent isn't sent again)
+    Send {
+        #[arg(long)]
+        org: Option<String>,
+        #[arg(long, default_value = "last")]
+        week: String,
+        /// Only this person's
+        #[arg(long)]
+        person: Option<String>,
+        #[arg(long, value_delimiter = ',', default_value = "local")]
+        groups: Vec<String>,
+        /// A `serve --local` directory (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
+}
+
+impl DigestCmd {
+    fn local(&self) -> Option<&PathBuf> {
+        match self {
+            DigestCmd::Preview { local, .. } | DigestCmd::Send { local, .. } => local.as_ref(),
+        }
+    }
+}
+
+/// A digest preview as `/digest/preview` answers it, printed (or its JSON), its HTML written to `html`.
+fn show_digest(
+    v: &serde_json::Value,
+    week: memstore::digest::Week,
+    json: bool,
+    html: Option<&std::path::Path>,
+) -> Result<()> {
+    let (d, r, unsubscribed, sent) = memstore::digest::Preview::from_json(v)?;
+    let person = d["person"].as_str().unwrap_or_default();
+    let active = d["sessions"].as_u64().unwrap_or(0) + d["runs"].as_u64().unwrap_or(0) > 0;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&d)?);
+    } else if !active {
+        println!(
+            "No digest: {person} had no sessions or runs in {} ({}), so none is sent.",
+            week.label(),
+            week.span()
+        );
+    } else {
+        if unsubscribed {
+            println!("({person} unsubscribed: none is sent.)\n");
+        }
+        if let Some(s) = &sent {
+            println!("(This week's digest: {s}.)\n");
+        }
+        println!("Subject: {}\n\n{}", r.subject, r.text);
+    }
+    if let Some(f) = html {
+        std::fs::write(f, &r.html)?;
+        eprintln!("HTML part written to {}", f.display());
+    }
+    Ok(())
+}
+
+/// `memstore digest preview --server`: the preview a running server renders.
+async fn digest_from_server(c: &DigestCmd) -> Result<()> {
+    let DigestCmd::Preview {
+        person,
+        org,
+        week,
+        html,
+        json,
+        server: Some(server),
+        ..
+    } = c
+    else {
+        anyhow::bail!("not a server preview");
+    };
+    let w = memstore::digest::Week::parse(week, memstore::now_micros())?;
+    let mut req = reqwest::Client::new()
+        .post(format!("{}/digest/preview", server.trim_end_matches('/')))
+        .json(&serde_json::json!({"person": person, "week": week}));
+    if let Ok(t) = std::env::var("AMPUP_MEMORY_TOKEN")
+        && !t.trim().is_empty()
+    {
+        req = req.bearer_auth(t.trim());
+    }
+    if let Some(o) = org {
+        req = req.header("x-memstore-org", o);
+    }
+    let r = req.send().await?;
+    let status = r.status();
+    let v: serde_json::Value = r.json().await?;
+    anyhow::ensure!(
+        status.is_success(),
+        "{server} answered {status}: {}",
+        v["error"].as_str().unwrap_or_default()
+    );
+    show_digest(&v, w, *json, html.as_deref())
+}
+
+/// `memstore digest`.
+async fn digest(store: &Store, c: &DigestCmd) -> Result<()> {
+    use memstore::digest::{self, Week};
+    match c {
+        DigestCmd::Preview {
+            person,
+            org,
+            week,
+            groups,
+            html,
+            json,
+            ..
+        } => {
+            let week = Week::parse(week, memstore::now_micros())?;
+            let p = digest::preview(store, org.as_deref(), person, week, groups).await?;
+            show_digest(&p.json(), week, *json, html.as_deref())?;
+        }
+        DigestCmd::Send {
+            org,
+            week,
+            person,
+            groups,
+            ..
+        } => {
+            let week = Week::parse(week, memstore::now_micros())?;
+            let r =
+                digest::send_now(store, org.as_deref(), week, groups, person.as_deref()).await?;
+            println!("{}", serde_json::to_string(&r)?);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Subcommand)]
@@ -2006,6 +2170,15 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let store = local_store(dir).await?;
             return train_log(&store, c.clone()).await;
         }
+        Cmd::Digest(
+            c @ DigestCmd::Preview {
+                server: Some(_), ..
+            },
+        ) => return digest_from_server(c).await,
+        Cmd::Digest(c) if c.local().is_some() => {
+            let store = local_store(c.local().expect("local")).await?;
+            return digest(&store, c).await;
+        }
         Cmd::QaLog {
             scope,
             local: Some(dir),
@@ -2611,6 +2784,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::QaLog { scope, .. } => qa_log(&store, &scope).await?,
+        Cmd::Digest(c) => digest(&store, &c).await?,
         Cmd::Runs(r) => runs(&store, r).await?,
         Cmd::TrainLog(c) => train_log(&store, c).await?,
         Cmd::Compile {

@@ -91,6 +91,15 @@ pub struct Logged {
     pub updated_at: i64,
 }
 
+/// Whether `l` is the engine's own record rather than something a person asked or ran: a dream job
+/// ([`crate::dream_jobs`]) or a digest's send or subscription ([`crate::digest`]). Neither is anyone's activity.
+pub fn internal(l: &Logged) -> bool {
+    matches!(
+        l.kind.as_deref(),
+        Some(crate::dream_jobs::KIND | crate::digest::KIND)
+    )
+}
+
 /// A session's own part of its entry.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct SessionPart {
@@ -161,11 +170,11 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
         let Some(rating) = rating else {
             return Err(refuse("rating an answer needs rating".into()));
         };
-        let Some(was) = list(store, scope, None).await?.into_iter().find(|l| {
-            l.answer_id == id
-                && l.asker == who.user()
-                && l.kind.as_deref() != Some(crate::dream_jobs::KIND)
-        }) else {
+        let Some(was) = list(store, scope, None)
+            .await?
+            .into_iter()
+            .find(|l| l.answer_id == id && l.asker == who.user() && !internal(l))
+        else {
             return Err(refuse(format!("no answer {id} that you logged")));
         };
         store

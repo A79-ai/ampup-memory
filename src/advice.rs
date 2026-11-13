@@ -2225,6 +2225,21 @@ pub(crate) async fn listed(
     Ok(out)
 }
 
+/// A note's items of its Steps, Pitfalls and Verification sections, in order: (section, the item's first line as an
+/// agent is served it).
+pub(crate) fn note_items(note: &str) -> Vec<(String, String)> {
+    let items = std::cell::RefCell::new(vec![]);
+    map_items(note, |section, item| {
+        let first = curate::without_ids(item.lines().next().unwrap_or_default());
+        let text = item_text(&first).unwrap_or(&first).trim().to_string();
+        if !text.is_empty() {
+            items.borrow_mut().push((section.to_string(), text));
+        }
+        Some(item.to_string())
+    });
+    items.into_inner()
+}
+
 /// One reader holding exactly an ACL's entries: it sees what that audience sees.
 fn reader(acl: &[String]) -> Principal {
     let mut user = "\u{0}".to_string();

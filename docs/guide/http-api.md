@@ -155,6 +155,8 @@ as if it didn't exist.
 | `POST /closure` | Push a user's group changes or disable them (admin key) |
 | `POST /team`, `DELETE /team` | Replace or clear a team csv on every server (admin key) |
 | `POST /installations` | Register which org owns a connector installation (admin key) |
+| `POST /digest/preview` | A person's weekly digest, sending nothing: `{person?, week?}` (`last` by default); the caller's own, or an org admin's for a member |
+| `GET /digest/unsubscribe?t=…`, `POST /digest/unsubscribe` | A digest's unsubscribe link: the page asks; a POST (`t=…`, `subscribe=on` to subscribe again) changes it, one-click (RFC 8058) too |
 | `GET /metrics` | Prometheus text; the admin key only on the public port, or anyone on `AMPUP_MEMORY_METRICS_PORT` |
 | `GET /.well-known/oauth-protected-resource` | The identity provider and CLI client id, for OAuth sign-in (RFC 9728) |
 

@@ -45,6 +45,7 @@ mod reads;
 mod reports;
 mod routing;
 mod signin;
+mod unsubscribe;
 pub mod writer;
 
 /// Rebuild the catalog this often (`AMPUP_MEMORY_CATALOG_REFRESH_SECS`, default 300): inside SPCS its session
@@ -874,6 +875,45 @@ pub async fn serve_with(
                 }
             }
         });
+    }
+    // The weekly digest (`crate::digest`): last week's, from Monday at `AMPUP_MEMORY_DIGEST_HOUR` (UTC), sent by the
+    // writer lease's holder alone and recorded per person, so each goes once. Checked every
+    // `AMPUP_MEMORY_DIGEST_CHECK_SECS` (900).
+    match crate::digest::Sender::from_env() {
+        Err(why) => eprintln!("weekly digest is off: {why}"),
+        Ok(sender) => {
+            let every = std::env::var("AMPUP_MEMORY_DIGEST_CHECK_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .map_or(Duration::from_secs(900), |s: u64| {
+                    Duration::from_secs(s.max(5))
+                });
+            eprintln!(
+                "weekly digest: last week's from Mondays at {:02}:00 UTC, by {}",
+                crate::digest::hour(),
+                sender.mailer.provider()
+            );
+            let st = state.clone();
+            state.background(async move {
+                let mut walk = ScopeWalk::default();
+                let mut done = std::collections::BTreeSet::new();
+                loop {
+                    tokio::time::sleep(every).await;
+                    if !st.writer.holds() {
+                        continue;
+                    }
+                    let Some(week) = crate::digest::due(crate::now_micros()) else {
+                        continue;
+                    };
+                    let store = st.writing_store();
+                    if let Err(e) =
+                        digest_round(&st, &store, &sender, week, &mut walk, &mut done).await
+                    {
+                        eprintln!("digest {}: {e:#}", week.label());
+                    }
+                }
+            });
+        }
     }
     let bg = state.clone();
     // Index updates run in the background, the first one right away: after an index layout
@@ -1920,6 +1960,17 @@ async fn listen(
                                 {
                                     let query = req.uri().query().unwrap_or_default().to_string();
                                     Ok(join::route(state.clone(), req, query).await)
+                                }
+                                // The weekly digest's unsubscribe link (`unsubscribe`): its sealed token is the
+                                // credential, as an approval link's is.
+                                Err(req)
+                                    if !internal
+                                        && req.uri().path() == crate::digest::UNSUBSCRIBE_PATH
+                                        && (!state.loopback_only
+                                            || addressed_to_this_machine(req.headers())) =>
+                                {
+                                    let query = req.uri().query().unwrap_or_default().to_string();
+                                    Ok(unsubscribe::route(state.clone(), req, query).await)
                                 }
                                 Err(req) => handle(state.clone(), req, internal).await,
                             }
@@ -4348,6 +4399,197 @@ impl ScopeWalk {
     }
 }
 
+/// `POST /digest/preview {person?, week?}`: a person's weekly digest as it would be mailed (`crate::digest`), sent to
+/// no one. A person previews their own; another's is the org's admins' (or the operator's) to read, since it names
+/// that person's sessions. On a server that identifies no one, its one caller (the operator) previews anyone's.
+async fn digest_preview(
+    state: &Arc<State>,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    superuser: bool,
+    args: &Value,
+) -> Result<Value> {
+    use crate::digest::{self, Loaded, Week};
+    use crate::people::directory::{Directory, Refused};
+    let person = auth::norm_id(args["person"].as_str().unwrap_or(who.user()).trim());
+    let week = Week::parse(args["week"].as_str().unwrap_or("last"), crate::now_micros())?;
+    let store = state.store.read().unwrap().clone();
+    let (org, scopes, home, reader): (Option<String>, Vec<Loaded>, Scope, Principal) = if state
+        .fixed()
+    {
+        let loaded = Loaded::load(&store, &state.scope, None).await?;
+        (
+            None,
+            vec![loaded],
+            state.scope.clone(),
+            Principal::from_parts(person.clone(), state.groups.clone()),
+        )
+    } else {
+        let org = scope
+            .org_name()
+            .context("a digest is of an org: select one")?
+            .to_string();
+        let dir = Directory::load(&store).await?;
+        if person != auth::norm_id(who.user()) && !superuser && !dir.is_admin(who.user(), via, &org)
+        {
+            return Err(Refused(format!(
+                "{} may not read {person}'s digest (only they and {org}'s admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        if !dir.holds_member(&person, &org, None) {
+            return Err(Refused(format!("{person} is not a member of {org}")).into());
+        }
+        let held = dir
+            .orgs
+            .get(&org)
+            .map(|o| o.teams.keys().cloned().collect::<Vec<_>>());
+        let mut loaded = vec![Loaded::load(&store, &Scope::org(&org)?, None).await?];
+        for t in held.unwrap_or_default() {
+            let s = Scope::team(&org, &t)?;
+            if dir.holds_member(&person, &org, Some(&t)) && store.has_episodes(&s).await? {
+                loaded.push(Loaded::load(&store, &s, Some(t)).await?);
+            }
+        }
+        let mut groups = state.closures.apply(&person, vec![]);
+        let all = auth::acl::org_wide(&org);
+        if !groups.contains(&all) {
+            groups.push(all);
+        }
+        let home = Scope::org(&org)?;
+        (
+            Some(org),
+            loaded,
+            home,
+            Principal::from_parts(person.clone(), groups),
+        )
+    };
+    let unsubscribe = match (
+        state.secret_key.as_ref(),
+        std::env::var("AMPUP_MEMORY_PUBLIC_URL"),
+    ) {
+        (Some(k), Ok(base)) if !base.trim().is_empty() => {
+            Some(digest::unsubscribe_link(k, &base, org.as_deref(), &person))
+        }
+        _ => None,
+    };
+    let p = digest::preview_in(
+        &store,
+        org.as_deref(),
+        &scopes,
+        &home,
+        &reader,
+        week,
+        unsubscribe,
+    )
+    .await?;
+    Ok(p.json())
+}
+
+/// One round of the weekly digest of `week`: every org this server serves (or its own scope, on a server that
+/// identifies no one), each org whose round completed already in this process skipped (`done`); what was sent is
+/// recorded in the store, so a restart or another holder sends nothing twice.
+async fn digest_round(
+    state: &Arc<State>,
+    store: &Store,
+    sender: &crate::digest::Sender,
+    week: crate::digest::Week,
+    walk: &mut ScopeWalk,
+    done: &mut std::collections::BTreeSet<(Option<String>, crate::digest::Week)>,
+) -> Result<()> {
+    use crate::digest::{self, Loaded};
+    let holds = || state.writer.holds();
+    let mut orgs: Vec<digest::Org> = vec![];
+    if state.fixed() {
+        if done.contains(&(None, week)) {
+            return Ok(());
+        }
+        let loaded = Loaded::load(store, &state.scope, None).await?;
+        let people = digest::askers(loaded.log(), week)
+            .into_iter()
+            .map(|p| (p, vec![0]))
+            .collect();
+        orgs.push(digest::Org {
+            org: None,
+            home: state.scope.clone(),
+            scopes: vec![loaded],
+            people,
+        });
+    } else {
+        let dir = crate::people::directory::Directory::load(store).await?;
+        let mut by_org: std::collections::BTreeMap<String, Vec<Scope>> = Default::default();
+        for s in walk.next(state, store).await {
+            if let Some(o) = s.org_name() {
+                by_org.entry(o.to_string()).or_default().push(s.clone());
+            }
+        }
+        for (org, scopes) in by_org {
+            if !dir.orgs.contains_key(&org)
+                || !dir.digest(&org)
+                || done.contains(&(Some(org.clone()), week))
+            {
+                continue;
+            }
+            let mut loaded = vec![];
+            for s in &scopes {
+                loaded.push(Loaded::load(store, s, digest::team_of(s)).await?);
+            }
+            let people = digest::members(&dir, &org)
+                .into_iter()
+                .map(|p| {
+                    let r = digest::readable(&dir, &org, &p, &loaded);
+                    (p, r)
+                })
+                .filter(|(_, r)| !r.is_empty())
+                .collect();
+            orgs.push(digest::Org {
+                org: Some(org.clone()),
+                home: Scope::org(&org)?,
+                scopes: loaded,
+                people,
+            });
+        }
+    }
+    for org in orgs {
+        let name = org.org.clone();
+        let reader = |person: &str| {
+            let person = auth::norm_id(person);
+            let groups = match &name {
+                Some(o) => {
+                    let mut g = state.closures.apply(&person, vec![]);
+                    let all = auth::acl::org_wide(o);
+                    if !g.contains(&all) {
+                        g.push(all);
+                    }
+                    g
+                }
+                None => state.groups.clone(),
+            };
+            Principal::from_parts(person, groups)
+        };
+        let r = digest::send_org(store, sender, &org, week, &reader, &holds).await?;
+        if r.sent + r.failed + r.given_up > 0 {
+            eprintln!(
+                "digest {} {}: {} sent, {} failed, {} given up, {} already sent, {} inactive, {} unsubscribed",
+                org.home,
+                week.label(),
+                r.sent,
+                r.failed,
+                r.given_up,
+                r.already,
+                r.inactive,
+                r.unsubscribed
+            );
+        }
+        if r.failed == 0 {
+            done.insert((name, week));
+        }
+    }
+    Ok(())
+}
+
 /// The scope the operator's admin key ingests into: the org (or its team) it selects, if the directory
 /// holds it (and, for a workspace, while it lives); else the served scope.
 async fn operator_ingest_scope(
@@ -5080,6 +5322,13 @@ async fn handle(
             json!({"error": "POST {harness?, context?} to /sessions, {session_id, transcript?, outcome?, reward?, reason?} to /sessions/end, {repo, number, branch?, event, at?, by?} to /sessions/prs"}),
         ));
     }
+    let digest_route = !internal && path == "/digest/preview";
+    if digest_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {person?, week?} to /digest/preview"}),
+        ));
+    }
     let feedback_route = !internal && path == "/feedback";
     if feedback_route && req.method() != hyper::Method::POST {
         return Ok(reply(
@@ -5151,6 +5400,7 @@ async fn handle(
         && !traces_route
         && !transcripts_route
         && !sessions_route
+        && !digest_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -6455,6 +6705,19 @@ async fn handle(
                 }
             },
         });
+    }
+    if digest_route {
+        let who = who.expect("public port");
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        return Ok(
+            match digest_preview(&state, &scope, &who, &via, superuser, &args).await {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => match e.downcast_ref::<crate::people::directory::Refused>() {
+                    Some(r) => reply(StatusCode::FORBIDDEN, json!({"error": r.0.clone()})),
+                    None => reply(StatusCode::BAD_REQUEST, json!({"error": format!("{e:#}")})),
+                },
+            },
+        );
     }
     if transcripts_route {
         let who = who.expect("public port");

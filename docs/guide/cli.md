@@ -80,6 +80,8 @@ environment names. Stop the server first: one process owns a directory at a time
 | `ampup-memory backfill <scope> [--dry-run] [--max-episodes N] [--max-usd X] [--local DIR]` | Read history with the current schema. |
 | `ampup-memory aggregate [scope] [--now] [--subject s] [--dry-run] [--show] [--local DIR]` | Summarise subjects. |
 | `ampup-memory dream [scope] [--dry-run] [--calls N] [--local DIR]` | Run a dream pass. |
+| `ampup-memory digest preview --person <email> [--org o] [--week last\|this\|2026-W46\|<day>] [--html file] [--json] [--server url \| --local DIR]` | Print a person's weekly digest (subject and text; `--html` writes its HTML part), sending nothing. `--server` asks a running server: a `serve --local` one previews anyone's, another the caller's own or, for an org admin, a member's ([configuration.md](configuration.md#mail-and-the-weekly-digest)). |
+| `ampup-memory digest send [--org o] [--week w] [--person email] [--local DIR]` | Send a week's digests now, as the server does on Mondays, once per person and week. Needs mail configured. |
 | `ampup-memory qa-log <scope> [--local DIR]` | The answer log: asks, runs, rewards and judgements, as JSON lines. |
 | `ampup-memory retract-facts <scope> --fact <id> \| --extractor <actor prefix>` | Take back facts for every reader. |
 | `ampup-memory merge-subjects <scope> <from> <into>` (or `--plan file`) | Merge one subject into another. |
