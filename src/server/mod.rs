@@ -799,10 +799,11 @@ pub async fn serve_with(
                     )
                     .await
                     {
-                        Ok(d) if d.ended + d.judged + d.graded > 0 => {
+                        Ok(d) if d.ended + d.judged + d.graded + d.unrewarded > 0 => {
                             eprintln!(
-                                "sessions {scope}: {} ended idle, {} judged, {} graded by request",
-                                d.ended, d.judged, d.graded
+                                "sessions {scope}: {} ended idle, {} judged, {} graded by request, \
+                                 {} judge's rewards dropped that their verdicts no longer gave",
+                                d.ended, d.judged, d.graded, d.unrewarded
                             )
                         }
                         Ok(_) => {}
