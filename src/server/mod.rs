@@ -8476,7 +8476,16 @@ async fn directory_change(
                     .timestamp_micros(),
             ),
         };
-        let r = crate::note_facts::renote(&store, &scope, who.user(), before, dry_run).await?;
+        // A sample: one person's sessions, their first `limit`; `preview` writes nothing and answers what each
+        // would keep beside the person's notes now.
+        let which = crate::note_facts::Renote {
+            person: req["person"].as_str().map(String::from),
+            limit: req["limit"].as_u64().map(|n| n as usize),
+            preview: req["preview"].as_bool() == Some(true),
+        };
+        let r = crate::note_facts::renote(&store, &scope, who.user(), before, dry_run, which)
+            .await
+            .map_err(|e| Invalid(format!("{e:#}")))?;
         eprintln!(
             "renote: {} on {scope} (dry run: {dry_run}): {r:?}",
             who.user()

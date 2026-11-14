@@ -165,6 +165,21 @@ pub struct Renoted {
     pub sessions: usize,
     /// The people they are of.
     pub people: usize,
+    /// With `preview`: the person's notes now, and what each session read would keep.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<serde_json::Value>,
+}
+
+/// Which of [`renote`]'s sessions to read, and whether to write.
+#[derive(Debug, Default)]
+pub struct Renote {
+    /// Only this person's sessions.
+    pub person: Option<String>,
+    /// At most this many sessions a person, their first.
+    pub limit: Option<usize>,
+    /// Write nothing, delete nothing: answer the person's notes now and what each session would keep. Needs a
+    /// `person`.
+    pub preview: bool,
 }
 
 /// How many people's sessions [`renote`] reads at once (each person's in order, oldest first).
@@ -185,7 +200,12 @@ pub async fn renote(
     actor: &str,
     written_before: Option<i64>,
     dry_run: bool,
+    which: Renote,
 ) -> anyhow::Result<Renoted> {
+    anyhow::ensure!(
+        !which.preview || which.person.is_some(),
+        "a preview is of one person's sessions: name the person"
+    );
     use crate::aggregate::StoreAggregates;
     use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     let view = store.aggregation_view(scope).await?;
@@ -241,6 +261,9 @@ pub async fn renote(
     let mut by_person: BTreeMap<String, Vec<(i64, crate::qa_log::Logged, String, String)>> =
         BTreeMap::new();
     for l in crate::sessions::list(store, scope).await? {
+        if which.person.as_ref().is_some_and(|p| *p != l.asker) {
+            continue;
+        }
         if l.session.is_none()
             || crate::sessions::recorded(&l)
             || crate::sessions::automated(&l)
@@ -261,14 +284,74 @@ pub async fn renote(
             .or_default()
             .push((l.asked_at, l, signed, ep));
     }
-    let r = Renoted {
-        old_notes: old.len(),
+    for sessions in by_person.values_mut() {
+        sessions.sort_by_key(|(at, ..)| *at);
+        sessions.truncate(which.limit.unwrap_or(usize::MAX));
+    }
+    // A sample replaces nothing: deleting the old notes waits for every session to be read.
+    let partial = which.person.is_some() || which.limit.is_some();
+    let mut r = Renoted {
+        old_notes: if partial { 0 } else { old.len() },
         sessions: by_person.values().map(Vec::len).sum(),
         people: by_person.len(),
+        preview: None,
     };
-    if dry_run {
+    if dry_run && !which.preview {
         return Ok(r);
     }
+    if which.preview {
+        let person = which.person.as_deref().unwrap_or_default();
+        let signed = format!("{}:{person}:", crate::REMEMBER_SOURCE);
+        let mine: Vec<String> = view
+            .episodes
+            .iter()
+            .filter(|e| e.source.starts_with(&signed) && is_note(&e.source))
+            .filter(|e| !e.acl.iter().any(|a| a == crate::FORGOTTEN))
+            .map(|e| e.id.clone())
+            .collect();
+        let bodies = store.episode_bodies(scope, mine.clone()).await?;
+        let now: Vec<serde_json::Value> = view
+            .episodes
+            .iter()
+            .filter(|e| bodies.contains_key(&e.id))
+            .map(|e| {
+                let rest = &e.source[signed.len()..];
+                serde_json::json!({"filed": rest, "old": old.contains(&e.id),
+                    "text": String::from_utf8_lossy(&bodies[&e.id]).trim()})
+            })
+            .collect();
+        let mut read = vec![];
+        for (at, l, signed, ep) in by_person.into_values().flatten() {
+            let bodies = store.episode_bodies(scope, vec![ep.clone()]).await?;
+            let Some(body) = bodies.get(&ep) else {
+                continue;
+            };
+            let typed = crate::sessions::typed_in(&String::from_utf8_lossy(body), true);
+            let said = typed.len();
+            let would = std::sync::Mutex::new(vec![]);
+            let theirs = |dir: &crate::people::directory::Directory| {
+                crate::sessions::still_theirs(dir, scope, &l)
+            };
+            crate::keep::from_user_but(
+                store,
+                scope,
+                &l.asker,
+                &signed,
+                typed,
+                theirs,
+                &old,
+                Some(&would),
+            )
+            .await?;
+            read.push(
+                serde_json::json!({"session": l.answer_id, "asked_at": at, "messages": said,
+                "would_keep": would.into_inner().unwrap()}),
+            );
+        }
+        r.preview = Some(serde_json::json!({"now": now, "sessions": read}));
+        return Ok(r);
+    }
+    let old: HashSet<String> = if partial { HashSet::new() } else { old };
     eprintln!(
         "renote: {scope}: reading {} sessions of {} people again, then deleting {} old notes",
         r.sessions, r.people, r.old_notes
@@ -297,7 +380,7 @@ pub async fn renote(
                                 crate::sessions::still_theirs(dir, scope, &l)
                             };
                             crate::keep::from_user_but(
-                                store, scope, &l.asker, &signed, typed, theirs, old,
+                                store, scope, &l.asker, &signed, typed, theirs, old, None,
                             )
                             .await
                         };

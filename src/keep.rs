@@ -487,13 +487,25 @@ pub async fn from_user(
     still_theirs: impl Fn(&crate::people::directory::Directory) -> bool,
 ) -> Result<usize> {
     let none = HashSet::new();
-    let kept = from_user_but(store, scope, asker, signed, typed, still_theirs, &none).await?;
+    let kept = from_user_but(
+        store,
+        scope,
+        asker,
+        signed,
+        typed,
+        still_theirs,
+        &none,
+        None,
+    )
+    .await?;
     Ok(kept.len())
 }
 
 /// [`from_user`] as if the notes `going` (episode ids, about to be deleted) weren't there: they are neither the
 /// person's map nor notes they have already. With some going (notes kept again from old sessions), a note the person
-/// forgot isn't kept again either: those sessions still say it. Answers the ids of the notes it kept.
+/// forgot isn't kept again either: those sessions still say it. With `preview`, nothing is written: what it would keep
+/// is added there (`<category>/<topic>: <text>`). Answers the ids of the notes it kept (or would keep).
+#[allow(clippy::too_many_arguments)]
 pub async fn from_user_but(
     store: &crate::Store,
     scope: &crate::Scope,
@@ -502,6 +514,7 @@ pub async fn from_user_but(
     typed: Vec<Typed>,
     still_theirs: impl Fn(&crate::people::directory::Directory) -> bool,
     going: &HashSet<String>,
+    preview: Option<&Mutex<Vec<String>>>,
 ) -> Result<Vec<String>> {
     if !on() || typed.is_empty() || !crate::auth::is_acl_id(asker) {
         return Ok(vec![]);
@@ -592,6 +605,23 @@ pub async fn from_user_but(
             body.as_bytes(),
             &[own.as_str()],
         ));
+    }
+    if let Some(p) = preview {
+        let mut p = p.lock().unwrap();
+        for e in &eps {
+            let filed = e
+                .source
+                .strip_prefix(signed)
+                .and_then(filed)
+                .unwrap_or_default();
+            p.push(format!(
+                "{}/{}: {}",
+                filed.0,
+                filed.1,
+                String::from_utf8_lossy(&e.body)
+            ));
+        }
+        return Ok(eps.into_iter().map(|e| e.episode_id).collect());
     }
     if !eps.is_empty() {
         // Each a fact too, theirs alone as the note is (`crate::note_facts`).
