@@ -227,11 +227,8 @@ async fn typed_of(
         .filter_map(|id| bodies.get(id))
         .map(|b| String::from_utf8_lossy(b).into_owned())
         .collect();
-    let mut typed = crate::sessions::typed_in(&text.join("\n"), true);
-    if typed.is_empty() {
-        typed = crate::sessions::typed_in(&t.l.question, false);
-    }
-    Ok(typed)
+    // What its episodes hold, or nothing: never its opening in place of words that were forgotten meanwhile.
+    Ok(crate::sessions::typed_in(&text.join("\n"), true))
 }
 
 /// Notes again from what people said: reads each person's sessions again, oldest first (its transcript, else its
@@ -283,10 +280,9 @@ pub async fn renote(
     let going: HashSet<String> = old.values().flatten().cloned().collect();
     // Each session's words, by its author and id: where they are best read from, and the episodes holding them.
     let mut words: Words = HashMap::new();
+    // Sessions some of whose words their person forgot: none of it is read, its opening neither.
+    let mut forgot: HashSet<(String, String)> = HashSet::new();
     for e in &view.episodes {
-        if e.acl.is_empty() || e.acl.iter().any(|a| a == crate::FORGOTTEN) {
-            continue;
-        }
         let Some((author, rest)) = crate::profile::author_of(&e.source) else {
             continue;
         };
@@ -312,6 +308,10 @@ pub async fn renote(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         {
+            continue;
+        }
+        if e.acl.is_empty() || e.acl.iter().any(|a| a == crate::FORGOTTEN) {
+            forgot.insert((author.to_string(), id.to_string()));
             continue;
         }
         let w = words
@@ -346,8 +346,12 @@ pub async fn renote(
         {
             continue;
         }
-        // Only what the session's own asker wrote, signed as theirs.
-        let (read, eps) = match words.get(&(l.asker.clone(), l.answer_id.clone())) {
+        // Only what the session's own asker wrote, signed as theirs, none of it forgotten.
+        let key = (l.asker.clone(), l.answer_id.clone());
+        if forgot.contains(&key) {
+            continue;
+        }
+        let (read, eps) = match words.get(&key) {
             Some((read, _, eps)) => {
                 let mut eps = eps.clone();
                 eps.sort();
