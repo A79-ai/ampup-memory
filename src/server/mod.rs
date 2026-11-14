@@ -8486,9 +8486,18 @@ async fn directory_change(
         let r = crate::note_facts::renote(&store, &scope, who.user(), before, dry_run, which)
             .await
             .map_err(|e| Invalid(format!("{e:#}")))?;
+        // Counts only: a preview's notes never reach the log.
         eprintln!(
-            "renote: {} on {scope} (dry run: {dry_run}): {r:?}",
-            who.user()
+            "renote: {} on {scope} (dry run: {dry_run}): {} old notes, {} sessions of {} people{}",
+            who.user(),
+            r.old_notes,
+            r.sessions,
+            r.people,
+            if r.preview.is_some() {
+                ", previewed"
+            } else {
+                ""
+            }
         );
         return Ok(json!({"scope": scope.to_string(), "dry_run": dry_run, "renoted": r}));
     }
