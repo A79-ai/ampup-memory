@@ -796,7 +796,8 @@ async fn forget_and_org_delete_remove_the_bytes_from_object_storage() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["forgotten"][&acme]["episodes"], 2, "{body}");
-    assert_eq!(body["forgotten"][&acme]["facts"], 2, "{body}");
+    // Her two notes' own facts (each remembered note is a fact citing it), carolfact and mixedfact.
+    assert_eq!(body["forgotten"][&acme]["facts"], 4, "{body}");
     // Gone from every read path of both processes; the rest of acme's memory stays.
     for s in [a, b] {
         until(s, &sel_acme, &bob, &acme_ids, "acme after forget", |r| {
