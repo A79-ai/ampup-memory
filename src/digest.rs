@@ -672,7 +672,10 @@ pub fn render(d: &Digest, links: &Links) -> Rendered {
             parts.push(format!("{} more of yours", l.from_yours.len() - 2));
         }
         if l.from_others > 0 {
-            parts.push(format!("{} from teammates", l.from_others));
+            parts.push(format!(
+                "{} by teammates",
+                plural(l.from_others, "run", "runs")
+            ));
         }
         if parts.is_empty() {
             String::new()
