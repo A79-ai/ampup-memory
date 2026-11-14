@@ -11726,7 +11726,7 @@ fn browser_tools() -> Vec<Value> {
                 "category": strings("Category, or a list of them"),
                 "situation": strings("Situation, or a list of them"),
                 "text": {"type": "string", "description": "Substring of the situation's `when` or its note"},
-                "ratified": {"type": "boolean", "description": "Past the evidence bar (reported only: every note is served either way)"},
+                "ratified": {"type": "boolean", "description": "Ratified: by an admin, or backed by outcomes or people's responses and past the evidence bar (reported only: every note is served either way)"},
                 "min_helped": {"type": "integer"},
                 "min_served": {"type": "integer"},
                 "learned": window("Window on when the note was written"),
@@ -13706,6 +13706,8 @@ fn served_text(served: &crate::sessions::Served) -> String {
             note,
             evidence,
             bar,
+            unbacked,
+            approved,
             skills,
             own,
         } => format!(
@@ -13717,7 +13719,7 @@ fn served_text(served: &crate::sessions::Served) -> String {
             if situation.starts_with(crate::advice::MINE_KEY) {
                 OWN_ADVICE.to_string()
             } else {
-                evidence.line(*bar)
+                evidence.line(*bar, *unbacked, *approved)
             }
         ),
         Served::Procedures {
