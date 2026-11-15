@@ -57,6 +57,8 @@ pub fn dims() -> i32 {
 /// Reciprocal rank fusion constant: a fact's score is the sum of 1/(RRF_K + rank) over the
 /// keyword and vector rankings.
 pub const RRF_K: f32 = 60.0;
+/// How many of one name's records of what happened ([`crate::WHAT_HAPPENED`]) a fact search serves: its newest.
+pub const NEWEST_RECORDS: usize = 3;
 /// A hit's keyword and vector scores are scaled by `max(1 / (1 + age in years), RECENCY_FLOOR)`
 /// before ranking (see [`Rank`]): recency reorders near-ties and never outranks a clearly better match.
 pub const RECENCY_FLOOR: f32 = 0.75;
@@ -3955,6 +3957,32 @@ async fn ranked(
             .total_cmp(&a.score)
             .then(kw(b).total_cmp(&kw(a)))
             .then(tiebreak(a, b))
+    });
+    // Records of what happened under one name are one running story: the newest tell where it stands now, and an
+    // older one its words matched would serve a state since moved on. Of each name's, the newest
+    // `NEWEST_RECORDS` hits stay, in rank order.
+    let mut newest_records: HashMap<&str, Vec<i64>> = HashMap::new();
+    for h in out
+        .iter()
+        .filter(|h| h.fact.predicate == crate::WHAT_HAPPENED)
+    {
+        newest_records
+            .entry(h.fact.entity.as_str())
+            .or_default()
+            .push(h.fact.valid_from);
+    }
+    let cutoff: HashMap<String, i64> = newest_records
+        .into_iter()
+        .filter_map(|(e, mut at)| {
+            at.sort_unstable_by(|a, b| b.cmp(a));
+            at.get(NEWEST_RECORDS - 1).map(|&t| (e.to_string(), t))
+        })
+        .collect();
+    out.retain(|h| {
+        h.fact.predicate != crate::WHAT_HAPPENED
+            || cutoff
+                .get(&h.fact.entity)
+                .is_none_or(|&t| h.fact.valid_from >= t)
     });
     // A dream's names of a thing (`_name`, `_alias`) are for finding it by another name (`match`, a passage search's
     // name variants), not what it holds: never a hit, nor a group's member (below), where they would push out what

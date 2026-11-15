@@ -470,6 +470,10 @@ pub const FAILED_TRY: i64 = -1;
 /// Failed tries after which an extractor gives up on an episode.
 pub const EXTRACT_TRIES: usize = 3;
 
+/// The kind of fact that records what one text says happened, whole (the situation, what was done, what came of
+/// it): extraction writes it where it is turned on, and search serves a name's newest.
+pub const WHAT_HAPPENED: &str = "what_happened";
+
 /// A raw source record (chat, call, CRM row...). Its body is stored once, content-addressed,
 /// in the customer's bucket (D-2); its metadata row lives in the scope's `episodes` table.
 ///
