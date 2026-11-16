@@ -18,6 +18,25 @@ export class ApiError extends Error {
 }
 
 /**
+ * What a failed reply that says nothing (no JSON `error`) means. A 502, 503 or 504 like that comes from a gateway
+ * in front of the server giving up on it (slow, or restarting), not from the server refusing: worth trying again.
+ */
+export function failedWithout(status: number): string {
+  if (status === 504) return "The server took too long to answer (504). Nothing was lost: try again.";
+  if (status === 502 || status === 503) {
+    return `The server couldn't be reached just now (${status}). Try again in a moment.`;
+  }
+  return `request failed (${status})`;
+}
+
+/** Whether asking again may well work: the server or a gateway in front of it gave up, or the connection dropped. */
+export function retryable(e: unknown): boolean {
+  if (e instanceof ApiError) return e.status === 429 || e.status >= 500;
+  // fetch's own failure: the connection dropped or never opened.
+  return e instanceof TypeError;
+}
+
+/**
  * The memory's routes the pages call, each taking and answering what memstore's route of the same purpose does:
  *
  * - `browse`  `{op, path?, id?, limit?, after?, days?}`: memstore's `/browse` (the tree, an episode, the

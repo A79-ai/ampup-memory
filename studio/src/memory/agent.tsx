@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { transport, type Arm } from "../transport";
+import { retryable, transport, type Arm } from "../transport";
 import { ApiError, call } from "./api";
 import { RememberThis } from "./addToMemory";
 import { Markdown } from "./markdown";
@@ -68,7 +68,10 @@ interface Run {
   ms: number;
 }
 type Result =
-  { status: "loading" } | { status: "ok"; run: Run } | { status: "error"; message: string };
+  | { status: "loading" }
+  | { status: "ok"; run: Run }
+  /** `retry`: the server or a gateway gave up, or the connection dropped; asking again may well work. */
+  | { status: "error"; message: string; retry: boolean };
 /** One question, and what each arm it ran on answered. */
 interface Turn {
   question: string;
@@ -126,6 +129,40 @@ export function Agent({ sel }: { sel: Selection }) {
   const running = turns.some((t) => Object.values(t.results).some((r) => r.status === "loading"));
   const chosen = arms.filter((a) => picked.includes(a.id));
 
+  /** Runs `arm` on turn `at`'s question, continuing that arm's own conversation, into the turn's results. */
+  const runArm = (at: number, question: string, arm: Arm, earlier: Turn[]) => {
+    const set = (r: Result) =>
+      setTurns((ts) =>
+        ts.map((t, i) => (i === at ? { ...t, results: { ...t.results, [arm.id]: r } } : t)),
+      );
+    set({ status: "loading" });
+    // Each arm continues its own conversation: the questions it answered before, with its answers.
+    const history = earlier.flatMap((t) => {
+      const r = t.results[arm.id];
+      return r?.status === "ok" ? [{ question: t.question, answer: r.run.answer }] : [];
+    });
+    call<Run>(sel, "agent", {
+      question,
+      tools: arm.tools,
+      model: arm.model,
+      maxToolCalls: arm.maxToolCalls,
+      ...(history.length ? { history: history.slice(-10) } : {}),
+    })
+      .then((run) => ({ status: "ok", run }) as Result)
+      .catch(
+        (e: Error) =>
+          ({
+            status: "error",
+            message:
+              e instanceof TypeError
+                ? "The connection dropped before the run answered. Try again."
+                : e.message,
+            retry: retryable(e),
+          }) as Result,
+      )
+      .then(set);
+  };
+
   const ask = (question: string) => {
     const at = turns.length;
     const turn: Turn = {
@@ -135,27 +172,7 @@ export function Agent({ sel }: { sel: Selection }) {
     };
     setTurns((t) => [...t, turn]);
     setDraft("");
-    for (const arm of chosen) {
-      // Each arm continues its own conversation: the questions it answered before, with its answers.
-      const history = turns.flatMap((t) => {
-        const r = t.results[arm.id];
-        return r?.status === "ok" ? [{ question: t.question, answer: r.run.answer }] : [];
-      });
-      call<Run>(sel, "agent", {
-        question,
-        tools: arm.tools,
-        model: arm.model,
-        maxToolCalls: arm.maxToolCalls,
-        ...(history.length ? { history: history.slice(-10) } : {}),
-      })
-        .then((run) => ({ status: "ok", run }) as Result)
-        .catch((e: Error) => ({ status: "error", message: e.message }) as Result)
-        .then((r) =>
-          setTurns((ts) =>
-            ts.map((t, i) => (i === at ? { ...t, results: { ...t.results, [arm.id]: r } } : t)),
-          ),
-        );
-    }
+    for (const arm of chosen) runArm(at, question, arm, turns);
   };
 
   const save = async (arm: Arm) => {
@@ -256,7 +273,12 @@ export function Agent({ sel }: { sel: Selection }) {
         ) : (
           <div className="agent-turns">
             {turns.map((t, i) => (
-              <TurnView key={i} turn={t} sel={sel} />
+              <TurnView
+                key={i}
+                turn={t}
+                sel={sel}
+                retry={(arm) => runArm(i, t.question, arm, turns.slice(0, i))}
+              />
             ))}
           </div>
         )}
@@ -440,7 +462,16 @@ function ArmEditor({
   );
 }
 
-function TurnView({ turn, sel }: { turn: Turn; sel: Selection }) {
+function TurnView({
+  turn,
+  sel,
+  retry,
+}: {
+  turn: Turn;
+  sel: Selection;
+  /** Runs an arm of this turn again, after it failed. */
+  retry: (arm: Arm) => void;
+}) {
   return (
     <div className="agent-turn">
       <div className="agent-question">{turn.question}</div>
@@ -451,6 +482,7 @@ function TurnView({ turn, sel }: { turn: Turn; sel: Selection }) {
             arm={arm}
             result={turn.results[arm.id]!}
             sel={sel}
+            retry={() => retry(arm)}
             remember={(answer) => (
               <RememberThis sel={sel} question={turn.question} answer={answer} />
             )}
@@ -472,10 +504,12 @@ function ArmResult({
   result,
   sel,
   remember,
+  retry,
 }: {
   arm: Arm;
   result: Result;
   sel: Selection;
+  retry: () => void;
   /** "Remember this" for its answer. */
   remember?: (answer: string) => React.ReactNode;
 }) {
@@ -504,7 +538,11 @@ function ArmResult({
         </div>
       ) : result.status === "error" ? (
         <div className="card-pad">
-          <ErrorState title="The run failed" message={result.message} />
+          <ErrorState
+            title="The run failed"
+            message={result.message}
+            onRetry={result.retry ? retry : undefined}
+          />
         </div>
       ) : (
         <>

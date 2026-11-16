@@ -1,5 +1,5 @@
 import type { Selection } from "./memory/types";
-import { ApiError, type Area, type Capabilities, type Transport } from "./transport";
+import { ApiError, failedWithout, type Area, type Capabilities, type Transport } from "./transport";
 
 /**
  * The memory of the server that serves these pages (`ampup-memory serve --local`), on its own routes and from
@@ -81,10 +81,15 @@ export class LocalTransport implements Transport {
     try {
       data = text ? (JSON.parse(text) as Record<string, unknown>) : {};
     } catch {
-      data = { error: text.slice(0, 500) || res.statusText };
+      // A gateway's own page (HTML) says nothing the pages can show: its status says it all.
+      data = {
+        error: [502, 503, 504].includes(res.status)
+          ? failedWithout(res.status)
+          : text.slice(0, 500) || res.statusText,
+      };
     }
     if (!res.ok) {
-      const error = typeof data.error === "string" ? data.error : `request failed (${res.status})`;
+      const error = typeof data.error === "string" ? data.error : failedWithout(res.status);
       throw new ApiError(res.status, error, data);
     }
     return data as T;
