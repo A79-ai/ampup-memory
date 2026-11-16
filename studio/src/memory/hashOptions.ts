@@ -93,3 +93,19 @@ export function useSetOption(key: string): [Set<string>, (v: Set<string>) => voi
   const value = useMemo(() => new Set(raw ? raw.split(",") : []), [raw]);
   return [value, useCallback((v: Set<string>) => set([...v].sort().join(",")), [set])];
 }
+
+/**
+ * The Explorer's link to what the memory learned from one source, or from one person (an org admin's), as a hash:
+ * `#/f/entities?from=<source prefix>`, `#/f/entities?by=<person>`, both narrowing together when both are given, and
+ * `#/f/entities/<type>?from=…` within one entity type. A host links to it after the path its Studio is on
+ * (`/memory#/f/entities?from=slack%3AC0123%3A`). The prefix is what the source's episodes' sources start with, as
+ * `/browse {op: "sources"}` names it.
+ */
+export function learnedLink(narrow: { from?: string; by?: string }, type?: string): string {
+  const p = new URLSearchParams();
+  if (narrow.by) p.set("by", narrow.by);
+  if (narrow.from) p.set("from", narrow.from);
+  p.sort();
+  const at = ["entities", ...(type ? [type] : [])].map(encodeURIComponent).join("/");
+  return `#/f/${at}${p.size ? `?${p}` : ""}`;
+}

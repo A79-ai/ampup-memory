@@ -23,6 +23,7 @@ import type {
 } from "./types";
 import { CopyId, EmptyState, ErrorState, Icon, Skeleton } from "./ui";
 import { EntityOwnership } from "./review";
+import { keepNarrow, LearnedBar, narrowReq, useNarrow } from "./learned";
 
 type State<T> =
   | { status: "loading" }
@@ -119,6 +120,7 @@ export function Inspector({
           path={focus.path}
           sel={sel}
           onFocus={onFocus}
+          admin={admin}
         />
       );
     case "entity":
@@ -341,16 +343,24 @@ const open = (c: Child): Focus =>
 function FolderView({
   path,
   sel,
-  onFocus,
+  onFocus: focus,
+  admin = false,
 }: {
   path: string[];
   sel: Selection;
   onFocus: (f: Focus) => void;
+  admin?: boolean;
 }) {
+  // The entities and their types narrow to what was learned from a source or a person (`?from=`, `?by=`).
+  const learned = path[0] === "entities" && path.length <= 2;
+  const link = useNarrow();
+  const narrow = learned ? link : { from: "", by: "" };
+  const req = { op: "ls", path, limit: 500, ...narrowReq(narrow) };
+  const onFocus = (f: Focus) => keepNarrow(narrow, focus, f);
   const [s, retry] = useLoad(
-    () => browse<Listing>({ op: "ls", path, limit: 500 }, sel),
-    [path, sel],
-    () => keptBrowse<Listing>({ op: "ls", path, limit: 500 }, sel),
+    () => browse<Listing>(req, sel),
+    [path, sel, narrow.from, narrow.by],
+    () => keptBrowse<Listing>(req, sel),
   );
   const root = path.length === 1 ? ROOTS[path[0] ?? ""] : undefined;
   const name = path.at(-1) ?? "";
@@ -376,6 +386,9 @@ function FolderView({
           </div>
         </div>
       </div>
+      {learned && (
+        <LearnedBar sel={sel} admin={admin} narrow={narrow} type={path[1]} onFocus={focus} />
+      )}
       <Loading s={s} retry={retry}>
         {(l) => (
           <>
@@ -392,7 +405,9 @@ function FolderView({
             )}
             {l.children.length === 0 ? (
               <EmptyState title="This folder is empty">
-                There is nothing here that you can read.
+                {narrow.from || narrow.by
+                  ? "Nothing here was learned from that, or nothing of it that you can read."
+                  : "There is nothing here that you can read."}
               </EmptyState>
             ) : l.children.every((c) => c.kind === "folder") ? (
               <div className="grid">

@@ -24,6 +24,7 @@ export {
 export { LocalTransport } from "./local-transport";
 export {
   NAVIGATE,
+  learnedLink,
   optionsOf,
   replaceView,
   setOptions,

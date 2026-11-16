@@ -21,7 +21,10 @@
 //! fact shows only when they can see every episode it cites (the same rules as every other read).
 //!
 //! Requests: `{"op": "ls", "path": [...], "limit"?, "after"?}` lists a folder (children sorted by name,
-//! `after` the last name of the previous page) or, at `entities/<type>/<key>`, the entity's facts;
+//! `after` the last name of the previous page) or, at `entities/<type>/<key>`, the entity's facts; at `entities`
+//! and `entities/<type>`, `"from"` (source prefixes) and `"by"` (a person, for the org's admins) narrow the
+//! entities and their counts to what was learned from those sources or that person ([`Narrow`]);
+//! `{"op": "sources", "prefixes"?, "top"?}` says what each source taught the memory (`crate::learned_from`);
 //! `{"op": "episode", "id": "..."}` reads one episode with the facts that cite it; `{"op": "branches"}` names
 //! the scope's branches, each with how many compiled skills the caller may read there; `{"op": "schema"}` reads
 //! the scope's schema on the branch read, with every version committed there; `{"op": "lessons", …}` what it
@@ -71,7 +74,9 @@ pub(crate) fn bad(msg: impl Into<String>) -> anyhow::Error {
 pub(crate) struct Ep {
     pub(crate) id: String,
     pub(crate) source: String,
-    occurred_at: i64,
+    pub(crate) occurred_at: i64,
+    /// When it was written to memory.
+    pub(crate) recorded_at: i64,
     about: Vec<String>,
 }
 
@@ -133,8 +138,12 @@ pub async fn run(
                 .map_or(LIMIT, |n| n as usize)
                 .clamp(1, MAX_LIMIT);
             let after = req["after"].as_str();
-            ls(store, session, reader, &path, limit, after).await
+            let narrow = Narrow::of(req, reader)?;
+            ls(store, session, reader, &path, limit, after, &narrow).await
         }
+        // What each source taught the memory: its episodes, the facts drawn from them and the entities they are
+        // about (`crate::learned_from`).
+        "sources" => crate::learned_from::run(store, session, who, req).await,
         "episode" => {
             let id = req["id"]
                 .as_str()
@@ -151,7 +160,7 @@ pub async fn run(
             Ok(json!({"schema": session.schema().as_deref(), "history": history}))
         }
         op => Err(bad(format!(
-            "unknown op {op:?}: ls, episode, branches, schema, facts, advice, advice_usage or lessons"
+            "unknown op {op:?}: ls, episode, branches, schema, sources, facts, advice, advice_usage or lessons"
         ))),
     }
 }
@@ -173,6 +182,79 @@ async fn branches(store: &Store, scope: &Scope, who: &Principal) -> Result<Value
     Ok(json!({"branches": out}))
 }
 
+/// What the Explorer's lists of entities are narrowed to (`ls` at `entities` and `entities/<type>`): the facts
+/// learned from the sources starting with one of `from` (`"from": "slack:C09"` or a list), and the facts from what
+/// one person (`by`) wrote or said: their notes, their own learned advice and their conversations' transcripts, as
+/// Studio's "from person" search reads them (`/admin {op: "user_facts"}`). `by` is for those who read everyone's
+/// activity ([`Reader::every_session`]); either reads only what the caller may read, as every list does.
+#[derive(Default)]
+pub(crate) struct Narrow {
+    from: Vec<String>,
+    by: Option<String>,
+}
+
+impl Narrow {
+    fn of(req: &Value, reader: Reader<'_>) -> Result<Narrow> {
+        let from: Vec<String> = match &req["from"] {
+            Value::Null => vec![],
+            Value::String(s) => vec![s.clone()],
+            Value::Array(a) => a
+                .iter()
+                .map(|s| s.as_str().map(String::from))
+                .collect::<Option<_>>()
+                .ok_or_else(|| bad("from is a source prefix or a list of them"))?,
+            _ => return Err(bad("from is a source prefix or a list of them")),
+        };
+        let from: Vec<String> = from.into_iter().filter(|p| !p.is_empty()).collect();
+        let by = match &req["by"] {
+            Value::Null => None,
+            Value::String(s) if s.trim().is_empty() => None,
+            Value::String(s) => Some(s.trim().to_string()),
+            _ => return Err(bad("by is a person's id")),
+        };
+        if by.is_some() && !reader.every_session {
+            return Err(bad(
+                "by is for the org's admins, on the org's own memory where it shows its people's activity",
+            ));
+        }
+        Ok(Narrow { from, by })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.from.is_empty() && self.by.is_none()
+    }
+
+    /// `facts` (the caller's own reads) less those it doesn't keep.
+    async fn keep(
+        &self,
+        store: &Store,
+        session: &Session,
+        who: &Principal,
+        mut facts: Vec<Fact>,
+    ) -> Result<Vec<Fact>> {
+        if !self.from.is_empty() {
+            let from: std::collections::HashSet<String> = episodes(store, session, who)
+                .await?
+                .into_iter()
+                .filter(|e| self.from.iter().any(|p| e.source.starts_with(p.as_str())))
+                .map(|e| e.id)
+                .collect();
+            facts.retain(|f| f.source_episodes.iter().any(|e| from.contains(e)));
+        }
+        if let Some(user) = &self.by {
+            let log = crate::qa_log::list(store, session.scope(), None).await?;
+            let also = crate::activity::transcripts_of(&log, user);
+            let (theirs, _) = store
+                .facts_from(session.scope(), who, user, &also, usize::MAX)
+                .await?;
+            let theirs: std::collections::HashSet<&str> =
+                theirs.iter().map(|f| f.fact_id.as_str()).collect();
+            facts.retain(|f| theirs.contains(f.fact_id.as_str()));
+        }
+        Ok(facts)
+    }
+}
+
 async fn ls(
     store: &Store,
     session: &Session,
@@ -180,6 +262,7 @@ async fn ls(
     path: &[String],
     limit: usize,
     after: Option<&str>,
+    narrow: &Narrow,
 ) -> Result<Value> {
     let who = reader.who;
     let page = |mut children: Vec<Value>| {
@@ -355,7 +438,10 @@ async fn ls(
                       "facts": fs.iter().map(|f| fact_json(f)).collect::<Vec<_>>()}))
         }
         Some("entities") => {
-            let facts = facts(store, session, who).await?;
+            let mut facts = facts(store, session, who).await?;
+            if !narrow.is_empty() {
+                facts = narrow.keep(store, session, who, facts).await?;
+            }
             let entities = by_entity(&facts);
             match &path[1..] {
                 [] => {
@@ -381,7 +467,9 @@ async fn ls(
                                    "entity": fs[0].entity, "count": fs.len()})
                         })
                         .collect();
-                    if children.is_empty() {
+                    // Narrowed, a type with nothing from that source or person is an empty list, not a
+                    // missing folder.
+                    if children.is_empty() && narrow.is_empty() {
                         return Err(NotFound.into());
                     }
                     Ok(page(children))
@@ -574,7 +662,7 @@ fn by_entity(facts: &[Fact]) -> BTreeMap<(&str, &str), Vec<&Fact>> {
 /// Every fact the caller may read, over all valid time (history included), once each: a corpus loaded
 /// twice into one catalog commits each fact twice, under the same id.
 /// The facts `entities/` files: every one the caller may read but the notes', which `notes` lists.
-async fn facts(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
+pub(crate) async fn facts(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
     let mut facts = once_each(session.read(store, who, None).await?);
     facts.retain(|f| !crate::is_note_fact(f));
     Ok(facts)
@@ -750,6 +838,7 @@ pub(crate) async fn episodes(store: &Store, session: &Session, who: &Principal) 
                 crate::strings(b, "source"),
             );
             let at = crate::timestamps(b, "occurred_at");
+            let recorded = crate::timestamps(b, "recorded_at");
             let about = crate::optional_strings(b, "about");
             for i in 0..b.num_rows() {
                 if !vis.committed.contains(&commit[i]) || !vis.can_see_episode(&id[i], who) {
@@ -759,6 +848,7 @@ pub(crate) async fn episodes(store: &Store, session: &Session, who: &Principal) 
                     id: id[i].clone(),
                     source: source[i].clone(),
                     occurred_at: at[i].unwrap_or_default(),
+                    recorded_at: recorded[i].unwrap_or_default(),
                     about: crate::split_list(about[i].as_deref().unwrap_or("")),
                 });
             }
