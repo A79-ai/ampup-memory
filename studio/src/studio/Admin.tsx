@@ -147,8 +147,15 @@ export function Owners({ sel }: { sel: Selection }) {
   const [said, setSaid] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // What memstore already names, to pick from: its advice categories and the schema's types.
-  const trail = useAdmin<{ notes: Note[] }>(sel, { op: "advice_trail" });
-  const categories = [...new Set((trail.data?.notes ?? []).map((n) => n.category))].sort();
+  // Only the categories' names: the whole trail reads every session. A server before `categories_only` sends the
+  // trail, whose notes name them.
+  const trail = useAdmin<{ categories?: string[]; notes?: Note[] }>(sel, {
+    op: "advice_trail",
+    categories_only: true,
+  });
+  const categories = [
+    ...new Set(trail.data?.categories ?? (trail.data?.notes ?? []).map((n) => n.category)),
+  ].sort();
   const suggestions =
     kind === "episode_type" ? EPISODE_TYPES.map(([k]) => k) : kind === "category" ? categories : [];
 

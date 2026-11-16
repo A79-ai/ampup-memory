@@ -33,9 +33,13 @@ export function GraphSection({
   const [n, setN] = useState(0);
   useEffect(() => {
     let live = true;
-    review.graph(sel).then(
+    // The server cuts it to what a page draws; one before it did sends everything, cut here.
+    review.graph(sel, { limit: GRAPH_MAX, entity: focus }).then(
       (g) =>
-        live && (setTotal(g.nodes.length), setData(capGraph(g, GRAPH_MAX, focus)), setError(null)),
+        live &&
+        (setTotal(g.total ?? g.nodes.length),
+        setData(capGraph(g, GRAPH_MAX, focus)),
+        setError(null)),
       (e: Error) => live && setError(e.message),
     );
     return () => {

@@ -19,4 +19,7 @@ export interface GraphEdge {
 export interface Graph {
   nodes: GraphNode[];
   edges: GraphEdge[];
+  /** How many entities there are in all: `nodes` holds at most the limit asked for. Absent from a server before it
+   * cut the graph. */
+  total?: number;
 }

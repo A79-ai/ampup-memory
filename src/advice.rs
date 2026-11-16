@@ -1881,6 +1881,15 @@ pub(crate) fn item_tallies(
 /// map they can't read leaves only the sessions. Each note also has the sessions it was withheld from (the holdout)
 /// and its `evidence`: the tally serving and ratification go by, whether it is ratified, and whether people's own
 /// outcomes prove it. Programs' sessions ([`crate::sessions::automated`]) are left out.
+/// The team's advice categories, by name: what a picker offers (an owner's area), from the map alone, without
+/// reading the answer log the trail reads.
+pub async fn categories(store: &Store, scope: &Scope, who: &Principal) -> Result<Value> {
+    let session = store.pin(scope, crate::MAIN).await?;
+    let map = read_map(&session, store, who, &Space::team()).await?;
+    let names: Vec<&String> = map.iter().flat_map(|m| m.categories.keys()).collect();
+    Ok(json!({"categories": names}))
+}
+
 pub async fn trail(
     store: &Store,
     scope: &Scope,

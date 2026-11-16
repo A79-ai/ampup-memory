@@ -143,9 +143,10 @@ export function errorText(e: unknown): string {
  * A reply is a yes; a refusal is a no.
  */
 const PROBES: Record<"admin" | "review" | "lessons", [Area, Record<string, unknown>]> = {
-  admin: ["admin", { op: "advice_trail", key: "-" }],
+  // Each answers without reading every session: the categories' names alone, and the lessons' probe.
+  admin: ["admin", { op: "advice_trail", categories_only: true }],
   review: ["review", { op: "entity_owners" }],
-  lessons: ["lessons", { limit: 1 }],
+  lessons: ["lessons", { probe: true }],
 };
 
 /** Each capability resolved to yes or no (a probed one once its probe answers; until then, no). */

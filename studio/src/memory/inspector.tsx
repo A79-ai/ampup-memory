@@ -595,20 +595,14 @@ function EntityPane({
                   What is true now <span className="count">{current.length}</span>
                 </div>
                 {current.length ? (
-                  <Facts facts={current} onFocus={onFocus} />
+                  <FewFacts facts={current} onFocus={onFocus} />
                 ) : (
                   <div className="card card-pad muted">
                     Every fact about it has ended; its history is below.
                   </div>
                 )}
                 {past.length > 0 && (
-                  <details className="history" open={current.length === 0}>
-                    <summary className="h-section">
-                      <Icon name="chevron" size={14} /> History{" "}
-                      <span className="count">{past.length} superseded or ended</span>
-                    </summary>
-                    <Facts facts={past} onFocus={onFocus} />
-                  </details>
+                  <History past={past} open={current.length === 0} onFocus={onFocus} />
                 )}
               </>
             )}
@@ -1342,6 +1336,51 @@ function SearchPane({
         }
       </Loading>
     </section>
+  );
+}
+
+/** The most facts a list draws before "Show all": an entity can hold hundreds. */
+const FEW_FACTS = 200;
+
+/** `facts`, the first `FEW_FACTS` of them until the reader asks for the rest. */
+function FewFacts({ facts, onFocus }: { facts: Fact[]; onFocus: (f: Focus) => void }) {
+  const [all, setAll] = useState(false);
+  const shown = all ? facts : facts.slice(0, FEW_FACTS);
+  return (
+    <>
+      <Facts facts={shown} onFocus={onFocus} />
+      {shown.length < facts.length && (
+        <button className="btn" onClick={() => setAll(true)}>
+          Show all {facts.length.toLocaleString()}
+        </button>
+      )}
+    </>
+  );
+}
+
+/** An entity's ended facts, drawn only once the reader opens them. */
+function History({
+  past,
+  open,
+  onFocus,
+}: {
+  past: Fact[];
+  open: boolean;
+  onFocus: (f: Focus) => void;
+}) {
+  const [opened, setOpened] = useState(open);
+  return (
+    <details
+      className="history"
+      open={open}
+      onToggle={(ev) => ev.currentTarget.open && setOpened(true)}
+    >
+      <summary className="h-section">
+        <Icon name="chevron" size={14} /> History{" "}
+        <span className="count">{past.length} superseded or ended</span>
+      </summary>
+      {opened && <FewFacts facts={past} onFocus={onFocus} />}
+    </details>
   );
 }
 

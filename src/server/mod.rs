@@ -8851,7 +8851,11 @@ async fn directory_change(
                 .map_err(|e| Refused(format!("{e:#}")))?,
             None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
         };
-        let mut v = crate::advice::trail(&store, &scope, who, req["key"].as_str()).await?;
+        // Only the categories' names (a picker's), without the trail's read of every session.
+        let mut v = match req["categories_only"] == true {
+            true => crate::advice::categories(&store, &scope, who).await?,
+            false => crate::advice::trail(&store, &scope, who, req["key"].as_str()).await?,
+        };
         v["org"] = json!(org);
         v["scope"] = json!(scope.to_string());
         return Ok(v);

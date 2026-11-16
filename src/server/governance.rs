@@ -57,7 +57,12 @@ pub(super) async fn handle(
                 )
                 .await?}))
         }
-        "entity_graph" => serde_json::to_value(store.entity_graph(&scope, &reader).await?),
+        "entity_graph" => {
+            // At most `limit` entities (default 300, the most a page draws), keeping `entity` among them.
+            let max = req["limit"].as_u64().unwrap_or(300).clamp(1, 2000) as usize;
+            let keep = req["entity"].as_str().filter(|e| !e.is_empty());
+            serde_json::to_value(store.entity_graph(&scope, &reader, max, keep).await?)
+        }
         "propose_branch" => serde_json::to_value(
             store
                 .propose_branch(&scope, field("branch"), &reader)

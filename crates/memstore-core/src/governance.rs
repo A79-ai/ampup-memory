@@ -232,6 +232,9 @@ pub struct GraphEdge {
 pub struct Graph {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    /// How many entities there are in all: `nodes` holds at most the `max` asked for.
+    #[serde(default)]
+    pub total: usize,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1990,7 +1993,16 @@ impl Store {
 
     /// The entities of main as this reader sees them, linked where a fact names another entity, with
     /// the owners and the open proposals drawn over them.
-    pub async fn entity_graph(&self, scope: &Scope, who: &Principal) -> Result<Graph> {
+    /// The entities `who` may read and the links between them, cut to at most `max` entities: every owned one,
+    /// every one a change waits on, and `keep`, then those with the most facts; only the links between the ones
+    /// kept. A page lays out a few hundred at most, so it is never sent thousands.
+    pub async fn entity_graph(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+        max: usize,
+        keep: Option<&str>,
+    ) -> Result<Graph> {
         let ns = scope.namespace();
         let ledger = self.governance_ledger(scope).await?;
         let state = self.governance_state(scope, &ledger).await?;
@@ -2069,7 +2081,7 @@ impl Store {
         }
         let mut all: BTreeSet<String> = entities;
         all.extend(pending.keys().cloned());
-        let nodes = all
+        let mut nodes: Vec<GraphNode> = all
             .into_iter()
             .map(|id| GraphNode {
                 kind: id
@@ -2083,7 +2095,26 @@ impl Store {
                 id,
             })
             .collect();
-        Ok(Graph { nodes, edges })
+        let total = nodes.len();
+        if total > max {
+            let must = |n: &GraphNode| {
+                n.owner.is_some() || !n.pending.is_empty() || keep == Some(n.id.as_str())
+            };
+            nodes.sort_by(|a, b| {
+                must(b)
+                    .cmp(&must(a))
+                    .then(b.facts.cmp(&a.facts))
+                    .then(a.id.cmp(&b.id))
+            });
+            nodes.truncate(max);
+            let kept: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+            edges.retain(|e| kept.contains(e.from.as_str()) && kept.contains(e.to.as_str()));
+        }
+        Ok(Graph {
+            nodes,
+            edges,
+            total,
+        })
     }
 
     pub async fn proposal(&self, scope: &Scope, id: &str, who: &Principal) -> Result<Review> {

@@ -17,7 +17,8 @@
 //! Request: `{"space"?: "mine" | "team" | "all", "person"?: <user>, "key"?: <lesson key>, "since"?: <time>,
 //! "limit"?: <trail entries per side>}`. `person` narrows `mine` to one person's (only an admin names someone else);
 //! `since` keeps the lessons written at or after it (µs, an RFC 3339 time or a date); `limit` is 12 by default and
-//! at most 200, newest first, with the rest counted.
+//! at most 200, newest first, with the rest counted. `"probe": true` answers at once, with no lessons: whether the
+//! server has them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,6 +68,13 @@ pub async fn run(
         .as_u64()
         .map_or(LIMIT, |n| n as usize)
         .clamp(1, MAX_LIMIT);
+    // A probe (the Studio asking whether this server has lessons): yes, without reading every session.
+    if req["probe"] == true {
+        return Ok(
+            json!({"reader": {"user": reader.who.user(), "everyone": reader.every_session},
+                         "people": [], "count": null, "lessons": []}),
+        );
+    }
 
     let scope = session.scope();
     let log = crate::sessions::list(store, scope).await?;

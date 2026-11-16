@@ -199,7 +199,9 @@ export const review = {
   ) => op<Review>(sel, { op: "review_proposal", proposal, digest, decision, note }),
   /** A stale proposal, proposed again from its branch as it stands now. */
   repropose: (sel: Selection, branch: string) => op<Review>(sel, { op: "propose_branch", branch }),
-  graph: (sel: Selection) => op<Graph>(sel, { op: "entity_graph" }),
+  /** At most `limit` entities, keeping `entity` among them; `total` is how many there are in all. */
+  graph: (sel: Selection, opts: { limit?: number; entity?: string } = {}) =>
+    op<Graph>(sel, { op: "entity_graph", ...opts }),
   /** An admin's fact, as a person would state it; on an owned entity it goes through review. */
   addFact: (sel: Selection, f: NewFact) => op<AddedFact>(sel, { op: "add_fact", ...f }),
   /** An admin's check, now rather than on the next schedule. */
