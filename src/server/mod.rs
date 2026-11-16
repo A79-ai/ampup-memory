@@ -10256,7 +10256,7 @@ async fn search_rows(
             // optional: which page, as an offset or the cursor a previous page returned; the answer is then
             // {"hits", "cursor"} (the cursor of the next page, or null)
             let page = &r[arg + 4];
-            let (hits, next, _) = facts(
+            let (hits, next, _, _) = facts(
                 reads,
                 &store,
                 who,
@@ -10646,7 +10646,12 @@ async fn facts(
     explain: bool,
     tags: &[String],
     filter: Option<&search::Filter>,
-) -> Result<(Vec<Value>, Option<String>, Vec<(String, Vec<String>)>)> {
+) -> Result<(
+    Vec<Value>,
+    Option<String>,
+    Vec<(String, Vec<String>)>,
+    Vec<Value>,
+)> {
     // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pins>`) that reads what its first page read.
     let fingerprint = {
         use sha2::Digest;
@@ -10668,6 +10673,8 @@ async fn facts(
         crate::auth::hex(&h)[..16].to_string()
     };
     let (offset, pin) = page_start(page, &fingerprint)?;
+    // The query's informative words, as an explanation counts those a fact shares.
+    let terms = search::fact_terms(query).len();
     if offset + k > MAX_DEPTH {
         return Err(ToolError(format!("a search pages to {MAX_DEPTH} facts at most")).into());
     }
@@ -10713,11 +10720,15 @@ async fn facts(
     only.extend(filter.cloned());
     // Each scope read is searched with this scope's ranking, and the hits merged (`Reads::search`).
     let only = (!only.is_empty()).then_some(search::Filter::And(only));
-    let reads::Scoped {
-        items: mut found,
-        from,
-    } = reads
-        .search(
+    // With `explain`, the candidates the caller may read that aren't hits, and why (never one they may not read).
+    let (
+        reads::Scoped {
+            items: mut found,
+            from,
+        },
+        mut missed,
+    ) = reads
+        .search_why(
             store,
             who,
             query,
@@ -10725,10 +10736,30 @@ async fn facts(
             valid_at,
             only.as_ref(),
             rank,
+            explain,
         )
         .await?;
     crate::phases::mark("fact search");
     let more = found.len() > offset + k;
+    // The hit past this page is one ranked below it; those of earlier pages were shown there.
+    if explain && let Some(h) = found.get(offset + k) {
+        let i = from.get(&h.fact.fact_id).copied().unwrap_or(0);
+        let cut = search::Cut::Below;
+        missed.push((
+            i,
+            search::Miss {
+                hit: h.clone(),
+                cut,
+            },
+        ));
+    }
+    let shown_before: HashSet<String> = found
+        .iter()
+        .take(offset)
+        .flat_map(|h| std::iter::once(&h.fact).chain(&h.group))
+        .map(|f| f.fact_id.clone())
+        .collect();
+    missed.retain(|(_, m)| !shown_before.contains(&m.hit.fact.fact_id));
     let found: Vec<_> = found.drain(..).skip(offset).take(k).collect();
     let next = match (more, pin) {
         (false, _) => None,
@@ -10768,10 +10799,44 @@ async fn facts(
                 Some(crate::freshness::Mark::Contradicted { .. })
             )
     });
+    if explain {
+        for h in &gone {
+            let i = from.get(&h.fact.fact_id).copied().unwrap_or(0);
+            let cut = search::Cut::Contradicted;
+            missed.push((
+                i,
+                search::Miss {
+                    hit: h.clone(),
+                    cut,
+                },
+            ));
+        }
+    }
     let gone: Vec<(String, Vec<String>)> = gone
         .into_iter()
         .map(|h| (h.fact.fact_id, h.fact.source_episodes))
         .collect();
+    // An explanation names where each fact came from: its first episode's source and time, where the caller may
+    // read that episode in their own scope.
+    let sources: HashMap<String, (String, i64)> = match explain {
+        true => {
+            let ids: Vec<String> = found
+                .iter()
+                .map(|h| &h.fact)
+                .chain(missed.iter().map(|(_, m)| &m.hit.fact))
+                .filter_map(|f| f.source_episodes.first().cloned())
+                .collect();
+            session.episode_sources(store, who, &ids).await?
+        }
+        false => HashMap::new(),
+    };
+    let source_json = |f: &crate::Fact| {
+        f.source_episodes.first().and_then(|e| {
+            sources
+                .get(e)
+                .map(|(source, at)| json!({"episode_id": e, "source": source, "occurred_at": at}))
+        })
+    };
     for h in &found {
         let mut v = json!({
             "entity": h.fact.entity, "predicate": h.fact.predicate, "value": h.fact.value,
@@ -10816,13 +10881,11 @@ async fn facts(
             v["episode_type"] = json!(t);
         }
         if explain {
-            // Why it ranked here: the keyword score and how many of the query's words it shares, its distance in
-            // meaning, the recency scale, and whether it came from the not-yet-indexed tail.
-            v["explain"] = json!({
-                "bm25": h.bm25, "terms_matched": h.terms_matched, "distance": h.distance,
-                "recency": h.recency, "from_tail": h.from_tail, "score": h.score,
-                "in_window": h.in_window,
-            });
+            // Why it ranked here: its rank, the signals the ranking scored it by and each one's part of the score.
+            v["explain"] = why_json(h, offset + hits.len() + 1, terms);
+            if let Some(s) = source_json(&h.fact) {
+                v["source"] = s;
+            }
         }
         if !h.group.is_empty() {
             v["facts"] = json!(
@@ -10865,7 +10928,95 @@ async fn facts(
         }
         hits.push(v);
     }
-    Ok((hits, next, gone))
+    let missed = match explain {
+        true => {
+            let mut out = missed_json(&reads, store, who, missed, terms, valid_at).await?;
+            for v in out.iter_mut() {
+                let first = v["source_episodes"][0].as_str().map(String::from);
+                if let Some((source, at)) = first.as_ref().and_then(|e| sources.get(e)) {
+                    v["source"] = json!({"episode_id": first, "source": source, "occurred_at": at});
+                }
+            }
+            out
+        }
+        false => vec![],
+    };
+    Ok((hits, next, gone, missed))
+}
+
+/// Why a fact ranked where it did, as an explained search answers it (`explain`): its rank (none for a miss), its
+/// score, how keyword and meaning were fused, and each signal the ranking scored it by with its part of the score:
+/// keyword (its BM25 and how many of the query's `terms` informative words it shares), meaning (its cosine
+/// similarity), its origin's scale, and the time the query names; recency only where the scope ranks by it. The
+/// old flat fields (`bm25`, `distance`, ...) are kept for earlier readers.
+fn why_json(h: &search::Hit, rank: usize, terms: usize) -> Value {
+    let p = &h.parts;
+    let mut v = json!({
+        "score": h.score, "fusion": (!p.fusion.is_empty()).then_some(p.fusion),
+        "signals": {
+            "keyword": {"part": p.keyword, "bm25": h.bm25, "terms_matched": h.terms_matched, "terms": terms},
+            "meaning": {"part": p.meaning, "similarity": p.similarity},
+            "origin": {"scale": p.origin, "origin": h.origin.map(|o| o.name())},
+            "time": {"in_window": h.in_window, "scale": p.time, "first": p.time_first},
+        },
+        "bm25": h.bm25, "terms_matched": h.terms_matched, "distance": h.distance,
+        "recency": h.recency, "from_tail": h.from_tail, "in_window": h.in_window,
+    });
+    if rank > 0 {
+        v["rank"] = json!(rank);
+    }
+    if h.recency != 1.0 {
+        v["signals"]["recency"] = json!({"scale": h.recency});
+    }
+    v
+}
+
+/// What an explained search found that the caller may read but didn't return, best ranked first and at most
+/// [`search::MISSES`]: each fact as a hit is shown, with why it was cut (`cut`, and `by`, the fact that replaced it
+/// or was shown instead, where there is one) and how it scored. Every one was a candidate of the caller's own
+/// search, so one they may not read is never among them, nor counted.
+async fn missed_json(
+    reads: &Reads,
+    store: &Store,
+    who: &Principal,
+    missed: Vec<(usize, search::Miss)>,
+    terms: usize,
+    valid_at: Option<i64>,
+) -> Result<Vec<Value>> {
+    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut misses = vec![];
+    for (i, m) in missed {
+        if at.contains_key(&m.hit.fact.fact_id) {
+            continue;
+        }
+        at.insert(m.hit.fact.fact_id.clone(), i);
+        misses.push(m);
+    }
+    let misses = search::bounded(misses);
+    let shown: Vec<&crate::Fact> = misses.iter().map(|m| &m.hit.fact).collect();
+    let marks = reads.marks(store, who, &shown, valid_at, false).await?;
+    Ok(misses
+        .iter()
+        .map(|m| {
+            let f = &m.hit.fact;
+            let mut v = json!({
+                "entity": f.entity, "predicate": f.predicate, "value": f.value,
+                "valid_from": f.valid_from, "valid_to": f.valid_to, "fact_id": f.fact_id,
+                "source_episodes": f.source_episodes, "quote": f.quote,
+                "written_by": m.hit.written_by,
+                "cut": m.cut.name(), "by": m.cut.by(),
+                "explain": why_json(&m.hit, 0, terms),
+            });
+            if reads.fans_out() {
+                v["scope"] = json!(reads.scope_at(at[&f.fact_id]).to_string());
+            }
+            if let Some(mk) = marks.get(&f.fact_id) {
+                v["freshness"] = mk.to_json(&f.predicate);
+            }
+            origin_json(&mut v, m.hit.origin, f.valid_from);
+            v
+        })
+        .collect())
 }
 
 /// A fact's origin in a JSON answer ([`crate::origin`]): `origin`, and for an agent's the `origin_note` a text answer
@@ -11368,7 +11519,7 @@ async fn mcp(
                         }
                     };
                     match searched {
-                        Ok((hits, next, gone)) => {
+                        Ok((hits, next, gone, missed)) => {
                             let contradicted = gone.len();
                             // A name the search asks about that nothing in memory mentions: say so, so the
                             // reader stops looking rather than reading the nearest matches as an answer.
@@ -11398,11 +11549,15 @@ async fn mcp(
                             let plain = missing.is_empty()
                                 && passages.is_empty()
                                 && arrived.is_none()
-                                && contradicted == 0;
+                                && contradicted == 0
+                                && !explain;
                             let v = match (first, plain) {
                                 (true, true) => json!(hits),
                                 (true, false) => {
                                     let mut v = json!({"hits": hits});
+                                    if explain {
+                                        v["missed"] = json!(missed);
+                                    }
                                     if contradicted > 0 {
                                         v["left_out_contradicted"] = json!(contradicted);
                                     }
@@ -11422,6 +11577,9 @@ async fn mcp(
                                 }
                                 _ => {
                                     let mut v = json!({"hits": hits, "cursor": next});
+                                    if explain {
+                                        v["missed"] = json!(missed);
+                                    }
                                     if contradicted > 0 {
                                         v["left_out_contradicted"] = json!(contradicted);
                                     }
@@ -12085,7 +12243,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     "format": {"type": "string", "enum": ["text", "json"], "description": "text (default): results as described above. json: the matching facts one by one, with entity, predicate, value, valid_from (microseconds since epoch), fact_id, the ids of the episodes each cites, score and written_by (extract:<model>, or posted by an agent, a script or an import)"},
                     "offset": {"type": "integer", "description": "Skip this many of the best results (a later page)"},
                     "cursor": {"type": "string", "description": "The cursor a previous page returned: the next page, of the memory as that first page read it"},
-                    "explain": {"type": "boolean", "description": "With format \"json\": also say why each fact ranked where it did (keyword score, words matched, distance in meaning, recency)"},
+                    "explain": {"type": "boolean", "description": "With format \"json\": also say why each fact ranked where it did (its rank, the keyword and meaning signals and each one's part of the score, origin and time scales), and list the best of the facts found but not returned, with why (`missed`)"},
                     "tags": {"type": "array", "items": {"type": "string"}, "description": "Only facts carrying every one of these tags"},
                     "as_of": {"type": "string", "description": "A date (YYYY-MM-DD, the whole day) or RFC 3339 time: search the memory as it stood then (the values that held then, newer facts ranking higher as of then). Default: now, or the connection's as_of"},
                     "start_date": {"type": "string", "description": "A date or time: only facts first stated on or after it"},
@@ -15154,7 +15312,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         return Err(ToolError("question is required".into()).into());
     }
     // ask_memory answers from the caller's own scope.
-    let (hits, _, _) = facts(
+    let (hits, _, _, _) = facts(
         &Reads::alone(session.clone()),
         store,
         who,

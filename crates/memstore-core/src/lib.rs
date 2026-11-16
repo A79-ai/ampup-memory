@@ -1691,6 +1691,36 @@ impl Session {
         .await
     }
 
+    /// [`Session::search`] (restricted by `filter`, if any), and with `explain` the candidates the reader may read
+    /// that aren't hits, and why ([`search::search_why`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_why(
+        &self,
+        store: &Store,
+        who: &Principal,
+        query: &str,
+        k: usize,
+        valid_at: Option<i64>,
+        filter: Option<&search::Filter>,
+        rank: search::Rank,
+        explain: bool,
+    ) -> Result<(Vec<search::Hit>, Vec<search::Miss>)> {
+        search::search_why(
+            store,
+            &self.scope,
+            &self.vis,
+            self.index.as_deref(),
+            who,
+            query,
+            k,
+            valid_at,
+            filter,
+            rank,
+            explain,
+        )
+        .await
+    }
+
     /// Whether the session sees episode `episode_id` committed and the principal may read it.
     pub fn can_read_episode(&self, episode_id: &str, who: &Principal) -> bool {
         self.vis.can_see_episode(episode_id, who)

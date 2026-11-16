@@ -21,6 +21,7 @@ import {
 } from "./traceSteps";
 import { LookupList, type Lookup } from "./lookups";
 import { PrList, type SessionPr } from "./prs";
+import { isSearch, searchArgs, Why } from "../memory/why";
 
 // One conversation from the answer log, traced for a quick read (`admin {op:
 // "conversation"}`): who asked what, the advice it was served and the ops that fired, the judge's verdict and
@@ -100,14 +101,22 @@ function StepView({
   n,
   linked,
   onLink,
+  sel,
+  at,
 }: {
   s: Step;
   n: number;
   linked: boolean;
   onLink: (n: number) => void;
+  sel: Selection;
+  /** When the session ran (µs), for a replayed memory read. */
+  at: number;
 }) {
   const body = s.result != null ? `${s.text}\n→ ${s.result}` : s.text;
   const [open, setOpen] = useState(body.length <= LONG || linked);
+  // A fact search the agent made: its explanation, the recorded query run again with `explain`.
+  const args = s.tool && isSearch(s.tool) && s.kind !== "error" ? searchArgs(s.text) : null;
+  const [why, setWhy] = useState(false);
   return (
     <li
       className={`st-step st-step-${s.kind} ${linked ? "st-step-linked" : ""}`}
@@ -136,10 +145,20 @@ function StepView({
               {open ? "Shorten" : `Show all ${body.length.toLocaleString()} characters`}
             </button>
           )}
+          {args && (
+            <button className="st-link st-small" aria-expanded={why} onClick={() => setWhy(!why)}>
+              {why ? "Hide why" : "Why these results"}
+            </button>
+          )}
         </div>
         <div className={`st-step-text ${s.tool ? "mono" : ""}`}>
           {open ? body : `${body.slice(0, LONG)}…`}
         </div>
+        {args && why && (
+          <div className="st-step-why">
+            <Why sel={sel} args={args} replay={{ at }} title="Why these results" />
+          </div>
+        )}
       </div>
     </li>
   );
@@ -514,13 +533,25 @@ export function Trace({
   // The conversation's task: what its first part was asked.
   const task = many ? (segments[0]?.c?.goal ?? segments[0]?.part.question) : undefined;
 
+  /** When the part holding step `i` ran (µs). */
+  const segmentAt = (i: number) =>
+    segments.find((g) => i >= g.from && i < g.to)?.part.asked_at ?? c?.asked_at ?? 0;
+
   /** The steps from..to: shown ones, and each run of hidden ones as one line that opens them. */
   const rows = (from: number, to: number) => {
     const out: React.ReactNode[] = [];
-    for (let i = from; i < to;) {
+    for (let i = from; i < to; ) {
       if (visible[i]) {
         out.push(
-          <StepView key={i} s={all[i]!} n={i + 1} linked={linked === i + 1} onLink={linkStep} />,
+          <StepView
+            key={i}
+            s={all[i]!}
+            n={i + 1}
+            linked={linked === i + 1}
+            onLink={linkStep}
+            sel={sel}
+            at={segmentAt(i)}
+          />,
         );
         i++;
       } else {

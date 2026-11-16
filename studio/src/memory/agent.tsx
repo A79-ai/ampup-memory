@@ -5,6 +5,7 @@ import { RememberThis } from "./addToMemory";
 import { Markdown } from "./markdown";
 import type { Selection } from "./types";
 import { EmptyState, ErrorState, Icon, Skeleton } from "./ui";
+import { isSearch, Why } from "./why";
 
 /** The memstore read tools an arm may give its agent, and what each does for it. */
 export const TOOLS: [string, string][] = [
@@ -423,6 +424,7 @@ function TurnView({ turn, sel }: { turn: Turn; sel: Selection }) {
             key={arm.id}
             arm={arm}
             result={turn.results[arm.id]!}
+            sel={sel}
             remember={(answer) => <RememberThis sel={sel} question={turn.question} answer={answer} />}
           />
         ))}
@@ -440,10 +442,12 @@ const STOPPED: Record<string, string> = {
 function ArmResult({
   arm,
   result,
+  sel,
   remember,
 }: {
   arm: Arm;
   result: Result;
+  sel: Selection;
   /** "Remember this" for its answer. */
   remember?: (answer: string) => React.ReactNode;
 }) {
@@ -478,6 +482,7 @@ function ArmResult({
         <>
           <RunView run={result.run} />
           {result.run.answer && remember?.(result.run.answer)}
+          <WhyAnswer run={result.run} sel={sel} />
         </>
       )}
     </section>
@@ -536,6 +541,37 @@ function RunView({ run }: { run: Run }) {
         {run.answer ? <Markdown text={run.answer} /> : <span className="muted">No answer.</span>}
       </div>
     </>
+  );
+}
+
+/** "Why this answer": each fact search the agent made, explained (why.tsx) once opened. */
+function WhyAnswer({ run, sel }: { run: Run; sel: Selection }) {
+  const searches = run.steps.filter(
+    (s) => s.ran && !s.error && isSearch(s.tool) && typeof s.args.query === "string",
+  );
+  // Explained once opened: a closed one asks memory nothing.
+  const [open, setOpen] = useState(false);
+  if (!searches.length) return null;
+  return (
+    <details className="why-answer" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>
+        Why this answer{" "}
+        <span className="muted">
+          {searches.length} memory {searches.length === 1 ? "search" : "searches"}
+        </span>
+      </summary>
+      {open &&
+        searches.map((s, i) => (
+          <Why
+            key={i}
+            sel={sel}
+            args={s.args}
+            title={
+              searches.length > 1 ? `Search ${i + 1} of ${searches.length}` : "What memory found"
+            }
+          />
+        ))}
+    </details>
   );
 }
 
