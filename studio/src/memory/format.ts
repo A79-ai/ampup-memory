@@ -33,6 +33,7 @@ export type SourceKind = { kind: string; label: string };
 /** What kind of source an episode came from, by its source's prefix (as memstore's episode types read it). */
 export function sourceKind(source: string): SourceKind {
   const p = source.split(":")[0]?.toLowerCase() ?? "";
+  if (addedBy(source)) return { kind: "notes", label: "Studio" };
   if (p === "slack") return { kind: "chat", label: "Slack" };
   if (["ampup", "meeting", "gong", "zoom", "recall"].includes(p))
     return { kind: "call", label: "Call" };
@@ -45,9 +46,19 @@ export function sourceKind(source: string): SourceKind {
   return { kind: "doc", label: p ? humanize(p) : "Episode" };
 }
 
+/** Who added a fact themselves (Review's "Add a fact", or "This is wrong" on a fact), from its episode's source:
+ * `mcp:remember_memory:<them>:memstore:fact:<label>`, the server's `origin::ADDED`. Undefined for any other source,
+ * and for a service key's (`key:<org>/<name>`), which is a program's. */
+export function addedBy(source: string): string | undefined {
+  const m = /^mcp:remember_memory:(.+?):memstore:fact(?::|$)/.exec(source);
+  return m?.[1] && !m[1].startsWith("key:") ? m[1] : undefined;
+}
+
 /** A source as a title: `slack:C04DEALS:1727790000.1` reads "Slack · C04DEALS", `hubspot:deal:globex-expansion`
  * reads "HubSpot deal · globex-expansion". */
 export function sourceTitle(source: string): string {
+  const by = addedBy(source);
+  if (by) return `${by} added it in Studio`;
   const [p = "", ...rest] = source.split(":");
   const brand: Record<string, string> = {
     slack: "Slack",

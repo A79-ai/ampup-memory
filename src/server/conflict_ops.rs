@@ -126,7 +126,9 @@ async fn stated(
 }
 
 /// The source a fact an admin states is from: its own, unless they name it (`source`), so two facts they add
-/// read as two accounts, and two under one name as one source revising itself.
+/// read as two accounts, and two under one name as one source revising itself. Filed under
+/// [`crate::origin::ADDED`], which no note may take, so it reads as the admin's own statement (`stated`), not an
+/// agent's note: a correction made in Studio ranks as what a person said, beside what it corrects.
 fn admin_source(who: &Principal, label: &str) -> String {
     let label = match label {
         "" => uuid::Uuid::new_v4().to_string(),
@@ -142,7 +144,11 @@ fn admin_source(who: &Principal, label: &str) -> String {
             .take(64)
             .collect(),
     };
-    format!("{REMEMBER_SOURCE}:{}:fact:{label}", who.user())
+    format!(
+        "{REMEMBER_SOURCE}:{}:{}:{label}",
+        who.user(),
+        crate::origin::ADDED
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -499,8 +505,22 @@ async fn resolve(
         .version_of(&key);
     ep.occurred_at = now;
     let mut new = vec![];
+    // A value the resolver states is their statement, as a fact they add is ([`admin_source`]): the fact cites
+    // their words first, then the record. Forgetting them takes their words, not the resolution (the endings cite
+    // only the record).
+    let mut episodes = vec![];
+    if kept.is_none() {
+        let body = format!("{} {}: {said}", fa.entity, fa.predicate);
+        let mut theirs =
+            Episode::sourced(&admin_source(who, "resolution"), body.as_bytes(), &["*"]);
+        theirs.occurred_at = now;
+        crate::episode_types::check(&theirs).map_err(|e| Invalid(format!("{e:#}")))?;
+        episodes.push(theirs);
+    }
+    episodes.push(ep.clone());
     if kept.is_none() || restated.is_some() {
-        let mut f = Fact::new(&fa.entity, &fa.predicate, &said).from_episodes(&[&ep]);
+        let cited: Vec<&Episode> = episodes.iter().collect();
+        let mut f = Fact::new(&fa.entity, &fa.predicate, &said).from_episodes(&cited);
         f.quote = Some(said.chars().take(300).collect());
         if let Some(k) = restated {
             f.source_episodes = k.source_episodes.clone();
@@ -533,7 +553,7 @@ async fn resolve(
             who,
             admin,
             &branch,
-            from_ref(&ep),
+            &episodes,
             &new,
             &closures,
             Some(expires_at),

@@ -1183,10 +1183,11 @@ pub async fn own_matching(
         );
         for i in 0..ids.len() {
             // Their profile (`crate::profile`) and their notes dream's records (`crate::notes_dream`) aren't notes
-            // of theirs to forget: they are drawn from them (`memstore:`).
-            let theirs = sources[i]
-                .strip_prefix(&own)
-                .is_some_and(|s| !s.starts_with("run:") && !s.starts_with("memstore:"));
+            // of theirs to forget: they are drawn from them (`memstore:`). A fact they added themselves
+            // (`crate::origin::ADDED`) is what they said, so it is theirs to forget.
+            let theirs = sources[i].strip_prefix(&own).is_some_and(|s| {
+                !s.starts_with("run:") && (!s.starts_with("memstore:") || crate::origin::added(s))
+            });
             if theirs && vis.committed.contains(&commits[i]) && vis.can_see_episode(&ids[i], who) {
                 found.insert(ids[i].clone(), at[i].unwrap_or_default());
             }

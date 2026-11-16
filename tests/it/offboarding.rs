@@ -1500,6 +1500,43 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "a hook that lost its marker would send the part she forgot again: {body}"
     );
     assert!(!episode(&carol, part3).await.contains("xqcarolsaw"));
+    // A fact Acme's admin adds in Studio (`add_fact`) is what she said, so it is hers to forget: forget_memory's
+    // own-notes list finds it for her and not for Carol, she forgets it by its id, and it is read no more.
+    let (status, body) = admin_as(
+        s,
+        &alice,
+        json!({"op": "add_fact", "org": "acme", "entity": "deal:xqstudio", "predicate": "amount",
+               "value": "xqalicesaid"}),
+    )
+    .await;
+    assert_eq!(status, 200, "an admin adds a fact: {body}");
+    let added: Value = serde_json::from_str(&body).unwrap();
+    let said = added["result"]["episode_id"].as_str().unwrap().to_string();
+    let as_alice = |name: &str, args: Value| {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": args}});
+        let who = alice.clone();
+        async move { post(&format!("{s}/mcp?org=acme"), &who, &call).await.1 }
+    };
+    let body = as_alice("forget_memory", json!({"matching": "xqalicesaid"})).await;
+    assert!(
+        body.contains(&said),
+        "the fact she added isn't hers to forget: {body}"
+    );
+    let body = tool("forget_memory", json!({"matching": "xqalicesaid"})).await;
+    assert!(
+        !body.contains(&said),
+        "Carol may forget what Alice said: {body}"
+    );
+    let body = as_alice("forget_memory", json!({"episode_id": said})).await;
+    assert!(body.contains(&format!("forgot episode {said}")), "{body}");
+    let body = episode(&alice, json!({"episode_id": said})).await;
+    assert!(
+        !body.contains("xqalicesaid"),
+        "what she forgot is read: {body}"
+    );
+    let body = as_alice("forget_memory", json!({"matching": "xqalicesaid"})).await;
+    assert!(!body.contains(&said), "what she forgot is listed: {body}");
     let forgot = dir.path().join("export-forgot");
     let (ok, out, err) = memstore(
         &home,
