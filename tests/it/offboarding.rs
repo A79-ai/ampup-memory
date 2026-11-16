@@ -548,8 +548,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .commit(&acme, "test", &[org_wide], &[org_wide_fact])
         .await
         .unwrap();
-    // An acme message, and a fact from it, that its source then deleted: in no export.
-    let deleted = Episode::new("slack:C9:1.0", b"xqdeleted owner note", &["group:acme"]);
+    // An acme message shared with the whole org, and a fact from it, that its source then deleted: in no export.
+    let deleted = Episode::new("slack:C9:1.0", b"xqdeleted owner note", &["group:acme.all"]);
     let deleted_fact = Fact::new("deal:xqdeleted", "owner", "xqdeleted").from_episodes(&[&deleted]);
     store
         .commit(
@@ -590,6 +590,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let acme_ids = [org_note.as_str(), bob_org.as_str(), carol_org.as_str()];
     let a1_ids = [team_note.as_str(), carol_team.as_str()];
     let b_ids = [b_note.as_str(), erin_org.as_str()];
+    // The server sees what this test wrote to the tables itself within its staleness window (1 s), not at once,
+    // the delete too: until then it serves the deleted message (Bob may read it: it was shared with the whole
+    // org), and its export would hold it.
     until(s, "?org=acme", &bob, &acme_ids, "bob reads acme", |r| {
         r.as_ref().is_some_and(|r| {
             [
@@ -602,6 +605,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             ]
             .iter()
             .all(|t| r.contains(t))
+                && !r.contains("xqdeleted")
         })
     })
     .await;
