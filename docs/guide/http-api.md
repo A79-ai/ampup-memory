@@ -165,8 +165,9 @@ as if it didn't exist.
 | `GET /metrics` | Prometheus text; the admin key only on the public port, or anyone on `AMPUP_MEMORY_METRICS_PORT` |
 | `GET /.well-known/oauth-protected-resource` | The identity provider and CLI client id, for OAuth sign-in (RFC 9728) |
 
-The CLI's people commands (`ampup-memory org`, `team`, `member`, `apikey`, `audit`) call `/admin` when signed in. See
-[security-model.md](security-model.md).
+The CLI's people commands (`ampup-memory org`, `team`, `member`, `apikey`, `audit`) call `/admin` when signed in. On
+`serve --local` the one caller is its org's admin: an op without `org` acts on the org served, and the directory's,
+operator's and dream ops are refused. See [security-model.md](security-model.md#who-a-caller-is).
 
 ## Errors
 

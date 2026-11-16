@@ -789,8 +789,10 @@ impl Store {
         };
         dir.resolve(who.user(), via, Some(org), team)?;
         let user = auth::norm_id(user);
+        // A `serve --local` store's one member is its caller, whom the directory doesn't list.
+        let local_self = via.local_admin.is_some() && user == auth::norm_id(who.user());
         anyhow::ensure!(
-            dir.holds_member(&user, org, team),
+            local_self || dir.holds_member(&user, org, team),
             "owner must be a member of this scope"
         );
         self.ensure_scope(scope).await?;

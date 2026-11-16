@@ -2254,7 +2254,23 @@ async fn request_principal(
         admin: false,
     };
     if matches!(source, Identity::Fixed) {
-        return Ok(plain(Principal::new(SERVICE_PRINCIPAL, &groups)));
+        // `serve --local`: its one caller owns the data directory it serves, so they are the admin of the org it
+        // serves (`SignIn::local_admin`). Not on any other server that identifies no one (the dev loop's), whose
+        // callers are anyone who reaches it.
+        let local_admin = match &state.scope {
+            Scope::Org | Scope::NamedOrg(_) if state.loopback_only => {
+                state.scope.org_name().map(String::from)
+            }
+            _ => None,
+        };
+        return Ok(Authed {
+            who: Principal::new(SERVICE_PRINCIPAL, &groups),
+            via: SignIn {
+                local_admin,
+                ..Default::default()
+            },
+            admin: false,
+        });
     }
     // Fail closed: no token, or a lookup that fails, is no access.
     let token = caller_token.ok_or_else(|| anyhow::anyhow!("no caller token"))?;
@@ -2394,6 +2410,8 @@ async fn request_principal(
                 operator: c.operator,
                 unverified: c.unverified,
                 recorded: false,
+                // A token proves a caller of a server with sign-in, never a local server's own caller.
+                local_admin: None,
             };
             let who = if c.person || via.key.is_some() {
                 // Anyone an identity provider knows can sign in, and an org's key reads its own scope:
@@ -5080,9 +5098,19 @@ async fn handle(
         .and_then(|v| v.to_str().ok())
     {
         let allowed = std::env::var("AMPUP_MEMORY_ALLOWED_ORIGINS").unwrap_or_default();
-        if !allowed
-            .split(',')
-            .any(|a| !a.is_empty() && a.trim() == origin)
+        // A page this local server served itself (Studio): its origin is exactly the address the request was sent
+        // to, a loopback one (`addressed_to_this_machine` above). A page of any other origin, another port on
+        // this machine included, sends its own `Origin`, which no page can set.
+        let same_origin = state.loopback_only
+            && req
+                .headers()
+                .get(hyper::header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .is_some_and(|h| origin == format!("http://{h}"));
+        if !same_origin
+            && !allowed
+                .split(',')
+                .any(|a| !a.is_empty() && a.trim() == origin)
         {
             refused(None, "-", 403, audit::Reason::Origin);
             return Ok(reply(
@@ -8119,6 +8147,48 @@ const DIRECTORY_KEY_OPS: [&str; 7] = [
     "delete_team",
 ];
 
+/// The `/admin` ops `serve --local`'s caller may send as the admin of its org (`SignIn::local_admin`): those on
+/// the org's memory (its people's activity, advice, branches, owners and reviews, schema, offboarding). Not the
+/// directory's changes (it holds no local org), the operator's, or dreams (Kubernetes jobs): those are refused
+/// as not available locally.
+const LOCAL_ADMIN_OPS: [&str; 35] = [
+    "show",
+    "get_schema",
+    "set_schema",
+    "audit",
+    "decisions",
+    "activity",
+    "conversation",
+    "user_facts",
+    "review_conversation",
+    "advice_trail",
+    "advice_traces",
+    "branch_diff",
+    "merge_branch",
+    "clear_empty_sessions",
+    "mark_automated_sessions",
+    "name_session_tasks",
+    "hold_advice",
+    "ratify_advice",
+    "learn_advice",
+    "set_entity_owner",
+    "remove_entity_owner",
+    "entity_owners",
+    "list_proposals",
+    "propose_branch",
+    "get_proposal",
+    "review_proposal",
+    "entity_graph",
+    "add_fact",
+    "check_conflicts",
+    "list_conflicts",
+    "resolve_conflict",
+    "forget_user",
+    "export_org",
+    "purge_retracted",
+    "retention",
+];
+
 /// 421 for a request about `org`, which isn't this cell's: its own cell's servers answer it.
 fn misdirected(org: &str) -> Reply {
     json_reply(
@@ -8210,11 +8280,29 @@ async fn directory_change(
     body: &[u8],
 ) -> Result<Value> {
     use crate::people::directory::{Actor, Change, Directory, Invalid, Refused, apply, plan};
-    if state.fixed() {
+    // A server that identifies no one manages nothing, but for `serve --local`'s caller, the admin of its org.
+    if state.fixed() && via.local_admin.is_none() {
         return Err(Refused("this server doesn't identify callers".into()).into());
     }
-    let req: Value =
+    let mut req: Value =
         serde_json::from_slice(body).map_err(|_| Invalid("body is not JSON".into()))?;
+    if let Some(local) = &via.local_admin {
+        // An op names the local org, or none, which is the local org.
+        if let Some(m) = req.as_object_mut()
+            && m.get("org").is_none_or(Value::is_null)
+        {
+            m.insert("org".into(), json!(local));
+        }
+        // The directory holds no local org (no people, teams, keys or settings to change), there is no operator's
+        // catalog of orgs, and no Kubernetes to run dream jobs.
+        if !LOCAL_ADMIN_OPS.contains(&req["op"].as_str().unwrap_or_default()) {
+            return Err(Refused(format!(
+                "{:?} isn't available on a local server (serve --local): its one caller manages the memory it serves, not a directory of people, teams, keys and settings, an operator's orgs or dream jobs",
+                req["op"].as_str().unwrap_or_default()
+            ))
+            .into());
+        }
+    }
     if let Some(k) = &via.key {
         // A directory key (a SCIM bridge's) manages its org's members and teams, and sees the org: `plan`
         // holds it to its own org and to members who aren't admins. Every other key manages nothing.
