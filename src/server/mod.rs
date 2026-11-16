@@ -6526,7 +6526,10 @@ async fn handle(
     )
     .await
     {
-        Ok(s) => s,
+        Ok(s) => {
+            crate::phases::mark("pinned");
+            s
+        }
         Err(e) => {
             eprintln!("refused {path}: {e:#} (app {app})");
             return Ok(reply(
@@ -6567,7 +6570,9 @@ async fn handle(
         // search_memory and get_episode also read the scopes this one's `reads` setting names.
         let reads = match tool_call(&body) {
             Some(("/mcp search_memory" | "/mcp get_episode", _)) => {
-                Reads::of(&state, &store, session).await
+                let r = Reads::of(&state, &store, session).await;
+                crate::phases::mark("reads");
+                r
             }
             _ => Reads::alone(session),
         };
@@ -11019,6 +11024,7 @@ async fn mcp(
             ok(json!({"tools": tools}))
         }
         "tools/call" => {
+            crate::phases::mark("call");
             let name = req["params"]["name"].as_str().unwrap_or_default();
             // The advice and session tools carry what a person typed: masked before anything reads it.
             let said = matches!(name, "get_advice" | "start_session" | "end_session").then(|| {

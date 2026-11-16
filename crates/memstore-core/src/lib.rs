@@ -5781,6 +5781,29 @@ impl Store {
             Some(_) => None,
         };
         let prev_removals = prev.as_ref().map(|p| p.removals);
+        // What a slow build says: which of its tables changed since the state it follows, and how big they are.
+        const STAMPED: [&str; 8] = [
+            "ledger",
+            "episodes",
+            "quotes",
+            "schemas",
+            "closures",
+            "retractions",
+            "retention",
+            "decisions",
+        ];
+        let changed: Vec<&str> = match self.vis.lock().unwrap().get(&key) {
+            Some((s, _)) => STAMPED
+                .iter()
+                .zip(s.iter().zip(&stamp))
+                .filter(|(_, (a, b))| !Arc::ptr_eq(a, b))
+                .map(|(n, _)| *n)
+                .collect(),
+            None => vec!["none cached"],
+        };
+        let rows_of = |b: &Arc<Vec<RecordBatch>>| b.iter().map(|b| b.num_rows()).sum::<usize>();
+        let sizes = (rows_of(&stamp[0]), rows_of(&stamp[1]), rows_of(&stamp[2]));
+        let build_started = Instant::now();
         let scope_ns = ns.clone();
         let scope_ns_log = ns.clone();
         let branch = branch.to_string();
@@ -6030,6 +6053,27 @@ impl Store {
             Ok::<_, anyhow::Error>(Arc::new(vis))
         })
         .await??;
+        let took = build_started.elapsed();
+        static SLOW_BUILD: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+            Duration::from_millis(
+                std::env::var("AMPUP_MEMORY_SLOW_VISIBILITY_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(200),
+            )
+        });
+        if took >= *SLOW_BUILD {
+            eprintln!(
+                "slow visibility build: {} {} in {} ms (changed: {}; ledger {} rows, episodes {}, quotes {})",
+                key.0,
+                key.1,
+                took.as_millis(),
+                changed.join(", "),
+                sizes.0,
+                sizes.1,
+                sizes.2
+            );
+        }
         // Main's memory lost something: what was kept past new writes from before goes.
         if key.1 == MAIN && prev_removals != Some(vis.removals) {
             query::drop_lasting(&scope_ns, vis.removals);
