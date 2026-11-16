@@ -1603,6 +1603,9 @@ impl Extractor {
             }
             named.push('\n');
         }
+        if session_source(&ep.source) {
+            named.push_str(SESSION_RECORD);
+        }
         let prompt = format!(
             "{}{named}{fence}\n{text}\n{fence}\n",
             prompt().replace("FENCE", &fence)
@@ -1672,6 +1675,17 @@ pub(crate) fn readers_hold_org_wide() -> bool {
         || std::env::var("AMPUP_MEMORY_DIRECTORY").is_ok_and(|v| v == "required")
 }
 
+/// What extraction is told of a session's record ([`session_source`]), after the prompt and what memory holds, so
+/// the prompt (and the extractor's id) stays as every other text reads it. A coding session says where its work
+/// stands at every turn; that changes within days and the code host and CI keep it, so a fact of it misleads soon
+/// after. What stays true after the session is what its next ones need.
+const SESSION_RECORD: &str = "The text is the record of a coding session. Don't record where its work stood: \
+whether a pull request, branch, deploy or job was open, merged, pushed, pending, queued, blocked, in review or a \
+draft, a commit or merge hash, a test run's counts, or what was still to do. Don't record that the user asked for \
+something, or who did it, when that is only the user or the assistant. Record what stays true after the session: \
+how something works, a setting and its value, a cause that was found, a decision and why it was made, a \
+preference the user stated.\n\n";
+
 /// Most names [`known`] offers.
 const RECORD_NAMES: usize = 8;
 /// Most facts [`known`] offers, and the most of each it quotes.
@@ -1692,7 +1706,7 @@ pub struct Known {
 async fn known(store: &Store, scope: &Scope, ep: &Episode) -> Known {
     let body = String::from_utf8_lossy(&ep.body);
     let text: String = body.chars().take(2_000).collect();
-    let readers = audience(&ep.acl);
+    let readers = known_readers(scope, ep);
     let Ok(session) = store.pin(scope, MAIN).await else {
         return Known::default();
     };
@@ -1736,6 +1750,27 @@ async fn known(store: &Store, scope: &Scope, ep: &Episode) -> Known {
         })
         .collect();
     Known { names, facts }
+}
+
+/// Who [`known`] searches as for `ep`: its ACL's stand-ins ([`audience`]), but for a session's record, whose readers
+/// are its author alone, the author as a member of the scope's org where every reader here holds what the org
+/// shares ([`readers_hold_org_wide`], as [`goals::Listing`] asks): what the org shares was likely served in the
+/// session and is said again in it, and seen as the author alone it would be kept again as theirs, a copy that
+/// outlives the shared fact's retraction. What the author is shown stays theirs: the facts read from it are too.
+fn known_readers(scope: &Scope, ep: &Episode) -> Vec<Principal> {
+    let authors: Vec<&str> = ep
+        .acl
+        .iter()
+        .filter_map(|a| a.strip_prefix("user:"))
+        .collect();
+    match (scope.org_name(), &authors[..]) {
+        (Some(org), [author])
+            if ep.acl.len() == 1 && session_record(&ep.source) && readers_hold_org_wide() =>
+        {
+            vec![Principal::new(author, &[&crate::auth::acl::org_wide(org)])]
+        }
+        _ => audience(&ep.acl),
+    }
 }
 
 /// Readers standing in for an ACL, one per entry, each holding only that entry: a fact all of them may
@@ -2489,16 +2524,63 @@ pub fn goal_blind() -> bool {
     })
 }
 
-/// Whether facts are extracted from sessions (`AMPUP_MEMORY_EXTRACT_SESSIONS`, `on`/`1`/`true`/`yes`; off by
-/// default): a session's record once it ends and its conversation so far ([`session_source`]). What a session
-/// teaches is advice's ([`crate::advice`]), and what the person prefers is kept as their notes ([`crate::keep`]).
-fn extract_sessions() -> bool {
-    std::env::var("AMPUP_MEMORY_EXTRACT_SESSIONS").is_ok_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "1" | "on" | "true" | "yes"
-        )
-    })
+/// Which of a session's episodes are read for facts ([`extract_sessions`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sessions {
+    /// None: a session teaches advice and keeps notes, not facts.
+    Off,
+    /// The record of one that ended, once: what was asked, done and decided in it, for the person's next sessions.
+    Ended,
+    /// Its conversation so far too, written again at every advice step, so read again and again.
+    All,
+}
+
+/// Which of a session's episodes are read for facts (`AMPUP_MEMORY_EXTRACT_SESSIONS`): by default the record of
+/// one that ended in the last [`SESSION_RECORD_DAYS`] ([`Sessions::Ended`]); `all` (or `on`, `1`, `true`, `yes`) every record
+/// and its conversation so far too, where goal-blind extraction reads them ([`goal_blind_in`]); `off` (or
+/// `0`, `false`, `no`) neither. A record is read only where the scope reads its starter documents ([`unclaimed`]),
+/// told what memory already holds ([`known`]), so what each session says again (its instructions, the facts it was
+/// served) adds nothing. What a session teaches is advice's too ([`crate::advice`]), and what the person prefers is
+/// kept as their notes ([`crate::keep`]).
+fn extract_sessions() -> Sessions {
+    match std::env::var("AMPUP_MEMORY_EXTRACT_SESSIONS")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" => Sessions::Ended,
+        "all" | "on" | "1" | "true" | "yes" => Sessions::All,
+        "off" | "0" | "false" | "no" => Sessions::Off,
+        other => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                eprintln!("AMPUP_MEMORY_EXTRACT_SESSIONS={other:?} isn't off, all or unset: sessions aren't read for facts")
+            });
+            Sessions::Off
+        }
+    }
+}
+
+/// How old a session's record may be and still be read for facts: turning [`Sessions::Ended`] on reads the last week's
+/// sessions, not every one a scope ever kept (older ones carry what hooks added before they were kept out, and
+/// would cost a model call each).
+const SESSION_RECORD_DAYS: i64 = 7;
+
+/// Whether `source` is a session's record, the one [`Sessions::Ended`] reads: a session's, not its conversation so far.
+/// (It matches a transcript's part too: only [`ended_record`], which keeps those out, reads with it.)
+fn session_record(source: &str) -> bool {
+    session_source(source) && !crate::sessions::conversation_so_far(source)
+}
+
+/// Whether goal-blind extraction reads `ep` as the default reads sessions ([`Sessions::Ended`]): the record of one
+/// that ended in the last [`SESSION_RECORD_DAYS`], never a transcript, which [`typed`] would otherwise turn away.
+fn ended_record(ep: &Episode) -> bool {
+    extract_sessions() == Sessions::Ended
+        && session_record(&ep.source)
+        && !crate::transcripts::is_transcript(&ep.source)
+        && crate::now_micros() - ep.occurred_at < SESSION_RECORD_DAYS * 86_400_000_000
+        && crate::episode_types::of(ep).is_some()
 }
 
 /// Whether `source` is a session's: its record (`<signed>memstore:session:<id>`, or `<signed>session:<id>` as
@@ -2534,13 +2616,16 @@ pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
     if crate::profile::author_of(&ep.source).is_some_and(|(_, rest)| crate::keep::is_kept(rest)) {
         return false;
     }
-    if session_source(&ep.source) && !extract_sessions() {
+    // Only `all` reads sessions on every path; the default's recent records are read goal-blind alone
+    // ([`ended_record`]), never by a schema's contract nor where the scope's admins turned extraction off.
+    if session_source(&ep.source) && extract_sessions() != Sessions::All {
         static SAID: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
-        if SAID.lock().unwrap().insert(scope.namespace()) {
+        if !ended_record(ep) && SAID.lock().unwrap().insert(scope.namespace()) {
             eprintln!(
-                "extract {scope}: sessions aren't extracted (the first: source {:?}; AMPUP_MEMORY_EXTRACT_SESSIONS=on \
-                 extracts them)",
-                ep.source
+                "extract {scope}: this session episode isn't extracted (the first: source {:?}; \
+                 AMPUP_MEMORY_EXTRACT_SESSIONS={:?})",
+                ep.source,
+                extract_sessions()
             );
         }
         return false;
@@ -2570,7 +2655,8 @@ const STARTER_DOCUMENTS: usize = 200;
 /// Which of `scope`'s episodes no goal reads are extracted: all of them (`Some(None)`) where [`goal_blind_in`],
 /// else its starter documents (`Some(Some(ids))`): the newest version of each of the first [`STARTER_DOCUMENTS`],
 /// written as the hooks write them (a person's note, `/remember` or `remember_memory`: ingest can't sign one), so
-/// rewriting one over and over is read once per change and a corpus can't pass for one; none where the scope's
+/// rewriting one over and over is read once per change and a corpus can't pass for one, and the records of
+/// sessions that ended ([`session_record`], unless [`extract_sessions`] is off); none where the scope's
 /// admins turned extraction off in so many words (`set_settings {extract: false}`).
 async fn unclaimed(store: &Store, scope: &Scope) -> Result<Option<Option<HashSet<String>>>> {
     if goal_blind_in(store, scope).await {
@@ -2587,7 +2673,7 @@ async fn unclaimed(store: &Store, scope: &Scope) -> Result<Option<Option<HashSet
         .pin(scope, MAIN)
         .await?
         .newest_versions_under(STARTER, STARTER_DOCUMENTS);
-    Ok((!ids.is_empty()).then_some(Some(ids)))
+    Ok((!ids.is_empty() || extract_sessions() != Sessions::Off).then_some(Some(ids)))
 }
 
 /// Whether `ep` is one of the starter documents `ids`, written as the hooks write it.
@@ -2762,19 +2848,12 @@ async fn run_with(
     let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| {
         !goals::claimed(active.first(), e)
             && !e.source.starts_with("goal:")
-            && only.is_none_or(|ids| starter(e, ids))
-            && typed(scope, e)
+            && (only.is_none_or(|ids| starter(e, ids)) && typed(scope, e) || ended_record(e))
     };
-    // The facts the engine extracted (any model), for reconcile's repeat check; grown as this run commits.
-    let mut engine: std::collections::HashSet<String> = store
-        .fact_authors(scope)
-        .await?
-        .into_iter()
-        .filter(|(_, a)| a.starts_with("extract:"))
-        .map(|(f, _)| f)
-        .collect();
-    // Whether reconcile may record facts that disagree as in conflict ([`crate::conflicts`]): the scope's setting.
-    let conflicts = crate::conflicts::on(store, scope).await;
+    // The facts the engine extracted (any model), for reconcile's repeat check, grown as this run commits, and
+    // whether reconcile may record facts that disagree as in conflict ([`crate::conflicts`]): read once there is
+    // something to read, so a scope with nothing waiting costs a scan, not the whole ledger, every pass.
+    let mut reconciling: Option<(std::collections::HashSet<String>, bool)> = None;
     let mut done = Run::default();
     let mut tried = std::collections::HashSet::new();
     while done.episodes + done.failed < limit {
@@ -2794,6 +2873,20 @@ async fn run_with(
         if todo.is_empty() && unreadable.is_empty() {
             break;
         }
+        if reconciling.is_none() {
+            let engine = store
+                .fact_authors(scope)
+                .await?
+                .into_iter()
+                .filter(|(_, a)| a.starts_with("extract:"))
+                .map(|(f, _)| f)
+                .collect();
+            reconciling = Some((engine, crate::conflicts::on(store, scope).await));
+        }
+        let Some((engine, conflicts)) = reconciling.as_mut() else {
+            break;
+        };
+        let conflicts = *conflicts;
         tried.extend(todo.iter().map(|e| e.episode_id.clone()));
         tried.extend(unreadable.iter().cloned());
         // Goals, the compiled skills, people's profiles and their notes dream's records (`goals/…`, `skills/…`,
@@ -2853,8 +2946,10 @@ async fn run_with(
                     scope,
                     &ep,
                 );
+                // Told what memory holds where it helps most: what records of what happened go under, and a
+                // session's record, which says again what its sessions were told and served.
                 let known = match offer {
-                    None if what_happened() => known(store, scope, &ep).await,
+                    None if what_happened() || ended_record(&ep) => known(store, scope, &ep).await,
                     _ => Known::default(),
                 };
                 let r = log.run(ex.found(schema, offer, listing, &ep, &known)).await;
@@ -2954,7 +3049,7 @@ async fn run_with(
         }
         let last = waves.len() - 1;
         for (i, wave) in waves.into_iter().enumerate() {
-            let known = &engine;
+            let known = &*engine;
             let results: Vec<(Episode, Result<Read>)> = futures::stream::iter(wave)
                 .map(|(ep, facts, refused)| async move {
                     let log = train_log::Ctx::episode("reconcile", scope, &ep);
