@@ -202,10 +202,11 @@ function sectionOf(f: Focus | null, start: Section): Section {
       return "schema";
     case "goals":
       return "goals";
+    case "serving":
+      // Serving's lookup tables sit under the Advice page's diagnostics.
+      return "advice";
     case "handover":
     case "people":
-    case "serving":
-      return "advice";
     case "advice":
     case "learned":
     case "branches":
