@@ -9,17 +9,19 @@
 //!   (its ACL: `*`, `user:…`, `group:…`, `role:…`). Every one is an episode the caller may read: a fact shows only
 //!   when they may read every episode it cites;
 //! - `links`: the entities its open facts name (`out`), and the open facts of other entities naming it (`in`), by
-//!   attribute, each once.
+//!   attribute, each once, each with its `title` when a name fact the caller may read names it;
+//! - `title` and `since`: its own name and when its first fact holds from, as `ls` lists them.
 //!
 //! The same 404 as `ls` when the caller may read nothing about it.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::browse::{NotFound, fact_json, once_each};
 use crate::episode_types::Cite;
+use crate::query::schema::{NAMED_BY, display_names};
 use crate::search::{Col, Filter, Lit};
 use crate::{Fact, Principal, Session, Store};
 
@@ -218,14 +220,51 @@ pub async fn run(
             incoming.insert((f.predicate, f.entity));
         }
     }
-    let link = |(p, e): &(String, String)| json!({"predicate": p, "entity": e});
+    // The names of what it links to, in one read of their name facts the caller may read now.
+    let linked: Vec<String> = out
+        .iter()
+        .take(MAX_LINKS)
+        .chain(incoming.iter().take(MAX_LINKS))
+        .map(|(_, e)| e.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let now = crate::now_micros();
+    let names = if linked.is_empty() {
+        HashMap::new()
+    } else {
+        let lit = |v: &[String]| v.iter().map(|s| Lit::Str(s.clone())).collect::<Vec<_>>();
+        let named_by: Vec<String> = NAMED_BY.iter().map(|p| p.to_string()).collect();
+        let filter = Filter::And(vec![
+            Filter::In(Col::Entity, lit(&linked)),
+            Filter::In(Col::Predicate, lit(&named_by)),
+        ]);
+        display_names(
+            &session
+                .read_where(store, who, &filter, Some(i64::MAX))
+                .await?,
+            now,
+        )
+    };
+    let link = |(p, e): &(String, String)| {
+        let mut v = json!({"predicate": p, "entity": e});
+        if let Some(t) = names.get(e).and_then(|s| s.title.as_ref()) {
+            v["title"] = json!(t);
+        }
+        v
+    };
     let links = json!({
         "out": out.iter().take(MAX_LINKS).map(link).collect::<Vec<_>>(),
         "in": incoming.iter().take(MAX_LINKS).map(link).collect::<Vec<_>>(),
         "more": out.len() > MAX_LINKS || incoming.len() > MAX_LINKS,
     });
-    Ok(
-        json!({"path": path, "entity": entity, "facts": out_facts, "episodes": episodes,
-              "links": links}),
-    )
+    let mut page = json!({"path": path, "entity": entity, "facts": out_facts, "episodes": episodes,
+                          "links": links});
+    if let Some(s) = display_names(facts.iter().copied(), now).get(&entity) {
+        if let Some(t) = &s.title {
+            page["title"] = json!(t);
+        }
+        page["since"] = json!(s.since);
+    }
+    Ok(page)
 }

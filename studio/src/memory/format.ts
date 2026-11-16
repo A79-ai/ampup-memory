@@ -11,36 +11,114 @@ export function humanize(s: string): string {
   return t ? t.charAt(0).toUpperCase() + t.slice(1) : s;
 }
 
-/** An entity id, `deal:globex-expansion`, as its type and a name to read ("Globex expansion"). Keys that aren't
- * a plain slug (an email, a number, an id) are shown as they are. */
-export function entityName(entity: string): { type: string; key: string; name: string } {
+/** What the server says of how an entity reads (`title`: a name from a fact the reader may read; `since`: when its
+ * first fact holds from, µs), on graph nodes, Explorer rows, an entity's page and its links. */
+export type Named = { title?: string | null; since?: number | null };
+
+// Entities' names the memory has given, for as long as the page is open, so an id that says nothing to a person
+// (`meeting:7d3f…`) reads as its name (a call's title) wherever it is shown, even where a page holds only the id (a
+// fact's line, a receipt, a review card). The memory sends them as `names` beside what it answers (`{id: name}`),
+// and as `title` and `since` on graph nodes, Explorer rows, an entity's page and its links. Kept for one
+// selection at a time: another org, team or branch starts over.
+let namesOf = "";
+const names = new Map<string, Named>();
+const MAX_NAMES = 20_000;
+
+/** Something an answer holds that names an entity by `entity` or `id`, with a `title` or `since`. */
+type NamedRow = Named & { entity?: unknown; id?: unknown };
+
+function keep(id: unknown, title: unknown, since: unknown) {
+  if (typeof id !== "string") return;
+  const t = typeof title === "string" && title.trim() ? title.trim() : undefined;
+  const at = typeof since === "number" ? since : undefined;
+  if (t === undefined && at === undefined) return;
+  const had = names.get(id);
+  names.set(id, { title: t ?? had?.title, since: at ?? had?.since });
+}
+
+/** Whether the memory has named `id`: a value that is a named entity's id is that entity. */
+export const named = (id: string): boolean => !!names.get(id)?.title;
+
+/** Keep the names an answer carries, at its top or under `result`; `sel` is the selection it answered for. */
+export function rememberNames(answer: unknown, sel?: string): void {
+  if (sel !== undefined && sel !== namesOf) {
+    names.clear();
+    namesOf = sel;
+  }
+  if (names.size > MAX_NAMES) names.clear();
+  for (const at of [answer, (answer as { result?: unknown } | null)?.result]) {
+    if (!at || typeof at !== "object") continue;
+    const a = at as NamedRow & {
+      names?: unknown;
+      facts?: unknown;
+      children?: (NamedRow & { kind?: string })[];
+      nodes?: NamedRow[];
+      links?: { out?: NamedRow[]; in?: NamedRow[] };
+    };
+    if (a.names && typeof a.names === "object")
+      for (const [id, name] of Object.entries(a.names as Record<string, unknown>))
+        keep(id, name, undefined);
+    // An entity's page names itself.
+    if (Array.isArray(a.facts)) keep(a.entity, a.title, a.since);
+    const rows: NamedRow[] = [
+      ...(Array.isArray(a.children) ? a.children.filter((c) => c?.kind === "entity") : []),
+      ...(Array.isArray(a.nodes) ? a.nodes : []),
+      ...(Array.isArray(a.links?.out) ? a.links.out : []),
+      ...(Array.isArray(a.links?.in) ? a.links.in : []),
+    ];
+    for (const r of rows) keep(typeof r.entity === "string" ? r.entity : r.id, r.title, r.since);
+  }
+}
+
+/** A key that says nothing to a reader: a number, a UUID or other hex, a random token, or one with no word in it. */
+export function opaqueKey(key: string): boolean {
+  if (!key || /^\d+$/.test(key)) return true;
+  if (/^[0-9a-f-]{8,}$/i.test(key) && /\d/.test(key)) return true;
+  // Base64-ish: long, cased and numbered at random (a CamelCase name changes case only at its words).
+  if (
+    /^[A-Za-z0-9+/=]{16,}$/.test(key) &&
+    /\d/.test(key) &&
+    /[a-z]/.test(key) &&
+    /[A-Z]/.test(key)
+  ) {
+    const cls = (c: string) => (/\d/.test(c) ? 0 : c === c.toUpperCase() ? 1 : 2);
+    let flips = 0;
+    for (let i = 1; i < key.length; i++) if (cls(key[i]!) !== cls(key[i - 1]!)) flips++;
+    if (flips / key.length > 0.35) return true;
+  }
+  return !/[A-Za-z]{3,}/.test(key);
+}
+
+/** An entity's name to show: the server's, else its slug key read as words (`deal:globex-expansion` is "Globex
+ * expansion"), else its key as it is (an email, a word); never an opaque id, which reads as its type and a date
+ * ("Meeting · Nov 12, 2026") or its type and the id's first characters ("Meeting 6f3a9c…"). The full id is the
+ * caller's to show beside it (mono, or a title). */
+export function displayName(entity: string, known?: Named | null): string {
   const i = entity.indexOf(":");
   const type = i < 0 ? "" : entity.slice(0, i);
   const key = i < 0 ? entity : entity.slice(i + 1);
-  const named = names.get(entity);
-  if (named) return { type, key, name: named };
-  const slug = /^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+$/.test(key);
-  return { type, key, name: slug ? humanize(key) : key };
+  const kept = names.get(entity);
+  const title = (known?.title ?? kept?.title)?.trim();
+  const since = known?.since ?? kept?.since;
+  if (title) return title;
+  if (!opaqueKey(key)) {
+    const slug = /^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+$/.test(key);
+    return slug ? humanize(key) : key;
+  }
+  const t = type && type !== "_" ? humanize(type) : "Entity";
+  if (since) return `${t} · ${day(since)}`;
+  return key.length > 8 ? `${t} ${key.slice(0, 6)}…` : `${t} ${key}`;
 }
 
-// Entities' names the memory has given, for as long as the page is open: an id that says nothing to a person
-// (`meeting:7d3f…`) reads as its name (the call's title) wherever it is shown. The memory sends them as `names`
-// beside what it answers.
-const names = new Map<string, string>();
-const MAX_NAMES = 20_000;
-
-/** Whether the memory has named `id`: a value that is a named entity's id is that entity. */
-export const named = (id: string): boolean => names.has(id);
-
-/** Keep the `names` an answer carries (`{names: {id: name}}`, at its top or under `result`). */
-export function rememberNames(answer: unknown): void {
-  for (const at of [answer, (answer as { result?: unknown } | null)?.result]) {
-    const n = (at as { names?: unknown } | null)?.names;
-    if (!n || typeof n !== "object") continue;
-    if (names.size > MAX_NAMES) names.clear();
-    for (const [id, name] of Object.entries(n as Record<string, unknown>))
-      if (typeof name === "string" && name.trim()) names.set(id, name);
-  }
+/** An entity id, `deal:globex-expansion`, as its type, its key and the name to show ([`displayName`]). */
+export function entityName(
+  entity: string,
+  known?: Named | null,
+): { type: string; key: string; name: string } {
+  const i = entity.indexOf(":");
+  const type = i < 0 ? "" : entity.slice(0, i);
+  const key = i < 0 ? entity : entity.slice(i + 1);
+  return { type, key, name: displayName(entity, known) };
 }
 
 /** A person's id as their name: `rep:jane_doe` reads "Jane Doe", `rep:sam.l@example.com` "Sam L". */

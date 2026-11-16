@@ -2,7 +2,7 @@
 // changes. A node per entity, sized by how much is recorded; an edge wherever a fact names another entity;
 // a ring on an owned entity; a dashed accent line for a link that waits for an owner. Plain force layout.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { entityName, humanize } from "./format";
+import { displayName, humanize } from "./format";
 import { entityFocus, review, typeOf, type Graph } from "./review-api";
 import { capGraph, GRAPH_MAX } from "./graphCap";
 import { replaceView, useFlag, useOption, useSetOption } from "./hashOptions";
@@ -180,18 +180,26 @@ export function GraphSection({
     }
     return s;
   }, [lit, edges]);
+  // Each entity's name to show: the server's, never a bare opaque id (format.ts `displayName`).
+  const names = useMemo(
+    () => new Map((data?.nodes ?? []).map((x) => [x.id, displayName(x.id, x)])),
+    [data],
+  );
+  const nameOf = (id: string) => names.get(id) ?? displayName(id);
   const match = q.trim().toLowerCase();
+  // A search finds an entity by its name or its id.
+  const found = (id: string) =>
+    id.toLowerCase().includes(match) || nameOf(id).toLowerCase().includes(match);
   const pos = new Map(nodesRef.current.map((x) => [x.id, x]));
-  const dim = (id: string) =>
-    (near && !near.has(id)) || (match !== "" && !id.toLowerCase().includes(match));
+  const dim = (id: string) => (near && !near.has(id)) || (match !== "" && !found(id));
 
   const labels = labelIds(
     nodesRef.current.filter((x) => !hidden.has(x.type) && !dim(x.id)),
     view,
     size.w,
     size.h,
-    (id) => entityName(id).name,
-    (id) => (id === lit ? 2 : match && id.toLowerCase().includes(match) ? 1 : 0),
+    nameOf,
+    (id) => (id === lit ? 2 : match && found(id) ? 1 : 0),
   );
 
   const toLocal = (cx: number, cy: number) => {
@@ -403,6 +411,7 @@ export function GraphSection({
                         const p = pos.get(x.id);
                         if (!p) return null;
                         const isSel = selected === x.id;
+                        const name = nameOf(x.id);
                         return (
                           <g
                             key={x.id}
@@ -413,7 +422,7 @@ export function GraphSection({
                             transform={`translate(${p.x} ${p.y})`}
                             tabIndex={0}
                             role="button"
-                            aria-label={`${x.id}${x.owner ? `, owned by ${x.owner}` : ""}${x.pending.length ? `, ${x.pending.length} change waiting` : ""}`}
+                            aria-label={`${name === x.id ? name : `${name} (${x.id})`}${x.owner ? `, owned by ${x.owner}` : ""}${x.pending.length ? `, ${x.pending.length} change waiting` : ""}`}
                             aria-pressed={isSel}
                             onPointerDown={(e) => down(e, x.id)}
                             onClick={() =>
@@ -430,7 +439,7 @@ export function GraphSection({
                             onPointerEnter={() => setHover(x.id)}
                             onPointerLeave={() => setHover((h) => (h === x.id ? null : h))}
                           >
-                            <title>{entityName(x.id).name}</title>
+                            <title>{name === x.id ? name : `${name}\n${x.id}`}</title>
                             {x.pending.length > 0 && showPending && (
                               <circle className="gr-halo" r={p.r + 6} />
                             )}
@@ -443,9 +452,9 @@ export function GraphSection({
                                 style={{ fontSize: 11.5 / view.k }}
                                 textAnchor="middle"
                               >
-                                {Array.from(entityName(x.id).name).length > 32
-                                  ? Array.from(entityName(x.id).name).slice(0, 31).join("") + "…"
-                                  : entityName(x.id).name}
+                                {Array.from(name).length > 32
+                                  ? Array.from(name).slice(0, 31).join("") + "…"
+                                  : name}
                               </text>
                             )}
                           </g>
@@ -478,7 +487,7 @@ export function GraphSection({
                     <Icon name="close" size={14} />
                   </button>
                 </div>
-                <h2 className="gr-sel-title">{entityName(sel_.id).name}</h2>
+                <h2 className="gr-sel-title">{nameOf(sel_.id)}</h2>
                 <CopyId id={sel_.id} n={40} />
                 <dl className="gr-kv">
                   <dt>Owner</dt>
@@ -523,8 +532,12 @@ export function GraphSection({
                             <span className="mono muted">
                               {e.from === sel_.id ? "→" : "←"} {e.predicate}
                             </span>
-                            <button className="link mono" onClick={() => setSelected(other)}>
-                              {other}
+                            <button
+                              className="link"
+                              title={other}
+                              onClick={() => setSelected(other)}
+                            >
+                              {nameOf(other)}
                             </button>
                             {e.pending && <span className="badge badge-accent">waiting</span>}
                           </li>

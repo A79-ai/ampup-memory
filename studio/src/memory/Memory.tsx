@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ApiError, browse, me as loadMe } from "./api";
+import { displayName } from "./format";
 import { Agent } from "./agent";
 import { ALL_PARTS, Ask, type AskParts } from "./ask";
 import { Inspector } from "./inspector";
@@ -778,7 +779,9 @@ export function MemoryStudio({
               )
             }
           >
-            {seg || "∅"}
+            {focus?.kind === "entity" && i === reveal.length - 1 && focus.path.length === 3
+              ? displayName(focus.path[1] === "_" ? seg : `${focus.path[1]}:${seg}`)
+              : seg || "∅"}
           </button>
         </span>
       ))}

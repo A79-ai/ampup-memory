@@ -6,6 +6,10 @@ export interface GraphNode {
   facts: number;
   /** Open proposals that change it. */
   pending: string[];
+  /** Its name, from a fact the reader may read; absent from a server before it named nodes, or when none does. */
+  title?: string | null;
+  /** When its first fact the reader may read holds from (µs). */
+  since?: number | null;
 }
 
 export interface GraphEdge {

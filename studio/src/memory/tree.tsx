@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ApiError, browse, keptBrowse } from "./api";
+import { displayName } from "./format";
 import type { Child, Focus, Listing, Selection } from "./types";
 import { Icon } from "./ui";
 
@@ -187,9 +188,11 @@ function Row({
   );
 }
 
-/** How a child is named in the tree: an episode listed by its id shows the id's start and its date. */
+/** How a child is named in the tree: an episode listed by its id shows the id's start and its date; an entity, its
+ * name (never a bare opaque id). */
 export function label(c: Child): string {
   if (c.title) return c.title;
+  if (c.kind === "entity" && c.entity) return displayName(c.entity, c);
   if (c.kind === "episode" && c.name === c.episode_id) {
     const d = c.occurred_at ? new Date(c.occurred_at / 1000).toISOString().slice(0, 10) : "";
     return d ? `${d} · ${c.name.slice(0, 8)}` : `${c.name.slice(0, 10)}…`;

@@ -219,6 +219,12 @@ pub struct GraphNode {
     pub facts: usize,
     /// Open proposals (pending, approved or stale) that change it.
     pub pending: Vec<String>,
+    /// Its display name, from a fact the reader may read (`schema::display_names`); absent when none names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// When the first fact the reader may read about it holds from (µs); absent when it has none (a link's end).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct GraphEdge {
@@ -2081,18 +2087,24 @@ impl Store {
         }
         let mut all: BTreeSet<String> = entities;
         all.extend(pending.keys().cloned());
+        let mut shown = crate::query::schema::display_names(&facts, now);
         let mut nodes: Vec<GraphNode> = all
             .into_iter()
-            .map(|id| GraphNode {
-                kind: id
-                    .split_once(':')
-                    .map(|(t, _)| t)
-                    .unwrap_or("_")
-                    .to_string(),
-                owner: state.owners.get(&id).map(|o| o.user.clone()),
-                facts: counts.get(id.as_str()).copied().unwrap_or_default(),
-                pending: pending.remove(&id).unwrap_or_default(),
-                id,
+            .map(|id| {
+                let shown = shown.remove(&id);
+                GraphNode {
+                    title: shown.as_ref().and_then(|s| s.title.clone()),
+                    since: shown.map(|s| s.since),
+                    kind: id
+                        .split_once(':')
+                        .map(|(t, _)| t)
+                        .unwrap_or("_")
+                        .to_string(),
+                    owner: state.owners.get(&id).map(|o| o.user.clone()),
+                    facts: counts.get(id.as_str()).copied().unwrap_or_default(),
+                    pending: pending.remove(&id).unwrap_or_default(),
+                    id,
+                }
             })
             .collect();
         let total = nodes.len();

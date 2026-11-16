@@ -21,6 +21,52 @@ use crate::{Episode, Fact};
 pub const NAME: &str = "_name";
 pub const ALIAS: &str = "_alias";
 
+/// The predicates an entity's display name is read from, best first: its display name, a plain `name` (an untyped
+/// or open scope's), then another name it goes by. Nothing domain-specific: a `title` may be a person's job title.
+pub const NAMED_BY: [&str; 3] = [NAME, "name", ALIAS];
+
+/// How an entity reads on a page: a name from its facts, if any names it, and when it was first recorded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shown {
+    pub title: Option<String>,
+    /// The earliest `valid_from` among its facts (µs).
+    pub since: i64,
+}
+
+/// Each entity's [`Shown`], from `facts`: the caller passes only facts its reader may read, so a name never comes
+/// from one they can't. Of the names, the best predicate in [`NAMED_BY`], then one that holds now over an ended
+/// one, then the newest. A value that is empty, the id itself, or too long to be a name is not one.
+pub fn display_names<'a>(
+    facts: impl IntoIterator<Item = &'a Fact>,
+    now: i64,
+) -> std::collections::HashMap<String, Shown> {
+    let mut best: std::collections::HashMap<&str, (usize, bool, i64, &str)> = Default::default();
+    let mut out: std::collections::HashMap<String, Shown> = Default::default();
+    for f in facts {
+        let s = out.entry(f.entity.clone()).or_insert(Shown {
+            title: None,
+            since: f.valid_from,
+        });
+        s.since = s.since.min(f.valid_from);
+        let Some(rank) = NAMED_BY.iter().position(|p| *p == f.predicate) else {
+            continue;
+        };
+        let v = f.value.trim();
+        if v.is_empty() || v == f.entity || v.chars().count() > 200 {
+            continue;
+        }
+        let key = (rank, f.valid_to.is_some_and(|t| t <= now), -f.valid_from, v);
+        match best.get(f.entity.as_str()) {
+            Some(b) if *b <= key => {}
+            _ => {
+                best.insert(&f.entity, key);
+                s.title = Some(v.to_string());
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Schema {

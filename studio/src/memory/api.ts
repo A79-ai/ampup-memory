@@ -16,7 +16,7 @@ export function call<T>(
   return transport()
     .call<T>(sel, area, body)
     .then((answer) => {
-      rememberNames(answer);
+      rememberNames(answer, JSON.stringify([sel.org, sel.team ?? "", sel.branch ?? "main"]));
       return answer;
     });
 }

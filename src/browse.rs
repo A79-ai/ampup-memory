@@ -452,6 +452,13 @@ async fn ls(
         }
         Some("entities") => {
             let mut facts = facts(store, session, who).await?;
+            // Named from every fact the caller may read, the narrowing aside: a name from another source is still
+            // theirs to read.
+            let shown = if path.len() == 2 {
+                crate::query::schema::display_names(&facts, crate::now_micros())
+            } else {
+                Default::default()
+            };
             if !narrow.is_empty() {
                 facts = narrow.keep(store, session, who, facts).await?;
             }
@@ -476,8 +483,15 @@ async fn ls(
                         .iter()
                         .filter(|((et, _), _)| et == t)
                         .map(|((_, k), fs)| {
-                            json!({"name": k, "kind": "entity", "path": ["entities", t, k],
-                                   "entity": fs[0].entity, "count": fs.len()})
+                            let mut c = json!({"name": k, "kind": "entity", "path": ["entities", t, k],
+                                   "entity": fs[0].entity, "count": fs.len()});
+                            if let Some(s) = shown.get(&fs[0].entity) {
+                                if let Some(title) = &s.title {
+                                    c["title"] = json!(title);
+                                }
+                                c["since"] = json!(s.since);
+                            }
+                            c
                         })
                         .collect();
                     // Narrowed, a type with nothing from that source or person is an empty list, not a
