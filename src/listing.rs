@@ -374,7 +374,9 @@ pub async fn advice(
     };
     if space != "team" {
         let mine = crate::advice::Space::mine(who.user());
-        for l in crate::advice::listed(session, store, who, &mine).await? {
+        let listed = crate::advice::listed(session, store, who, &mine).await?;
+        crate::phases::mark("advice mine");
+        for l in listed {
             // A person's own: served to them at once, and nobody else's tally is theirs to see.
             if min_helped == 0 && min_served == 0 {
                 add("mine", l, None, true);
@@ -385,7 +387,11 @@ pub async fn advice(
         let scope = session.scope();
         let bar = crate::sessions::evidence_bar(store, scope).await?;
         let tallies = crate::sessions::evidence(store, scope).await?;
-        for l in crate::advice::listed(session, store, who, &crate::advice::Space::team()).await? {
+        crate::phases::mark("advice evidence");
+        let listed =
+            crate::advice::listed(session, store, who, &crate::advice::Space::team()).await?;
+        crate::phases::mark("advice team");
+        for l in listed {
             let tally = tallies.get(&l.key).cloned().unwrap_or_default();
             // Everyone reads what the team serves, and it serves every note: ratifying is reported only.
             let past = crate::advice::team_ratified(

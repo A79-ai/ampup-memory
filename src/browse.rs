@@ -289,11 +289,14 @@ async fn ls(
         None => {
             let (eps, facts) =
                 tokio::try_join!(episodes(store, session, who), facts(store, session, who))?;
+            crate::phases::mark("ls episodes+facts");
             let notes = notes(store, session, who, &eps).await?;
+            crate::phases::mark("ls notes");
             let entities = by_entity(&facts).len();
             let skills = skill_keys(session, who).len();
             let (notes, sessions) = (notes.len(), filed(&eps, who).len());
             let advice = advice(store, session, who).await?.len();
+            crate::phases::mark("ls advice");
             let mut children = vec![
                 json!({"name": "advice", "kind": "folder", "path": ["advice"], "count": advice}),
                 json!({"name": "entities", "kind": "folder", "path": ["entities"], "count": entities}),

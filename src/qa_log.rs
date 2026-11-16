@@ -697,64 +697,52 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
 
 /// The log on main, newest answer first, each answer as its newest row; only `goal`'s with one.
 ///
-/// Decoding the log is most of what an activity, lessons or advice read costs, and a page asks for it several
-/// times at once, so the decoded log is kept per scope for as long as both its inputs are the very same
-/// snapshots (the log's rows and main's visibility, compared by pointer): any write to the log, and any
-/// retraction, erasure or forget, gives a new snapshot and so a fresh decode. Never by time.
+/// Decoding the log's rows is most of what an activity, lessons or advice read costs, and a page asks for it
+/// several times at once, so the decoded rows are kept per scope for as long as the log's rows are the very same
+/// snapshot (compared by pointer): any write to the log gives a new snapshot and a fresh decode. What may be read
+/// (committed, not retracted, not erased or forgotten) is applied to them on every call, from main's visibility
+/// as it is now. Never cached by time.
 pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Vec<Logged>> {
     let vis = store.visibility(scope, MAIN).await?;
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
-    let all = decoded(scope, vis, rows)?;
-    Ok(match goal {
-        None => all.as_ref().clone(),
-        Some(g) => all
-            .iter()
-            .filter(|l| l.goal.as_deref() == Some(g))
-            .cloned()
-            .collect(),
-    })
+    let decoded = decoded(scope, rows);
+    Ok(newest(&vis, &decoded, goal))
 }
 
-type Decoded = (
-    Arc<Vis>,
-    Arc<Vec<arrow_array::RecordBatch>>,
-    Arc<Vec<Logged>>,
-);
+/// One row of the log as written, decoded.
+struct Row {
+    commit: String,
+    /// A session's final end (an agent's, discarded, empty), which outranks a later row that isn't one.
+    final_end: bool,
+    /// The session's PRs this row holds, when it holds any.
+    prs: Option<Vec<crate::session_prs::Pr>>,
+    /// A reviewer's grade this row records: (reward, reason).
+    review: Option<(f64, String)>,
+    logged: Logged,
+}
 
-/// The decoded log per scope, with the two snapshots it was decoded from (held, so a pointer is never reused).
+/// The decoded rows per scope, with the snapshot they were decoded from (held, so a pointer is never reused).
+type Decoded = (Arc<Vec<arrow_array::RecordBatch>>, Arc<Vec<Row>>);
 static DECODED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Decoded>>> =
     std::sync::LazyLock::new(Default::default);
 
-fn decoded(
-    scope: &Scope,
-    vis: Arc<Vis>,
-    rows: Arc<Vec<arrow_array::RecordBatch>>,
-) -> Result<Arc<Vec<Logged>>> {
+fn decoded(scope: &Scope, rows: Arc<Vec<arrow_array::RecordBatch>>) -> Arc<Vec<Row>> {
     let key = scope.to_string();
-    if let Some((v, r, l)) = DECODED.lock().unwrap().get(&key)
-        && Arc::ptr_eq(v, &vis)
+    if let Some((r, d)) = DECODED.lock().unwrap().get(&key)
         && Arc::ptr_eq(r, &rows)
     {
-        return Ok(l.clone());
+        crate::phases::mark("qa_log cached");
+        return d.clone();
     }
-    let all = Arc::new(decode(&vis, &rows)?);
-    DECODED
-        .lock()
-        .unwrap()
-        .insert(key, (vis, rows, all.clone()));
-    Ok(all)
+    let d = Arc::new(decode(&rows));
+    crate::phases::mark("qa_log decoded");
+    DECODED.lock().unwrap().insert(key, (rows, d.clone()));
+    d
 }
 
-fn decode(vis: &Vis, rows: &[arrow_array::RecordBatch]) -> Result<Vec<Logged>> {
-    // Each answer's newest row, except that a session its agent ended is final: no row without that end (a
-    // conversation kept, or the sweep's idle end, from a read taken before the end landed) supersedes it.
-    let mut newest: BTreeMap<String, ((bool, i64), Logged)> = BTreeMap::new();
-    // A session's PRs as every row of it holds them (`crate::session_prs::merge`): they only grow, and a row written
-    // from a read taken before another pod's row landed would otherwise drop what that row added.
-    let mut prs_of: BTreeMap<String, Vec<crate::session_prs::Pr>> = BTreeMap::new();
-    // Each entry's newest review ([`review`]): (when, reward, reason). It stands over any row that isn't one, so a
-    // row written from a read taken before the review landed doesn't undo it.
-    let mut review_of: BTreeMap<String, (i64, f64, String)> = BTreeMap::new();
+/// Every row of the log, in the order written.
+fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
+    let mut out = vec![];
     for b in rows.iter() {
         let s = |c: &str| strings(b, c);
         let o = |c: &str| optional_strings(b, c);
@@ -786,111 +774,128 @@ fn decode(vis: &Vis, rows: &[arrow_array::RecordBatch]) -> Result<Vec<Logged>> {
             vec![None; n]
         };
         for i in 0..n {
-            // An answer citing an episode retracted or erased since is gone with it, even one logged while
-            // the erasure ran (its rows are swept by the next erasure in the scope), as is one citing a
-            // retracted fact.
-            if !vis.committed.contains(&commit[i])
-                || split_list(&episodes[i]).iter().any(|e| vis.is_gone(e))
-                || split_list(&cited[i])
-                    .iter()
-                    .any(|f| vis.retracted_facts.contains(f))
-            {
-                continue;
-            }
-            if let Some(p) = prs[i]
-                .as_deref()
-                .and_then(|v| serde_json::from_str::<Vec<crate::session_prs::Pr>>(v).ok())
-                .filter(|p| !p.is_empty())
-            {
-                crate::session_prs::merge(prs_of.entry(id[i].clone()).or_default(), p);
-            }
             let at = at[i].unwrap_or_default();
-            if let (Some(r), Some(why)) = (reward[i], reward_reason[i].as_deref())
-                && why.starts_with(REVIEWED)
-                && review_of.get(&id[i]).is_none_or(|(t, _, _)| *t < at)
-            {
-                review_of.insert(id[i].clone(), (at, r, why.to_string()));
-            }
-            // A session's final end (an agent's, discarded, empty) outranks a later row that isn't one.
-            let rank = (
-                kind[i].as_deref() == Some("session")
+            out.push(Row {
+                commit: commit[i].clone(),
+                final_end: kind[i].as_deref() == Some("session")
                     && ended[i].is_some()
                     && matches!(
                         ended_by[i].as_deref(),
                         Some("agent" | "discarded" | "empty")
                     ),
-                at,
-            );
-            if newest.get(&id[i]).is_some_and(|(r, _)| *r >= rank) {
-                continue;
-            }
-            newest.insert(
-                id[i].clone(),
-                (
-                    rank,
-                    Logged {
-                        answer_id: id[i].clone(),
-                        asker: asker[i].clone(),
-                        goal: g[i].clone(),
-                        question: question[i].clone(),
-                        answer: answer[i].clone(),
-                        rating: rating[i].clone(),
-                        cited: split_list(&cited[i]),
-                        episodes: split_list(&episodes[i]),
-                        asked_at: asked[i].unwrap_or_default(),
-                        kind: kind[i].clone(),
-                        reward: reward[i],
-                        reward_reason: reward_reason[i].clone(),
-                        updated_at: at,
-                        session: (kind[i].as_deref() == Some("session")).then(|| SessionPart {
-                            harness: harness[i].clone(),
-                            arm: arm[i].clone().unwrap_or_else(|| "advice".into()),
-                            served: served[i].as_deref().map(split_list).unwrap_or_default(),
-                            withheld: withheld[i].as_deref().map(split_list).unwrap_or_default(),
-                            conversation: conversation[i].clone(),
-                            ended_at: ended[i],
-                            verdicts: verdicts[i].clone(),
-                            acl: acl[i].as_deref().map(split_list).unwrap_or_default(),
-                            ended_by: ended_by[i].clone(),
-                            fires: fires[i]
-                                .as_deref()
-                                .and_then(|f| serde_json::from_str(f).ok())
-                                .unwrap_or_default(),
-                            branch: branch[i].clone(),
-                            served_versions: served_versions[i]
-                                .as_deref()
-                                .and_then(|v| serde_json::from_str(v).ok())
-                                .unwrap_or_default(),
-                            lookups: lookups[i]
-                                .as_deref()
-                                .and_then(|v| serde_json::from_str(v).ok())
-                                .unwrap_or_default(),
-                            prs: prs[i]
-                                .as_deref()
-                                .and_then(|v| serde_json::from_str(v).ok())
-                                .unwrap_or_default(),
-                            thread: thread[i].clone(),
-                        }),
-                    },
-                ),
-            );
+                prs: prs[i]
+                    .as_deref()
+                    .and_then(|v| serde_json::from_str::<Vec<crate::session_prs::Pr>>(v).ok())
+                    .filter(|p| !p.is_empty()),
+                review: match (reward[i], reward_reason[i].as_deref()) {
+                    (Some(r), Some(why)) if why.starts_with(REVIEWED) => Some((r, why.to_string())),
+                    _ => None,
+                },
+                logged: Logged {
+                    answer_id: id[i].clone(),
+                    asker: asker[i].clone(),
+                    goal: g[i].clone(),
+                    question: question[i].clone(),
+                    answer: answer[i].clone(),
+                    rating: rating[i].clone(),
+                    cited: split_list(&cited[i]),
+                    episodes: split_list(&episodes[i]),
+                    asked_at: asked[i].unwrap_or_default(),
+                    kind: kind[i].clone(),
+                    reward: reward[i],
+                    reward_reason: reward_reason[i].clone(),
+                    updated_at: at,
+                    session: (kind[i].as_deref() == Some("session")).then(|| SessionPart {
+                        harness: harness[i].clone(),
+                        arm: arm[i].clone().unwrap_or_else(|| "advice".into()),
+                        served: served[i].as_deref().map(split_list).unwrap_or_default(),
+                        withheld: withheld[i].as_deref().map(split_list).unwrap_or_default(),
+                        conversation: conversation[i].clone(),
+                        ended_at: ended[i],
+                        verdicts: verdicts[i].clone(),
+                        acl: acl[i].as_deref().map(split_list).unwrap_or_default(),
+                        ended_by: ended_by[i].clone(),
+                        fires: fires[i]
+                            .as_deref()
+                            .and_then(|f| serde_json::from_str(f).ok())
+                            .unwrap_or_default(),
+                        branch: branch[i].clone(),
+                        served_versions: served_versions[i]
+                            .as_deref()
+                            .and_then(|v| serde_json::from_str(v).ok())
+                            .unwrap_or_default(),
+                        lookups: lookups[i]
+                            .as_deref()
+                            .and_then(|v| serde_json::from_str(v).ok())
+                            .unwrap_or_default(),
+                        prs: prs[i]
+                            .as_deref()
+                            .and_then(|v| serde_json::from_str(v).ok())
+                            .unwrap_or_default(),
+                        thread: thread[i].clone(),
+                    }),
+                },
+            });
         }
+    }
+    out
+}
+
+/// The answers `vis` lets be read, each as its newest row; only `goal`'s with one; newest first.
+fn newest(vis: &Vis, rows: &[Row], goal: Option<&str>) -> Vec<Logged> {
+    // Each answer's newest row, except that a session its agent ended is final: no row without that end (a
+    // conversation kept, or the sweep's idle end, from a read taken before the end landed) supersedes it.
+    let mut newest: BTreeMap<&str, ((bool, i64), usize)> = BTreeMap::new();
+    // A session's PRs as every row of it holds them (`crate::session_prs::merge`): they only grow, and a row written
+    // from a read taken before another pod's row landed would otherwise drop what that row added.
+    let mut prs_of: BTreeMap<&str, Vec<crate::session_prs::Pr>> = BTreeMap::new();
+    // Each entry's newest review ([`review`]): (when, reward, reason). It stands over any row that isn't one, so a
+    // row written from a read taken before the review landed doesn't undo it.
+    let mut review_of: BTreeMap<&str, (i64, f64, &str)> = BTreeMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        let l = &r.logged;
+        // An answer citing an episode retracted or erased since is gone with it, even one logged while the
+        // erasure ran (its rows are swept by the next erasure in the scope), as is one citing a retracted fact.
+        if !vis.committed.contains(&r.commit)
+            || l.episodes.iter().any(|e| vis.is_gone(e))
+            || l.cited.iter().any(|f| vis.retracted_facts.contains(f))
+        {
+            continue;
+        }
+        let id = l.answer_id.as_str();
+        if let Some(p) = &r.prs {
+            crate::session_prs::merge(prs_of.entry(id).or_default(), p.clone());
+        }
+        let at = l.updated_at;
+        if let Some((rw, why)) = &r.review
+            && review_of.get(id).is_none_or(|(t, _, _)| *t < at)
+        {
+            review_of.insert(id, (at, *rw, why));
+        }
+        let rank = (r.final_end, at);
+        if newest.get(id).is_some_and(|(k, _)| *k >= rank) {
+            continue;
+        }
+        newest.insert(id, (rank, i));
     }
     let mut out: Vec<Logged> = newest
         .into_values()
-        .map(|(_, mut l)| {
-            if let (Some(s), Some(p)) = (l.session.as_mut(), prs_of.remove(&l.answer_id)) {
+        .map(|(_, i)| &rows[i].logged)
+        .filter(|l| goal.is_none_or(|g| l.goal.as_deref() == Some(g)))
+        .map(|l| {
+            let mut l = l.clone();
+            if let (Some(s), Some(p)) = (l.session.as_mut(), prs_of.remove(l.answer_id.as_str())) {
                 crate::session_prs::merge(&mut s.prs, p);
             }
-            if let Some((_, r, why)) = review_of.remove(&l.answer_id) {
+            if let Some((_, r, why)) = review_of.remove(l.answer_id.as_str()) {
                 l.reward = Some(r);
-                l.reward_reason = Some(why);
+                l.reward_reason = Some(why.to_string());
             }
             l
         })
         .collect();
     out.sort_by_key(|l| std::cmp::Reverse(l.asked_at));
-    Ok(out)
+    out
 }
 
 /// The QA log's reads and writes on a [`Store`] (an inherent impl until the store moved to memstore-core).
