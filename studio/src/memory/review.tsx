@@ -17,6 +17,7 @@ import {
   type Change,
   type Conflict,
   type ConflictCheck,
+  type ConflictPage,
   type ConflictSide,
   type EvidenceRef,
   type Owner,
@@ -141,7 +142,8 @@ function Inbox({
 }) {
   const key = JSON.stringify([sel.org, sel.team]);
   const ps = useRead(() => review.proposals(sel), [key]);
-  const cs = useRead(() => review.conflicts(sel), [key]);
+  // Only the count: the tab reads its own pages.
+  const cs = useRead(() => review.conflicts(sel, { limit: 1 }), [key]);
   const [view, setView] = useChoice("tab", ["proposals", "conflicts"] as const, "proposals");
   const [filter, setFilter] = useChoice(
     "filter",
@@ -186,7 +188,7 @@ function Inbox({
         onClick={() => setView("conflicts")}
       >
         Conflicts
-        {cs.data && cs.data.length > 0 && <span className="rv-n">{cs.data.length}</span>}
+        {cs.data && cs.data.total > 0 && <span className="rv-n">{cs.data.total}</span>}
       </button>
     </div>
   );
@@ -207,7 +209,7 @@ function Inbox({
           stays as history.
         </p>
         {views}
-        <Conflicts sel={sel} me={me} admin={admin} all={cs} onFocus={onFocus} />
+        <Conflicts sel={sel} me={me} admin={admin} count={cs} onFocus={onFocus} />
       </section>
     );
   if (ps.error && !ps.data) {
@@ -400,32 +402,57 @@ const clock = (us: number) =>
 
 type Read<T> = ReturnType<typeof useRead<T>>;
 
+/** How many conflicts one page shows. */
+const CONFLICT_PAGE = 50;
+
 function Conflicts({
   sel,
   me,
   admin,
-  all,
+  count,
   onFocus,
 }: {
   sel: Selection;
   me?: string;
   admin: boolean;
-  /** Every conflict the reader may see, read by the inbox for its count. */
-  all: Read<Conflict[]>;
+  /** How many conflicts the reader may see in all, read by the inbox for its tab. */
+  count: Read<ConflictPage>;
   onFocus: (f: Focus) => void;
 }) {
   const key = JSON.stringify([sel.org, sel.team]);
-  const [mine, setMine] = useFlag("mine");
   // "Mine" asks memstore for the conflicts on what the reader owns.
-  const own = useRead(
-    () => (mine ? review.conflicts(sel, { mine: true }) : Promise.resolve(null)),
+  const [mine, setMine] = useFlag("mine");
+  // The first page; "Show more" adds the next ones after it, and a reload starts again from the first.
+  const r = useRead(
+    () => review.conflicts(sel, { mine: mine || undefined, limit: CONFLICT_PAGE }),
     [key, mine],
   );
-  const r = mine ? own : all;
-  const list = mine ? own.data : all.data;
+  const [more, setMore] = useState<{
+    of?: ConflictPage;
+    pages: ConflictPage[];
+    busy: boolean;
+    error?: string;
+  }>({ pages: [], busy: false });
+  const pages = r.data ? [r.data, ...(more.of === r.data ? more.pages : [])] : [];
+  const last = pages[pages.length - 1];
+  const list = r.data ? pages.flatMap((p) => p.conflicts) : undefined;
+  const showMore = () => {
+    if (!r.data || !last?.next) return;
+    const of = r.data;
+    setMore((m) => ({ ...m, busy: true, error: undefined }));
+    review.conflicts(sel, { mine: mine || undefined, limit: CONFLICT_PAGE, after: last.next }).then(
+      (p) =>
+        setMore((m) => ({
+          of,
+          pages: [...(m.of === of ? m.pages : []), p],
+          busy: false,
+        })),
+      (e: unknown) => setMore((m) => ({ ...m, busy: false, error: errorOf(e) })),
+    );
+  };
   const reload = () => {
-    all.reload();
-    if (mine) own.reload();
+    count.reload();
+    r.reload();
   };
 
   if (r.error && !list) {
@@ -457,8 +484,8 @@ function Conflicts({
                 onClick={() => setMine(m)}
               >
                 {label}
-                {!m && all.data && all.data.length > 0 && (
-                  <span className="rv-n">{all.data.length}</span>
+                {!m && count.data && count.data.total > 0 && (
+                  <span className="rv-n">{count.data.total}</span>
                 )}
               </button>
             ))}
@@ -486,6 +513,18 @@ function Conflicts({
                 onFocus={onFocus}
               />
             ))}
+            {last?.next && (
+              <button className="btn rv-more" onClick={showMore} disabled={more.busy}>
+                {more.busy
+                  ? "Loading…"
+                  : `Show more (${list.length} of ${last.total.toLocaleString()})`}
+              </button>
+            )}
+            {more.error && more.of === r.data && (
+              <p className="error-text rv-small" role="alert">
+                {more.error}
+              </p>
+            )}
           </div>
         )}
       </div>

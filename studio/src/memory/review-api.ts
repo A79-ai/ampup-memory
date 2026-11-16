@@ -125,6 +125,13 @@ export interface Conflict {
   facts: [ConflictSide, ConflictSide];
 }
 
+/** `list_conflicts`: a page, how many there are in all, and where the next page starts (none: the last). */
+export interface ConflictPage {
+  conflicts: Conflict[];
+  total: number;
+  next: string | null;
+}
+
 /** `check_conflicts`: what it looked at and what it recorded. */
 export interface ConflictCheck {
   checked: number;
@@ -197,8 +204,22 @@ export const review = {
   addFact: (sel: Selection, f: NewFact) => op<AddedFact>(sel, { op: "add_fact", ...f }),
   /** An admin's check, now rather than on the next schedule. */
   checkConflicts: (sel: Selection) => op<ConflictCheck>(sel, { op: "check_conflicts" }),
-  conflicts: (sel: Selection, opts: { entity?: string; mine?: boolean } = {}) =>
-    op<{ conflicts: Conflict[] }>(sel, { op: "list_conflicts", ...opts }).then((r) => r.conflicts),
+  /** A page of conflicts (`limit`, at most 200), the next after `after` (the last page's `next`), with the total. */
+  conflicts: (
+    sel: Selection,
+    opts: { entity?: string; mine?: boolean; limit?: number; after?: string } = {},
+  ) =>
+    op<{ conflicts: Conflict[]; total?: number; next?: string | null }>(sel, {
+      op: "list_conflicts",
+      ...opts,
+    }).then(
+      // A server before pages answers every conflict, with no total.
+      (r): ConflictPage => ({
+        conflicts: r.conflicts,
+        total: r.total ?? r.conflicts.length,
+        next: r.next ?? null,
+      }),
+    ),
   /** Keep one of the two facts, or state the right value: exactly one of `keep` and `value`. */
   resolve: (sel: Selection, facts: [string, string], how: { keep: string } | { value: string }) =>
     op<Resolution>(sel, { op: "resolve_conflict", facts, ...how }),

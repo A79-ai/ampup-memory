@@ -1858,6 +1858,12 @@ impl Extractor {
     ) -> Result<Read> {
         let only_conflicts = acts == Acts::Conflicts;
         let conflicts = acts != Acts::All { conflicts: false };
+        // What a conflict may be about ([`crate::conflicts::one_value`]): read where the scope keeps conflicts.
+        let schema = match conflicts {
+            true => store.schema(scope, MAIN).await?,
+            false => None,
+        };
+        let schema = schema.as_deref();
         let mut out = Read {
             refused,
             ..Read::default()
@@ -1972,7 +1978,7 @@ impl Extractor {
                 }
                 k.retain(|k| k.valid_to.is_none() && !same_source(&sources, k));
                 if let Some(said) = k.iter().find(|k| squash(&k.value) == squash(&f.value)) {
-                    self.disputes_as(&mut out, session.as_ref(), ep, &f, said, &k);
+                    self.disputes_as(&mut out, schema, session.as_ref(), ep, &f, said, &k);
                     out.facts.push(f);
                 } else if k.is_empty() {
                     out.facts.push(f);
@@ -2166,7 +2172,7 @@ impl Extractor {
             match verdict {
                 Verdict::Same(said) if only_conflicts && echo(said) => out.echoes += 1,
                 Verdict::Same(said) if only_conflicts => {
-                    self.disputes_as(&mut out, session.as_ref(), ep, &f, said, &k);
+                    self.disputes_as(&mut out, schema, session.as_ref(), ep, &f, said, &k);
                     out.facts.push(f);
                 }
                 Verdict::Same(said) => {
@@ -2205,7 +2211,7 @@ impl Extractor {
                 }
                 // Both kept, and a record that they disagree: reads that serve one say what the other says.
                 Verdict::Disputes(old) => {
-                    self.dispute(&mut out, ep, old, &f);
+                    self.dispute(&mut out, schema, ep, old, &f);
                     out.facts.push(f);
                 }
                 Verdict::New => out.facts.push(f),
@@ -2241,9 +2247,20 @@ impl Extractor {
         }
     }
 
-    /// Records that `new`, from `ep`, is in conflict with the known fact `old`, unless the episode has already
-    /// recorded as many as it may or that pair.
-    fn dispute(&self, out: &mut Read, ep: &Episode, old: &Fact, new: &Fact) {
+    /// Records that `new`, from `ep`, is in conflict with the known fact `old`, unless their attribute holds more
+    /// than one value (`schema`, [`crate::conflicts::one_value`]: both are true, kept side by side), or the episode
+    /// has already recorded as many as it may or that pair.
+    fn dispute(
+        &self,
+        out: &mut Read,
+        schema: Option<&crate::query::schema::Schema>,
+        ep: &Episode,
+        old: &Fact,
+        new: &Fact,
+    ) {
+        if !crate::conflicts::one_value(schema, new) {
+            return;
+        }
         if out
             .disputed
             .iter()
@@ -2267,9 +2284,11 @@ impl Extractor {
     /// Where only conflicts are recorded: `new` says what the known fact `said` says, so it is in conflict with
     /// each fact `said` is recorded in conflict with that is still among `known` (open, of the same thing and
     /// attribute, from another source than the episode's).
+    #[allow(clippy::too_many_arguments)]
     fn disputes_as(
         &self,
         out: &mut Read,
+        schema: Option<&crate::query::schema::Schema>,
         session: Option<&crate::Session>,
         ep: &Episode,
         new: &Fact,
@@ -2283,7 +2302,7 @@ impl Extractor {
             if let Some(old) = known.iter().find(|k| k.fact_id == *other)
                 && squash(&old.value) != squash(&new.value)
             {
-                self.dispute(out, ep, old, new);
+                self.dispute(out, schema, ep, old, new);
             }
         }
     }

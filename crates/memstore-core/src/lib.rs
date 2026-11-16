@@ -1157,6 +1157,12 @@ impl Vis {
         self.conflicts.get(fact_id).map_or(&[], Vec::as_slice)
     }
 
+    /// Every fact recorded in conflict with another, whoever reads: what a list of conflicts reads, rather than
+    /// every fact of the scope.
+    pub fn conflicted(&self) -> impl Iterator<Item = &str> {
+        self.conflicts.keys().map(String::as_str)
+    }
+
     /// The documents under `prefix` this reader sees a version of at `at`, sorted.
     fn documents_under(&self, prefix: &str, who: &Principal, at: Option<i64>) -> Vec<String> {
         let mut keys: Vec<String> = self
