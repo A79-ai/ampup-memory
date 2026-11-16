@@ -3,12 +3,15 @@
 //!
 //! - `POST /learn {items, for?}` writes each item as an episode through the path `/remember` takes
 //!   ([`super::commit_remembered`]: the caller's own memory by default, `for: "team"` everyone's who reads it; signed
-//!   with who wrote it; personal identifiers redacted where the scope asks). Each is filed as a starter document
-//!   (`starter/added/...`), so extraction reads it wherever it reads anything ([`crate::extract::STARTER`]), even
-//!   where it reads nothing else no goal names. The same text added again is the same episode, not a new one.
+//!   with who wrote it; personal identifiers redacted where the scope asks). A pasted text or a file is filed under
+//!   [`crate::origin::LEARNED`], so it reads as the person's own statement, as a fact they add in Studio does, not as
+//!   an agent's note; an Ask answer kept stays a note (its words are the model's). Each is filed as a starter
+//!   document (`starter/added/...`), so extraction reads it wherever it reads anything ([`crate::extract::STARTER`]),
+//!   even where it reads nothing else no goal names. The same text added again is the same episode, not a new one.
 //!   Answers each item's episode id (`added`), and each item refused with why (`refused`), then wakes extraction.
 //! - `POST /learn/status {episode_ids}` answers what extraction made of them so far: a receipt, per episode,
-//!   whether it has been read (`pending`, `read`, `failed`, `not_read`), the facts it gave that the caller may
+//!   whether it has been read (`pending`, `read`, `failed`, `not_read`: nothing here reads it, as
+//!   [`crate::extract::reads`] decides, the scope's schema included), the facts it gave that the caller may
 //!   read, their entities (and whether memory knew them before), and the facts it stated again that memory already
 //!   held (where reconcile recorded the restatement: a source independent of the fact's own).
 //!
@@ -25,7 +28,7 @@ use sha2::Digest;
 
 use super::{State, ToolError};
 use crate::search::{Col, Filter};
-use crate::{Principal, Scope, Session, Store};
+use crate::{Episode, Principal, Scope, Session, Store};
 
 /// Most items one request adds.
 const MAX_ITEMS: usize = 20;
@@ -86,6 +89,8 @@ pub(super) async fn add(
     };
     let author = hex(&sha2::Sha256::digest(who.user().as_bytes())[..4]);
     let (mut added, mut refused) = (vec![], vec![]);
+    // Each kept, as extraction will see it, to say whether anything reads it.
+    let mut kept: Vec<Episode> = vec![];
     let mut readers = String::new();
     let mut fresh = false;
     for raw in items {
@@ -101,11 +106,19 @@ pub(super) async fn add(
         let before = store.document(scope, who, &key, None).await?;
         let mut call = json!({"source": source, "body": item.text, "document": key, "for": whose});
         call = super::remember_for(state, who, &call)?;
-        match super::commit_remembered(state, store, scope, who, &call).await {
+        let commit = match item.kind {
+            "answer" => super::commit_remembered(state, store, scope, who, &call).await,
+            _ => super::commit_learned(state, store, scope, who, &call).await,
+        };
+        match commit {
             Ok((id, r)) => {
                 let new = before.as_ref().is_none_or(|(b, _, _)| *b != id);
                 fresh |= new;
                 readers = r;
+                let mut ep = Episode::new(&super::provenance(who, &source), b"", &[]);
+                ep.episode_id = id.clone();
+                ep.document = Some(key.clone());
+                kept.push(ep);
                 added.push(
                     json!({"name": item.name, "kind": item.kind, "episode_id": id,
                                   "source": source, "bytes": item.text.len(), "new": new}),
@@ -121,12 +134,17 @@ pub(super) async fn add(
     if fresh {
         WAKE.notify_one();
     }
+    let reading = to_read(store, scope, &kept).await?;
+    for a in &mut added {
+        a["read"] = json!(reading.contains(a["episode_id"].as_str().unwrap_or_default()));
+    }
+    let (mode, _) = extraction(store, scope, !reading.is_empty()).await;
     Ok(json!({
         "added": added,
         "refused": refused,
         "scope": scope.to_string(),
         "readers": readers,
-        "extraction": extraction(store, scope).await,
+        "extraction": mode,
     }))
 }
 
@@ -160,7 +178,6 @@ pub(super) async fn status(
         .filter(|id| vis.can_see_episode(id, who))
         .cloned()
         .collect();
-    let mode = extraction(store, &scope).await;
     let set: HashSet<String> = seen.iter().cloned().collect();
     let reads = match set.is_empty() {
         true => Default::default(),
@@ -222,6 +239,61 @@ pub(super) async fn status(
     };
     let refusals = crate::extract::refusals(&scope);
     let fact = |f: &crate::Fact| json!({"fact_id": f.fact_id, "entity": f.entity, "predicate": f.predicate, "value": f.value});
+    // Where each stands with extraction, as its reads say: read (or citing facts already), given up on, or neither.
+    let stands: BTreeMap<&str, &str> = seen
+        .iter()
+        .map(|id| {
+            let rows = reads.get(id).map(Vec::as_slice).unwrap_or_default();
+            let read = rows
+                .iter()
+                .any(|(by, n)| *n != crate::FAILED_TRY && !by.starts_with("compile:"));
+            let failed = rows
+                .iter()
+                .filter(|(by, n)| *n == crate::FAILED_TRY && !by.starts_with("compile:"))
+                .count();
+            let cited = facts
+                .iter()
+                .any(|f| f.source_episodes.iter().any(|e| e == id));
+            let state = if read || cited {
+                "read"
+            } else if failed >= crate::EXTRACT_TRIES {
+                "failed"
+            } else {
+                "unread"
+            };
+            (id.as_str(), state)
+        })
+        .collect();
+    // Those not read yet that extraction will read (pending), as it picks them; the rest it never will (not_read).
+    let unread: Vec<String> = stands
+        .iter()
+        .filter(|(_, s)| **s == "unread")
+        .map(|(id, _)| id.to_string())
+        .collect();
+    let reading = match unread.is_empty() {
+        true => HashSet::new(),
+        false => {
+            let eps: Vec<Episode> = session
+                .episode_sources(store, who, &unread)
+                .await?
+                .into_iter()
+                .map(|(id, (source, at))| {
+                    let mut e = Episode::new(&source, b"", &[]);
+                    e.document = vis.document_of(&id).map(String::from);
+                    e.episode_id = id;
+                    e.occurred_at = at;
+                    e
+                })
+                .collect();
+            to_read(store, &scope, &eps).await?
+        }
+    };
+    let (mode, why) = extraction(
+        store,
+        &scope,
+        !reading.is_empty() || stands.values().any(|s| *s == "read"),
+    )
+    .await;
     let mut pending = false;
     let items: Vec<Value> = ids
         .iter()
@@ -233,23 +305,13 @@ pub(super) async fn status(
                 .iter()
                 .filter(|f| f.source_episodes.iter().any(|e| e == id))
                 .collect();
-            let rows = reads.get(id).map(Vec::as_slice).unwrap_or_default();
-            let read = rows
-                .iter()
-                .any(|(by, n)| *n != crate::FAILED_TRY && !by.starts_with("compile:"));
-            let failed = rows
-                .iter()
-                .filter(|(by, n)| *n == crate::FAILED_TRY && !by.starts_with("compile:"))
-                .count();
-            let state = if read || !theirs.is_empty() {
-                "read"
-            } else if failed >= crate::EXTRACT_TRIES {
-                "failed"
-            } else if mode != "on" {
-                "not_read"
-            } else {
-                pending = true;
-                "pending"
+            let state = match stands[id.as_str()] {
+                "unread" if reading.contains(id) => {
+                    pending = true;
+                    "pending"
+                }
+                "unread" => "not_read",
+                s => s,
             };
             let mut about: BTreeMap<&str, usize> = BTreeMap::new();
             for f in &theirs {
@@ -279,10 +341,7 @@ pub(super) async fn status(
             if state == "failed" {
                 v["reason"] = json!("extraction gave up on it after repeated failures");
             } else if state == "not_read" {
-                v["reason"] = json!(match mode {
-                    "off" => "extraction is turned off for this memory",
-                    _ => "this server has no extraction model",
-                });
+                v["reason"] = json!(why);
             }
             v
         })
@@ -290,15 +349,28 @@ pub(super) async fn status(
     Ok(json!({"done": !pending, "extraction": mode, "items": items}))
 }
 
-/// Whether what is added here is read for facts: `on`, `off` (the scope's admins turned extraction off), or `none`
-/// (no extraction model on this server).
-async fn extraction(store: &Store, scope: &Scope) -> &'static str {
+/// Of `eps` (as extraction sees them: source, document, when), those extraction will read for facts
+/// ([`crate::extract::reads`]); none where this server has no extraction model.
+async fn to_read(store: &Store, scope: &Scope, eps: &[Episode]) -> Result<HashSet<String>> {
+    match *EXTRACTS {
+        true => crate::extract::reads(store, scope, eps).await,
+        false => Ok(HashSet::new()),
+    }
+}
+
+/// Whether what is added here is read for facts, and why not where it isn't: `on` where any of it is read or will be
+/// (`reads`), else `none` (no extraction model on this server), `off` (the scope's admins turned extraction off and
+/// its schema reads none of it), or `on` with nothing here reading these.
+async fn extraction(store: &Store, scope: &Scope, reads: bool) -> (&'static str, &'static str) {
+    if reads {
+        return ("on", "");
+    }
     if !*EXTRACTS {
-        return "none";
+        return ("none", "this server has no extraction model");
     }
     match crate::people::directory::Directory::load(store).await {
-        Ok(d) if !d.extracts_starter(scope) => "off",
-        _ => "on",
+        Ok(d) if !d.extracts_starter(scope) => ("off", "extraction is turned off for this memory"),
+        _ => ("on", "nothing here reads it for facts"),
     }
 }
 
@@ -397,7 +469,7 @@ fn item_name(v: &Value) -> String {
 
 /// Where an item is filed: its source (what the Explorer lists it under, below who wrote it) and its document key.
 /// A file is a document by its name, so adding a changed one again is its next version; pasted text and an answer
-/// are one each by their text.
+/// are one each by their text. A file and pasted text are filed under [`crate::origin::LEARNED`], the person's own.
 fn filed(item: &Item, author: &str) -> (String, String) {
     // `:` separates a source's parts and `/` a document key's.
     let part = |s: &str| -> String {
@@ -421,9 +493,10 @@ fn filed(item: &Item, author: &str) -> (String, String) {
             .collect()
     };
     let digest = hex(&sha2::Sha256::digest(item.text.as_bytes())[..6]);
+    let learned = crate::origin::LEARNED;
     match item.kind {
         "file" => (
-            format!("upload:{}", part(&item.name)),
+            format!("{learned}:upload:{}", part(&item.name)),
             format!("{DOCUMENTS}{author}/file/{}", part(&item.name)),
         ),
         kind => {
@@ -442,9 +515,14 @@ fn filed(item: &Item, author: &str) -> (String, String) {
             };
             let label = part(&label.to_lowercase());
             let family = if kind == "answer" { "ask" } else { "paste" };
+            // What a person pasted is theirs (`crate::origin::LEARNED`); an answer kept is the model's words.
+            let filed = match kind {
+                "answer" => String::new(),
+                _ => format!("{learned}:"),
+            };
             (
                 format!(
-                    "{family}:{}",
+                    "{filed}{family}:{}",
                     if label.is_empty() {
                         digest.clone()
                     } else {

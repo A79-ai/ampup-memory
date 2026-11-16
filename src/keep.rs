@@ -1183,8 +1183,8 @@ pub async fn own_matching(
         );
         for i in 0..ids.len() {
             // Their profile (`crate::profile`) and their notes dream's records (`crate::notes_dream`) aren't notes
-            // of theirs to forget: they are drawn from them (`memstore:`). A fact they added themselves
-            // (`crate::origin::ADDED`) is what they said, so it is theirs to forget.
+            // of theirs to forget: they are drawn from them (`memstore:`). A fact they added themselves, or text
+            // they pasted or uploaded in Studio (`crate::origin::added`), is what they said, so it is theirs to forget.
             let theirs = sources[i].strip_prefix(&own).is_some_and(|s| {
                 !s.starts_with("run:") && (!s.starts_with("memstore:") || crate::origin::added(s))
             });

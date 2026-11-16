@@ -1537,6 +1537,37 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     );
     let body = as_alice("forget_memory", json!({"matching": "xqalicesaid"})).await;
     assert!(!body.contains(&said), "what she forgot is listed: {body}");
+    // So is text she pastes into Studio's "Add to memory" (`/learn`): filed as hers, found for her and not for
+    // Carol, forgotten by its id, and read no more.
+    let (status, body) = post(
+        &format!("{s}/learn?org=acme"),
+        &alice,
+        &json!({"items": [{"kind": "paste", "text": "xqalicepasted the renewal is due in March"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "she pastes text: {body}");
+    let added: Value = serde_json::from_str(&body).unwrap();
+    let pasted = added["added"][0]["episode_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let body = as_alice("forget_memory", json!({"matching": "xqalicepasted"})).await;
+    assert!(
+        body.contains(&pasted),
+        "the text she pasted isn't hers to forget: {body}"
+    );
+    let body = tool("forget_memory", json!({"matching": "xqalicepasted"})).await;
+    assert!(
+        !body.contains(&pasted),
+        "Carol may forget what Alice pasted: {body}"
+    );
+    let body = as_alice("forget_memory", json!({"episode_id": pasted})).await;
+    assert!(body.contains(&format!("forgot episode {pasted}")), "{body}");
+    let body = episode(&alice, json!({"episode_id": pasted})).await;
+    assert!(
+        !body.contains("xqalicepasted"),
+        "what she forgot is read: {body}"
+    );
     let forgot = dir.path().join("export-forgot");
     let (ok, out, err) = memstore(
         &home,

@@ -4,7 +4,7 @@
 // read as the signed-in person: a fact, an episode, a link or a conflict they can't read isn't here, nor counted.
 import { useEffect, useMemo, useState } from "react";
 import { ApiError } from "./api";
-import { day, entityName, humanize, personName, sourceKind, sourceTitle, when } from "./format";
+import { addedBy, day, entityName, humanize, personName, sourceKind, sourceTitle, when } from "./format";
 import { fitView, seed, step, type Sim } from "./graphLayout";
 import type { GraphEdge, GraphNode } from "./graphTypes";
 import { EntityLink } from "./layouts";
@@ -98,10 +98,11 @@ function factAudience(
   return closed.length ? { label: closed.join(" and "), open: false } : each[0]!;
 }
 
-/** A source as a title; a person's own note, or a fact an admin stated, by who wrote it. */
+/** A source as a title; a person's own note, or a fact an admin stated, by who wrote it; what a person added in
+ * Studio as they added it. */
 function titleOf(source: string): string {
   const note = "mcp:remember_memory:";
-  if (!source.startsWith(note)) return sourceTitle(source);
+  if (!source.startsWith(note) || addedBy(source)) return sourceTitle(source);
   const rest = source.slice(note.length);
   const author = rest.split(":")[0] || "someone";
   return rest.slice(author.length + 1).startsWith("fact:")

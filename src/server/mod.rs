@@ -14975,6 +14975,12 @@ fn remembered_by(source: &str) -> Option<&str> {
 
 /// `remember_memory`'s source and body, checked.
 fn remember_args(args: &Value) -> Result<(&str, &str)> {
+    remember_args_as(args, false)
+}
+
+/// [`remember_args`], where `learned` (what a person added in Studio, which `/learn` files) lets the source be the
+/// one the server files that under ([`crate::origin::LEARNED`]): no caller's note may take it.
+fn remember_args_as(args: &Value, learned: bool) -> Result<(&str, &str)> {
     let source = args["source"].as_str().unwrap_or_default().trim();
     let body = args["body"].as_str().unwrap_or_default();
     if source.is_empty() || body.trim().is_empty() {
@@ -14985,6 +14991,7 @@ fn remember_args(args: &Value) -> Result<(&str, &str)> {
     if source
         .get(..9)
         .is_some_and(|s| s.eq_ignore_ascii_case("memstore:"))
+        && !(learned && crate::origin::learned(source))
     {
         return Err(ToolError(format!(
             "source {source:?}: sources under memstore: are AmpUp Memory's own"
@@ -15086,7 +15093,30 @@ async fn commit_remembered(
     who: &Principal,
     args: &Value,
 ) -> Result<(String, String)> {
-    let (source, body) = remember_args(args)?;
+    commit_note(state, store, scope, who, args, false).await
+}
+
+/// [`commit_remembered`] of what a person added in Studio (`/learn`), filed under [`crate::origin::LEARNED`] so it
+/// reads as their own statement, not an agent's note.
+async fn commit_learned(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<(String, String)> {
+    commit_note(state, store, scope, who, args, true).await
+}
+
+async fn commit_note(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+    learned: bool,
+) -> Result<(String, String)> {
+    let (source, body) = remember_args_as(args, learned)?;
     let (body, _) = redacted_for(store, scope, body).await?;
     let body = body.as_str();
     // What the share pass writes is filed under its own author: no caller writes as it.

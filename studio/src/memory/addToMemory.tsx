@@ -30,6 +30,8 @@ type Added = {
     source: string;
     bytes: number;
     new: boolean;
+    /** Whether extraction reads it for facts (here, or the schema's contract). */
+    read?: boolean;
   }[];
   refused: { name: string; reason: string }[];
   scope: string;
@@ -105,7 +107,7 @@ export function useReceipt(sel: Selection, added: Added | null) {
         name: a.name,
         episodeId: a.episode_id,
         new: a.new,
-        status: s ? s.status : added.extraction === "on" ? "pending" : "not_read",
+        status: s ? s.status : (a.read ?? added.extraction === "on") ? "pending" : "not_read",
         reason:
           stalled && pendingStill
             ? "still waiting to be read: its receipt fills in once it is"
@@ -131,7 +133,11 @@ export function useReceipt(sel: Selection, added: Added | null) {
   const shown = stalled
     ? items.map((i) => (i.status === "pending" ? { ...i, status: "not_read" as const } : i))
     : items;
-  return { items: shown, extraction: status?.extraction ?? added.extraction };
+  return {
+    items: shown,
+    extraction: status?.extraction ?? added.extraction,
+    stalled: stalled && items.some((i) => i.status === "pending"),
+  };
 }
 
 /** A file as `/learn` takes it (its bytes in base64), or why it isn't sent at all. */
@@ -331,6 +337,7 @@ export function AddToMemory({ sel, onOpen, onAdded, title = "Add to memory" }: A
         <Receipt
           items={receipt.items}
           extraction={receipt.extraction}
+          stalled={receipt.stalled}
           onOpen={onOpen}
           onDismiss={() => setAdded(null)}
         />
@@ -358,7 +365,13 @@ export function RememberThis({
   if (added && receipt)
     return (
       <div className="learn-inline">
-        <Receipt title="Remembered" items={receipt.items} extraction={receipt.extraction} compact />
+        <Receipt
+          title="Remembered"
+          items={receipt.items}
+          extraction={receipt.extraction}
+          stalled={receipt.stalled}
+          compact
+        />
       </div>
     );
   return (

@@ -46,8 +46,11 @@ export type ReceiptProps = {
   /** Where it all came from, in a phrase ("notes.md"); by default the items' names. */
   source?: string;
   items: ReceiptItem[];
-  /** Whether the memory reads for facts at all here: `off` (its admins turned it off) or `none` (no model). */
+  /** Whether the memory reads for facts what was given: `on` where any of it is read or will be, else `off` (its
+   * admins turned it off, and its schema reads none of it) or `none` (no model). */
   extraction?: "on" | "off" | "none";
+  /** Still not read after waiting a while: said so, rather than as never to be read. */
+  stalled?: boolean;
   /** Opens an entity or an episode in the Studio; without it, the receipt's links move the page's hash. */
   onOpen?: (f: Focus) => void;
   /** Fewer details: for a receipt inline under an answer. */
@@ -78,12 +81,16 @@ export function Receipt({
   source,
   items,
   extraction = "on",
+  stalled = false,
   onOpen,
   compact = false,
   onDismiss,
 }: ReceiptProps) {
   const kept = items.filter((i) => i.status !== "refused" && i.status !== "unknown");
   const pending = items.some((i) => i.status === "pending");
+  // Read, or being read: then extraction is on for it, whatever the receipt was told before.
+  const reading = items.some((i) => i.status === "read" || i.status === "pending");
+  const unread = kept.length > 0 && kept.every((i) => i.status === "not_read" || i.status === "failed");
   const facts = items.flatMap((i) => i.facts);
   const entities = new Map<string, { facts: number; new: boolean }>();
   for (const i of items)
@@ -118,11 +125,13 @@ export function Receipt({
       : "Reading it for facts…"
     : kept.length === 0
       ? "Nothing was added"
-      : extraction !== "on" && facts.length === 0
-        ? "Kept, not read for facts"
-        : facts.length === 0
-          ? "Kept: nothing new learned"
-          : `Learned ${plural(entities.size, "entity", "entities")}, ${plural(facts.length, "fact")}`;
+      : facts.length === 0 && stalled
+        ? "Kept; still waiting to be read for facts"
+        : facts.length === 0 && unread
+          ? "Kept, not read for facts"
+          : facts.length === 0
+            ? "Kept: nothing new learned"
+            : `Learned ${plural(entities.size, "entity", "entities")}, ${plural(facts.length, "fact")}`;
 
   return (
     <section className={`card receipt ${compact ? "receipt-compact" : ""}`} aria-live="polite">
@@ -144,7 +153,7 @@ export function Receipt({
         )}
       </header>
 
-      {extraction !== "on" && (
+      {extraction !== "on" && !reading && facts.length === 0 && (
         <div className="receipt-note">
           {extraction === "off"
             ? "Extraction is turned off for this memory: what you add is kept and searchable as text, but no facts are drawn from it."

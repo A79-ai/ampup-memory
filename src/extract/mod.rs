@@ -2714,6 +2714,39 @@ pub async fn goal_blind_in(store: &Store, scope: &Scope) -> bool {
             .is_ok_and(|d| d.extracts_unclaimed(scope))
 }
 
+/// Which of `eps` (episodes on `scope`'s main) extraction reads for facts, as [`run`] picks them: those the schema's
+/// contract names, and of the rest those goal-blind extraction reads ([`unclaimed`]: all of them where
+/// [`goal_blind_in`], else its starter documents unless the scope's admins turned extraction off). Whether they were
+/// read already isn't asked. What `/learn`'s receipt says of what a person just added: the scope's `extract`
+/// setting alone doesn't say, since a schema's contract reads what it names whatever that setting is.
+pub async fn reads(store: &Store, scope: &Scope, eps: &[Episode]) -> Result<HashSet<String>> {
+    if eps.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let contract = goals::contract_on(store, scope, MAIN).await?;
+    let claimed = |e: &Episode| goals::claimed(contract.as_ref(), e);
+    let mut out: HashSet<String> = eps
+        .iter()
+        .filter(|e| claimed(e) && typed(scope, e))
+        .map(|e| e.episode_id.clone())
+        .collect();
+    if out.len() < eps.len()
+        && let Some(only) = unclaimed(store, scope).await?
+    {
+        out.extend(
+            eps.iter()
+                .filter(|e| {
+                    !claimed(e)
+                        && !e.source.starts_with("goal:")
+                        && (only.as_ref().is_none_or(|ids| starter(e, ids)) && typed(scope, e)
+                            || ended_record(e))
+                })
+                .map(|e| e.episode_id.clone()),
+        );
+    }
+    Ok(out)
+}
+
 /// Read up to `limit` episodes of `scope` that haven't been read, and commit what they say, a batch at a time:
 /// those the schema's `extract` section names, with the schema ([`goals`]), then, where [`goal_blind_in`], the
 /// rest, and elsewhere the starter documents ([`STARTER`]).

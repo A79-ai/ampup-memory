@@ -146,11 +146,13 @@ export function sourceKind(source: string): SourceKind {
   return { kind: "doc", label: p ? humanize(p) : "Episode" };
 }
 
-/** Who added a fact themselves (Review's "Add a fact", or "This is wrong" on a fact), from its episode's source:
- * `mcp:remember_memory:<them>:memstore:fact:<label>`, the server's `origin::ADDED`. Undefined for any other source,
- * and for a service key's (`key:<org>/<name>`), which is a program's. */
+/** Who added something themselves in Studio, from its episode's source: a fact (Review's "Add a fact", or "This is
+ * wrong" on a fact), `mcp:remember_memory:<them>:memstore:fact:<label>`, the server's `origin::ADDED`; or text they
+ * pasted or uploaded in "Add to memory", `mcp:remember_memory:<them>:memstore:learn:paste:<words>` (or
+ * `…:upload:<file>`), its `origin::LEARNED`. Undefined for any other source, and for a service key's
+ * (`key:<org>/<name>`), which is a program's. */
 export function addedBy(source: string): string | undefined {
-  const m = /^mcp:remember_memory:(.+?):memstore:fact(?::|$)/.exec(source);
+  const m = /^mcp:remember_memory:(.+?):memstore:(?:fact|learn)(?::|$)/.exec(source);
   return m?.[1] && !m[1].startsWith("key:") ? m[1] : undefined;
 }
 
@@ -158,7 +160,12 @@ export function addedBy(source: string): string | undefined {
  * reads "HubSpot deal · globex-expansion". */
 export function sourceTitle(source: string): string {
   const by = addedBy(source);
-  if (by) return `${by} added it in Studio`;
+  if (by) {
+    const learned = /:memstore:learn:(paste|upload)(?::|$)/.exec(source)?.[1];
+    if (learned === "paste") return `${by} pasted it in Studio`;
+    if (learned === "upload") return `${by} uploaded it in Studio`;
+    return `${by} added it in Studio`;
+  }
   const [p = "", ...rest] = source.split(":");
   const brand: Record<string, string> = {
     slack: "Slack",
