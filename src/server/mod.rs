@@ -45,6 +45,7 @@ mod reads;
 mod reports;
 mod routing;
 mod signin;
+pub mod studio;
 mod unsubscribe;
 pub mod writer;
 
@@ -404,7 +405,8 @@ pub struct Options {
     pub bind: Option<String>,
     /// Answer only requests addressed to this machine by name (`Host` and any `Origin` are 127.0.0.1,
     /// localhost or [::1]), so a web page that rebinds its own domain to 127.0.0.1 can't reach a server
-    /// that has no sign-in.
+    /// that has no sign-in. Such a server (`serve --local`, the only one that sets it) also serves the Studio, the
+    /// web page for looking at your memory, at `/studio/` (`studio`).
     pub loopback_only: bool,
     /// `remember_memory` and `/remember` commit straight into the served scope, whatever it is (a single
     /// person's own store: `serve --local`). Otherwise only an org's or team's memory the directory gave the
@@ -1971,6 +1973,16 @@ async fn listen(
                                 {
                                     let query = req.uri().query().unwrap_or_default().to_string();
                                     Ok(unsubscribe::route(state.clone(), req, query).await)
+                                }
+                                // The Studio (`studio`), on `serve --local` only: the files of a web page, which
+                                // call the routes `handle` answers.
+                                Err(req)
+                                    if !internal
+                                        && state.loopback_only
+                                        && studio::is_studio(req.uri().path())
+                                        && addressed_to_this_machine(req.headers()) =>
+                                {
+                                    Ok(studio::route(req.method(), req.uri().path()))
                                 }
                                 Err(req) => handle(state.clone(), req, internal).await,
                             }

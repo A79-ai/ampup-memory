@@ -204,6 +204,13 @@ enum Cmd {
     /// `logs [-f] [-n lines]`
     #[command(subcommand)]
     Service(ServiceCmd),
+    /// Open the Studio, the web page for looking at your memory, in a browser: the local server's
+    /// (`serve --local` or the service) at http://127.0.0.1:<port>/studio/
+    Studio {
+        /// The local server's port (else the service's, else 8080)
+        #[arg(long)]
+        port: Option<u16>,
+    },
     /// Expire all but the last `keep` Iceberg snapshots of the system tables and a scope's tables, and delete the
     /// metadata only they named (every commit does this as it goes, and serve on a timer)
     Maintain {
@@ -2019,6 +2026,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 ServiceCmd::Logs { follow, lines } => memstore::service::logs(*follow, *lines),
             };
         }
+        Cmd::Studio { port } => return memstore::service::studio(*port).await,
         Cmd::Index(IndexArgs {
             cmd: None,
             scope: Some(scope),
@@ -3007,6 +3015,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::SupportBundle { .. }
         | Cmd::Hooks { .. }
         | Cmd::Service(_)
+        | Cmd::Studio { .. }
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)
@@ -3589,6 +3598,14 @@ async fn serve_local(dir: &str, port: u16, scope: Scope, groups: Vec<String>) ->
         scope.namespace(),
         dir.display(),
         groups.join(", group:")
+    );
+    eprintln!(
+        "ampup-memory: Studio: http://127.0.0.1:{port}/studio/{}",
+        if memstore::server::studio::built() {
+            ""
+        } else {
+            " (not built into this binary: it says how)"
+        }
     );
     memstore::server::serve_with(
         port,
