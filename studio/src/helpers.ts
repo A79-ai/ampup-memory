@@ -1,9 +1,10 @@
 // The pages' pure helpers, without React or styles: what a host's own tests and pages read the memory with
-// (`ampup-memory-studio/helpers`).
-export { readSearch, type Found } from "./memory/searchText";
-export { capGraph, GRAPH_MAX } from "./memory/graphCap";
-export * as graphLayout from "./memory/graphLayout";
-export type { Graph, GraphEdge, GraphNode } from "./memory/graphTypes";
+// (`ampup-memory-studio/helpers`). Its imports name their `.js`, as the files they import do, so a host whose
+// tests type-check with NodeNext (the console's) can read this file from source as well as the built one.
+export { readSearch, type Found } from "./memory/searchText.js";
+export { capGraph, GRAPH_MAX } from "./memory/graphCap.js";
+export * as graphLayout from "./memory/graphLayout.js";
+export type { Graph, GraphEdge, GraphNode } from "./memory/graphTypes.js";
 export {
   isEnded,
   LABELS,
@@ -13,7 +14,7 @@ export {
   type LayoutId,
   type Pred,
   type Shape,
-} from "./memory/shape";
+} from "./memory/shape.js";
 export {
   ago,
   day,
@@ -25,8 +26,8 @@ export {
   sourceTitle,
   when,
   type SourceKind,
-} from "./memory/format";
-export * as traceSteps from "./studio/traceSteps";
+} from "./memory/format.js";
+export * as traceSteps from "./studio/traceSteps.js";
 export type {
   AdviceView,
   Branch,
@@ -44,4 +45,4 @@ export type {
   Selection,
   SkillView,
   TypeDef,
-} from "./memory/types";
+} from "./memory/types.js";
