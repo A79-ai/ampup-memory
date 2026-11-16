@@ -123,7 +123,8 @@ export function Home({
     }),
   );
   const proposals = useRead(key, can.review, () => review.proposals(sel));
-  const conflicts = useRead(key, can.review, () => review.conflicts(sel, { mine: true }));
+  // Only the count: one conflict and the total.
+  const conflicts = useRead(key, can.review, () => review.conflicts(sel, { mine: true, limit: 1 }));
 
   const count = (name: string) => root?.children.find((c) => c.name === name)?.count ?? 0;
   const empty = root !== undefined && count("sources") === 0 && count("entities") === 0;
@@ -219,7 +220,7 @@ export function Home({
             {conflicts !== undefined && (
               <Need
                 href={href({ kind: "review" }, { tab: "conflicts", mine: "1" })}
-                n={conflicts.length}
+                n={conflicts.total}
                 one="conflict on what you own"
                 many="conflicts on what you own"
               />
