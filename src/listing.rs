@@ -224,14 +224,14 @@ pub async fn facts(
         .collect();
     let total = facts.len();
     // A total order: newest first (or oldest), ties by id.
-    facts.sort_by(|a, b| {
+    let order = |a: &Fact, b: &Fact| {
         let by_time = if oldest {
             a.valid_from.cmp(&b.valid_from)
         } else {
             b.valid_from.cmp(&a.valid_from)
         };
         by_time.then_with(|| a.fact_id.cmp(&b.fact_id))
-    });
+    };
     if let Some((t, id)) = &after {
         facts.retain(|f| {
             let key = (f.valid_from, &f.fact_id);
@@ -243,6 +243,13 @@ pub async fn facts(
             }
         });
     }
+    // Only the page (and one past it, to know there is more) is sorted: sorting every fact in a scope of
+    // hundreds of thousands was most of what a page cost.
+    if facts.len() > limit + 1 {
+        facts.select_nth_unstable_by(limit, order);
+        facts.truncate(limit + 1);
+    }
+    facts.sort_by(order);
     let more = facts.len() > limit;
     facts.truncate(limit);
     let next = more

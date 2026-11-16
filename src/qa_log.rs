@@ -21,8 +21,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, Store, append, now_micros, optional_f64,
-    optional_strings, split_list, strings, timestamps, ts,
+    Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, Store, Vis, append, now_micros,
+    optional_f64, optional_strings, split_list, strings, timestamps, ts,
 };
 
 /// Longest question kept, in characters.
@@ -696,9 +696,56 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
 }
 
 /// The log on main, newest answer first, each answer as its newest row; only `goal`'s with one.
+///
+/// Decoding the log is most of what an activity, lessons or advice read costs, and a page asks for it several
+/// times at once, so the decoded log is kept per scope for as long as both its inputs are the very same
+/// snapshots (the log's rows and main's visibility, compared by pointer): any write to the log, and any
+/// retraction, erasure or forget, gives a new snapshot and so a fresh decode. Never by time.
 pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Vec<Logged>> {
     let vis = store.visibility(scope, MAIN).await?;
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
+    let all = decoded(scope, vis, rows)?;
+    Ok(match goal {
+        None => all.as_ref().clone(),
+        Some(g) => all
+            .iter()
+            .filter(|l| l.goal.as_deref() == Some(g))
+            .cloned()
+            .collect(),
+    })
+}
+
+type Decoded = (
+    Arc<Vis>,
+    Arc<Vec<arrow_array::RecordBatch>>,
+    Arc<Vec<Logged>>,
+);
+
+/// The decoded log per scope, with the two snapshots it was decoded from (held, so a pointer is never reused).
+static DECODED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Decoded>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn decoded(
+    scope: &Scope,
+    vis: Arc<Vis>,
+    rows: Arc<Vec<arrow_array::RecordBatch>>,
+) -> Result<Arc<Vec<Logged>>> {
+    let key = scope.to_string();
+    if let Some((v, r, l)) = DECODED.lock().unwrap().get(&key)
+        && Arc::ptr_eq(v, &vis)
+        && Arc::ptr_eq(r, &rows)
+    {
+        return Ok(l.clone());
+    }
+    let all = Arc::new(decode(&vis, &rows)?);
+    DECODED
+        .lock()
+        .unwrap()
+        .insert(key, (vis, rows, all.clone()));
+    Ok(all)
+}
+
+fn decode(vis: &Vis, rows: &[arrow_array::RecordBatch]) -> Result<Vec<Logged>> {
     // Each answer's newest row, except that a session its agent ended is final: no row without that end (a
     // conversation kept, or the sweep's idle end, from a read taken before the end landed) supersedes it.
     let mut newest: BTreeMap<String, ((bool, i64), Logged)> = BTreeMap::new();
@@ -841,7 +888,6 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
             }
             l
         })
-        .filter(|l| goal.is_none_or(|g| l.goal.as_deref() == Some(g)))
         .collect();
     out.sort_by_key(|l| std::cmp::Reverse(l.asked_at));
     Ok(out)
