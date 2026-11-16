@@ -2223,6 +2223,9 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
         // The notes that bear on a session's task are picked by their words, never by a decisions model the
         // machine's keys would reach.
         std::env::set_var("AMPUP_MEMORY_DECIDE", "off");
+        // A search may be served what it saw last while the next is built, a minute apart here: a search served
+        // past a forget would stay wrong long enough to be seen below.
+        std::env::set_var("AMPUP_MEMORY_VIS_REFRESH_MS", "60000");
     }
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
@@ -2474,6 +2477,57 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
     }
     let read = tool(&carol, "get_episode", json!({"document": dream_key})).await;
     assert!(!read.contains("xpdreamsaid"), "{read}");
+
+    // Her sessions' own records, committed since a search last built what reads see, may wait for its next build;
+    // a forget never does, though another writer made it: the server's search stops finding what she forgot as
+    // soon as it reads the tables past the forget (its snapshot is up to a second old).
+    let search = || {
+        tool(
+            &carol,
+            "search_memory",
+            json!({"query": "xpfoldthree", "k": 10}),
+        )
+    };
+    assert!(search().await.contains(&ids[3]), "the fourth note is found");
+    let opened = tool(
+        &carol,
+        "start_session",
+        json!({"harness": "test", "context": "tidy the build"}),
+    )
+    .await;
+    let sid = opened
+        .split("\"session_id\":")
+        .nth(1)
+        .and_then(|s| s.split('"').nth(1))
+        .unwrap_or_else(|| panic!("no session id: {opened}"))
+        .to_string();
+    let ended = tool(
+        &carol,
+        "end_session",
+        json!({"session_id": sid, "transcript": "User: tidy the build\nClaude: tidied", "outcome": "done"}),
+    )
+    .await;
+    assert!(ended.contains("\"ended\""), "{ended}");
+    assert!(search().await.contains(&ids[3]), "the fourth note is found");
+    assert!(
+        store
+            .forget(&acme, "carol@acme.com", &ids[3], |_| true)
+            .await
+            .unwrap(),
+        "she forgot the fourth note"
+    );
+    let t = Instant::now();
+    loop {
+        let found = search().await;
+        if !found.contains(&ids[3]) {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "a search still finds what she forgot: {found}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 
     // Acme's admin forgets Carol: every version of her profile goes from every file, with her notes.
     assert!(

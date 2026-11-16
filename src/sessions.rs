@@ -1646,7 +1646,7 @@ async fn keep_conversation(
     )
     .version_of(&conversation_key(id));
     store
-        .commit(scope, who.user(), std::slice::from_ref(&ep), &[])
+        .commit_record(scope, who.user(), std::slice::from_ref(&ep))
         .await?;
     s.conversation = Some(ep.episode_id);
     // The PRs it opened or pushed to so far, so what becomes of one finds the session while it is still open.
@@ -2780,7 +2780,7 @@ pub async fn end(
     if let Some(t) = &transcript {
         let ep = transcript_episode(signed, &id, &l.question, t, outcome, &s.acl);
         store
-            .commit(scope, asker, std::slice::from_ref(&ep), &[])
+            .commit_record(scope, asker, std::slice::from_ref(&ep))
             .await?;
         l.episodes.push(ep.episode_id);
     }
@@ -3127,7 +3127,7 @@ pub async fn judge(
     }
     if let Some((ep, task, c)) = recovered {
         store
-            .commit(scope, &fresh.asker, std::slice::from_ref(&ep), &[])
+            .commit_record(scope, &fresh.asker, std::slice::from_ref(&ep))
             .await?;
         fresh.episodes.push(ep.episode_id);
         crate::session_prs::merge(&mut fs.prs, crate::session_prs::links_in(&c));
