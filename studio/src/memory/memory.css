@@ -2151,6 +2151,15 @@
     bottom: var(--s3);
     box-shadow: var(--shadow);
   }
+  /* With a conversation, the composer stays pinned over it as it scrolls. The turns end with room for it (its
+     measured height, --agent-composer-h, and a gap) and it sits in that room at the end, so the last answer, a long
+     "Why this answer" included, scrolls fully clear above it. */
+  .agent-convo-on > .agent-turns {
+    padding-bottom: calc(var(--agent-composer-h, 0px) + var(--s5));
+  }
+  .agent-convo-on > .agent-composer {
+    margin-top: calc(-1 * var(--agent-composer-h, 0px));
+  }
 
   /* Responsive: below 900px the sidebar is a drawer and the header keeps only what fits. */
   @media (max-width: 1100px) {

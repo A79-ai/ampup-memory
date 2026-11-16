@@ -871,11 +871,9 @@ export function MemoryStudio({
                   return `${toHash(f)}${o.size ? `?${o}` : ""}`;
                 }}
                 connect={connect}
-                // Mount points, wired as their components land: the "Add to memory" control (where the transport
-                // can learn), and the last dream's summary with the decisions waiting on the reader. Home shows
-                // nothing for either until then.
+                // The "Add to memory" control, where the transport can learn. The dream's summary is Home's own
+                // read (an admin's).
                 addToMemory={transport.capabilities.learn ? <AddToMemoryDialog sel={sel} /> : undefined}
-                dreamSummary={undefined}
               />
             ) : section === "ask" ? (
               <Agent sel={sel} />

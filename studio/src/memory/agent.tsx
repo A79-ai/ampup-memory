@@ -93,6 +93,17 @@ export function Agent({ sel }: { sel: Selection }) {
   const [draft, setDraft] = useState("");
   const [turns, setTurns] = useState<Turn[]>([]);
   const box = useRef<HTMLTextAreaElement>(null);
+  // The composer's height, measured (its textarea resizes): the conversation keeps that much room at its end, so
+  // the last answer scrolls fully clear of the composer pinned over it.
+  const composer = useRef<HTMLFormElement>(null);
+  const [composerH, setComposerH] = useState(0);
+  useEffect(() => {
+    const el = composer.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => setComposerH(el.offsetHeight));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const arms = [...BUILTIN, ...saved];
   const selKey = JSON.stringify([sel.org, sel.team, sel.branch]);
 
@@ -233,67 +244,79 @@ export function Agent({ sel }: { sel: Selection }) {
         )}
       </div>
 
-      {turns.length === 0 ? (
-        <EmptyState icon="chat" title="Ask the agent anything about the org">
-          Pick the arms to compare: each answers with only its own tools, and shows every call it
-          made.
-        </EmptyState>
-      ) : (
-        turns.map((t, i) => <TurnView key={i} turn={t} sel={sel} />)
-      )}
-
-      <form
-        className="ask-form card card-pad agent-composer"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (draft.trim() && chosen.length && !running) ask(draft.trim());
-        }}
+      <div
+        className={`agent-convo ${turns.length ? "agent-convo-on" : ""}`}
+        style={{ "--agent-composer-h": `${composerH}px` } as React.CSSProperties}
       >
-        <textarea
-          ref={box}
-          className="args ask-box"
-          rows={2}
-          placeholder={
-            turns.length ? "Ask a follow-up…" : "What did we decide about who can join the org?"
-          }
-          aria-label="Question"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (
-              e.key === "Enter" &&
-              (e.metaKey || e.ctrlKey) &&
-              draft.trim() &&
-              chosen.length &&
-              !running
-            )
-              ask(draft.trim());
+        {turns.length === 0 ? (
+          <EmptyState icon="chat" title="Ask the agent anything about the org">
+            Pick the arms to compare: each answers with only its own tools, and shows every call it
+            made.
+          </EmptyState>
+        ) : (
+          <div className="agent-turns">
+            {turns.map((t, i) => (
+              <TurnView key={i} turn={t} sel={sel} />
+            ))}
+          </div>
+        )}
+
+        <form
+          ref={composer}
+          className="ask-form card card-pad agent-composer"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (draft.trim() && chosen.length && !running) ask(draft.trim());
           }}
-        />
-        <div className="ask-row">
-          <span className="muted">
-            {chosen.length ? `On ${chosen.map((a) => a.name).join(", ")}` : "Pick at least one arm"}
-          </span>
-          {turns.length > 0 && (
+        >
+          <textarea
+            ref={box}
+            className="args ask-box"
+            rows={2}
+            placeholder={
+              turns.length ? "Ask a follow-up…" : "What did we decide about who can join the org?"
+            }
+            aria-label="Question"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (
+                e.key === "Enter" &&
+                (e.metaKey || e.ctrlKey) &&
+                draft.trim() &&
+                chosen.length &&
+                !running
+              )
+                ask(draft.trim());
+            }}
+          />
+          <div className="ask-row">
+            <span className="muted">
+              {chosen.length
+                ? `On ${chosen.map((a) => a.name).join(", ")}`
+                : "Pick at least one arm"}
+            </span>
+            {turns.length > 0 && (
+              <button
+                className="btn agent-quiet"
+                type="button"
+                disabled={running}
+                onClick={() => setTurns([])}
+              >
+                New conversation
+              </button>
+            )}
+            <span className="muted">⌘↩</span>
             <button
-              className="btn agent-quiet"
-              type="button"
-              disabled={running}
-              onClick={() => setTurns([])}
+              className="btn btn-primary"
+              type="submit"
+              disabled={!draft.trim() || !chosen.length || running}
             >
-              New conversation
+              <Icon name="play" size={13} /> {running ? "Running…" : "Ask"}
             </button>
-          )}
-          <span className="muted">⌘↩</span>
-          <button
-            className="btn btn-primary"
-            type="submit"
-            disabled={!draft.trim() || !chosen.length || running}
-          >
-            <Icon name="play" size={13} /> {running ? "Running…" : "Ask"}
-          </button>
-        </div>
-      </form>
+          </div>
+        </form>
+      </div>
     </>
   );
 }
@@ -365,7 +388,10 @@ function ArmEditor({
             max={12}
             value={a.maxToolCalls}
             onChange={(e) =>
-              setA({ ...a, maxToolCalls: Math.max(1, Math.min(12, Number(e.target.value) || 1)) })
+              setA({
+                ...a,
+                maxToolCalls: Math.max(1, Math.min(12, Number(e.target.value) || 1)),
+              })
             }
           />
         </label>
@@ -425,7 +451,9 @@ function TurnView({ turn, sel }: { turn: Turn; sel: Selection }) {
             arm={arm}
             result={turn.results[arm.id]!}
             sel={sel}
-            remember={(answer) => <RememberThis sel={sel} question={turn.question} answer={answer} />}
+            remember={(answer) => (
+              <RememberThis sel={sel} question={turn.question} answer={answer} />
+            )}
           />
         ))}
       </div>

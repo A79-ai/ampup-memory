@@ -223,6 +223,8 @@ export interface DreamPass {
 export interface DreamList {
   decisions: DreamDecision[];
   next_page: string | null;
+  /** How many the filters keep (a server before it answers none). */
+  total?: number;
   counts: { waiting: number; applied: number; history: number };
   /** The newest pass that decided something. */
   last_pass: DreamPass | null;
@@ -289,10 +291,20 @@ export const review = {
   /** Keep one of the two facts, or state the right value: exactly one of `keep` and `value`. */
   resolve: (sel: Selection, facts: [string, string], how: { keep: string } | { value: string }) =>
     op<Resolution>(sel, { op: "resolve_conflict", facts, ...how }),
-  /** The dream's decisions (an org admin's), newest first. */
+  /**
+   * The dream's decisions (an org admin's), newest first: those resting on a fact about `entity`, and decided at
+   * `since` (µs) or later, where given.
+   */
   dream: (
     sel: Selection,
-    opts: { status?: DreamStatus | DreamStatus[]; kind?: DreamKind; limit?: number; after?: string } = {},
+    opts: {
+      status?: DreamStatus | DreamStatus[];
+      kind?: DreamKind;
+      entity?: string;
+      since?: number;
+      limit?: number;
+      after?: string;
+    } = {},
   ) => op<DreamList>(sel, { op: "dream_decisions", ...opts }),
   undoDream: (sel: Selection, id: string) => op<DreamDecision>(sel, { op: "undo_dream_decision", id }),
   applyDream: (sel: Selection, id: string) =>

@@ -139,6 +139,18 @@ export function Inspector({
         />
       );
     case "skill":
+      // A skill is `skills/<goal>/<slug>`: a shorter path (`#/s/skills`, `#/s/skills/<goal>`) is a folder, opened as
+      // one, not read as a skill.
+      if (focus.path[0] === "skills" && focus.path.length < 3)
+        return (
+          <FolderView
+            key={JSON.stringify(focus.path)}
+            path={focus.path}
+            sel={sel}
+            onFocus={onFocus}
+            admin={admin}
+          />
+        );
       // A piece of advice opens as a skill does (`#/s/advice/…`): a note to read.
       return focus.path[0] === "advice" ? (
         <AdvicePane
@@ -658,7 +670,14 @@ function EntityPane({
                   onFocus={onFocus}
                   onChanged={changed}
                 />
-                <DreamDecisions entity={e.entity} sel={sel} />
+                <DreamDecisions
+                  entity={e.entity}
+                  sel={sel}
+                  admin={admin}
+                  me={me}
+                  onFocus={onFocus}
+                  onChanged={changed}
+                />
                 {links && linked > 0 && (
                   <details className="history en-more" open={linked <= 6}>
                     <summary className="h-section">
@@ -891,7 +910,16 @@ function AdvicePane({
   );
   return (
     <Loading s={s} retry={retry} rows={6}>
-      {({ advice: a }) => (
+      {({ advice: a }) =>
+        // A folder of advice (`#/s/advice`), or anything else that isn't one piece: say so rather than read it.
+        !a ? (
+          <EmptyState icon="skill" title="No advice here">
+            <span className="mono">{path.join("/")}</span> isn't a piece of advice.{" "}
+            <button className="link" onClick={() => onFocus({ kind: "folder", path: ["advice"] })}>
+              See all advice
+            </button>
+          </EmptyState>
+        ) : (
         <section>
           <div className="head">
             <span className="kind k-skill">
@@ -941,7 +969,8 @@ function AdvicePane({
             )}
           </div>
         </section>
-      )}
+        )
+      }
     </Loading>
   );
 }
@@ -963,7 +992,16 @@ function SkillPane({
   );
   return (
     <Loading s={s} retry={retry} rows={6}>
-      {(k) => (
+      {(k) =>
+        // What the path names isn't a skill (a folder, or something else): say so rather than read it as one.
+        (k.kind !== "skill" && k.kind !== "skill_index") || typeof k.markdown !== "string" ? (
+          <EmptyState icon="skill" title="No skill here">
+            <span className="mono">{path.join("/") || "/"}</span> isn't a skill.{" "}
+            <button className="link" onClick={() => onFocus({ kind: "folder", path: ["skills"] })}>
+              See every skill
+            </button>
+          </EmptyState>
+        ) : (
         <section>
           <div className="head">
             <span className="kind k-skill">
@@ -1060,7 +1098,8 @@ function SkillPane({
             </>
           )}
         </section>
-      )}
+        )
+      }
     </Loading>
   );
 }

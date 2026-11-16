@@ -26,8 +26,51 @@
     text-decoration: none;
     cursor: pointer;
   }
-  .hm-slot {
+  /* The dream, under the title (an admin's): its last pass, and a link to what it did on its own this week. */
+  .hm-dream {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s2) var(--s3);
+    max-width: 640px;
     margin-bottom: var(--s6);
+    padding: var(--s3) var(--s4);
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    background: var(--surface);
+    font-size: var(--t-sm);
+    color: var(--ink-2);
+  }
+  .hm-dream > .icon {
+    color: var(--muted);
+  }
+  .hm-dream-text {
+    flex: 1 1 260px;
+    min-width: 0;
+  }
+  .hm-dream-when {
+    color: var(--faint);
+  }
+  .hm-dream-done {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  /* Nothing waits on the reader: one calm line. */
+  .hm-calm {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    margin: 0;
+    font-size: var(--t-sm);
+    color: var(--muted);
+  }
+  .hm-calm .icon {
+    color: var(--ok);
+  }
+  .hm-calm + .hm-needs {
+    margin-top: var(--s3);
   }
   .hm-sec {
     margin-bottom: var(--s8);

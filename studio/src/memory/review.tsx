@@ -24,6 +24,7 @@ import {
   type DreamDecision,
   type DreamKind,
   type DreamList,
+  type DreamPass,
   type DreamStatus,
   type EvidenceRef,
   type Owner,
@@ -550,6 +551,37 @@ function NeedsYou({
 
 const counted = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+/**
+ * What the last pass did: the pass this server ran last says what it did, even nothing; else the newest pass that
+ * decided something. None when the dream hasn't run over this memory.
+ */
+export function lastDream(list: DreamList): DreamPass | null {
+  const last = list.dreaming.last;
+  return last
+    ? {
+        at: last.at,
+        ended: Number(last.counts.ended ?? 0),
+        linked: Number(last.counts.linked ?? 0),
+        named: Number(last.counts.aliased ?? 0),
+        waiting: Number(last.counts.waiting ?? 0),
+      }
+    : list.last_pass;
+}
+
+/** "ended 2, linked 1, named 1, 1 waiting for you", or that nothing needed changing. */
+export function dreamDid(p: DreamPass): string {
+  return p.ended + p.linked + p.named + p.waiting === 0
+    ? "nothing needed changing."
+    : [
+        `ended ${p.ended}`,
+        `linked ${p.linked}`,
+        `named ${p.named}`,
+        p.waiting ? `${p.waiting} waiting for you` : null,
+      ]
+        .filter(Boolean)
+        .join(", ") + ".";
+}
+
 /** "Dreamt 14:02: ended 2, linked 1, named 1, 1 waiting for you", and Dream now. */
 function DreamBanner({
   sel,
@@ -584,18 +616,7 @@ function DreamBanner({
     };
   }, [live, sel.org, sel.team]);
   if (!list) return null;
-  const last = list.dreaming.last;
-  const pass = list.last_pass;
-  // The pass this server ran last says what it did, even nothing; else the newest pass that decided something.
-  const said = last
-    ? {
-        at: last.at,
-        ended: Number(last.counts.ended ?? 0),
-        linked: Number(last.counts.linked ?? 0),
-        named: Number(last.counts.aliased ?? 0),
-        waiting: Number(last.counts.waiting ?? 0),
-      }
-    : pass;
+  const said = lastDream(list);
   const start = () => {
     setBusy(true);
     setErr(null);
@@ -623,16 +644,7 @@ function DreamBanner({
             <b>
               Dreamt {when(said.at)} ({ago(said.at)}):
             </b>{" "}
-            {said.ended + said.linked + said.named + said.waiting === 0
-              ? "nothing needed changing."
-              : [
-                  `ended ${said.ended}`,
-                  `linked ${said.linked}`,
-                  `named ${said.named}`,
-                  said.waiting ? `${said.waiting} waiting for you` : null,
-                ]
-                  .filter(Boolean)
-                  .join(", ") + "."}
+            {dreamDid(said)}
           </>
         ) : (
           <span className="muted">The dream hasn't run over this memory yet.</span>
@@ -767,8 +779,11 @@ const ROLE: Record<string, string> = {
 
 const REVIEWED: Record<string, string> = { apply: "Applied", undo: "Undone", dismiss: "Dismissed" };
 
-/** One decision: what it did and why, the facts it rests on, and Undo (or Apply / Dismiss while it waits). */
-function DreamCard({
+/**
+ * One decision: what it did and why, the facts it rests on, and Undo (or Apply / Dismiss while it waits). Review's
+ * lists and an entity's page (the decisions touching it) both show it.
+ */
+export function DreamCard({
   sel,
   d: given,
   me,

@@ -8,7 +8,15 @@ import { day, entityName, humanize, personName, sourceKind, sourceTitle, when } 
 import { fitView, seed, step, type Sim } from "./graphLayout";
 import type { GraphEdge, GraphNode } from "./graphTypes";
 import { EntityLink } from "./layouts";
-import { entityFocus, review, typeOf, type Conflict, type ConflictSide } from "./review-api";
+import { DreamCard } from "./review";
+import {
+  entityFocus,
+  review,
+  typeOf,
+  type Conflict,
+  type ConflictSide,
+  type DreamDecision,
+} from "./review-api";
 import type { Fact, Focus, Selection } from "./types";
 import { Icon } from "./ui";
 import "./entity.css";
@@ -493,12 +501,71 @@ export function Disputes({
   );
 }
 
+/** The newest decisions an entity's page shows; the rest are in Review. */
+const DREAM_SHOWN = 20;
+
 /**
- * Slot: what dreaming decided about this entity (merged, ended, kept apart). The dream decision log has no read on
- * main yet; once it does, this lists the recent decisions touching `entity`. Until then it draws nothing.
+ * What the dream decided about this entity (an ending, a link, a name), each with Undo, or Apply and Dismiss while
+ * it waits: Review's own card. An org admin's, as the decisions are; nothing for anyone else, from a server without
+ * them, or where none touches it.
  */
-export function DreamDecisions(_: { entity: string; sel: Selection }) {
-  return null;
+export function DreamDecisions({
+  entity,
+  sel,
+  admin,
+  me,
+  onFocus,
+  onChanged,
+}: {
+  entity: string;
+  sel: Selection;
+  admin: boolean;
+  me?: string;
+  onFocus: (f: Focus) => void;
+  /** A card applied, undid or dismissed one: the entity's facts changed. */
+  onChanged: () => void;
+}) {
+  const [list, setList] = useState<{ decisions: DreamDecision[]; total: number } | null>(null);
+  useEffect(() => {
+    if (!admin) return;
+    let live = true;
+    setList(null);
+    review.dream(sel, { entity, limit: DREAM_SHOWN }).then(
+      (r) => {
+        // A server before the `entity` filter answers every decision: keep those touching this one.
+        const decisions = r.decisions.filter((d) => d.facts.some((f) => f.entity === entity));
+        if (live) setList({ decisions, total: r.total ?? decisions.length });
+      },
+      () => live && setList(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [admin, entity, sel]);
+  if (!admin || !list?.decisions.length) return null;
+  return (
+    <>
+      <div className="h-section">
+        <Icon name="moon" size={14} /> What the dream decided{" "}
+        <span className="count">{list.total}</span>
+        <a className="link en-head-link" href="#/r/?tab=done">
+          {list.total > list.decisions.length ? `All ${list.total} in Review` : "Open in Review"}
+        </a>
+      </div>
+      <div className="rv-dreams en-dreams">
+        {list.decisions.map((d) => (
+          <DreamCard
+            key={d.id}
+            sel={sel}
+            d={d}
+            me={me}
+            onChanged={onChanged}
+            onFocus={onFocus}
+          />
+        ))}
+      </div>
+    </>
+  );
 }
 
 const MAX_NEIGHBOURS = 24;

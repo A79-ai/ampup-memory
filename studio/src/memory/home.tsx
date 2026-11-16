@@ -1,8 +1,9 @@
 import "./home.css";
 import { useEffect, useMemo, useState } from "react";
 import { browse, call } from "./api";
-import { when } from "./format";
-import { needsMe, review } from "./review-api";
+import { ago, when } from "./format";
+import { dreamDid, lastDream } from "./review";
+import { needsMe, review, type DreamList } from "./review-api";
 import type { Child, Focus, Listing, Selection } from "./types";
 import { EmptyState, Icon } from "./ui";
 import type { Resolved } from "../transport";
@@ -35,11 +36,6 @@ export interface HomeProps {
    */
   addToMemory?: React.ReactNode;
   /**
-   * Mount point: the memory's last dream (what it merged, retired and found) and how many of its decisions wait
-   * on the reader. Shown under the title. Nothing when absent.
-   */
-  dreamSummary?: React.ReactNode;
-  /**
    * Where the host connects a source and an agent (the console's Sources and setup pages). Without them, Home
    * says how instead.
    */
@@ -48,8 +44,11 @@ export interface HomeProps {
 
 type Got<T> = { key: string; data?: T; failed?: boolean };
 
-/** One read for Home, again when `key` changes; none when `on` is false. A failure leaves its numbers out. */
-function useRead<T>(key: string, on: boolean, load: () => Promise<T>): T | undefined {
+/**
+ * One read for Home, again when `key` changes; none when `on` is false. A failure leaves its numbers out. `done`:
+ * it answered, failed, or isn't made.
+ */
+function useGot<T>(key: string, on: boolean, load: () => Promise<T>): { data?: T; done: boolean } {
   const [got, setGot] = useState<Got<T> | null>(null);
   useEffect(() => {
     if (!on) return;
@@ -62,7 +61,12 @@ function useRead<T>(key: string, on: boolean, load: () => Promise<T>): T | undef
       live = false;
     };
   }, [key, on]);
-  return got?.key === key ? got.data : undefined;
+  const mine = got?.key === key ? got : null;
+  return { data: mine?.data, done: !on || mine !== null };
+}
+
+function useRead<T>(key: string, on: boolean, load: () => Promise<T>): T | undefined {
+  return useGot(key, on, load).data;
 }
 
 interface FactsPage {
@@ -88,7 +92,6 @@ export function Home({
   can,
   href,
   addToMemory,
-  dreamSummary,
   connect,
 }: HomeProps) {
   const key = JSON.stringify([sel.org, sel.team, sel.branch]);
@@ -111,9 +114,10 @@ export function Home({
   const lessons = useRead(key, can.lessons, () =>
     call<{ count: number }>(sel, "lessons", { since, limit: 1 }),
   );
-  const advice = useRead(key, true, () =>
+  const adviceGot = useGot(key, true, () =>
     browse<AdviceUsage>({ op: "advice_usage", days: WEEK_DAYS }, sel),
   );
+  const advice = adviceGot.data;
   // The admins' read of who asked what (the team read, never the branch, as People reads it).
   const activity = useRead(key, admin, () =>
     call<Activity>({ org: sel.org, team: sel.team }, "admin", {
@@ -122,9 +126,18 @@ export function Home({
       limit: 1,
     }),
   );
-  const proposals = useRead(key, can.review, () => review.proposals(sel));
+  const proposalsGot = useGot(key, can.review, () => review.proposals(sel));
+  const proposals = proposalsGot.data;
   // Only the count: one conflict and the total.
-  const conflicts = useRead(key, can.review, () => review.conflicts(sel, { mine: true, limit: 1 }));
+  const conflictsGot = useGot(key, can.review, () =>
+    review.conflicts(sel, { mine: true, limit: 1 }),
+  );
+  const conflicts = conflictsGot.data;
+  // The dream's (an org admin's): its last pass, what waits, and what it applied this week, from one decision's read.
+  const dreamGot = useGot(key, admin && can.review, () =>
+    review.dream(sel, { status: "applied", since, limit: 1 }),
+  );
+  const dream = dreamGot.data;
 
   const count = (name: string) => root?.children.find((c) => c.name === name)?.count ?? 0;
   const empty = root !== undefined && count("sources") === 0 && count("entities") === 0;
@@ -202,47 +215,57 @@ export function Home({
         {!empty && actions}
       </header>
 
-      {dreamSummary && <div className="hm-slot">{dreamSummary}</div>}
+      {dream && <DreamSummary list={dream} href={href} />}
 
       {empty ? (
         <NewMemory addToMemory={addToMemory} connect={connect} />
       ) : (
         <>
-          <NeedsYou>
-            {mine !== undefined && (
-              <Need
-                href={href({ kind: "review" }, { tab: "proposals", filter: "mine" })}
-                n={mine}
-                one="proposal needs your review"
-                many="proposals need your review"
-              />
-            )}
-            {conflicts !== undefined && (
-              <Need
-                href={href({ kind: "review" }, { tab: "conflicts", mine: "1" })}
-                n={conflicts.total}
-                one="conflict on what you own"
-                many="conflicts on what you own"
-              />
-            )}
-            {admin && served && (
-              <Need
-                href={href({ kind: "advice" })}
-                n={served.waiting}
-                one="team note served this week waits for ratifying"
-                many="team notes served this week wait for ratifying"
-              />
-            )}
-            {!admin && pending !== undefined && mine === 0 && pending > 0 && (
-              <Need
-                href={href({ kind: "review" }, { tab: "proposals", filter: "others" })}
-                n={pending}
-                one="proposal waits on other owners"
-                many="proposals wait on other owners"
-                quiet
-              />
-            )}
-          </NeedsYou>
+          <NeedsYou
+            // Settled once every read behind a row has answered (or failed, or isn't the reader's to make).
+            settled={proposalsGot.done && conflictsGot.done && dreamGot.done && adviceGot.done}
+            needs={[
+              mine !== undefined && {
+                key: "proposals",
+                href: href({ kind: "review" }, { tab: "proposals", filter: "mine" }),
+                n: mine,
+                one: "proposal needs your review",
+                many: "proposals need your review",
+              },
+              dream !== undefined && {
+                key: "dream",
+                href: href({ kind: "review" }, { tab: "needs" }),
+                n: dream.counts.waiting,
+                one: "dream decision waits for you",
+                many: "dream decisions wait for you",
+              },
+              conflicts !== undefined && {
+                key: "conflicts",
+                href: href({ kind: "review" }, { tab: "conflicts", mine: "1" }),
+                n: conflicts.total,
+                one: "conflict on what you own",
+                many: "conflicts on what you own",
+              },
+              admin &&
+                served && {
+                  key: "advice",
+                  href: href({ kind: "advice" }),
+                  n: served.waiting,
+                  one: "team note served this week waits for ratifying",
+                  many: "team notes served this week wait for ratifying",
+                },
+              !admin &&
+                pending !== undefined &&
+                mine === 0 && {
+                  key: "others",
+                  href: href({ kind: "review" }, { tab: "proposals", filter: "others" }),
+                  n: pending,
+                  one: "proposal waits on other owners",
+                  many: "proposals wait on other owners",
+                  quiet: true,
+                },
+            ]}
+          />
 
           <section className="hm-sec" aria-labelledby="hm-learned">
             <h2 className="h-section" id="hm-learned">
@@ -390,39 +413,86 @@ function Out({ to, icon, label }: { to?: string; icon: string; label: string }) 
   );
 }
 
-function NeedsYou({ children }: { children: React.ReactNode }) {
-  const items = (Array.isArray(children) ? children : [children]).filter(Boolean);
-  if (!items.length) return null;
+interface NeedRow {
+  key: string;
+  href: string;
+  n: number;
+  one: string;
+  many: string;
+  /** Not the reader's to act on: shown, never as a call to act. */
+  quiet?: boolean;
+}
+
+/**
+ * What waits on the reader: a row per kind of thing with any waiting, none for what has nothing. With nothing, one
+ * calm line, once every read has answered (before then, nothing: a row may still come).
+ */
+function NeedsYou({ needs, settled }: { needs: (NeedRow | false | null | undefined)[]; settled: boolean }) {
+  const rows = needs.filter((r): r is NeedRow => !!r && r.n > 0);
+  const calls = rows.filter((r) => !r.quiet);
+  if (!calls.length && !settled) return null;
   return (
     <section className="hm-sec" aria-labelledby="hm-needs">
       <h2 className="h-section" id="hm-needs">
         <Icon name="alert" size={14} /> Needs you
       </h2>
-      <ul className="hm-needs">{children}</ul>
+      {!calls.length && (
+        <p className="hm-calm">
+          <Icon name="check" size={14} /> Nothing needs you
+        </p>
+      )}
+      {rows.length > 0 && (
+        <ul className="hm-needs">
+          {rows.map((r) => (
+            <Need key={r.key} row={r} />
+          ))}
+        </ul>
+      )}
     </section>
   );
 }
 
-function Need({
-  href,
-  n,
-  one,
-  many,
-  quiet,
-}: {
-  href: string;
-  n: number;
-  one: string;
-  many: string;
-  quiet?: boolean;
-}) {
+function Need({ row: { href, n, one, many, quiet } }: { row: NeedRow }) {
   return (
-    <li className={`hm-need ${n > 0 && !quiet ? "hm-need-on" : ""}`}>
+    <li className={`hm-need ${quiet ? "" : "hm-need-on"}`}>
       <a href={href}>
         <span className="hm-fig">{n.toLocaleString()}</span> {n === 1 ? one : many}
         <Icon name="chevron" size={12} />
       </a>
     </li>
+  );
+}
+
+/**
+ * The dream, for its builders (an org admin): when it last ran and what it did, and what it did on its own this
+ * week, a link into Review's Done automatically. What waits on them is a row of Needs you. Nothing for a memory it
+ * hasn't touched.
+ */
+function DreamSummary({ list, href }: { list: DreamList; href: HrefOf }) {
+  const pass = lastDream(list);
+  const week = list.total;
+  if (!pass && !list.counts.waiting && !list.counts.applied && !list.counts.history) return null;
+  return (
+    <div className="hm-dream" role="status">
+      <Icon name="moon" size={14} />
+      <span className="hm-dream-text">
+        {pass ? (
+          <>
+            <b>Dreamt {ago(pass.at)}</b>
+            <span className="hm-dream-when"> ({when(pass.at)})</span>
+            : {dreamDid(pass)}
+          </>
+        ) : (
+          <span className="hm-dream-when">The dream hasn't run over this memory lately.</span>
+        )}
+      </span>
+      {week !== undefined && (
+        <a className="link hm-dream-done" href={href({ kind: "review" }, { tab: "done" })}>
+          Done automatically: {week.toLocaleString()} this week
+          <Icon name="chevron" size={12} />
+        </a>
+      )}
+    </div>
   );
 }
 

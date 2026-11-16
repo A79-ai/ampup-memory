@@ -3,9 +3,10 @@
 //! builder sees what it did and why, and takes back any one of them:
 //!
 //! - `dream_decisions`: the scope's decisions, newest first, in pages (`limit`, `after`), filtered by `kind` (`end`,
-//!   `link`, `name`, `share`) and `status` (`applied`, `waiting`, `undone`, `dismissed`, `released`): what each did
-//!   in plain words, the facts it rests on (only decisions whose facts the caller may read), the model's reason where
-//!   one was kept, and who reviewed it. With it, the dream's last pass and whether one is running.
+//!   `link`, `name`, `share`), `status` (`applied`, `waiting`, `undone`, `dismissed`, `released`), `entity` (those
+//!   resting on a fact about it) and `since` (decided then or later, µs): what each did in plain words, the facts it
+//!   rests on (only decisions whose facts the caller may read), the model's reason where one was kept, and who
+//!   reviewed it; `total` is how many the filters keep. With it, the dream's last pass and whether one is running.
 //! - `undo_dream_decision`: takes back one applied decision: an ended fact is current again, a link or a name is
 //!   gone, a team share is the people's own again. `dismiss_dream_decision` does the same for one waiting.
 //!   `apply_dream_decision` applies one waiting (or one undone or dismissed before).
@@ -417,6 +418,14 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
         _ => return Err(Invalid("status is a status or a list of them".into()).into()),
     };
+    let entity = req["entity"].as_str().filter(|e| !e.is_empty());
+    let since = match &req["since"] {
+        Value::Null => None,
+        v => Some(
+            v.as_i64()
+                .ok_or_else(|| Invalid("since is a time in microseconds".into()))?,
+        ),
+    };
     let limit = req["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
     let all: Vec<Decision> = decisions(store, scope, reader)
         .await?
@@ -449,6 +458,8 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         .iter()
         .filter(|d| kind.is_none_or(|k| d.kind == k))
         .filter(|d| statuses.is_empty() || statuses.contains(&d.status))
+        .filter(|d| entity.is_none_or(|e| d.facts.iter().any(|(_, f, _)| f.entity == e)))
+        .filter(|d| since.is_none_or(|t| d.at >= t))
         .collect();
     let start = match req["after"].as_str().filter(|a| !a.is_empty()) {
         None => 0,
@@ -477,6 +488,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     Ok(json!({
         "decisions": page.iter().map(|d| view(d, reasons.get(&d.id))).collect::<Vec<_>>(),
         "next_page": next.flatten(),
+        "total": shown.len(),
         "counts": counts,
         "last_pass": in_last,
         "dreaming": {
