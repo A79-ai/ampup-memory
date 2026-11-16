@@ -2670,7 +2670,8 @@ impl PreparedCandidates {
 #[cfg(test)]
 mod candidate_tests;
 
-/// Fact rows read from index parts (see [`rows`]): about 4 KB each with the embedding (on a production deployment), so at
+/// Fact rows read from index parts (see [`rows`]) for a search's keyword lists, whose hits are scored by vector
+/// from their embedding: about 4 KB each with the embedding (on a production deployment), so at
 /// most a few hundred MB. `AMPUP_MEMORY_INDEX_FACT_ROWS` overrides.
 const FACT_ROWS_MAX: usize = 100_000;
 
@@ -2699,8 +2700,8 @@ fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
         .collect())
 }
 
-/// Fact rows read by an entity's, a key's or some facts' ids ([`keyed`] scans, [`key_lookup`]), without the
-/// embedding: a search's groups read every fact of their entities, thousands for a big deal, and the embedding,
+/// Fact rows read by an entity's, a key's or some facts' ids ([`keyed`] scans, [`key_lookup`]), and a search's
+/// candidates that only a vector list named ([`ranked`]), without the embedding: a search's groups read every fact of their entities, thousands for a big deal, and the embedding,
 /// which only ranking uses, is most of a row (a few KB of about 4). About 1 KB each, so at most a few hundred MB.
 /// `AMPUP_MEMORY_INDEX_KEYED_ROWS` overrides.
 const KEYED_ROWS_MAX: usize = 200_000;
@@ -2710,8 +2711,21 @@ static KEYED_ROWS: std::sync::LazyLock<rows::RowCache<FactRow>> =
 
 /// The rows `ids` of index part `ds` without their embeddings (see [`KEYED_ROWS`]), by id.
 async fn keyed_rows(ds: &Dataset, ids: Vec<u64>) -> Result<HashMap<u64, Arc<FactRow>>> {
-    let rows = KEYED_ROWS.get(ds, &ids, FACT_COLUMNS, decode_rows).await?;
-    Ok(ids.into_iter().zip(rows).collect())
+    Ok(keyed_rows_counted(ds, ids).await?.0)
+}
+
+/// [`keyed_rows`], with how many rows it took from the part's files (the rest came from the row cache).
+async fn keyed_rows_counted(
+    ds: &Dataset,
+    ids: Vec<u64>,
+) -> Result<(HashMap<u64, Arc<FactRow>>, usize)> {
+    if ids.is_empty() {
+        return Ok((HashMap::new(), 0));
+    }
+    let (rows, taken) = KEYED_ROWS
+        .get_counted(ds, &ids, FACT_COLUMNS, decode_rows)
+        .await?;
+    Ok((ids.into_iter().zip(rows).collect(), taken))
 }
 
 /// The rows `ids` of index part `ds`, by id: from the row cache, the missing ones in one read.
@@ -2724,6 +2738,9 @@ async fn fact_rows_counted(
     ds: &Dataset,
     ids: Vec<u64>,
 ) -> Result<(HashMap<u64, Arc<FactRow>>, usize)> {
+    if ids.is_empty() {
+        return Ok((HashMap::new(), 0));
+    }
     let columns: Vec<&str> = FACT_COLUMNS.iter().copied().chain(["vec"]).collect();
     let (rows, taken) = FACT_ROWS
         .get_counted(ds, &ids, &columns, decode_rows)
@@ -3738,23 +3755,42 @@ async fn ranked(
     }
     let lists = futures::future::try_join_all(queries).await?;
     slow.mark("lists");
+    // Only a keyword list's rows need their embedding (a keyword hit is scored by vector from it, `for_list`); a
+    // vector list's distance comes with its ids. So the rows only vector lists name are read without it, a
+    // tenth of the bytes, from the cache that keeps rows that way ([`KEYED_ROWS`]): on a production deployment
+    // most of a search's time was its rows read from storage, 1 to 5 s, the embeddings most of their bytes.
     let fetched = futures::future::try_join_all(parts.iter().enumerate().map(|(part, (ds, _))| {
-        let ids: Vec<u64> = lists
-            .iter()
-            .filter(|l| l.0 == part)
-            .flat_map(|l| l.2.iter().map(|(id, _)| *id))
-            .collect();
+        let mut keyword_ids: Vec<u64> = vec![];
+        let mut vector_ids: Vec<u64> = vec![];
+        for l in lists.iter().filter(|l| l.0 == part) {
+            let to = match l.1 {
+                Some(_) => &mut keyword_ids,
+                None => &mut vector_ids,
+            };
+            to.extend(l.2.iter().map(|(id, _)| *id));
+        }
+        let with_vec: HashSet<u64> = keyword_ids.iter().copied().collect();
+        vector_ids.retain(|id| !with_vec.contains(id));
         let log = &slow.lists;
         async move {
             let t = std::time::Instant::now();
-            let asked = ids.len();
-            let (rows, taken) = fact_rows_counted(ds, ids).await?;
+            let asked = (keyword_ids.len(), vector_ids.len());
+            let (with, without) = tokio::try_join!(
+                fact_rows_counted(ds, keyword_ids),
+                keyed_rows_counted(ds, vector_ids)
+            )?;
             if let Ok(mut l) = log.lock() {
                 l.push(format!(
-                    "part {part} rows {} ms {taken} of {asked} taken from storage",
-                    t.elapsed().as_millis()
+                    "part {part} rows {} ms {} of {} taken from storage, {} of {} without the embedding",
+                    t.elapsed().as_millis(),
+                    with.1 + without.1,
+                    asked.0 + asked.1,
+                    without.1,
+                    asked.1
                 ));
             }
+            let mut rows = with.0;
+            rows.extend(without.0);
             anyhow::Ok(rows)
         }
     }))
