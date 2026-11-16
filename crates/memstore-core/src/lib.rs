@@ -3591,18 +3591,19 @@ impl Store {
         }
     }
 
-    /// What read each of `ids` on main, by any extractor: (extractor, the facts it kept, or [`FAILED_TRY`] for a
-    /// failed try), one entry a read. An episode nothing has read yet is absent.
+    /// What read each of `ids` on main as `session` sees it (its commits), by any extractor: (extractor, the facts
+    /// it kept, or [`FAILED_TRY`] for a failed try), one entry a read. An episode nothing has read yet is absent. A
+    /// read the session can't see yet isn't counted, so it is never told an episode was read while the facts that
+    /// read made are still beyond it.
     pub async fn episode_reads(
         &self,
-        scope: &Scope,
+        session: &Session,
         ids: &HashSet<String>,
     ) -> Result<HashMap<String, Vec<(String, i64)>>> {
-        let ns = scope.namespace();
-        let (vis, rows) = tokio::try_join!(
-            self.visibility(scope, MAIN),
-            self.side_rows(&ns, EXTRACTIONS)
-        )?;
+        let vis = session.vis();
+        let rows = self
+            .side_rows(&session.scope().namespace(), EXTRACTIONS)
+            .await?;
         let mut out: HashMap<String, Vec<(String, i64)>> = HashMap::new();
         for b in rows.iter() {
             let (commit, ep, by, facts) = (

@@ -2754,6 +2754,77 @@ pub async fn run(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> 
     run_on(store, scope, MAIN, ex, limit).await
 }
 
+/// Where Studio's "Add to memory" (`/learn`) files what a person adds: a starter document per person and item.
+pub const ADDED: &str = "starter/added/";
+
+/// The actor of the empty commit `/learn` makes beside what it adds for extraction to read (the person after it). A
+/// server that serves without extracting (`AMPUP_MEMORY_ROLE=serve`) can't wake the one that extracts in-process, so
+/// it says so in the ledger every server reads ([`Store::committed_by`]), and the one that extracts reads what was
+/// added at once ([`run_added`]) rather than at its next round.
+pub const ADDED_WAKE: &str = "learn:added:";
+
+/// This server's turn at extracting `scope`, one at a time: a round ([`run`]) and a read of what was just added
+/// ([`run_added`]) would otherwise read the same episode twice. Waits for it.
+pub async fn turn(scope: &Scope) -> tokio::sync::OwnedMutexGuard<()> {
+    turn_of(scope).lock_owned().await
+}
+
+/// [`turn`], if no one has it now.
+pub fn try_turn(scope: &Scope) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    turn_of(scope).try_lock_owned().ok()
+}
+
+fn turn_of(scope: &Scope) -> Arc<tokio::sync::Mutex<()>> {
+    static TURNS: LazyLock<Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(Default::default);
+    TURNS
+        .lock()
+        .unwrap()
+        .entry(scope.namespace())
+        .or_default()
+        .clone()
+}
+
+/// Read what people added to `scope` in Studio (`/learn`, its [`ADDED`] documents) that hasn't been read, as [`run`]
+/// would read it, and nothing else, up to `limit`. A round of [`run`] ends once every scope in it has read its
+/// backlog; a person waiting on a receipt doesn't wait for that.
+pub async fn run_added(store: &Store, scope: &Scope, ex: &Extractor, limit: usize) -> Result<Run> {
+    let ids = store
+        .pin(scope, MAIN)
+        .await?
+        .newest_versions_under(ADDED, usize::MAX);
+    if ids.is_empty() {
+        return Ok(Run::default());
+    }
+    let active: Vec<goals::Contract> = goals::contract_on(store, scope, MAIN)
+        .await?
+        .into_iter()
+        .collect();
+    let mut done = goals::run(store, scope, MAIN, ex, &active, limit, None, Some(&ids)).await?;
+    let rest = limit.saturating_sub(done.episodes + done.failed);
+    if rest > 0
+        && let Some(only) = unclaimed(store, scope).await?
+    {
+        // Of them, those goal-blind extraction reads: all, or those among the starter documents it reads.
+        let only: HashSet<String> = match only {
+            None => ids,
+            Some(starters) => ids.intersection(&starters).cloned().collect(),
+        };
+        if !only.is_empty() {
+            done.add(&run_with(store, scope, ex, rest, &active, Some(&only), None, false).await?);
+        }
+    }
+    if done.refused > 0 {
+        REFUSALS
+            .lock()
+            .unwrap()
+            .entry(scope.namespace())
+            .or_default()
+            .facts += done.refused as u64;
+    }
+    Ok(done)
+}
+
 /// The schema's contract on `branch`, over the episodes `only` names (a session branch's own,
 /// [`crate::sessions::tend_branches`]): what main had when the branch was made is main's to read, so it is never
 /// read twice.
@@ -2794,7 +2865,7 @@ pub async fn run_on(
         && branch == MAIN
         && let Some(only) = unclaimed(store, scope).await?
     {
-        done.add(&run_with(store, scope, ex, rest, &active, only.as_ref(), None).await?);
+        done.add(&run_with(store, scope, ex, rest, &active, only.as_ref(), None, true).await?);
     }
     if done.refused > 0 {
         REFUSALS
@@ -2857,6 +2928,7 @@ pub async fn dry_run_on(
                 &active,
                 only.as_ref(),
                 Some(&mut report),
+                true,
             )
             .await?,
         );
@@ -2864,6 +2936,7 @@ pub async fn dry_run_on(
     Ok((r, report))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_with(
     store: &Store,
     scope: &Scope,
@@ -2872,6 +2945,7 @@ async fn run_with(
     active: &[goals::Contract],
     only: Option<&HashSet<String>>,
     mut dry: Option<&mut Vec<Value>>,
+    records: bool,
 ) -> Result<Run> {
     let schema = store.schema(scope, MAIN).await?;
     // A scope a strict schema types is read with the schema offered, as its contract reads (an open schema, or
@@ -2896,11 +2970,12 @@ async fn run_with(
     };
     // Episodes the schema's `extract` section names are its to extract. A goal's old document is about the
     // memory, not memory: nothing reads it for facts. `only` narrows it further (to the starter documents, where
-    // nothing else is extracted).
+    // nothing else is extracted), and `records` adds the records of sessions that ended.
     let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| {
         !goals::claimed(active.first(), e)
             && !e.source.starts_with("goal:")
-            && (only.is_none_or(|ids| starter(e, ids)) && typed(scope, e) || ended_record(e))
+            && (only.is_none_or(|ids| starter(e, ids)) && typed(scope, e)
+                || records && ended_record(e))
     };
     // The facts the engine extracted (any model), for reconcile's repeat check, grown as this run commits, and
     // whether reconcile may record facts that disagree as in conflict ([`crate::conflicts`]): read once there is

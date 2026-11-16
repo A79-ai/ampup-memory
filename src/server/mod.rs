@@ -1107,6 +1107,74 @@ pub async fn serve_with(
                 });
             }
         }
+        // What a person just added in Studio (`/learn`), read at once (`crate::extract::run_added`), for its
+        // receipt: not when the round below next reaches its scope, which waits for every scope's backlog. The
+        // server that took it says so in the ledger (`crate::extract::ADDED_WAKE`), so the one that extracts finds
+        // it whichever server took it (one that only serves extracts nothing), within seconds, and at once when it
+        // was this one ([`learn::WAKE`]).
+        {
+            let (st, lst, ex) = (state.clone(), state.clone(), ex.clone());
+            lst.background(async move {
+                let mut walk = ScopeWalk::default();
+                let mut scopes: Vec<Scope> = vec![];
+                // A few minutes back: what was added just before this server took the lease.
+                let mut since = crate::now_micros() - 300_000_000;
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(ADDED_POLL) => {}
+                        _ = learn::WAKE.notified() => {}
+                    }
+                    if !st.writer.holds() {
+                        continue;
+                    }
+                    let store = st.writing_store();
+                    // Fresh: another server wrote it, which this one's cached ledger may not show yet.
+                    store.invalidate(crate::SYSTEM_NS, "ledger");
+                    let added = match store.committed_by(crate::extract::ADDED_WAKE, since).await {
+                        Ok((added, newest)) => {
+                            since = newest;
+                            added
+                        }
+                        Err(e) => {
+                            eprintln!("learn: the ledger couldn't be read: {e:#}");
+                            continue;
+                        }
+                    };
+                    if added.is_empty() {
+                        continue;
+                    }
+                    if added
+                        .iter()
+                        .any(|ns| !scopes.iter().any(|s| s.namespace() == *ns))
+                    {
+                        scopes = walk.next(&st, &store).await;
+                    }
+                    let dir = crate::people::directory::Directory::load(&store).await.ok();
+                    for scope in scopes.iter().filter(|s| added.contains(&s.namespace())) {
+                        if !cell::mine(scope) || !st.writer.holds() {
+                            continue;
+                        }
+                        let ex = match dir.as_ref().and_then(|d| d.model(scope, |s| s.extract_model.as_ref())) {
+                            Some(m) => ex.with_model(&m),
+                            None => ex.clone(),
+                        };
+                        let asked = std::time::Instant::now();
+                        // After a round reading this scope, if one is: they would read the same episodes.
+                        let _turn = crate::extract::turn(scope).await;
+                        store.invalidate(&scope.namespace(), crate::EPISODES);
+                        let read = crate::extract::run_added(&store, scope, &ex, 50);
+                        match crate::log_org::with(scope.org_name(), read).await {
+                            Ok(r) if r.episodes + r.failed > 0 => eprintln!(
+                                "extracted what was added to {scope} in {:.1}s: {} episodes, {} facts ({} refused by the schema), {} ended, {} failed",
+                                asked.elapsed().as_secs_f64(), r.episodes, r.facts, r.refused, r.closed, r.failed
+                            ),
+                            Ok(_) => {}
+                            Err(e) => eprintln!("extraction of what was added to {scope} failed: {e:#}"),
+                        }
+                    }
+                }
+            });
+        }
         let ext = state.clone();
         ext.background(async move {
             // While the API is down (every call this round failed for want of it), wait twice as long
@@ -1114,11 +1182,7 @@ pub async fn serve_with(
             let mut wait = every;
             let mut walk = ScopeWalk::default();
             loop {
-                // Or at once when something was just added by hand (`/learn`), for its receipt.
-                tokio::select! {
-                    _ = tokio::time::sleep(wait) => {}
-                    _ = learn::WAKE.notified() => {}
-                }
+                tokio::time::sleep(wait).await;
                 if !st.writer.holds() {
                     continue;
                 }
@@ -1135,6 +1199,10 @@ pub async fn serve_with(
                         if !lease.holds() {
                             return (read, down, waiting);
                         }
+                        // What was just added there is being read: this round comes back to it next time.
+                        let Some(_turn) = crate::extract::try_turn(&scope) else {
+                            return (read, down, waiting);
+                        };
                         // The org's (or team's) extraction model, where the operator chose one.
                         let ex = &match dir.as_ref().and_then(|d| d.model(&scope, |s| s.extract_model.as_ref())) {
                             Some(m) => ex.with_model(&m),
@@ -4014,6 +4082,10 @@ fn ready_timeout() -> Duration {
             .unwrap_or(300),
     )
 }
+
+/// How often the server that extracts looks in the ledger for what was just added in Studio on another server
+/// ([`crate::extract::ADDED_WAKE`]).
+const ADDED_POLL: Duration = Duration::from_secs(3);
 
 /// What this server does (`AMPUP_MEMORY_ROLE`), so index builds and the rest of the background writing can run
 /// apart from the servers answering reads: their memory spikes then never land beside a query.
@@ -7332,7 +7404,8 @@ async fn handle(
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
         let args = serde_json::from_slice::<Value>(&body).unwrap_or_default();
-        return Ok(match learn::status(&store, &session, &who, &args).await {
+        let receipt = learn::status(&state, &store, &session, &who, &args).await;
+        return Ok(match receipt {
             Ok(v) => {
                 crate::usage::METER.op(crate::usage::Op::Read, who.user());
                 reply(StatusCode::OK, v)

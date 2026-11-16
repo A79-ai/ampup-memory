@@ -8,7 +8,8 @@
 //!   an agent's note; an Ask answer kept stays a note (its words are the model's). Each is filed as a starter
 //!   document (`starter/added/...`), so extraction reads it wherever it reads anything ([`crate::extract::STARTER`]),
 //!   even where it reads nothing else no goal names. The same text added again is the same episode, not a new one.
-//!   Answers each item's episode id (`added`), and each item refused with why (`refused`), then wakes extraction.
+//!   Answers each item's episode id (`added`), and each item refused with why (`refused`), then wakes extraction
+//!   through the ledger ([`crate::extract::ADDED_WAKE`]): it reads what was added within seconds.
 //! - `POST /learn/status {episode_ids}` answers what extraction made of them so far: a receipt, per episode,
 //!   whether it has been read (`pending`, `read`, `failed`, `not_read`: nothing here reads it, as
 //!   [`crate::extract::reads`] decides, the scope's schema included), the facts it gave that the caller may
@@ -41,9 +42,10 @@ const TEXT_TYPES: [&str; 12] = [
     "txt", "text", "md", "markdown", "csv", "tsv", "json", "jsonl", "ndjson", "yaml", "yml", "log",
 ];
 /// Where what is added is filed: a starter document per person (a hash of who added it) and item.
-const DOCUMENTS: &str = "starter/added/";
+const DOCUMENTS: &str = crate::extract::ADDED;
 
-/// Wakes the extraction loop: something was just added, so its round starts now rather than at its next tick.
+/// Wakes the read of what was just added on this server (`crate::extract::run_added`), so it looks at the ledger now
+/// rather than at its next tick.
 pub(super) static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
 /// Whether this server extracts at all (a model configured, `AMPUP_MEMORY_EXTRACT` not `off`), as it started.
@@ -131,10 +133,16 @@ pub(super) async fn add(
             },
         }
     }
-    if fresh {
-        WAKE.notify_one();
-    }
     let reading = to_read(store, scope, &kept).await?;
+    // Something new to read: said in the ledger, where the server that extracts finds it within seconds, whichever
+    // server that is (one that only serves never extracts), and that one is woken now if it is this one.
+    if fresh && !reading.is_empty() {
+        let actor = format!("{}{}", crate::extract::ADDED_WAKE, who.user());
+        match store.commit_record(scope, &actor, &[]).await {
+            Ok(_) => WAKE.notify_one(),
+            Err(e) => eprintln!("learn: {scope}'s extraction couldn't be woken: {e:#}"),
+        }
+    }
     for a in &mut added {
         a["read"] = json!(reading.contains(a["episode_id"].as_str().unwrap_or_default()));
     }
@@ -151,6 +159,7 @@ pub(super) async fn add(
 /// `POST /learn/status`: the receipt of `episode_ids` as the caller may read them (an id they can't read answers
 /// as `unknown`, as one that doesn't exist does). `done` once none is pending.
 pub(super) async fn status(
+    state: &State,
     store: &Store,
     session: &Session,
     who: &Principal,
@@ -181,25 +190,26 @@ pub(super) async fn status(
     let set: HashSet<String> = seen.iter().cloned().collect();
     let reads = match set.is_empty() {
         true => Default::default(),
-        false => store.episode_reads(&scope, &set).await?,
+        false => store.episode_reads(session, &set).await?,
     };
     // The facts citing them that the caller may read, current ones: a column scan for each id, then exactly.
-    let facts = match seen.is_empty() {
-        true => vec![],
-        false => {
-            let cites = Filter::Or(
-                seen.iter()
-                    .map(|id| Filter::Contains(Col::Sources, id.clone()))
-                    .collect(),
-            );
-            session
-                .read_where(store, who, &cites, Some(i64::MAX))
-                .await?
-                .into_iter()
-                .filter(|f| !crate::is_note_fact(f))
-                .collect()
-        }
-    };
+    let mut facts = citing(store, session, who, &seen).await?;
+    // A read that found facts, none of which shows here: the read is in the ledger this session pinned, but its
+    // facts may be beyond this server's cached copy of the facts table (another server committed them, and the
+    // two are refreshed apart). Read that again first, rather than tell the person the read found nothing: the
+    // facts were committed with the read, so a copy loaded now holds them.
+    let unseen = seen.iter().any(|id| {
+        reads.get(id).is_some_and(|rows| {
+            rows.iter()
+                .any(|(by, n)| *n > 0 && !by.starts_with("compile:"))
+        }) && !facts
+            .iter()
+            .any(|f| f.source_episodes.iter().any(|e| e == id))
+    });
+    if unseen {
+        store.invalidate(&scope.namespace(), crate::FACTS);
+        facts = citing(store, session, who, &seen).await?;
+    }
     // Each entity the facts are about, and whether memory knew it before: a fact about it the caller may read
     // that cites none of these episodes.
     let entities: Vec<String> = facts
@@ -346,7 +356,59 @@ pub(super) async fn status(
             v
         })
         .collect();
+    // On a server that doesn't extract (it doesn't hold the writer lease), what the one that does commits shows here
+    // only once this one's cached tables are read again: while a person waits on a receipt, that is at its next
+    // look, not when they next age out.
+    if pending && !state.writer.holds() {
+        fresh(store, &scope);
+    }
     Ok(json!({"done": !pending, "extraction": mode, "items": items}))
+}
+
+/// The current facts citing any of `ids` that `who` may read, notes' own facts aside: a column scan for each id,
+/// then exactly.
+async fn citing(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    ids: &[String],
+) -> Result<Vec<crate::Fact>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let cites = Filter::Or(
+        ids.iter()
+            .map(|id| Filter::Contains(Col::Sources, id.clone()))
+            .collect(),
+    );
+    Ok(session
+        .read_where(store, who, &cites, Some(i64::MAX))
+        .await?
+        .into_iter()
+        .filter(|f| !crate::is_note_fact(f))
+        .collect())
+}
+
+/// How often a scope's tables are read again for a receipt waiting on another server's extraction: each is a
+/// catalog load.
+const FRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Have `scope`'s next read see what was committed since (the ledger, its reads and facts), at most every
+/// [`FRESH_EVERY`].
+fn fresh(store: &Store, scope: &Scope) {
+    static LAST: LazyLock<std::sync::Mutex<BTreeMap<String, std::time::Instant>>> =
+        LazyLock::new(Default::default);
+    let ns = scope.namespace();
+    {
+        let mut last = LAST.lock().unwrap();
+        if last.get(&ns).is_some_and(|t| t.elapsed() < FRESH_EVERY) {
+            return;
+        }
+        last.insert(ns.clone(), std::time::Instant::now());
+    }
+    store.invalidate(crate::SYSTEM_NS, "ledger");
+    store.invalidate(&ns, crate::EXTRACTIONS);
+    store.invalidate(&ns, crate::FACTS);
 }
 
 /// Of `eps` (as extraction sees them: source, document, when), those extraction will read for facts
