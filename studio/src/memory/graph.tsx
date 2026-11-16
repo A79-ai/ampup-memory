@@ -306,7 +306,7 @@ export function GraphSection({
               {total.toLocaleString()}
             </b>{" "}
             (owned entities and ones with changes waiting always shown). Open any other from
-            Explorer or Retrieval.
+            Explorer or Search.
           </>
         )}
       </p>

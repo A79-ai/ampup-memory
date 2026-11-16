@@ -118,6 +118,8 @@ export type Selection = { org: string; team?: string; branch?: string };
 
 /** What the page shows: the Explorer's focus, a search, the Tools, the schema or the goals. */
 export type Focus =
+  /** Home: what changed in the memory, what it answered, what needs the reader. */
+  | { kind: "home" }
   | { kind: "folder"; path: string[] }
   | { kind: "entity"; path: string[] }
   | { kind: "skill"; path: string[] }

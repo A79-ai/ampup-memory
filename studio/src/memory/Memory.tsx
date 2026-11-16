@@ -10,6 +10,7 @@ import type { Branch, Focus, Me, Selection } from "./types";
 import { Icon } from "./ui";
 import { ReviewSection } from "./review";
 import { GraphSection } from "./graph";
+import { Home } from "./home";
 import { Advice, AdviceServing, Branches, NotAnswered, Owners, People } from "../studio/Admin";
 import { AdvicePage } from "../studio/AdvicePage";
 import { Learned } from "../studio/Learned";
@@ -21,13 +22,15 @@ import "./memory.css";
 import "../theme.css";
 
 // The focus lives in the address bar's hash, so a view can be linked to and survives a reload:
+//   #/w/                    Home (what changed, what it answered, what needs you)
 //   #/f/sources/slack/C09   a folder      #/e/entities/deal/42   an entity
-//   #/x/<episode id>        an episode    #/q/<text>             a search (Retrieval)
+//   #/f/sessions/…          the reader's sessions (Answers › Sessions)
+//   #/x/<episode id>        an episode    #/q/<text>             a search (Search › Facts)
 //   #/s/skills/<goal>/<slug> a compiled skill (or its goal's index)
 //   #/t/<tool>              the Tools, a tool picked
 //   #/m/<type>              the Schema, a type picked
 //   #/g/                    the Goals
-//   #/a/<parts>/<question>  Retrieval's Look up: a question, and which of facts (f), advice (a), episodes (e) it uses
+//   #/a/<parts>/<question>  Search › Look up: a question, and which of facts (f), advice (a), episodes (e) it uses
 //   #/n/                    Ask: an agent answers on arms (its conversation isn't in the link)
 //   #/h/                    Handover        #/p/<person>  People (a person's activity, or everyone's)
 //   #/v/                    Advice's trail  #/b/          Branches       #/o/  Owners
@@ -45,6 +48,8 @@ function toHash(f: Focus | null): string {
   if (!f) return "";
   const enc = (p: string[]) => p.map(encodeURIComponent).join("/");
   switch (f.kind) {
+    case "home":
+      return "#/w/";
     case "folder":
       return `#/f/${enc(f.path)}`;
     case "entity":
@@ -92,11 +97,13 @@ function toHash(f: Focus | null): string {
 
 function fromHash(hash: string): Focus | null {
   const h = viewOf(hash);
-  const m = /^#\/([fesxqtmganhpvkbourcdl])\/(.*)$/.exec(h);
+  const m = /^#\/([wfesxqtmganhpvkbourcdl])\/(.*)$/.exec(h);
   if (!m) return null;
   const rest = m[2] ?? "";
   const segs = rest ? rest.split("/").map(decodeURIComponent) : [];
   switch (m[1]) {
+    case "w":
+      return { kind: "home" };
     case "f":
       return { kind: "folder", path: segs };
     case "e":
@@ -158,8 +165,12 @@ function navigate(url: string) {
   dispatchEvent(new Event(NAVIGATE));
 }
 
-/** The sections of the sidebar. A focus belongs to one: a skill to Skills, a search to Retrieval. */
+/**
+ * The sections of the sidebar. A focus belongs to one: a skill to Skills, a search or a look-up to Search, a
+ * conversation's trace to Sessions.
+ */
 type Section =
+  | "home"
   | "handover"
   | "people"
   | "advice"
@@ -171,8 +182,9 @@ type Section =
   | "review"
   | "explorer"
   | "graph"
-  | "retrieval"
+  | "search"
   | "ask"
+  | "sessions"
   | "schema"
   | "skills"
   | "tools"
@@ -193,11 +205,13 @@ const NEEDS: Partial<Record<Section, keyof Resolved>> = {
 function sectionOf(f: Focus | null, start: Section): Section {
   if (!f) return start;
   switch (f.kind) {
+    case "home":
+      return "home";
     case "tools":
       return "tools";
     case "search":
     case "ask":
-      return "retrieval";
+      return "search";
     case "schema":
       return "schema";
     case "goals":
@@ -214,7 +228,8 @@ function sectionOf(f: Focus | null, start: Section): Section {
     case "gaps":
       return f.kind;
     case "conversation":
-      return "people";
+      // A trace is an answer's, read by the org's admins (Memory below sends anyone else elsewhere).
+      return "sessions";
     case "agent":
       return "ask";
     case "review":
@@ -223,15 +238,19 @@ function sectionOf(f: Focus | null, start: Section): Section {
     case "skill":
       return "skills";
     case "folder":
-      return f.path[0] === "skills" ? "skills" : "explorer";
+      return f.path[0] === "skills" ? "skills" : f.path[0] === "sessions" ? "sessions" : "explorer";
     default:
       return "explorer";
   }
 }
-const SECTIONS: {
-  group: string;
-  items: { id: Section; label: string; icon: string; to: Focus; reads: boolean }[];
-}[] = [
+type Item = { id: Section; label: string; icon: string; to: Focus; reads: boolean };
+// The sidebar follows a builder's journey: feed the memory and see what it learned (Memory), fix it (Review),
+// see it used (Answers), know it pays off (Impact), and shape what it learns (Build). Home sums them up.
+const SECTIONS: { group: string; items: Item[] }[] = [
+  {
+    group: "",
+    items: [{ id: "home", label: "Home", icon: "home", to: { kind: "home" }, reads: true }],
+  },
   {
     group: "Memory",
     items: [
@@ -242,45 +261,47 @@ const SECTIONS: {
         to: { kind: "folder", path: [] },
         reads: true,
       },
-      { id: "graph", label: "Graph", icon: "schema", to: { kind: "graph" }, reads: true },
+      { id: "graph", label: "Graph", icon: "entity", to: { kind: "graph" }, reads: true },
+      // Facts (a search) and Look up (a question through the agent tools): one page, two modes.
       {
-        id: "retrieval",
-        label: "Retrieval",
+        id: "search",
+        label: "Search",
         icon: "search",
         to: { kind: "search", query: "" },
         reads: true,
       },
       { id: "ask", label: "Ask", icon: "chat", to: { kind: "agent" }, reads: true },
-      { id: "schema", label: "Schema", icon: "schema", to: { kind: "schema" }, reads: true },
-      {
-        id: "skills",
-        label: "Skills",
-        icon: "skill",
-        to: { kind: "folder", path: ["skills"] },
-        reads: true,
-      },
-      { id: "tools", label: "Tools", icon: "tools", to: { kind: "tools" }, reads: true },
     ],
   },
-  // Who decides what reaches main. Empty until an org assigns owners or runs agents on branches, so it sits
-  // apart from the day-to-day health of the memory.
+  // Who decides what reaches main: the proposals and conflicts waiting, and who owns what.
   {
-    group: "Governance",
+    group: "Review",
     items: [
       { id: "review", label: "Review", icon: "check", to: { kind: "review" }, reads: true },
       { id: "owners", label: "Owners", icon: "lock", to: { kind: "owners" }, reads: true },
+    ],
+  },
+  // What the memory answered: the reader's sessions, and (for the org's admins) each conversation's trace.
+  {
+    group: "Answers",
+    items: [
       {
-        id: "branches",
-        label: "Branches",
-        icon: "branch",
-        to: { kind: "branches" },
+        id: "sessions",
+        label: "Sessions",
+        icon: "notes",
+        to: { kind: "folder", path: ["sessions"] },
         reads: true,
       },
     ],
   },
+  // Whether it pays off: the advice served and how it went, what it learned, what it couldn't answer, who uses it.
   {
-    group: "Health",
+    group: "Impact",
     items: [
+      { id: "advice", label: "Advice", icon: "skill", to: { kind: "advice" }, reads: true },
+      // What it learned: every lesson the person may read (their own and the team's; an admin's, everyone's).
+      { id: "learned", label: "Learned", icon: "history", to: { kind: "learned" }, reads: true },
+      { id: "gaps", label: "Not answered", icon: "quote", to: { kind: "gaps" }, reads: true },
       {
         id: "handover",
         label: "Handover",
@@ -289,15 +310,30 @@ const SECTIONS: {
         reads: false,
       },
       { id: "people", label: "People", icon: "user", to: { kind: "people" }, reads: true },
-      { id: "gaps", label: "Not answered", icon: "quote", to: { kind: "gaps" }, reads: true },
-      { id: "advice", label: "Advice", icon: "skill", to: { kind: "advice" }, reads: true },
-      // What it learned: every lesson the person may read (their own and the team's; an admin's, everyone's).
-      { id: "learned", label: "Learned", icon: "history", to: { kind: "learned" }, reads: true },
     ],
   },
+  // What shapes what it learns: the types, the goals, the compiled skills, the branches, the tools agents call.
   {
-    group: "Ingestion",
-    items: [{ id: "goals", label: "Goals", icon: "goal", to: { kind: "goals" }, reads: false }],
+    group: "Build",
+    items: [
+      { id: "schema", label: "Schema", icon: "schema", to: { kind: "schema" }, reads: true },
+      { id: "goals", label: "Goals", icon: "goal", to: { kind: "goals" }, reads: false },
+      {
+        id: "skills",
+        label: "Skills",
+        icon: "skill",
+        to: { kind: "folder", path: ["skills"] },
+        reads: true,
+      },
+      {
+        id: "branches",
+        label: "Branches",
+        icon: "branch",
+        to: { kind: "branches" },
+        reads: true,
+      },
+      { id: "tools", label: "Tools", icon: "tools", to: { kind: "tools" }, reads: true },
+    ],
   },
 ];
 
@@ -309,7 +345,8 @@ export interface MemoryStudioProps {
   org: string;
   /** Who may read the memory: false shows only the sections that don't (Goals, Handover). */
   canBrowse?: boolean;
-  start?: "explorer" | "goals" | "handover";
+  /** The section a link without a view opens on: Home unless given. */
+  start?: "home" | "explorer" | "goals" | "handover";
   /** The host's Goals section (slot `goals`), drawn in its own styles beside the sidebar. */
   goals?: React.ReactNode;
   /** The host's Handover section (slot `handover`), for the org's admins: the first section when given. */
@@ -321,23 +358,29 @@ export interface MemoryStudioProps {
   admin?: boolean;
   /** Light, dark, or the system's (`system`). Light unless given. */
   theme?: "light" | "dark" | "system";
+  /**
+   * Where the host connects a source and an agent to the memory (a console's Sources and setup pages), for Home's
+   * actions and a new memory's guide. Without them, Home says how instead.
+   */
+  connect?: { sources?: string; agents?: string };
 }
 
 /**
- * An org's memory, laid out like OpenViking Studio. A sidebar of sections (Explorer, Retrieval, Schema, Skills,
- * Tools, and what the transport and the host add) beside the one picked. The memory is read as the caller, the
- * schema too; who can't read it sees only the host's sections (`goals`, `handover`), drawn in the host's own
- * styles beside this.
+ * An org's memory, laid out like OpenViking Studio. A sidebar of sections (Home, then the memory, its review, what
+ * it answered, its impact and what builds it, as the transport and the host allow) beside the one picked. The
+ * memory is read as the caller, the schema too; who can't read it sees only the host's sections (`goals`,
+ * `handover`), drawn in the host's own styles beside this.
  */
 export function MemoryStudio({
   transport,
   org,
   canBrowse = true,
-  start = "explorer",
+  start = "home",
   goals,
   handover,
   admin: isAdmin,
   theme = "light",
+  connect,
 }: MemoryStudioProps) {
   // Every call the pages make below goes through it.
   setTransport(transport);
@@ -358,7 +401,11 @@ export function MemoryStudio({
   // A view's options (`?…` after it) are read by the view itself: changing one doesn't move the focus.
   const view = viewOf(hash);
   const focus = useMemo(() => fromHash(view), [view]);
-  const wanted = sectionOf(focus, canBrowse || start === "handover" ? start : "goals");
+  // A trace is the org's admins' to read: anyone else lands on the first section they have.
+  const wanted =
+    focus?.kind === "conversation" && !admin
+      ? "people"
+      : sectionOf(focus, canBrowse || start === "handover" ? start : "goals");
   const visible = SECTIONS.map((g) => ({
     ...g,
     items: g.items.filter(
@@ -432,7 +479,7 @@ export function MemoryStudio({
     const h = toHash(f);
     if (h !== location.hash) navigate(`${location.pathname}${location.search}${h}`);
   }, []);
-  // ⌘K (or Ctrl+K, or /) opens Retrieval with its box focused, from anywhere but a text field.
+  // ⌘K (or Ctrl+K, or /) opens Search with its box focused, from anywhere but a text field.
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
       const typing =
@@ -536,7 +583,7 @@ export function MemoryStudio({
       {pickers}
       {visible.map((g) => (
         <div key={g.group} className="studio-group">
-          <div className="side-section">{g.group}</div>
+          {g.group && <div className="side-section">{g.group}</div>}
           {g.items.map((i) => (
             <button
               key={i.id}
@@ -595,6 +642,7 @@ export function MemoryStudio({
   }
 
   if (
+    (section === "sessions" && focus?.kind === "conversation") ||
     section === "people" ||
     section === "advice" ||
     section === "learned" ||
@@ -809,9 +857,27 @@ export function MemoryStudio({
         {banners}
         <section className="pane">
           <div className="pane-inner">
-            {section === "ask" ? (
+            {section === "home" ? (
+              <Home
+                key={selKey}
+                sel={sel}
+                scope={sel.team ? `Team ${sel.team}` : org}
+                me={me?.user}
+                admin={admin}
+                can={can}
+                href={(f, options) => {
+                  const o = new URLSearchParams(options);
+                  return `${toHash(f)}${o.size ? `?${o}` : ""}`;
+                }}
+                connect={connect}
+                // Mount points, wired as their components land: the "Add to memory" control, and the last
+                // dream's summary with the decisions waiting on the reader. Home shows nothing for either until then.
+                addToMemory={undefined}
+                dreamSummary={undefined}
+              />
+            ) : section === "ask" ? (
               <Agent sel={sel} />
-            ) : section === "retrieval" ? (
+            ) : section === "search" ? (
               <>
                 <div className="ask-modes" role="tablist" aria-label="Search">
                   <button
@@ -884,12 +950,25 @@ export function MemoryStudio({
                       />
                     ) : (
                       <div className="retrieval-start">
-                        <div className="eyebrow">Retrieval</div>
+                        <div className="eyebrow">Search</div>
                         <h1 className="title">Search the org's memory</h1>
                         <p className="muted">
                           The 30 facts that best match, current and past, each with the quote it
                           rests on and the episodes that say it. Searches read as you, so they find
                           what you can read.
+                        </p>
+                        <p className="muted">
+                          To see what an agent gets for a question (facts, advice and the episodes
+                          behind them, through its tools), use{" "}
+                          <button
+                            className="link"
+                            onClick={() =>
+                              go({ kind: "ask", question: query.trim(), parts: "fae" })
+                            }
+                          >
+                            Look up
+                          </button>
+                          .
                         </p>
                       </div>
                     )}
@@ -906,13 +985,37 @@ export function MemoryStudio({
                 onFocus={go}
               />
             ) : (
+              // Skills and Sessions: the Explorer's own folder, on a page of its own.
               <>
+                {section === "sessions" && (
+                  <div className="banner banner-note">
+                    <Icon name="notes" size={14} />
+                    <span>
+                      Your sessions, as the memory kept them.
+                      {admin ? (
+                        <>
+                          {" "}
+                          Everyone&rsquo;s, with each conversation&rsquo;s trace:{" "}
+                          <button className="link" onClick={() => go({ kind: "people" })}>
+                            People
+                          </button>
+                          .
+                        </>
+                      ) : null}{" "}
+                      The advice served in them:{" "}
+                      <button className="link" onClick={() => go({ kind: "advice" })}>
+                        Advice
+                      </button>
+                      .
+                    </span>
+                  </div>
+                )}
                 {crumbs}
                 <Inspector
                   focus={
                     focus?.kind === "skill" || focus?.kind === "folder"
                       ? focus
-                      : { kind: "folder", path: ["skills"] }
+                      : { kind: "folder", path: [section === "sessions" ? "sessions" : "skills"] }
                   }
                   sel={sel}
                   onFocus={go}

@@ -50,7 +50,7 @@ export type Capability = boolean | "probe";
 export interface Capabilities {
   /**
    * The org admins' reads (`admin`): People, Not answered, Branches and Owners, each conversation's trace, the
-   * advice trail and its ratification, and Retrieval's "by person" facet.
+   * advice trail and its ratification, and Search's "by person" facet.
    */
   admin?: Capability;
   /** Owner review and the entity graph (`review`): Review, Graph, and an entity's owner on its page. */
