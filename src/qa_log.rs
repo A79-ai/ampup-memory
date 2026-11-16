@@ -709,6 +709,16 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
     Ok(newest(&vis, &decoded, goal))
 }
 
+/// [`list`] read through main's last visibility state while the next is built ([`Store::lagging_visibility`]),
+/// for a page that shows the log: it never holds what was just taken away (a forget, a retraction, an erasure),
+/// but a row written a moment ago may not be in it yet. Never for finding an entry just written.
+pub async fn list_lagging(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
+    let vis = store.lagging_visibility(scope, MAIN).await?;
+    let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
+    let decoded = decoded(scope, rows);
+    Ok(newest(&vis, &decoded, None))
+}
+
 /// One row of the log as written, decoded.
 struct Row {
     commit: String,

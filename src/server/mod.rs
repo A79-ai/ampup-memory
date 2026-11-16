@@ -8816,9 +8816,14 @@ async fn directory_change(
                 .map_err(|e| Refused(format!("{e:#}")))?,
             None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
         };
-        let log = crate::qa_log::list(&store, &scope, None).await?;
+        // A page of the log: read through the last visibility state, never waiting for a build of what was
+        // just written. One entry asked for by id that isn't in it yet is looked for again in the current state.
+        let mut log = crate::qa_log::list_lagging(&store, &scope).await?;
         let mut v = if req["op"] == "conversation" {
             let id = req["id"].as_str().unwrap_or_default();
+            if !log.iter().any(|l| l.answer_id == id) {
+                log = crate::qa_log::list(&store, &scope, None).await?;
+            }
             let Some(v) = crate::activity::transcript(&store, &scope, &log, id).await? else {
                 return Err(Refused(format!("no entry {id:?} in {scope}'s answer log")).into());
             };

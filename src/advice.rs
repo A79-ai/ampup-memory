@@ -1896,10 +1896,12 @@ pub async fn trail(
     who: &Principal,
     only: Option<&str>,
 ) -> Result<Value> {
-    let session = store.pin(scope, crate::MAIN).await?;
+    // A page of what advice did: the last visibility state serves, never waiting for a build of what was just
+    // written (it never holds what was taken away).
+    let session = store.pin_lagging(scope, crate::MAIN).await?;
     let space = Space::team();
     let map = read_map(&session, store, who, &space).await?;
-    let log = crate::qa_log::list(store, scope, None).await?;
+    let log = crate::qa_log::list_lagging(store, scope).await?;
     let by_id: BTreeMap<&str, &crate::qa_log::Logged> =
         log.iter().map(|l| (l.answer_id.as_str(), l)).collect();
     let Some(m) = &map else {
@@ -2109,14 +2111,15 @@ pub async fn usage(
     every: bool,
     since: i64,
 ) -> Result<Value> {
-    let session = store.pin(scope, crate::MAIN).await?;
+    // A page of how advice is used: the last visibility state serves (see [`trail`]).
+    let session = store.pin_lagging(scope, crate::MAIN).await?;
     let space = Space::team();
     let Some(m) = read_map(&session, store, who, &space).await? else {
         return Ok(json!({"advice": [], "every": every}));
     };
     let bar = crate::sessions::evidence_bar(store, scope).await?;
     let tallies = crate::sessions::evidence(store, scope).await?;
-    let log = crate::qa_log::list(store, scope, None).await?;
+    let log = crate::qa_log::list_lagging(store, scope).await?;
     let conversation = m.conversation();
     let wanted = m
         .notes
