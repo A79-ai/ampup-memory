@@ -31,7 +31,7 @@
 //! the scope's schema on the branch read, with every version committed there; `{"op": "lessons", …}` what it
 //! learned, lesson by lesson, with each one's trail (`crate::lessons`, also `POST /lessons`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -78,7 +78,7 @@ pub(crate) struct Ep {
     pub(crate) occurred_at: i64,
     /// When it was written to memory.
     pub(crate) recorded_at: i64,
-    about: Vec<String>,
+    pub(crate) about: Vec<String>,
 }
 
 impl Ep {
@@ -158,7 +158,11 @@ pub async fn run(
                 .as_array()
                 .and_then(|a| a.iter().map(|s| s.as_str().map(String::from)).collect())
                 .ok_or_else(|| bad("entity needs a path, an array of strings"))?;
-            crate::entity_page::run(store, session, who, &path).await
+            let (page, eps) = tokio::try_join!(
+                crate::entity_page::run(store, session, who, &path),
+                episodes(store, session, who)
+            )?;
+            crate::names::attach(store, session, who, page, &eps).await
         }
         "branches" => branches(store, session.scope(), who).await,
         // The schema the memory is typed with on the branch read, and every version committed there (oldest
@@ -418,7 +422,7 @@ async fn ls(
                 }))
                 .collect();
             children.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-            Ok(page(children))
+            sources_titled(store, session, who, page(children), &eps).await
         }
         Some("entities") if path.len() == 3 => {
             // One entity's facts: read by the entity index, not out of every fact.
@@ -481,7 +485,7 @@ async fn ls(
                     if children.is_empty() && narrow.is_empty() {
                         return Err(NotFound.into());
                     }
-                    Ok(page(children))
+                    named(store, session, who, page(children)).await
                 }
                 _ => Err(NotFound.into()),
             }
@@ -518,10 +522,74 @@ async fn episode(store: &Store, session: &Session, who: &Principal, id: &str) ->
         .filter(|f| f.source_episodes.iter().any(|s| s == id))
         .map(fact_json)
         .collect();
-    Ok(
-        json!({"episode_id": e.id, "source": e.source, "path": path, "occurred_at": e.occurred_at,
-              "about": e.about, "body": text, "truncated": truncated, "facts": cites}),
-    )
+    let titled =
+        crate::arrivals::titled(store, session, who, &[(e.id.clone(), e.source.clone())]).await?;
+    let title = titled.get(&e.id).and_then(|t| t.named.clone());
+    let v = json!({"episode_id": e.id, "source": e.source, "path": path, "occurred_at": e.occurred_at,
+                   "title": title, "about": e.about, "body": text, "truncated": truncated, "facts": cites});
+    crate::names::attach(store, session, who, v, &eps).await
+}
+
+/// A source's page of children with each episode on it titled by what its type says it is (a call by its
+/// recorder's title), when it says ([`crate::arrivals::titled`]).
+async fn sources_titled(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    mut listed: Value,
+    eps: &[Ep],
+) -> Result<Value> {
+    let on_page: HashSet<&str> = listed["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["episode_id"].as_str())
+        .collect();
+    let ask: Vec<(String, String)> = eps
+        .iter()
+        .filter(|e| on_page.contains(e.id.as_str()))
+        .map(|e| (e.id.clone(), e.source.clone()))
+        .collect();
+    if ask.is_empty() {
+        return Ok(listed);
+    }
+    let titled = crate::arrivals::titled(store, session, who, &ask).await?;
+    for c in listed["children"].as_array_mut().into_iter().flatten() {
+        let Some(t) = c["episode_id"].as_str().and_then(|id| titled.get(id)) else {
+            continue;
+        };
+        if let Some(name) = &t.named {
+            c["title"] = json!(name);
+        }
+    }
+    Ok(listed)
+}
+
+/// An entity type's page of entities with each one named ([`crate::names`]) titled by its name.
+async fn named(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    mut listed: Value,
+) -> Result<Value> {
+    let ids: Vec<String> = listed["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["entity"].as_str().map(String::from))
+        .filter(|e| crate::names::opaque(e))
+        .collect();
+    if ids.is_empty() {
+        return Ok(listed);
+    }
+    let eps = episodes(store, session, who).await?;
+    let names = crate::names::of(store, session, who, &ids, &eps).await?;
+    for c in listed["children"].as_array_mut().into_iter().flatten() {
+        if let Some(n) = c["entity"].as_str().and_then(|e| names.get(e)) {
+            c["title"] = json!(n);
+        }
+    }
+    Ok(listed)
 }
 
 /// The compiled skills the caller may read: (slug, document key). The routing indexes (one per audience,

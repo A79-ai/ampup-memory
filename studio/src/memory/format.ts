@@ -17,8 +17,30 @@ export function entityName(entity: string): { type: string; key: string; name: s
   const i = entity.indexOf(":");
   const type = i < 0 ? "" : entity.slice(0, i);
   const key = i < 0 ? entity : entity.slice(i + 1);
+  const named = names.get(entity);
+  if (named) return { type, key, name: named };
   const slug = /^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+$/.test(key);
   return { type, key, name: slug ? humanize(key) : key };
+}
+
+// Entities' names the memory has given, for as long as the page is open: an id that says nothing to a person
+// (`meeting:7d3f…`) reads as its name (the call's title) wherever it is shown. The memory sends them as `names`
+// beside what it answers.
+const names = new Map<string, string>();
+const MAX_NAMES = 20_000;
+
+/** Whether the memory has named `id`: a value that is a named entity's id is that entity. */
+export const named = (id: string): boolean => names.has(id);
+
+/** Keep the `names` an answer carries (`{names: {id: name}}`, at its top or under `result`). */
+export function rememberNames(answer: unknown): void {
+  for (const at of [answer, (answer as { result?: unknown } | null)?.result]) {
+    const n = (at as { names?: unknown } | null)?.names;
+    if (!n || typeof n !== "object") continue;
+    if (names.size > MAX_NAMES) names.clear();
+    for (const [id, name] of Object.entries(n as Record<string, unknown>))
+      if (typeof name === "string" && name.trim()) names.set(id, name);
+  }
 }
 
 /** A person's id as their name: `rep:jane_doe` reads "Jane Doe", `rep:sam.l@example.com` "Sam L". */

@@ -61,7 +61,12 @@ pub(super) async fn handle(
             // At most `limit` entities (default 300, the most a page draws), keeping `entity` among them.
             let max = req["limit"].as_u64().unwrap_or(300).clamp(1, 2000) as usize;
             let keep = req["entity"].as_str().filter(|e| !e.is_empty());
-            serde_json::to_value(store.entity_graph(&scope, &reader, max, keep).await?)
+            let graph =
+                serde_json::to_value(store.entity_graph(&scope, &reader, max, keep).await?)?;
+            // Each node named, where its id says nothing (a meeting by its call's title).
+            let session = store.pin(&scope, crate::MAIN).await?;
+            let eps = crate::browse::episodes(store, &session, &reader).await?;
+            Ok(crate::names::attach(store, &session, &reader, graph, &eps).await?)
         }
         "propose_branch" => serde_json::to_value(
             store

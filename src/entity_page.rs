@@ -25,6 +25,8 @@ use crate::{Fact, Principal, Session, Store};
 
 /// Most entities its links list each way.
 const MAX_LINKS: usize = 200;
+/// Cited episodes titled at most, the newest first.
+const TITLED: usize = 200;
 
 /// An entity id's type and key, as `/browse` splits it (`deal:42` is `deal`, `42`; an id without one is `_`).
 fn split(e: &str) -> (&str, &str) {
@@ -32,7 +34,7 @@ fn split(e: &str) -> (&str, &str) {
 }
 
 /// Whether `v` reads as an entity id: a type, a colon, a key.
-fn entity_like(v: &str) -> bool {
+pub(crate) fn entity_like(v: &str) -> bool {
     let Some((t, k)) = v.split_once(':') else {
         return false;
     };
@@ -100,6 +102,19 @@ pub async fn run(
         .into_iter()
         .collect();
     let sources = session.episode_sources(store, who, &cited).await?;
+    // What each cited episode is called by its type (a call by its recorder's title): the newest first, at most
+    // a page's worth, read once per server ([`crate::arrivals::titled`]).
+    let mut newest: Vec<(&String, i64)> = cited
+        .iter()
+        .filter_map(|id| Some((id, sources.get(id)?.1)))
+        .collect();
+    newest.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+    let ask: Vec<(String, String)> = newest
+        .iter()
+        .take(TITLED)
+        .filter_map(|(id, _)| Some(((*id).clone(), sources.get(*id)?.0.clone())))
+        .collect();
+    let titled = crate::arrivals::titled(store, session, who, &ask).await?;
     let episodes: BTreeMap<&str, Value> = cited
         .iter()
         .filter_map(|id| {
@@ -114,6 +129,7 @@ pub async fn run(
             Some((
                 id.as_str(),
                 json!({"source": source, "occurred_at": at, "type": vis.episode_type(id),
+                       "title": titled.get(id).and_then(|t| t.named.as_deref()),
                        "origin": vis.episode_origin(id).map(|o| o.name()), "readers": readers}),
             ))
         })

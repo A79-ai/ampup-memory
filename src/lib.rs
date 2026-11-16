@@ -73,6 +73,7 @@ pub use memstore_client::hook;
 pub mod hook_install;
 pub mod keep;
 pub mod mail;
+pub mod names;
 pub mod note_facts;
 pub mod notes_dream;
 #[cfg(feature = "control-plane")]

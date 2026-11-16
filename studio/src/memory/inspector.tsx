@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { optionsOf, setOptions, subscribe } from "./hashOptions";
 import { transport } from "../transport";
 import { ApiError, browse, call, keptBrowse, keptSearch, search } from "./api";
-import { ago, day, entityName, humanize, short, sourceKind, sourceTitle, when } from "./format";
+import { ago, day, entityName, humanize, named, short, sourceKind, sourceTitle, when } from "./format";
 import { EntityLink, Layout } from "./layouts";
 import { Markdown } from "./markdown";
 import type { OrgType } from "./schema";
@@ -720,7 +720,7 @@ function EpisodePane({
               </span>
               <div className="head-text">
                 <div className="eyebrow">{k.label}</div>
-                <h1 className="title">{sourceTitle(e.source)}</h1>
+                <h1 className="title">{e.title || sourceTitle(e.source)}</h1>
                 <div className="subtitle">
                   <span>
                     <Icon name="clock" size={13} /> {when(e.occurred_at)}
@@ -1475,7 +1475,13 @@ function Facts({
                   <EntityLink entity={f.entity} onFocus={onFocus} />
                 </div>
               )}
-              <div className="fact-value">{f.value}</div>
+              <div className="fact-value">
+                {named(f.value) ? (
+                  <EntityLink entity={f.value} onFocus={onFocus} />
+                ) : (
+                  f.value
+                )}
+              </div>
               {f.quote && <div className="quote">“{f.quote}”</div>}
             </div>
             <div className="fact-side">

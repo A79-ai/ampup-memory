@@ -99,6 +99,8 @@ export type EpisodeView = {
   source: string;
   path: string[];
   occurred_at: number;
+  /** What its type says it is called (a call's recorder title), when it says. */
+  title?: string | null;
   about: string[];
   body: string;
   truncated: boolean;

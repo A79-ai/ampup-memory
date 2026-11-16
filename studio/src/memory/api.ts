@@ -1,4 +1,5 @@
 import { ApiError, transport, type Area } from "../transport";
+import { rememberNames } from "./format";
 import type { Selection } from "./types";
 
 export { ApiError };
@@ -12,7 +13,12 @@ export function call<T>(
   area: Area,
   body: Record<string, unknown> = {},
 ): Promise<T> {
-  return transport().call<T>(sel, area, body);
+  return transport()
+    .call<T>(sel, area, body)
+    .then((answer) => {
+      rememberNames(answer);
+      return answer;
+    });
 }
 
 // The last answer to each read, for as long as the page is open: a pane opened again shows it at once

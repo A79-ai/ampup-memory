@@ -18,6 +18,8 @@ export type EntityEpisode = {
   source: string;
   occurred_at: number;
   type?: string | null;
+  /** What its type says it is called (a call's recorder title), when it says. */
+  title?: string | null;
   origin?: "agent" | "stated" | "observed" | null;
   /** Its ACL: `*`, `user:…`, `group:…`, `role:…`. */
   readers: string[];
@@ -134,7 +136,7 @@ function Provenance({
             onClick={() => onFocus({ kind: "episode", id })}
           >
             <Icon name={k.kind} size={12} />
-            {e ? titleOf(e.source) : id.slice(0, 8)}
+            {e ? e.title || titleOf(e.source) : id.slice(0, 8)}
           </button>
         );
       })}
@@ -424,7 +426,7 @@ export function Disputes({
               onClick={() => onFocus({ kind: "episode", id: s.episode_id! })}
             >
               <Icon name={e ? sourceKind(e.source).kind : "episode"} size={12} />
-              {e ? titleOf(e.source) : s.source ? titleOf(s.source) : "Episode"}
+              {e ? e.title || titleOf(e.source) : s.source ? titleOf(s.source) : "Episode"}
             </button>
           )}
           <span>since {s.since_day}</span>
