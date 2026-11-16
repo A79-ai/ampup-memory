@@ -122,10 +122,20 @@ struct Decision {
 
 /// Every decision of `scope`, newest first, read for `reader`: dream records of an ending, a link or a name (the
 /// newest version of each), and the notes the server shared with the team ([`crate::keep::share`]).
-async fn decisions(store: &Store, scope: &Scope, reader: &Principal) -> Result<Vec<Decision>> {
+/// `fresh`: read the episodes and facts again first, so a review acts on (and answers with) what is there now. A
+/// list reads what the server has cached: dropping the scope's caches on every list made every other read in the
+/// scope load its tables again.
+async fn decisions(
+    store: &Store,
+    scope: &Scope,
+    reader: &Principal,
+    fresh: bool,
+) -> Result<Vec<Decision>> {
     let ns = scope.namespace();
-    store.invalidate(&ns, EPISODES);
-    store.invalidate(&ns, FACTS);
+    if fresh {
+        store.invalidate(&ns, EPISODES);
+        store.invalidate(&ns, FACTS);
+    }
     let eps = store.current_episodes(scope).await?;
     let vis = store.visibility(scope, MAIN).await?;
     let shared_source = format!("{}:{}", crate::REMEMBER_SOURCE, crate::origin::SHARED);
@@ -433,7 +443,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         ),
     };
     let limit = req["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
-    let all: Vec<Decision> = decisions(store, scope, reader)
+    let all: Vec<Decision> = decisions(store, scope, reader, false)
         .await?
         .into_iter()
         .filter(|d| d.readable)
@@ -549,7 +559,7 @@ async fn review(
     if id.is_empty() {
         return Err(Invalid("id names the decision".into()).into());
     }
-    let all = decisions(store, scope, reader).await?;
+    let all = decisions(store, scope, reader, true).await?;
     let Some(d) = all.iter().find(|d| d.id == id && d.readable) else {
         return Err(Refused(format!(
             "no decision {id:?} in {scope} whose facts you may read"
@@ -622,7 +632,7 @@ async fn review(
         },
         d.kind
     );
-    let after = decisions(store, scope, reader).await?;
+    let after = decisions(store, scope, reader, true).await?;
     let reasons: HashMap<String, String> = crate::qa_log::list(store, scope, None)
         .await?
         .into_iter()
