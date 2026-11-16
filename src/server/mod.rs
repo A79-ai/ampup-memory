@@ -33,6 +33,7 @@ pub mod compaction;
 mod conflict_ops;
 mod decision_ops;
 mod dream_jobs;
+mod dream_review;
 mod episode_page;
 mod file_keys;
 mod governance;
@@ -8244,7 +8245,7 @@ const DIRECTORY_KEY_OPS: [&str; 7] = [
 /// the org's memory (its people's activity, advice, branches, owners and reviews, schema, offboarding). Not the
 /// directory's changes (it holds no local org), the operator's, or dreams (Kubernetes jobs): those are refused
 /// as not available locally.
-const LOCAL_ADMIN_OPS: [&str; 35] = [
+const LOCAL_ADMIN_OPS: [&str; 40] = [
     "show",
     "get_schema",
     "set_schema",
@@ -8276,6 +8277,11 @@ const LOCAL_ADMIN_OPS: [&str; 35] = [
     "check_conflicts",
     "list_conflicts",
     "resolve_conflict",
+    "dream_decisions",
+    "undo_dream_decision",
+    "dismiss_dream_decision",
+    "apply_dream_decision",
+    "dream_now",
     "forget_user",
     "export_org",
     "purge_retracted",
@@ -8424,6 +8430,23 @@ async fn directory_change(
     let store = state.store.read().unwrap().clone();
     if req["op"] == "decisions" {
         return decision_ops::handle(state, &store, who, via, &req)
+            .await
+            .map_err(|e| match e.is::<Invalid>() {
+                true => e,
+                false => Refused(format!("{e:#}")).into(),
+            });
+    }
+    if matches!(
+        req["op"].as_str(),
+        Some(
+            "dream_decisions"
+                | "undo_dream_decision"
+                | "dismiss_dream_decision"
+                | "apply_dream_decision"
+                | "dream_now"
+        )
+    ) {
+        return dream_review::handle(state, &store, who, via, &req)
             .await
             .map_err(|e| match e.is::<Invalid>() {
                 true => e,

@@ -211,7 +211,7 @@ export function Home({
           <NeedsYou>
             {mine !== undefined && (
               <Need
-                href={href({ kind: "review" }, { filter: "mine" })}
+                href={href({ kind: "review" }, { tab: "proposals", filter: "mine" })}
                 n={mine}
                 one="proposal needs your review"
                 many="proposals need your review"
@@ -235,7 +235,7 @@ export function Home({
             )}
             {!admin && pending !== undefined && mine === 0 && pending > 0 && (
               <Need
-                href={href({ kind: "review" }, { filter: "others" })}
+                href={href({ kind: "review" }, { tab: "proposals", filter: "others" })}
                 n={pending}
                 one="proposal waits on other owners"
                 many="proposals wait on other owners"

@@ -1,5 +1,7 @@
-// Review: changes to owned entities waiting for their owners. The inbox (what needs you first, then the
-// rest), one proposal (each row as before → after, the evidence you may read, who else must approve,
+// Review: one inbox for everything that changes the memory without a person typing it. "Needs you" (changes
+// waiting for your approval, the dream's decisions it wasn't sure of, facts that disagree), "Done automatically"
+// (what the dream and the team share did on their own, each with why and Undo), "History" (what was taken back
+// or decided). Then the owners' review: one proposal (each row as before → after, the evidence you may read, who else must approve,
 // your decision), the owned entities (an admin assigns, the owner hands on), the facts that disagree
 // (the owner or an admin keeps one or writes the right value), and the owner panel an entity's page
 // shows. Modelled on an approvals inbox: requests, not rows; completed ones stay as the record.
@@ -19,6 +21,10 @@ import {
   type ConflictCheck,
   type ConflictPage,
   type ConflictSide,
+  type DreamDecision,
+  type DreamKind,
+  type DreamList,
+  type DreamStatus,
   type EvidenceRef,
   type Owner,
   type ProposalStatus,
@@ -142,9 +148,18 @@ function Inbox({
 }) {
   const key = JSON.stringify([sel.org, sel.team]);
   const ps = useRead(() => review.proposals(sel), [key]);
-  // Only the count: the tab reads its own pages.
-  const cs = useRead(() => review.conflicts(sel, { limit: 1 }), [key]);
-  const [view, setView] = useChoice("tab", ["proposals", "conflicts"] as const, "proposals");
+  // One page: its total counts the tab, and Needs you lists those on it the reader may settle.
+  const cs = useRead(() => review.conflicts(sel, { limit: 50 }), [key]);
+  // The dream's decisions are its builders' (an org admin's): counts and the last pass, for the tabs and banner.
+  const ds = useRead(
+    () => (admin ? review.dream(sel, { status: "waiting", limit: 200 }) : Promise.resolve(null)),
+    [key, admin],
+  );
+  const [view, setView] = useChoice(
+    "tab",
+    ["needs", "done", "history", "proposals", "conflicts"] as const,
+    "needs",
+  );
   const [filter, setFilter] = useChoice(
     "filter",
     FILTERS.map(([k]) => k),
@@ -170,8 +185,33 @@ function Inbox({
     if (ps.data && me && buckets.mine.length === 0 && filter === "mine") setFilter("all");
   }, [ps.data, me, buckets.mine.length, filter]);
 
+  const waitingDream = ds.data?.decisions ?? [];
+  const resolvable = (cs.data?.conflicts ?? []).filter((c) => c.can_resolve);
+  const needsN = buckets.mine.length + waitingDream.length + resolvable.length;
+  const tab = (id: typeof view, label: string, n?: number) => (
+    <button
+      role="tab"
+      aria-selected={view === id}
+      className={view === id ? "rv-view-on" : ""}
+      onClick={() => setView(id)}
+    >
+      {label}
+      {n ? <span className="rv-n">{n}</span> : null}
+    </button>
+  );
+  const reloadAll = () => {
+    ps.reload();
+    cs.reload();
+    ds.reload();
+  };
+  // Refresh also reads the dream's lists afresh (a card acted on otherwise stays put, showing its new state).
+  const [fresh, setFresh] = useState(0);
   const views = (
     <div className="rv-views" role="tablist" aria-label="Review">
+      {tab("needs", "Needs you", needsN)}
+      {tab("done", "Done automatically", ds.data?.counts.applied)}
+      {tab("history", "History")}
+      <span className="rv-views-gap" aria-hidden />
       <button
         role="tab"
         aria-selected={view === "proposals"}
@@ -192,6 +232,94 @@ function Inbox({
       </button>
     </div>
   );
+  const banner = admin && (
+    <DreamBanner sel={sel} list={ds.data ?? undefined} onChanged={reloadAll} />
+  );
+  if (view === "needs" || view === "done" || view === "history")
+    return (
+      <section className="rv">
+        <Head
+          title={
+            view === "needs"
+              ? "What needs you"
+              : view === "done"
+                ? "What the memory did on its own"
+                : "What was decided"
+          }
+          tools={
+            <button className="btn" onClick={() => {
+                reloadAll();
+                setFresh((x) => x + 1);
+              }} disabled={ps.loading || cs.loading}>
+              <Icon name="refresh" size={14} /> Refresh
+            </button>
+          }
+        />
+        <p className="lede">
+          {view === "needs"
+            ? "Changes waiting for your approval, decisions the dream wasn't sure of, and facts that disagree. Everything else the memory did on its own is under Done automatically, each with Undo."
+            : view === "done"
+              ? "The dream tidies the memory as facts arrive: it ends facts a newer one replaced, links facts that say the same thing and learns the other names things go by. When several people say the same thing, it's shared with the team. Each change says why; Undo takes back that one, and the dream won't make it again."
+              : "Decisions taken back or let go, and proposals decided. Apply brings one back."}
+        </p>
+        {views}
+        {banner}
+        {view === "needs" ? (
+          <NeedsYou
+            sel={sel}
+            me={me}
+            admin={admin}
+            mine={buckets.mine}
+            proposalsLoading={!ps.data}
+            dream={ds}
+            conflicts={cs}
+            onSeeConflicts={() => setView("conflicts")}
+            onChanged={reloadAll}
+            onFocus={onFocus}
+          />
+        ) : !admin ? (
+          <EmptyState icon="lock" title="Only the org's admins see this">
+            What the dream did, and Undo, are for the people who set up and look after this
+            memory.
+          </EmptyState>
+        ) : view === "done" ? (
+          <DreamList
+            key={`done:${key}:${fresh}`}
+            sel={sel}
+            me={me}
+            status="applied"
+            onChanged={reloadAll}
+            onFocus={onFocus}
+          />
+        ) : (
+          <>
+            <DreamList
+              key={`history:${key}:${fresh}`}
+              sel={sel}
+              me={me}
+              status={["undone", "dismissed", "released"]}
+              onChanged={reloadAll}
+              onFocus={onFocus}
+            />
+            <div className="h-section rv-tight">Proposals decided</div>
+            {!ps.data ? (
+              <Skeleton rows={2} title={false} />
+            ) : buckets.published.length + buckets.rejected.length === 0 ? (
+              <p className="muted rv-small">No proposal has been decided yet.</p>
+            ) : (
+              <div className="card rv-rows">
+                {[...buckets.published, ...buckets.rejected]
+                  .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0))
+                  .slice(0, 20)
+                  .map((p) => (
+                    <ProposalRow key={p.id} p={p} me={me} onFocus={onFocus} />
+                  ))}
+              </div>
+            )}
+          </>
+        )}
+      </section>
+    );
   if (view === "conflicts")
     return (
       <section className="rv">
@@ -300,6 +428,468 @@ function Inbox({
         </aside>
       </div>
     </section>
+  );
+}
+
+/* ---------- needs you ---------- */
+
+function NeedsYou({
+  sel,
+  me,
+  admin,
+  mine,
+  proposalsLoading,
+  dream,
+  conflicts,
+  onSeeConflicts,
+  onChanged,
+  onFocus,
+}: {
+  sel: Selection;
+  me?: string;
+  admin: boolean;
+  mine: ProposalSummary[];
+  proposalsLoading: boolean;
+  dream: Read<DreamList | null>;
+  conflicts: Read<ConflictPage>;
+  onSeeConflicts: () => void;
+  onChanged: () => void;
+  onFocus: (f: Focus) => void;
+}) {
+  // What you decided here stays in view, as decided, until you leave: the list read again holds only what waits.
+  const [decided, setDecided] = useState<DreamDecision[]>([]);
+  const fresh = dream.data?.decisions ?? [];
+  const waiting = [...fresh, ...decided.filter((d) => !fresh.some((w) => w.id === d.id))];
+  const mineToSettle = (conflicts.data?.conflicts ?? []).filter((c) => c.can_resolve);
+  const total = conflicts.data?.total ?? 0;
+  const loading = proposalsLoading || (admin && !dream.data && !dream.error) || !conflicts.data;
+  if (!loading && mine.length + waiting.length + mineToSettle.length === 0)
+    return (
+      <EmptyState icon="check" title="Nothing needs you">
+        {total > 0
+          ? `${total} ${total === 1 ? "conflict waits" : "conflicts wait"} for someone else to settle.`
+          : "When a change waits for your approval, the dream isn't sure of something, or two sources disagree, it shows here."}
+      </EmptyState>
+    );
+  return (
+    <div className="rv-needs">
+      {(proposalsLoading || mine.length > 0) && (
+        <div className="rv-group">
+          <div className="h-section">Changes waiting for your approval</div>
+          {proposalsLoading ? (
+            <Skeleton rows={2} title={false} />
+          ) : (
+            <div className="card rv-rows">
+              {mine.map((p) => (
+                <ProposalRow key={p.id} p={p} me={me} onFocus={onFocus} />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {admin && (waiting.length > 0 || !dream.data) && (
+        <div className="rv-group">
+          <div className="h-section">The dream wasn't sure</div>
+          <p className="muted rv-small rv-group-lede">
+            These aren't applied. Apply one if it's right; dismiss it and the dream won't suggest
+            it again.
+          </p>
+          {dream.error && !dream.data ? (
+            <ErrorState message={dream.error} onRetry={dream.reload} />
+          ) : !dream.data ? (
+            <Skeleton rows={2} title={false} />
+          ) : (
+            <div className="rv-dreams">
+              {waiting.map((d) => (
+                <DreamCard
+                  key={d.id}
+                  sel={sel}
+                  d={d}
+                  me={me}
+                  onChanged={onChanged}
+                  onDone={(x) => setDecided((ds) => [...ds.filter((y) => y.id !== x.id), x])}
+                  onFocus={onFocus}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      {(!conflicts.data || mineToSettle.length > 0) && (
+        <div className="rv-group">
+          <div className="h-section">
+            Facts that disagree
+            {total > mineToSettle.length && (
+              <button className="link rv-small rv-group-more" onClick={onSeeConflicts}>
+                all {total}
+              </button>
+            )}
+          </div>
+          {!conflicts.data ? (
+            <Skeleton rows={2} title={false} />
+          ) : (
+            <div className="rv-conflicts">
+              {mineToSettle.map((c) => (
+                <ConflictCard
+                  key={`${c.facts[0].fact_id}:${c.facts[1].fact_id}`}
+                  sel={sel}
+                  c={c}
+                  me={me}
+                  onFocus={onFocus}
+                />
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------- the dream ---------- */
+
+const counted = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** "Dreamt 14:02: ended 2, linked 1, named 1, 1 waiting for you", and Dream now. */
+function DreamBanner({
+  sel,
+  list,
+  onChanged,
+}: {
+  sel: Selection;
+  list?: DreamList;
+  onChanged: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [running, setRunning] = useState(false);
+  const live = running || !!list?.dreaming.running;
+  // While a pass runs, look again every few seconds; when it ends, read everything again.
+  useEffect(() => {
+    if (!live) return;
+    let stop = false;
+    const t = setInterval(() => {
+      review.dream(sel, { limit: 1 }).then(
+        (r) => {
+          if (stop || r.dreaming.running) return;
+          setRunning(false);
+          onChanged();
+        },
+        () => {},
+      );
+    }, 3000);
+    return () => {
+      stop = true;
+      clearInterval(t);
+    };
+  }, [live, sel.org, sel.team]);
+  if (!list) return null;
+  const last = list.dreaming.last;
+  const pass = list.last_pass;
+  // The pass this server ran last says what it did, even nothing; else the newest pass that decided something.
+  const said = last
+    ? {
+        at: last.at,
+        ended: Number(last.counts.ended ?? 0),
+        linked: Number(last.counts.linked ?? 0),
+        named: Number(last.counts.aliased ?? 0),
+        waiting: Number(last.counts.waiting ?? 0),
+      }
+    : pass;
+  const start = () => {
+    setBusy(true);
+    setErr(null);
+    review.dreamNow(sel).then(
+      () => {
+        setBusy(false);
+        setRunning(true);
+      },
+      (e: unknown) => {
+        setErr(errorOf(e));
+        setBusy(false);
+      },
+    );
+  };
+  return (
+    <div className={`rv-dreambar ${live ? "rv-dreambar-live" : ""}`} role="status">
+      <span className="rv-dreambar-icon" aria-hidden>
+        <Icon name={live ? "refresh" : "moon"} size={16} />
+      </span>
+      <div className="rv-dreambar-text">
+        {live ? (
+          <b>Dreaming over this memory…</b>
+        ) : said ? (
+          <>
+            <b>
+              Dreamt {when(said.at)} ({ago(said.at)}):
+            </b>{" "}
+            {said.ended + said.linked + said.named + said.waiting === 0
+              ? "nothing needed changing."
+              : [
+                  `ended ${said.ended}`,
+                  `linked ${said.linked}`,
+                  `named ${said.named}`,
+                  said.waiting ? `${said.waiting} waiting for you` : null,
+                ]
+                  .filter(Boolean)
+                  .join(", ") + "."}
+          </>
+        ) : (
+          <span className="muted">The dream hasn't run over this memory yet.</span>
+        )}
+        {list.dreaming.failed && !live && (
+          <span className="error-text rv-small"> The last pass failed: {list.dreaming.failed.error}</span>
+        )}
+        {err && (
+          <span className="error-text rv-small" role="alert">
+            {" "}
+            {err}
+          </span>
+        )}
+      </div>
+      {list.dreaming.available && (
+        <button className="btn" onClick={start} disabled={busy || live}>
+          <Icon name="play" size={13} /> {live ? "Dreaming…" : busy ? "Starting…" : "Dream now"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+const KIND_FILTERS: [DreamKind | "all", string][] = [
+  ["all", "All"],
+  ["end", "Ended"],
+  ["link", "Linked"],
+  ["name", "Named"],
+  ["share", "Shared with team"],
+];
+
+/** A page at a time of the dream's decisions in some status, with a filter by kind. */
+function DreamList({
+  sel,
+  me,
+  status,
+  onChanged,
+  onFocus,
+}: {
+  sel: Selection;
+  me?: string;
+  status: DreamStatus | DreamStatus[];
+  onChanged: () => void;
+  onFocus: (f: Focus) => void;
+}) {
+  const [kind, setKind] = useState<DreamKind | "all">("all");
+  const [pages, setPages] = useState<DreamDecision[][]>([]);
+  const [next, setNext] = useState<string | null>(null);
+  const [state, setState] = useState<{ loading: boolean; error?: string }>({ loading: true });
+  const load = (after?: string) => {
+    setState({ loading: true });
+    review
+      .dream(sel, { status, kind: kind === "all" ? undefined : kind, limit: 30, after })
+      .then(
+        (r) => {
+          setPages((p) => (after ? [...p, r.decisions] : [r.decisions]));
+          setNext(r.next_page);
+          setState({ loading: false });
+        },
+        (e: unknown) => setState({ loading: false, error: errorOf(e) }),
+      );
+  };
+  useEffect(() => load(), [kind]);
+  const all = pages.flat();
+  // A card acted on stays where it is, showing what it is now; the list reads afresh when it is opened again.
+  const done = (x: DreamDecision) =>
+    setPages((ps) => ps.map((p) => p.map((y) => (y.id === x.id ? x : y))));
+  return (
+    <div className="rv-dreamlist">
+      <div className="rv-filters" role="tablist" aria-label="Filter by what it did">
+        {KIND_FILTERS.map(([k, label]) => (
+          <button
+            key={k}
+            role="tab"
+            aria-selected={kind === k}
+            className={`chip ${kind === k ? "chip-on" : ""}`}
+            onClick={() => setKind(k)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+      {state.error && all.length === 0 ? (
+        <ErrorState message={state.error} onRetry={() => load()} />
+      ) : state.loading && all.length === 0 ? (
+        <Skeleton rows={3} title={false} />
+      ) : all.length === 0 ? (
+        <EmptyState icon="check" title={Array.isArray(status) ? "Nothing taken back" : "Nothing yet"}>
+          {Array.isArray(status)
+            ? "Decisions you undo or dismiss, and those the dream lets go when what they rest on is forgotten, show here."
+            : "Once enough new facts arrive, the dream tidies the memory and what it did shows here."}
+        </EmptyState>
+      ) : (
+        <div className="rv-dreams">
+          {all.map((d) => (
+            <DreamCard key={d.id} sel={sel} d={d} me={me} onChanged={onChanged} onDone={done} onFocus={onFocus} />
+          ))}
+          {next && (
+            <button className="btn rv-more" disabled={state.loading} onClick={() => load(next)}>
+              {state.loading ? "Loading…" : "Show more"}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const DREAM_KIND: Record<DreamKind, { label: string; icon: string }> = {
+  end: { label: "Ended", icon: "history" },
+  link: { label: "Linked", icon: "copy" },
+  name: { label: "Named", icon: "entity" },
+  share: { label: "Shared with team", icon: "user" },
+};
+
+const DREAM_STATUS: Record<DreamStatus, [string, string]> = {
+  applied: ["applied", "badge-ok"],
+  waiting: ["waiting for you", "rv-badge-warn"],
+  undone: ["undone", ""],
+  dismissed: ["dismissed", ""],
+  released: ["let go", ""],
+};
+
+const ROLE: Record<string, string> = {
+  old: "Was",
+  by: "Replaced by",
+  keep: "Kept",
+  dup: "Same thing",
+  alias: "Also called",
+  name: "Named",
+};
+
+const REVIEWED: Record<string, string> = { apply: "Applied", undo: "Undone", dismiss: "Dismissed" };
+
+/** One decision: what it did and why, the facts it rests on, and Undo (or Apply / Dismiss while it waits). */
+function DreamCard({
+  sel,
+  d: given,
+  me,
+  onChanged,
+  onDone,
+  onFocus,
+}: {
+  sel: Selection;
+  d: DreamDecision;
+  me?: string;
+  onChanged: () => void;
+  /** The decision as it stands after this card applied, undid or dismissed it. */
+  onDone?: (d: DreamDecision) => void;
+  onFocus: (f: Focus) => void;
+}) {
+  const [d, setD] = useState(given);
+  const [busy, setBusy] = useState<"undo" | "apply" | "dismiss" | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => setD(given), [given]);
+  const act = (what: "undo" | "apply" | "dismiss") => {
+    setBusy(what);
+    setErr(null);
+    const call =
+      what === "undo" ? review.undoDream : what === "apply" ? review.applyDream : review.dismissDream;
+    call(sel, d.id).then(
+      (r) => {
+        const next = { ...d, ...r };
+        setD(next);
+        setBusy(null);
+        onDone?.(next);
+        onChanged();
+      },
+      (e: unknown) => {
+        setErr(errorOf(e));
+        setBusy(null);
+      },
+    );
+  };
+  const k = DREAM_KIND[d.kind];
+  const [statusWord, statusClass] = DREAM_STATUS[d.status];
+  return (
+    <div className={`card rv-dream rv-dream-${d.status}`}>
+      <div className="rv-dream-head">
+        <span className={`rv-dream-kind rv-dk-${d.kind}`} title={k.label}>
+          <Icon name={k.icon} size={13} />
+          {k.label}
+        </span>
+        <span className={`badge ${statusClass}`}>{statusWord}</span>
+        <span className="muted rv-small rv-dream-when" title={when(d.at)}>
+          {ago(d.at)}
+        </span>
+      </div>
+      <div className="rv-dream-summary">{d.summary}</div>
+      {d.why && (
+        <div className="rv-why">
+          <span className="rv-why-label">Why</span> {d.why}
+        </div>
+      )}
+      {d.facts.length > 0 && (
+        <div className={`rv-dream-facts rv-df-${d.kind}`}>
+          {d.facts.map((f) => (
+            <div key={`${f.role}:${f.id}`} className={`rv-dfact rv-dfact-${f.role}`}>
+              <span className="rv-dfact-role">{ROLE[f.role] ?? f.role}</span>
+              <span className="rv-dfact-value">{f.value}</span>
+              <span className="rv-dfact-meta muted rv-small">
+                <button
+                  className="link mono"
+                  onClick={() => onFocus(entityFocus(f.entity))}
+                  title={f.entity}
+                >
+                  {f.entity}
+                </button>{" "}
+                · {humanize(f.predicate)} · {when(f.valid_from)}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="rv-dream-foot">
+        <span className="muted rv-small">
+          {d.reviewed ? (
+            <>
+              {REVIEWED[d.reviewed.action] ?? d.reviewed.action} by{" "}
+              <Who user={d.reviewed.by} me={me} /> {ago(d.reviewed.at)}
+            </>
+          ) : d.status === "released" ? (
+            "Let go by the dream: what it rested on was forgotten or no longer stands."
+          ) : (
+            <span className="mono" title={d.by}>
+              {d.kind === "share" ? "by the memory" : d.by.replace(/^dream:/, "dream · ")}
+            </span>
+          )}
+        </span>
+        <span className="rv-dream-actions">
+          {d.can_dismiss && (
+            <button className="btn" disabled={busy !== null} onClick={() => act("dismiss")}>
+              <Icon name="close" size={13} /> {busy === "dismiss" ? "Dismissing…" : "Dismiss"}
+            </button>
+          )}
+          {d.can_apply && (
+            <button
+              className={`btn ${d.status === "waiting" ? "btn-primary" : ""}`}
+              disabled={busy !== null}
+              onClick={() => act("apply")}
+            >
+              <Icon name="check" size={13} /> {busy === "apply" ? "Applying…" : "Apply"}
+            </button>
+          )}
+          {d.can_undo && (
+            <button className="btn" disabled={busy !== null} onClick={() => act("undo")}>
+              <Icon name="history" size={13} /> {busy === "undo" ? "Undoing…" : "Undo"}
+            </button>
+          )}
+        </span>
+      </div>
+      {err && (
+        <p className="error-text rv-small" role="alert">
+          {err}
+        </p>
+      )}
+    </div>
   );
 }
 

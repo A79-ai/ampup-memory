@@ -712,6 +712,169 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
+  /* one inbox: needs you, done automatically, history */
+  .rv-views-gap {
+    flex: 1;
+  }
+  .rv-needs {
+    display: grid;
+    gap: var(--s6);
+  }
+  .rv-group {
+    display: grid;
+    gap: var(--s2);
+  }
+  .rv-group .h-section {
+    display: flex;
+    align-items: baseline;
+    gap: var(--s2);
+    margin: 0;
+  }
+  .rv-group-more {
+    margin-left: auto;
+  }
+  .rv-group-lede {
+    margin: 0;
+  }
+  .rv-dreams,
+  .rv-dreamlist {
+    display: grid;
+    gap: var(--s3);
+  }
+  .rv-more {
+    justify-self: center;
+  }
+
+  /* the dream's last pass, and Dream now */
+  .rv-dreambar {
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    padding: var(--s3) var(--s4);
+    margin-bottom: var(--s4);
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    background: var(--surface);
+  }
+  .rv-dreambar-live {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+  .rv-dreambar-icon {
+    display: inline-grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--sunken);
+    color: var(--ink-2);
+  }
+  .rv-dreambar-live .rv-dreambar-icon svg {
+    animation: rv-spin 1.2s linear infinite;
+  }
+  @keyframes rv-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  .rv-dreambar-text {
+    flex: 1;
+    min-width: 0;
+  }
+  .rv-dreambar > .btn {
+    flex: none;
+  }
+
+  /* one decision */
+  .rv-dream {
+    padding: var(--s3) var(--s4);
+    display: grid;
+    gap: var(--s2);
+  }
+  .rv-dream-waiting {
+    border-color: var(--warn);
+    box-shadow: inset 3px 0 0 var(--warn);
+  }
+  .rv-dream-undone,
+  .rv-dream-dismissed,
+  .rv-dream-released {
+    background: var(--surface-2);
+  }
+  .rv-dream-head {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+  }
+  .rv-dream-kind {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--t-xs);
+    font-weight: 600;
+    color: var(--ink-2);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .rv-dream-when {
+    margin-left: auto;
+  }
+  .rv-dream-summary {
+    font-weight: 500;
+    line-height: 1.45;
+  }
+  .rv-why {
+    font-size: var(--t-sm);
+    color: var(--ink-2);
+    line-height: 1.45;
+  }
+  .rv-why-label {
+    display: inline-block;
+    font-size: var(--t-xs);
+    font-weight: 600;
+    color: var(--muted);
+    margin-right: 4px;
+  }
+  .rv-dream-facts {
+    display: grid;
+    gap: 6px;
+    border-left: 2px solid var(--line);
+    padding-left: var(--s3);
+  }
+  .rv-dfact {
+    display: grid;
+    grid-template-columns: 96px minmax(0, 1fr);
+    column-gap: var(--s2);
+    align-items: baseline;
+  }
+  .rv-dfact-role {
+    font-size: var(--t-xs);
+    color: var(--muted);
+  }
+  .rv-dfact-value {
+    overflow-wrap: anywhere;
+  }
+  .rv-dfact-meta {
+    grid-column: 2;
+    overflow-wrap: anywhere;
+  }
+  .rv-dream-applied .rv-dfact-old .rv-dfact-value {
+    text-decoration: line-through;
+    text-decoration-color: var(--line-strong);
+    color: var(--muted);
+  }
+  .rv-dream-foot {
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    flex-wrap: wrap;
+  }
+  .rv-dream-actions {
+    margin-left: auto;
+    display: inline-flex;
+    gap: var(--s2);
+  }
+
   /* proposals or conflicts */
   .rv-views {
     display: flex;
@@ -964,6 +1127,21 @@
     .rv-conflict-owner {
       margin-left: 0;
       width: 100%;
+    }
+    .rv-dreambar {
+      flex-wrap: wrap;
+    }
+    .rv-dfact {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .rv-dfact-meta {
+      grid-column: 1;
+    }
+    .rv-views {
+      overflow-x: auto;
+    }
+    .rv-views-gap {
+      display: none;
     }
   }
 }

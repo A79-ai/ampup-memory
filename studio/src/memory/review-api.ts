@@ -172,6 +172,70 @@ export interface NewFact {
   source?: string;
 }
 
+/** What a dream decision did: ended a replaced fact, linked two that say the same, named a thing, or (the
+ * server's own) shared with the team what several people said. */
+export type DreamKind = "end" | "link" | "name" | "share";
+/** `applied`: in force; `waiting`: the dream was unsure and waits for a builder; `undone` / `dismissed`: a builder
+ * took it back (the dream won't make it again); `released`: the dream let it go (what it rested on is gone). */
+export type DreamStatus = "applied" | "waiting" | "undone" | "dismissed" | "released";
+
+/** A fact a decision rests on, with its part in it (`old`/`by` for an ending, `keep`/`dup` for a link,
+ * `alias`/`name` for a name). */
+export interface DreamFact {
+  role: "old" | "by" | "keep" | "dup" | "alias" | "name";
+  id: string;
+  entity: string;
+  predicate: string;
+  value: string;
+  valid_from: number;
+}
+
+export interface DreamDecision {
+  id: string;
+  kind: DreamKind;
+  status: DreamStatus;
+  /** What it did (or, waiting, would do), in plain words. */
+  summary: string;
+  /** The model's own reason, where one was kept; for a share, how many people said it. */
+  why: string | null;
+  /** When it was decided, and the pass that decided it (µs). */
+  at: number;
+  pass: number | null;
+  /** The dreamer (`dream:<model>@<version>`), or the server for a share. */
+  by: string;
+  audience: string;
+  facts: DreamFact[];
+  /** The builder who last applied, undid or dismissed it. */
+  reviewed: { action: "apply" | "undo" | "dismiss"; by: string; at: number } | null;
+  can_undo: boolean;
+  can_apply: boolean;
+  can_dismiss: boolean;
+}
+
+export interface DreamPass {
+  at: number;
+  ended: number;
+  linked: number;
+  named: number;
+  waiting: number;
+}
+
+export interface DreamList {
+  decisions: DreamDecision[];
+  next_page: string | null;
+  counts: { waiting: number; applied: number; history: number };
+  /** The newest pass that decided something. */
+  last_pass: DreamPass | null;
+  dreaming: {
+    /** A builder may start a pass here (a dreaming model, and passes run by this server). */
+    available: boolean;
+    running: boolean;
+    /** The last pass this server ran, with its counts (a pass that changed nothing included). */
+    last: { at: number; counts: Record<string, number | string> } | null;
+    failed: { at: number; error: string } | null;
+  };
+}
+
 type Answer<T> = { org: string; scope: string; result: T };
 
 async function op<T>(sel: Selection, body: Record<string, unknown>): Promise<T> {
@@ -225,6 +289,19 @@ export const review = {
   /** Keep one of the two facts, or state the right value: exactly one of `keep` and `value`. */
   resolve: (sel: Selection, facts: [string, string], how: { keep: string } | { value: string }) =>
     op<Resolution>(sel, { op: "resolve_conflict", facts, ...how }),
+  /** The dream's decisions (an org admin's), newest first. */
+  dream: (
+    sel: Selection,
+    opts: { status?: DreamStatus | DreamStatus[]; kind?: DreamKind; limit?: number; after?: string } = {},
+  ) => op<DreamList>(sel, { op: "dream_decisions", ...opts }),
+  undoDream: (sel: Selection, id: string) => op<DreamDecision>(sel, { op: "undo_dream_decision", id }),
+  applyDream: (sel: Selection, id: string) =>
+    op<DreamDecision>(sel, { op: "apply_dream_decision", id }),
+  dismissDream: (sel: Selection, id: string) =>
+    op<DreamDecision>(sel, { op: "dismiss_dream_decision", id }),
+  /** A pass over this memory now, in the background. */
+  dreamNow: (sel: Selection) =>
+    op<{ started: boolean; running: boolean }>(sel, { op: "dream_now" }),
 };
 
 export const STATUS_WORD: Record<ProposalStatus, string> = {

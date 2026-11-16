@@ -92,11 +92,12 @@ pub struct Logged {
 }
 
 /// Whether `l` is the engine's own record rather than something a person asked or ran: a dream job
-/// ([`crate::dream_jobs`]) or a digest's send or subscription ([`crate::digest`]). Neither is anyone's activity.
+/// ([`crate::dream_jobs`]), a digest's send or subscription ([`crate::digest`]), or why a dream or a team share
+/// decided something ([`crate::dream::REASON_KIND`]). None is anyone's activity.
 pub fn internal(l: &Logged) -> bool {
     matches!(
         l.kind.as_deref(),
-        Some(crate::dream_jobs::KIND | crate::digest::KIND)
+        Some(crate::dream_jobs::KIND | crate::digest::KIND | crate::dream::REASON_KIND)
     )
 }
 
