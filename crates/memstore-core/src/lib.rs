@@ -5687,6 +5687,22 @@ impl Store {
         self.visibility_at(scope, branch, None).await
     }
 
+    /// [`Store::visibility`] from the tables as they are now, not as this store last read them: what another
+    /// writer retracted, closed or set a moment ago counts. A cached read serves rows up to the hard staleness
+    /// limit old, so a path that hands out or acts on what is gone (an export, a change matched against
+    /// episodes) reads this instead.
+    pub async fn fresh_visibility(&self, scope: &Scope, branch: &str) -> Result<Arc<Vis>> {
+        let ns = scope.namespace();
+        self.invalidate(SYSTEM_NS, LEDGER);
+        self.invalidate(&ns, EPISODES);
+        self.invalidate(&ns, QUOTES);
+        for side in [SCHEMAS, CLOSURES, RETRACTIONS, RETENTION, governance::TABLE] {
+            self.invalidate(&ns, side);
+            self.forget_missing(&ns, side);
+        }
+        self.visibility(scope, branch).await
+    }
+
     /// What `branch` sees: now, or, given `pinned` (the pin's name and the heads it holds), as of those
     /// heads: every commit reachable from them and nothing committed since. The ledger is append-only, so
     /// the same heads always give the same commits.
@@ -6535,10 +6551,7 @@ impl Store {
     /// that doesn't, so targets are matched against these.
     pub async fn current_episodes(&self, scope: &Scope) -> Result<HashMap<String, Episode>> {
         let ns = scope.namespace();
-        self.invalidate(SYSTEM_NS, LEDGER);
-        self.invalidate(&ns, EPISODES);
-        self.invalidate(&ns, RETRACTIONS);
-        let vis = self.visibility(scope, MAIN).await?;
+        let vis = self.fresh_visibility(scope, MAIN).await?;
         let mut newest: HashMap<String, (i64, Episode)> = HashMap::new();
         for b in self.rows(&ns, EPISODES).await?.rows.iter() {
             let (commit, id, source, have) = (

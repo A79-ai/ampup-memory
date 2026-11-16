@@ -684,6 +684,42 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         !everything.contains(&a_key_sha) && !everything.contains("msk_"),
         "a key in the export"
     );
+    // A message deleted by another writer (another server, a connector's sync) just after an export: the next
+    // export, at once, leaves it out, though this server read the org a moment ago.
+    let gone = Episode::new("slack:C9:2.0", b"xqjustgone owner note", &["group:acme"]);
+    let gone_fact = Fact::new("deal:xqjustgone", "owner", "xqjustgone").from_episodes(&[&gone]);
+    store
+        .commit(&acme, "test", &[gone], &[gone_fact])
+        .await
+        .unwrap();
+    let again = dir.path().join("export-again");
+    let export_again = || {
+        let _ = std::fs::remove_dir_all(&again);
+        let (ok, out, err) = memstore(
+            &home,
+            &["org", "export", "acme", "--out", again.to_str().unwrap()],
+        );
+        assert!(ok, "{out}{err}");
+        [
+            "org/facts.jsonl",
+            "org/episodes.jsonl",
+            "org/entities.jsonl",
+        ]
+        .iter()
+        .map(|p| std::fs::read_to_string(again.join(p)).unwrap())
+        .collect::<String>()
+    };
+    let before = export_again();
+    assert!(before.contains("xqjustgone"), "{before}");
+    store
+        .retract_episodes(&acme, "test", &AclTarget::Source("slack:C9:2.0".into()))
+        .await
+        .unwrap();
+    let after = export_again();
+    assert!(
+        !after.contains("xqjustgone"),
+        "a message deleted just before an export exported: {after}"
+    );
     // Acme's admin exports what she may read, as every read path gives it to her: the org's scope, with what
     // acme shares with all its members (she holds it as they do, though `/admin` resolves no read), not team a1
     // (she isn't in it: a team is isolated from its org's admins), not the episode only Bob may read nor the
@@ -821,14 +857,15 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "a retracted message stays stored until a purge"
     );
 
-    // Acme's admin purges what acme's sources deleted: the message and its fact leave every file, the rest
-    // of acme's memory stays, and running it again finds nothing.
+    // Acme's admin purges what acme's sources deleted: the messages and their facts leave every file, the
+    // rest of acme's memory stays, and running it again finds nothing.
     let (status, body) = admin_as(s, &alice, json!({"op": "purge_retracted", "org": "acme"})).await;
     assert_eq!(status, 200, "{body}");
     let done: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(done["purged"]["episodes"], 1, "{body}");
-    assert_eq!(done["purged"]["facts"], 1, "{body}");
+    assert_eq!(done["purged"]["episodes"], 2, "{body}");
+    assert_eq!(done["purged"]["facts"], 2, "{body}");
     assert_eq!(in_files("xqdeleted"), Vec::<PathBuf>::new());
+    assert_eq!(in_files("xqjustgone"), Vec::<PathBuf>::new());
     for t in acme_tags.iter().chain(&carol_tags) {
         assert!(!in_files(t).is_empty(), "{t} went with a purge");
     }
