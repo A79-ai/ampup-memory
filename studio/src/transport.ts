@@ -34,11 +34,22 @@ export class ApiError extends Error {
  *             `conversation`, `user_facts`, `advice_trail`, `ratify_advice`, `branch_diff`, `merge_branch`,
  *             and `set_activity {on}` (memstore's `set_settings`).
  * - `review`  `{op, …}`: owner review and the entity graph (memstore's `/admin` governance ops), for any member.
+ * - `learn`   `{op: "add", items, for?}`: add files, pasted text or an answer to the memory (memstore's `/learn`);
+ *             `{op: "status", episode_ids}`: what it learned from them so far (memstore's `/learn/status`).
  *
  * The selection's team and branch go along (`?team=`, `?branch=`); its org is the transport's to place (a
  * console names it in its own path; the local server serves one memory and names none).
  */
-export type Area = "browse" | "search" | "me" | "lessons" | "mcp" | "agent" | "admin" | "review";
+export type Area =
+  | "browse"
+  | "search"
+  | "me"
+  | "lessons"
+  | "mcp"
+  | "agent"
+  | "admin"
+  | "review"
+  | "learn";
 
 /**
  * Whether a transport reaches what a group of sections needs: `true`, `false` (the sections are hidden), or
@@ -63,6 +74,8 @@ export interface Capabilities {
   teams?: boolean;
   /** Changing the org's settings (`admin {op: "set_activity"}`): People's activity switch. */
   settings?: boolean;
+  /** Adding to the memory by hand and reading back what it learned (`learn`): Add to memory, Remember this. */
+  learn?: boolean;
 }
 
 /** A set of tools an agent answers with, a model and a cap on its tool calls (Ask). */

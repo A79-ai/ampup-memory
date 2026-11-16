@@ -1,0 +1,462 @@
+//! Adding to memory by hand, and what it learned from it: the Studio's "Add to memory" (files dropped in, text pasted)
+//! and "Remember this" on an Ask answer, before any source is connected.
+//!
+//! - `POST /learn {items, for?}` writes each item as an episode through the path `/remember` takes
+//!   ([`super::commit_remembered`]: the caller's own memory by default, `for: "team"` everyone's who reads it; signed
+//!   with who wrote it; personal identifiers redacted where the scope asks). Each is filed as a starter document
+//!   (`starter/added/...`), so extraction reads it wherever it reads anything ([`crate::extract::STARTER`]), even
+//!   where it reads nothing else no goal names. The same text added again is the same episode, not a new one.
+//!   Answers each item's episode id (`added`), and each item refused with why (`refused`), then wakes extraction.
+//! - `POST /learn/status {episode_ids}` answers what extraction made of them so far: a receipt, per episode,
+//!   whether it has been read (`pending`, `read`, `failed`, `not_read`), the facts it gave that the caller may
+//!   read, their entities (and whether memory knew them before), and the facts it stated again that memory already
+//!   held (where reconcile recorded the restatement: a source independent of the fact's own).
+//!
+//! An ingest key may use neither: the receipt reads memory. A queued memory (an inbox) refuses: what it would
+//! learn comes at the next ingest, with nothing to show now.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
+
+use anyhow::Result;
+use base64::Engine;
+use serde_json::{Value, json};
+use sha2::Digest;
+
+use super::{State, ToolError};
+use crate::search::{Col, Filter};
+use crate::{Principal, Scope, Session, Store};
+
+/// Most items one request adds.
+const MAX_ITEMS: usize = 20;
+/// Most episodes one status request asks about.
+const MAX_STATUS: usize = 50;
+/// Largest text one item may hold: what starter memory takes (and about what extraction reads of one episode).
+const MAX_TEXT: usize = super::STARTER_MAX_BYTES;
+/// What a file's name may end in to be read as text. Anything else is refused, saying what is read.
+const TEXT_TYPES: [&str; 12] = [
+    "txt", "text", "md", "markdown", "csv", "tsv", "json", "jsonl", "ndjson", "yaml", "yml", "log",
+];
+/// Where what is added is filed: a starter document per person (a hash of who added it) and item.
+const DOCUMENTS: &str = "starter/added/";
+
+/// Wakes the extraction loop: something was just added, so its round starts now rather than at its next tick.
+pub(super) static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
+
+/// Whether this server extracts at all (a model configured, `AMPUP_MEMORY_EXTRACT` not `off`), as it started.
+static EXTRACTS: LazyLock<bool> =
+    LazyLock::new(|| crate::extract::Extractor::from_env().is_ok_and(|e| e.is_some()));
+
+/// One item to add, read and checked.
+struct Item {
+    kind: &'static str,
+    name: String,
+    text: String,
+}
+
+/// `POST /learn`: add each item as an episode the caller wrote, in `scope`. Answers `{added: [{name, kind,
+/// episode_id, source, bytes, new}], refused: [{name, reason}], scope, readers, extraction}`; `new` is false where
+/// the same text was already there (the same episode). Refuses the whole request (a [`ToolError`]) only when it
+/// isn't one: no items, too many, or `for` neither "me" nor "team".
+pub(super) async fn add(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<Value> {
+    let items = args["items"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            ToolError(
+                "body is {items: [{kind: file|paste|answer, name?, text? | base64? | question, answer}], for?}"
+                    .into(),
+            )
+        })?;
+    if items.len() > MAX_ITEMS {
+        return Err(ToolError(format!("at most {MAX_ITEMS} items a request")).into());
+    }
+    let whose = match args["for"].as_str() {
+        None | Some("me") => "me",
+        Some("team") => "team",
+        Some(other) => {
+            return Err(ToolError(format!("for is \"me\" or \"team\", not {other:?}")).into());
+        }
+    };
+    let author = hex(&sha2::Sha256::digest(who.user().as_bytes())[..4]);
+    let (mut added, mut refused) = (vec![], vec![]);
+    let mut readers = String::new();
+    let mut fresh = false;
+    for raw in items {
+        let item = match read(raw) {
+            Ok(i) => i,
+            Err(why) => {
+                refused.push(json!({"name": item_name(raw), "reason": why}));
+                continue;
+            }
+        };
+        let (source, key) = filed(&item, &author);
+        // Already here, as this caller sees it: the same episode, said so rather than written again.
+        let before = store.document(scope, who, &key, None).await?;
+        let mut call = json!({"source": source, "body": item.text, "document": key, "for": whose});
+        call = super::remember_for(state, who, &call)?;
+        match super::commit_remembered(state, store, scope, who, &call).await {
+            Ok((id, r)) => {
+                let new = before.as_ref().is_none_or(|(b, _, _)| *b != id);
+                fresh |= new;
+                readers = r;
+                added.push(
+                    json!({"name": item.name, "kind": item.kind, "episode_id": id,
+                                  "source": source, "bytes": item.text.len(), "new": new}),
+                );
+            }
+            // What the item itself is refused for (a body no episode type reads, say): that item alone.
+            Err(e) => match e.downcast_ref::<ToolError>() {
+                Some(m) => refused.push(json!({"name": item.name, "reason": m.0})),
+                None => return Err(e),
+            },
+        }
+    }
+    if fresh {
+        WAKE.notify_one();
+    }
+    Ok(json!({
+        "added": added,
+        "refused": refused,
+        "scope": scope.to_string(),
+        "readers": readers,
+        "extraction": extraction(store, scope).await,
+    }))
+}
+
+/// `POST /learn/status`: the receipt of `episode_ids` as the caller may read them (an id they can't read answers
+/// as `unknown`, as one that doesn't exist does). `done` once none is pending.
+pub(super) async fn status(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    args: &Value,
+) -> Result<Value> {
+    let ids: Vec<String> = args["episode_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(String::from)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if ids.is_empty() {
+        return Err(ToolError("body is {episode_ids: [...]}".into()).into());
+    }
+    if ids.len() > MAX_STATUS {
+        return Err(ToolError(format!("at most {MAX_STATUS} episodes a request")).into());
+    }
+    let scope = session.scope().clone();
+    let vis = session.vis();
+    let seen: Vec<String> = ids
+        .iter()
+        .filter(|id| vis.can_see_episode(id, who))
+        .cloned()
+        .collect();
+    let mode = extraction(store, &scope).await;
+    let set: HashSet<String> = seen.iter().cloned().collect();
+    let reads = match set.is_empty() {
+        true => Default::default(),
+        false => store.episode_reads(&scope, &set).await?,
+    };
+    // The facts citing them that the caller may read, current ones: a column scan for each id, then exactly.
+    let facts = match seen.is_empty() {
+        true => vec![],
+        false => {
+            let cites = Filter::Or(
+                seen.iter()
+                    .map(|id| Filter::Contains(Col::Sources, id.clone()))
+                    .collect(),
+            );
+            session
+                .read_where(store, who, &cites, Some(i64::MAX))
+                .await?
+                .into_iter()
+                .filter(|f| !crate::is_note_fact(f))
+                .collect()
+        }
+    };
+    // Each entity the facts are about, and whether memory knew it before: a fact about it the caller may read
+    // that cites none of these episodes.
+    let entities: Vec<String> = facts
+        .iter()
+        .map(|f| f.entity.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let known_before: HashSet<String> = match entities.is_empty() {
+        true => HashSet::new(),
+        false => session
+            .read_in(store, who, Col::Entity, &entities, None)
+            .await?
+            .into_iter()
+            .filter(|f| !f.source_episodes.iter().all(|e| set.contains(e)))
+            .map(|f| f.entity)
+            .collect(),
+    };
+    // What each stated again that memory already held (reconcile's records), as the caller may read those facts.
+    let restated: BTreeMap<&str, Vec<String>> = seen
+        .iter()
+        .map(|id| {
+            (
+                id.as_str(),
+                vis.restated_by(id).into_iter().map(String::from).collect(),
+            )
+        })
+        .collect();
+    let known_ids: Vec<String> = restated.values().flatten().cloned().collect();
+    let known_facts = match known_ids.is_empty() {
+        true => vec![],
+        false => {
+            session
+                .read_in(store, who, Col::FactId, &known_ids, Some(i64::MAX))
+                .await?
+        }
+    };
+    let refusals = crate::extract::refusals(&scope);
+    let fact = |f: &crate::Fact| json!({"fact_id": f.fact_id, "entity": f.entity, "predicate": f.predicate, "value": f.value});
+    let mut pending = false;
+    let items: Vec<Value> = ids
+        .iter()
+        .map(|id| {
+            if !set.contains(id) {
+                return json!({"episode_id": id, "status": "unknown"});
+            }
+            let theirs: Vec<&crate::Fact> = facts
+                .iter()
+                .filter(|f| f.source_episodes.iter().any(|e| e == id))
+                .collect();
+            let rows = reads.get(id).map(Vec::as_slice).unwrap_or_default();
+            let read = rows
+                .iter()
+                .any(|(by, n)| *n != crate::FAILED_TRY && !by.starts_with("compile:"));
+            let failed = rows
+                .iter()
+                .filter(|(by, n)| *n == crate::FAILED_TRY && !by.starts_with("compile:"))
+                .count();
+            let state = if read || !theirs.is_empty() {
+                "read"
+            } else if failed >= crate::EXTRACT_TRIES {
+                "failed"
+            } else if mode != "on" {
+                "not_read"
+            } else {
+                pending = true;
+                "pending"
+            };
+            let mut about: BTreeMap<&str, usize> = BTreeMap::new();
+            for f in &theirs {
+                *about.entry(f.entity.as_str()).or_default() += 1;
+            }
+            let known: Vec<Value> = known_facts
+                .iter()
+                .filter(|f| restated[id.as_str()].contains(&f.fact_id))
+                .map(fact)
+                .collect();
+            let mut v = json!({
+                "episode_id": id,
+                "status": state,
+                "facts": theirs.iter().map(|f| fact(f)).collect::<Vec<_>>(),
+                "entities": about.iter().map(|(e, n)| json!({"entity": e, "facts": n,
+                    "new": !known_before.contains(*e)})).collect::<Vec<_>>(),
+                "known": known,
+            });
+            // Why its facts were dropped, where this server refused some of the last episode it read.
+            if let Some(r) = refusals
+                .last_refused
+                .as_ref()
+                .filter(|r| r.episode_id.as_deref() == Some(id.as_str()))
+            {
+                v["refused"] = json!({"facts": r.refused, "why": r.why});
+            }
+            if state == "failed" {
+                v["reason"] = json!("extraction gave up on it after repeated failures");
+            } else if state == "not_read" {
+                v["reason"] = json!(match mode {
+                    "off" => "extraction is turned off for this memory",
+                    _ => "this server has no extraction model",
+                });
+            }
+            v
+        })
+        .collect();
+    Ok(json!({"done": !pending, "extraction": mode, "items": items}))
+}
+
+/// Whether what is added here is read for facts: `on`, `off` (the scope's admins turned extraction off), or `none`
+/// (no extraction model on this server).
+async fn extraction(store: &Store, scope: &Scope) -> &'static str {
+    if !*EXTRACTS {
+        return "none";
+    }
+    match crate::people::directory::Directory::load(store).await {
+        Ok(d) if !d.extracts_starter(scope) => "off",
+        _ => "on",
+    }
+}
+
+/// An item as asked, read: its text (a file's bytes as UTF-8), named. Err is why it is refused.
+fn read(v: &Value) -> std::result::Result<Item, String> {
+    let kind = match v["kind"].as_str().unwrap_or("file") {
+        "file" => "file",
+        "paste" => "paste",
+        "answer" => "answer",
+        other => return Err(format!("kind is file, paste or answer, not {other:?}")),
+    };
+    let name = item_name(v);
+    let text = match kind {
+        "answer" => {
+            let (q, a) = (
+                v["question"].as_str().unwrap_or_default().trim(),
+                v["answer"].as_str().unwrap_or_default().trim(),
+            );
+            if q.is_empty() || a.is_empty() {
+                return Err("an answer to keep needs its question and its answer".into());
+            }
+            format!("Question: {q}\n\nAnswer: {a}\n")
+        }
+        "file" => {
+            let ext = name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "pdf" {
+                return Err("PDFs aren't read here yet: copy its text and paste it instead".into());
+            }
+            if !TEXT_TYPES.contains(&ext.as_str()) {
+                return Err(format!(
+                    "{} files aren't read: text, Markdown, CSV, JSON and YAML are ({})",
+                    if ext.is_empty() {
+                        "untyped".to_string()
+                    } else {
+                        format!(".{ext}")
+                    },
+                    TEXT_TYPES.map(|t| format!(".{t}")).join(", ")
+                ));
+            }
+            match (v["text"].as_str(), v["base64"].as_str()) {
+                (Some(t), _) => t.to_string(),
+                (None, Some(b)) => {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b.trim())
+                        .map_err(|_| "its base64 doesn't decode".to_string())?;
+                    String::from_utf8(bytes).map_err(|_| {
+                        "it isn't text (not UTF-8): save it as text first".to_string()
+                    })?
+                }
+                (None, None) => return Err("a file is sent as text or base64".into()),
+            }
+        }
+        _ => v["text"].as_str().unwrap_or_default().to_string(),
+    };
+    // A byte-order mark and NULs say nothing, and NUL can't be stored as text.
+    let text = text.trim_start_matches('\u{feff}').replace('\0', "");
+    if text.trim().is_empty() {
+        return Err("it's empty".into());
+    }
+    if text.len() > MAX_TEXT {
+        return Err(format!(
+            "it's {} KB: at most {} KB is added at a time, so split it",
+            text.len().div_ceil(1024),
+            MAX_TEXT / 1024
+        ));
+    }
+    Ok(Item { kind, name, text })
+}
+
+/// An item's name as given (a file's, without its folders), else a name for its kind.
+fn item_name(v: &Value) -> String {
+    let given = v["name"].as_str().unwrap_or_default();
+    let base = given.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(120)
+        .collect();
+    match (clean.is_empty(), v["kind"].as_str()) {
+        (false, _) => clean,
+        // An answer is named by the question it answers.
+        (true, Some("answer")) => match v["question"].as_str().map(str::trim) {
+            Some(q) if !q.is_empty() => q.chars().filter(|c| !c.is_control()).take(120).collect(),
+            _ => "Ask answer".into(),
+        },
+        (true, Some("paste")) => "Pasted text".into(),
+        _ => "Untitled".into(),
+    }
+}
+
+/// Where an item is filed: its source (what the Explorer lists it under, below who wrote it) and its document key.
+/// A file is a document by its name, so adding a changed one again is its next version; pasted text and an answer
+/// are one each by their text.
+fn filed(item: &Item, author: &str) -> (String, String) {
+    // `:` separates a source's parts and `/` a document key's.
+    let part = |s: &str| -> String {
+        let dashed: String = s
+            .chars()
+            .map(|c| {
+                if c == ':' || c == '/' || c.is_whitespace() {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        dashed
+            .split('-')
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>()
+            .join("-")
+            .chars()
+            .take(80)
+            .collect()
+    };
+    let digest = hex(&sha2::Sha256::digest(item.text.as_bytes())[..6]);
+    match item.kind {
+        "file" => (
+            format!("upload:{}", part(&item.name)),
+            format!("{DOCUMENTS}{author}/file/{}", part(&item.name)),
+        ),
+        kind => {
+            // Named by its first words, as a reader would recognise it.
+            let words: Vec<&str> = item.text.split_whitespace().take(8).collect();
+            let label = match kind {
+                "answer" => item
+                    .text
+                    .strip_prefix("Question: ")
+                    .unwrap_or(&item.text)
+                    .split_whitespace()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => words.join(" "),
+            };
+            let label = part(&label.to_lowercase());
+            let family = if kind == "answer" { "ask" } else { "paste" };
+            (
+                format!(
+                    "{family}:{}",
+                    if label.is_empty() {
+                        digest.clone()
+                    } else {
+                        label
+                    }
+                ),
+                format!("{DOCUMENTS}{author}/{family}/{digest}"),
+            )
+        }
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}

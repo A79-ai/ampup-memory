@@ -1222,6 +1222,16 @@ impl Vis {
         self.restated.get(fact_id).map_or(&[], Vec::as_slice)
     }
 
+    /// The facts `episode` stated again ([`Vis::restated`] the other way round): what it said that memory already
+    /// held, by fact id, whoever reads.
+    pub fn restated_by(&self, episode: &str) -> Vec<&str> {
+        self.restated
+            .iter()
+            .filter(|(_, eps)| eps.iter().any(|(_, e)| e == episode))
+            .map(|(f, _)| f.as_str())
+            .collect()
+    }
+
     /// Where a fact's words came from: the strongest origin of the episodes it cites ([`origin::of_fact`]).
     pub fn fact_origin(&self, f: &Fact) -> Option<origin::Origin> {
         origin::of_fact(f, |e| self.episode_origin(e))
@@ -3314,6 +3324,37 @@ impl Store {
             }
             r => r,
         }
+    }
+
+    /// What read each of `ids` on main, by any extractor: (extractor, the facts it kept, or [`FAILED_TRY`] for a
+    /// failed try), one entry a read. An episode nothing has read yet is absent.
+    pub async fn episode_reads(
+        &self,
+        scope: &Scope,
+        ids: &HashSet<String>,
+    ) -> Result<HashMap<String, Vec<(String, i64)>>> {
+        let ns = scope.namespace();
+        let (vis, rows) = tokio::try_join!(
+            self.visibility(scope, MAIN),
+            self.side_rows(&ns, EXTRACTIONS)
+        )?;
+        let mut out: HashMap<String, Vec<(String, i64)>> = HashMap::new();
+        for b in rows.iter() {
+            let (commit, ep, by, facts) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "extractor"),
+                longs(b, "facts"),
+            );
+            for i in 0..b.num_rows() {
+                if ids.contains(&ep[i]) && vis.committed.contains(&commit[i]) {
+                    out.entry(ep[i].clone())
+                        .or_default()
+                        .push((by[i].clone(), facts[i].unwrap_or(0)));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The episodes `extractor` has already read on main, or given up on.

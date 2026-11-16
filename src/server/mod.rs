@@ -37,6 +37,7 @@ mod episode_page;
 mod file_keys;
 mod governance;
 mod join;
+mod learn;
 mod lobby;
 pub mod maintenance;
 mod purpose;
@@ -1112,7 +1113,11 @@ pub async fn serve_with(
             let mut wait = every;
             let mut walk = ScopeWalk::default();
             loop {
-                tokio::time::sleep(wait).await;
+                // Or at once when something was just added by hand (`/learn`), for its receipt.
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = learn::WAKE.notified() => {}
+                }
                 if !st.writer.holds() {
                     continue;
                 }
@@ -5278,6 +5283,9 @@ async fn handle(
     let installations = !internal && path == "/installations";
     let ingest = !internal && path == "/ingest";
     let remember_route = !internal && path == "/remember";
+    // The Studio's "Add to memory" (`learn`): files and text added by hand, and what was learned from them.
+    let learn_route = !internal && path == "/learn";
+    let learn_status = !internal && path == "/learn/status";
     // The filterable lists are `/browse` ops with a path of their own: its scope selection, ACLs and metering.
     let list_op = match path.as_str() {
         "/facts/list" => Some("facts"),
@@ -5311,6 +5319,12 @@ async fn handle(
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
             json!({"error": "POST {source, body, acl?} to /remember"}),
+        ));
+    }
+    if (learn_route || learn_status) && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {items, for?} to /learn, {episode_ids} to /learn/status"}),
         ));
     }
     if retract_route && req.method() != hyper::Method::POST {
@@ -5432,6 +5446,8 @@ async fn handle(
         && !installations
         && !ingest
         && !remember_route
+        && !learn_route
+        && !learn_status
         && !browse
         && !agent_route
         && !retract_route
@@ -5463,7 +5479,7 @@ async fn handle(
     // The app the call came from, for the advice log (`advice_calls`).
     let app = advice_calls::app_of(req.headers());
     // `/remember` carries a hook's whole session, `/transcripts` a part of one's transcript.
-    let max_body = if ingest || remember_route || transcripts_route || seed_route {
+    let max_body = if ingest || remember_route || learn_route || transcripts_route || seed_route {
         MAX_INGEST_BODY
     } else if runs_route || traces_route {
         MAX_RUNS_BODY
@@ -6334,7 +6350,7 @@ async fn handle(
             ingest_reply(ingest_episodes(&state, &scope, &who, &body, via.key.as_ref()).await);
         return Ok(reply(status, v));
     }
-    if remember_route || forget_route || close_route || facts_route {
+    if remember_route || forget_route || close_route || facts_route || learn_route {
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
         };
@@ -6365,10 +6381,11 @@ async fn handle(
                 (&org, i),
                 &key,
                 &scope.to_string(),
-                match (forget_route, close_route, facts_route) {
-                    (true, _, _) => "/forget",
-                    (_, true, _) => "/close",
-                    (_, _, true) => "/facts",
+                match (forget_route, close_route, facts_route, learn_route) {
+                    (true, _, _, _) => "/forget",
+                    (_, true, _, _) => "/close",
+                    (_, _, true, _) => "/facts",
+                    (_, _, _, true) => "/learn",
                     _ => "/remember",
                 },
                 true,
@@ -6377,7 +6394,7 @@ async fn handle(
         }
         // These read what they write about (the fact, the cited text): an ingest key, which writes only,
         // may not use them, or their answers would tell it about text it may not read.
-        if (close_route || facts_route) && !via.may_read() {
+        if (close_route || facts_route || learn_route) && !via.may_read() {
             return Ok(reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": format!("{} only writes: it is an ingest key", who.user())}),
@@ -6473,6 +6490,41 @@ async fn handle(
         // A turn remembered is new memory: it stops with ingestion.
         if let Some(r) = stopped(&state, "ingest") {
             return Ok(r);
+        }
+        if learn_route {
+            let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let store = state.store.read().unwrap().clone();
+            return Ok(match writes {
+                Writes::Scope => match learn::add(&state, &store, &scope, &who, &args).await {
+                    Ok(v) => {
+                        crate::usage::METER.op(crate::usage::Op::Turn, who.user());
+                        reply(StatusCode::OK, v)
+                    }
+                    Err(ref e)
+                        if let Some(c) = e.downcast_ref::<crate::workspace::CapReached>() =>
+                    {
+                        reply(
+                            StatusCode::FORBIDDEN,
+                            json!({"error": c.0, "cap_reached": true}),
+                        )
+                    }
+                    Err(e) => match e.downcast_ref::<ToolError>() {
+                        Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                        None => {
+                            eprintln!("learn failed: {e:#}");
+                            crate::report::failure("learn", &e);
+                            reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({"error": "learn failed"}),
+                            )
+                        }
+                    },
+                },
+                _ => reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "this memory is written through a queue: what it learns comes at the next ingest, so remember it there"}),
+                ),
+            });
         }
         let args: Value = match serde_json::from_slice(&body) {
             Ok(v @ Value::Object(_)) => v,
@@ -7275,6 +7327,28 @@ async fn handle(
             },
         });
     }
+    if learn_status {
+        let who = who.expect("public port");
+        let store = state.store.read().unwrap().clone();
+        let args = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        return Ok(match learn::status(&store, &session, &who, &args).await {
+            Ok(v) => {
+                crate::usage::METER.op(crate::usage::Op::Read, who.user());
+                reply(StatusCode::OK, v)
+            }
+            Err(e) => match e.downcast_ref::<ToolError>() {
+                Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                None => {
+                    eprintln!("learn status failed: {e:#}");
+                    crate::report::failure("learn status", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "learn status failed"}),
+                    )
+                }
+            },
+        });
+    }
     if brief_route {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
@@ -7788,6 +7862,8 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/advice/seed",
     "/brief",
     "/remember",
+    "/learn",
+    "/learn/status",
     "/forget",
     "/sessions",
     "/sessions/end",

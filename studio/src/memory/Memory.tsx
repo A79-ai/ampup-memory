@@ -11,6 +11,7 @@ import { Icon } from "./ui";
 import { ReviewSection } from "./review";
 import { GraphSection } from "./graph";
 import { Home } from "./home";
+import { AddToMemoryDialog } from "./addToMemory";
 import { Advice, AdviceServing, Branches, NotAnswered, Owners, People } from "../studio/Admin";
 import { AdvicePage } from "../studio/AdvicePage";
 import { Learned } from "../studio/Learned";
@@ -870,9 +871,10 @@ export function MemoryStudio({
                   return `${toHash(f)}${o.size ? `?${o}` : ""}`;
                 }}
                 connect={connect}
-                // Mount points, wired as their components land: the "Add to memory" control, and the last
-                // dream's summary with the decisions waiting on the reader. Home shows nothing for either until then.
-                addToMemory={undefined}
+                // Mount points, wired as their components land: the "Add to memory" control (where the transport
+                // can learn), and the last dream's summary with the decisions waiting on the reader. Home shows
+                // nothing for either until then.
+                addToMemory={transport.capabilities.learn ? <AddToMemoryDialog sel={sel} /> : undefined}
                 dreamSummary={undefined}
               />
             ) : section === "ask" ? (

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { transport, type Arm } from "../transport";
 import { ApiError, call } from "./api";
+import { RememberThis } from "./addToMemory";
 import { Markdown } from "./markdown";
 import type { Selection } from "./types";
 import { EmptyState, ErrorState, Icon, Skeleton } from "./ui";
@@ -237,7 +238,7 @@ export function Agent({ sel }: { sel: Selection }) {
           made.
         </EmptyState>
       ) : (
-        turns.map((t, i) => <TurnView key={i} turn={t} />)
+        turns.map((t, i) => <TurnView key={i} turn={t} sel={sel} />)
       )}
 
       <form
@@ -412,13 +413,18 @@ function ArmEditor({
   );
 }
 
-function TurnView({ turn }: { turn: Turn }) {
+function TurnView({ turn, sel }: { turn: Turn; sel: Selection }) {
   return (
     <div className="agent-turn">
       <div className="agent-question">{turn.question}</div>
       <div className="agent-grid">
         {turn.arms.map((arm) => (
-          <ArmResult key={arm.id} arm={arm} result={turn.results[arm.id]!} />
+          <ArmResult
+            key={arm.id}
+            arm={arm}
+            result={turn.results[arm.id]!}
+            remember={(answer) => <RememberThis sel={sel} question={turn.question} answer={answer} />}
+          />
         ))}
       </div>
     </div>
@@ -431,7 +437,16 @@ const STOPPED: Record<string, string> = {
   "model error": "The model failed",
 };
 
-function ArmResult({ arm, result }: { arm: Arm; result: Result }) {
+function ArmResult({
+  arm,
+  result,
+  remember,
+}: {
+  arm: Arm;
+  result: Result;
+  /** "Remember this" for its answer. */
+  remember?: (answer: string) => React.ReactNode;
+}) {
   return (
     <section className="card agent-result" aria-label={arm.name}>
       <header className="agent-result-head">
@@ -460,7 +475,10 @@ function ArmResult({ arm, result }: { arm: Arm; result: Result }) {
           <ErrorState title="The run failed" message={result.message} />
         </div>
       ) : (
-        <RunView run={result.run} />
+        <>
+          <RunView run={result.run} />
+          {result.run.answer && remember?.(result.run.answer)}
+        </>
       )}
     </section>
   );

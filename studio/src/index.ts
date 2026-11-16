@@ -37,4 +37,18 @@ export {
 } from "./memory/hashOptions";
 export { CopyId, EmptyState, ErrorState, Icon, Logo, Skeleton } from "./memory/ui";
 export { Markdown } from "./memory/markdown";
+export {
+  Receipt,
+  type ReceiptFact,
+  type ReceiptItem,
+  type ReceiptProps,
+} from "./memory/receipt";
+export {
+  AddToMemory,
+  AddToMemoryButton,
+  AddToMemoryDialog,
+  RememberThis,
+  type AddToMemoryProps,
+  type LearnItem,
+} from "./memory/addToMemory";
 export * from "./helpers";

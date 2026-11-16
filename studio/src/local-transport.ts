@@ -19,6 +19,7 @@ export class LocalTransport implements Transport {
     teams: false,
     // The org's settings are the hosted directory's: a local server keeps none to change.
     settings: false,
+    learn: true,
   };
 
   /** `base`: where the server answers, when not the pages' own origin (a dev server proxies it instead). */
@@ -55,6 +56,10 @@ export class LocalTransport implements Transport {
         return this.send<T>("POST", "/admin", {}, adminOp(body));
       case "review":
         return this.send<T>("POST", "/admin", {}, body);
+      case "learn": {
+        const { op, ...rest } = body;
+        return this.send<T>("POST", op === "status" ? "/learn/status" : "/learn", sel, rest);
+      }
     }
   }
 

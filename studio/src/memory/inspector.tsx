@@ -24,6 +24,7 @@ import type {
 import { CopyId, EmptyState, ErrorState, Icon, Skeleton } from "./ui";
 import { EntityOwnership } from "./review";
 import { keepNarrow, LearnedBar, narrowReq, useNarrow } from "./learned";
+import { AddToMemoryButton } from "./addToMemory";
 
 type State<T> =
   | { status: "loading" }
@@ -388,6 +389,9 @@ function FolderView({
       </div>
       {learned && (
         <LearnedBar sel={sel} admin={admin} narrow={narrow} type={path[1]} onFocus={focus} />
+      )}
+      {path.length === 1 && path[0] === "sources" && (
+        <AddToMemoryButton sel={sel} onOpen={onFocus} onAdded={retry} />
       )}
       <Loading s={s} retry={retry}>
         {(l) => (
