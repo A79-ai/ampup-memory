@@ -930,7 +930,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     &mine_memory,
                 ),
                 ("/episode", json!({"calls": all_ids}), &mine_memory),
-                // The memory UI's tree: every scope's facts are on entities `deal:<tag>`.
+                // The browse tree: every scope's facts are on entities `deal:<tag>`.
                 (
                     "/browse",
                     json!({"op": "ls", "path": ["entities", "deal"]}),

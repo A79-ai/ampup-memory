@@ -87,7 +87,7 @@ curl -s localhost:8080/browse -d '{"op": "ls", "path": ["entities", "deal", "42"
 ### What it learned: `/lessons`
 
 `POST /lessons` (also `/browse {"op": "lessons"}`) answers each learned lesson (an advice note: the caller's own,
-`space: "mine"`, or the team's) with its trail, newest first. The Explorer's Learned tab reads it, and anything that
+`space: "mine"`, or the team's) with its trail, newest first. The console's Learned section reads it, and anything that
 reports what the memory learned (a weekly digest) can read the same:
 
 ```bash
