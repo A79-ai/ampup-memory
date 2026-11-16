@@ -25,6 +25,8 @@ import { CopyId, EmptyState, ErrorState, Icon, Skeleton } from "./ui";
 import { EntityOwnership } from "./review";
 import { keepNarrow, LearnedBar, narrowReq, useNarrow } from "./learned";
 import { AddToMemoryButton } from "./addToMemory";
+import { review, type Conflict } from "./review-api";
+import { Connections, Disputes, DreamDecisions, EntityFacts, type EntityPage } from "./entity";
 
 type State<T> =
   | { status: "loading" }
@@ -527,6 +529,17 @@ function Row({ c, onFocus }: { c: Child; onFocus: (f: Focus) => void }) {
 
 const newestFirst = (a: Fact, b: Fact) => b.valid_from - a.valid_from;
 
+/** An entity's page (`/browse {op: "entity"}`), or its facts alone from a server that doesn't answer it yet. */
+async function entityPage(path: string[], sel: Selection): Promise<EntityPage> {
+  try {
+    return await browse<EntityPage>({ op: "entity", path }, sel);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 400 && /unknown op/i.test(e.message))
+      return browse<EntityView>({ op: "ls", path }, sel);
+    throw e;
+  }
+}
+
 function EntityPane({
   path,
   sel,
@@ -543,10 +556,30 @@ function EntityPane({
   me?: string;
 }) {
   const [s, retry] = useLoad(
-    () => browse<EntityView>({ op: "ls", path }, sel),
+    () => entityPage(path, sel),
     [path, sel],
-    () => keptBrowse<EntityView>({ op: "ls", path }, sel),
+    () => keptBrowse<EntityPage>({ op: "entity", path }, sel),
   );
+  // Its conflicts, read as the caller (`list_conflicts`); none from a server without them.
+  const entity = s.status === "ok" ? s.data.entity : null;
+  const [conflicts, setConflicts] = useState<Conflict[]>([]);
+  const [rev, setRev] = useState(0);
+  useEffect(() => {
+    if (!entity) return;
+    let live = true;
+    // One entity's conflicts: a page of up to 200 (the most a page holds) covers all but a pathological one.
+    review.conflicts(sel, { entity, limit: 200 }).then(
+      (p) => live && setConflicts(p.conflicts),
+      () => live && setConflicts([]),
+    );
+    return () => {
+      live = false;
+    };
+  }, [entity, sel, rev]);
+  const changed = () => {
+    retry();
+    setRev((x) => x + 1);
+  };
   return (
     <Loading s={s} retry={retry}>
       {(e) => {
@@ -557,6 +590,8 @@ function EntityPane({
         const past = e.facts.filter((f) => f.valid_to != null).sort(newestFirst);
         const sources = new Set(e.facts.flatMap((f) => f.source_episodes)).size;
         const latest = Math.max(0, ...e.facts.map((f) => f.valid_from));
+        const links = e.links;
+        const linked = links ? new Set([...links.out, ...links.in].map((l) => l.entity)).size : 0;
         // Its layout, picked from its type's shape in the org's schema (shape.ts); none for a type it doesn't declare.
         const shape = n.type && schema ? shapeOf(n.type, schema) : null;
         return (
@@ -572,6 +607,9 @@ function EntityPane({
                   <span className="mono">{e.entity}</span>
                   <span className="badge badge-accent">{current.length} current</span>
                   {past.length > 0 && <span className="badge">{past.length} past</span>}
+                  {conflicts.length > 0 && (
+                    <span className="badge badge-error">{conflicts.length} in dispute</span>
+                  )}
                   <span>
                     from {sources} {sources === 1 ? "episode" : "episodes"}
                   </span>
@@ -599,14 +637,53 @@ function EntityPane({
                   What is true now <span className="count">{current.length}</span>
                 </div>
                 {current.length ? (
-                  <FewFacts facts={current} onFocus={onFocus} />
+                  <EntityFacts
+                    page={e}
+                    facts={current}
+                    sel={sel}
+                    me={me}
+                    admin={admin}
+                    onFocus={onFocus}
+                    onChanged={changed}
+                  />
                 ) : (
                   <div className="card card-pad muted">
                     Every fact about it has ended; its history is below.
                   </div>
                 )}
+                <Disputes
+                  conflicts={conflicts}
+                  page={e}
+                  sel={sel}
+                  onFocus={onFocus}
+                  onChanged={changed}
+                />
+                <DreamDecisions entity={e.entity} sel={sel} />
+                {links && linked > 0 && (
+                  <details className="history en-more" open={linked <= 6}>
+                    <summary className="h-section">
+                      <Icon name="chevron" size={14} /> Connections{" "}
+                      <span className="count">
+                        {linked} {linked === 1 ? "entity" : "entities"}
+                      </span>
+                    </summary>
+                    <Connections entity={e.entity} links={links} onFocus={onFocus} />
+                  </details>
+                )}
                 {past.length > 0 && (
-                  <History past={past} open={current.length === 0} onFocus={onFocus} />
+                  <History count={past.length} open={current.length === 0}>
+                    {() => (
+                      <EntityFacts
+                        page={e}
+                        facts={past}
+                        sel={sel}
+                        me={me}
+                        admin={admin}
+                        onFocus={onFocus}
+                        onChanged={changed}
+                      />
+                    )}
+                  </History>
                 )}
               </>
             )}
@@ -1343,47 +1420,28 @@ function SearchPane({
   );
 }
 
-/** The most facts a list draws before "Show all": an entity can hold hundreds. */
-const FEW_FACTS = 200;
-
-/** `facts`, the first `FEW_FACTS` of them until the reader asks for the rest. */
-function FewFacts({ facts, onFocus }: { facts: Fact[]; onFocus: (f: Focus) => void }) {
-  const [all, setAll] = useState(false);
-  const shown = all ? facts : facts.slice(0, FEW_FACTS);
-  return (
-    <>
-      <Facts facts={shown} onFocus={onFocus} />
-      {shown.length < facts.length && (
-        <button className="btn" onClick={() => setAll(true)}>
-          Show all {facts.length.toLocaleString()}
-        </button>
-      )}
-    </>
-  );
-}
-
 /** An entity's ended facts, drawn only once the reader opens them. */
 function History({
-  past,
+  count,
   open,
-  onFocus,
+  children,
 }: {
-  past: Fact[];
+  count: number;
   open: boolean;
-  onFocus: (f: Focus) => void;
+  children: () => React.ReactNode;
 }) {
   const [opened, setOpened] = useState(open);
   return (
     <details
-      className="history"
+      className="history en-more"
       open={open}
       onToggle={(ev) => ev.currentTarget.open && setOpened(true)}
     >
       <summary className="h-section">
         <Icon name="chevron" size={14} /> History{" "}
-        <span className="count">{past.length} superseded or ended</span>
+        <span className="count">{count} superseded or ended</span>
       </summary>
-      {opened && <FewFacts facts={past} onFocus={onFocus} />}
+      {opened && children()}
     </details>
   );
 }

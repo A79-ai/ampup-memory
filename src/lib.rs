@@ -61,6 +61,7 @@ pub mod digest;
 pub mod dream;
 pub mod dream_jobs;
 pub mod echo;
+pub mod entity_page;
 pub mod error_leads;
 pub mod extract;
 pub mod feedback;

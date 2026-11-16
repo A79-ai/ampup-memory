@@ -25,6 +25,7 @@
 //! and `entities/<type>`, `"from"` (source prefixes) and `"by"` (a person, for the org's admins) narrow the
 //! entities and their counts to what was learned from those sources or that person ([`Narrow`]);
 //! `{"op": "sources", "prefixes"?, "top"?}` says what each source taught the memory (`crate::learned_from`);
+//! `{"op": "entity", "path": [...]}` reads one entity as its page shows it (`crate::entity_page`);
 //! `{"op": "episode", "id": "..."}` reads one episode with the facts that cite it; `{"op": "branches"}` names
 //! the scope's branches, each with how many compiled skills the caller may read there; `{"op": "schema"}` reads
 //! the scope's schema on the branch read, with every version committed there; `{"op": "lessons", …}` what it
@@ -151,6 +152,14 @@ pub async fn run(
                 .ok_or_else(|| bad("episode needs an id"))?;
             episode(store, session, who, id).await
         }
+        // One entity's page: its facts with where each came from and who may read it, and what it links to.
+        "entity" => {
+            let path: Vec<String> = req["path"]
+                .as_array()
+                .and_then(|a| a.iter().map(|s| s.as_str().map(String::from)).collect())
+                .ok_or_else(|| bad("entity needs a path, an array of strings"))?;
+            crate::entity_page::run(store, session, who, &path).await
+        }
         "branches" => branches(store, session.scope(), who).await,
         // The schema the memory is typed with on the branch read, and every version committed there (oldest
         // first): it holds no memory, only the types and what its `extract` section names.
@@ -160,7 +169,7 @@ pub async fn run(
             Ok(json!({"schema": session.schema().as_deref(), "history": history}))
         }
         op => Err(bad(format!(
-            "unknown op {op:?}: ls, episode, branches, schema, sources, facts, advice, advice_usage or lessons"
+            "unknown op {op:?}: ls, entity, episode, branches, schema, sources, facts, advice, advice_usage or lessons"
         ))),
     }
 }
