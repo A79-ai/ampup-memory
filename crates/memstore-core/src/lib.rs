@@ -1072,6 +1072,11 @@ impl Documents {
 }
 
 impl Vis {
+    /// The heads this state sees from (sorted): two states with the same heads read the same commits.
+    pub fn heads(&self) -> &[String] {
+        &self.heads
+    }
+
     /// Why this main state, built from the tables `built_from`, must be built again before a read of the tables
     /// `now` is served it; none when what changed only adds memory, so the state may be served until the next
     /// is built. Memory is taken away by a forget or a narrowed ACL (an episode written again), a delete, a

@@ -112,7 +112,7 @@ export function Home({
     ),
   );
   const lessons = useRead(key, can.lessons, () =>
-    call<{ count: number }>(sel, "lessons", { since, limit: 1 }),
+    call<{ count: number }>(sel, "lessons", { since, count: true }),
   );
   const adviceGot = useGot(key, true, () =>
     browse<AdviceUsage>({ op: "advice_usage", days: WEEK_DAYS }, sel),
@@ -362,31 +362,34 @@ export function Home({
             )}
           </section>
 
-          {root && (
+          {(root || sources) && (
             <section className="hm-sec" aria-labelledby="hm-held">
               <h2 className="h-section" id="hm-held">
                 <Icon name="database" size={14} /> In memory
               </h2>
-              <div className="hm-tiles hm-tiles-sm">
-                {(
-                  [
-                    ["sources", "episodes"],
-                    ["entities", "entities"],
-                    ["notes", "notes"],
-                    ["advice", "advice"],
-                    ["skills", "skills"],
-                  ] as const
-                ).map(([name, label]) =>
-                  name === "sources" || name === "entities" || count(name) > 0 ? (
-                    <Tile
-                      key={name}
-                      href={href({ kind: "folder", path: [name] })}
-                      n={count(name)}
-                      label={label}
-                    />
-                  ) : null,
-                )}
-              </div>
+              {/* The counts read every fact the reader may: the sources below don't wait for them. */}
+              {root && (
+                <div className="hm-tiles hm-tiles-sm">
+                  {(
+                    [
+                      ["sources", "episodes"],
+                      ["entities", "entities"],
+                      ["notes", "notes"],
+                      ["advice", "advice"],
+                      ["skills", "skills"],
+                    ] as const
+                  ).map(([name, label]) =>
+                    name === "sources" || name === "entities" || count(name) > 0 ? (
+                      <Tile
+                        key={name}
+                        href={href({ kind: "folder", path: [name] })}
+                        n={count(name)}
+                        label={label}
+                      />
+                    ) : null,
+                  )}
+                </div>
+              )}
               {recent.length > 0 && <p className="hm-by">Sources, by their newest episode:</p>}
               {recent.length > 0 && (
                 <ul className="hm-sources" aria-label="Sources">

@@ -28,17 +28,27 @@ const KEEP = 300;
 const keyOf = (area: string, body: Record<string, unknown>, sel: Selection) =>
   JSON.stringify([sel.org, sel.team ?? "", sel.branch ?? "main", area, body]);
 
-async function read<T>(
+/** The reads on their way: a second ask for one (two sections reading the root at once) waits on the first. */
+const going = new Map<string, Promise<unknown>>();
+
+function read<T>(
   area: "browse" | "search",
   body: Record<string, unknown>,
   sel: Selection,
 ): Promise<T> {
-  const data = await call<T>(sel, area, body);
   const k = keyOf(area, body, sel);
-  kept.delete(k);
-  kept.set(k, data);
-  if (kept.size > KEEP) kept.delete(kept.keys().next().value!);
-  return data;
+  const on = going.get(k);
+  if (on) return on as Promise<T>;
+  const p = call<T>(sel, area, body)
+    .then((data) => {
+      kept.delete(k);
+      kept.set(k, data);
+      if (kept.size > KEEP) kept.delete(kept.keys().next().value!);
+      return data;
+    })
+    .finally(() => going.delete(k));
+  going.set(k, p);
+  return p;
 }
 
 /** What `browse(req, sel)` last answered on this page, if it has. */

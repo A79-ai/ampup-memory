@@ -287,24 +287,13 @@ async fn ls(
     };
     match path.first().map(String::as_str) {
         None => {
-            let (eps, facts) =
-                tokio::try_join!(episodes(store, session, who), facts(store, session, who))?;
-            crate::phases::mark("ls episodes+facts");
-            let notes = notes(store, session, who, &eps).await?;
-            crate::phases::mark("ls notes");
-            let entities = by_entity(&facts).len();
-            let skills = skill_keys(session, who).len();
-            let (notes, sessions) = (notes.len(), filed(&eps, who).len());
-            let advice = advice(store, session, who).await?.len();
-            crate::phases::mark("ls advice");
-            let mut children = vec![
-                json!({"name": "advice", "kind": "folder", "path": ["advice"], "count": advice}),
-                json!({"name": "entities", "kind": "folder", "path": ["entities"], "count": entities}),
-                json!({"name": "notes", "kind": "folder", "path": ["notes"], "count": notes}),
-                json!({"name": "sessions", "kind": "folder", "path": ["sessions"], "count": sessions}),
-                json!({"name": "skills", "kind": "folder", "path": ["skills"], "count": skills}),
-                json!({"name": "sources", "kind": "folder", "path": ["sources"], "count": eps.len()}),
-            ];
+            let counts = root_counts(store, session, who).await?;
+            let mut children: Vec<Value> = counts
+                .iter()
+                .map(
+                    |(name, n)| json!({"name": name, "kind": "folder", "path": [name], "count": n}),
+                )
+                .collect();
             children
                 .retain(|c| c["name"] == "entities" || c["name"] == "sources" || c["count"] != 0);
             Ok(page(children))
@@ -774,6 +763,126 @@ async fn advice(store: &Store, session: &Session, who: &Principal) -> Result<Vec
     let req = json!({"op": "advice", "include": "text"});
     let listed = crate::listing::advice(store, session, who, &req).await?;
     Ok(listed["advice"].as_array().cloned().unwrap_or_default())
+}
+
+/// The root's folders and how many each holds as the caller reads them, by name.
+type Counts = Vec<(&'static str, usize)>;
+
+/// How old a root's counts may be and still be answered while the memory moved on: they answer at once, and
+/// newer ones are worked out meanwhile for the next read.
+const ROOT_STALE: std::time::Duration = std::time::Duration::from_secs(600);
+/// Readers whose counts are kept, at most.
+const MAX_ROOTS: usize = 1000;
+
+struct RootCounts {
+    /// The ledger state they were counted at.
+    heads: Vec<String>,
+    at: std::time::Instant,
+    counts: Counts,
+    refreshing: bool,
+}
+
+/// Each reader's last root counts, by scope, whether read on main as it is now, and the reader's closure.
+static ROOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, RootCounts>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The root's counts for the caller. Counting reads every fact the caller may read, so the counts are kept: at
+/// the same ledger state they are the same. On main as it is now, counts from an earlier state up to
+/// [`ROOT_STALE`] old answer at once while the new state's are counted in the background.
+async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Result<Counts> {
+    let heads = session.vis().heads().to_vec();
+    let now_main = session.on_main_now();
+    let key = format!(
+        "{}\n{now_main}\n{}\n{}",
+        session.scope().namespace(),
+        who.user(),
+        who.tokens().join(",")
+    );
+    {
+        let mut kept = ROOTS.lock().unwrap();
+        if let Some(c) = kept.get_mut(&key) {
+            if c.heads == heads {
+                return Ok(c.counts.clone());
+            }
+            if now_main && c.at.elapsed() < ROOT_STALE {
+                if !c.refreshing {
+                    c.refreshing = true;
+                    let (store, session, who, key) =
+                        (store.clone(), session.clone(), who.clone(), key.clone());
+                    tokio::spawn(async move {
+                        let got = count_root(&store, &session, &who).await;
+                        let mut kept = ROOTS.lock().unwrap();
+                        match got {
+                            Ok(counts) => keep_root(&mut kept, key, heads, counts),
+                            Err(e) => {
+                                eprintln!("root counts: {}: {e:#}", session.scope().namespace());
+                                if let Some(c) = kept.get_mut(&key) {
+                                    c.refreshing = false;
+                                }
+                            }
+                        }
+                    });
+                }
+                return Ok(c.counts.clone());
+            }
+        }
+    }
+    let counts = count_root(store, session, who).await?;
+    keep_root(&mut ROOTS.lock().unwrap(), key, heads, counts.clone());
+    Ok(counts)
+}
+
+fn keep_root(
+    kept: &mut std::collections::HashMap<String, RootCounts>,
+    key: String,
+    heads: Vec<String>,
+    counts: Counts,
+) {
+    if kept.len() >= MAX_ROOTS {
+        kept.retain(|_, c| c.at.elapsed() < ROOT_STALE);
+        if kept.len() >= MAX_ROOTS {
+            kept.clear();
+        }
+    }
+    let at = std::time::Instant::now();
+    kept.insert(
+        key,
+        RootCounts {
+            heads,
+            at,
+            counts,
+            refreshing: false,
+        },
+    );
+}
+
+/// Counts the root's folders: the episodes (and from them the notes), the facts and the advice read side by side.
+async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result<Counts> {
+    let read_eps = async {
+        let eps = episodes(store, session, who).await?;
+        let notes = notes(store, session, who, &eps).await?.len();
+        crate::phases::mark("ls episodes+notes");
+        anyhow::Ok((eps, notes))
+    };
+    let read_facts = async {
+        let n = by_entity(&facts(store, session, who).await?).len();
+        crate::phases::mark("ls facts");
+        anyhow::Ok(n)
+    };
+    let read_advice = async {
+        let n = advice(store, session, who).await?.len();
+        crate::phases::mark("ls advice");
+        anyhow::Ok(n)
+    };
+    let ((eps, notes), entities, advice) = tokio::try_join!(read_eps, read_facts, read_advice)?;
+    Ok(vec![
+        ("advice", advice),
+        ("entities", entities),
+        ("notes", notes),
+        ("sessions", filed(&eps, who).len()),
+        ("skills", skill_keys(session, who).len()),
+        ("sources", eps.len()),
+    ])
 }
 
 /// How a piece of advice stands, in a word for a list: `merged`, `held`, `served` or, served all the same, `not
