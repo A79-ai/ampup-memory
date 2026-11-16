@@ -116,7 +116,7 @@ pub const ENDS: &str = "dream/ends/";
 /// Where a dream records each alias it wrote, `dream/alias/<alias fact>`.
 pub const ALIASES: &str = "dream/alias/";
 /// Where a pass records what it weighed for one audience, `dream/weighed/<audience>/<when>`: hashes of the parts of
-/// things and of the names it weighed, and the newest commit it saw. Not a decision: nothing rests on it.
+/// things and of the names it weighed, the newest commit it saw, and the pass. Not a decision: nothing rests on it.
 pub const WEIGHED: &str = "dream/weighed/";
 /// The ACL of a weighed record: an entry no reader holds (no sign-in names an address under `.invalid`), so only the
 /// dreamer reads it, from storage. Its hashes are of keys a reader could guess (`contact:jane@acme.com`): one
@@ -657,6 +657,64 @@ pub fn last_pass(scope: &Scope) -> Option<(i64, Value)> {
     LAST.lock().unwrap().get(&scope.to_string()).cloned()
 }
 
+/// When a pass over `scope` last ran, from what it committed: its last commit in the ledger (what the gate reads, so
+/// it holds across restarts and whichever process ran the pass), by any dreamer of facts (any model or version), and
+/// the pass it was (its start, as its records name it; none for one from before weighed records named theirs). A pass
+/// that weighs anything commits what it weighed, a change or not, so the newest record of what was weighed is the
+/// last pass's. Releases and reviews are not passes, nor the notes' dream. None when no pass has committed here.
+pub async fn last_run(store: &Store, scope: &Scope) -> Result<Option<(i64, Option<i64>)>> {
+    let vis = store.visibility(scope, MAIN).await?;
+    let passes: HashSet<&str> = vis
+        .actors
+        .iter()
+        .filter(|(_, a)| pass_actor(a))
+        .map(|(c, _)| c.as_str())
+        .collect();
+    if passes.is_empty() {
+        return Ok(None);
+    }
+    let Some(at) = store
+        .ledger_rows(scope)
+        .await?
+        .into_iter()
+        .filter(|(c, _, _, _)| passes.contains(c.as_str()))
+        .map(|(_, _, _, t)| t)
+        .max()
+    else {
+        return Ok(None);
+    };
+    let newest = store
+        .current_episodes(scope)
+        .await?
+        .into_values()
+        .filter(|e| pass_actor(&e.source))
+        .filter(|e| {
+            e.document
+                .as_deref()
+                .is_some_and(|d| d.starts_with(WEIGHED))
+        })
+        .max_by_key(|e| e.recorded_at.unwrap_or_default());
+    let pass = match newest {
+        None => None,
+        Some(e) => store
+            .episode_bodies(scope, vec![e.episode_id.clone()])
+            .await?
+            .get(&e.episode_id)
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+            .and_then(|b| b["pass"].as_i64()),
+    };
+    Ok(Some((at, pass)))
+}
+
+/// A fact dreamer's pass commits as this actor (and its records have it as their source): `dream:<model>@<version>`,
+/// not a release, a review or the notes' dream.
+fn pass_actor(a: &str) -> bool {
+    a.starts_with(SOURCE)
+        && a != REVIEW_SOURCE
+        && !a.starts_with(crate::notes_dream::ACTOR)
+        && !a.ends_with(&format!("/{RELEASE}"))
+}
+
 /// A shared audience: everyone (`*`), a group or a role. A person's own memory (`user:`) is not dreamed over here.
 fn shared(entry: &str) -> bool {
     entry == "*" || entry.starts_with("group:") || entry.starts_with("role:")
@@ -1150,7 +1208,7 @@ impl Writes<'_> {
             weighed += parts.len() + names.len();
             let when = now_micros();
             let body = json!({"dream": self.reader, "kind": "weighed", "audience": entry, "seen": self.seen,
-                              "at": when, "parts": parts, "names": names});
+                              "at": when, "pass": self.pass, "parts": parts, "names": names});
             let mut e = Episode::sourced(self.actor, body.to_string().as_bytes(), &[WEIGHED_ACL])
                 .without_text_index()
                 .version_of(&format!("{WEIGHED}{entry}/{when}"));

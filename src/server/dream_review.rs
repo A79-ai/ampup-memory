@@ -6,7 +6,9 @@
 //!   `link`, `name`, `share`), `status` (`applied`, `waiting`, `undone`, `dismissed`, `released`), `entity` (those
 //!   resting on a fact about it) and `since` (decided then or later, µs): what each did in plain words, the facts it
 //!   rests on (only decisions whose facts the caller may read), the model's reason where one was kept, and who
-//!   reviewed it; `total` is how many the filters keep. With it, the dream's last pass and whether one is running.
+//!   reviewed it; `total` is how many the filters keep, `counts` the scope's in all (and those applied in the last
+//!   seven days). With it, the newest pass that decided something (`last_pass`), when a pass last ran at all
+//!   (`last_run`: its last commit in the ledger, a change or not, and the pass it was), and whether one is running.
 //! - `undo_dream_decision`: takes back one applied decision: an ended fact is current again, a link or a name is
 //!   gone, a team share is the people's own again. `dismiss_dream_decision` does the same for one waiting.
 //!   `apply_dream_decision` applies one waiting (or one undone or dismissed before).
@@ -28,6 +30,10 @@ use crate::{AclTarget, DREAM_SAME, EPISODES, Episode, FACTS, FORGOTTEN, Fact};
 const MAX_READ: usize = 2_000;
 /// What a decision's facts show of a value.
 const VALUE_CHARS: usize = 300;
+/// How far back from the newest decision of a record that names no pass the rest of its pass reach (µs).
+const UNNAMED_PASS: i64 = 3_600_000_000;
+/// The week `applied_week` counts (µs).
+const WEEK_MICROS: i64 = 7 * 86_400_000_000;
 
 /// The scopes a `dream_now` pass is running over in this process, and the last such pass that failed.
 static RUNNING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
@@ -432,26 +438,53 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         .into_iter()
         .filter(|d| d.readable)
         .collect();
-    // The last pass's decisions, for the banner: those that name the newest pass.
-    let last = all.iter().filter_map(|d| d.pass).max();
-    let of_last = |k: &str, waiting: bool| {
-        all.iter()
-            .filter(|d| d.pass == last && d.pass.is_some() && d.kind == k)
-            .filter(|d| (d.status == "waiting") == waiting)
-            .count()
+    // The newest pass that decided something, for the banner: the decisions that name it. Records from before
+    // passes were named name none: theirs are those decided within an hour of the newest of them (the gate keeps
+    // passes a day apart), a pass being minutes.
+    let dreamt: Vec<&Decision> = all.iter().filter(|d| d.kind != "share").collect();
+    let newest = dreamt.iter().filter_map(|d| d.pass).max();
+    let unnamed = dreamt
+        .iter()
+        .filter(|d| d.pass.is_none())
+        .map(|d| d.at)
+        .max();
+    let of_last: Vec<&Decision> = match (newest, unnamed) {
+        (Some(p), _) => dreamt.into_iter().filter(|d| d.pass == Some(p)).collect(),
+        (None, Some(t)) => dreamt
+            .into_iter()
+            .filter(|d| d.pass.is_none() && d.at > t - UNNAMED_PASS)
+            .collect(),
+        (None, None) => vec![],
     };
-    let in_last = last.map(|at| {
+    let in_last = (!of_last.is_empty()).then(|| {
+        let n = |k: &str| {
+            of_last
+                .iter()
+                .filter(|d| d.kind == k && d.status != "waiting")
+                .count()
+        };
         json!({
-            "at": at,
-            "ended": of_last("end", false),
-            "linked": of_last("link", false),
-            "named": of_last("name", false),
-            "waiting": all.iter().filter(|d| d.pass == Some(at) && d.status == "waiting").count(),
+            "at": newest.unwrap_or_else(|| of_last.iter().map(|d| d.at).min().unwrap_or_default()),
+            "ended": n("end"),
+            "linked": n("link"),
+            "named": n("name"),
+            "waiting": of_last.iter().filter(|d| d.status == "waiting").count(),
         })
     });
+    // When a pass last ran at all, a change or not, and which: its last commit in the ledger, or this process's last
+    // pass where that is newer (one that weighed nothing commits nothing; what it did is `dreaming.last`).
+    let here = dream::last_pass(scope);
+    let ran = match (dream::last_run(store, scope).await?, &here) {
+        (Some((at, _)), Some((t, _))) if *t > at => Some(json!({"at": t, "pass": null})),
+        (Some((at, pass)), _) => Some(json!({"at": at, "pass": pass})),
+        (None, Some((t, _))) => Some(json!({"at": t, "pass": null})),
+        (None, None) => None,
+    };
+    let week = crate::now_micros() - WEEK_MICROS;
     let counts = json!({
         "waiting": all.iter().filter(|d| d.status == "waiting").count(),
         "applied": all.iter().filter(|d| d.status == "applied").count(),
+        "applied_week": all.iter().filter(|d| d.status == "applied" && d.at >= week).count(),
         "history": all.iter().filter(|d| !matches!(d.status, "waiting" | "applied")).count(),
     });
     let shown: Vec<&Decision> = all
@@ -491,10 +524,12 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         "total": shown.len(),
         "counts": counts,
         "last_pass": in_last,
+        "last_run": ran,
+        "scope": key,
         "dreaming": {
             "available": available,
             "running": RUNNING.lock().unwrap().contains(&key),
-            "last": dream::last_pass(scope).map(|(at, counts)| json!({"at": at, "counts": counts})),
+            "last": here.map(|(at, counts)| json!({"at": at, "counts": counts})),
             "failed": FAILED.lock().unwrap().get(&key).map(|(at, e)| json!({"at": at, "error": e})),
         },
     }))

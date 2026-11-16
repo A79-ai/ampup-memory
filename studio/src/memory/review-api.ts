@@ -225,9 +225,16 @@ export interface DreamList {
   next_page: string | null;
   /** How many the filters keep (a server before it answers none). */
   total?: number;
-  counts: { waiting: number; applied: number; history: number };
+  /** The scope's decisions in all, whatever the filters; `applied_week` those applied in the last seven days (a
+   * server before it answers none). */
+  counts: { waiting: number; applied: number; applied_week?: number; history: number };
   /** The newest pass that decided something. */
   last_pass: DreamPass | null;
+  /** When a pass last ran at all, a change or not (its last commit), whichever process ran it, and the pass it was
+   * (its start, as `last_pass.at` names one; null where its records name none). A server before it answers none. */
+  last_run?: { at: number; pass: number | null } | null;
+  /** The memory the dream ran over (`org:acme`, `team:acme/eng`). */
+  scope?: string;
   dreaming: {
     /** A builder may start a pass here (a dreaming model, and passes run by this server). */
     available: boolean;

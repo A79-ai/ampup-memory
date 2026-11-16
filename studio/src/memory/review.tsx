@@ -189,7 +189,7 @@ function Inbox({
   const waitingDream = ds.data?.decisions ?? [];
   const resolvable = (cs.data?.conflicts ?? []).filter((c) => c.can_resolve);
   const needsN = buckets.mine.length + waitingDream.length + resolvable.length;
-  const tab = (id: typeof view, label: string, n?: number) => (
+  const tab = (id: typeof view, label: string, n?: number, nTitle?: string) => (
     <button
       role="tab"
       aria-selected={view === id}
@@ -197,7 +197,11 @@ function Inbox({
       onClick={() => setView(id)}
     >
       {label}
-      {n ? <span className="rv-n">{n}</span> : null}
+      {n ? (
+        <span className="rv-n" title={nTitle}>
+          {n.toLocaleString()}
+        </span>
+      ) : null}
     </button>
   );
   const reloadAll = () => {
@@ -210,7 +214,12 @@ function Inbox({
   const views = (
     <div className="rv-views" role="tablist" aria-label="Review">
       {tab("needs", "Needs you", needsN)}
-      {tab("done", "Done automatically", ds.data?.counts.applied)}
+      {tab(
+        "done",
+        "Done automatically",
+        ds.data?.counts.applied,
+        ds.data ? `Applied on its own: ${appliedSaid(dreamState(ds.data))}` : undefined,
+      )}
       {tab("history", "History")}
       <span className="rv-views-gap" aria-hidden />
       <button
@@ -551,13 +560,36 @@ function NeedsYou({
 
 const counted = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+/** How long one pass lasts at most, for a last run whose records name no pass: is it the one that last changed
+ * something? */
+const PASS_US = 3_600_000_000;
+
+/** What the dream did over this memory, as Home and Review both say it, from one read of its decisions. */
+export interface DreamState {
+  /** When a pass last ran, a change or not; null when none has. */
+  ran: number | null;
+  /** What that last run did, where known. */
+  did: DreamPass | null;
+  /** The newest pass that changed something, when it ran before the last run. */
+  changed: DreamPass | null;
+  /** The memory it ran over, in words ("org acme", "team acme/eng"). */
+  scope: string | null;
+  /** Decisions applied on their own: in the last seven days (a server before it counts none), and in all. */
+  week: number | undefined;
+  applied: number;
+}
+
+const NOTHING = { ended: 0, linked: 0, named: 0, waiting: 0 };
+
 /**
- * What the last pass did: the pass this server ran last says what it did, even nothing; else the newest pass that
- * decided something. None when the dream hasn't run over this memory.
+ * When the dream last ran and what it did. The last run is the newest of the dreamer's last commit (`last_run`, the
+ * same whichever process ran it), this server's last pass and the newest pass that decided something. What it did:
+ * this server's count when that is the last run; else the deciding pass's when it is the last run, and nothing when
+ * the last run is another pass (it decided nothing, or it would be the deciding one).
  */
-export function lastDream(list: DreamList): DreamPass | null {
+export function dreamState(list: DreamList): DreamState {
   const last = list.dreaming.last;
-  return last
+  const here: DreamPass | null = last
     ? {
         at: last.at,
         ended: Number(last.counts.ended ?? 0),
@@ -565,7 +597,31 @@ export function lastDream(list: DreamList): DreamPass | null {
         named: Number(last.counts.aliased ?? 0),
         waiting: Number(last.counts.waiting ?? 0),
       }
-    : list.last_pass;
+    : null;
+  const deciding = list.last_pass;
+  const run = list.last_run ?? null;
+  const times = [run?.at, here?.at, deciding?.at].filter(
+    (t): t is number => typeof t === "number" && t > 0,
+  );
+  const ran = times.length ? Math.max(...times) : null;
+  let did: DreamPass | null = null;
+  if (ran === null) did = null;
+  else if (here && here.at >= ran) did = here;
+  else if (deciding && (run?.pass != null ? run.pass === deciding.at : ran - deciding.at < PASS_US))
+    did = deciding;
+  else if (run?.pass != null) did = { at: ran, ...NOTHING };
+  return {
+    ran,
+    did: did && ran !== null ? { ...did, at: ran } : null,
+    // Shown only when the last run changed nothing, or what it did isn't known.
+    changed:
+      deciding && (did === null || did.ended + did.linked + did.named + did.waiting === 0)
+        ? deciding
+        : null,
+    scope: list.scope ? list.scope.replace(":", " ") : null,
+    week: list.counts.applied_week,
+    applied: list.counts.applied,
+  };
 }
 
 /** "ended 2, linked 1, named 1, 1 waiting for you", or that nothing needed changing. */
@@ -580,6 +636,34 @@ export function dreamDid(p: DreamPass): string {
       ]
         .filter(Boolean)
         .join(", ") + ".";
+}
+
+/**
+ * "Dreamt 3 hours ago (Nov 16, 05:29) over org acme: nothing needed changing.", and, when the last run changed
+ * nothing, when the dream last did: one sentence for Home and Review alike. "Hasn't run yet" only when no pass has.
+ */
+export function DreamSaid({ st, whenClass }: { st: DreamState; whenClass?: string }) {
+  if (st.ran === null)
+    return <span className={whenClass}>The dream hasn't run over this memory yet.</span>;
+  return (
+    <>
+      <b>Dreamt {ago(st.ran)}</b>
+      <span className={whenClass}> ({when(st.ran)})</span> over {st.scope ?? "this memory"}
+      {st.did ? `: ${dreamDid(st.did)}` : "."}
+      {st.changed && (
+        <span className={whenClass}>
+          {" "}
+          Last changed something {ago(st.changed.at)}: {dreamDid(st.changed)}
+        </span>
+      )}
+    </>
+  );
+}
+
+/** "50 this week, 983 in all": what the dream applied on its own (the week where the server counts it). */
+export function appliedSaid(st: DreamState): string {
+  const all = `${st.applied.toLocaleString()} in all`;
+  return st.week === undefined ? all : `${st.week.toLocaleString()} this week, ${all}`;
 }
 
 /** "Dreamt 14:02: ended 2, linked 1, named 1, 1 waiting for you", and Dream now. */
@@ -616,7 +700,7 @@ function DreamBanner({
     };
   }, [live, sel.org, sel.team]);
   if (!list) return null;
-  const said = lastDream(list);
+  const st = dreamState(list);
   const start = () => {
     setBusy(true);
     setErr(null);
@@ -639,15 +723,11 @@ function DreamBanner({
       <div className="rv-dreambar-text">
         {live ? (
           <b>Dreaming over this memory…</b>
-        ) : said ? (
-          <>
-            <b>
-              Dreamt {when(said.at)} ({ago(said.at)}):
-            </b>{" "}
-            {dreamDid(said)}
-          </>
         ) : (
-          <span className="muted">The dream hasn't run over this memory yet.</span>
+          <DreamSaid st={st} whenClass="muted" />
+        )}
+        {!live && st.applied > 0 && (
+          <span className="muted"> Applied on its own: {appliedSaid(st)}.</span>
         )}
         {list.dreaming.failed && !live && (
           <span className="error-text rv-small"> The last pass failed: {list.dreaming.failed.error}</span>

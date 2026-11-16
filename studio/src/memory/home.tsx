@@ -1,8 +1,8 @@
 import "./home.css";
 import { useEffect, useMemo, useState } from "react";
 import { browse, call } from "./api";
-import { ago, when } from "./format";
-import { dreamDid, lastDream } from "./review";
+import { when } from "./format";
+import { appliedSaid, DreamSaid, dreamState } from "./review";
 import { needsMe, review, type DreamList } from "./review-api";
 import type { Child, Focus, Listing, Selection } from "./types";
 import { EmptyState, Icon } from "./ui";
@@ -464,31 +464,24 @@ function Need({ row: { href, n, one, many, quiet } }: { row: NeedRow }) {
 }
 
 /**
- * The dream, for its builders (an org admin): when it last ran and what it did, and what it did on its own this
- * week, a link into Review's Done automatically. What waits on them is a row of Needs you. Nothing for a memory it
- * hasn't touched.
+ * The dream, for its builders (an org admin): when it last ran and what it did, as Review's banner says it, and what
+ * it did on its own, this week and in all, a link into Review's Done automatically. What waits on them is a row of
+ * Needs you. Nothing for a memory it hasn't touched.
  */
 function DreamSummary({ list, href }: { list: DreamList; href: HrefOf }) {
-  const pass = lastDream(list);
-  const week = list.total;
-  if (!pass && !list.counts.waiting && !list.counts.applied && !list.counts.history) return null;
+  const st = dreamState(list);
+  if (st.ran === null && !list.counts.waiting && !list.counts.applied && !list.counts.history) return null;
+  // A server before it counts the week answers the filtered read's total, which is the week's.
+  const shown = st.week === undefined && list.total !== undefined ? { ...st, week: list.total } : st;
   return (
     <div className="hm-dream" role="status">
       <Icon name="moon" size={14} />
       <span className="hm-dream-text">
-        {pass ? (
-          <>
-            <b>Dreamt {ago(pass.at)}</b>
-            <span className="hm-dream-when"> ({when(pass.at)})</span>
-            : {dreamDid(pass)}
-          </>
-        ) : (
-          <span className="hm-dream-when">The dream hasn't run over this memory lately.</span>
-        )}
+        <DreamSaid st={st} whenClass="hm-dream-when" />
       </span>
-      {week !== undefined && (
+      {shown.applied > 0 && (
         <a className="link hm-dream-done" href={href({ kind: "review" }, { tab: "done" })}>
-          Done automatically: {week.toLocaleString()} this week
+          Done automatically: {appliedSaid(shown)}
           <Icon name="chevron" size={12} />
         </a>
       )}
