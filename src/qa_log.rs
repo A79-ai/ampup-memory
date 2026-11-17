@@ -12,7 +12,7 @@
 //! never shown, and is swept by the scope's next erasure), and forgetting a person erases what they asked.
 //! The log is read by whoever owns the catalog (`memstore qa-log`): questions are the askers' own words.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -698,8 +698,8 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
 /// The log on main, newest answer first, each answer as its newest row; only `goal`'s with one.
 ///
 /// Decoding the log's rows is most of what an activity, lessons or advice read costs, and a page asks for it
-/// several times at once, so the decoded rows are kept per scope for as long as the log's rows are the very same
-/// snapshot (compared by pointer): any write to the log gives a new snapshot and a fresh decode. What may be read
+/// several times at once, so the decoded rows are kept per scope, by data file: a write to the log gives a new
+/// snapshot, of which only the files not decoded before are decoded. What may be read
 /// (committed, not retracted, not erased or forgotten) is applied to them on every call, from main's visibility
 /// as it is now. Never cached by time.
 pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Vec<Logged>> {
@@ -723,21 +723,47 @@ struct Row {
     logged: Logged,
 }
 
+/// Each batch's decoded rows, in the snapshot's order.
+type Chunks = Arc<Vec<Arc<Vec<Row>>>>;
 /// The decoded rows per scope, with the snapshot they were decoded from (held, so a pointer is never reused).
-type Decoded = (Arc<Vec<arrow_array::RecordBatch>>, Arc<Vec<Row>>);
+type Decoded = (Arc<Vec<arrow_array::RecordBatch>>, Chunks);
 static DECODED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Decoded>>> =
     std::sync::LazyLock::new(Default::default);
 
-fn decoded(scope: &Scope, rows: Arc<Vec<arrow_array::RecordBatch>>) -> Arc<Vec<Row>> {
+/// A batch's identity: its first column, shared by every read of the same data file.
+fn batch_id(b: &arrow_array::RecordBatch) -> usize {
+    Arc::as_ptr(b.column(0)) as *const () as usize
+}
+
+fn decoded(scope: &Scope, rows: Arc<Vec<arrow_array::RecordBatch>>) -> Chunks {
     let key = scope.to_string();
-    if let Some((r, d)) = DECODED.lock().unwrap().get(&key)
+    let last = DECODED.lock().unwrap().get(&key).cloned();
+    if let Some((r, d)) = &last
         && Arc::ptr_eq(r, &rows)
     {
         crate::phases::mark("qa_log cached");
         return d.clone();
     }
-    let d = Arc::new(decode(&rows));
-    crate::phases::mark("qa_log decoded");
+    // The batches decoded before, by identity: `last` holds their snapshot, so no pointer here is reused meanwhile.
+    let known: HashMap<usize, Arc<Vec<Row>>> = match &last {
+        Some((r, d)) => r.iter().map(batch_id).zip(d.iter().cloned()).collect(),
+        None => HashMap::new(),
+    };
+    let mut fresh = 0;
+    let d: Chunks = Arc::new(
+        rows.iter()
+            .map(|b| {
+                known.get(&batch_id(b)).cloned().unwrap_or_else(|| {
+                    fresh += 1;
+                    Arc::new(decode(std::slice::from_ref(b)))
+                })
+            })
+            .collect(),
+    );
+    crate::phases::mark(match fresh == rows.len() {
+        true => "qa_log decoded",
+        false => "qa_log appended",
+    });
     DECODED.lock().unwrap().insert(key, (rows, d.clone()));
     d
 }
@@ -844,7 +870,8 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
 }
 
 /// The answers `vis` lets be read, each as its newest row; only `goal`'s with one; newest first.
-fn newest(view: &View, rows: &[Row], goal: Option<&str>) -> Vec<Logged> {
+fn newest(view: &View, chunks: &[Arc<Vec<Row>>], goal: Option<&str>) -> Vec<Logged> {
+    let rows: Vec<&Row> = chunks.iter().flat_map(|c| c.iter()).collect();
     // Each answer's newest row, except that a session its agent ended is final: no row without that end (a
     // conversation kept, or the sweep's idle end, from a read taken before the end landed) supersedes it.
     let mut newest: BTreeMap<&str, ((bool, i64), usize)> = BTreeMap::new();
