@@ -210,7 +210,7 @@ export function EntityFacts({
   const shown = all ? facts : facts.slice(0, FEW_FACTS);
   return (
     <>
-      <div className="card facts">
+      <div className="card facts en-facts">
         {shown.map((f) => {
           const ended = f.valid_to != null;
           const disputed = !ended && (f.in_conflict_with?.length ?? 0) > 0;
@@ -326,7 +326,7 @@ function Correct({
       className="en-correct"
       onSubmit={(ev) => {
         ev.preventDefault();
-        if (!ready) return;
+        if (!ready || busy) return;
         setBusy(true);
         review
           .addFact(sel, {

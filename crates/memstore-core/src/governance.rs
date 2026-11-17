@@ -65,6 +65,29 @@ impl OwnerApprovalRequired {
     }
 }
 
+/// A proposal no longer describes what publishing it would change (its base, its branch or the owners moved):
+/// the branch is proposed again to be decided.
+#[derive(Debug)]
+pub struct StaleProposal;
+
+impl std::fmt::Display for StaleProposal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("proposal is stale; propose the current revision")
+    }
+}
+
+impl std::error::Error for StaleProposal {}
+
+impl StaleProposal {
+    /// Whether `e`, or what it wraps, is this refusal.
+    pub fn caused(e: &anyhow::Error) -> bool {
+        e.chain().any(|c| c.is::<Self>())
+    }
+}
+
+/// How many times a reviewed change is proposed again when main moved over it before its decision.
+const REVIEW_TRIES: u64 = 4;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Owner {
     pub entity: String,
@@ -737,12 +760,16 @@ impl Store {
         Ok(Ledger::from_batches(&snap.rows, &scope.namespace()))
     }
 
+    /// Records `event` on main. With `expected`, only while main's heads are still those (an owner's change,
+    /// decided against main as it was read); without, on main as it stands: a proposal, a decision on one or the
+    /// record of what an admin stated, which the publication check reads against main when it publishes
+    /// ([`Store::authorize_publication`]: a proposal main moved over is stale there, and publishes nothing).
     async fn governance_event(
         &self,
         scope: &Scope,
         who: &Principal,
         event: Event,
-        expected: Vec<String>,
+        expected: Option<Vec<String>>,
     ) -> Result<()> {
         self.check_fence()?;
         let ns = scope.namespace();
@@ -765,7 +792,9 @@ impl Store {
         self.invalidate(&ns, TABLE);
         self.append_ledger(&id, scope, MAIN, who.user(), &|ledger| {
             anyhow::ensure!(
-                sorted(ledger.heads(MAIN)) == expected,
+                expected
+                    .as_ref()
+                    .is_none_or(|e| sorted(ledger.heads(MAIN)) == *e),
                 "memory changed while recording review; retry"
             );
             Ok(ledger.heads(MAIN))
@@ -834,7 +863,7 @@ impl Store {
                 entity: entity.into(),
                 user,
             },
-            sorted(ledger.heads(MAIN)),
+            Some(sorted(ledger.heads(MAIN))),
         )
         .await?;
         self.entity_owners(scope)
@@ -883,7 +912,7 @@ impl Store {
             Event::OwnerRemoved {
                 entity: entity.into(),
             },
-            sorted(ledger.heads(MAIN)),
+            Some(sorted(ledger.heads(MAIN))),
         )
         .await
     }
@@ -1682,7 +1711,7 @@ impl Store {
             Event::Proposal {
                 proposal: p.clone(),
             },
-            sorted(ledger.heads(MAIN)),
+            None,
         )
         .await?;
         if !readable {
@@ -2178,10 +2207,9 @@ impl Store {
         if p.heads.iter().all(|h| ledger.visible(MAIN).contains(h)) {
             return self.review_from(scope, &ledger, &state, p, who).await;
         }
-        anyhow::ensure!(
-            state.current(&ledger, p)?,
-            "proposal is stale; propose the current revision"
-        );
+        if !state.current(&ledger, p)? {
+            return Err(StaleProposal.into());
+        }
         anyhow::ensure!(!state.rejected.contains(id), "proposal was rejected");
         if !approve || !state.approvals.get(id).is_some_and(|a| a.contains(&user)) {
             self.governance_event(
@@ -2199,7 +2227,7 @@ impl Store {
                     // A rejection ends nothing.
                     expires_at: expires_at.filter(|_| approve),
                 },
-                sorted(ledger.heads(MAIN)),
+                None,
             )
             .await?;
         }
@@ -2269,26 +2297,41 @@ impl Store {
             None,
         )
         .await?;
-        let review = self
-            .propose_as(scope, branch, who, true, None)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("proposal made without a review"))?;
+        // Where main moved over what it changes before it was published (the proposal went stale), the branch is
+        // proposed again as main is now and that is decided, rather than fail and leave the branch undecided.
         let me = auth::norm_id(who.user());
-        if review.status == "published" || !(admin || review.proposal.required_owners.contains(&me))
-        {
-            return Ok(Some(review));
+        let mut tries = 0;
+        loop {
+            let review = self
+                .propose_as(scope, branch, who, true, None)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("proposal made without a review"))?;
+            if review.status == "published"
+                || !(admin || review.proposal.required_owners.contains(&me))
+            {
+                return Ok(Some(review));
+            }
+            let (id, digest) = (review.proposal.id.clone(), review.proposal.digest.clone());
+            match Box::pin(
+                self.review_proposal(scope, &id, &digest, who, true, None, admin, expires_at),
+            )
+            .await
+            {
+                // Stale when decided, or by its merge (main refused it: the approval no longer matches main).
+                Err(e)
+                    if (StaleProposal::caused(&e) || OwnerApprovalRequired::caused(&e))
+                        && tries + 1 < REVIEW_TRIES =>
+                {
+                    tries += 1
+                }
+                r => return r.map(Some),
+            }
         }
-        let (id, digest) = (review.proposal.id.clone(), review.proposal.digest.clone());
-        Ok(Some(
-            Box::pin(self.review_proposal(scope, &id, &digest, who, true, None, admin, expires_at))
-                .await?,
-        ))
     }
 
     /// Records that an org admin stated `added` on main (and ended `ended`, or kept `kept`) where no owner reviews
     /// it: a decision with no proposal ([`Approval`], `stated`). The caller checked they administer the org and
-    /// committed the facts first. Ids only. Retried while main moves under it; a record that still can't be made is
-    /// an error, though the facts stay committed.
+    /// committed the facts first. Ids only. A record that can't be made is an error, though the facts stay committed.
     pub async fn record_stated(
         &self,
         scope: &Scope,
@@ -2305,23 +2348,11 @@ impl Store {
             ended: ended.to_vec(),
             expires_at: Some(expires_at),
         };
-        let mut last = None;
-        for attempt in 0..8u64 {
-            if attempt > 0 {
-                // A busy main (extraction commits every few seconds) moves under the record: wait a little longer
-                // each time.
-                tokio::time::sleep(std::time::Duration::from_millis(50 * attempt * attempt)).await;
-            }
-            let ledger = self.governance_ledger(scope).await?;
-            match self
-                .governance_event(scope, who, event.clone(), sorted(ledger.heads(MAIN)))
-                .await
-            {
-                Ok(()) => return Ok(()),
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap().context("recording the decision"))
+        // On main as it stands: a busy main (extraction commits every few seconds) moving under it changes nothing
+        // it records.
+        self.governance_event(scope, who, event, None)
+            .await
+            .context("recording the decision")
     }
 
     /// Every decision that published facts to main ([`Approval`]), oldest first: approved proposals once
@@ -2833,7 +2864,7 @@ impl Store {
                 model: model.into(),
                 confidence,
             },
-            sorted(ledger.heads(MAIN)),
+            Some(sorted(ledger.heads(MAIN))),
         )
         .await?;
         if !approve {

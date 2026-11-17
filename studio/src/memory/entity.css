@@ -10,6 +10,24 @@
     font-size: var(--t-xs);
     color: var(--muted);
   }
+  /* Where a fact came from is read whole ("<person> pasted it in Studio"): at its own width, on a line of its own
+     when the line is short, and wrapped only when even that is too narrow, never ending in an ellipsis. */
+  .en-prov .chip {
+    flex-shrink: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: left;
+    line-height: 1.35;
+  }
+  .en-prov .chip > svg {
+    flex: none;
+  }
+  /* The facts and the disputes lay out by their own width, not the window's: in a hosted console the page sits
+     beside its sidebar and the tree, and three columns left the value column a few pixels wide. */
+  .en-facts,
+  .en-disputes {
+    container-type: inline-size;
+  }
   .en-aud {
     display: inline-flex;
     align-items: center;
@@ -100,6 +118,31 @@
     margin: var(--s2) 0 0;
   }
   @media (max-width: 760px) {
+    .en-dispute,
+    .en-sides {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+  /* After the rules they narrow, which they override. */
+  @container (max-width: 680px) {
+    .en-facts .fact {
+      grid-template-columns: minmax(0, 1fr);
+      gap: var(--s1);
+    }
+    .en-facts .fact-side {
+      flex-direction: row;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-start;
+      text-align: left;
+      margin-top: var(--s2);
+      min-width: 0;
+    }
+    .en-facts .fact-when {
+      justify-content: flex-start;
+    }
+  }
+  @container (max-width: 720px) {
     .en-dispute,
     .en-sides {
       grid-template-columns: minmax(0, 1fr);

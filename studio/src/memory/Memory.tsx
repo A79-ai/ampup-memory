@@ -193,6 +193,12 @@ type Section =
   | "goals";
 /** The sections only the org's admins see. Advice is everyone's: a member sees the counts and their own sessions. */
 const ADMIN: Section[] = ["people", "gaps", "branches", "owners"];
+
+/** The branches the server makes for a change while it waits on its owners' review: what extraction holds for them
+ * (`held-`), a fact an admin added (`fact-`) or a conflict they settled (`resolve-`). Nobody reads one: the branch
+ * picker leaves them out, and Branches lists them for the admin who settles one. */
+const WORKING_BRANCH = /^(held|fact|resolve)-/;
+
 /** The sections that need more of the transport than reading the memory: each hidden where it lacks it. */
 const NEEDS: Partial<Record<Section, keyof Resolved>> = {
   people: "admin",
@@ -520,11 +526,13 @@ export function MemoryStudio({
       ? focus.path
       : null;
   const branchList = branches?.key === memoryKey ? branches.list : undefined;
+  // What a person reads: not the branches a change waits on for its owners (Branches lists those, to settle).
+  const readable = branchList && branchList.filter((b) => !WORKING_BRANCH.test(b.name));
   const branch = sel.branch ?? "main";
   // Skills usually live on a goal's branch: say where, when there are none on the one read.
   const elsewhere =
-    branchList && !branchList.some((b) => b.name === branch && b.skills > 0)
-      ? branchList.filter((b) => b.name !== branch && b.skills > 0)
+    readable && !readable.some((b) => b.name === branch && b.skills > 0)
+      ? readable.filter((b) => b.name !== branch && b.skills > 0)
       : [];
   const pickBranch = (b: string) => choose({ team: sel.team, branch: b || undefined });
 
@@ -551,8 +559,8 @@ export function MemoryStudio({
           {me?.scope ?? `org:${org}`}
         </div>
       )}
-      {branchList === undefined ? null : branchList ? (
-        branchList.length > 1 || branch !== "main" ? (
+      {readable === undefined ? null : readable ? (
+        readable.length > 1 || branch !== "main" ? (
           <select
             className="field mono"
             aria-label="Branch"
@@ -560,8 +568,8 @@ export function MemoryStudio({
             value={branch}
             onChange={(e) => pickBranch(e.target.value)}
           >
-            {!branchList.some((b) => b.name === branch) && <option value={branch}>{branch}</option>}
-            {branchList.map((b) => (
+            {!readable.some((b) => b.name === branch) && <option value={branch}>{branch}</option>}
+            {readable.map((b) => (
               <option key={b.name} value={b.name}>
                 {b.name}
                 {b.skills ? ` (${b.skills} skills)` : ""}

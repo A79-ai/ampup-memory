@@ -2611,9 +2611,9 @@ fn session_source(source: &str) -> bool {
 }
 
 /// Whether extraction reads `ep`: every episode but the engine's own documents (goals, what is compiled for
-/// them), which nothing extracts, a hook's session note, a note the server kept, and a session's record or
-/// conversation so far unless [`extract_sessions`]. A source no type claims, such as a loaded corpus's, is a document
-/// ([`crate::episode_types::of`]).
+/// them), which nothing extracts, a hook's session note, a note the server kept, a fact a person stated themselves
+/// (its episode only cites it), and a session's record or conversation so far unless [`extract_sessions`]. A source
+/// no type claims, such as a loaded corpus's, is a document ([`crate::episode_types::of`]).
 pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
     // A conversation kept to train an advice model on, tool output and all: never read for facts.
     if crate::advice_traces::is_trace(&ep.source) {
@@ -2633,6 +2633,14 @@ pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
     }
     // A preference the server kept from what the person typed ([`crate::keep`]): a note, not a source of facts.
     if crate::profile::author_of(&ep.source).is_some_and(|(_, rest)| crate::keep::is_kept(rest)) {
+        return false;
+    }
+    // A fact a person stated themselves (`add_fact`, or a value typed to settle a conflict): its episode is the
+    // citation of the fact committed with it, not a text to read. Read, it would state the same value a second
+    // time, as a fact of its own.
+    if crate::profile::author_of(&ep.source)
+        .is_some_and(|(_, rest)| crate::origin::added(rest) && !crate::origin::learned(rest))
+    {
         return false;
     }
     // Only `all` reads sessions on every path; the default's recent records are read goal-blind alone
