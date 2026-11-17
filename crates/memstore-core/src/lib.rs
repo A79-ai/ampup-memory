@@ -3504,6 +3504,41 @@ impl Store {
         }
     }
 
+    /// How many own writes to `ns.name` this store has noted ([`Store::invalidate`]): read before an append and
+    /// handed to [`Store::wrote`] after it.
+    pub fn generation(&self, ns: &str, name: &str) -> u64 {
+        self.cache
+            .generations
+            .lock()
+            .unwrap()
+            .get(&format!("{ns}.{name}"))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// This store's own append to `ns.name` committed as `after`, with [`Store::generation`] read as `before`
+    /// just before it: the cached rows move to `after`, reading only the files appended since they were read, so
+    /// the next read doesn't wait for the catalog to load the table again. `after` is the catalog's table right
+    /// after the commit, so it holds every write committed before it; it is taken for fresh only when no other own
+    /// write was noted since `before` (one committed after it, or one committed before it but noted later), and
+    /// is otherwise left stale, as [`Store::invalidate`] leaves it, as it is when reading the new files fails.
+    pub async fn wrote(&self, ns: &str, name: &str, after: Table, before: u64) {
+        self.invalidate(ns, name);
+        let key = format!("{ns}.{name}");
+        // Not cached, or cached under another schema (the write evolved it): moving would read every file of the
+        // table here, in the writer's turn. The next read loads it, as before.
+        let prev = self.cache.entries.lock().unwrap().get(&key).cloned();
+        if prev
+            .as_ref()
+            .is_none_or(|p| p.schema_id != after.metadata().current_schema_id())
+        {
+            return;
+        }
+        if let Err(e) = install(&self.cache, key, prev, after, before + 1).await {
+            eprintln!("memstore: caching the rows written to {ns}.{name} failed: {e:#}");
+        }
+    }
+
     /// A side table just created here: no longer taken for missing ([`Store::side_rows`]).
     pub(crate) fn forget_missing(&self, ns: &str, name: &str) {
         self.no_side_table
@@ -9502,6 +9537,18 @@ pub async fn append(
     columns: Vec<(&str, ArrayRef)>,
     on_conflict: OnConflict,
 ) -> Result<()> {
+    appended(catalog, table, columns, on_conflict)
+        .await
+        .map(|_| ())
+}
+
+/// [`append`], answering the table as committed (for [`Store::wrote`]).
+pub async fn appended(
+    catalog: &dyn Catalog,
+    table: &Table,
+    columns: Vec<(&str, ArrayRef)>,
+    on_conflict: OnConflict,
+) -> Result<Table> {
     // A column the table gained after it was cached here (this process's evolution, or another's): the table
     // as the catalog has it now.
     let fresh;
@@ -9552,7 +9599,7 @@ pub async fn append(
         let e = match result {
             Ok(after) => {
                 trim_history(catalog, &table, &after).await;
-                return Ok(());
+                return Ok(after);
             }
             Err(e) => anyhow::Error::from(e),
         };
@@ -9567,7 +9614,7 @@ pub async fn append(
         let fresh =
             with_retries(|| async { Ok(catalog.load_table(table.identifier()).await?) }).await?;
         if tagged(&fresh, APPEND_ID_PROP, &append_id) {
-            return Ok(());
+            return Ok(fresh);
         }
         // Refused for sure (a 409 with no retry inside the transaction: the table turns them off), so nothing of
         // this try is referenced: its manifest goes.
@@ -10136,6 +10183,27 @@ async fn refresh_once(
     {
         return Err(Rewriting.into());
     }
+    install(cache, key, prev, table, started_generation).await
+}
+
+/// Caches `table`'s rows under `key`: from `prev`'s files, reading only the files appended since, as fresh when the
+/// table's generation is still `started_generation` (no own write noted since `table` was read).
+async fn install(
+    cache: &Cache,
+    key: String,
+    prev: Option<CacheEntry>,
+    table: Table,
+    started_generation: u64,
+) -> Result<Snapshot> {
+    let generation_now = || {
+        cache
+            .generations
+            .lock()
+            .unwrap()
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    };
     let snapshot_id = table.metadata().current_snapshot().map(|s| s.snapshot_id());
     let schema_id = table.metadata().current_schema_id();
     // Cached batches are only reusable under the schema they were decoded with.
@@ -10158,8 +10226,17 @@ async fn refresh_once(
         }
     };
     let snap = Snapshot { table, rows };
-    let mut entries = cache.entries.lock().unwrap();
     let generation = generation_now();
+    let mut entries = cache.entries.lock().unwrap();
+    // A load that began before an own write doesn't replace the fresh rows that write left (`Store::wrote`): fresh
+    // at this generation, they hold every own write so far.
+    if generation != started_generation
+        && entries
+            .get(&key)
+            .is_some_and(|e| e.generation == generation && e.fetched.is_some())
+    {
+        return Ok(snap);
+    }
     entries.insert(
         key,
         CacheEntry {

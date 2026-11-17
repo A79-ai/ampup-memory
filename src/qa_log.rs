@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, Store, View, append, now_micros,
+    Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, Store, View, appended, now_micros,
     optional_f64, optional_strings, split_list, strings, timestamps, ts,
 };
 
@@ -987,7 +987,8 @@ impl StoreQaLog for Store {
         };
         let sp =
             |l: &Logged, f: &dyn Fn(&SessionPart) -> Option<String>| l.session.as_ref().and_then(f);
-        append(
+        let before = self.generation(&ns, QA_LOG);
+        let after = appended(
             &*self.catalog(),
             &table,
             vec![
@@ -1070,7 +1071,9 @@ impl StoreQaLog for Store {
             OnConflict::Recommit,
         )
         .await?;
-        self.invalidate(&ns, QA_LOG);
+        // The session log is read at every session's step: the rows just written are cached here, not read back
+        // from the catalog by the next step.
+        self.wrote(&ns, QA_LOG, after, before).await;
         self.append_ledger(
             &id,
             scope,
