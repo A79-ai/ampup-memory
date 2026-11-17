@@ -3288,6 +3288,8 @@ impl Store {
             Some(e) if e.fetched.is_none() => "written here since",
             Some(_) => "past the hard staleness limit",
         };
+        // A loop's read waits for its turn before it takes the load's lock, not holding it.
+        loads::turn().await;
         let started = Instant::now();
         let loading = self.cache.loading(&key);
         let _turn = loading.lock().await;
@@ -3462,6 +3464,7 @@ impl Store {
             let (catalog, cache) = (self.catalog(), self.cache.clone());
             let (ns, name) = (ns.to_string(), name.to_string());
             tokio::spawn(loads::later(async move {
+                loads::turn().await;
                 // One load of a table at a time: a reader that finds the cache past the hard limit meanwhile
                 // waits for this one rather than reading the whole table again beside it.
                 let loading = cache.loading(&format!("{ns}.{name}"));

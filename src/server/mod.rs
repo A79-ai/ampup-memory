@@ -4322,13 +4322,15 @@ async fn warm_needed(st: &State) -> Result<()> {
 
 /// Load what the first reads after a start would otherwise load in a caller's request: what a sign-in needs
 /// ([`warm_needed`], tried until it loads; `needed` hears when it has), then the served scope's indexes and
-/// every scope in the directory whose memory was written in the last [`warm_days`], a few at a time (an
+/// every scope in the directory whose memory was written in the last [`warm_days`] and not named in [`warm_skip`],
+/// [`warm_concurrency`] at a time (an
 /// idle one is loaded by its first read instead). A scope that fails to warm is logged and left to the
 /// reads, as before.
 async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     let mut wait = Duration::from_secs(1);
     loop {
-        match warm_needed(&st).await {
+        // Not held to the background read rate: the server takes no sign-ins until it has this.
+        match crate::loads::by("start", warm_needed(&st)).await {
             Ok(()) => break,
             Err(e) => {
                 // Catalog and storage errors may name a signed URL: its query string stays out of the log.
@@ -4385,7 +4387,10 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
         scopes.extend(Scope::org(name));
         scopes.extend(org.teams.keys().filter_map(|t| Scope::team(name, t).ok()));
     }
-    scopes.retain(|s| *s != st.scope && cell::mine(s));
+    let skip = warm_skip();
+    scopes.retain(|s| {
+        *s != st.scope && cell::mine(s) && !s.org_name().is_some_and(|o| skipped(&skip, o))
+    });
     use futures::StreamExt;
     let store = &store;
     let read_at = &st.read_at;
@@ -4407,7 +4412,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
         .checked_sub(keep_warm_idle().saturating_sub(warm_grace()))
         .unwrap_or_else(Instant::now);
     futures::stream::iter(scopes)
-        .for_each_concurrent(4, |scope| async move {
+        .for_each_concurrent(warm_concurrency(), |scope| async move {
             let t = Instant::now();
             match search::warm(store, &scope).await {
                 Ok(()) => {
@@ -4431,6 +4436,36 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             }
         })
         .await;
+}
+
+/// How many scopes the start warms at once (`AMPUP_MEMORY_WARM_CONCURRENCY`, default 1): each loads every one
+/// of its tables, and the servers on a catalog share its read quota, so a rolling deploy's new servers each
+/// warming several scopes at once spent it beside the old servers' reads.
+fn warm_concurrency() -> usize {
+    std::env::var("AMPUP_MEMORY_WARM_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1usize)
+        .max(1)
+}
+
+/// Orgs the start never warms (`AMPUP_MEMORY_WARM_SKIP`): comma-separated names, a trailing `*` matching any
+/// name that starts with what precedes it (`e2e_*`). For orgs written often but rarely read, such as test or
+/// benchmark orgs: their first read loads them instead.
+fn warm_skip() -> Vec<String> {
+    std::env::var("AMPUP_MEMORY_WARM_SKIP")
+        .unwrap_or_default()
+        .split(',')
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn skipped(skip: &[String], org: &str) -> bool {
+    skip.iter().any(|p| match p.strip_suffix('*') {
+        Some(prefix) => org.starts_with(prefix),
+        None => org == p,
+    })
 }
 
 /// How often a server touches the scopes it serves so that a read never finds them cold (`AMPUP_MEMORY_KEEP_WARM_SECS`,
