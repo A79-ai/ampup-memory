@@ -10265,7 +10265,7 @@ async fn install(
     let schema_id = table.metadata().current_schema_id();
     // Cached batches are only reusable under the schema they were decoded with.
     let reusable = prev.filter(|p| p.schema_id == schema_id);
-    let (rows, files, planned) = match &reusable {
+    let (mut rows, mut files, planned) = match &reusable {
         Some(p) if p.snapshot_id == snapshot_id => {
             (p.snap.rows.clone(), p.files.clone(), p.planned.clone())
         }
@@ -10282,12 +10282,29 @@ async fn install(
             (Arc::new(rows), files, planned)
         }
     };
-    let snap = Snapshot { table, rows };
     // The generation is read under the entries' lock: an own write's [`Store::invalidate`] bumps it and then marks
     // the entry stale under this lock, so read before taking it, a bump could land in between and this load's older
     // rows be cached as fresh over the write.
     let mut entries = cache.entries.lock().unwrap();
     let generation = generation_now();
+    // A file the cached entry already holds keeps the batches it was decoded into there: an own write's install
+    // (`Store::wrote`) and a reload can each read the same new file, and a visibility state tells rows it was built
+    // from by their batches (`added_batches`), so two decodes of one file would look like the table rewritten.
+    if let Some(cur) = entries.get(&key).filter(|e| e.schema_id == schema_id) {
+        let mut same = false;
+        for (path, batches) in files.iter_mut() {
+            if let Some(held) = cur.files.get(path)
+                && !Arc::ptr_eq(held, batches)
+            {
+                *batches = held.clone();
+                same = true;
+            }
+        }
+        if same {
+            rows = Arc::new(files.values().flat_map(|b| b.iter().cloned()).collect());
+        }
+    }
+    let snap = Snapshot { table, rows };
     // A load that began before an own write doesn't replace the fresh rows that write left (`Store::wrote`): fresh
     // at this generation, they hold every own write so far.
     if generation != started_generation
