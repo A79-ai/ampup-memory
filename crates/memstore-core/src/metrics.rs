@@ -446,6 +446,20 @@ pub static VIS_BUILD_SECONDS: std::sync::LazyLock<prometheus::HistogramVec> =
         .unwrap()
     });
 
+/// Visibility states built, by how: `incremental` (the last state with what was appended since) or `full`.
+pub static VIS_BUILDS: std::sync::LazyLock<prometheus::IntCounterVec> = std::sync::LazyLock::new(
+    || {
+        prometheus::IntCounterVec::new(
+        Opts::new(
+            "memstore_visibility_builds_total",
+            "Visibility states built, by how: incremental (the last state with what was appended since) or full",
+        ),
+        &["how"],
+    )
+    .unwrap()
+    },
+);
+
 /// Lagged reads a fresh build showed held something it took away (`AMPUP_MEMORY_VIS_ORACLE`): never more than 0.
 pub static VIS_ORACLE_DIVERGENCE: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(
     || {

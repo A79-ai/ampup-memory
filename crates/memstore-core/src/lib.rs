@@ -925,7 +925,13 @@ pub struct Vis {
     /// When the tables it was built from were read: a state served while the next is built
     /// ([`Store::visibility_of`]) is never older than [`VIS_LAG_LIMIT`], and holds no write after it.
     built_at: Instant,
+    /// When the full build this state was made from read its tables ([`Vis::extended`]): past
+    /// [`VIS_FULL_EVERY`], the next state is built in full.
+    full_at: Instant,
 }
+
+/// The longest states are made from the last one ([`Vis::extended`]) before one is built in full again.
+const VIS_FULL_EVERY: Duration = Duration::from_secs(600);
 
 /// How often main's visibility state is rebuilt while writes only add memory (`AMPUP_MEMORY_VIS_REFRESH_MS`,
 /// default 5000; 0: every read that finds a change builds the state before it is served, as before).
@@ -1135,27 +1141,37 @@ fn fresh_removals() -> u64 {
 
 /// Documents kept in versions: each version's document, and each document's versions, newest
 /// first, as (occurred_at, episode id).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Documents {
     of: HashMap<String, String>,
     versions: HashMap<String, Vec<(i64, String)>>,
 }
 
 impl Documents {
+    /// An episode written more than once takes its newest row's document and time (by `recorded_at`, then the
+    /// later time and document): the data files' order is no write order.
     fn build(batches: &[RecordBatch], committed: &HashSet<String>) -> Self {
         let mut of: HashMap<String, (String, i64)> = HashMap::new();
+        let mut newest: HashMap<String, i64> = HashMap::new();
         for b in batches {
             let docs = optional_strings(b, "document");
             if docs.iter().all(Option::is_none) {
                 continue;
             }
             let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
-            let occurred = timestamps(b, "occurred_at");
+            let (occurred, recorded) = (timestamps(b, "occurred_at"), timestamps(b, "recorded_at"));
             for i in 0..b.num_rows() {
                 if let Some(d) = &docs[i]
                     && committed.contains(&commit[i])
                 {
-                    of.insert(id[i].clone(), (d.clone(), occurred[i].unwrap_or_default()));
+                    Self::keep(
+                        &mut of,
+                        &mut newest,
+                        &id[i],
+                        d,
+                        occurred[i].unwrap_or_default(),
+                        recorded[i].unwrap_or(i64::MIN),
+                    );
                 }
             }
         }
@@ -1172,6 +1188,25 @@ impl Documents {
         Documents {
             of: of.into_iter().map(|(id, (d, _))| (id, d)).collect(),
             versions,
+        }
+    }
+
+    /// Keeps `id`'s row with the newest `recorded` (then the later time, then document) in `of`.
+    fn keep(
+        of: &mut HashMap<String, (String, i64)>,
+        newest: &mut HashMap<String, i64>,
+        id: &str,
+        document: &str,
+        occurred: i64,
+        recorded: i64,
+    ) {
+        let newer = match (newest.get(id), of.get(id)) {
+            (Some(&r), Some((d, at))) => (recorded, occurred, document) > (r, *at, d.as_str()),
+            _ => true,
+        };
+        if newer {
+            newest.insert(id.to_string(), recorded);
+            of.insert(id.to_string(), (document.to_string(), occurred));
         }
     }
 }
@@ -1392,6 +1427,361 @@ impl Vis {
         }
         added.commits = commits.into_iter().map(str::to_string).collect();
         Ok(added)
+    }
+
+    /// The state a build of the tables `now` gives, made from this one (built from `built_from`) without reading
+    /// the tables whole again, when all that changed since only adds memory ([`Vis::only_added`]) and brings no
+    /// merge: this state's sets with the new commits and their episodes added. A merge can publish a proposal and
+    /// so change approvals, which only a build reads; it, and whatever `only_added` refuses, says why a build is
+    /// needed instead.
+    fn extended(
+        &self,
+        ns: &str,
+        built_from: &[Arc<Vec<RecordBatch>>; 8],
+        now: &[Arc<Vec<RecordBatch>>; 8],
+        print: LedgerPrint,
+        read_at: Instant,
+    ) -> std::result::Result<Vis, &'static str> {
+        let added = self.only_added(ns, built_from, now)?;
+        let ledger = added_batches(&built_from[0], &now[0]).ok_or("the ledger rewritten")?;
+        let new_batches: HashSet<usize> = added_batches(&built_from[1], &now[1])
+            .ok_or("the episodes rewritten")?
+            .into_iter()
+            .map(batch_id)
+            .collect();
+        // This scope's new rows on main: every new commit is one, each made on what main held or on another of them.
+        let mut actors = self.actors.clone();
+        let (mut new_main, mut parents): (HashSet<&str>, HashSet<&str>) = Default::default();
+        for b in &ledger {
+            let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+            let (scope, id, branch, actor) = (
+                text("scope"),
+                text("commit_id"),
+                text("branch"),
+                text("actor"),
+            );
+            let named = b.column_by_name("parents").map(|c| c.as_string::<i32>());
+            for i in 0..b.num_rows() {
+                if scope.value(i) != ns || branch.value(i) != MAIN {
+                    continue;
+                }
+                new_main.insert(id.value(i));
+                actors.insert(id.value(i).to_string(), actor.value(i).to_string());
+                if let Some(p) = named.filter(|p| !p.is_null(i)) {
+                    parents.extend(
+                        p.value(i)
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty()),
+                    );
+                }
+            }
+        }
+        if added.commits.iter().any(|c| !new_main.contains(c.as_str()))
+            || parents
+                .iter()
+                .any(|p| !self.committed.contains(*p) && !new_main.contains(p))
+        {
+            return Err("a merge");
+        }
+        let heads: BTreeSet<String> = self
+            .heads
+            .iter()
+            .map(String::as_str)
+            .chain(new_main.iter().copied())
+            .filter(|c| !parents.contains(c))
+            .map(str::to_string)
+            .collect();
+        let mut committed = self.committed.clone();
+        committed.extend(added.commits.iter().cloned());
+        // Every row a build would look at anew: those of the new files, and the new commits' rows wherever they are.
+        // A source a delete names, or retention, hides an episode by any of its rows, committed or not.
+        let deleted_sources: HashSet<&str> = self
+            .retraction_targets
+            .iter()
+            .filter_map(|t| t.strip_prefix("source:"))
+            .collect();
+        let now_us = now_micros();
+        let mut hidden: HashSet<String> = HashSet::new();
+        let mut fresh_until = self.fresh_until;
+        // The committed rows among those, in table order: the new commits' wherever they are, and a new file's rows of
+        // a commit main already held (written after it). Each is a new episode's (`only_added` refuses any other).
+        // Episode, source, document, occurred_at, recorded_at, ACL.
+        type NewRow = (
+            String,
+            String,
+            Option<String>,
+            Option<i64>,
+            Option<i64>,
+            String,
+        );
+        let mut rows: Vec<NewRow> = vec![];
+        for b in now[1].iter() {
+            let in_new_file = new_batches.contains(&batch_id(b));
+            let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+            let (commit, id, source, acl) = (
+                text("commit_id"),
+                text("episode_id"),
+                text("source"),
+                text("acl"),
+            );
+            let document = b.column_by_name("document").map(|c| c.as_string::<i32>());
+            let time = |c: &str| {
+                b.column_by_name(c)
+                    .expect(c)
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .clone()
+            };
+            let (occurred, recorded) = (time("occurred_at"), time("recorded_at"));
+            for i in 0..b.num_rows() {
+                let of_new_commit = added.commits.contains(commit.value(i));
+                if !in_new_file && !of_new_commit {
+                    continue;
+                }
+                let (e, s) = (id.value(i), source.value(i));
+                let at = (!occurred.is_null(i)).then(|| occurred.value(i));
+                if deleted_sources.contains(s) {
+                    hidden.insert(e.to_string());
+                }
+                if let Some(age) = self.retention.max_age_us(s) {
+                    let end = at.unwrap_or_default().saturating_add(age);
+                    if end <= now_us {
+                        hidden.insert(e.to_string());
+                    } else {
+                        fresh_until = Some(fresh_until.map_or(end, |f| f.min(end)));
+                    }
+                }
+                if committed.contains(commit.value(i)) {
+                    rows.push((
+                        e.to_string(),
+                        s.to_string(),
+                        document
+                            .filter(|d| !d.is_null(i))
+                            .map(|d| d.value(i).to_string()),
+                        at,
+                        (!recorded.is_null(i)).then(|| recorded.value(i)),
+                        acl.value(i).to_string(),
+                    ));
+                }
+            }
+        }
+        // Each new episode under its newest ACL, as a build holds it (a forgotten one too, which grants no one).
+        let mut new_acls = latest_acls(
+            rows.iter()
+                .map(|r| (r.0.clone(), r.4.unwrap_or(i64::MIN), split_list(&r.5)))
+                .collect(),
+        );
+        new_acls.retain(|e, _| !hidden.contains(e));
+        // Documents hold every committed version, hidden or not; the last row naming one says its document.
+        let mut documents = self.documents.clone();
+        let (mut versions, mut newest) = (HashMap::new(), HashMap::new());
+        for r in &rows {
+            if let Some(d) = &r.2 {
+                Documents::keep(
+                    &mut versions,
+                    &mut newest,
+                    &r.0,
+                    d,
+                    r.3.unwrap_or_default(),
+                    r.4.unwrap_or(i64::MIN),
+                );
+            }
+        }
+        for (e, (d, at)) in &versions {
+            documents.of.insert(e.to_string(), d.to_string());
+            let v = documents.versions.entry(d.to_string()).or_default();
+            v.push((*at, e.to_string()));
+            v.sort_by(|a, b| b.cmp(a));
+        }
+        let replaced_sources: HashSet<&String> = self.superseded.values().collect();
+        let (mut kinds, mut merges, mut source_acls) = (
+            self.kinds.clone(),
+            self.merges.clone(),
+            self.source_acls.clone(),
+        );
+        let mut records: BTreeSet<&str> = BTreeSet::new();
+        for (e, source, ..) in &rows {
+            let Some(acl) = new_acls.get(e) else {
+                continue;
+            };
+            if let Some(t) = episode_types::name_of_source(source) {
+                kinds.insert(
+                    e.clone(),
+                    (
+                        t,
+                        origin::Origin::of_source(source),
+                        origin::sayer_id(source),
+                    ),
+                );
+            }
+            if source.starts_with(MERGE_SOURCE) {
+                merges.insert(e.clone());
+            }
+            if source.starts_with(conflicts::SOURCE) {
+                records.insert(e);
+            }
+            if replaced_sources.contains(source) {
+                source_acls
+                    .entry(source.clone())
+                    .or_default()
+                    .push(acl.clone());
+            }
+        }
+        // A new record of a conflict or a restatement only adds to what is recorded ([`conflicts::recorded`],
+        // [`corroboration::recorded`]): its pair, and the earliest record of a restatement.
+        let (mut conflicts, mut restated) = (self.conflicts.clone(), self.restated.clone());
+        for r in records {
+            let Some((key, at)) = versions.get(r) else {
+                continue;
+            };
+            let (key, at) = (key.as_str(), *at);
+            if let Some((a, b)) = conflicts::named(key)
+                && a != b
+            {
+                for (x, y) in [(a, b), (b, a)] {
+                    let to = conflicts.entry(x.to_string()).or_default();
+                    if !to.iter().any(|t| t == y) {
+                        to.push(y.to_string());
+                    }
+                }
+            }
+            if let Some((fact, episode)) = corroboration::named(key) {
+                let to = restated.entry(fact.to_string()).or_default();
+                match to.iter_mut().find(|(_, e)| e == episode) {
+                    Some(seen) => seen.0 = seen.0.min(at),
+                    None => to.push((at, episode.to_string())),
+                }
+            }
+        }
+        let index = self.index.extended(new_acls.iter());
+        let mut acls = self.acls.clone();
+        acls.extend(new_acls);
+        let mut retracted = self.retracted.clone();
+        retracted.extend(hidden);
+        Ok(Vis {
+            committed,
+            acls,
+            index,
+            quotes: self.quotes.clone(),
+            schema: self.schema.clone(),
+            schemas: self.schemas.clone(),
+            closures: self.closures.clone(),
+            merges,
+            approved: self.approved.clone(),
+            conflicts,
+            restated,
+            documents,
+            kinds,
+            retracted,
+            superseded: self.superseded.clone(),
+            revived: self.revived.clone(),
+            retracted_facts: self.retracted_facts.clone(),
+            retraction_targets: self.retraction_targets.clone(),
+            retention: self.retention.clone(),
+            fresh_until,
+            heads: heads.into_iter().collect(),
+            actors,
+            removals: self.removals,
+            source_acls,
+            replaced_acls: self.replaced_acls.clone(),
+            replaced_aged: self.replaced_aged.clone(),
+            ledger_print: print,
+            built_at: read_at,
+            full_at: self.full_at,
+        })
+    }
+
+    /// The first way this state differs from `full`, a build of the same tables: what [`Vis::extended`] promises
+    /// is that there is none. Orders a build doesn't fix (episode ordinals, a list's order) don't count.
+    fn same_as(&self, full: &Vis) -> Option<String> {
+        fn sets<V: Ord + Clone>(m: &HashMap<String, Vec<V>>) -> BTreeMap<&str, BTreeSet<V>> {
+            m.iter()
+                .map(|(k, v)| (k.as_str(), v.iter().cloned().collect()))
+                .collect()
+        }
+        fn sorted(m: &HashMap<String, Vec<Vec<String>>>) -> BTreeMap<&str, Vec<BTreeSet<&String>>> {
+            m.iter()
+                .map(|(k, v)| {
+                    let mut v: Vec<BTreeSet<&String>> =
+                        v.iter().map(|a| a.iter().collect()).collect();
+                    v.sort();
+                    (k.as_str(), v)
+                })
+                .collect()
+        }
+        let missing = |a: &Vis, b: &Vis| {
+            a.acls
+                .iter()
+                .find(|(e, x)| b.acls.get(*e).is_none_or(|y| !same_readers(x, y)))
+                .map(|(e, x)| format!("{e} {x:?} vs {:?}", b.acls.get(e)))
+        };
+        if let Some(d) = missing(self, full) {
+            return Some(format!("acls: made {d}"));
+        }
+        if let Some(d) = missing(full, self) {
+            return Some(format!("acls: built {d}"));
+        }
+        if let Some((d, v)) = full
+            .documents
+            .versions
+            .iter()
+            .find(|(d, v)| self.documents.versions.get(*d) != Some(*v))
+        {
+            return Some(format!(
+                "document versions: {d} built {v:?} made {:?}",
+                self.documents.versions.get(d)
+            ));
+        }
+        let heads = |v: &Vis| v.heads.iter().cloned().collect::<BTreeSet<_>>();
+        [
+            (self.committed != full.committed, "committed"),
+            (self.index.grants() != full.index.grants(), "index"),
+            (self.quotes != full.quotes, "quotes"),
+            (
+                !self
+                    .schemas
+                    .iter()
+                    .map(|s| &**s)
+                    .eq(full.schemas.iter().map(|s| &**s)),
+                "schemas",
+            ),
+            (self.closures != full.closures, "closures"),
+            (self.merges != full.merges, "merges"),
+            (self.approved != full.approved, "approved"),
+            (sets(&self.conflicts) != sets(&full.conflicts), "conflicts"),
+            (sets(&self.restated) != sets(&full.restated), "restated"),
+            (self.documents.of != full.documents.of, "documents"),
+            (
+                self.documents.versions != full.documents.versions,
+                "document versions",
+            ),
+            (self.kinds != full.kinds, "kinds"),
+            (self.retracted != full.retracted, "retracted"),
+            (self.superseded != full.superseded, "superseded"),
+            (self.revived != full.revived, "revived"),
+            (
+                self.retracted_facts != full.retracted_facts,
+                "retracted facts",
+            ),
+            (
+                self.retraction_targets != full.retraction_targets,
+                "retraction targets",
+            ),
+            (self.retention != full.retention, "retention"),
+            (self.fresh_until != full.fresh_until, "fresh until"),
+            (heads(self) != heads(full), "heads"),
+            (self.actors != full.actors, "actors"),
+            (self.removals != full.removals, "removals"),
+            (
+                sorted(&self.source_acls) != sorted(&full.source_acls),
+                "source acls",
+            ),
+            (self.replaced_acls != full.replaced_acls, "replaced acls"),
+            (self.replaced_aged != full.replaced_aged, "replaced aged"),
+            (self.ledger_print != full.ledger_print, "ledger print"),
+        ]
+        .into_iter()
+        .find_map(|(differs, what)| differs.then(|| what.to_string()))
     }
 
     /// Whether this state lost anything a reader could read in `prev`, the state it follows: an episode,
@@ -6585,7 +6975,7 @@ impl Store {
         // lend its stamp to an older state.
         let kept = self.vis.lock().unwrap().get(&key).cloned();
         if pinned.is_none()
-            && let Some((built_from, p)) = kept
+            && let Some((built_from, p)) = &kept
             && built_from[1..]
                 .iter()
                 .zip(&stamp[1..])
@@ -6594,7 +6984,7 @@ impl Store {
             && p.fresh_until.is_none_or(|t| now_micros() < t)
         {
             self.vis.lock().unwrap().insert(key, (stamp, p.clone()));
-            return Ok((p, Arc::default()));
+            return Ok((p.clone(), Arc::default()));
         }
         // What a slow build says: which of its tables changed since the state it follows, and how big they are.
         const STAMPED: [&str; 8] = [
@@ -6623,7 +7013,25 @@ impl Store {
         let scope_ns_log = ns.clone();
         let branch = branch.to_string();
         let heads = pinned.map(|(_, h)| h.to_vec());
-        let vis = tokio::task::spawn_blocking(move || {
+        // Main's next state made from the last one, when all that changed since adds memory ([`Vis::extended`]):
+        // what was appended is read, not every table again.
+        let extended = match kept {
+            Some((built_from, p))
+                if pinned.is_none()
+                    && branch == MAIN
+                    && p.fresh_until.is_none_or(|t| now_micros() < t)
+                    && p.full_at.elapsed() < VIS_FULL_EVERY =>
+            {
+                let (ns, stamp) = (ns.clone(), stamp.clone());
+                tokio::task::spawn_blocking(move || {
+                    p.extended(&ns, &built_from, &stamp, print, read_at)
+                })
+                .await?
+            }
+            Some(_) => Err("not main's current state, or ten minutes since a full build"),
+            None => Err("none cached"),
+        };
+        let full = move || {
             // How long each step took, for the slow-build line.
             let mut steps: Vec<(&'static str, u128)> = Vec::new();
             let mut last = Instant::now();
@@ -6873,6 +7281,7 @@ impl Store {
                 replaced_aged,
                 ledger_print: print,
                 built_at: read_at,
+                full_at: read_at,
             };
             vis.removals = match &prev {
                 Some(p) => match vis.lost_since(p) {
@@ -6888,9 +7297,36 @@ impl Store {
             };
             step("index");
             Ok::<_, anyhow::Error>((Arc::new(vis), steps))
-        })
-        .await??;
-        let (vis, steps) = vis;
+        };
+        let (vis, steps, how) = match extended {
+            Ok(next) => {
+                let next = Arc::new(next);
+                if vis_oracle() {
+                    // A build of the same tables: the state made from the last one must be the same, nothing more
+                    // nor less.
+                    let (fresh, _) = tokio::task::spawn_blocking(full).await??;
+                    if let Some(what) = next.same_as(&fresh) {
+                        metrics::VIS_ORACLE_DIVERGENCE.inc();
+                        eprintln!(
+                            "visibility oracle: the state of {scope_ns} made from the last one differs from a build in {what}"
+                        );
+                        anyhow::bail!(
+                            "visibility oracle: the state of {scope_ns} made from the last one differs from a build in {what}"
+                        );
+                    }
+                }
+                metrics::VIS_BUILDS
+                    .with_label_values(&["incremental"])
+                    .inc();
+                let took = build_started.elapsed().as_millis();
+                (next, vec![("incremental", took)], "incremental".to_string())
+            }
+            Err(why) => {
+                metrics::VIS_BUILDS.with_label_values(&["full"]).inc();
+                let (vis, steps) = tokio::task::spawn_blocking(full).await??;
+                (vis, steps, format!("full: {why}"))
+            }
+        };
         let took = build_started.elapsed();
         metrics::VIS_BUILD_SECONDS
             .with_label_values(&[match VIS_BACKGROUND.try_with(|_| ()).is_ok() {
@@ -6908,7 +7344,7 @@ impl Store {
         });
         if took >= *SLOW_BUILD {
             eprintln!(
-                "slow visibility build: {} {} in {} ms (changed: {}; ledger {} rows, episodes {}, quotes {}; steps: {})",
+                "slow visibility build: {} {} in {} ms ({how}; changed: {}; ledger {} rows, episodes {}, quotes {}; steps: {})",
                 key.0,
                 key.1,
                 took.as_millis(),
