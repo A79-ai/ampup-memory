@@ -224,7 +224,8 @@ pub struct ProposalSummary {
     pub entities: Vec<String>,
     pub changes: usize,
     /// Its first fact change (entity, predicate, value), so two proposals on one entity read apart in a list.
-    /// The reader may read it: a proposal is listed only to someone who may read all of its evidence.
+    /// The reader may read it: a proposal is listed only to someone who may read all of its evidence. With no fact
+    /// change, its schema change: `{"predicate": "schema", "value": "<name> v<version>"}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1845,6 +1846,29 @@ impl Store {
         who: &Principal,
         mut p: Proposal,
     ) -> Result<Proposal> {
+        // A schema change carries the whole schema: say what it changes on main at the base, as `before` (the schema
+        // it replaces) and `value` (`<name> v<version>`), with what the move breaks and adds. A schema has no ACL.
+        if p.changes.iter().any(|c| c["kind"] == SCHEMAS) {
+            let was = self
+                .schema_at(&scope.namespace(), &ledger.reachable(&p.base))
+                .await?;
+            let named =
+                |s: &schema::Schema| serde_json::json!(format!("{} v{}", s.name, s.version));
+            for c in p.changes.iter_mut().filter(|c| c["kind"] == SCHEMAS) {
+                let Some(new) = c["body"]
+                    .as_str()
+                    .and_then(|b| schema::Schema::parse(b).ok())
+                else {
+                    continue;
+                };
+                c["value"] = named(&new);
+                c["before"] = was.as_ref().map_or(serde_json::Value::Null, named);
+                if let Some(old) = &was {
+                    c["breaking"] = serde_json::json!(new.breaking_changes(old));
+                    c["adds"] = serde_json::json!(new.additions(old));
+                }
+            }
+        }
         let wanted: HashSet<(String, String)> = p
             .changes
             .iter()
@@ -1976,6 +2000,24 @@ impl Store {
         Ok(p)
     }
 
+    /// The schema the commits `at` hold: their latest committed one, as a branch's visibility picks it.
+    async fn schema_at(&self, ns: &str, at: &HashSet<String>) -> Result<Option<schema::Schema>> {
+        let mut latest: Option<(i64, String)> = None;
+        for b in self.side_rows(ns, SCHEMAS).await?.iter() {
+            let (commit, body) = (strings(b, "commit_id"), strings(b, "body"));
+            let recorded = timestamps(b, "recorded_at");
+            for i in 0..b.num_rows() {
+                let t = recorded[i].unwrap_or_default();
+                if at.contains(&commit[i]) && latest.as_ref().is_none_or(|(seen, _)| t >= *seen) {
+                    latest = Some((t, body[i].clone()));
+                }
+            }
+        }
+        latest
+            .map(|(_, body)| schema::Schema::parse(&body))
+            .transpose()
+    }
+
     /// Each evidence episode's source and time, from the rows the proposal's branch committed.
     async fn evidence_details(&self, scope: &Scope, p: &Proposal) -> Result<Vec<EvidenceRef>> {
         let ns = scope.namespace();
@@ -2051,10 +2093,22 @@ impl Store {
                 updated_at: s.updated_at,
                 entities,
                 changes: p.changes.len(),
-                first: p.changes.iter().find(|c| c["kind"] == "fact").map(|c| {
-                    serde_json::json!({"entity": c["entity"], "predicate": c["predicate"],
-                        "value": c["value"]})
-                }),
+                first: p
+                    .changes
+                    .iter()
+                    .find(|c| c["kind"] == "fact")
+                    .map(|c| {
+                        serde_json::json!({"entity": c["entity"], "predicate": c["predicate"],
+                            "value": c["value"]})
+                    })
+                    // A schema change names no entity: the schema it moves to.
+                    .or_else(|| {
+                        p.changes.iter().find(|c| c["kind"] == SCHEMAS).map(|c| {
+                            serde_json::json!({"predicate": "schema", "value": format!("{} v{}",
+                                c["name"].as_str().unwrap_or_default(),
+                                c["version"].as_str().unwrap_or_default())})
+                        })
+                    }),
                 stale_reason: s.stale_reason,
             });
         }

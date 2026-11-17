@@ -95,7 +95,7 @@ environment names. Stop the server first: one process owns a directory at a time
 | `ampup-memory schema list` | The built-in schemas. |
 | `ampup-memory schema check <name or file>` | Check a schema without a catalog. |
 | `ampup-memory schema get <scope> [--branch b] [--local DIR]` | A scope's schema. |
-| `ampup-memory schema set <scope> <name or file> [--branch b] [--breaking] [--dry-run] [--local DIR]` | Set it. |
+| `ampup-memory schema set <scope> <name or file> [--branch b] [--breaking] [--propose] [--dry-run] [--local DIR]` | Set it; a new `--branch` is made from main. `--propose`: stage it on a branch and propose it to the scope's entity owners. |
 | `ampup-memory episode-type list`, `show <type>`, `units <type\|auto> <file> [--source s] [--quote q]` | Episode types and how they cite. |
 
 ## Workspaces

@@ -935,6 +935,44 @@ impl Schema {
         out
     }
 
+    /// What moving from `old` to this schema adds, which [`Schema::breaking_changes`] leaves out: new types and
+    /// predicates, new enum values, an enum opened, a ref widened, strict to open. With the breaking ones, what a
+    /// reviewer of a schema change reads instead of the whole schema.
+    pub fn additions(&self, old: &Schema) -> Vec<String> {
+        let mut out = vec![];
+        if self.mode == Mode::Open && old.mode == Mode::Strict {
+            out.push("mode strict -> open".into());
+        }
+        for (ty, nd) in &self.types {
+            let Some(od) = old.types.get(ty) else {
+                out.push(format!("type {ty} added"));
+                continue;
+            };
+            for (p, np) in &nd.predicates {
+                let Some(op) = od.predicates.get(p) else {
+                    out.push(format!("{ty}.{p} added"));
+                    continue;
+                };
+                match (&op.values, &np.values) {
+                    (Some(_), None) => out.push(format!("{ty}.{p} enum opened")),
+                    (Some(ov), Some(nv)) => {
+                        let new: Vec<&String> = nv.iter().filter(|v| !ov.contains(v)).collect();
+                        if !new.is_empty() {
+                            out.push(format!("{ty}.{p} enum values added: {new:?}"));
+                        }
+                    }
+                    _ => {}
+                }
+                let widened = !op.to.is_empty()
+                    && (np.to.is_empty() || np.to.iter().any(|t| !op.to.contains(t)));
+                if widened {
+                    out.push(format!("{ty}.{p} ref to {:?} -> {:?}", op.to, np.to));
+                }
+            }
+        }
+        out
+    }
+
     /// A compact listing for agents: one line per type with its predicates and their types.
     pub fn summary(&self) -> String {
         let mut out = format!("schema {} v{}", self.name, self.version);

@@ -90,6 +90,7 @@ pub mod qa_log;
 pub mod repo_advice;
 pub mod report;
 pub mod runs;
+pub mod schema_change;
 pub mod server;
 pub mod service;
 pub mod session_prs;

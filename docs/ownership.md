@@ -34,13 +34,37 @@ A review UI can be built on these tools alone.
 
 For example, an org admin assigns `policy:refund-window` to a support owner. A writer stages a new fact on a draft branch and submits that branch. Normal main reads continue to see the published fact. The owner reviews the proposal digest and approves it; all required owners must agree before publication. A changed draft, base memory, or ownership policy requires a new proposal. Approval retries after successful publication are idempotent.
 
+### Schema changes
+
+A schema change needs every owner in its scope, so where any entity has an owner main refuses one, and the refusal
+says how it goes through them: staged on a branch and proposed.
+
+```bash
+# Stage it on a branch (schema/<name>-v<version>, or --branch) and propose it, in one step; prints the proposal id.
+ampup-memory schema set org:acme acme-v4.json --propose --breaking
+# Or in two: stage it on a branch (made from main when it is new), then propose that branch (`propose_branch`).
+ampup-memory schema set org:acme acme-v4.json --branch acme-v4
+```
+
+An org admin can do the same over HTTP: `set_schema` with `"propose": true` (optional `branch`, and `breaking` for a
+breaking change) stages it as the caller and returns the proposal; `propose_branch` proposes a branch staged
+before. A proposal is checked as main would take it when approved: never a lower version, and a breaking change only
+with `breaking` and a higher version; branch names starting `held-` are the engine's own. Every owner in the scope is
+a required owner. Their approvals, or one org admin's for all of them (`review_proposal`), merge the branch, and main
+uses the new schema from then on.
+
+A schema change carries no fact rows and cites no episode. `get_proposal` shows its row (`kind` `schemas`) with
+`before` (main's schema at the proposal's base, `<name> v<version>`, or null), `value` (the schema it moves to),
+`breaking` (what moving to it reads differently in facts already written) and `adds`; the Studio's Review shows the
+same. `list_proposals` gives it `first` `{"predicate": "schema", "value": "<name> v<version>"}`.
+
 ## Scope and current limits
 
 - Targets are exact entity IDs. Owning a schema type, all instances of a type, and groups as reviewers are not included yet.
 - Facts naming a protected entity, incoming references, explicit fact closures, quotes and semantic retractions are checked. Direct protected writes fail with an owner-approval error; background writers do not yet turn these refusals into proposals automatically.
 - Facts sharing evidence with protected facts conservatively require the same owners, including copies under another entity ID. Direct merges of protected subject IDs are refused until ownership migration is supported.
 - A shared versioned document requires the owners of what it touches: the entities it is about, an entity or fact its key names (a brief keyed by its subject, a dream record keyed by the facts it decided on), and the facts citing it or another version of it (a policy page whose facts an owner holds). An aggregate requires its subject's owner and the owners of the facts it cites. Retiring a version requires the owners of the facts citing it or ended by it, of its document, and of the aggregates that read it. A document touching no owned entity (a team's advice, a compiled procedure, a dream record of unowned facts) publishes without review: what its text says reaches an owned entity only through the facts extraction reads from it, which wait for their owners as any fact does. A new document's subject is known only from its `about`, its key and what cites it; its text is not read.
-- Schema changes and an extractor's withdrawal (`retract-facts --extractor`), which carry no exact list of what they change, still require every owner in their scope.
+- Schema changes and an extractor's withdrawal (`retract-facts --extractor`), which carry no exact list of what they change, still require every owner in their scope. A schema change goes through a proposal ([Schema changes](#schema-changes)).
 - The publication check reads the scope's facts column by column and decodes only the facts it weighs: those a commit writes, those naming an owned entity, and the versions and citing facts its rows reach. It never decodes a scope's whole history.
 - Raw source evidence remains separate from approval of structured knowledge. This increment does not claim that arbitrary source text has been owner-approved or add pending-review indicators to every agent response.
 - Source deletion and ACL-only changes remain immediate. Existing document metadata is compared before treating an update as ACL-only; replacing or removing its document identity still requires review.

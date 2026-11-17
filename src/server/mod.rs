@@ -8645,6 +8645,63 @@ async fn directory_change(
         // A dry run makes every check the set would (the schema, its version, a breaking change against
         // the org's schema now) and commits nothing.
         let dry_run = req["dry_run"] == true;
+        let named = |s: &crate::query::schema::Schema| format!("{} v{}", s.name, s.version);
+        let owned = crate::schema_change::owned(&store, &scope)
+            .await
+            .map_err(|e| Refused(format!("{e:#}")))?;
+        if req["propose"] == true {
+            // Where entities have owners: staged on a branch (`branch`, else one named for the schema) and proposed
+            // to them as the caller. `breaking` allows a breaking change, as main would take it: at a higher version.
+            let branch = req["branch"]
+                .as_str()
+                .filter(|b| !b.is_empty())
+                .map_or_else(|| crate::schema_change::branch_for(&schema), String::from);
+            let breaking = req["breaking"] == true;
+            let refused = |e: anyhow::Error| Refused(format!("{e:#}"));
+            if !owned {
+                return Err(Refused(format!(
+                    "no entity of {org} has an owner, so there is no one to review its schema: set it without propose"
+                ))
+                .into());
+            }
+            if dry_run {
+                store
+                    .check_schema(&scope, MAIN, &schema, breaking)
+                    .await
+                    .map_err(refused)?;
+                let change = format!(
+                    "{org} memory would propose schema {} on branch {branch}",
+                    named(&schema)
+                );
+                return Ok(json!({"changes": [change], "dry_run": true}));
+            }
+            let (_, review) = crate::schema_change::propose(
+                &store,
+                &scope,
+                &branch,
+                &as_member(who, org),
+                &schema,
+                breaking,
+            )
+            .await
+            .map_err(refused)?;
+            let change = format!(
+                "{org} memory: schema {} proposed on branch {branch}",
+                named(&schema)
+            );
+            return Ok(
+                json!({"changes": [change], "dry_run": false, "branch": branch,
+                             "proposal": review}),
+            );
+        }
+        if owned {
+            return Err(Refused(format!(
+                "entities in {org} have owners, and a schema change needs their approval: send set_schema again with \
+                 \"propose\": true (and \"breaking\": true for a breaking change at a higher version) to stage it on \
+                 a branch and propose it. An owner's approval, or an org admin's for all of them, publishes it."
+            ))
+            .into());
+        }
         let was = store
             .check_schema(&scope, MAIN, &schema, false)
             .await

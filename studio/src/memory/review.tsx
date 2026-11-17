@@ -1048,7 +1048,7 @@ export function ProposalRow({
       <StatusBadge status={p.status} />
       <div className="list-main">
         <div className="list-title">{titleOf(p)}</div>
-        {p.first?.predicate && (
+        {p.first?.predicate && p.first.predicate !== "schema" && (
           <div className="rv-first">
             {humanize(p.first.predicate)} <Icon name="arrow" size={12} />{" "}
             <b>{p.first.value == null ? "ended" : String(p.first.value)}</b>
@@ -1919,6 +1919,7 @@ const KIND_WORD: Record<string, string> = {
   quote: "quote",
   retraction: "retracts",
   schema: "schema",
+  schemas: "schema",
   document: "document",
   episode: "episode",
   aggregate: "aggregate",
@@ -1952,6 +1953,7 @@ function ProposalPane({
   const entities = [
     ...new Set(p.changes.map((c) => c.entity).filter((x): x is string => Boolean(x))),
   ];
+  const schemaChange = p.changes.find((c) => c.kind === "schemas");
   const required = Boolean(me && p.required_owners.includes(me));
   const mine = Boolean(me && v.approvals.includes(me));
   const waiting = p.required_owners.filter((o) => !v.approvals.includes(o));
@@ -2003,7 +2005,13 @@ function ProposalPane({
         </span>
         <div className="head-text">
           <div className="eyebrow">Proposal</div>
-          <h1 className="title">{titleOf({ entities, changes: p.changes.length })}</h1>
+          <h1 className="title">
+            {titleOf({
+              entities,
+              changes: p.changes.length,
+              first: schemaChange && { predicate: "schema", value: schemaChange.value },
+            })}
+          </h1>
           <div className="subtitle">
             <StatusBadge status={v.status} />
             <span>
@@ -2260,7 +2268,51 @@ function ProposalPane({
   );
 }
 
+/** A schema change: the schema main moves from and to, and what that breaks and adds. */
+function SchemaChangeRow({ c }: { c: Change }) {
+  const breaking = c.breaking ?? [];
+  const adds = c.adds ?? [];
+  return (
+    <div className="rv-change">
+      <div className="rv-change-head">
+        <span className="badge">schema</span>
+        {c.before === null && <span className="badge badge-accent">new</span>}
+        {breaking.length > 0 && <span className="badge badge-error">breaking</span>}
+      </div>
+      <div className="rv-diff">
+        {c.before != null && (
+          <>
+            <span className="rv-before">{String(c.before)}</span>
+            <Icon name="arrow" size={14} />
+          </>
+        )}
+        <span className="rv-after">{String(c.value ?? c.name ?? "")}</span>
+      </div>
+      {breaking.length > 0 && (
+        <ul className="rv-schema-list">
+          {breaking.map((b) => (
+            <li key={b} className="rv-schema-break">
+              {b}
+            </li>
+          ))}
+        </ul>
+      )}
+      {adds.length > 0 && (
+        <ul className="rv-schema-list muted">
+          {adds.map((a) => (
+            <li key={a}>{a}</li>
+          ))}
+        </ul>
+      )}
+      {c.before != null && breaking.length === 0 && adds.length === 0 && (
+        <div className="rv-change-meta muted">No type or attribute changes.</div>
+      )}
+    </div>
+  );
+}
+
 function ChangeRow({ c, onFocus }: { c: Change; onFocus: (f: Focus) => void }) {
+  if (c.kind === "schemas") return <SchemaChangeRow c={c} />;
   const unchanged = c.before !== undefined && c.before !== null && c.before === c.value;
   const fresh = c.before === null;
   // A predicate that holds several values: the row adds one beside what main holds, never replaces it.

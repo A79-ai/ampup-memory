@@ -319,6 +319,15 @@
     font-weight: 600;
     overflow-wrap: anywhere;
   }
+  .rv-schema-list {
+    margin: 0;
+    padding-left: var(--s4);
+    font-size: var(--t-sm);
+    overflow-wrap: anywhere;
+  }
+  .rv-schema-break {
+    color: var(--error);
+  }
   .rv-change-meta {
     display: flex;
     gap: var(--s3);

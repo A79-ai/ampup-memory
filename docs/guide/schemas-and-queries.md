@@ -27,7 +27,8 @@ default, where a newer value replaces the older; or `many`, where values accumul
 ampup-memory schema list                                      # the built-in schemas
 ampup-memory schema check my-schema.json                      # check a file, no catalog needed
 ampup-memory schema set org:acme sales                        # a built-in name, or a file
-ampup-memory schema set org:acme my-schema.json --branch try  # try it on a branch; main keeps its own
+ampup-memory schema set org:acme my-schema.json --branch try  # try it on a branch (made if new); main keeps its own
+ampup-memory schema set org:acme my-schema.json --propose     # where entities have owners: stage it and propose it
 ampup-memory schema set org:acme my-schema.json --dry-run     # every check a set would make; commit nothing
 ampup-memory schema set org:acme my-schema.json --breaking    # a breaking change on main (raise `version` too)
 ampup-memory schema get org:acme
@@ -39,6 +40,13 @@ types, predicates, enum values, an enum's `aliases`, a wider `ref`) apply in pla
 facts differently is breaking: on main it needs a higher `version` and `--breaking`. Closing an open enum (giving it
 `values`) is breaking: facts already stored keep the value they were written with, and the set doesn't check them
 against the new `values`, so look at what is stored before closing one.
+
+A branch takes any change, a breaking one too; main's rules apply when it is merged. Where any entity in the scope
+has an owner ([ownership](../ownership.md)), a schema change needs all of them, so main refuses it: `--propose`
+stages it on a branch (`schema/<name>-v<version>`, or `--branch`) and proposes it, checked first as main would take
+it (`--breaking` and a higher version for a breaking change). An owner approves it in the Studio's Review or with
+`/admin` `review_proposal`, or an org admin does for all of them, and that publishes it to main. Over HTTP an org
+admin sends `set_schema` with `"propose": true` (and `"breaking": true`).
 
 Writes to a typed scope are checked: the entity id names its type (`deal:42`), the attribute is declared (unless
 the schema's `mode` is `open`), and the value parses (`$120,000` is stored as `120000`; a closed enum's `HIGH` as `high`).

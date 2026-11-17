@@ -36,6 +36,10 @@ export interface Change {
   valid_from?: number;
   valid_to?: number | null;
   evidence?: string[];
+  /** A schema change (`kind` `schemas`): what moving main's schema (`before`) to it (`value`) breaks for facts
+   * already written, and what it adds. */
+  breaking?: string[];
+  adds?: string[];
   [k: string]: unknown;
 }
 
@@ -71,7 +75,8 @@ export interface ProposalSummary {
   updated_at?: number;
   entities: string[];
   changes: number;
-  /** Its first fact change, so two proposals on one entity read apart. */
+  /** Its first fact change, so two proposals on one entity read apart; with none, its schema change
+   * (`predicate` `schema`, `value` the schema it moves to). */
   first?: { entity?: string; predicate?: string; value?: string | null };
   stale_reason?: "draft_changed" | "base_changed" | "ownership_changed";
 }
@@ -352,8 +357,13 @@ export const needsMe = (ps: ProposalSummary[], me: string | undefined) =>
     : [];
 
 /** A line for a proposal, from what it changes: the engine keeps rows, not titles. */
-export function titleOf(p: { entities: string[]; changes: number }): string {
+export function titleOf(p: {
+  entities: string[];
+  changes: number;
+  first?: { predicate?: string; value?: string | null };
+}): string {
   const [first, ...rest] = p.entities;
+  if (!first && p.first?.predicate === "schema") return `Schema change to ${p.first.value}`;
   if (!first) return `${p.changes} ${p.changes === 1 ? "change" : "changes"}`;
   const where = rest.length ? `${first} and ${rest.length} more` : first;
   return `${p.changes} ${p.changes === 1 ? "change" : "changes"} to ${where}`;
