@@ -7507,6 +7507,48 @@ impl Store {
         Ok(self.rows(ns, name).await?.rows)
     }
 
+    /// A side table's rows as the catalog holds them now, as [`Store::side_rows`] gives them (none when the table
+    /// doesn't exist), for a check that must not act on rows another writer has moved past. Loaded here and cached
+    /// as fresh for every reader, without first marking the cached rows stale as [`Store::invalidate`] does: that
+    /// sends every other reader of the table to the catalog meanwhile, each waiting for its own load, and a check
+    /// that runs on every commit (the publication gate) then kept an org's tables from ever serving warm.
+    pub(crate) async fn side_rows_now(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Arc<Vec<RecordBatch>>> {
+        let key = format!("{ns}.{name}");
+        let known = self.cache.entries.lock().unwrap().contains_key(&key);
+        if !known {
+            let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
+            if !self.has_table(&ident).await? {
+                self.no_side_table
+                    .lock()
+                    .unwrap()
+                    .insert(key, Instant::now());
+                return Ok(Arc::default());
+            }
+            self.forget_missing(ns, name);
+        }
+        self.touch(ns);
+        // As `rows`: a loop's read waits for its turn before it takes the load's lock, not holding it.
+        loads::turn().await;
+        let started = Instant::now();
+        let loading = self.cache.loading(&key);
+        let _turn = loading.lock().await;
+        let waited = started.elapsed();
+        let loading_at = Instant::now();
+        let snap = refresh(&*self.catalog(), &self.cache, ns, name).await?;
+        slow_table_read(
+            &key,
+            "read as it is now",
+            waited,
+            Some(loading_at.elapsed()),
+        );
+        self.trim(ns);
+        Ok(snap.rows)
+    }
+
     /// The facts table's plan for `ns`: its table and data files. Same policy as `rows`: the cached plan,
     /// refreshed in the background once older than the staleness window.
     async fn facts_plan(&self, ns: &str) -> Result<(Table, Vec<FileScanTask>)> {

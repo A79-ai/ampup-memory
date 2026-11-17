@@ -634,12 +634,10 @@ pub(crate) fn table_schema() -> Result<Schema> {
 }
 
 impl Store {
-    /// Publication checks cannot use an eventually refreshed table or a cached "missing" result.
+    /// Publication checks cannot use an eventually refreshed table or a cached "missing" result: each reads the
+    /// table as the catalog holds it now ([`Store::side_rows_now`]), while other readers keep the cached rows.
     async fn governance_rows(&self, scope: &Scope, name: &str) -> Result<Arc<Vec<RecordBatch>>> {
-        let ns = scope.namespace();
-        self.forget_missing(&ns, name);
-        self.invalidate(&ns, name);
-        self.side_rows(&ns, name).await
+        self.side_rows_now(&scope.namespace(), name).await
     }
 
     async fn governance_state(&self, scope: &Scope, ledger: &Ledger) -> Result<State> {
@@ -683,11 +681,16 @@ impl Store {
         };
         // Read on the columns as stored, never decoded whole: a busy scope's facts table is hundreds of thousands
         // of rows, read on every list of proposals.
-        let facts = self.governance_rows(scope, FACTS).await?;
-        let mut side = Vec::new();
-        for table in [CLOSURES, QUOTES, RETRACTIONS, EPISODES, SCHEMAS] {
-            side.push((table, self.governance_rows(scope, table).await?));
-        }
+        // All at once, as `governance_impact` reads them: each is a catalog round trip, inside the ledger's
+        // compare-and-set.
+        let (facts, side) = futures::try_join!(
+            self.governance_rows(scope, FACTS),
+            futures::future::try_join_all([CLOSURES, QUOTES, RETRACTIONS, EPISODES, SCHEMAS].map(
+                |table| async move {
+                    Ok::<_, anyhow::Error>((table, self.governance_rows(scope, table).await?))
+                }
+            )),
+        )?;
         let text = |b: &RecordBatch, name: &str| -> Option<StringArray> {
             b.column_by_name(name)
                 .and_then(|c| c.as_string_opt::<i32>())
