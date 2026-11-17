@@ -11802,7 +11802,13 @@ async fn mcp(
                 return ok(text(l.message, true));
             }
             let started = Instant::now();
-            crate::phases::mark("tool");
+            // Which tool: the slow-request line is the route's, and every tool is `/mcp`.
+            crate::phases::mark(
+                MCP_TOOL_MARKS
+                    .iter()
+                    .find(|(t, _)| *t == name)
+                    .map_or("tool", |(_, m)| m),
+            );
             let result = match name {
                 "search_memory" => {
                     let json_format = match args["format"].as_str() {
@@ -12471,6 +12477,30 @@ const DEFAULT_TOOLS: [&str; 9] = [
     "forget_memory",
     "get_brief",
     "list_briefs",
+];
+
+/// The mark each tool's call sets in a slow request's steps (`crate::phases`, which takes static names).
+const MCP_TOOL_MARKS: [(&str, &str); 20] = [
+    ("search_memory", "tool search_memory"),
+    ("get_episode", "tool get_episode"),
+    ("query_memory", "tool query_memory"),
+    ("list_facts", "tool list_facts"),
+    ("list_advice", "tool list_advice"),
+    ("get_entity", "tool get_entity"),
+    ("remember_memory", "tool remember_memory"),
+    ("forget_memory", "tool forget_memory"),
+    ("close_memory", "tool close_memory"),
+    ("ask_memory", "tool ask_memory"),
+    ("skills", "tool skills"),
+    ("record_run", "tool record_run"),
+    ("reward_run", "tool reward_run"),
+    ("feedback_memory", "tool feedback_memory"),
+    ("log_answer", "tool log_answer"),
+    ("start_session", "tool start_session"),
+    ("end_session", "tool end_session"),
+    ("get_advice", "tool get_advice"),
+    ("list_briefs", "tool list_briefs"),
+    ("get_brief", "tool get_brief"),
 ];
 
 /// What a recorder key may call over `/mcp` for the member it names in `x-memstore-as`: the session loop,
@@ -13830,6 +13860,7 @@ async fn session_moment(
         );
     }
     let l = Box::pin(crate::sessions::active(store, session.scope(), who, id)).await?;
+    crate::phases::mark("session active");
     recorder_writes(via, &l)?;
     // A hook's step (`decide`): the lines of the served notes that fit the step, not the note again.
     if let Some(step) = step {
@@ -13847,7 +13878,8 @@ async fn session_moment(
                 id,
                 &end,
             ))
-            .await?
+            .await
+            .inspect(|_| crate::phases::mark("step advice"))?
             {
                 crate::sessions::StepAdvice::NoNote => None,
                 crate::sessions::StepAdvice::Nothing => {
@@ -13870,7 +13902,8 @@ async fn session_moment(
                             &t,
                             (when.as_ref(), &asked),
                         ))
-                        .await?,
+                        .await
+                        .inspect(|_| crate::phases::mark("handed on"))?,
                     )
                 }
             },
@@ -13887,6 +13920,7 @@ async fn session_moment(
         conversation,
     ))
     .await?;
+    crate::phases::mark("revisited");
     use crate::advice_lookups::{finish, outcome};
     Ok(match cut {
         Some(r) => {
@@ -14234,6 +14268,7 @@ async fn get_advice_step(
         _ => None,
     };
     resolved_out.clone_from(&resolved);
+    crate::phases::mark("session resolved");
     let id = resolved.as_deref().or(id);
     if let Err(e) = event {
         Err(e)
@@ -14299,6 +14334,7 @@ async fn get_advice_step(
         }
         if writes == Writes::Scope {
             let also = advice_reads(state, store, session).await;
+            crate::phases::mark("advice reads");
             let (served, leads) = tokio::join!(
                 session_advice(
                     session,
@@ -14352,6 +14388,7 @@ async fn get_advice_step(
             opening["procedures"] = json!(p);
         }
         let also = advice_reads(state, store, session).await;
+        crate::phases::mark("advice reads");
         let (started, leads) = tokio::join!(
             start_session(
                 state,
@@ -14382,6 +14419,7 @@ async fn get_advice_step(
             procedures.unwrap_or_default(),
         );
         let also = advice_reads(state, store, session).await;
+        crate::phases::mark("advice reads");
         let (found, leads) = tokio::join!(
             advice(session, store, who, question, asked, true, &also, None),
             error_leads(session, store, who, question, &also),

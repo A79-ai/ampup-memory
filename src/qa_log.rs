@@ -706,6 +706,7 @@ pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Ve
     // Main's last state may serve while the next is built: what was recorded since comes with it, so an entry
     // logged a moment ago is listed, and nothing taken away is.
     let view = store.lagging_view(scope, MAIN).await?;
+    crate::phases::mark("qa_log view");
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
     let decoded = decoded(scope, rows);
     Ok(newest(&view, &decoded, goal))
