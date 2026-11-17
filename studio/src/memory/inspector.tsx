@@ -684,6 +684,7 @@ function EntityPane({
                     sel={sel}
                     me={me}
                     admin={admin}
+                    schema={schema}
                     onFocus={onFocus}
                     onChanged={changed}
                   />

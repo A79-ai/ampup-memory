@@ -21,6 +21,67 @@ export function schemaTypes(schema: Schema | null | undefined): Map<string, OrgT
   return types;
 }
 
+/** The values `entity`'s `predicate` may take when the schema closes it (an enum with `values`); else undefined. */
+export function closedValues(
+  types: Map<string, OrgType> | undefined,
+  entity: string,
+  predicate: string,
+): string[] | undefined {
+  const d = types?.get(entity.slice(0, Math.max(0, entity.indexOf(":"))))?.predicates.get(predicate);
+  return d?.type === "enum" && d.values?.length ? d.values : undefined;
+}
+
+/**
+ * A value to write for an attribute: a pick of its allowed values when the schema closes it (memstore refuses any
+ * other), else free text.
+ */
+export function ValueField({
+  values,
+  value,
+  onChange,
+  placeholder,
+  label,
+  autoFocus,
+}: {
+  values?: string[];
+  value: string;
+  onChange: (v: string) => void;
+  placeholder?: string;
+  label?: string;
+  autoFocus?: boolean;
+}) {
+  if (values)
+    return (
+      <select
+        className="field"
+        value={values.includes(value) ? value : ""}
+        autoFocus={autoFocus}
+        aria-label={label}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        <option value="" disabled>
+          {placeholder ?? "Choose a value"}
+        </option>
+        {values.map((v) => (
+          <option key={v} value={v}>
+            {v}
+          </option>
+        ))}
+      </select>
+    );
+  return (
+    <input
+      className="field"
+      value={value}
+      autoFocus={autoFocus}
+      aria-label={label}
+      placeholder={placeholder}
+      onChange={(e) => onChange(e.target.value)}
+      maxLength={2000}
+    />
+  );
+}
+
 export type SchemaState = {
   schema?: Schema | null;
   /** How many versions of it were committed on the branch read. */

@@ -291,6 +291,10 @@ pub struct PredicateDef {
     /// `enum`: the allowed values. Absent means any value (an open enum, such as an org's stages).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub values: Option<Vec<String>>,
+    /// A closed `enum`: other spellings a source writes, each mapped to one of `values` (`"normal": "medium"`). A
+    /// write is stored as the declared value it names, matched ignoring case like `values` themselves.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub aliases: BTreeMap<String, String>,
     /// `ref`: the entity types a value may name. Empty means any type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub to: Vec<String>,
@@ -505,6 +509,21 @@ impl Schema {
                     );
                     ensure!(!vs.is_empty(), "predicate {ty}.{p}: empty `values`");
                 }
+                if !pd.aliases.is_empty() {
+                    let Some(vs) = &pd.values else {
+                        bail!("predicate {ty}.{p}: `aliases` is only for an enum with `values`");
+                    };
+                    for (from, to) in &pd.aliases {
+                        ensure!(
+                            !from.trim().is_empty(),
+                            "predicate {ty}.{p}: an empty alias"
+                        );
+                        ensure!(
+                            vs.contains(to),
+                            "predicate {ty}.{p}: alias {from:?} names {to:?}, not one of its values"
+                        );
+                    }
+                }
                 if pd.unit.is_some() {
                     ensure!(
                         pd.value.numeric(),
@@ -643,6 +662,7 @@ impl Schema {
             value: ValueType::String,
             card,
             values: None,
+            aliases: BTreeMap::new(),
             to: vec![],
             unit: None,
             part_of: false,
@@ -782,12 +802,23 @@ impl Schema {
             }
             ValueType::Enum => {
                 if let Some(vs) = &pd.values {
-                    ensure!(
-                        vs.contains(&f.value),
-                        "{}: not one of {}",
-                        what(),
-                        vs.join(", ")
-                    );
+                    // A closed enum stores one of its values: as written, else the value or alias it names
+                    // ignoring case and surrounding space (`HIGH`, `Normal`).
+                    let said = f.value.trim();
+                    let found = vs
+                        .iter()
+                        .find(|v| *v == said)
+                        .or_else(|| vs.iter().find(|v| v.eq_ignore_ascii_case(said)))
+                        .or_else(|| {
+                            pd.aliases
+                                .iter()
+                                .find(|(a, _)| a.trim().eq_ignore_ascii_case(said))
+                                .map(|(_, v)| v)
+                        });
+                    let Some(v) = found else {
+                        bail!("{}: not one of {}", what(), vs.join(", "));
+                    };
+                    f.value = v.clone();
                 }
             }
             ValueType::Number | ValueType::Money => {
@@ -836,8 +867,8 @@ impl Schema {
     /// the typed columns and the type they were written with, so a change that reads them
     /// differently (a new value type, cardinality, unit or id rule, a narrower enum or ref, a
     /// removed type or predicate) silently changes answers. Additive changes (new types and
-    /// predicates, more enum values, an enum opened, a ref widened, descriptions, a `list` mark, strict to
-    /// open) return nothing.
+    /// predicates, more enum values, an enum opened, a ref widened, descriptions, a `list` mark, an enum's
+    /// `aliases`, strict to open) return nothing.
     pub fn breaking_changes(&self, old: &Schema) -> Vec<String> {
         let mut out = vec![];
         if self.name != old.name {

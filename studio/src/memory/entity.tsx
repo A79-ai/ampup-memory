@@ -17,7 +17,8 @@ import {
   type ConflictSide,
   type DreamDecision,
 } from "./review-api";
-import type { Fact, Focus, Selection } from "./types";
+import { closedValues, ValueField } from "./schema";
+import type { Fact, Focus, OrgType, Selection } from "./types";
 import { Icon } from "./ui";
 import "./entity.css";
 
@@ -190,6 +191,7 @@ export function EntityFacts({
   sel,
   me,
   admin,
+  schema,
   onFocus,
   onChanged,
 }: {
@@ -198,6 +200,8 @@ export function EntityFacts({
   sel: Selection;
   me?: string;
   admin: boolean;
+  /** The org's schema: a correction of an attribute it closes picks one of its values. */
+  schema?: Map<string, OrgType>;
   onFocus: (f: Focus) => void;
   /** Read the page again; `disputed`: two facts a correction put in dispute, read again until they show it. */
   onChanged: (disputed?: [string, string]) => void;
@@ -235,6 +239,7 @@ export function EntityFacts({
                 {fixing === f.fact_id && (
                   <Correct
                     f={f}
+                    values={closedValues(schema, f.entity, f.predicate)}
                     open={factAudience(f, eps, me, sel.team)?.open ?? true}
                     sel={sel}
                     onDone={(disputed) => {
@@ -302,10 +307,12 @@ const errorText = (e: unknown) =>
 
 /**
  * "Correct this": the admin states the right value through Review's "Add a fact" (`add_fact`), prefilled with the
- * fact's entity and attribute, then the conflict check runs so the two values show in dispute, to keep one.
+ * fact's entity and attribute, then the conflict check runs so the two values show in dispute, to keep one. An
+ * attribute the schema closes is corrected by picking one of its values.
  */
 function Correct({
   f,
+  values,
   open,
   sel,
   onDone,
@@ -313,6 +320,8 @@ function Correct({
   onCancel,
 }: {
   f: EntityFact;
+  /** The values a closed enum takes; free text when undefined. */
+  values?: string[];
   /** Everyone may read the fact: a correction is read by everyone, so say so when it isn't. */
   open: boolean;
   sel: Selection;
@@ -377,15 +386,14 @@ function Correct({
     >
       <label className="rv-label">
         <span>Correct value of {humanize(f.predicate).toLowerCase()}</span>
-        <input
-          className="field"
+        <ValueField
+          values={values}
           value={value}
           autoFocus
-          onChange={(e) => {
-            setValue(e.target.value);
+          onChange={(v) => {
+            setValue(v);
             setSaid(null);
           }}
-          maxLength={2000}
         />
       </label>
       <label className="rv-label">

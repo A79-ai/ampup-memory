@@ -635,6 +635,7 @@ export function MemoryStudio({
               me={me?.user}
               admin={admin}
               proposal={focus?.kind === "review" ? focus.proposal : undefined}
+              schema={schema?.types}
               onFocus={go}
             />
           ) : (

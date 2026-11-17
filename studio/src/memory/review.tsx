@@ -33,7 +33,8 @@ import {
   type Resolution,
   type Review as ReviewView,
 } from "./review-api";
-import type { Focus, Selection } from "./types";
+import { closedValues, ValueField } from "./schema";
+import type { Focus, OrgType, Selection } from "./types";
 import { CopyId, EmptyState, ErrorState, Icon, Skeleton } from "./ui";
 import "./review.css";
 
@@ -99,6 +100,7 @@ export function ReviewSection({
   me,
   admin,
   proposal,
+  schema,
   onFocus,
 }: {
   sel: Selection;
@@ -107,6 +109,8 @@ export function ReviewSection({
   admin: boolean;
   /** The proposal open, or none for the inbox. */
   proposal?: string;
+  /** The org's schema: the right value of an attribute it closes is picked from its values. */
+  schema?: Map<string, OrgType>;
   onFocus: (f: Focus) => void;
 }) {
   // Keyed by proposal (and org/team): a decision's result, a half-written note and the last read belong to the
@@ -123,7 +127,7 @@ export function ReviewSection({
         onFocus={onFocus}
       />
     );
-  return <Inbox sel={sel} me={me} admin={admin} onFocus={onFocus} />;
+  return <Inbox sel={sel} me={me} admin={admin} schema={schema} onFocus={onFocus} />;
 }
 
 type Filter = "mine" | "others" | "published" | "rejected" | "stale" | "all";
@@ -140,11 +144,13 @@ function Inbox({
   sel,
   me,
   admin,
+  schema,
   onFocus,
 }: {
   sel: Selection;
   me?: string;
   admin: boolean;
+  schema?: Map<string, OrgType>;
   onFocus: (f: Focus) => void;
 }) {
   const key = JSON.stringify([sel.org, sel.team]);
@@ -283,6 +289,7 @@ function Inbox({
             proposalsLoading={!ps.data}
             dream={ds}
             conflicts={cs}
+            schema={schema}
             onSeeConflicts={() => setView("conflicts")}
             onChanged={reloadAll}
             onFocus={onFocus}
@@ -347,7 +354,14 @@ function Inbox({
           stays as history.
         </p>
         {views}
-        <Conflicts sel={sel} me={me} admin={admin} count={cs} onFocus={onFocus} />
+        <Conflicts
+          sel={sel}
+          me={me}
+          admin={admin}
+          count={cs}
+          schema={schema}
+          onFocus={onFocus}
+        />
       </section>
     );
   if (ps.error && !ps.data) {
@@ -451,6 +465,7 @@ function NeedsYou({
   proposalsLoading,
   dream,
   conflicts,
+  schema,
   onSeeConflicts,
   onChanged,
   onFocus,
@@ -462,6 +477,7 @@ function NeedsYou({
   proposalsLoading: boolean;
   dream: Read<DreamList | null>;
   conflicts: Read<ConflictPage>;
+  schema?: Map<string, OrgType>;
   onSeeConflicts: () => void;
   onChanged: () => void;
   onFocus: (f: Focus) => void;
@@ -545,6 +561,7 @@ function NeedsYou({
                   sel={sel}
                   c={c}
                   me={me}
+                  values={closedValues(schema, c.entity, c.predicate)}
                   onFocus={onFocus}
                 />
               ))}
@@ -1095,6 +1112,7 @@ function Conflicts({
   me,
   admin,
   count,
+  schema,
   onFocus,
 }: {
   sel: Selection;
@@ -1102,6 +1120,7 @@ function Conflicts({
   admin: boolean;
   /** How many conflicts the reader may see in all, read by the inbox for its tab. */
   count: Read<ConflictPage>;
+  schema?: Map<string, OrgType>;
   onFocus: (f: Focus) => void;
 }) {
   const key = JSON.stringify([sel.org, sel.team]);
@@ -1195,6 +1214,7 @@ function Conflicts({
                 sel={sel}
                 c={c}
                 me={me}
+                values={closedValues(schema, c.entity, c.predicate)}
                 onFocus={onFocus}
               />
             ))}
@@ -1237,11 +1257,14 @@ function ConflictCard({
   sel,
   c,
   me,
+  values,
   onFocus,
 }: {
   sel: Selection;
   c: Conflict;
   me?: string;
+  /** The values the conflict's attribute takes when the schema closes it: the right one is picked, not typed. */
+  values?: string[];
   onFocus: (f: Focus) => void;
 }) {
   const [writing, setWriting] = useState(false);
@@ -1324,14 +1347,13 @@ function ConflictCard({
                 if (value.trim()) resolve({ value: value.trim() });
               }}
             >
-              <input
-                className="field"
+              <ValueField
+                values={values}
                 autoFocus
                 value={value}
-                onChange={(ev) => setValue(ev.target.value)}
+                onChange={setValue}
                 placeholder={`The right ${humanize(c.predicate).toLowerCase()}`}
-                aria-label="The right value"
-                maxLength={2000}
+                label="The right value"
               />
               <button className="btn btn-primary" disabled={busy !== null || !value.trim()}>
                 {busy === "value" ? "Saving…" : "Use this value"}
