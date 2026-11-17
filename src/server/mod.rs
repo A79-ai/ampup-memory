@@ -8027,6 +8027,11 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
             var("AMPUP_MEMORY_AUTH0_CLI_CLIENT_ID").or_else(|| a.client_ids().first().cloned());
         let mut m = meta(a.issuer(), client_id, None, org.map(|(o, _)| o));
         m["memstore_auth0_organization"] = json!(org.map(|(_, id)| id));
+        // Where a person this tenant signed in, in no org yet, makes their own (`POST` with the sign-in's ID
+        // token): a sign-up service beside this server. Unset, there is none and the field is left out.
+        if let Some(url) = signup_url() {
+            m["memstore_signup_url"] = json!(url);
+        }
         if let Some(port) =
             var("AMPUP_MEMORY_AUTH0_CLI_CALLBACK_PORT").and_then(|p| p.parse::<u16>().ok())
         {
@@ -8093,6 +8098,15 @@ async fn protected_resource(state: &State, base: &str, org: Option<&str>) -> Opt
         m["memstore_cli_callback_port"] = json!(port);
     }
     Some(m)
+}
+
+/// Where a person signed in through the platform's Auth0 tenant, in no org yet, makes their own org
+/// (`AMPUP_MEMORY_SIGNUP_URL`): an https URL, or http on this machine. Anything else is left out.
+fn signup_url() -> Option<String> {
+    let v = std::env::var("AMPUP_MEMORY_SIGNUP_URL").ok()?;
+    let u = reqwest::Url::parse(v.trim()).ok()?;
+    let local = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    (u.scheme() == "https" || (u.scheme() == "http" && local)).then(|| u.to_string())
 }
 
 /// How a person signed in, for the audit log.
