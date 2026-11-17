@@ -680,22 +680,48 @@ impl Store {
                 .filter(|c| !c.is_null(i))
                 .map(|c| c.value(i).to_string())
         };
-        let facts: Vec<(String, Fact)> = self
-            .governance_rows(scope, FACTS)
-            .await?
-            .iter()
-            .flat_map(|b| decode_facts(b, "source_episodes"))
-            .collect();
+        // Read on the columns as stored, never decoded whole: a busy scope's facts table is hundreds of thousands
+        // of rows, read on every list of proposals.
+        let facts = self.governance_rows(scope, FACTS).await?;
         let mut side = Vec::new();
         for table in [CLOSURES, QUOTES, RETRACTIONS, EPISODES, SCHEMAS] {
             side.push((table, self.governance_rows(scope, table).await?));
         }
+        let text = |b: &RecordBatch, name: &str| -> Option<StringArray> {
+            b.column_by_name(name)
+                .and_then(|c| c.as_string_opt::<i32>())
+                .cloned()
+        };
+        fn at(c: &StringArray, i: usize) -> Option<&str> {
+            (!c.is_null(i)).then(|| c.value(i))
+        }
+        // The facts columns each check reads, per batch.
+        struct FactCols {
+            commit: StringArray,
+            entity: StringArray,
+            predicate: StringArray,
+            fact: StringArray,
+            sources: StringArray,
+        }
+        let fact_cols: Vec<FactCols> = facts
+            .iter()
+            .map(|b| {
+                Ok(FactCols {
+                    commit: text(b, "commit_id").context("facts: commit_id")?,
+                    entity: text(b, "entity").context("facts: entity")?,
+                    predicate: text(b, "predicate").context("facts: predicate")?,
+                    fact: text(b, "fact_id").context("facts: fact_id")?,
+                    sources: text(b, "source_episodes").context("facts: source_episodes")?,
+                })
+            })
+            .collect::<Result<_>>()?;
         for p in open {
             let before = ledger.reachable(&p.base);
             let since: HashSet<&String> = main
                 .iter()
                 .filter(|c| !before.contains(*c) && !state.metadata.contains(*c))
                 .collect();
+            let since_str: HashSet<&str> = since.iter().map(|c| c.as_str()).collect();
             let keys: HashSet<(&str, &str)> = p
                 .changes
                 .iter()
@@ -707,32 +733,37 @@ impl Store {
                 .iter()
                 .filter_map(|c| c["id"].as_str().or(c["fact_id"].as_str()))
                 .collect();
+            let on_key = |f: &FactCols, i: usize| {
+                f.entity.is_valid(i)
+                    && f.predicate.is_valid(i)
+                    && keys.contains(&(f.entity.value(i), f.predicate.value(i)))
+            };
             // Its evidence, and what the values on its keys cite (what its owners reviewed as "before"): an ACL
             // change or a delete of one of those changes what they read.
-            let evidence: HashSet<&str> = p
-                .evidence
-                .iter()
-                .map(String::as_str)
-                .chain(
-                    facts
-                        .iter()
-                        .filter(|(_, f)| keys.contains(&(f.entity.as_str(), f.predicate.as_str())))
-                        .flat_map(|(_, f)| f.source_episodes.iter().map(String::as_str)),
-                )
-                .collect();
-            let touched_fact = facts.iter().any(|(c, f)| {
-                since.contains(c)
-                    && (keys.contains(&(f.entity.as_str(), f.predicate.as_str()))
-                        || ids.contains(f.fact_id.as_str())
-                        || f.source_episodes
-                            .iter()
-                            .any(|e| evidence.contains(e.as_str())))
+            let mut evidence: HashSet<&str> = p.evidence.iter().map(String::as_str).collect();
+            for f in &fact_cols {
+                for i in (0..f.entity.len()).filter(|i| on_key(f, *i)) {
+                    if let Some(s) = at(&f.sources, i) {
+                        evidence.extend(s.split(',').filter(|e| !e.is_empty()));
+                    }
+                }
+            }
+            let touched_fact = fact_cols.iter().any(|f| {
+                (0..f.commit.len()).any(|i| {
+                    at(&f.commit, i).is_some_and(|c| since_str.contains(c))
+                        && (on_key(f, i)
+                            || at(&f.fact, i).is_some_and(|x| ids.contains(x))
+                            || at(&f.sources, i)
+                                .is_some_and(|s| s.split(',').any(|e| evidence.contains(e))))
+                })
             });
             let touched_side = side.iter().any(|(table, rows)| {
                 rows.iter().any(|b| {
-                    let commits = strings(b, "commit_id");
+                    let Some(commits) = text(b, "commit_id") else {
+                        return false;
+                    };
                     (0..b.num_rows()).any(|i| {
-                        since.contains(&commits[i])
+                        at(&commits, i).is_some_and(|c| since_str.contains(c))
                             && match *table {
                                 SCHEMAS => true,
                                 EPISODES => col(b, "episode_id", i)
@@ -917,14 +948,24 @@ impl Store {
         .await
     }
 
+    /// Who owns what now: read from the ledger and the governance table as they are now, and folded. Only the
+    /// fold: whether main moved past an open proposal ([`Store::moved_past`], a read of every table) says nothing
+    /// about owners.
     pub async fn entity_owners(&self, scope: &Scope) -> Result<Vec<Owner>> {
         let ledger = self.governance_ledger(scope).await?;
-        Ok(self
-            .governance_state(scope, &ledger)
-            .await?
-            .owners
-            .into_values()
-            .collect())
+        let rows = self.governance_rows(scope, TABLE).await?;
+        Ok(fold(&rows, &ledger)?.owners.into_values().collect())
+    }
+
+    /// Who owns what, from the ledger and governance table as this server holds them (each at most
+    /// `AMPUP_MEMORY_MAX_STALENESS_MS` behind, refreshed in the background; a change made here is seen at once):
+    /// for showing owners and filtering a list by them. What lets someone act (resolving a conflict, a review)
+    /// reads them as they are now ([`Store::entity_owners`]). Forcing both reloads at every Studio page load
+    /// spent the catalog's read quota, and a ledger reloaded for one reader is one every reader here waits on.
+    pub async fn entity_owners_held(&self, scope: &Scope) -> Result<Vec<Owner>> {
+        let ledger = self.ledger(scope).await?;
+        let rows = self.side_rows(&scope.namespace(), TABLE).await?;
+        Ok(fold(&rows, &ledger)?.owners.into_values().collect())
     }
 
     pub(crate) async fn check_owned_subject_merge(

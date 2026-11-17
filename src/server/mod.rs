@@ -209,9 +209,14 @@ impl State {
         store
     }
 
-    /// Run `work` as background writing: stopped at shutdown before the writer lease is released.
-    fn background(&self, work: impl std::future::Future<Output = ()> + Send + 'static) {
-        let task = tokio::spawn(work);
+    /// Run `work` as background writing: stopped at shutdown before the writer lease is released. Its catalog
+    /// loads count as `name`'s ([`crate::loads`]).
+    fn background(
+        &self,
+        name: &'static str,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        let task = tokio::spawn(crate::loads::by(name, work));
         let mut tasks = self.background.lock().unwrap();
         tasks.retain(|t| !t.is_finished());
         tasks.push(task.abort_handle());
@@ -332,7 +337,8 @@ struct DirectoryAuth {
 
 /// Orgs' providers and keys are re-read from the directory at most this often (and after a change made
 /// here): a stream of tokens from unknown issuers, or of unknown keys, doesn't turn into a stream of
-/// catalog reads. So a key revoked through another server stops working here within this long.
+/// catalog reads. So a key revoked through another server stops working here within this long, or, while the
+/// catalog can't be read, within the store's hard staleness limit ([`directory_auth`]).
 const PROVIDERS_TTL: Duration = Duration::from_secs(5);
 
 impl State {
@@ -773,7 +779,7 @@ pub async fn serve_with(
     {
         let st = state.clone();
         let bg = st.clone();
-        bg.background(async move {
+        bg.background("note_facts", async move {
             let mut walk = ScopeWalk::default();
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -814,7 +820,7 @@ pub async fn serve_with(
             false => None,
         };
         let bg = st.clone();
-        bg.background(async move {
+        bg.background("sessions", async move {
             let mut walk = ScopeWalk::default();
             loop {
                 tokio::time::sleep(every).await;
@@ -867,7 +873,7 @@ pub async fn serve_with(
                             || dir.as_ref().is_some_and(|d| d.learns_advice(&scope)))
                     {
                         let (store, scope, cx) = (store.clone(), scope.clone(), cx.clone());
-                        st.background(async move {
+                        st.background("advice_personal", async move {
                             match crate::advice_loop::personal_soon(&store, &scope, &cx).await {
                                 Ok(0) => {}
                                 Ok(n) => eprintln!(
@@ -902,7 +908,7 @@ pub async fn serve_with(
                 sender.mailer.provider()
             );
             let st = state.clone();
-            state.background(async move {
+            state.background("digest", async move {
                 let mut walk = ScopeWalk::default();
                 let mut done = std::collections::BTreeSet::new();
                 loop {
@@ -978,7 +984,7 @@ pub async fn serve_with(
         // with `refresh` summarises one subject now.
         let ast = state.clone();
         let ready = settled.clone();
-        state.background(async move {
+        state.background("aggregate", async move {
             let mut walk = ScopeWalk::default();
             let mut last: std::collections::HashMap<Scope, std::time::Instant> = Default::default();
             loop {
@@ -1065,7 +1071,7 @@ pub async fn serve_with(
                 );
                 let dst = state.clone();
                 let ready = settled.clone();
-                state.background(async move {
+                state.background("dream", async move {
                     let mut walk = ScopeWalk::default();
                     loop {
                         tokio::time::sleep(Duration::from_secs(3600).min(gate.every)).await;
@@ -1118,7 +1124,7 @@ pub async fn serve_with(
         // was this one ([`learn::WAKE`]).
         {
             let (st, lst, ex) = (state.clone(), state.clone(), ex.clone());
-            lst.background(async move {
+            lst.background("added_poll", async move {
                 let mut walk = ScopeWalk::default();
                 let mut scopes: Vec<Scope> = vec![];
                 // A few minutes back: what was added just before this server took the lease.
@@ -1180,7 +1186,7 @@ pub async fn serve_with(
             });
         }
         let ext = state.clone();
-        ext.background(async move {
+        ext.background("extract", async move {
             // While the API is down (every call this round failed for want of it), wait twice as long
             // each round, up to five minutes, rather than asking it about every episode every few seconds.
             let mut wait = every;
@@ -1308,7 +1314,7 @@ pub async fn serve_with(
             }
         );
         let cst = state.clone();
-        cst.background(async move {
+        cst.background("compile", async move {
             let mut wait = every;
             let mut walk = ScopeWalk::default();
             loop {
@@ -1406,7 +1412,7 @@ pub async fn serve_with(
             }
         );
         let lst = state.clone();
-        lst.background(async move {
+        lst.background("runs", async move {
             let mut wait = every;
             let mut walk = ScopeWalk::default();
             let mut tried: HashMap<Scope, std::collections::BTreeSet<String>> = HashMap::new();
@@ -1459,7 +1465,7 @@ pub async fn serve_with(
     {
         let st = state.clone();
         let lst = state.clone();
-        lst.background(async move {
+        lst.background("advice_requests", async move {
             let every = crate::advice_requests::every();
             let mut walk = ScopeWalk::default();
             let mut scopes: Vec<Scope> = vec![];
@@ -1518,7 +1524,7 @@ pub async fn serve_with(
                 every.as_secs()
             );
             let lst = state.clone();
-            lst.background(async move {
+            lst.background("auto_review", async move {
                 let mut walk = ScopeWalk::default();
                 let mut asked: HashMap<Scope, std::collections::HashSet<(String, String)>> =
                     HashMap::new();
@@ -1577,7 +1583,7 @@ pub async fn serve_with(
             .unwrap_or(10usize)
             .max(1);
         let st = state.clone();
-        tokio::spawn(async move {
+        tokio::spawn(crate::loads::by("maintenance", async move {
             // The first round once the warm-up is done (it reads the same tables), and then after a random part
             // of a round's interval, at most five minutes: servers restarted together don't all read every table
             // in the same minute.
@@ -1616,7 +1622,7 @@ pub async fn serve_with(
                 }
                 compaction::observe(&st, &compact).await;
             }
-        });
+        }));
         // The window is looked at as often as the rounds run, at least every minute.
         maintenance::start(&state, window, Duration::from_secs(every.min(60)));
     }
@@ -1643,7 +1649,7 @@ pub async fn serve_with(
             let started = Instant::now();
             let bound = ready_timeout();
             let (needed_tx, needed) = tokio::sync::oneshot::channel();
-            let warming = tokio::spawn(warm_up(st.clone(), needed_tx));
+            let warming = tokio::spawn(crate::loads::by("warm_up", warm_up(st.clone(), needed_tx)));
             // What a sign-in needs, unbounded: a server that can't read who is disabled isn't ready.
             if needed.await.is_err() {
                 return; // warm-up stopped (the server is stopping)
@@ -1657,7 +1663,7 @@ pub async fn serve_with(
                 ),
             }
             st.ready.store(true, std::sync::atomic::Ordering::Release);
-            tokio::spawn(keep_warm(st));
+            tokio::spawn(crate::loads::by("keep_warm", keep_warm(st)));
         });
     }
     // What holds memory, every AMPUP_MEMORY_MEMORY_LOG_SECS (default 30, 0 for never): the process (resident,
@@ -1694,8 +1700,17 @@ pub async fn serve_with(
             }
         });
     }
+    // What this server spent of the catalog's read quota, and on what, once a minute (`crate::loads`).
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if let Some(r) = crate::loads::report() {
+                eprintln!("catalog in the last minute: {r}");
+            }
+        }
+    });
     let every = catalog_refresh();
-    tokio::spawn(async move {
+    tokio::spawn(crate::loads::by("catalog_refresh", async move {
         loop {
             if let Err(e) = refresh(&bg).await {
                 eprintln!("refresh failed (serving the previous store): {e:#}");
@@ -1705,7 +1720,7 @@ pub async fn serve_with(
             let _ = tokio::task::spawn_blocking(crate::metrics::trim_allocator).await;
             tokio::time::sleep(every).await;
         }
-    });
+    }));
     anyhow::ensure!(
         !state.any_scope
             || (state.fixed() && ["127.0.0.1", "localhost", "::1"].contains(&bind.as_str())),
@@ -2062,7 +2077,13 @@ async fn listen(
                                 {
                                     Ok(studio::route(req.method(), req.uri().path()))
                                 }
-                                Err(req) => handle(state.clone(), req, internal).await,
+                                Err(req) => {
+                                    crate::loads::by(
+                                        "request",
+                                        handle(state.clone(), req, internal),
+                                    )
+                                    .await
+                                }
                             }
                         }))
                         .await;
@@ -2585,7 +2606,28 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
     // revoked through another server stops working here within the TTL, not the TTL and the fold's age.
     let asked = std::time::Instant::now();
     let store = state.store.read().unwrap().clone();
-    let folded = store.directory_loaded_after(Some(asked)).await?;
+    let folded = match store.directory_loaded_after(Some(asked)).await {
+        Ok(f) => f,
+        // The catalog is throttling or down (as when every server restarts at once): the providers and keys read
+        // last stand for up to the hard staleness limit, so callers already known here aren't refused or told to
+        // retry for it. What changed in the directory since takes effect once it is read again.
+        Err(e) if upstream_failure(&e) => match &*state.providers.lock().unwrap() {
+            Some((at, d)) if at.elapsed() < store.hard_staleness() => {
+                static SAID: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+                let mut said = SAID.lock().unwrap();
+                if said.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                    *said = Some(Instant::now());
+                    eprintln!(
+                        "sign-in: the directory can't be read now, using the providers and keys read {} ms ago: {e:#}",
+                        at.elapsed().as_millis()
+                    );
+                }
+                return Ok(d.clone());
+            }
+            _ => return Err(e),
+        },
+        Err(e) => return Err(e),
+    };
     let dir = &folded.dir;
     let keys = dir
         .orgs
@@ -4244,14 +4286,25 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     use futures::StreamExt;
     let store = &store;
     let read_at = &st.read_at;
-    let since = chrono::Utc::now().timestamp_millis() - warm_days() * 86_400_000;
+    // Only a scope that holds memory written lately: warming never makes tables, and an idle org's indexes would
+    // hold memory no one reads (its first read loads them). Which those are, from the ledger every server reads
+    // anyway, not a catalog call per org and team in the directory (a deploy restarting every server made those
+    // all at once).
+    let since = crate::now_micros() - warm_days() * 86_400_000_000;
+    let written = match store.committed_by("", since).await {
+        Ok((written, _)) => written,
+        Err(e) => {
+            eprintln!("warm-up: the ledger can't be read, other scopes are left to reads: {e:#}");
+            return;
+        }
+    };
+    scopes.retain(|s| written.contains(&s.namespace()));
+    // Kept warm for a while after (`keep_warm`), as if read `warm_grace` before `keep_warm_idle` runs out.
+    let kept_until = Instant::now()
+        .checked_sub(keep_warm_idle().saturating_sub(warm_grace()))
+        .unwrap_or_else(Instant::now);
     futures::stream::iter(scopes)
         .for_each_concurrent(4, |scope| async move {
-            // Only a scope that holds memory written lately: warming never makes tables, and an idle
-            // org's indexes would hold memory no one reads (its first read loads them).
-            if !written_since(store, &scope, since).await {
-                return;
-            }
             let t = Instant::now();
             match search::warm(store, &scope).await {
                 Ok(()) => {
@@ -4261,10 +4314,12 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
                         crate::metrics::process_memory()
                     );
                     warm_advice(store, &scope).await;
+                    // A request's read since keeps its own, later time.
                     read_at
                         .lock()
                         .unwrap()
-                        .insert(scope.clone(), Instant::now());
+                        .entry(scope.clone())
+                        .or_insert(kept_until);
                 }
                 Err(e) => eprintln!(
                     "warming {scope} failed (reads load it): {}",
@@ -4280,17 +4335,28 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
 /// refreshed behind a read, but past `AMPUP_MEMORY_HARD_STALENESS_MS` (60 s) a read waits for them: on a busy org that
 /// is a catalog walk and the unindexed files read from object storage, 30 s on one production deployment. A scope read now and then
 /// went past 60 s between reads, so its next reader paid for it; touched every 20 s it never does. The scopes
-/// touched are the served one, and those a request selected (or the start's warm-up loaded, so a new server, ready
-/// when it has warmed, is as warm for its first caller as the old one was for its last) within [`keep_warm_idle`],
-/// a few at a time. Each touch reloads every table of the scope from the catalog (they are past
-/// `AMPUP_MEMORY_MAX_STALENESS_MS` by then): touching every scope ever selected spent a catalog's read quota on
-/// orgs nobody read (staging, Nov 2026: 2,800 table loads a minute against a 3,000 limit, its test orgs among them).
+/// touched are the served one, and those a request selected within [`keep_warm_idle`] (or the start's warm-up loaded,
+/// within [`warm_grace`]: a new server, ready when it has warmed, is as warm for its first caller as the old one was
+/// for its last), a few at a time. A touch reloads from the catalog only the tables at least half way to the hard
+/// limit ([`Store::refreshing_after`]), not every table past `AMPUP_MEMORY_MAX_STALENESS_MS`: touching every scope
+/// ever selected, every table each time, spent a catalog's read quota on orgs nobody read (staging, Nov 2026: 2,800
+/// table loads a minute against a 3,000 limit, its test orgs among them).
 fn keep_warm_every() -> Option<Duration> {
     let secs = std::env::var("AMPUP_MEMORY_KEEP_WARM_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(20);
     (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+/// How long a scope the start's warm-up loaded is kept warm when no request reads it (`AMPUP_MEMORY_WARM_GRACE_SECS`,
+/// default 300): a deploy restarts every server at once, and each warmed every org written lately, most of which no
+/// one reads before the next deploy.
+fn warm_grace() -> Duration {
+    std::env::var("AMPUP_MEMORY_WARM_GRACE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(Duration::from_secs(300), Duration::from_secs)
 }
 
 /// How long after its last read a scope is still kept warm (`AMPUP_MEMORY_KEEP_WARM_IDLE_SECS`, default 1800).
@@ -4324,9 +4390,12 @@ async fn keep_warm(st: Arc<State>) {
         scopes.dedup();
         scopes.retain(cell::mine);
         scopes.truncate(MOST);
+        // A touch reloads only what is half way to the hard limit: what a read refreshed lately (a scope in use) is
+        // left as it is, and the rest is reloaded every other touch or so, never at each one.
+        let fresh_enough = store.hard_staleness() / 2;
         for scope in scopes {
             let t = Instant::now();
-            match search::warm(&store, &scope).await {
+            match Store::refreshing_after(fresh_enough, search::warm(&store, &scope)).await {
                 Ok(()) if t.elapsed() > Duration::from_secs(5) => {
                     eprintln!("keep-warm of {scope} took {} ms", t.elapsed().as_millis())
                 }
@@ -4358,29 +4427,13 @@ async fn warm_advice(store: &Store, scope: &Scope) {
     }
 }
 
-/// How recently a scope's episodes must have changed for the start to warm it: `AMPUP_MEMORY_WARM_DAYS`,
+/// How recently a scope must have had a commit on main for the start to warm it: `AMPUP_MEMORY_WARM_DAYS`,
 /// default 7. The served scope is warmed whatever its age.
 fn warm_days() -> i64 {
     std::env::var("AMPUP_MEMORY_WARM_DAYS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(7)
-}
-
-/// Whether `scope`'s episodes table exists and was last committed at or after `since` (ms): read from the
-/// table's metadata, not its rows.
-async fn written_since(store: &Store, scope: &Scope, since: i64) -> bool {
-    let ident = iceberg::TableIdent::new(
-        iceberg::NamespaceIdent::new(scope.namespace()),
-        crate::EPISODES.into(),
-    );
-    if !store.has_table(&ident).await.unwrap_or(false) {
-        return false;
-    }
-    match store.catalog().load_table(&ident).await {
-        Ok(t) => t.metadata().last_updated_ms() >= since,
-        Err(_) => false,
-    }
 }
 
 /// The scopes a background loop (extraction, compiling) goes over each round. Not only those requests
@@ -5005,8 +5058,16 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
         .with_chunking(previous.chunking().0, previous.chunking().1),
     );
     *state.store.write().unwrap() = store.clone();
-    let rewarm = store.clone();
-    tokio::spawn(async move { rewarm.rewarm().await });
+    // Reloading every cached table only matters when a cached copy can outlive a refresh: with the hard staleness
+    // limit shorter than the refresh, a read past it reloads through this catalog anyway, and a reload of every
+    // table of every org at each refresh spent read quota on tables no one asked for again.
+    if store.hard_staleness() >= catalog_refresh() {
+        let rewarm = store.clone();
+        tokio::spawn(crate::loads::by(
+            "rewarm",
+            async move { rewarm.rewarm().await },
+        ));
+    }
     // A worker's walk over the directory, kept across rounds (it remembers the scopes whose tables it has
     // completed).
     static WALK: std::sync::LazyLock<tokio::sync::Mutex<ScopeWalk>> =
@@ -5024,7 +5085,7 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
         let store = state.writing_store();
         let lease = state.writer.clone();
         let st = state.clone();
-        state.background(async move {
+        state.background("index", async move {
             // Requests select the scopes a serving server indexes; a worker is sent none, so it indexes every
             // scope in the directory that holds memory.
             if st.role == Role::Worker {
@@ -6966,15 +7027,18 @@ async fn handle(
                     .unwrap_or(false);
                 let writing = match crate::extract::Extractor::advice_from_env() {
                     Ok(Some(cx)) if !kept.sources.is_empty() && (kept.rewrite || !has) => {
-                        state.background(crate::repo_advice::write_notes(
-                            store.clone(),
-                            scope.clone(),
-                            who.clone(),
-                            acl,
-                            kept.repo.clone(),
-                            kept.sources.clone(),
-                            cx,
-                        ));
+                        state.background(
+                            "repo_advice",
+                            crate::repo_advice::write_notes(
+                                store.clone(),
+                                scope.clone(),
+                                who.clone(),
+                                acl,
+                                kept.repo.clone(),
+                                kept.sources.clone(),
+                                cx,
+                            ),
+                        );
                         true
                     }
                     _ => false,
@@ -9385,7 +9449,7 @@ async fn directory_change(
         };
         let s = scope.clone();
         let store = state.writing_store();
-        state.background(async move {
+        state.background("advice_learn", async move {
             let _claim = claim;
             let pass = crate::advice::Pass {
                 resort,
@@ -9589,14 +9653,14 @@ async fn directory_change(
             && !events.is_empty()
         {
             let (st, org, user) = (Arc::clone(state), org.clone(), who.user().to_string());
-            state.background(join::notify(st, org, user));
+            state.background("notify", join::notify(st, org, user));
         }
         // An unverified sign-in let in: the person is told they can sign in now.
         if let Change::ApproveSignIn { org, user, .. } = &change
             && !events.is_empty()
         {
             let (st, org, user) = (Arc::clone(state), org.clone(), user.clone());
-            state.background(signin::approved(st, org, user));
+            state.background("notify", signin::approved(st, org, user));
         }
         if matches!(
             change,

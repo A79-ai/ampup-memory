@@ -120,24 +120,92 @@ struct Decision {
     review: Option<Value>,
 }
 
-/// Every decision of `scope`, newest first, read for `reader`: dream records of an ending, a link or a name (the
-/// newest version of each), and the notes the server shared with the team ([`crate::keep::share`]).
-/// `fresh`: read the episodes and facts again first, so a review acts on (and answers with) what is there now. A
-/// list reads what the server has cached: dropping the scope's caches on every list made every other read in the
-/// scope load its tables again.
-async fn decisions(
-    store: &Store,
-    scope: &Scope,
-    reader: &Principal,
-    fresh: bool,
-) -> Result<Vec<Decision>> {
-    let ns = scope.namespace();
-    if fresh {
-        store.invalidate(&ns, EPISODES);
-        store.invalidate(&ns, FACTS);
+/// Bodies of the dream's records and of the reviews of them, per scope, by episode id. An episode's id is its body's
+/// hash, so a body read once is the same ever after: a list reads from storage only the records new since the last.
+/// Only these, the engine's own JSON naming facts by id: a team share's body (a person's words) is read for the
+/// page that shows it, each time.
+static BODIES: LazyLock<Mutex<HashMap<String, Bodies>>> = LazyLock::new(Default::default);
+
+/// Episode bodies by id.
+type Bodies = HashMap<String, Arc<Vec<u8>>>;
+
+/// The bodies of `want` (records and reviews, see [`BODIES`]): held ones as held, the rest read now. Only `want`
+/// stays held, so what a list no longer shows is dropped.
+async fn record_bodies(store: &Store, scope: &Scope, want: &[String]) -> Result<Bodies> {
+    let key = scope.namespace();
+    let missing: Vec<String> = {
+        let all = BODIES.lock().unwrap();
+        let held = all.get(&key);
+        want.iter()
+            .filter(|id| held.is_none_or(|h| !h.contains_key(*id)))
+            .cloned()
+            .collect()
+    };
+    let mut read = HashMap::new();
+    for chunk in missing.chunks(256) {
+        read.extend(store.episode_bodies(scope, chunk.to_vec()).await?);
     }
-    let eps = store.current_episodes(scope).await?;
-    let vis = store.visibility(scope, MAIN).await?;
+    let wanted: HashSet<&str> = want.iter().map(String::as_str).collect();
+    let mut all = BODIES.lock().unwrap();
+    let held = all.entry(key).or_default();
+    held.extend(read.into_iter().map(|(id, b)| (id, Arc::new(b))));
+    held.retain(|id, _| wanted.contains(id.as_str()));
+    Ok(held.iter().map(|(id, b)| (id.clone(), b.clone())).collect())
+}
+
+/// Of a facts batch, the rows a list needs: facts named by id (`ids`), or citing one of `records` (a name a dream
+/// gave cites its record). Read from the columns as stored, so only those rows are decoded; None: no row.
+fn rows_wanted(
+    b: &arrow_array::RecordBatch,
+    ids: &HashSet<String>,
+    records: &HashSet<&str>,
+) -> Option<arrow_array::BooleanArray> {
+    use arrow_array::{Array, cast::AsArray};
+    let col = |n: &str| b.column_by_name(n).and_then(|c| c.as_string_opt::<i32>());
+    let (Some(fid), Some(src)) = (col("fact_id"), col("source_episodes")) else {
+        // Stored some other way: every row is decoded, as before.
+        return Some(arrow_array::BooleanArray::from(vec![true; b.num_rows()]));
+    };
+    let mask: arrow_array::BooleanArray = (0..b.num_rows())
+        .map(|i| {
+            Some(
+                (fid.is_valid(i) && ids.contains(fid.value(i)))
+                    || (src.is_valid(i) && src.value(i).split(',').any(|e| records.contains(e))),
+            )
+        })
+        .collect();
+    (mask.true_count() > 0).then_some(mask)
+}
+
+/// What one read of the decisions found, with the state it read them in.
+struct Read {
+    decisions: Vec<Decision>,
+    vis: Arc<crate::Vis>,
+    eps: HashMap<String, Episode>,
+}
+
+/// Every decision of `scope`, newest first, read for `reader`: dream records of an ending, a link or a name (the
+/// newest version of each), and the notes the server shared with the team ([`crate::keep::share`]). `fresh`: read
+/// from the tables as they are now, for an undo, apply or dismiss, which acts on what it finds. Otherwise, for the
+/// page's list, main's last visibility state while the next is built ([`Store::lagging_visibility`]: never one
+/// holding what was taken away since) and the tables as this server holds them: the list never waits for another
+/// server's write, nor makes every reader here read the tables again. A share's words aren't read here
+/// ([`share_texts`]).
+async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool) -> Result<Read> {
+    let ns = scope.namespace();
+    let (vis, eps) = match fresh {
+        true => {
+            store.invalidate(&ns, EPISODES);
+            store.invalidate(&ns, FACTS);
+            let eps = store.current_episodes(scope).await?;
+            (store.visibility(scope, MAIN).await?, eps)
+        }
+        false => {
+            let vis = store.lagging_visibility(scope, MAIN).await?;
+            let eps = store.current_episodes_seen(scope, &vis).await?;
+            (vis, eps)
+        }
+    };
     let shared_source = format!("{}:{}", crate::REMEMBER_SOURCE, crate::origin::SHARED);
     let decided = |e: &Episode| {
         e.document.as_deref().is_some_and(|d| {
@@ -166,12 +234,13 @@ async fn decisions(
             }
         }
     }
-    let mut want: Vec<String> = records.iter().map(|e| e.episode_id.clone()).collect();
+    let mut want: Vec<String> = records
+        .iter()
+        .filter(|e| e.source != shared_source)
+        .map(|e| e.episode_id.clone())
+        .collect();
     want.extend(reviews.values().map(|(_, id)| id.clone()));
-    let mut bodies: HashMap<String, Vec<u8>> = HashMap::new();
-    for chunk in want.chunks(256) {
-        bodies.extend(store.episode_bodies(scope, chunk.to_vec()).await?);
-    }
+    let bodies = record_bodies(store, scope, &want).await?;
     let json_of = |id: &str| -> Value {
         bodies
             .get(id)
@@ -192,7 +261,11 @@ async fn decisions(
     let mut facts: HashMap<String, (String, Fact)> = HashMap::new();
     let mut named: HashMap<String, (String, Fact)> = HashMap::new();
     for b in store.rows(&ns, FACTS).await?.rows.iter() {
-        for (c, f) in crate::decode_facts(b, "source_episodes") {
+        let Some(mask) = rows_wanted(b, &wanted, &ids) else {
+            continue;
+        };
+        let b = arrow_select::filter::filter_record_batch(b, &mask)?;
+        for (c, f) in crate::decode_facts(&b, "source_episodes") {
             if !vis.committed.contains(&c) {
                 continue;
             }
@@ -277,16 +350,6 @@ async fn decisions(
         } else {
             "applied"
         };
-        let text = (kind == "share" && !gone)
-            .then(|| {
-                bodies.get(&e.episode_id).map(|b| {
-                    String::from_utf8_lossy(b)
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-            })
-            .flatten();
         let alias = fs.iter().find(|(r, _, _)| *r == "alias" || *r == "name");
         out.push(Decision {
             id: e.episode_id.clone(),
@@ -308,12 +371,44 @@ async fn decisions(
             by: e.source.clone(),
             facts: fs,
             readable: all_read,
-            text,
+            text: None,
             review,
         });
     }
     out.sort_by_key(|d| std::cmp::Reverse(d.at));
-    Ok(out)
+    Ok(Read {
+        decisions: out,
+        vis,
+        eps,
+    })
+}
+
+/// The words of each team share in `page` that is still shared, read from storage for the page that shows them.
+async fn share_texts(
+    store: &Store,
+    scope: &Scope,
+    page: &[&Decision],
+) -> Result<HashMap<String, String>> {
+    let ids: Vec<String> = page
+        .iter()
+        .filter(|d| d.kind == "share" && d.status == "applied")
+        .map(|d| d.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    Ok(store
+        .episode_bodies(scope, ids)
+        .await?
+        .into_iter()
+        .map(|(id, b)| {
+            let text = String::from_utf8_lossy(&b)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            (id, text)
+        })
+        .collect())
 }
 
 fn clip(s: &str) -> String {
@@ -443,11 +538,8 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         ),
     };
     let limit = req["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
-    let all: Vec<Decision> = decisions(store, scope, reader, false)
-        .await?
-        .into_iter()
-        .filter(|d| d.readable)
-        .collect();
+    let read = decisions(store, scope, reader, false).await?;
+    let mut all: Vec<Decision> = read.decisions.into_iter().filter(|d| d.readable).collect();
     // The newest pass that decided something, for the banner: the decisions that name it. Records from before
     // passes were named name none: theirs are those decided within an hour of the newest of them (the gate keeps
     // passes a day apart), a pass being minutes.
@@ -484,7 +576,10 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     // When a pass last ran at all, a change or not, and which: its last commit in the ledger, or this process's last
     // pass where that is newer (one that weighed nothing commits nothing; what it did is `dreaming.last`).
     let here = dream::last_pass(scope);
-    let ran = match (dream::last_run(store, scope).await?, &here) {
+    let ran = match (
+        dream::last_run(store, scope, &read.vis, &read.eps).await?,
+        &here,
+    ) {
         (Some((at, _)), Some((t, _))) if *t > at => Some(json!({"at": t, "pass": null})),
         (Some((at, pass)), _) => Some(json!({"at": at, "pass": pass})),
         (None, Some((t, _))) => Some(json!({"at": t, "pass": null})),
@@ -516,6 +611,14 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     };
     let page = &shown[start.min(shown.len())..(start + limit).min(shown.len())];
     let next = (start + limit < shown.len()).then(|| page.last().map(|d| d.id.clone()));
+    let total = shown.len();
+    let on_page: HashSet<String> = page.iter().map(|d| d.id.clone()).collect();
+    let mut texts = share_texts(store, scope, page).await?;
+    for d in all.iter_mut().filter(|d| on_page.contains(&d.id)) {
+        d.text = texts.remove(&d.id);
+    }
+    let page: Vec<&Decision> = all.iter().filter(|d| on_page.contains(&d.id)).collect();
+    // Through the last visibility state, as the decisions were read: a reason goes with what it cites.
     let reasons: HashMap<String, String> = crate::qa_log::list(store, scope, None)
         .await?
         .into_iter()
@@ -531,7 +634,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     Ok(json!({
         "decisions": page.iter().map(|d| view(d, reasons.get(&d.id))).collect::<Vec<_>>(),
         "next_page": next.flatten(),
-        "total": shown.len(),
+        "total": total,
         "counts": counts,
         "last_pass": in_last,
         "last_run": ran,
@@ -559,7 +662,7 @@ async fn review(
     if id.is_empty() {
         return Err(Invalid("id names the decision".into()).into());
     }
-    let all = decisions(store, scope, reader, true).await?;
+    let all = decisions(store, scope, reader, true).await?.decisions;
     let Some(d) = all.iter().find(|d| d.id == id && d.readable) else {
         return Err(Refused(format!(
             "no decision {id:?} in {scope} whose facts you may read"
@@ -632,7 +735,7 @@ async fn review(
         },
         d.kind
     );
-    let after = decisions(store, scope, reader, true).await?;
+    let after = decisions(store, scope, reader, true).await?.decisions;
     let reasons: HashMap<String, String> = crate::qa_log::list(store, scope, None)
         .await?
         .into_iter()
@@ -667,7 +770,7 @@ async fn now(state: &Arc<State>, store: &Store, scope: &Scope, who: &Principal) 
     FAILED.lock().unwrap().remove(&key);
     eprintln!("dream now: {} started a pass over {scope}", who.user());
     let (store, scope) = (store.clone(), scope.clone());
-    state.background(async move {
+    state.background("dream", async move {
         let pass = dream::pass(&store, &scope, &ex, &budget, false);
         match crate::log_org::with(scope.org_name(), pass).await {
             Ok(r) => eprintln!("dream now over {scope}: {}", r.counts()),

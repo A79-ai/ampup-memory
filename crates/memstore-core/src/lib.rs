@@ -23,6 +23,7 @@ pub mod corroboration;
 pub mod episode_types;
 pub mod freshness;
 pub mod governance;
+pub mod loads;
 pub mod log_org;
 pub mod metrics;
 pub mod offboard;
@@ -2596,6 +2597,11 @@ impl Drop for LeaderGuard {
     }
 }
 
+tokio::task_local! {
+    /// [`Store::refreshing_after`].
+    static REFRESH_AFTER: Duration;
+}
+
 #[derive(Clone)]
 pub struct Store {
     /// The catalog, in a slot every store sharing this one's caches also holds: a refreshed catalog (fresh
@@ -2712,8 +2718,8 @@ impl Store {
     /// block on the catalog rather than serve rows older than `AMPUP_MEMORY_HARD_STALENESS_MS`
     /// (default 60000); this store's own writes are always visible to its next read.
     pub fn new(catalog: Arc<dyn Catalog>) -> Self {
-        // Only this cell's memory, whatever the call path (`cell`).
-        let catalog = cell::CellCatalog::wrap(catalog);
+        // Only this cell's memory, whatever the call path (`cell`), each table load counted (`loads`).
+        let catalog = loads::Counted::wrap(cell::CellCatalog::wrap(catalog));
         Store {
             catalog: Arc::new(std::sync::RwLock::new(catalog)),
             cache: Arc::default(),
@@ -3024,7 +3030,7 @@ impl Store {
         if at.elapsed() >= self.hard_staleness {
             return None;
         }
-        if at.elapsed() >= self.max_staleness
+        if at.elapsed() >= self.refresh_after()
             && self
                 .cache
                 .refreshing
@@ -3034,7 +3040,7 @@ impl Store {
         {
             let (catalog, cache) = (self.catalog(), self.cache.clone());
             let (ns, name) = (ns.to_string(), name.to_string());
-            tokio::spawn(async move {
+            tokio::spawn(loads::later(async move {
                 // One load of a table at a time: a reader that finds the cache past the hard limit meanwhile
                 // waits for this one rather than reading the whole table again beside it.
                 let loading = cache.loading(&format!("{ns}.{name}"));
@@ -3052,13 +3058,29 @@ impl Store {
                     .lock()
                     .unwrap()
                     .remove(&format!("{ns}.{name}"));
-            });
+            }));
         }
         Some(p.snap)
     }
 
     pub fn max_staleness(&self) -> Duration {
         self.max_staleness
+    }
+
+    /// How old a cached table, plan or missing side table may get before a read here refreshes it: the
+    /// staleness window, or longer inside [`Store::refreshing_after`].
+    fn refresh_after(&self) -> Duration {
+        REFRESH_AFTER
+            .try_with(|a| (*a).max(self.max_staleness))
+            .unwrap_or(self.max_staleness)
+    }
+
+    /// `fut`, its reads refreshing what they find cached only once it is `age` old, not at the staleness window:
+    /// for a server's loop that only keeps a scope's tables from passing the hard limit (`keep_warm`), so it reloads
+    /// each from the catalog every `age` rather than at every touch. A read past the hard limit still waits for a
+    /// fresh copy.
+    pub async fn refreshing_after<F: std::future::Future>(age: Duration, fut: F) -> F::Output {
+        REFRESH_AFTER.scope(age, fut).await
     }
 
     /// How old a cached read may get before a reader waits for a fresh one (`AMPUP_MEMORY_HARD_STALENESS_MS`).
@@ -5303,6 +5325,21 @@ impl Store {
         Ok(out)
     }
 
+    /// [`Store::ledger_rows`] from the ledger as this store holds it (refreshed behind the read, not read again
+    /// first): for a page that shows when something last ran.
+    pub async fn ledger_rows_held(
+        &self,
+        scope: &Scope,
+    ) -> Result<Vec<(String, String, Vec<String>, i64)>> {
+        Ok(self
+            .ledger(scope)
+            .await?
+            .rows
+            .into_iter()
+            .map(|r| (r.commit_id, r.branch, r.parents, r.recorded_at))
+            .collect())
+    }
+
     /// The scope's ledger rows, read fresh: (commit id, branch, parents, recorded_at).
     pub async fn ledger_rows(
         &self,
@@ -5520,9 +5557,37 @@ impl Store {
     /// The directory, folded: at most `AMPUP_MEMORY_MAX_STALENESS_MS` behind other servers, and never behind
     /// this server's own changes. A server folds the log once: after that it reads, and folds, only
     /// the changes after the last it folded (on its first load, those after the newest snapshot).
+    ///
+    /// When the catalog can't be read for a moment (a rate limit, a blip), the fold this server last loaded is
+    /// served while it is younger than the hard staleness limit (`AMPUP_MEMORY_HARD_STALENESS_MS`, the bound every
+    /// cached read keeps), so a throttled catalog doesn't sign everyone out: a sign-in is then decided on a
+    /// directory at most that old, as a read is on tables at most that old. Past it, or on any other error, the
+    /// error.
     pub async fn directory(&self) -> Result<Arc<directory::Folded>> {
-        self.directory_loaded_after(Instant::now().checked_sub(self.max_staleness))
+        let e = match self
+            .directory_loaded_after(Instant::now().checked_sub(self.max_staleness))
             .await
+        {
+            Ok(f) => return Ok(f),
+            Err(e) if retry::is_transient(&e) => e,
+            Err(e) => return Err(e),
+        };
+        let held = self.dir.folded.lock().await.clone();
+        match held {
+            Some((at, _, f)) if at.elapsed() < self.hard_staleness => {
+                static SAID: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+                let mut said = SAID.lock().unwrap();
+                if said.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                    *said = Some(Instant::now());
+                    eprintln!(
+                        "memstore: the directory can't be read now, serving the one loaded {} ms ago: {e:#}",
+                        at.elapsed().as_millis()
+                    );
+                }
+                Ok(f)
+            }
+            _ => Err(e),
+        }
     }
 
     /// The directory as this server last folded it, however long ago, without reading the catalog: None before its
@@ -6299,7 +6364,7 @@ impl Store {
         }
         let (store, scope, branch) = (self.clone(), scope.clone(), branch.to_string());
         let build: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(
-            async move {
+            loads::later(async move {
                 tokio::time::sleep_until(due.into()).await;
                 let started = Instant::now();
                 let built = VIS_BACKGROUND
@@ -6323,7 +6388,7 @@ impl Store {
                         eprintln!("visibility of {} not built in the background: {e:#}", key.0)
                     }
                 }
-            },
+            }),
         );
         tokio::spawn(build);
     }
@@ -6888,7 +6953,7 @@ impl Store {
         let known = self.cache.entries.lock().unwrap().contains_key(&key);
         if !known {
             let checked = self.no_side_table.lock().unwrap().get(&key).copied();
-            if checked.is_some_and(|at| at.elapsed() < self.max_staleness) {
+            if checked.is_some_and(|at| at.elapsed() < self.refresh_after()) {
                 return Ok(NONE.clone());
             }
             if !self.has_table(&ident).await? {
@@ -6912,7 +6977,7 @@ impl Store {
         let planned = self.plans.lock().unwrap().get(&ns).cloned();
         Ok(match planned {
             Some((at, table, tasks)) if at.elapsed() < self.hard_staleness => {
-                if at.elapsed() >= self.max_staleness
+                if at.elapsed() >= self.refresh_after()
                     && self
                         .cache
                         .refreshing
@@ -6927,7 +6992,7 @@ impl Store {
                         self.cache.clone(),
                     );
                     let ns = ns.clone();
-                    tokio::spawn(async move {
+                    tokio::spawn(loads::later(async move {
                         let started = generations.lock().unwrap().get(&ns).copied();
                         match load_plan(&*catalog, &ns).await {
                             Ok((t, tasks))
@@ -6951,7 +7016,7 @@ impl Store {
                             .lock()
                             .unwrap()
                             .remove(&format!("plan:{ns}"));
-                    });
+                    }));
                 }
                 (table, tasks)
             }
@@ -7378,8 +7443,19 @@ impl Store {
     /// episode that needs it. An older row that matches a target must not stand in for a newer one
     /// that doesn't, so targets are matched against these.
     pub async fn current_episodes(&self, scope: &Scope) -> Result<HashMap<String, Episode>> {
-        let ns = scope.namespace();
         let vis = self.fresh_visibility(scope, MAIN).await?;
+        self.current_episodes_seen(scope, &vis).await
+    }
+
+    /// [`Store::current_episodes`] as `vis` sees them, from the episodes table as this store holds it (refreshed
+    /// behind the read like any other, not read again first): for a page that lists them, with
+    /// [`Store::lagging_visibility`]. Never for a change matched against them.
+    pub async fn current_episodes_seen(
+        &self,
+        scope: &Scope,
+        vis: &Vis,
+    ) -> Result<HashMap<String, Episode>> {
+        let ns = scope.namespace();
         let mut newest: HashMap<String, (i64, Episode)> = HashMap::new();
         for b in self.rows(&ns, EPISODES).await?.rows.iter() {
             let (commit, id, source, have) = (

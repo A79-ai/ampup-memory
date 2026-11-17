@@ -326,7 +326,22 @@ async fn list(
             as usize,
     };
     let after = req["after"].as_str().filter(|a| !a.is_empty());
-    let session = store.pin(scope, MAIN).await?;
+    // Shown and filtered by, not acted on: as this server holds them.
+    let owners: HashMap<String, String> = store
+        .entity_owners_held(scope)
+        .await?
+        .into_iter()
+        .map(|o| (o.entity, o.user))
+        .collect();
+    let me = auth::norm_id(who.user());
+    let mine = req["mine"] == true;
+    // Only the conflicts on what the caller owns, and they own nothing: none, without reading a fact.
+    if mine && !owners.values().any(|u| *u == me) {
+        return Ok(json!({"conflicts": [], "total": 0, "next": null}));
+    }
+    // Main's last visibility state while the next is built: a list never waits for a build of what another
+    // conversation just wrote, and never holds what was taken away (a resolution's ending of a fact included).
+    let session = store.pin_lagging(scope, MAIN).await?;
     let vis = session.vis();
     let schema = session.schema();
     // Only the facts recorded in conflict, not every fact of the scope.
@@ -344,15 +359,7 @@ async fn list(
         .filter(|f| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f))
         .map(|f| (f.fact_id.as_str(), f))
         .collect();
-    let owners: HashMap<String, String> = store
-        .entity_owners(scope)
-        .await?
-        .into_iter()
-        .map(|o| (o.entity, o.user))
-        .collect();
-    let me = auth::norm_id(who.user());
     let entity = req["entity"].as_str().filter(|e| !e.is_empty());
-    let mine = req["mine"] == true;
     let mut pairs: Vec<(String, &Fact, &Fact)> = vec![];
     for a in open.values() {
         if entity.is_some_and(|e| e != a.entity) {

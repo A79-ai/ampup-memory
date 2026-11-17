@@ -45,7 +45,7 @@ pub(super) async fn handle(
                 .await?;
             Ok(json!({}))
         }
-        "entity_owners" => serde_json::to_value(store.entity_owners(&scope).await?),
+        "entity_owners" => serde_json::to_value(store.entity_owners_held(&scope).await?),
         "list_proposals" => {
             let limit = req["limit"].as_u64().unwrap_or(200).clamp(1, 500) as usize;
             serde_json::to_value(json!({"proposals": store

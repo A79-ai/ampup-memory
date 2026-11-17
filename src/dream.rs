@@ -662,8 +662,14 @@ pub fn last_pass(scope: &Scope) -> Option<(i64, Value)> {
 /// the pass it was (its start, as its records name it; none for one from before weighed records named theirs). A pass
 /// that weighs anything commits what it weighed, a change or not, so the newest record of what was weighed is the
 /// last pass's. Releases and reviews are not passes, nor the notes' dream. None when no pass has committed here.
-pub async fn last_run(store: &Store, scope: &Scope) -> Result<Option<(i64, Option<i64>)>> {
-    let vis = store.visibility(scope, MAIN).await?;
+/// Read as `vis` sees the scope, with `eps` its current episodes as `vis` sees them, from the ledger as this server
+/// holds it: for Review's banner, which needn't wait for a fresh read of either.
+pub async fn last_run(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    eps: &HashMap<String, crate::Episode>,
+) -> Result<Option<(i64, Option<i64>)>> {
     let passes: HashSet<&str> = vis
         .actors
         .iter()
@@ -674,7 +680,7 @@ pub async fn last_run(store: &Store, scope: &Scope) -> Result<Option<(i64, Optio
         return Ok(None);
     }
     let Some(at) = store
-        .ledger_rows(scope)
+        .ledger_rows_held(scope)
         .await?
         .into_iter()
         .filter(|(c, _, _, _)| passes.contains(c.as_str()))
@@ -683,10 +689,8 @@ pub async fn last_run(store: &Store, scope: &Scope) -> Result<Option<(i64, Optio
     else {
         return Ok(None);
     };
-    let newest = store
-        .current_episodes(scope)
-        .await?
-        .into_values()
+    let newest = eps
+        .values()
         .filter(|e| pass_actor(&e.source))
         .filter(|e| {
             e.document
