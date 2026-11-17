@@ -3558,15 +3558,35 @@ impl Store {
         // Not cached, or cached under another schema (the write evolved it): moving would read every file of the
         // table here, in the writer's turn. The next read loads it, as before.
         let prev = self.cache.entries.lock().unwrap().get(&key).cloned();
+        // Nor a table a rewrite has marked (`refresh_once` refuses the ledger's then): the next read waits it out.
         if prev
             .as_ref()
             .is_none_or(|p| p.schema_id != after.metadata().current_schema_id())
+            || after
+                .metadata()
+                .properties()
+                .contains_key(offboard::REWRITE_PROP)
         {
             return;
         }
         if let Err(e) = install(&self.cache, key, prev, after, before + 1).await {
             eprintln!("memstore: caching the rows written to {ns}.{name} failed: {e:#}");
         }
+    }
+
+    /// [`append`] to `ns.name` by this store, the cached rows moved to what it committed ([`Store::wrote`]).
+    async fn append_own(
+        &self,
+        ns: &str,
+        name: &str,
+        table: &Table,
+        columns: Vec<(&str, ArrayRef)>,
+        on_conflict: OnConflict,
+    ) -> Result<()> {
+        let before = self.generation(ns, name);
+        let after = appended(&*self.catalog(), table, columns, on_conflict).await?;
+        self.wrote(ns, name, after, before).await;
+        Ok(())
     }
 
     /// A side table just created here: no longer taken for missing ([`Store::side_rows`]).
@@ -3653,8 +3673,9 @@ impl Store {
         let id = uuid::Uuid::new_v4().to_string();
         let table = self.write_target(&ns, SCHEMAS).await?;
         let s = |v: &str| -> ArrayRef { Arc::new(StringArray::from(vec![v])) };
-        append(
-            &*self.catalog(),
+        self.append_own(
+            &ns,
+            SCHEMAS,
             &table,
             vec![
                 ("commit_id", s(&id)),
@@ -3666,7 +3687,6 @@ impl Store {
             OnConflict::Recommit,
         )
         .await?;
-        self.invalidate(&ns, SCHEMAS);
         let branch_name = branch.to_string();
         self.append_ledger(&id, scope, branch, actor, &move |l: &Ledger| {
             Ok(l.heads(&branch_name))
@@ -3848,8 +3868,9 @@ impl Store {
         }
         let table = self.write_target(ns, CLOSURES).await?;
         let strs = |v: Vec<&str>| -> ArrayRef { Arc::new(StringArray::from(v)) };
-        append(
-            &*self.catalog(),
+        self.append_own(
+            ns,
+            CLOSURES,
             &table,
             vec![
                 ("commit_id", strs(rows.iter().map(|r| r.0).collect())),
@@ -3870,7 +3891,6 @@ impl Store {
             OnConflict::Recommit,
         )
         .await?;
-        self.invalidate(ns, CLOSURES);
         Ok(())
     }
 
@@ -4894,9 +4914,11 @@ impl Store {
                 ("recorded_at", ts(times)),
                 ("parents", s(parents)),
             ];
-            match append(&*self.catalog(), &snap.table, columns, OnConflict::Fail).await {
+            match self
+                .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
+                .await
+            {
                 Ok(()) => {
-                    self.invalidate(SYSTEM_NS, LEDGER);
                     note_ledger_wait(started);
                     return Ok(());
                 }
@@ -5398,8 +5420,8 @@ impl Store {
                     )),
                 ),
             ];
-            append(&*self.catalog(), &table, columns, OnConflict::Recommit).await?;
-            self.invalidate(ns, EPISODES);
+            self.append_own(ns, EPISODES, &table, columns, OnConflict::Recommit)
+                .await?;
         }
         Ok(())
     }
@@ -5441,8 +5463,8 @@ impl Store {
                 )),
             ),
         ];
-        append(&*self.catalog(), &table, columns, OnConflict::Recommit).await?;
-        self.invalidate(ns, EXTRACTIONS);
+        self.append_own(ns, EXTRACTIONS, &table, columns, OnConflict::Recommit)
+            .await?;
         Ok(())
     }
 
@@ -5491,8 +5513,8 @@ impl Store {
                 ("time_basis", opt(|f| f.time_basis.clone())),
                 ("tags", opt(|f| tags_column(&f.tags))),
             ];
-            append(&*self.catalog(), &table, columns, OnConflict::Recommit).await?;
-            self.invalidate(ns, FACTS);
+            self.append_own(ns, FACTS, &table, columns, OnConflict::Recommit)
+                .await?;
         }
         Ok(())
     }
@@ -5553,9 +5575,11 @@ impl Store {
                 ("recorded_at", ts([Some(recorded)])),
                 ("parents", s(&parents.join(","))),
             ];
-            match append(&*self.catalog(), &snap.table, columns, OnConflict::Fail).await {
+            match self
+                .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
+                .await
+            {
                 Ok(()) => {
-                    self.invalidate(SYSTEM_NS, LEDGER);
                     note_ledger_wait(started);
                     return Ok(());
                 }
@@ -8317,8 +8341,9 @@ impl Store {
             ))
         };
         let mark = superseded.then_some(true);
-        append(
-            &*self.catalog(),
+        self.append_own(
+            &ns,
+            RETRACTIONS,
             &table,
             vec![
                 (
@@ -8339,7 +8364,6 @@ impl Store {
             OnConflict::Recommit,
         )
         .await?;
-        self.invalidate(&ns, RETRACTIONS);
         self.append_ledger(&commit_id, scope, MAIN, actor, &|l: &Ledger| {
             Ok(l.heads(MAIN))
         })
@@ -8414,8 +8438,9 @@ impl Store {
         }
         let n = rows.len();
         let col = |vals: Vec<Option<&str>>| -> ArrayRef { Arc::new(StringArray::from(vals)) };
-        append(
-            &*self.catalog(),
+        self.append_own(
+            &ns,
+            RETRACTIONS,
             &table,
             vec![
                 (
@@ -8434,7 +8459,6 @@ impl Store {
             OnConflict::Recommit,
         )
         .await?;
-        self.invalidate(&ns, RETRACTIONS);
         self.append_ledger(&commit_id, scope, MAIN, actor, &|l: &Ledger| {
             Ok(l.heads(MAIN))
         })
@@ -8673,8 +8697,8 @@ impl Store {
                     ts(std::iter::repeat_n(Some(now_micros()), chunk.len())),
                 ),
             ];
-            append(&*self.catalog(), &table, columns, OnConflict::Recommit).await?;
-            self.invalidate(&ns, QUOTES);
+            self.append_own(&ns, QUOTES, &table, columns, OnConflict::Recommit)
+                .await?;
             self.append_ledger(&id, scope, MAIN, actor, &|l: &Ledger| Ok(l.heads(MAIN)))
                 .await?;
         }

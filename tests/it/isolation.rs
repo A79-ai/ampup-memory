@@ -627,9 +627,24 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     assert!(!tool_text(&raw).1, "{raw}");
     // Session rows are held and committed in batches: what the log holds once they are.
     memstore::sessions::flush().await.unwrap();
-    let logged = memstore::qa_log::list(&store, &Scope::org("acme").unwrap(), None)
-        .await
-        .unwrap();
+    // The server committed them; this test's own store reads them once its cached tables catch up with the
+    // server's commit (as any other reader's would), not necessarily at once.
+    let start = Instant::now();
+    let logged = loop {
+        let logged = memstore::qa_log::list(&store, &Scope::org("acme").unwrap(), None)
+            .await
+            .unwrap();
+        let both = logged
+            .iter()
+            .any(|l| l.answer_id == sid && !l.episodes.is_empty())
+            && logged
+                .iter()
+                .any(|l| l.answer_id.starts_with(&format!("{named}.")));
+        if both || start.elapsed() > Duration::from_secs(30) {
+            break logged;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
     let hers: Vec<_> = logged
         .iter()
         .filter(|l| l.answer_id.starts_with(&format!("{named}.")) && l.asker == "carol@acme.com")
