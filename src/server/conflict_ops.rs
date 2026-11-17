@@ -291,6 +291,8 @@ async fn check(store: &Store, who: &Principal, scope: &Scope) -> Result<Value> {
         store
             .commit_derived(scope, who.user(), &records, &[], &[], &[])
             .await?;
+        // The admin who asked reads the thing next: its facts show in dispute on that read, not on the next build.
+        store.content_written(scope);
     }
     let recorded = pairs.len();
     // The first page of what it recorded: `list_conflicts` pages through them all.

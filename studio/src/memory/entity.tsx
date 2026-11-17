@@ -199,7 +199,8 @@ export function EntityFacts({
   me?: string;
   admin: boolean;
   onFocus: (f: Focus) => void;
-  onChanged: () => void;
+  /** Read the page again; `disputed`: two facts a correction put in dispute, read again until they show it. */
+  onChanged: (disputed?: [string, string]) => void;
 }) {
   const eps = page.episodes ?? {};
   // A value naming an entity the reader may read opens it.
@@ -236,10 +237,11 @@ export function EntityFacts({
                     f={f}
                     open={factAudience(f, eps, me, sel.team)?.open ?? true}
                     sel={sel}
-                    onDone={() => {
+                    onDone={(disputed) => {
                       setFixing(null);
-                      onChanged();
+                      onChanged(disputed);
                     }}
+                    onAdded={() => onChanged()}
                     onCancel={() => setFixing(null)}
                   />
                 )}
@@ -307,13 +309,17 @@ function Correct({
   open,
   sel,
   onDone,
+  onAdded,
   onCancel,
 }: {
   f: EntityFact;
   /** Everyone may read the fact: a correction is read by everyone, so say so when it isn't. */
   open: boolean;
   sel: Selection;
-  onDone: () => void;
+  /** The correction is on main and in dispute with `f` (the two facts), or may be once a failed check lands. */
+  onDone: (disputed: [string, string]) => void;
+  /** On main beside `f`: the attribute holds more than one value. The form stays to say so. */
+  onAdded: () => void;
   onCancel: () => void;
 }) {
   const [value, setValue] = useState(f.value);
@@ -342,17 +348,26 @@ function Correct({
               setBusy(false);
               return;
             }
+            const pair: [string, string] = [f.fact_id, r.fact_id];
             const check = await review.checkConflicts(sel).catch(() => null);
-            const disputed = check?.conflicts.some(
-              (c) => c.facts.includes(r.fact_id) && c.facts.includes(f.fact_id),
-            );
+            // The check answers the first page of all it recorded across the memory: where many await it, this pair
+            // can be past that page, so the thing's own conflicts say. A check that failed may still land.
+            const disputed =
+              !check ||
+              check.conflicts.some((c) => pair.every((id) => c.facts.includes(id))) ||
+              (await review.conflicts(sel, { entity: f.entity, limit: 200 }).then(
+                (p) => p.conflicts.some((c) => pair.every((id) => c.facts.some((x) => x.fact_id === id))),
+                () => true,
+              ));
             setBusy(false);
-            if (disputed) onDone();
-            else
+            if (disputed) onDone(pair);
+            else {
               setSaid({
                 ok: true,
                 text: "Added. This attribute holds more than one value, so both stay true.",
               });
+              onAdded();
+            }
           })
           .catch((e: unknown) => {
             setSaid({ ok: false, text: errorText(e) });

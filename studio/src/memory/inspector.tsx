@@ -33,13 +33,14 @@ type State<T> =
   | { status: "error"; message: string; code?: number }
   | { status: "ok"; data: T };
 
-/** Loads once per mount (each pane is keyed by what it shows), and again on `retry`. What the same read
- * last answered on this page (`kept`) shows meanwhile, in place of a skeleton. */
+/** Loads once per mount (each pane is keyed by what it shows), and again on `retry`, or on `reload` keeping what
+ * shows until the new answer comes. What the same read last answered on this page (`kept`) shows meanwhile, in
+ * place of a skeleton. */
 function useLoad<T>(
   load: () => Promise<T>,
   deps: unknown[],
   kept?: () => T | undefined,
-): [State<T>, () => void] {
+): [State<T>, () => void, () => void] {
   const [s, setS] = useState<State<T>>(() => {
     const data = kept?.();
     return data === undefined ? { status: "loading" } : { status: "ok", data };
@@ -68,7 +69,8 @@ function useLoad<T>(
     setS({ status: "loading" });
     setN((x) => x + 1);
   };
-  return [s, retry];
+  const reload = () => setN((x) => x + 1);
+  return [s, retry, reload];
 }
 
 function Loading<T>({
@@ -567,7 +569,7 @@ function EntityPane({
   admin?: boolean;
   me?: string;
 }) {
-  const [s, retry] = useLoad(
+  const [s, retry, reload] = useLoad(
     () => entityPage(path, sel),
     [path, sel],
     () => keptBrowse<EntityPage>({ op: "entity", path }, sel),
@@ -588,9 +590,36 @@ function EntityPane({
       live = false;
     };
   }, [entity, sel, rev]);
-  const changed = () => {
-    retry();
+  // Two facts a correction just put in dispute, until the page shows them so: a read may be served the memory
+  // from just before the check while the next state is built, so it reads again, a while at most.
+  const [expect, setExpect] = useState<{ facts: [string, string]; until: number } | null>(null);
+  const page = s.status === "ok" ? s.data : null;
+  useEffect(() => {
+    if (!expect || !page) return;
+    const [a, b] = expect.facts;
+    const has = (c: Conflict, id: string) => c.facts.some((x) => x.fact_id === id);
+    const listed = conflicts.some((c) => has(c, a) && has(c, b));
+    const fact = (id: string) => page.facts.find((x) => x.fact_id === id);
+    const marked = [a, b].every((id) => fact(id)?.in_conflict_with?.includes(id === a ? b : a));
+    // A side ended meanwhile (one kept, say) settles it too.
+    const ended = [a, b].some((id) => fact(id)?.valid_to != null);
+    if ((listed && marked) || ended || Date.now() > expect.until) {
+      setExpect(null);
+      return;
+    }
+    // Each answer restarts the wait: a slow read holds the next one back.
+    const t = setTimeout(() => {
+      reload();
+      setRev((x) => x + 1);
+    }, 1500);
+    return () => clearTimeout(t);
+  }, [expect, page, conflicts]);
+  /** Read the page and its conflicts again, keeping what shows until they come; `disputed`: the two facts a
+   * correction put in dispute, read again until they show it. */
+  const changed = (disputed?: [string, string]) => {
+    reload();
     setRev((x) => x + 1);
+    if (disputed) setExpect({ facts: disputed, until: Date.now() + 45_000 });
   };
   return (
     <Loading s={s} retry={retry}>
