@@ -744,6 +744,24 @@ impl Ledger {
     }
 }
 
+/// Logs a read that waited on the catalog for a second or more: why it waited ([`Store::rows`]), how long for the
+/// reader ahead of it (`waited`), and how long its own load took, if it made one.
+fn slow_table_read(key: &str, why: &str, waited: Duration, loaded: Option<Duration>) {
+    let total = waited + loaded.unwrap_or_default();
+    if total < Duration::from_secs(1) {
+        return;
+    }
+    eprintln!(
+        "slow table read: {key} in {} ms ({why}; {} ms waiting for the load ahead, {})",
+        total.as_millis(),
+        waited.as_millis(),
+        match loaded {
+            Some(l) => format!("{} ms loading", l.as_millis()),
+            None => "served what it loaded".into(),
+        }
+    );
+}
+
 /// A table as last read: its metadata and decoded rows, kept per data file so a new
 /// snapshot only costs reading the files it added.
 #[derive(Clone)]
@@ -3263,13 +3281,25 @@ impl Store {
         if let Some(snap) = self.cached_rows(ns, name, &key) {
             return Ok(snap);
         }
+        // Why this read waits, for its slow line: no rows yet, an own write since they were read, or older than
+        // the hard limit.
+        let why = match self.cache.entries.lock().unwrap().get(&key) {
+            None => "not cached",
+            Some(e) if e.fetched.is_none() => "written here since",
+            Some(_) => "past the hard staleness limit",
+        };
+        let started = Instant::now();
         let loading = self.cache.loading(&key);
         let _turn = loading.lock().await;
+        let waited = started.elapsed();
         // The reader ahead may have just loaded it.
         if let Some(snap) = self.cached_rows(ns, name, &key) {
+            slow_table_read(&key, why, waited, None);
             return Ok(snap);
         }
+        let loading_at = Instant::now();
         let snap = refresh(&*self.catalog(), &self.cache, ns, name).await?;
+        slow_table_read(&key, why, waited, Some(loading_at.elapsed()));
         self.trim(ns);
         Ok(snap)
     }
