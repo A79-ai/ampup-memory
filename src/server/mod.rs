@@ -4057,7 +4057,15 @@ async fn ingest_episodes(
     // cite it, waits for those owners (`governance::private_episodes`): left out, and named in the answer, so
     // the rest of the batch still lands (a connector drops a batch it gets a 4xx for).
     let mut held: Vec<Episode> = Vec::new();
-    if let Err(e) = store.commit(scope, actor, &episodes, &[]).await {
+    // What main holds already just as sent (a connector sending its records again) isn't written again: taken,
+    // with nothing to write. Each write of one would make the next read look again at what it holds.
+    let as_is = store.held_as_is(scope, &episodes, &replaces).await?;
+    let (same, mut episodes): (Vec<Episode>, Vec<Episode>) = episodes
+        .into_iter()
+        .partition(|e| as_is.same.contains(&e.episode_id));
+    if !episodes.is_empty()
+        && let Err(e) = store.commit(scope, actor, &episodes, &[]).await
+    {
         if !crate::governance::OwnerApprovalRequired::refused(&e) {
             return Err(refused(e));
         }
@@ -4078,13 +4086,14 @@ async fn ingest_episodes(
         }
     }
     eprintln!(
-        "ingest by {actor} into {scope}: {} episodes",
-        episodes.len()
+        "ingest by {actor} into {scope}: {} episodes, {} held already as sent",
+        episodes.len(),
+        same.len()
     );
     crate::usage::METER.ingested(sizes);
     let mut out = json!({
-        "committed": episodes.len(),
-        "episode_ids": episodes.iter().map(|e| e.episode_id.as_str()).collect::<Vec<_>>(),
+        "committed": episodes.len() + same.len(),
+        "episode_ids": episodes.iter().chain(&same).map(|e| e.episode_id.as_str()).collect::<Vec<_>>(),
     });
     if redacted.total() > 0 {
         out["redacted"] = json!(redacted.0);
@@ -4104,6 +4113,27 @@ async fn ingest_episodes(
                 .collect::<Vec<_>>()
         );
     }
+    // A source whose every version in the batch main held already as sent, and that has no other version current
+    // there, has nothing to retire.
+    let asked_to_retire = !replaces.is_empty();
+    replaces.retain(|source| {
+        let sent: std::collections::HashSet<&String> = episodes
+            .iter()
+            .chain(&held)
+            .chain(&same)
+            .filter(|e| &e.source == source)
+            .map(|e| &e.episode_id)
+            .collect();
+        let all_same = episodes.iter().chain(&held).all(|e| &e.source != source);
+        !all_same
+            || as_is
+                .current
+                .get(source)
+                .is_none_or(|c| c.iter().any(|e| !sent.contains(e)))
+    });
+    if asked_to_retire && replaces.is_empty() {
+        out["retired"] = json!(0);
+    }
     if !replaces.is_empty() {
         // Each source was checked above (the key's prefixes, the server's own families), and the scope is
         // the batch's: retiring its older versions retires nothing the batch couldn't have written. Every
@@ -4112,10 +4142,12 @@ async fn ingest_episodes(
         let targets: Vec<crate::AclTarget> = replaces
             .iter()
             .map(|source| crate::AclTarget::SourceExcept {
-                // A held version is current still: it is kept too, not retired by its own batch.
+                // A held version is current still, and one main held already as sent stays so: each is kept
+                // too, not retired by its own batch.
                 keep: episodes
                     .iter()
                     .chain(&held)
+                    .chain(&same)
                     .filter(|e| &e.source == source)
                     .map(|e| e.episode_id.clone())
                     .collect(),

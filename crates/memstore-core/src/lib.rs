@@ -991,6 +991,17 @@ pub struct Added {
     episodes: HashMap<String, Vec<String>>,
     /// When the first of `episodes` ages out (microseconds): past it, what was added is looked at again.
     fresh_until: Option<i64>,
+    /// Episodes the state holds that were written again exactly as it holds them: nothing of them changed.
+    rewritten: HashSet<String>,
+}
+
+/// What main holds already of a write ([`Store::held_as_is`]).
+#[derive(Default)]
+pub struct HeldAsIs {
+    /// The episodes main holds current, their newest row saying just what the write's would.
+    pub same: HashSet<String>,
+    /// For each source asked about, every episode of it current on main.
+    pub current: HashMap<String, HashSet<String>>,
 }
 
 /// A visibility state with what was added since it was built ([`Store::lagging_view`]): for a read that asks
@@ -1328,14 +1339,17 @@ impl Vis {
         }
         // An episode readers have written again: a forget, a narrowed ACL or a new version, which its commit may
         // take away. Rows of a new commit are looked for in every file: one written before its commit lands
-        // counts with it. Any such row counts, even one that seems to say again what the state holds: its ACL,
-        // time or document can each take memory away in ways the state alone can't rule out.
+        // counts with it. Such a row is let through only when its episode is current here and the row says what
+        // the state's newest row of it says ([`RowSays`]: readers, time, document, source, subjects): a writer
+        // sending again what it sent before. Any other difference can take memory away in ways the state alone
+        // can't rule out.
         let known = |e: &str| {
             self.acls.contains_key(e)
                 || self.retracted.contains(e)
                 || self.documents.of.contains_key(e)
         };
-        let written_again = |b: &RecordBatch, all: bool| {
+        let mut again: Vec<(&RecordBatch, usize)> = vec![];
+        let look = |b: &'_ RecordBatch, all: bool| {
             let (commit, id) = (
                 b.column_by_name("commit_id")
                     .expect("commit_id")
@@ -1345,18 +1359,49 @@ impl Vis {
                     .as_string::<i32>(),
             );
             (0..b.num_rows())
-                .any(|i| (all || commits.contains(commit.value(i))) && known(id.value(i)))
+                .filter(|&i| (all || commits.contains(commit.value(i))) && known(id.value(i)))
+                .collect::<Vec<_>>()
         };
+        for &b in &episodes {
+            again.extend(look(b, true).into_iter().map(|i| (b, i)));
+        }
+        if !commits.is_empty() {
+            for b in now[1].iter() {
+                again.extend(look(b, false).into_iter().map(|i| (b, i)));
+            }
+        }
+        let mut rewritten: HashSet<String> = HashSet::new();
+        if !again.is_empty() {
+            let id_of = |b: &RecordBatch, i: usize| {
+                b.column_by_name("episode_id")
+                    .expect("episode_id")
+                    .as_string::<i32>()
+                    .value(i)
+                    .to_string()
+            };
+            let ids: Vec<String> = again.iter().map(|(b, i)| id_of(b, *i)).collect();
+            if ids.iter().any(|e| !self.acls.contains_key(e)) {
+                return Err("an episode written again");
+            }
+            let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            let held = newest_rows(&built_from[1], &self.committed, &wanted);
+            for ((b, i), e) in again.iter().zip(&ids) {
+                if held.get(e).and_then(Option::as_ref) != Some(&RowSays::at(b, *i)) {
+                    return Err("an episode written again");
+                }
+            }
+            rewritten.extend(ids);
+        }
         let deleted_sources: HashSet<&str> = self
             .retraction_targets
             .iter()
             .filter_map(|t| t.strip_prefix("source:"))
             .collect();
         let now_us = now_micros();
-        if episodes.iter().any(|b| written_again(b, true)) {
-            return Err("an episode written again");
-        }
-        let mut added = Added::default();
+        let mut added = Added {
+            rewritten,
+            ..Added::default()
+        };
         if commits.is_empty() {
             return Ok(added);
         }
@@ -1367,9 +1412,6 @@ impl Vis {
         // costs a lookup a row.
         let mut new_ids: HashSet<&str> = HashSet::new();
         for b in now[1].iter() {
-            if written_again(b, false) {
-                return Err("an episode written again");
-            }
             let (commit, id) = (
                 b.column_by_name("commit_id")
                     .expect("commit_id")
@@ -1379,7 +1421,7 @@ impl Vis {
                     .as_string::<i32>(),
             );
             for i in 0..b.num_rows() {
-                if commits.contains(commit.value(i)) {
+                if commits.contains(commit.value(i)) && !added.rewritten.contains(id.value(i)) {
                     new_ids.insert(id.value(i));
                 }
             }
@@ -1524,7 +1566,8 @@ impl Vis {
         let mut hidden: HashSet<String> = HashSet::new();
         let mut fresh_until = self.fresh_until;
         // The committed rows among those, in table order: the new commits' wherever they are, and a new file's rows of
-        // a commit main already held (written after it). Each is a new episode's (`only_added` refuses any other).
+        // a commit main already held (written after it). Each is a new episode's (`only_added` refuses any other,
+        // but one written again just as the state holds it, which changes nothing and is passed over).
         // Episode, source, document, occurred_at, recorded_at, ACL.
         type NewRow = (
             String,
@@ -1558,6 +1601,10 @@ impl Vis {
                     continue;
                 }
                 let (e, s) = (id.value(i), source.value(i));
+                // Written again as the state holds it: nothing of it changed.
+                if added.rewritten.contains(e) {
+                    continue;
+                }
                 let at = (!occurred.is_null(i)).then(|| occurred.value(i));
                 if deleted_sources.contains(s) {
                     hidden.insert(e.to_string());
@@ -2217,6 +2264,107 @@ impl Vis {
                 .iter()
                 .all(|id| self.index.ordinal(id).is_some_and(|o| seen.contains(o)))
     }
+}
+
+/// What a stored row of an episode says that readers' memory rests on: its source, when it occurred, its document,
+/// its subjects, whether its text is searched, and who may read it. A row written again that says the same as
+/// the episode's newest row changes nothing a reader is served.
+#[derive(Debug, PartialEq, Eq)]
+struct RowSays {
+    source: String,
+    occurred_at: Option<i64>,
+    document: Option<String>,
+    about: Vec<String>,
+    index_text: bool,
+    acl: BTreeSet<String>,
+}
+
+impl RowSays {
+    fn of(e: &Episode) -> Self {
+        RowSays {
+            source: e.source.clone(),
+            occurred_at: Some(e.occurred_at),
+            document: e.document.clone(),
+            about: e.about.clone(),
+            index_text: e.index_text,
+            acl: e.acl.iter().cloned().collect(),
+        }
+    }
+
+    /// Row `i` of an episodes batch (columns older files lack read as a new row of them would).
+    fn at(b: &RecordBatch, i: usize) -> Self {
+        let text = |c: &str| {
+            b.column_by_name(c)
+                .map(|a| a.as_string::<i32>())
+                .filter(|a| !a.is_null(i))
+                .map(|a| a.value(i).to_string())
+        };
+        let occurred = b
+            .column_by_name("occurred_at")
+            .map(|a| a.as_primitive::<TimestampMicrosecondType>())
+            .filter(|a| !a.is_null(i))
+            .map(|a| a.value(i));
+        let index_text = b
+            .column_by_name("index_text")
+            .map(|a| a.as_boolean())
+            .filter(|a| !a.is_null(i))
+            .is_none_or(|a| a.value(i));
+        RowSays {
+            source: text("source").unwrap_or_default(),
+            occurred_at: occurred,
+            document: text("document"),
+            about: text("about").as_deref().map(split_list).unwrap_or_default(),
+            index_text,
+            acl: split_list(&text("acl").unwrap_or_default())
+                .into_iter()
+                .collect(),
+        }
+    }
+}
+
+/// The newest committed row of each of `ids` in `episodes`, as a build ranks rows (the newest recorded wins; rows
+/// recorded at once are one state, their readers joined). `None` for one whose rows recorded at once say
+/// different things but their readers: a build's pick among them isn't one a rewrite can be said to match.
+fn newest_rows(
+    episodes: &[RecordBatch],
+    committed: &HashSet<String>,
+    ids: &HashSet<&str>,
+) -> HashMap<String, Option<RowSays>> {
+    let mut newest: HashMap<String, (i64, Option<RowSays>)> = HashMap::new();
+    for b in episodes {
+        let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+        let (commit, id) = (text("commit_id"), text("episode_id"));
+        let recorded = b
+            .column_by_name("recorded_at")
+            .expect("recorded_at")
+            .as_primitive::<TimestampMicrosecondType>();
+        for i in 0..b.num_rows() {
+            if !ids.contains(id.value(i)) || !committed.contains(commit.value(i)) {
+                continue;
+            }
+            let at = if recorded.is_null(i) {
+                i64::MIN
+            } else {
+                recorded.value(i)
+            };
+            let row = RowSays::at(b, i);
+            match newest.get_mut(id.value(i)) {
+                Some((seen, _)) if *seen > at => {}
+                Some((seen, have)) if *seen == at => {
+                    *have = have.take().and_then(|mut h| {
+                        let mut row = row;
+                        let mut acl = std::mem::take(&mut h.acl);
+                        acl.append(&mut row.acl);
+                        (h == row).then_some(RowSays { acl, ..h })
+                    });
+                }
+                _ => {
+                    newest.insert(id.value(i).to_string(), (at, Some(row)));
+                }
+            }
+        }
+    }
+    newest.into_iter().map(|(id, (_, r))| (id, r)).collect()
 }
 
 type Plan = (Instant, Table, Vec<FileScanTask>);
@@ -4672,6 +4820,9 @@ impl Store {
                 scope.namespace()
             );
         }
+        if branch == MAIN {
+            self.say_written_again(scope, actor, episodes);
+        }
         // Group commit: concurrent commits on this store share one data append per table and
         // one ledger append. The first caller in leads, committing whatever is queued (its own
         // request included) until the queue is empty; everyone gets their own commit id.
@@ -4710,6 +4861,136 @@ impl Store {
                     false => anyhow::anyhow!(e),
                 },
             )
+    }
+
+    /// Says (at most once a minute a scope) who writes on main episodes its last state already holds: each such
+    /// write makes the next read look at what the new rows say ([`Vis::only_added`]), and one that changes
+    /// anything builds the state again.
+    fn say_written_again(&self, scope: &Scope, actor: &str, episodes: &[Episode]) {
+        let ns = scope.namespace();
+        let Some(vis) = self
+            .vis
+            .lock()
+            .unwrap()
+            .get(&(ns.clone(), MAIN.to_string()))
+            .map(|(_, v)| v.clone())
+        else {
+            return;
+        };
+        let again: Vec<&Episode> = episodes
+            .iter()
+            .filter(|e| {
+                vis.acls.contains_key(&e.episode_id)
+                    || vis.retracted.contains(&e.episode_id)
+                    || vis.documents.of.contains_key(&e.episode_id)
+            })
+            .collect();
+        if again.is_empty() {
+            return;
+        }
+        static SAID: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> =
+            std::sync::LazyLock::new(Mutex::default);
+        {
+            let mut said = SAID.lock().unwrap();
+            if said
+                .get(&ns)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+            {
+                return;
+            }
+            said.insert(ns.clone(), Instant::now());
+        }
+        // A source's family, not its ids: `remember:…:conversation`, `linear:…`.
+        let family = |s: &str| match (s.split_once(':'), s.rsplit_once(':')) {
+            (Some((first, _)), Some((_, last))) if first != s && last != first => {
+                format!("{first}:…:{last}")
+            }
+            _ => s.chars().take(24).collect(),
+        };
+        let families: BTreeSet<String> = again.iter().map(|e| family(&e.source)).collect();
+        eprintln!(
+            "episodes written again on {ns} main by {actor}: {} of {} (sources {})",
+            again.len(),
+            episodes.len(),
+            families.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+
+    /// Of `episodes`, about to be written on main, those main holds already just as they are: its last state
+    /// (built within [`VIS_LAG_LIMIT`], after this store's last write to the scope, and not aged) holds each one
+    /// current, its newest row saying the same ([`RowSays`]). With them, for each of `sources`, every episode of
+    /// it current in that state. Empty when there is no such state, or none is held: the write goes ahead as sent.
+    /// What another store wrote since the state was built is unknown to it: a version retired or an ACL narrowed
+    /// there in that time is not undone by an episode sent again here, which the next send, seen by a newer
+    /// state, writes.
+    pub async fn held_as_is(
+        &self,
+        scope: &Scope,
+        episodes: &[Episode],
+        sources: &BTreeSet<String>,
+    ) -> Result<HeldAsIs> {
+        let ns = scope.namespace();
+        let Some((stamp, vis)) = self
+            .vis
+            .lock()
+            .unwrap()
+            .get(&(ns.clone(), MAIN.to_string()))
+            .cloned()
+        else {
+            return Ok(HeldAsIs::default());
+        };
+        let written_since = self
+            .written
+            .lock()
+            .unwrap()
+            .get(&ns)
+            .is_some_and(|w| *w >= vis.built_at);
+        if vis.built_at.elapsed() >= VIS_LAG_LIMIT
+            || written_since
+            || vis.fresh_until.is_some_and(|t| now_micros() >= t)
+            || !episodes
+                .iter()
+                .any(|e| vis.acls.contains_key(&e.episode_id))
+        {
+            return Ok(HeldAsIs::default());
+        }
+        let (episodes, sources) = (episodes.to_vec(), sources.clone());
+        Ok(tokio::task::spawn_blocking(move || {
+            let ids: HashSet<&str> = episodes
+                .iter()
+                .map(|e| e.episode_id.as_str())
+                .filter(|e| vis.acls.contains_key(*e))
+                .collect();
+            let newest = newest_rows(&stamp[1], &vis.committed, &ids);
+            let same: HashSet<String> = episodes
+                .iter()
+                .filter(|e| {
+                    newest.get(&e.episode_id).and_then(Option::as_ref) == Some(&RowSays::of(e))
+                })
+                .map(|e| e.episode_id.clone())
+                .collect();
+            let mut current: HashMap<String, HashSet<String>> = HashMap::new();
+            if !same.is_empty() && !sources.is_empty() {
+                for b in stamp[1].iter() {
+                    let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+                    let (commit, id, source) =
+                        (text("commit_id"), text("episode_id"), text("source"));
+                    for i in 0..b.num_rows() {
+                        if sources.contains(source.value(i))
+                            && vis.committed.contains(commit.value(i))
+                            && vis.acls.contains_key(id.value(i))
+                        {
+                            current
+                                .entry(source.value(i).to_string())
+                                .or_default()
+                                .insert(id.value(i).to_string());
+                        }
+                    }
+                }
+            }
+            HeldAsIs { same, current }
+        })
+        .await?)
     }
 
     /// Commit whatever is queued, batch after batch, until the queue is empty.

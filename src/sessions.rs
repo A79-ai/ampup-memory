@@ -1658,10 +1658,14 @@ async fn keep_conversation(
         &acl,
     )
     .version_of(&conversation_key(id));
-    store
-        .commit_record(scope, who.user(), std::slice::from_ref(&ep))
-        .await?;
-    s.conversation = Some(ep.episode_id);
+    // The same conversation as last kept (a hook sending it again with nothing said since) is kept already: a
+    // write of it again would only make the next read look at what main holds.
+    if s.conversation.as_deref() != Some(ep.episode_id.as_str()) {
+        store
+            .commit_record(scope, who.user(), std::slice::from_ref(&ep))
+            .await?;
+        s.conversation = Some(ep.episode_id);
+    }
     // The PRs it opened or pushed to so far, so what becomes of one finds the session while it is still open.
     crate::session_prs::merge(&mut s.prs, crate::session_prs::links_in(&body));
     Ok(true)
