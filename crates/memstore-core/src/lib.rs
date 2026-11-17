@@ -10226,8 +10226,11 @@ async fn install(
         }
     };
     let snap = Snapshot { table, rows };
-    let generation = generation_now();
+    // The generation is read under the entries' lock: an own write's [`Store::invalidate`] bumps it and then marks
+    // the entry stale under this lock, so read before taking it, a bump could land in between and this load's older
+    // rows be cached as fresh over the write.
     let mut entries = cache.entries.lock().unwrap();
+    let generation = generation_now();
     // A load that began before an own write doesn't replace the fresh rows that write left (`Store::wrote`): fresh
     // at this generation, they hold every own write so far.
     if generation != started_generation
