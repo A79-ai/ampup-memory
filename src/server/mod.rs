@@ -2620,6 +2620,7 @@ async fn request_principal(
                 key: c.key,
                 auth0: c.auth0,
                 auth0_org: c.auth0_org,
+                mfa: c.mfa,
                 operator: c.operator,
                 unverified: c.unverified,
                 recorded: false,

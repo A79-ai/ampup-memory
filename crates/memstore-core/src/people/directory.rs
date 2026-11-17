@@ -141,10 +141,10 @@ pub const INSTRUCTIONS: &[&str] = &["", "default", "purpose"];
 /// version: an older reader that meets it stops folding there (it serves the directory as of the change
 /// before, signs no one in, refuses directory writes, and raises `memstore_directory_blocked`). Only a
 /// change that needs it is written at it ([`SOURCES_VERSION`], [`PURGE_VERSION`], [`USERS_VERSION`],
-/// [`PERSONAL_VERSION`]); every
+/// [`PERSONAL_VERSION`], [`SIGNIN_VERSION`]); every
 /// other change stays at 1, so an older reader folds on until a change it would get wrong. An op this
 /// engine doesn't know stops the fold too, whatever its version ([`OPS`]).
-pub const EVENT_VERSION: i64 = 5;
+pub const EVENT_VERSION: i64 = 6;
 
 /// The version of a change whose op is newer than this engine ([`OPS_VERSION`] and up). From this engine on,
 /// every engine stops folding at an op it doesn't know, at any version; an engine before it reads at most
@@ -238,6 +238,10 @@ pub const USERS_VERSION: i64 = 3;
 /// would fold it as a service key of the org, reading as the key rather than as its owner, and keep it after
 /// the owner is removed.
 pub const PERSONAL_VERSION: i64 = 5;
+
+/// The version of an `org.settings` change that sets which sign-ins an org takes (`require_mfa`, `require_sso`):
+/// an engine before it would fold the change as settings that set nothing, and let a sign-in that names no org in.
+pub const SIGNIN_VERSION: i64 = 6;
 
 /// The longest a personal key may live, in seconds: it is a person's bearer, so it always expires.
 pub const PERSONAL_KEY_MAX_SECS: i64 = 365 * 24 * 3600;
@@ -687,6 +691,22 @@ pub struct ServiceKey {
     /// revokes it. None: a service key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// A personal key's: the sign-in that made it was into the org (what `require_sso` takes), and passed a
+    /// second factor there too (what `require_mfa` takes) ([`Directory::signed_in_to`]). An org that requires
+    /// it takes no personal key made without it ([`Directory::access`]).
+    #[serde(skip)]
+    pub minted: KeySignIn,
+}
+
+/// How the sign-in that made a personal key signed in to its org ([`ServiceKey::minted`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct KeySignIn {
+    /// Into the org: its Auth0 Organization's token, or its own provider's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub into_org: bool,
+    /// And with a second factor (through its own provider: its sign-in).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mfa: bool,
 }
 
 /// A `key.create` event's detail.
@@ -712,6 +732,9 @@ pub struct KeyDetail {
     /// A personal key's member ([`ServiceKey::owner`]); written at [`PERSONAL_VERSION`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// A personal key's minting sign-in ([`ServiceKey::minted`]).
+    #[serde(default, flatten)]
+    pub minted: KeySignIn,
 }
 
 impl KeyDetail {
@@ -889,6 +912,9 @@ pub struct SignIn {
     pub auth0: bool,
     /// That Organization (the token's `org_id`).
     pub auth0_org: Option<String>,
+    /// Signed in through the platform's Auth0 tenant with a second factor, as the token says (its `amr` names
+    /// `mfa`, or the tenant's Action stamped it): what an org that sets `require_mfa` takes.
+    pub mfa: bool,
     /// Signed in through the platform's Auth0 tenant with a password account whose email it hasn't
     /// verified: that account's `sub`. It counts only in an org whose admins approved that very account
     /// for this email (`approve_signin`), and nowhere else ([`Directory::access`]).
@@ -1215,6 +1241,20 @@ pub struct Settings {
     /// false. Each person can still unsubscribe themselves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<bool>,
+    /// Whether the org takes only sign-ins into it that passed a second factor: through the platform's Auth0
+    /// tenant, a token bound to the org's Auth0 Organization that says it did MFA; through the org's own
+    /// provider, its sign-in. A sign-in that names no org (one through the tenant as the person themselves, the
+    /// server's own provider, a gateway) counts here no more, wherever the directory lists the person, and
+    /// neither does a token from before it was set. The org's keys are unchanged. An org setting (a team's is
+    /// refused); off unless set true. The control plane sets it with its own (`PUT /orgs/:org/mfa`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_mfa: Option<bool>,
+    /// Whether the org takes only sign-ins into it, as `require_mfa` does without asking for the second factor:
+    /// an org that requires its single sign-on, whose tenant's Action checks the connection of each sign-in into
+    /// it (and can't check one into no org). An org setting (a team's is refused); off unless set true. The control
+    /// plane sets it with its own (`PUT /orgs/:org/sso-policy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_sso: Option<bool>,
 }
 
 impl Settings {
@@ -1252,7 +1292,13 @@ impl Settings {
             && self.auto_review.is_none()
             && self.pii.is_none()
             && self.digest.is_none()
+            && self.require_mfa.is_none()
+            && self.require_sso.is_none()
             && !self.sets_models()
+    }
+    /// Whether the org takes only sign-ins into it ([`Self::require_mfa`], [`Self::require_sso`]).
+    pub fn signin_into_org(&self) -> bool {
+        self.require_mfa == Some(true) || self.require_sso == Some(true)
     }
     /// Whether it names a model (the operator's to set).
     pub fn sets_models(&self) -> bool {
@@ -1292,6 +1338,12 @@ impl Settings {
         }
         if other.digest.is_some() {
             self.digest = other.digest;
+        }
+        if other.require_mfa.is_some() {
+            self.require_mfa = other.require_mfa;
+        }
+        if other.require_sso.is_some() {
+            self.require_sso = other.require_sso;
         }
         if other.advice_procedures.is_some() {
             self.advice_procedures = other.advice_procedures;
@@ -1474,6 +1526,8 @@ struct SnapKey {
     imported_user: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner: Option<String>,
+    #[serde(default, flatten)]
+    minted: KeySignIn,
 }
 
 /// The directory folded from its log, and how much of the log that is.
@@ -1545,7 +1599,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 13;
+pub const SNAPSHOT_FORMAT: i64 = 14;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -1985,6 +2039,7 @@ impl Directory {
                                 last_used_at: None,
                                 imported_user,
                                 owner: k.owner.map(|u| user_id(&u)),
+                                minted: k.minted,
                             },
                         );
                     }
@@ -2047,6 +2102,7 @@ impl Directory {
                             sha256: k.sha256.clone(),
                             imported_user: k.imported_user.clone(),
                             owner: k.owner.clone(),
+                            minted: k.minted,
                         };
                         (n.clone(), key)
                     })
@@ -2118,6 +2174,7 @@ impl Directory {
                             last_used_at: None,
                             imported_user: k.imported_user,
                             owner: k.owner,
+                            minted: k.minted,
                         };
                         (n, key)
                     })
@@ -2202,9 +2259,10 @@ impl Directory {
             }
             // A personal key holds what its member holds through the directory (never what a domain or a
             // provider's group would give them: the key proves nothing about those), as a member, never an
-            // admin, and nothing once they are out.
+            // admin, and nothing once they are out, or once the org requires a sign-in the one that made the
+            // key wasn't (`require_sso`, `require_mfa`).
             if let Some(u) = &held.owner {
-                if !self.holds_member(u, &k.org, None) {
+                if !self.holds_member(u, &k.org, None) || !Self::key_meets(org, held) {
                     return out;
                 }
                 let teams = org
@@ -2286,20 +2344,51 @@ impl Directory {
         out
     }
 
+    /// How `via` signed in to `org`, whatever the org requires now: into it (its Auth0 Organization's token, as the
+    /// fold binds it, or its own provider's), and with a second factor there. What a personal key records of the
+    /// sign-in that made it ([`ServiceKey::minted`]).
+    pub fn signed_in_to(&self, org: &str, via: &SignIn) -> KeySignIn {
+        let bound = via.orgs.as_ref().is_some_and(|b| b.contains(org));
+        if via.auth0 {
+            let into_org = bound && self.auth0_bound(via.auth0_org.as_deref()) == Some(org);
+            return KeySignIn {
+                into_org,
+                mfa: into_org && via.mfa,
+            };
+        }
+        KeySignIn {
+            into_org: bound,
+            mfa: bound,
+        }
+    }
+
+    /// Whether `org` still takes personal key `k`: one made from a sign-in its `require_sso` / `require_mfa`
+    /// wouldn't take now is refused, as that sign-in would be.
+    fn key_meets(org: &Org, k: &ServiceKey) -> bool {
+        (!org.settings.signin_into_org() || k.minted.into_org)
+            && (org.settings.require_mfa != Some(true) || k.minted.mfa)
+    }
+
     /// Whether a sign-in counts in `org`: an org's own provider vouches for that org only, and an org
     /// that requires its provider takes no other sign-in, a person's or a service's (its own keys are
     /// held to it before this). A sign-in through the platform's
     /// Auth0 tenant counts only in the one org that recorded its Auth0 Organization, as this fold has it
     /// (the server's 5 s view of the bindings, `via.orgs`, can only narrow that), and never in an org
-    /// that requires its own provider.
+    /// that requires its own provider. An org that requires a second factor or its single sign-on
+    /// ([`Settings::signin_into_org`]) takes only a sign-in into it: no sign-in that names no org, and through
+    /// the tenant, with `require_mfa`, only one that says it passed a second factor.
     fn vouched(&self, org: &str, via: &SignIn) -> bool {
+        let into_only = self
+            .orgs
+            .get(org)
+            .is_some_and(|o| o.settings.signin_into_org());
         if via.auth0 {
             return via.orgs.as_ref().is_some_and(|b| b.contains(org))
                 && self.auth0_bound(via.auth0_org.as_deref()) == Some(org)
-                && self
-                    .orgs
-                    .get(org)
-                    .is_some_and(|o| o.provider.as_ref().is_none_or(|p| !p.required));
+                && self.orgs.get(org).is_some_and(|o| {
+                    o.provider.as_ref().is_none_or(|p| !p.required)
+                        && (via.mfa || o.settings.require_mfa != Some(true))
+                });
         }
         // Bound to orgs (their own provider): those orgs alone; a keys-file key is bound to none of them. Not
         // bound: any org that doesn't require its own provider. That is every other way in, a person's or not:
@@ -2308,11 +2397,14 @@ impl Directory {
         // make them, so they are how a service reaches an org that requires its provider.
         match &via.orgs {
             Some(bound) => bound.contains(org),
-            None => !self
-                .orgs
-                .get(org)
-                .and_then(|o| o.provider.as_ref())
-                .is_some_and(|p| p.required),
+            None => {
+                !into_only
+                    && !self
+                        .orgs
+                        .get(org)
+                        .and_then(|o| o.provider.as_ref())
+                        .is_some_and(|p| p.required)
+            }
         }
     }
 
@@ -2833,6 +2925,39 @@ impl Directory {
             },
         };
         let Some(a) = access.get(&org) else {
+            if let Some(k) = &via.key
+                && let Some(o) = self.orgs.get(&org)
+                && let Some(held) = o.keys.get(&k.name).filter(|h| h.sha256 == k.sha256)
+                && held.owner.is_some()
+                && !Self::key_meets(o, held)
+            {
+                anyhow::bail!(
+                    "personal key {} was made from a sign-in org {org} no longer takes: sign in to org {org} and make a new personal key",
+                    k.name
+                );
+            }
+            if let Some(o) = self.orgs.get(&org)
+                && o.settings.signin_into_org()
+                && via.key.is_none()
+                && !self.vouched(&org, via)
+            {
+                // Told to its members only: anyone else learns no more than of an org that doesn't exist.
+                anyhow::ensure!(
+                    self.holds_member(&user, &org, None),
+                    "{user} is not a member of org {org}"
+                );
+                let mfa = match o.settings.require_mfa == Some(true) {
+                    true => " with a second factor",
+                    false => "",
+                };
+                let sso = match o.settings.require_sso == Some(true) {
+                    true => format!(", or ampup-memory join <server> --org {org} --sso"),
+                    false => String::new(),
+                };
+                anyhow::bail!(
+                    "org {org} takes only sign-ins into it{mfa}: sign in to org {org} (the console's sign-in for it{sso}); a service uses one of the org's keys"
+                );
+            }
             if via.auth0 && self.orgs.contains_key(&org) && !self.vouched(&org, via) {
                 anyhow::bail!(
                     "this Auth0 sign-in is for {}, not org {org}'s: sign in through org {org}'s Auth0 organization",
@@ -3166,13 +3291,15 @@ impl Change {
             | Change::ApproveSignIn { .. }
             | Change::DeclineSignIn { .. }
             | Change::SetLimits { .. } => true,
-            // An org's models, its training log and which scopes its readers also search, and nothing else of
-            // its settings.
+            // An org's models, its training log, which scopes its readers also search and which sign-ins it
+            // takes (as binding it to Auth0 is theirs), and nothing else of its settings.
             Change::SetSettings { settings, .. } => {
                 (settings.sets_models()
                     || settings.train_log.is_some()
                     || settings.advice_traces.is_some()
-                    || settings.reads.is_some())
+                    || settings.reads.is_some()
+                    || settings.require_mfa.is_some()
+                    || settings.require_sso.is_some())
                     && settings.compile.is_none()
                     && settings.advice.is_none()
                     && settings.advice_procedures.is_none()
@@ -3997,9 +4124,24 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             if team.is_some() && settings.digest.is_some() {
                 invalid!("digest is the org's setting, not a team's: set it without a team");
             }
+            let sets_signin = settings.require_mfa.is_some() || settings.require_sso.is_some();
+            if team.is_some() && sets_signin {
+                invalid!(
+                    "require_mfa and require_sso are the org's settings, not a team's: set them without a team"
+                );
+            }
+            // Only a sign-in into the org would count there: an org with no way in of its own would let no one in.
+            if (settings.require_mfa == Some(true) || settings.require_sso == Some(true))
+                && org.auth0_org.is_none()
+                && org.provider.is_none()
+            {
+                invalid!(
+                    "org {org_name} has no sign-in of its own (an Auth0 organization or its own provider): requiring sign-ins into it would let no one in"
+                );
+            }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"compile_kind_sources\": [\"<source prefix>\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"digest\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"compile_kind_sources\": [\"<source prefix>\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             if let Some(sources) = &settings.compile_sources {
@@ -4142,6 +4284,9 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                 }
             }
             let mut e = ev("org.settings").detail(&serde_json::to_string(settings)?);
+            if sets_signin {
+                e.version = SIGNIN_VERSION;
+            }
             if let Some(t) = team {
                 has_team(t)?;
                 e = e.team(t);
@@ -4407,6 +4552,10 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                 created_by: user_id(me),
                 imported_from: None,
                 imported_user: None,
+                minted: match owner {
+                    Some(_) => dir.signed_in_to(org_name, &actor.via),
+                    None => KeySignIn::default(),
+                },
                 owner,
             };
             let mut e = ev("key.create").detail(&serde_json::to_string(&detail)?);
@@ -4542,6 +4691,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                     imported_from: None,
                     imported_user: Some(user.clone()),
                     owner: None,
+                    minted: KeySignIn::default(),
                 };
                 let mut e = ev("key.create").detail(&serde_json::to_string(&detail)?);
                 e.team = team.clone();

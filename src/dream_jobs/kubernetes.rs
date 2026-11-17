@@ -35,6 +35,9 @@ pub struct Authorization {
     verified_email: bool,
     auth0: bool,
     auth0_org: Option<String>,
+    /// The sign-in passed a second factor: what an org that requires one takes (`Settings::require_mfa`).
+    #[serde(default)]
+    mfa: bool,
     /// An unverified password sign-in's Auth0 account: the job reaches only what an approval let it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unverified: Option<String>,
@@ -52,6 +55,7 @@ impl Authorization {
             verified_email: via.verified_email,
             auth0: via.auth0,
             auth0_org: via.auth0_org.clone(),
+            mfa: via.mfa,
             unverified: via.unverified.clone(),
         }
     }
@@ -73,6 +77,7 @@ impl Authorization {
             verified_email: self.verified_email,
             auth0: self.auth0,
             auth0_org: self.auth0_org.clone(),
+            mfa: self.mfa,
             unverified: self.unverified.clone(),
             ..Default::default()
         };

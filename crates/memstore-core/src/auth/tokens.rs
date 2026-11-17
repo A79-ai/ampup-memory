@@ -351,6 +351,8 @@ pub struct Caller {
     pub auth0: bool,
     /// The Auth0 Organization that token was issued for (its `org_id`), if any.
     pub auth0_org: Option<String>,
+    /// That sign-in passed a second factor, as the token says ([`passed_mfa`]).
+    pub mfa: bool,
     /// Signed in through the platform's Auth0 tenant for the operators' Organization.
     pub operator: bool,
     /// Signed in through the platform's Auth0 tenant with a password account (`auth0|…`) whose email it
@@ -626,6 +628,7 @@ impl Auth0 {
             orgs: if by_directory { None } else { Some(orgs) },
             auth0: !by_directory,
             auth0_org: org_id,
+            mfa: passed_mfa(&claims),
             operator,
             unverified,
             ..Default::default()
@@ -650,6 +653,19 @@ fn audiences_of(claims: &serde_json::Value) -> Vec<String> {
 /// The claims the tenant's post-login Action stamps on an access token for this deployment: the
 /// holder's email and whether the tenant verified it (third-party clients get no OIDC scopes).
 const STAMPED_EMAIL: &str = "https://memstore/email";
+/// The tenant's post-login Action stamps this (`true`) on a sign-in that passed a second factor, on its ID and
+/// access tokens and on those a refresh issues: Auth0 names `mfa` in `amr` only on the ID token of the sign-in
+/// itself, never on an access token or a refreshed ID token.
+const STAMPED_MFA: &str = "https://memstore/mfa";
+
+/// Whether a token from the tenant says its sign-in passed a second factor: `amr` names `mfa` (what Auth0 sets),
+/// or the tenant's Action stamped [`STAMPED_MFA`]. Read only from a token whose signature checked out.
+fn passed_mfa(claims: &serde_json::Value) -> bool {
+    claims["amr"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|m| m == "mfa"))
+        || claims[STAMPED_MFA] == serde_json::Value::Bool(true)
+}
 const STAMPED_EMAIL_VERIFIED: &str = "https://memstore/email_verified";
 
 const PLATFORM_CONNECTIONS: [&str; 6] = [

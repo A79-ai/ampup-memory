@@ -1253,6 +1253,9 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 auto_review: *auto_review,
                 pii: *pii,
                 digest: *digest,
+                // Which sign-ins the org takes: the control plane's to set, with its own (`/admin set_settings`).
+                require_mfa: None,
+                require_sso: None,
             };
             if settings.is_empty() {
                 let view = to.view(Some(org)).await?;
