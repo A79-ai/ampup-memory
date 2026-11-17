@@ -24,6 +24,11 @@ struct ApiKeyRow {
     /// May push closure changes (`/closure`).
     #[serde(default)]
     admin: bool,
+    /// A provisioner key: a sign-up service's. It reaches `/admin` alone, and there only creates orgs, binds a
+    /// new one to its Auth0 Organization, makes a new one's ingest key, sets orgs' limits and reads back the
+    /// orgs it created (`directory::provisioner_may`). Never an admin key too.
+    #[serde(default)]
+    provisioner: bool,
 }
 
 /// A verified API key's caller.
@@ -33,6 +38,8 @@ pub struct KeyCaller {
     pub user: String,
     pub groups: Vec<String>,
     pub admin: bool,
+    /// A provisioner key ([`ApiKeyRow::provisioner`]).
+    pub provisioner: bool,
     /// The key's sha256, hex.
     pub sha256: String,
 }
@@ -325,6 +332,8 @@ pub struct Caller {
     pub user: String,
     pub groups: Vec<String>,
     pub admin: bool,
+    /// Holds a provisioner key ([`KeyCaller::provisioner`]).
+    pub provisioner: bool,
     /// Every id the credential names them by (a JWT's `sub` and email, `key:<id>` for an API key).
     pub aliases: Vec<String>,
     /// Signed in through an identity provider (a person).
@@ -684,6 +693,11 @@ fn parse_keys(json: &str) -> Result<Vec<ApiKeyRow>> {
             k.id
         );
         anyhow::ensure!(seen.insert(&k.id), "duplicate api key id {}", k.id);
+        anyhow::ensure!(
+            !(k.admin && k.provisioner),
+            "api key {}: a key is an admin key or a provisioner key, not both",
+            k.id
+        );
     }
     Ok(keys)
 }
@@ -829,6 +843,7 @@ impl TokenAuth {
                 user: k.user.clone(),
                 groups: k.groups.clone(),
                 admin: k.admin,
+                provisioner: k.provisioner,
                 sha256: k.sha256.to_ascii_lowercase(),
             })
             .collect()
@@ -925,10 +940,14 @@ impl TokenAuth {
         self.oidc.as_ref()
     }
 
-    /// How many API keys there are, and how many of them are admin keys.
+    /// How many API keys there are, and how many of them are deployment keys (admin or provisioner), which read
+    /// no scope of their own.
     pub fn key_counts(&self) -> (usize, usize) {
         let keys = self.file_keys();
-        (keys.len(), keys.iter().filter(|k| k.admin).count())
+        (
+            keys.len(),
+            keys.iter().filter(|k| k.admin || k.provisioner).count(),
+        )
     }
 
     /// Whether a bearer is one this source takes: an API key, or a JWT from its JWT or OIDC issuer. Used to
@@ -970,6 +989,7 @@ impl TokenAuth {
                     user: k.user.clone(),
                     groups: k.groups.clone(),
                     admin: k.admin,
+                    provisioner: k.provisioner,
                     sha256: digest.clone(),
                 });
             }
@@ -988,6 +1008,7 @@ impl TokenAuth {
                 user: k.user,
                 groups: k.groups,
                 admin: k.admin,
+                provisioner: k.provisioner,
                 ..Default::default()
             });
         }

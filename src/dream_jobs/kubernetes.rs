@@ -638,7 +638,14 @@ pub async fn worker(
     let deadline = chrono::Utc::now() + chrono::Duration::seconds(3900);
     let turn = Turn::acquire(store, &format!("dream-worker:{scope}:{id}"), deadline).await?;
     let writing = turn.store(store);
-    let result = async {
+    // The worker's model calls count against the org with every server's, and are held to its limits as theirs are.
+    let every = std::env::var("AMPUP_MEMORY_USAGE_PERSIST_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(30), |s: u64| {
+            Duration::from_secs(s.max(5))
+        });
+    let result = crate::server::standalone(store, scope.org_name(), "dream-job", every, async {
         // Catalog-level access is operator authority. Restore only the identity approved in the record.
         writing.invalidate(crate::SYSTEM_NS, "ledger");
         writing.invalidate(&scope.namespace(), crate::QA_LOG);
@@ -695,7 +702,7 @@ pub async fn worker(
             }
         };
         tokio::select! { result = work => result, result = monitor => result }
-    }.await;
+    }).await;
     turn.finish(&writing).await;
     result
 }

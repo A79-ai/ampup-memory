@@ -23,6 +23,7 @@ pub mod corroboration;
 pub mod episode_types;
 pub mod freshness;
 pub mod governance;
+pub mod limits;
 pub mod loads;
 pub mod log_org;
 pub mod metrics;
@@ -4554,6 +4555,13 @@ impl Store {
     ) -> Result<String> {
         self.check_fence()?;
         validate_write(episodes, facts)?;
+        // An org past its expiry takes no new memory (`crate::limits`), whichever way it comes; what changes only
+        // what it holds (facts read from it, retractions) goes on.
+        if !episodes.is_empty()
+            && let Some(l) = crate::limits::write_gate(scope.org_name())
+        {
+            return Err(l.into());
+        }
         let capped = workspace::reserve(self, episodes.len()).await?;
         let _workspace = workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
         let ends: Vec<(&str, i64)> = closures
@@ -6034,6 +6042,8 @@ impl Store {
             .as_ref()
             .and_then(|t| t.metadata().current_snapshot())
             .map(|s| s.snapshot_id());
+        // Each org's limits as this fold has them, for the checks that don't read the directory (a model call's).
+        crate::limits::observe(&f.dir);
         // Dated by when the read began, not when it ended: a caller asking for a load after some instant
         // never gets a fold that read the catalog before it, though it finished after.
         *held = Some((t0, sid, f.clone()));
@@ -6270,6 +6280,8 @@ impl Store {
                 .is_none_or(|(_, _, f)| f.events <= after.events)
             {
                 *held = Some((read_at, None, after.clone()));
+                // A change this server made holds here at once: an org's limits set now refuse its next write.
+                crate::limits::observe(&after.dir);
             }
         }
         let every = snapshot_every();
