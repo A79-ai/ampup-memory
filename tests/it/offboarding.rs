@@ -2547,9 +2547,15 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
             .unwrap(),
         "she forgot the fourth note"
     );
+    // Each search here may be served main's last state while the next is built; in a debug build each such read
+    // is checked against a fresh build of the same tables, and refused if it held what was forgotten.
     let t = Instant::now();
     loop {
         let found = search().await;
+        assert!(
+            !found.contains("visibility oracle"),
+            "a lagged search held what she forgot: {found}"
+        );
         if !found.contains(&ids[3]) {
             break;
         }
@@ -2559,6 +2565,11 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    assert_eq!(
+        memstore::metrics::VIS_ORACLE_DIVERGENCE.get(),
+        0,
+        "a lagged read held what a fresh build took away"
+    );
 
     // Acme's admin forgets Carol: every version of her profile goes from every file, with her notes.
     assert!(

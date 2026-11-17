@@ -572,6 +572,10 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::LEDGER_DATA_FILES.clone()));
     metrics.register(Box::new(crate::metrics::LEDGER_COMPACTED_AT.clone()));
     metrics.register(Box::new(crate::metrics::LEDGER_COMPACTION_SECONDS.clone()));
+    metrics.register(Box::new(crate::metrics::VIS_READS.clone()));
+    metrics.register(Box::new(crate::metrics::VIS_LAG_REFUSED.clone()));
+    metrics.register(Box::new(crate::metrics::VIS_BUILD_SECONDS.clone()));
+    metrics.register(Box::new(crate::metrics::VIS_ORACLE_DIVERGENCE.clone()));
     metrics.register(Box::new(crate::metrics::LEDGER_COMPACTION_FAILURES.clone()));
     metrics.register(Box::new(
         crate::metrics::LEDGER_COMPACTION_CLI_NEEDED.clone(),
@@ -8889,14 +8893,11 @@ async fn directory_change(
                 .map_err(|e| Refused(format!("{e:#}")))?,
             None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
         };
-        // A page of the log: read through the last visibility state, never waiting for a build of what was
-        // just written. One entry asked for by id that isn't in it yet is looked for again in the current state.
-        let mut log = crate::qa_log::list_lagging(&store, &scope).await?;
+        // A page of the log: read through the last visibility state with what was recorded since, never waiting
+        // for a build of what was just written.
+        let log = crate::qa_log::list(&store, &scope, None).await?;
         let mut v = if req["op"] == "conversation" {
             let id = req["id"].as_str().unwrap_or_default();
-            if !log.iter().any(|l| l.answer_id == id) {
-                log = crate::qa_log::list(&store, &scope, None).await?;
-            }
             let Some(v) = crate::activity::transcript(&store, &scope, &log, id).await? else {
                 return Err(Refused(format!("no entry {id:?} in {scope}'s answer log")).into());
             };

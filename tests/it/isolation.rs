@@ -629,6 +629,27 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         .find(|l| l.answer_id == sid)
         .and_then(|l| l.episodes.first().cloned())
         .expect("the session's transcript");
+    // A session's own records may reach reads with the next background build of what they see
+    // (`AMPUP_MEMORY_VIS_REFRESH_MS`): before anyone asks, carol reads her transcript.
+    let start = Instant::now();
+    loop {
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &carol,
+            "get_episode",
+            json!({"episode_id": session_episode}),
+        )
+        .await;
+        if raw.contains(SESSION) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "carol never read her session's transcript: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     // Members' personal keys, each made by the member signed in as themselves: carol's (in team a1), and the
     // admin alice's, which reads as a member and manages nothing.
     let in_30_days = std::time::SystemTime::now()

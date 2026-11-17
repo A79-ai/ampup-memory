@@ -951,10 +951,114 @@ struct VisRefresh {
     /// The tables last found to only add memory to a state ([`Vis::only_added`]), and that state, so reads of
     /// the same tables served the same state don't look again. Tied to the state: an older build inserted since
     /// (a waiter that read the tables before a forget) must be checked anew.
-    checked: Option<CachedVis>,
+    checked: Option<(VisStamp, Arc<Vis>, Arc<Added>)>,
     /// Reads served the last state since the build was asked for.
     lagged: u64,
 }
+
+/// What was committed to main since a lagging state was built ([`Vis::only_added`]): only additions, so each
+/// commit and episode here is there for readers, though the state doesn't know it.
+#[derive(Default)]
+pub struct Added {
+    commits: HashSet<String>,
+    /// Each new episode readers may read, with its ACL as a build would hold it.
+    episodes: HashMap<String, Vec<String>>,
+    /// When the first of `episodes` ages out (microseconds): past it, what was added is looked at again.
+    fresh_until: Option<i64>,
+}
+
+/// A visibility state with what was added since it was built ([`Store::lagging_view`]): for a read that asks
+/// whether a commit or an episode exists, which the state alone would answer no for what was recorded since.
+pub struct View {
+    pub vis: Arc<Vis>,
+    added: Arc<Added>,
+}
+
+impl View {
+    /// Whether `commit` is on main: in the state, or committed since.
+    pub fn is_committed(&self, commit: &str) -> bool {
+        self.vis.committed.contains(commit) || self.added.commits.contains(commit)
+    }
+
+    /// [`Vis::is_gone`], but an episode recorded since the state was built is there.
+    pub fn is_gone(&self, episode: &str) -> bool {
+        !self.added.episodes.contains_key(episode) && self.vis.is_gone(episode)
+    }
+
+    /// What this view holds that `fresh`, a build of the same tables, took away ([`Vis::lost_since`]), or a commit or
+    /// episode it added that `fresh` doesn't hold under the same ACL: the lagging read's promise, checked
+    /// ([`vis_oracle`]).
+    fn lost_in(&self, fresh: &Vis) -> Option<String> {
+        if let Some(why) = fresh.lost_since(&self.vis) {
+            return Some(why.to_string());
+        }
+        if let Some(c) = self
+            .added
+            .commits
+            .iter()
+            .find(|c| !fresh.committed.contains(*c))
+        {
+            return Some(format!("commit {c} added, not committed"));
+        }
+        self.added.episodes.iter().find_map(|(e, acl)| {
+            let same = fresh.acls.get(e).is_some_and(|f| same_readers(f, acl));
+            (fresh.is_gone(e) || !same)
+                .then(|| format!("episode {e} added, gone or under another ACL"))
+        })
+    }
+
+    /// An episode's ACL: the state's, or the one it was recorded with since.
+    pub fn acl(&self, episode: &str) -> Option<&Vec<String>> {
+        self.vis
+            .acls
+            .get(episode)
+            .or_else(|| self.added.episodes.get(episode))
+    }
+}
+
+tokio::task_local! {
+    /// Set while a visibility state is built in the background ([`Store::refresh_vis_later`]): no read waits for it.
+    static VIS_BACKGROUND: ();
+}
+
+/// Whether each lagged visibility read is checked against a fresh build of the same tables, and fails if it held
+/// anything that build took away (`AMPUP_MEMORY_VIS_ORACLE`: `1` on, `0` off; on by default in debug builds, so
+/// every test that drives a lagged read checks it, and off in release builds).
+fn vis_oracle() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(
+            || match std::env::var("AMPUP_MEMORY_VIS_ORACLE").as_deref() {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => cfg!(debug_assertions),
+            },
+        );
+    *ON
+}
+
+/// Whether two ACLs name the same readers: as sets, so a repeat in one never stands in for a reader missing from it.
+fn same_readers(a: &[String], b: &[String]) -> bool {
+    let (a, b): (HashSet<&String>, HashSet<&String>) = (a.iter().collect(), b.iter().collect());
+    a == b
+}
+
+/// Why a lagging state isn't served ([`Vis::only_added`]), by the side table written since it was built.
+const SIDE_WRITTEN: [&str; 6] = [
+    "a quote written",
+    "a schema written",
+    "a closure written",
+    "a retraction written",
+    "a retention written",
+    "a decision written",
+];
+const SIDE_COMMITTED: [&str; 6] = [
+    "a quote committed",
+    "a schema committed",
+    "a closure committed",
+    "a retraction committed",
+    "a retention committed",
+    "a decision committed",
+];
 
 /// A batch's identity: its first column, shared by every read of the same data file.
 fn batch_id(b: &RecordBatch) -> usize {
@@ -1078,8 +1182,8 @@ impl Vis {
     }
 
     /// Why this main state, built from the tables `built_from`, must be built again before a read of the tables
-    /// `now` is served it; none when what changed only adds memory, so the state may be served until the next
-    /// is built. Memory is taken away by a forget or a narrowed ACL (an episode written again), a delete, a
+    /// `now` is served it; or, when what changed only adds memory, so the state may be served until the next is
+    /// built, what was added ([`Added`]). Memory is taken away by a forget or a narrowed ACL (an episode written again), a delete, a
     /// closure, a retention or schema change (a side table), a merge (another branch's commits), or a table
     /// rewritten; anything the state can't tell apart from those counts as one.
     fn only_added(
@@ -1087,50 +1191,90 @@ impl Vis {
         ns: &str,
         built_from: &[Arc<Vec<RecordBatch>>; 8],
         now: &[Arc<Vec<RecordBatch>>; 8],
-    ) -> Option<&'static str> {
-        if built_from[2..]
-            .iter()
-            .zip(&now[2..])
-            .any(|(a, b)| !Arc::ptr_eq(a, b))
-        {
-            return Some("a quote, schema, closure, retraction, retention or decision written");
+    ) -> std::result::Result<Added, &'static str> {
+        if let Some(i) = (2..8).find(|&i| !Arc::ptr_eq(&built_from[i], &now[i])) {
+            return Err(SIDE_WRITTEN[i - 2]);
         }
         let Some(ledger) = added_batches(&built_from[0], &now[0]) else {
-            return Some("the ledger rewritten");
+            return Err("the ledger rewritten");
         };
         let Some(episodes) = added_batches(&built_from[1], &now[1]) else {
-            return Some("the episodes rewritten");
+            return Err("the episodes rewritten");
         };
-        // This scope's commits to main since, each on main as it was.
+        // This scope's commits to main since, and the commits of each branch a merge among them brings.
         let mut commits: HashSet<&str> = HashSet::new();
+        let mut named: Vec<&str> = vec![];
         for b in &ledger {
             let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
             let (scope, id, branch) = (text("scope"), text("commit_id"), text("branch"));
             let parents = b.column_by_name("parents").map(|c| c.as_string::<i32>());
             for i in 0..b.num_rows() {
-                if scope.value(i) == ns && branch.value(i) == MAIN {
-                    commits.insert(id.value(i));
-                }
-            }
-            for i in 0..b.num_rows() {
                 if scope.value(i) != ns || branch.value(i) != MAIN {
                     continue;
                 }
-                let named = parents
-                    .filter(|p| !p.is_null(i))
-                    .map(|p| split_list(p.value(i)))
-                    .unwrap_or_default();
-                if named
-                    .iter()
-                    .any(|p| !self.committed.contains(p) && !commits.contains(p.as_str()))
-                {
-                    return Some("a commit brings another branch's to main");
+                commits.insert(id.value(i));
+                if let Some(p) = parents.filter(|p| !p.is_null(i)) {
+                    named.extend(
+                        p.value(i)
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty()),
+                    );
+                }
+            }
+        }
+        named.retain(|p| !self.committed.contains(*p) && !commits.contains(p));
+        if !named.is_empty() {
+            // Each of this scope's commits: its branches and parents.
+            let mut rows: HashMap<&str, (bool, Vec<&str>, bool)> = HashMap::new();
+            for b in now[0].iter() {
+                let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+                let (scope, id, branch, actor) = (
+                    text("scope"),
+                    text("commit_id"),
+                    text("branch"),
+                    text("actor"),
+                );
+                let parents = b.column_by_name("parents").map(|c| c.as_string::<i32>());
+                for i in 0..b.num_rows() {
+                    if scope.value(i) != ns {
+                        continue;
+                    }
+                    let r = rows.entry(id.value(i)).or_default();
+                    r.0 |= branch.value(i) == MAIN;
+                    r.2 |= WITHDRAWABLE.iter().any(|w| actor.value(i).starts_with(w));
+                    if let Some(p) = parents.filter(|p| !p.is_null(i)) {
+                        r.1.extend(
+                            p.value(i)
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|p| !p.is_empty()),
+                        );
+                    }
+                }
+            }
+            // Back from what the merges name to main: every commit on the way is another branch's and comes to
+            // main with them. One the state doesn't hold that was on main or an engine write (either may have
+            // been withdrawn), or isn't in the ledger, can't be told apart from a removal.
+            while let Some(c) = named.pop() {
+                if self.committed.contains(c) || commits.contains(c) {
+                    continue;
+                }
+                match rows.get(c) {
+                    // The engine's derived writes can be withdrawn, which the state's committed set holds and the
+                    // walk can't tell: one brought by a merge is built for.
+                    Some((false, parents, false)) => {
+                        commits.insert(c);
+                        named.extend(parents.iter().copied());
+                    }
+                    _ => return Err("a merge brings a commit the state can't place"),
                 }
             }
         }
         // An episode readers have written again: a forget, a narrowed ACL or a new version, which its commit may
         // take away. Rows of a new commit are looked for in every file: one written before its commit lands
-        // counts with it.
+        // counts with it. Any such row counts, even one that seems to say again what the state holds: its ACL,
+        // time or document can each take memory away in ways the state alone can't rule out.
         let known = |e: &str| {
             self.acls.contains_key(e)
                 || self.retracted.contains(e)
@@ -1148,30 +1292,105 @@ impl Vis {
             (0..b.num_rows())
                 .any(|i| (all || commits.contains(commit.value(i))) && known(id.value(i)))
         };
+        let deleted_sources: HashSet<&str> = self
+            .retraction_targets
+            .iter()
+            .filter_map(|t| t.strip_prefix("source:"))
+            .collect();
+        let now_us = now_micros();
         if episodes.iter().any(|b| written_again(b, true)) {
-            return Some("an episode written again");
+            return Err("an episode written again");
         }
+        let mut added = Added::default();
         if commits.is_empty() {
-            return None;
+            return Ok(added);
         }
-        if now[1].iter().any(|b| written_again(b, false)) {
-            return Some("an episode written again");
+        // The new commits' episodes: each a new one (any other is written again, above), there for readers as a
+        // build would have it: under its newest ACL (forgotten if that holds no one), and hidden when any row of
+        // it carries a source a delete names or is past retention.
+        // Each row is looked at once more only when its episode is one of the new commits': the rest of the table
+        // costs a lookup a row.
+        let mut new_ids: HashSet<&str> = HashSet::new();
+        for b in now[1].iter() {
+            if written_again(b, false) {
+                return Err("an episode written again");
+            }
+            let (commit, id) = (
+                b.column_by_name("commit_id")
+                    .expect("commit_id")
+                    .as_string::<i32>(),
+                b.column_by_name("episode_id")
+                    .expect("episode_id")
+                    .as_string::<i32>(),
+            );
+            for i in 0..b.num_rows() {
+                if commits.contains(commit.value(i)) {
+                    new_ids.insert(id.value(i));
+                }
+            }
+        }
+        let mut hidden: HashSet<&str> = HashSet::new();
+        let mut rows: Vec<(String, i64, Vec<String>)> = vec![];
+        for b in now[1].iter() {
+            let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+            let (commit, id, acl, source) = (
+                text("commit_id"),
+                text("episode_id"),
+                text("acl"),
+                text("source"),
+            );
+            let time = |c: &str| {
+                b.column_by_name(c)
+                    .expect(c)
+                    .as_primitive::<TimestampMicrosecondType>()
+                    .clone()
+            };
+            let (occurred, recorded) = (time("occurred_at"), time("recorded_at"));
+            for i in 0..b.num_rows() {
+                if !new_ids.contains(id.value(i)) {
+                    continue;
+                }
+                let deleted = deleted_sources.contains(source.value(i));
+                let ends = self.retention.max_age_us(source.value(i)).map(|age| {
+                    let at = (!occurred.is_null(i)).then(|| occurred.value(i));
+                    at.unwrap_or_default().saturating_add(age)
+                });
+                if deleted || ends.is_some_and(|t| t <= now_us) {
+                    hidden.insert(id.value(i));
+                }
+                if !commits.contains(commit.value(i)) {
+                    continue;
+                }
+                if let Some(t) = ends {
+                    added.fresh_until = Some(added.fresh_until.map_or(t, |f| f.min(t)));
+                }
+                let at = (!recorded.is_null(i)).then(|| recorded.value(i));
+                rows.push((
+                    id.value(i).to_string(),
+                    at.unwrap_or(i64::MIN),
+                    split_list(acl.value(i)),
+                ));
+            }
+        }
+        for (id, acl) in latest_acls(rows) {
+            if !hidden.contains(id.as_str()) && !acl.iter().all(|a| a == FORGOTTEN) {
+                added.episodes.insert(id, acl);
+            }
         }
         // A side row written before its commit takes effect with it.
-        for t in &now[2..] {
+        for (t, why) in now[2..].iter().zip(SIDE_COMMITTED) {
             for b in t.iter() {
                 let Some(c) = b.column_by_name("commit_id") else {
                     continue;
                 };
                 let c = c.as_string::<i32>();
                 if (0..c.len()).any(|i| commits.contains(c.value(i))) {
-                    return Some(
-                        "a quote, schema, closure, retraction, retention or decision committed",
-                    );
+                    return Err(why);
                 }
             }
         }
-        None
+        added.commits = commits.into_iter().map(str::to_string).collect();
+        Ok(added)
     }
 
     /// Whether this state lost anything a reader could read in `prev`, the state it follows: an episode,
@@ -5097,10 +5316,17 @@ impl Store {
             .collect())
     }
 
-    /// Pin a read session to the branch's current ledger state (D-9).
+    /// [`Store::lagging_visibility`] for a read that asks whether a commit or an episode exists: what was recorded
+    /// since the state was built comes with it ([`View`]), so it is found, and what was taken away never lags.
+    pub async fn lagging_view(&self, scope: &Scope, branch: &str) -> Result<View> {
+        let (vis, added) = self.view_of(scope, branch, None, true).await?;
+        Ok(View { vis, added })
+    }
+
     /// [`Store::visibility`] that may be the last state while the next is built ([`Store::pin_lagging`]), for a read
     /// that needn't hold what was just recorded and must never hold what was just taken away. Not for a check of
-    /// what exists: an episode recorded since is unknown to it, and [`Vis::is_gone`] counts an unknown one gone.
+    /// what exists: an episode recorded since is unknown to it, and [`Vis::is_gone`] counts an unknown one gone
+    /// ([`Store::lagging_view`] knows it).
     pub async fn lagging_visibility(&self, scope: &Scope, branch: &str) -> Result<Arc<Vis>> {
         self.visibility_of(scope, branch, None, true).await
     }
@@ -5119,6 +5345,7 @@ impl Store {
         })
     }
 
+    /// Pin a read session to the branch's current ledger state (D-9).
     pub async fn pin(&self, scope: &Scope, branch: &str) -> Result<Session> {
         Ok(Session {
             scope: scope.clone(),
@@ -6075,7 +6302,9 @@ impl Store {
             async move {
                 tokio::time::sleep_until(due.into()).await;
                 let started = Instant::now();
-                let built = store.visibility_of(&scope, &branch, None, false).await;
+                let built = VIS_BACKGROUND
+                    .scope((), store.visibility_of(&scope, &branch, None, false))
+                    .await;
                 let lagged = match store.vis_refresh.lock().unwrap().get_mut(&key) {
                     Some(r) => {
                         r.scheduled = false;
@@ -6109,6 +6338,17 @@ impl Store {
         pinned: Option<(&str, &[String])>,
         may_lag: bool,
     ) -> Result<Arc<Vis>> {
+        Ok(self.view_of(scope, branch, pinned, may_lag).await?.0)
+    }
+
+    /// [`Store::visibility_of`], with what was added since when the state is the last one ([`Added`]).
+    async fn view_of(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        pinned: Option<(&str, &[String])>,
+        may_lag: bool,
+    ) -> Result<(Arc<Vis>, Arc<Added>)> {
         let ns = scope.namespace();
         // When the tables were read: a write after it isn't in what is built from them.
         let read_at = Instant::now();
@@ -6150,7 +6390,8 @@ impl Store {
                 .map(|(_, v)| v.clone())
         };
         if let Some(v) = cached() {
-            return Ok(v);
+            metrics::VIS_READS.with_label_values(&["current"]).inc();
+            return Ok((v, Arc::default()));
         }
         // Main's last state while the next is built in the background, when what changed since only adds memory:
         // readers never wait on a build for what a write added, and a removal is never served late.
@@ -6175,30 +6416,58 @@ impl Store {
                 .unwrap()
                 .get(&key)
                 .and_then(|r| r.checked.clone());
-            let checked = checked.is_some_and(|(c, v)| {
-                Arc::ptr_eq(&v, &last) && c.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
+            let checked = checked.filter(|(c, v, added)| {
+                Arc::ptr_eq(v, &last)
+                    && c.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
+                    && added.fresh_until.is_none_or(|t| now_micros() < t)
             });
-            let why = match checked {
-                true => None,
-                false => {
+            let found = match checked {
+                Some((_, _, added)) => Ok(added),
+                None => {
                     let (last, ns, built_from, stamp) =
                         (last.clone(), ns.clone(), built_from.clone(), stamp.clone());
                     tokio::task::spawn_blocking(move || last.only_added(&ns, &built_from, &stamp))
                         .await?
+                        .map(Arc::new)
                 }
             };
-            match why {
-                None => {
+            match found {
+                Ok(added) => {
                     {
                         let mut all = self.vis_refresh.lock().unwrap();
                         let r = all.entry(key.clone()).or_default();
-                        r.checked = Some((stamp, last.clone()));
+                        r.checked = Some((stamp.clone(), last.clone(), added.clone()));
                         r.lagged += 1;
                     }
-                    self.refresh_vis_later(scope, branch, key, last.built_at + every);
-                    return Ok(last);
+                    self.refresh_vis_later(scope, branch, key.clone(), last.built_at + every);
+                    metrics::VIS_READS.with_label_values(&["lagged"]).inc();
+                    if vis_oracle() {
+                        // A fresh build of the same tables: what the lagged read held, it must hold too.
+                        let fresh =
+                            Box::pin(self.visibility_of(scope, branch, None, false)).await?;
+                        let same_tables =
+                            self.vis.lock().unwrap().get(&key).is_some_and(|(s, v)| {
+                                Arc::ptr_eq(v, &fresh)
+                                    && s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
+                            });
+                        let view = View {
+                            vis: last.clone(),
+                            added: added.clone(),
+                        };
+                        if same_tables && let Some(why) = view.lost_in(&fresh) {
+                            metrics::VIS_ORACLE_DIVERGENCE.inc();
+                            eprintln!(
+                                "visibility oracle: a lagged read of {ns} held what a fresh build took away: {why}"
+                            );
+                            anyhow::bail!(
+                                "visibility oracle: a lagged read of {ns} held what a fresh build took away: {why}"
+                            );
+                        }
+                    }
+                    return Ok((last, added));
                 }
-                Some(why) => {
+                Err(why) => {
+                    metrics::VIS_LAG_REFUSED.with_label_values(&[why]).inc();
                     static SAID: std::sync::LazyLock<Mutex<Instant>> =
                         std::sync::LazyLock::new(|| {
                             Mutex::new(Instant::now() - Duration::from_secs(60))
@@ -6211,6 +6480,7 @@ impl Store {
                 }
             }
         }
+        metrics::VIS_READS.with_label_values(&["built"]).inc();
         // One build of this state at a time: a reader that waited for another's build takes it, if it was
         // built from the same tables this reader read.
         let gate = self
@@ -6230,7 +6500,7 @@ impl Store {
         };
         let _building = gate.lock().await;
         if let Some(v) = cached() {
-            return Ok(v);
+            return Ok((v, Arc::default()));
         }
         // The state this one follows, to tell whether memory lost anything since (`Vis::removals`). A
         // pinned read's state follows no other.
@@ -6259,7 +6529,7 @@ impl Store {
             && p.fresh_until.is_none_or(|t| now_micros() < t)
         {
             self.vis.lock().unwrap().insert(key, (stamp, p.clone()));
-            return Ok(p);
+            return Ok((p, Arc::default()));
         }
         // What a slow build says: which of its tables changed since the state it follows, and how big they are.
         const STAMPED: [&str; 8] = [
@@ -6557,6 +6827,12 @@ impl Store {
         .await??;
         let (vis, steps) = vis;
         let took = build_started.elapsed();
+        metrics::VIS_BUILD_SECONDS
+            .with_label_values(&[match VIS_BACKGROUND.try_with(|_| ()).is_ok() {
+                true => "background",
+                false => "read",
+            }])
+            .observe(took.as_secs_f64());
         static SLOW_BUILD: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
             Duration::from_millis(
                 std::env::var("AMPUP_MEMORY_SLOW_VISIBILITY_MS")
@@ -6599,7 +6875,7 @@ impl Store {
             }
         }
         cached.insert(key, (stamp, vis.clone()));
-        Ok(vis)
+        Ok((vis, Arc::default()))
     }
 
     /// A side table's rows (schemas, closures); none when the scope predates the table and no one

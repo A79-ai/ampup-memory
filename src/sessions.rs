@@ -1088,10 +1088,10 @@ pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
         return Ok(all);
     }
     // As the log's own rows are read: one citing an episode erased or retracted since is gone with it.
-    let vis = store.visibility(scope, MAIN).await?;
+    let view = store.lagging_view(scope, MAIN).await?;
     let held: Vec<Logged> = held
         .into_iter()
-        .filter(|l| !l.episodes.iter().any(|e| vis.is_gone(e)))
+        .filter(|l| !l.episodes.iter().any(|e| view.is_gone(e)))
         .collect();
     for mut h in held {
         match all.iter_mut().find(|l| l.answer_id == h.answer_id) {

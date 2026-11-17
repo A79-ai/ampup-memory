@@ -1901,7 +1901,7 @@ pub async fn trail(
     let session = store.pin_lagging(scope, crate::MAIN).await?;
     let space = Space::team();
     let map = read_map(&session, store, who, &space).await?;
-    let log = crate::qa_log::list_lagging(store, scope).await?;
+    let log = crate::qa_log::list(store, scope, None).await?;
     let by_id: BTreeMap<&str, &crate::qa_log::Logged> =
         log.iter().map(|l| (l.answer_id.as_str(), l)).collect();
     let Some(m) = &map else {
@@ -2119,7 +2119,7 @@ pub async fn usage(
     };
     let bar = crate::sessions::evidence_bar(store, scope).await?;
     let tallies = crate::sessions::evidence(store, scope).await?;
-    let log = crate::qa_log::list_lagging(store, scope).await?;
+    let log = crate::qa_log::list(store, scope, None).await?;
     let conversation = m.conversation();
     let wanted = m
         .notes

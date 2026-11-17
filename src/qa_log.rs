@@ -21,7 +21,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, Store, Vis, append, now_micros,
+    Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, Store, View, append, now_micros,
     optional_f64, optional_strings, split_list, strings, timestamps, ts,
 };
 
@@ -703,20 +703,12 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
 /// (committed, not retracted, not erased or forgotten) is applied to them on every call, from main's visibility
 /// as it is now. Never cached by time.
 pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Vec<Logged>> {
-    let vis = store.visibility(scope, MAIN).await?;
+    // Main's last state may serve while the next is built: what was recorded since comes with it, so an entry
+    // logged a moment ago is listed, and nothing taken away is.
+    let view = store.lagging_view(scope, MAIN).await?;
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
     let decoded = decoded(scope, rows);
-    Ok(newest(&vis, &decoded, goal))
-}
-
-/// [`list`] read through main's last visibility state while the next is built ([`Store::lagging_visibility`]),
-/// for a page that shows the log: it never holds what was just taken away (a forget, a retraction, an erasure),
-/// but a row written a moment ago may not be in it yet. Never for finding an entry just written.
-pub async fn list_lagging(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
-    let vis = store.lagging_visibility(scope, MAIN).await?;
-    let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
-    let decoded = decoded(scope, rows);
-    Ok(newest(&vis, &decoded, None))
+    Ok(newest(&view, &decoded, goal))
 }
 
 /// One row of the log as written, decoded.
@@ -852,7 +844,7 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
 }
 
 /// The answers `vis` lets be read, each as its newest row; only `goal`'s with one; newest first.
-fn newest(vis: &Vis, rows: &[Row], goal: Option<&str>) -> Vec<Logged> {
+fn newest(view: &View, rows: &[Row], goal: Option<&str>) -> Vec<Logged> {
     // Each answer's newest row, except that a session its agent ended is final: no row without that end (a
     // conversation kept, or the sweep's idle end, from a read taken before the end landed) supersedes it.
     let mut newest: BTreeMap<&str, ((bool, i64), usize)> = BTreeMap::new();
@@ -866,9 +858,9 @@ fn newest(vis: &Vis, rows: &[Row], goal: Option<&str>) -> Vec<Logged> {
         let l = &r.logged;
         // An answer citing an episode retracted or erased since is gone with it, even one logged while the
         // erasure ran (its rows are swept by the next erasure in the scope), as is one citing a retracted fact.
-        if !vis.committed.contains(&r.commit)
-            || l.episodes.iter().any(|e| vis.is_gone(e))
-            || l.cited.iter().any(|f| vis.retracted_facts.contains(f))
+        if !view.is_committed(&r.commit)
+            || l.episodes.iter().any(|e| view.is_gone(e))
+            || l.cited.iter().any(|f| view.vis.retracted_facts.contains(f))
         {
             continue;
         }
