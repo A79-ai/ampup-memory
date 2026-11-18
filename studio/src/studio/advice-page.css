@@ -77,6 +77,52 @@
   color: var(--ink);
 }
 
+.ap-detail .ap-tiles {
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+}
+.ap-sessions {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--line);
+}
+.ap-sessions li {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+.ap-session {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ap-session-q {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: var(--link);
+}
+.ap-session:hover .ap-session-q {
+  text-decoration: underline;
+}
+.ap-session-out {
+  flex: none;
+  white-space: nowrap;
+  font-size: 13px;
+}
 .ap-tiles {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
@@ -116,13 +162,16 @@
 
 .ap-split {
   display: grid;
-  grid-template-columns: minmax(260px, 340px) 1fr;
+  /* The detail may shrink to its column: nothing in it pushes the page wider than the window. */
+  grid-template-columns: minmax(240px, 320px) minmax(0, 1fr);
   border-top: 1px solid var(--line);
   min-height: 520px;
 }
 .ap-list {
   border-right: 1px solid var(--line);
   overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
   max-height: 75vh;
 }
 .ap-filter {
@@ -185,6 +234,22 @@
   justify-content: space-between;
   align-items: center;
   gap: 10px;
+  min-width: 0;
+}
+/* A long situation wraps; its count stays beside it. */
+.ap-item-top b {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ap-item-top .ap-num {
+  flex: none;
+}
+/* The category line gives way to the bar: cut short, never wider than the row. */
+.ap-item-sub > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .ap-bar {
   display: flex;

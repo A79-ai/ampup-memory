@@ -262,3 +262,25 @@
     }
   }
 }
+
+/* While Home's reads are out: each tile's and each row's place, shimmering (the .sk shimmer is memory.css's). */
+.memory {
+  .hm-tile-sk {
+    gap: var(--s2);
+    box-shadow: none;
+    min-height: 86px;
+    justify-content: center;
+  }
+  .hm-tile-sk .sk-n {
+    height: 24px;
+    width: 42%;
+  }
+  .hm-tile-sk .sk-label {
+    height: 12px;
+    width: 70%;
+  }
+  .hm-need-sk {
+    height: 44px;
+    border-radius: var(--r);
+  }
+}
