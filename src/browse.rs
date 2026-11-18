@@ -181,17 +181,18 @@ pub async fn run(
 /// The scope's branches, main first, each with the compiled skills the caller may read on it: a memory build
 /// often compiles on a branch of its own, so a reader on main learns where to look.
 async fn branches(store: &Store, scope: &Scope, who: &Principal) -> Result<Value> {
-    let mut names: Vec<String> = store.branch_heads(scope).await?.into_keys().collect();
+    // Listed only: the ledger as this server holds it, and each branch's skills read at once.
+    let mut names: Vec<String> = store.branch_heads_held(scope).await?.into_keys().collect();
     names.sort_by_key(|b| (b.as_str() != crate::MAIN, b.clone()));
     if names.is_empty() {
         names.push(crate::MAIN.to_string());
     }
-    let mut out = vec![];
-    for b in names {
-        let session = store.pin(scope, &b).await?;
-        let skills = skill_keys(&session, who).len();
-        out.push(json!({"name": b, "skills": skills}));
-    }
+    let pinned = futures::future::try_join_all(names.iter().map(|b| store.pin(scope, b))).await?;
+    let out: Vec<Value> = names
+        .into_iter()
+        .zip(pinned)
+        .map(|(b, session)| json!({"name": b, "skills": skill_keys(&session, who).len()}))
+        .collect();
     Ok(json!({"branches": out}))
 }
 

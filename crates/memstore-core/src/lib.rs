@@ -6245,6 +6245,22 @@ impl Store {
         Ok(Ledger::from_batches(&snap.rows, &scope.namespace()).reachable(heads))
     }
 
+    /// [`Store::branch_heads`] from the ledger as this server holds it (at most `AMPUP_MEMORY_MAX_STALENESS_MS`
+    /// behind, refreshed in the background): for a page that lists the branches, never to decide whether one
+    /// exists before writing to it.
+    pub async fn branch_heads_held(&self, scope: &Scope) -> Result<BTreeMap<String, Vec<String>>> {
+        let ledger = self.ledger(scope).await?;
+        let branches: BTreeSet<&str> = ledger.rows.iter().map(|r| r.branch.as_str()).collect();
+        Ok(branches
+            .into_iter()
+            .map(|b| {
+                let mut heads = ledger.heads(b);
+                heads.sort();
+                (b.to_string(), heads)
+            })
+            .collect())
+    }
+
     /// Every branch of the scope with its heads, read from the catalog now (main has none before its first
     /// commit).
     pub async fn branch_heads(&self, scope: &Scope) -> Result<BTreeMap<String, Vec<String>>> {
