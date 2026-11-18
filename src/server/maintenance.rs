@@ -295,7 +295,7 @@ impl Config {
         if self.window != Window::Off {
             line.push_str(&format!(
                 "; one scope at a time, {}s apart, budget {}, dream step up to {}s a scope; rewrites (table \
-                 compaction) run only then",
+                 compaction) run only then, but the directory's past its file count",
                 self.pace.as_secs_f64(),
                 self.budget
                     .map_or("until the window closes".into(), |b| format!("{}s", b.as_secs())),

@@ -6632,9 +6632,14 @@ impl Store {
                 Ok(committed) => {
                     let mut after = (*base).clone();
                     after.apply(&events);
+                    // The snapshot these events made, only where it is the table's current one and sits right on the
+                    // one they were planned against: a commit whose answer was lost comes back as the table found
+                    // holding it, maybe with another server's change (or a compaction) on top, which `after` lacks.
+                    let planned = table.metadata().current_snapshot().map(|s| s.snapshot_id());
                     let sid = committed
                         .metadata()
                         .current_snapshot()
+                        .filter(|s| s.parent_snapshot_id() == planned)
                         .map(|s| s.snapshot_id());
                     return self
                         .directory_written(read_at, sid, Arc::new(after), events)
