@@ -240,3 +240,25 @@
     }
   }
 }
+
+/* With the host drawing the sections, Home fills the host's page: no width caps, and from 1280px its
+   sections (what needs you, what it learned, what it answered, what it holds back) in two columns under the
+   title and the dream, which keep the whole width. */
+.memory-studio[data-navigation="host"] .memory {
+  .hm,
+  .hm-dream,
+  .hm-needs {
+    max-width: none;
+  }
+  @media (min-width: 1280px) {
+    .hm {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      column-gap: var(--s8);
+      align-items: start;
+    }
+    .hm > :not(.hm-sec) {
+      grid-column: 1 / -1;
+    }
+  }
+}
