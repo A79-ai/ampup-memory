@@ -197,7 +197,7 @@ export function Home({
       <a className="btn" href={href(ask)}>
         <Icon name="chat" size={14} /> Ask
       </a>
-      <a className="btn" href={href({ kind: "search", query: "" })}>
+      <a className="btn hm-search" href={href({ kind: "search", query: "" })}>
         <Icon name="search" size={14} /> Search
       </a>
     </div>

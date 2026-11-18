@@ -284,3 +284,8 @@
     border-radius: var(--r);
   }
 }
+
+/* A host that draws the sections has its own search box: Home doesn't offer a second. */
+.memory-studio[data-navigation="host"] .memory .hm-search {
+  display: none;
+}
