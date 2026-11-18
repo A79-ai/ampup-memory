@@ -520,9 +520,25 @@
     background: var(--error-soft);
     color: var(--error);
   }
+  /* A note says how to read the page (what Sessions holds, what Learned is narrowed to): quiet, in the page's
+     own ink, with its links underlined. Only errors are colored. */
   .banner-note {
-    background: var(--warn-soft);
-    color: var(--warn);
+    background: var(--sunken);
+    color: var(--ink-2);
+  }
+  .banner-note > .icon {
+    color: var(--muted);
+    flex: none;
+  }
+  .banner-note .link {
+    color: var(--ink);
+    font-weight: 550;
+    text-decoration: underline;
+    text-decoration-color: var(--line-strong);
+    text-underline-offset: 3px;
+  }
+  .banner-note .link:hover {
+    text-decoration-color: currentColor;
   }
 
   .main {
@@ -2475,5 +2491,31 @@
     border-radius: 0;
     background: none;
     padding: 0;
+  }
+}
+
+/* With the host drawing the sections, a banner is a rounded note above the page, apart from what follows. */
+.memory-studio[data-navigation="host"] .memory {
+  .banners:not(:empty) {
+    display: grid;
+    gap: var(--s2);
+    margin-bottom: var(--s4);
+  }
+  .banner {
+    padding: var(--s3) var(--s4);
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    line-height: 1.5;
+  }
+  .banner-note {
+    align-items: flex-start;
+    flex-wrap: nowrap;
+  }
+  .banner-note > .icon {
+    margin-top: 3px;
+  }
+  .pane-inner > .banner,
+  .learned-summary > .banner {
+    margin-bottom: var(--s4);
   }
 }
