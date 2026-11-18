@@ -15,7 +15,7 @@ Apache Iceberg tables in a catalog and bucket you run.
 
 ## Install
 
-AmpUp also runs it for you: [hosted AmpUp Memory](https://memory.ampup.ai) needs no install beyond the plugin, and
+AmpUp also runs it for you: [hosted AmpUp Memory](https://memory.ampup.ai/?utm_source=github&utm_medium=readme) needs no install beyond the plugin, and
 its Starter plan is free for 30 days ([hosted quickstart](https://docs.ampup.ai/ampup-memory/quickstart#hosted)). To
 run it yourself:
 
