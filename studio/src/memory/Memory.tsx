@@ -371,6 +371,34 @@ export interface MemoryStudioProps {
    * actions and a new memory's guide. Without them, Home says how instead.
    */
   connect?: { sources?: string; agents?: string };
+  /**
+   * Who draws the sections' sidebar: the pages (`sidebar`, the default), or the host (`host`), which is then told
+   * the sections through `onNavigation` and draws them in its own navigation. With `host` the pages keep the memory
+   * and branch pickers in a bar above the section, and leave ⌘K to the host (`/` still opens Search).
+   */
+  navigation?: "sidebar" | "host";
+  /** The sections this person has, and the one open, each time they change (for a host that draws them). */
+  onNavigation?: (nav: StudioNavigation) => void;
+}
+
+/** A section the host may draw: its link is the hash to set on the page that shows the studio. */
+export interface StudioNavItem {
+  id: string;
+  label: string;
+  /** The view's hash (`#/…`), to put after the host page's path. */
+  hash: string;
+  /** The section open now. */
+  current: boolean;
+  /** A count to show beside it (the Schema's types), when there is one. */
+  count?: number;
+}
+export interface StudioNavGroup {
+  /** The group's heading ("" for the first, ungrouped one). */
+  group: string;
+  items: StudioNavItem[];
+}
+export interface StudioNavigation {
+  groups: StudioNavGroup[];
 }
 
 /**
@@ -389,7 +417,10 @@ export function MemoryStudio({
   admin: isAdmin,
   theme = "light",
   connect,
+  navigation = "sidebar",
+  onNavigation,
 }: MemoryStudioProps) {
+  const hostNav = navigation === "host";
   // Every call the pages make below goes through it.
   setTransport(transport);
   // What the transport reaches: what it says it does at once, what it probes once the server answers.
@@ -403,7 +434,11 @@ export function MemoryStudio({
   }, [transport, org]);
   const can: Resolved = caps?.of === transport && caps.org === org ? caps.caps : given(transport);
   const admin = (isAdmin ?? true) && can.admin;
-  const root = { className: "memory-studio", "data-studio-theme": theme };
+  const root = {
+    className: "memory-studio",
+    "data-studio-theme": theme,
+    "data-navigation": hostNav ? "host" : undefined,
+  };
   const hash = useSyncExternalStore(subscribe, () => location.hash);
   const search = useSyncExternalStore(subscribe, () => location.search);
   // A view's options (`?…` after it) are read by the view itself: changing one doesn't move the focus.
@@ -494,7 +529,7 @@ export function MemoryStudio({
         e.target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
       if (
         canBrowse &&
-        (((e.metaKey || e.ctrlKey) && e.key === "k") || (e.key === "/" && !typing))
+        ((!hostNav && (e.metaKey || e.ctrlKey) && e.key === "k") || (e.key === "/" && !typing))
       ) {
         e.preventDefault();
         if (fromHash(location.hash)?.kind !== "search") go({ kind: "search", query: "" });
@@ -506,7 +541,7 @@ export function MemoryStudio({
     };
     addEventListener("keydown", on);
     return () => removeEventListener("keydown", on);
-  }, [canBrowse, go]);
+  }, [canBrowse, go, hostNav]);
 
   const choose = (s: { team?: string; branch?: string }) => {
     const q = new URLSearchParams();
@@ -588,7 +623,37 @@ export function MemoryStudio({
     </div>
   );
 
-  const nav = (
+  // For a host that draws the sections: tell it what they are whenever that changes.
+  const typeCount = schema?.types?.size;
+  const navigationKey = JSON.stringify([
+    visible.map((g) => [g.group, g.items.map((i) => i.id)]),
+    section,
+    typeCount,
+  ]);
+  useEffect(() => {
+    if (!onNavigation) return;
+    onNavigation({
+      groups: visible.map((g) => ({
+        group: g.group,
+        items: g.items.map((i) => ({
+          id: i.id,
+          label: i.label,
+          hash: toHash(i.to),
+          current: section === i.id,
+          count: i.id === "schema" && typeCount ? typeCount : undefined,
+        })),
+      })),
+    });
+    // `visible` is rebuilt every render: its key says when it changed.
+  }, [navigationKey, onNavigation]);
+
+  const nav = hostNav ? (
+    pickers ? (
+      <div className="memory studio-bar" aria-label="Memory being read">
+        {pickers}
+      </div>
+    ) : null
+  ) : (
     <aside className="memory studio-nav" aria-label="Memory sections">
       {pickers}
       {visible.map((g) => (

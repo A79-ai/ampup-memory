@@ -4,17 +4,17 @@
 .studio {
   --paper: #fdfcf7;
   --sheet: #ffffff;
-  --ink: #232428;
+  --ink: #232323;
   --ink-2: #4c4c4a;
   --faint: #7f7e7c;
   --rule: #e4e3de;
   --rule-soft: #efede8;
-  --band: #f3e4db;
+  --band: #e3efec;
   --hover: #f5f2ec;
   --out: #b04a3a;
   --watch: #b07a2e;
-  --within: #5e7a52;
-  --focus: #437dc6;
+  --within: #0f766e;
+  --focus: #00675b;
   --sans:
     "NeuMontreal", "Inter", "Atkinson Hyperlegible Next", ui-sans-serif, system-ui, -apple-system,
     "Segoe UI", sans-serif;
