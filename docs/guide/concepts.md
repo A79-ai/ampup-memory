@@ -46,11 +46,12 @@ An episode is one source record: a note, a call transcript, a Slack thread, an e
 
 | Type | Sources |
 |---|---|
-| `sales_call` | `meeting:`, `gong:`, `zoom:`, `recall:`, `ampup:meeting:` |
+| `sales_call` | `meeting:`, `gong:`, `zoom:`, `recall:`, `ampup:meeting:`, `granola:` |
 | `slack_thread` | `slack:` |
 | `email` | `gmail:`, `outlook:`, `email:` |
 | `crm_update` | `hubspot:`, `salesforce:`, `dynamicsCRM:`, `crm:` |
-| `doc` | `mcp:remember_memory:` (notes), `github:`, `linear:`, `sentry:`, `granola:`, `doc:`, `note:` |
+| `incident` | `sentry:` |
+| `doc` | `mcp:remember_memory:` (notes), `github:`, `linear:`, `doc:`, `note:` |
 
 A write whose source no type claims is refused. A corpus loaded with `ampup-memory load` may use any source; unclaimed
 ones read as `doc`. Each type says how its body splits into the units facts cite (a call's turn, a message, a

@@ -84,9 +84,7 @@ impl Origin {
         }
         match crate::episode_types::name_of_source(source) {
             Some("sales_call" | "email" | "slack_thread") => Origin::Stated,
-            Some("doc") if ["granola:", "note:"].iter().any(|p| source.starts_with(p)) => {
-                Origin::Stated
-            }
+            Some("doc") if source.starts_with("note:") => Origin::Stated,
             _ => Origin::Observed,
         }
     }

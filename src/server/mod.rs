@@ -12777,7 +12777,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     episode_type, and the first page adds `passages`: matching source text from episodes no hit cites, \
                     and with dates `arrived`: {from, to, episodes, by_kind, unread, unread_episodes}; \
                     `left_out_contradicted` counts claims of absence left out). \
-                    Every fact comes from an episode of a type (sales_call, slack_thread, email, crm_update, doc): \
+                    Every fact comes from an episode of a type (sales_call, slack_thread, email, crm_update, incident, doc): \
                     episode_type narrows the search to one or more, and start_session says how many of each this \
                     memory holds (memory_holds).",
                 "inputSchema": {"type": "object", "properties": {
@@ -12795,7 +12795,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                     "as_of": {"type": "string", "description": "A date (YYYY-MM-DD, the whole day) or RFC 3339 time: search the memory as it stood then (the values that held then, newer facts ranking higher as of then). Default: now, or the connection's as_of"},
                     "start_date": {"type": "string", "description": "A date or time: only facts first stated on or after it"},
                     "end_date": {"type": "string", "description": "A date (the whole day) or time: only facts first stated on or before it"},
-                    "episode_type": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Only facts (and passages) from episodes of this type or these types (sales_call, email, slack_thread, crm_update, doc); start_session says how many of each this memory holds"},
+                    "episode_type": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Only facts (and passages) from episodes of this type or these types (sales_call, email, slack_thread, crm_update, incident, doc); start_session says how many of each this memory holds"},
                 }, "required": ["query"]},
         }),
         json!({
