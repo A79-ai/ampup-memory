@@ -1703,6 +1703,7 @@ pub async fn serve_with(
         }));
         // The window is looked at as often as the rounds run, at least every minute.
         maintenance::start(&state, window, Duration::from_secs(every.min(60)));
+        compaction::watch_directory(&state, compaction::Config::directory_from_env()?)?;
     }
     // What the first reads after a start need, loaded now rather than in a caller's request: the ledger every
     // scope's visibility reads (minutes to read cold where it holds thousands of files), the directory, and
