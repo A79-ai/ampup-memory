@@ -15569,8 +15569,8 @@ fn remember_args(args: &Value) -> Result<(&str, &str)> {
     remember_args_as(args, false)
 }
 
-/// [`remember_args`], where `learned` (what a person added in Studio, which `/learn` files) lets the source be the
-/// one the server files that under ([`crate::origin::LEARNED`]): no caller's note may take it.
+/// [`remember_args`], where `learned` (what a person added in Studio, which `/learn` files) lets the source be one the
+/// server files that under ([`crate::origin::LEARNED`], [`crate::origin::RECORDED`]): no caller's note may take it.
 fn remember_args_as(args: &Value, learned: bool) -> Result<(&str, &str)> {
     let source = args["source"].as_str().unwrap_or_default().trim();
     let body = args["body"].as_str().unwrap_or_default();
@@ -15582,7 +15582,7 @@ fn remember_args_as(args: &Value, learned: bool) -> Result<(&str, &str)> {
     if source
         .get(..9)
         .is_some_and(|s| s.eq_ignore_ascii_case("memstore:"))
-        && !(learned && crate::origin::learned(source))
+        && !(learned && (crate::origin::learned(source) || crate::origin::recorded(source)))
     {
         return Err(ToolError(format!(
             "source {source:?}: sources under memstore: are AmpUp Memory's own"
@@ -15684,7 +15684,7 @@ async fn commit_remembered(
     who: &Principal,
     args: &Value,
 ) -> Result<(String, String)> {
-    commit_note(state, store, scope, who, args, false).await
+    commit_note(state, store, scope, who, args, false, None).await
 }
 
 /// [`commit_remembered`] of what a person added in Studio (`/learn`), filed under [`crate::origin::LEARNED`] so it
@@ -15696,7 +15696,20 @@ async fn commit_learned(
     who: &Principal,
     args: &Value,
 ) -> Result<(String, String)> {
-    commit_note(state, store, scope, who, args, true).await
+    commit_note(state, store, scope, who, args, true, None).await
+}
+
+/// [`commit_learned`] of a recording a person added in Studio, its transcript filed as a call
+/// ([`crate::origin::RECORDED`]), said at `at` (microseconds) when it is known when it was recorded.
+async fn commit_recorded(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+    at: Option<i64>,
+) -> Result<(String, String)> {
+    commit_note(state, store, scope, who, args, true, at).await
 }
 
 async fn commit_note(
@@ -15706,6 +15719,7 @@ async fn commit_note(
     who: &Principal,
     args: &Value,
     learned: bool,
+    at: Option<i64>,
 ) -> Result<(String, String)> {
     let (source, body) = remember_args_as(args, learned)?;
     let (body, _) = redacted_for(store, scope, body).await?;
@@ -15753,6 +15767,9 @@ async fn commit_note(
     // episode, so nobody can re-ACL (hide or widen) or take over an episode another author wrote by
     // writing its body again. The newest ACL row of an id wins (`Store::episode_acls`).
     let mut ep = crate::Episode::sourced(&provenance(who, source), body.as_bytes(), &entries);
+    if let Some(at) = at {
+        ep.occurred_at = at;
+    }
     crate::episode_types::check(&ep).map_err(|e| ToolError(format!("{e:#}")))?;
     let readers = match entries.as_slice() {
         ["*"] => format!("everyone who reads {scope}"),
