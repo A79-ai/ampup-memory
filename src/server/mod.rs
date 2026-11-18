@@ -8658,12 +8658,14 @@ const LOCAL_ADMIN_OPS: [&str; 40] = [
     "retention",
 ];
 
-/// The `/admin` ops a provisioner key may send ([`SignIn::provisioner`]).
-const PROVISIONER_OPS: [&str; 5] = [
+/// The `/admin` ops a provisioner key may send ([`SignIn::provisioner`]). `set_schema` only as its handler
+/// allows one: a built-in by name, on an org it created that has no schema yet.
+const PROVISIONER_OPS: [&str; 6] = [
     "create_org",
     "set_auth0_org",
     "create_key",
     "set_limits",
+    "set_schema",
     "show",
 ];
 
@@ -8916,7 +8918,30 @@ async fn directory_change(
         // Type an org's memory with a built-in schema or one given inline; never a path on this server.
         let org = req["org"].as_str().unwrap_or_default();
         let dir = Directory::load(&store).await?;
-        if !superuser && !dir.is_admin(who.user(), via, org) {
+        if let Some(key) = &via.provisioner {
+            // A sign-up service gives the orgs it created a starting schema, as it gives them their limits: a
+            // built-in by name, never one written by the caller, never proposed, and never over a schema the
+            // org has (its admins' to change), which `if_unset` below keeps.
+            let refused =
+                |why: &str| -> anyhow::Error { Refused(format!("a provisioner key {why}")).into() };
+            if !dir
+                .orgs
+                .get(org)
+                .is_some_and(|o| crate::people::directory::created_by(o, key))
+            {
+                return Err(refused(&format!(
+                    "sets the schema of only the orgs it created, and {org:?} is not one"
+                )));
+            }
+            if !req["schema"].is_string() {
+                return Err(refused("sets a built-in schema, by name, only"));
+            }
+            if req["propose"] == true || req["breaking"] == true {
+                return Err(refused(
+                    "sets a new org's first schema, and proposes no change",
+                ));
+            }
+        } else if !superuser && !dir.is_admin(who.user(), via, org) {
             return Err(Refused(format!(
                 "{} may not change org {org} (only its admins may)",
                 who.user()
@@ -8938,6 +8963,15 @@ async fn directory_change(
         // the org's schema now) and commits nothing.
         let dry_run = req["dry_run"] == true;
         let named = |s: &crate::query::schema::Schema| format!("{} v{}", s.name, s.version);
+        // `if_unset` (always, for a provisioner key): an org that has a schema keeps it, and the answer says so.
+        // A default applied at sign-up, or to orgs made before it, then never replaces what an admin chose, and
+        // sending it again commits nothing (each set is a new version).
+        if (req["if_unset"] == true || via.provisioner.is_some())
+            && let Some(have) = store.schema(&scope, MAIN).await?
+        {
+            let kept = format!("{org} memory keeps schema {}", named(&have));
+            return Ok(json!({"changes": [], "kept": kept, "dry_run": dry_run}));
+        }
         let owned = crate::schema_change::owned(&store, &scope)
             .await
             .map_err(|e| Refused(format!("{e:#}")))?;
