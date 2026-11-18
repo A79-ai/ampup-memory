@@ -11,10 +11,10 @@
   --line: #37373b;
   --accent: #ecebe6;
   --accent-ink: #18181a;
-  --accent-soft: #163a35;
-  --accent-text: #80b8b2;
-  --gold: #4d9c93;
-  --link: #80b8b2;
+  --accent-soft: #2f2f33;
+  --accent-text: #dddcd7;
+  --gold: #ecebe6;
+  --link: #dddcd7;
   --error: #ec9483;
   --ok: #a3c293;
   --warn-bg: #3b3020;
@@ -32,13 +32,13 @@
   --faint: #8f8e8a;
   --line: #34343a;
   --line-strong: #5c5c62;
-  --accent: #4d9c93;
-  --accent-hover: #66aea6;
+  --accent: #ecebe6;
+  --accent-hover: #ffffff;
   --accent-ink: #18181a;
-  --accent-soft: #163a35;
-  --accent-text: #80b8b2;
-  --select: #163a35;
-  --link: #80b8b2;
+  --accent-soft: #2f2f33;
+  --accent-text: #dddcd7;
+  --select: #2f2f33;
+  --link: #dddcd7;
   --ok: #a3c293;
   --ok-soft: #263020;
   --warn: #dcaa60;
@@ -75,12 +75,12 @@
   --faint: #8f8e8a;
   --rule: #37373b;
   --rule-soft: #2c2c30;
-  --band: #163a35;
+  --band: #2f2f33;
   --hover: #2a2a2e;
   --out: #ec9483;
   --watch: #dcaa60;
   --within: #a3c293;
-  --focus: #80b8b2;
+  --focus: #dddcd7;
   color-scheme: dark;
 }
 [data-studio-theme="dark"] .memory .status-done {
@@ -96,10 +96,10 @@
     --line: #37373b;
     --accent: #ecebe6;
     --accent-ink: #18181a;
-    --accent-soft: #163a35;
-    --accent-text: #80b8b2;
-    --gold: #4d9c93;
-    --link: #80b8b2;
+    --accent-soft: #2f2f33;
+    --accent-text: #dddcd7;
+    --gold: #ecebe6;
+    --link: #dddcd7;
     --error: #ec9483;
     --ok: #a3c293;
     --warn-bg: #3b3020;
@@ -117,13 +117,13 @@
     --faint: #8f8e8a;
     --line: #34343a;
     --line-strong: #5c5c62;
-    --accent: #4d9c93;
-    --accent-hover: #66aea6;
+    --accent: #ecebe6;
+    --accent-hover: #ffffff;
     --accent-ink: #18181a;
-    --accent-soft: #163a35;
-    --accent-text: #80b8b2;
-    --select: #163a35;
-    --link: #80b8b2;
+    --accent-soft: #2f2f33;
+    --accent-text: #dddcd7;
+    --select: #2f2f33;
+    --link: #dddcd7;
     --ok: #a3c293;
     --ok-soft: #263020;
     --warn: #dcaa60;
@@ -160,12 +160,12 @@
     --faint: #8f8e8a;
     --rule: #37373b;
     --rule-soft: #2c2c30;
-    --band: #163a35;
+    --band: #2f2f33;
     --hover: #2a2a2e;
     --out: #ec9483;
     --watch: #dcaa60;
     --within: #a3c293;
-    --focus: #80b8b2;
+    --focus: #dddcd7;
     color-scheme: dark;
   }
   [data-studio-theme="system"] .memory .status-done {
