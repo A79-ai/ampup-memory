@@ -11,7 +11,7 @@ import type { Selection } from "../memory/types";
 // went, and the sessions themselves (memstore's `/browse {op: "advice_usage"}`). Everyone sees the org's counts;
 // the sessions are the reader's own, or everyone's for the org's admins. Admins ratify a note for the whole team
 // (`/admin {op: "ratify_advice"}`), and find the evidence and lookup tables under "Diagnostics". The note picked
-// is in the link (`#/v/?note=<key>`); where a note was learned from, run by run, is on the Learned page.
+// is in the link (`#/advice?note=<key>`); where a note was learned from, run by run, is on the Learned page.
 
 interface Session {
   id: string;

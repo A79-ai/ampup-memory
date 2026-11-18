@@ -8,7 +8,7 @@ import type { Child, Focus, Listing, Selection } from "./types";
 import { EmptyState, Icon } from "./ui";
 import type { Resolved } from "../transport";
 
-// Studio's Home (`#/w/`): the memory being read (the org's, or the team picked) as its builders see it. What
+// Studio's Home (`#/home`): the memory being read (the org's, or the team picked) as its builders see it. What
 // changed this week, what was answered from it, and what waits on the reader, each number a link into the
 // section that holds it. Every number comes from a read another section already makes; one with no cheap read is
 // left out, and one the reader may not make (an admin's, a review's) is too.
@@ -18,7 +18,7 @@ const WEEK_US = WEEK_DAYS * 86_400_000_000;
 /** The newest facts read to say where this week's came from (`count` is the whole week's, whatever this is). */
 const FACT_SAMPLE = 200;
 
-/** A link into a section: the focus, and its options (`#/r/?tab=conflicts`). */
+/** A link into a section: the focus, and its options (`#/review?tab=conflicts`). */
 export type HrefOf = (f: Focus, options?: Record<string, string>) => string;
 
 export interface HomeProps {
