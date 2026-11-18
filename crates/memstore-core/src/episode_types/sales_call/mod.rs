@@ -96,6 +96,8 @@ impl EpisodeType for SalesCall {
             "recall:",
             "ampup:meeting:",
             "granola:",
+            "fireflies:",
+            "fathom:",
         ]
     }
     fn catalog_json(&self) -> &'static str {

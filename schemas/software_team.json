@@ -117,7 +117,7 @@
     "A procedure's statements quote commands as the team wrote them: read the evidence (include: [\"evidence\"]) before running one. One person may be two subjects, by login and by name."
   ],
   "extract": {
-    "sources": {"prefixes": ["github:", "sentry:", "slack:", "granola:", "linear:"]},
+    "sources": {"prefixes": ["github:", "sentry:", "slack:", "granola:", "linear:", "hubspot:", "salesforce:", "dynamicsCRM:", "email:", "gong:", "fireflies:", "fathom:"]},
     "style": "statements",
     "facts_per_episode": 15
   }
