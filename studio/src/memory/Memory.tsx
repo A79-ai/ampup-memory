@@ -589,7 +589,8 @@ export function MemoryStudio({
             </option>
           ))}
         </select>
-      ) : (
+      ) : hostNav ? null : (
+        // A host names the org itself: the label says nothing more there.
         <div className="context-label mono" title="The memory you are reading">
           {me?.scope ?? `org:${org}`}
         </div>
@@ -611,7 +612,7 @@ export function MemoryStudio({
               </option>
             ))}
           </select>
-        ) : (
+        ) : hostNav ? null : (
           <div className="context-label" title="The branch you are reading">
             <Icon name="branch" size={14} />
             main

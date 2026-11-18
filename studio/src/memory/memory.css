@@ -2430,3 +2430,50 @@
     border-radius: 999px;
   }
 }
+
+/* With the host drawing the sections, a page sits on the host's own page: no frame of its own, no fixed
+   height scrolling inside it, and no bar when there's nothing to pick (one memory, one branch). */
+.memory-studio[data-navigation="host"] {
+  .memory.studio-bar:not(:has(select, input)) {
+    display: none;
+  }
+  .memory .app {
+    height: auto;
+    border: 0;
+    border-radius: 0;
+    overflow: visible;
+    grid-template-rows: auto auto auto;
+  }
+  .memory .app-page {
+    grid-template-rows: auto auto;
+  }
+  .memory .bar {
+    background: none;
+    padding-left: 0;
+    padding-right: 0;
+  }
+  .memory .pane {
+    overflow: visible;
+  }
+  .memory .pane-inner {
+    max-width: none;
+    margin: 0;
+    padding: var(--s5) 0 var(--s8);
+  }
+  .memory .app.drawer-open .pane-inner {
+    padding-left: var(--s5);
+  }
+  .memory.rv-shell {
+    border: 0;
+    border-radius: 0;
+    background: none;
+    padding: 0 0 var(--s8);
+    min-height: 0;
+  }
+  .panel.studio-goals {
+    border: 0;
+    border-radius: 0;
+    background: none;
+    padding: 0;
+  }
+}
