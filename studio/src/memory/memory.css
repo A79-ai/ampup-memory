@@ -2361,3 +2361,72 @@
 .md-table th {
   font-weight: 600;
 }
+
+/* With the host drawing the sections (`navigation="host"`), no page keeps a sidebar of its own: the Explorer's
+   tree is a column the "Folders" button shows and hides (hidden at first), and Tools lists its tools in a row
+   above the one picked. The host's search replaces the Explorer's search box. */
+.memory .app.hosted:not(.app-tools) {
+  .menu-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    width: auto;
+    padding: 0 10px;
+  }
+  .menu-label {
+    font-size: var(--t-sm);
+    font-weight: 600;
+  }
+  .search-open[hidden] {
+    display: none;
+  }
+  /* Below 900px the tree is already a drawer over the page (above); wider, a column beside it. */
+  @media (min-width: 901px) {
+    .main {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .main > .side {
+      display: none;
+    }
+    &.drawer-open .main {
+      grid-template-columns: 280px minmax(0, 1fr);
+    }
+    &.drawer-open .main > .side {
+      display: flex;
+    }
+  }
+}
+.memory .app.app-tools.hosted {
+  .main {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .main > aside.side {
+    position: static;
+    transform: none;
+    width: auto;
+    box-shadow: none;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    background: var(--surface-2);
+  }
+  .main > aside.side .side-scroll {
+    padding: var(--s2) var(--s3);
+    overflow: visible;
+  }
+  .main > aside.side .side-section,
+  .main > aside.side .side-note {
+    display: none;
+  }
+  .main > aside.side .tree {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: var(--s1);
+  }
+  .main > aside.side .tree-row {
+    width: auto;
+    padding: 4px 10px !important;
+    border-radius: 999px;
+  }
+}

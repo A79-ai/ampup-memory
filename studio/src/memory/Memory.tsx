@@ -866,7 +866,7 @@ export function MemoryStudio({
   let body: React.ReactNode;
   if (section === "explorer") {
     body = (
-      <div className={`app ${drawer ? "drawer-open" : ""}`}>
+      <div className={`app ${hostNav ? "hosted" : ""} ${drawer ? "drawer-open" : ""}`}>
         <header className="bar">
           <button
             className="icon-btn menu-btn"
@@ -874,12 +874,14 @@ export function MemoryStudio({
             onClick={() => setDrawer((d) => !d)}
           >
             <Icon name={drawer ? "close" : "menu"} />
+            {hostNav && <span className="menu-label">Folders</span>}
           </button>
           <div className="bar-title">
             <Icon name="explorer" size={16} /> Context tree
           </div>
           <button
             className="search-box search-open"
+            hidden={hostNav}
             onClick={() => {
               go({ kind: "search", query: "" });
               requestAnimationFrame(() => searchRef.current?.focus());
@@ -917,7 +919,7 @@ export function MemoryStudio({
     );
   } else if (section === "tools") {
     body = (
-      <div className="app app-page">
+      <div className={`app app-page app-tools ${hostNav ? "hosted" : ""}`}>
         {banners}
         <main className="main">
           <Tools
