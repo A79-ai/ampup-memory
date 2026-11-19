@@ -585,6 +585,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::extract::MODEL_TOKENS.clone()));
     metrics.register(Box::new(crate::limits::UNATTRIBUTED.clone()));
     metrics.register(Box::new(crate::extract::REFUSED_FACTS.clone()));
+    metrics.register(Box::new(crate::extract::EXTRACTED_FACTS.clone()));
     metrics.register(Box::new(crate::search::embed_cache::LOOKUPS.clone()));
     metrics.register(Box::new(crate::extract::cache::CALLS.clone()));
     metrics.register(Box::new(crate::metrics::STORE_COMMIT_FAILURES.clone()));
@@ -1345,12 +1346,17 @@ pub async fn serve_with(
                                         r.episodes, r.facts, r.refused, r.closed, r.conflicts, r.failed, r.unavailable
                                     );
                                 }
+                                // Labelled by an org the directory holds, else `-`, and refusals by why (a drop's
+                                // code, one of a set the engine names).
+                                let org = scope
+                                    .org_name()
+                                    .filter(|o| dir.as_ref().is_some_and(|d| d.orgs.contains_key(*o)));
+                                if r.facts > 0 {
+                                    crate::extract::EXTRACTED_FACTS
+                                        .with_label_values(&[org.unwrap_or("-")])
+                                        .inc_by(r.facts as u64);
+                                }
                                 if r.refused > 0 {
-                                    // Labelled by an org the directory holds, else `-`, and by why (a drop's code,
-                                    // one of a set the engine names).
-                                    let org = scope.org_name().filter(|o| {
-                                        dir.as_ref().is_some_and(|d| d.orgs.contains_key(*o))
-                                    });
                                     for (reason, n) in &r.refused_by {
                                         crate::extract::REFUSED_FACTS
                                             .with_label_values(&[org.unwrap_or("-"), reason])
