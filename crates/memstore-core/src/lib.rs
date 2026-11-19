@@ -6476,7 +6476,19 @@ impl Store {
         &self,
         held: Option<&HeldFold>,
     ) -> Result<(Option<Table>, Arc<directory::Folded>)> {
-        let (table, f) = self.fold_directory_from(held).await?;
+        // A compaction on the writer lease's holder deletes the files of the snapshots it replaced as soon as its
+        // swap lands, so a table loaded just before then may name files already gone: loaded again, it names the
+        // compacted ones.
+        let mut tries = 0u64;
+        let (table, f) = loop {
+            match self.fold_directory_from(held).await {
+                Err(e) if retry::is_swept(&e) && tries < 5 => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(20 * tries)).await;
+                }
+                r => break r?,
+            }
+        };
         self.dir.metrics.loaded(f.blocked);
         Ok((table, f))
     }
@@ -6599,7 +6611,15 @@ impl Store {
                 (table, f)
             };
             if let Some((after, events)) = tried.take() {
-                let since = directory_rows(&table, Some(after)).await?;
+                let since = match directory_rows(&table, Some(after)).await {
+                    Ok(since) => since,
+                    // Compacted since it was loaded (see `fold_directory`): read again.
+                    Err(e) if retry::is_swept(&e) => {
+                        tried = Some((after, events));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 if events.iter().all(|e| since.contains(e)) {
                     let sid = table.metadata().current_snapshot().map(|s| s.snapshot_id());
                     return self.directory_written(read_at, sid, base, events).await;
@@ -10011,6 +10031,19 @@ pub async fn appended(
                 return Ok(after);
             }
             Err(e) => anyhow::Error::from(e),
+        };
+        // The snapshot this try was made on had its files deleted by a compaction that landed meanwhile (its sweep
+        // deletes them at once): the new snapshot's manifest list is built from the parent's, which is gone, so the
+        // try failed before anything was sent to the catalog. That is a lost race like any other writer's commit:
+        // said as a refused commit, so the table is read again and a compare-and-set caller re-plans.
+        let e = match retry::is_swept(&e) {
+            true => anyhow::Error::from(iceberg::Error::new(
+                iceberg::ErrorKind::CatalogCommitConflicts,
+                format!(
+                    "the table was compacted under this commit, its snapshot's files are gone: {e:#}"
+                ),
+            )),
+            false => e,
         };
         let conflict = is_commit_conflict(&e);
         if attempt >= 100 || !(conflict || is_transient(&e) || commit_state_unknown(&e)) {
