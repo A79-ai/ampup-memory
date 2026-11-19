@@ -161,8 +161,8 @@ pub(super) async fn add(
             match super::upload::part(state, store, scope, who, whose, &author, raw).await {
                 Ok(super::upload::Part::Uploading(v)) => uploading.push(v),
                 Ok(super::upload::Part::Transcribing(v)) => transcribing.push(v),
-                Err(e) => match e.downcast_ref::<ToolError>() {
-                    Some(m) => refused.push(json!({"name": item_name(raw), "reason": m.0})),
+                Err(e) => match refusal(&e) {
+                    Some(why) => refused.push(json!({"name": item_name(raw), "reason": why})),
                     None => return Err(e),
                 },
             }
@@ -199,8 +199,8 @@ pub(super) async fn add(
                 );
             }
             // What the item itself is refused for (a body no episode type reads, say): that item alone.
-            Err(e) => match e.downcast_ref::<ToolError>() {
-                Some(m) => refused.push(json!({"name": item.name, "reason": m.0})),
+            Err(e) => match refusal(&e) {
+                Some(why) => refused.push(json!({"name": item.name, "reason": why})),
                 None => return Err(e),
             },
         }
@@ -386,6 +386,10 @@ pub(super) async fn file_media(
     let Ok(Some(t)) = &*crate::transcribe::TRANSCRIBER else {
         return Err(ToolError(NOT_TRANSCRIBED.into()).into());
     };
+    // Transcribing is model work the org pays for: refused before it is spent, past its allowance or its plan's end.
+    if let Some(l) = crate::limits::model_gate(scope.org_name()) {
+        return Err(l.into());
+    }
     let started = std::time::Instant::now();
     let heard = match within {
         Some(w) => t.transcribe_within(ext, bytes, w).await,
@@ -402,8 +406,17 @@ pub(super) async fn file_media(
             return Err(ToolError(why).into());
         }
     };
+    // Paid for now, whatever comes of it: counted against the org's monthly model tokens. Where the service didn't say
+    // how long the audio is, the last turn's start stands in.
+    let seconds = heard.seconds.unwrap_or_else(|| {
+        let last = heard.turns.last().map_or(0, |t| t.start_ms) as f64 / 1000.0;
+        eprintln!("transcribe {scope}: the service didn't say how long the audio is: counted as {last:.1} s");
+        last
+    });
+    let tokens = crate::transcribe::tokens_for(seconds);
+    crate::limits::count_for(scope.org_name(), tokens);
     eprintln!(
-        "transcribe {scope}: {} bytes of .{ext}, {} s of audio, {} turns, language {}, in {took:.1} s",
+        "transcribe {scope}: {} bytes of .{ext}, {} s of audio ({tokens} model tokens), {} turns, language {}, in {took:.1} s",
         bytes.len(),
         heard.seconds.map_or("?".to_string(), |s| format!("{s:.1}")),
         heard.turns.len(),
@@ -423,6 +436,15 @@ pub(super) async fn file_media(
         })
         .collect();
     file_recording(state, store, scope, who, whose, author, &rec).await
+}
+
+/// Why an item (or an upload) is refused, as its receipt says it: what it was refused for ([`ToolError`]), or the
+/// org's limit it ran into (a recording past the org's model tokens or its plan's end). None: a failure.
+pub(super) fn refusal(e: &anyhow::Error) -> Option<String> {
+    match e.downcast_ref::<ToolError>() {
+        Some(m) => Some(m.0.clone()),
+        None => crate::limits::LimitReached::of(e).map(|l| l.message.clone()),
+    }
 }
 
 /// Why a recording's file isn't read where this server doesn't transcribe.
