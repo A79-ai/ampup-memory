@@ -1426,10 +1426,8 @@ fn settle(
         };
         let at = r["at"].as_u64().map(|n| n as usize);
         let Some(unit) = episode_types::locate(units, &quote, at) else {
-            dropped.push(drop(
-                "no_quote",
-                "the quote is in no unit of the episode".into(),
-            ));
+            let (code, why) = missed_quote(units, &quote);
+            dropped.push(drop(code, why.into()));
             continue;
         };
         // At most 300 characters, ending at a word's end.
@@ -1591,6 +1589,41 @@ fn items(value: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Why a quote is in no unit of the episode, in a word a log may carry (never the quote's text): too short to
+/// place (`no_quote_short`), its words in the episode but not as written (`no_quote_reworded`, a paraphrase or
+/// words from several places), or not there (`no_quote_absent`).
+fn missed_quote(units: &[Unit], quote: &str) -> (&'static str, &'static str) {
+    if quote.trim().len() < 12 {
+        return (
+            "no_quote_short",
+            "the quote is too short to place in the episode",
+        );
+    }
+    let said: HashSet<String> = units
+        .iter()
+        .flat_map(|u| {
+            episode_types::squash(&u.text)
+                .split(' ')
+                .map(String::from)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let q = episode_types::squash(quote);
+    let words: Vec<&str> = q.split(' ').filter(|w| !w.is_empty()).collect();
+    let found = words.iter().filter(|w| said.contains(**w)).count();
+    if words.is_empty() || found * 5 < words.len() * 4 {
+        (
+            "no_quote_absent",
+            "the quote's words are not in the episode",
+        )
+    } else {
+        (
+            "no_quote_reworded",
+            "the quote's words are in the episode, but not as written",
+        )
+    }
 }
 
 /// A dropped row as a log names it ([`super::refusal_note`]): why in a word, the predicate, and the subject and
