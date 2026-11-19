@@ -14,7 +14,10 @@
 //!   It is what its speakers said, not the person's own statement: filed under [`crate::origin::RECORDED`], not
 //!   [`crate::origin::LEARNED`]. Its speakers are as given (`speaker_0`), listed as no one: no person is made of a
 //!   label. It is keyed on the media's digest, so the same recording again is the episode it was ([`file_recording`],
-//!   which a transcriber calls with the turns it heard).
+//!   which a transcriber calls with the turns it heard). A `file` that is a recording (`.m4a`, `.mp4` and the
+//!   like, at most [`MAX_MEDIA`]) is transcribed where the server is set to ([`crate::transcribe`]) and filed the
+//!   same way, keyed on the digest of its bytes, which is looked up before it is sent: the same file again is never
+//!   transcribed twice. Elsewhere it is refused, saying audio and video aren't read.
 //!   Answers each item's episode id (`added`), and each item refused with why (`refused`), then wakes extraction
 //!   through the ledger ([`crate::extract::ADDED_WAKE`]): it reads what was added within seconds.
 //! - `POST /learn/status {episode_ids}` answers what extraction made of them so far: a receipt, per episode,
@@ -48,6 +51,18 @@ const MAX_TEXT: usize = super::STARTER_MAX_BYTES;
 const TEXT_TYPES: [&str; 12] = [
     "txt", "text", "md", "markdown", "csv", "tsv", "json", "jsonl", "ndjson", "yaml", "yml", "log",
 ];
+/// What a file's name ends in where it is a recording, as Studio names them: transcribed where the server is set to
+/// ([`crate::transcribe`]) and its type is one [`TRANSCRIBED`] names, else refused, saying why.
+const MEDIA_TYPES: [&str; 14] = [
+    "mp4", "mov", "m4v", "webm", "mkv", "avi", "mp3", "wav", "m4a", "aac", "ogg", "oga", "opus",
+    "flac",
+];
+/// The recordings sent to be transcribed: the rest of [`MEDIA_TYPES`] are refused.
+const TRANSCRIBED: [&str; 12] = [
+    "mp4", "mov", "m4v", "webm", "mp3", "wav", "m4a", "aac", "ogg", "oga", "opus", "flac",
+];
+/// Largest recording one item may hold: what fits, as base64, in a request `/learn` takes.
+const MAX_MEDIA: usize = super::MAX_INGEST_BODY / 4 * 3;
 /// Where what is added is filed: a starter document per person (a hash of who added it) and item.
 const DOCUMENTS: &str = crate::extract::ADDED;
 
@@ -66,6 +81,8 @@ struct Item {
     text: String,
     /// A recording's transcript (`recording`), filed as a call rather than as text.
     recording: Option<Recording>,
+    /// A recording's file (its type, its bytes), transcribed and then filed as one ([`file_media`]).
+    media: Option<(String, Vec<u8>)>,
 }
 
 /// A recording's transcript: the media file it is of (its name, and its SHA-256 in hex, which keys it), who spoke
@@ -77,6 +94,8 @@ pub(super) struct Recording {
     pub title: Option<String>,
     pub recorded_at: Option<i64>,
     pub turns: Vec<Turn>,
+    /// The language its speakers speak, where a transcriber heard it (`eng`).
+    pub language: Option<String>,
 }
 
 /// One turn of a recording: who spoke (a transcriber's label, such as `speaker_0`, is kept as it is), when it
@@ -143,9 +162,15 @@ pub(super) async fn add(
                 continue;
             }
         };
-        let commit = match &item.recording {
-            Some(rec) => file_recording(state, store, scope, who, whose, &author, rec).await,
-            None => file_text(state, store, scope, who, whose, &author, &item).await,
+        let commit = match (&item.recording, &item.media) {
+            (Some(rec), _) => file_recording(state, store, scope, who, whose, &author, rec).await,
+            (None, Some((ext, bytes))) => {
+                file_media(
+                    state, store, scope, who, whose, &author, &item.name, ext, bytes,
+                )
+                .await
+            }
+            (None, None) => file_text(state, store, scope, who, whose, &author, &item).await,
         };
         match commit {
             Ok(f) => {
@@ -276,14 +301,17 @@ pub(super) async fn file_recording(
         .collect();
     // The body sales_call reads: nothing in it changes from one sending to the next, so the same transcript is the
     // same episode.
-    let body = json!({
+    let mut body = json!({
         "meeting": format!("meeting:recording-{digest}"),
         "title": clean(&title),
         "participants": [],
         "turns": turns,
         "recording": {"name": rec.name, "sha256": rec.sha256},
-    })
-    .to_string();
+    });
+    if let Some(l) = &rec.language {
+        body["language"] = json!(l);
+    }
+    let body = body.to_string();
     if body.len() > MAX_TEXT {
         return Err(ToolError(format!(
             "it's {} KB of transcript: at most {} KB is added at a time",
@@ -305,6 +333,82 @@ pub(super) async fn file_recording(
         bytes: body.len(),
     })
 }
+
+/// Transcribe a recording's file and file it as [`file_recording`] does, keyed on the digest of its bytes (worked out
+/// here, never taken from the caller): one `who` added before is that episode (`new` false) and is not sent to be
+/// transcribed again. One line is logged per transcription (the scope, the file's bytes, the seconds of audio),
+/// and one where the file was already here. What the transcriber refuses, or a file it hears no speech in, is
+/// refused (a [`ToolError`]); a transcript over [`MAX_TEXT`] too, though it was paid for.
+#[allow(clippy::too_many_arguments)]
+async fn file_media(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    whose: &str,
+    author: &str,
+    name: &str,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<Filed> {
+    let mut rec = Recording {
+        name: name.to_string(),
+        sha256: hex(&sha2::Sha256::digest(bytes)),
+        title: None,
+        recorded_at: None,
+        turns: vec![],
+        language: None,
+    };
+    if let Some(f) = recorded(state, store, scope, who, whose, author, &rec).await? {
+        eprintln!(
+            "transcribe {scope}: {} bytes of .{ext} already here as episode {}: not transcribed again",
+            bytes.len(),
+            f.id
+        );
+        return Ok(f);
+    }
+    let Ok(Some(t)) = &*crate::transcribe::TRANSCRIBER else {
+        return Err(ToolError(NOT_TRANSCRIBED.into()).into());
+    };
+    let started = std::time::Instant::now();
+    let heard = t.transcribe(ext, bytes).await;
+    let took = started.elapsed().as_secs_f64();
+    let heard = match heard {
+        Ok(h) => h,
+        Err(why) => {
+            eprintln!(
+                "transcribe {scope}: {} bytes of .{ext} refused after {took:.1} s: {why}",
+                bytes.len()
+            );
+            return Err(ToolError(why).into());
+        }
+    };
+    eprintln!(
+        "transcribe {scope}: {} bytes of .{ext}, {} s of audio, {} turns, language {}, in {took:.1} s",
+        bytes.len(),
+        heard.seconds.map_or("?".to_string(), |s| format!("{s:.1}")),
+        heard.turns.len(),
+        heard.language.as_deref().unwrap_or("?"),
+    );
+    if heard.turns.is_empty() {
+        return Err(ToolError("no speech found in it".into()).into());
+    }
+    rec.language = heard.language;
+    rec.turns = heard
+        .turns
+        .into_iter()
+        .map(|t| Turn {
+            speaker: t.speaker,
+            start_ms: Some(t.start_ms),
+            text: t.text,
+        })
+        .collect();
+    file_recording(state, store, scope, who, whose, author, &rec).await
+}
+
+/// Why a recording's file isn't read where this server doesn't transcribe.
+const NOT_TRANSCRIBED: &str =
+    "audio and video aren't read yet: add a transcript of it as text instead";
 
 /// The recording `rec` is, if `who` added it here before (its media's digest, whatever its name or transcript):
 /// that episode, as [`file_recording`] answers it, `new` false. Nothing is written: its stored text is the version
@@ -638,6 +742,7 @@ fn read(v: &Value) -> std::result::Result<Item, String> {
             name,
             text: String::new(),
             recording: Some(recording),
+            media: None,
         });
     }
     let text = match kind {
@@ -658,6 +763,16 @@ fn read(v: &Value) -> std::result::Result<Item, String> {
                 .unwrap_or_default();
             if ext == "pdf" {
                 return Err("PDFs aren't read here yet: copy its text and paste it instead".into());
+            }
+            if MEDIA_TYPES.contains(&ext.as_str()) {
+                let bytes = read_media(v, &ext)?;
+                return Ok(Item {
+                    kind: "recording",
+                    name,
+                    text: String::new(),
+                    recording: None,
+                    media: Some((ext, bytes)),
+                });
             }
             if !TEXT_TYPES.contains(&ext.as_str()) {
                 return Err(format!(
@@ -702,7 +817,53 @@ fn read(v: &Value) -> std::result::Result<Item, String> {
         name,
         text,
         recording: None,
+        media: None,
     })
+}
+
+/// A recording's file as sent (base64), if this server transcribes it: Err is why not.
+fn read_media(v: &Value, ext: &str) -> std::result::Result<Vec<u8>, String> {
+    match &*crate::transcribe::TRANSCRIBER {
+        Ok(Some(_)) => {}
+        Ok(None) => return Err(NOT_TRANSCRIBED.into()),
+        Err(_) => {
+            return Err(
+                "this server is set to transcribe audio and video but can't yet: add a transcript of it as text \
+                 instead"
+                    .into(),
+            );
+        }
+    }
+    if !TRANSCRIBED.contains(&ext) {
+        return Err(format!(
+            ".{ext} recordings aren't transcribed: {} are",
+            TRANSCRIBED.map(|t| format!(".{t}")).join(", ")
+        ));
+    }
+    let Some(b) = v["base64"].as_str().map(str::trim) else {
+        return Err("a recording's file is sent as base64".into());
+    };
+    let too_big = |n: usize| {
+        format!(
+            "it's {:.1} MB: a recording of at most {} MB is transcribed here for now; a larger one will be \
+             uploaded on its own, which isn't here yet",
+            n as f64 / (1 << 20) as f64,
+            MAX_MEDIA >> 20
+        )
+    };
+    if b.len() / 4 * 3 > MAX_MEDIA + 3 {
+        return Err(too_big(b.len() / 4 * 3));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b)
+        .map_err(|_| "its base64 doesn't decode".to_string())?;
+    if bytes.is_empty() {
+        return Err("it's empty".into());
+    }
+    if bytes.len() > MAX_MEDIA {
+        return Err(too_big(bytes.len()));
+    }
+    Ok(bytes)
 }
 
 /// A recording's transcript as sent: Err is why it is refused. Its turns that say nothing are left out; a turn's
@@ -778,6 +939,7 @@ fn read_recording(v: &Value, name: &str) -> std::result::Result<Recording, Strin
         title,
         recorded_at,
         turns,
+        language: None,
     })
 }
 

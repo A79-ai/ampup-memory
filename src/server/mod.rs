@@ -930,6 +930,13 @@ pub async fn serve_with(
     // The weekly digest (`crate::digest`): last week's, from Monday at `AMPUP_MEMORY_DIGEST_HOUR` (UTC), sent by the
     // writer lease's holder alone and recorded per person, so each goes once. Checked every
     // `AMPUP_MEMORY_DIGEST_CHECK_SECS` (900).
+    // Speech to text for recordings people add (`crate::transcribe`): said once here, so a switch turned on without
+    // its key is seen at start rather than at the first upload.
+    match &*crate::transcribe::TRANSCRIBER {
+        Ok(None) => {}
+        Ok(Some(_)) => eprintln!("transcription is on: recordings added to memory are transcribed"),
+        Err(why) => eprintln!("transcription is off: {why}"),
+    }
     match crate::digest::Sender::from_env() {
         Err(why) => eprintln!("weekly digest is off: {why}"),
         Ok(sender) => {
@@ -5806,9 +5813,18 @@ async fn handle(
         .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
         .is_some_and(|n| n > max_body)
     {
+        // What `/learn` takes is said: a recording is sent whole, so a larger one can't be added this way.
+        let error = match learn_route {
+            true => format!(
+                "request too large: at most {} MB is added a request, and a recording is sent whole, so a larger \
+                 one can't be added this way yet",
+                MAX_INGEST_BODY >> 20
+            ),
+            false => "request too large".to_string(),
+        };
         return Ok(reply(
             StatusCode::PAYLOAD_TOO_LARGE,
-            json!({"error": "request too large"}),
+            json!({ "error": error }),
         ));
     }
     // Who the caller is, from the headers alone, before the body is read: a request no credential proves is
