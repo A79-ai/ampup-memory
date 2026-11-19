@@ -511,7 +511,8 @@ pub async fn reward_all(
     label: Option<&str>,
 ) -> Result<()> {
     let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
-    for (i, (_, r, _, person)) in rewards.iter().enumerate() {
+    for (i, (_, r, reason, person)) in rewards.iter().enumerate() {
+        caller_reason(*reason).map_err(|e| of_item(label, i, e))?;
         if !(-1.0..=1.0).contains(r) {
             return Err(of_item(
                 label,
@@ -570,6 +571,26 @@ pub async fn reward_all(
 /// How a reviewer's reward's reason starts ([`review`]): a person who read the trace graded it, neither its
 /// recorder nor a model.
 pub const REVIEWED: &str = "reviewed: ";
+
+/// Refuses a reason a caller gives a reward that starts as the server marks its own ([`REVIEWED`], [`JUDGED`],
+/// [`crate::sessions::SAID`]): what a reward's reason starts with says who gave it, so a caller writing one could pass
+/// its own reward off as a reviewer's.
+pub fn caller_reason(reason: Option<&str>) -> Result<()> {
+    match reason.map(str::trim_start) {
+        Some(r)
+            if [REVIEWED, JUDGED, crate::sessions::SAID]
+                .iter()
+                .any(|m| r.starts_with(m)) =>
+        {
+            Err(crate::runs::Refused(format!(
+                "a reason may not start with {:?}: the server marks its own so",
+                &r[..r.find(':').map_or(0, |i| i + 1)]
+            ))
+            .into())
+        }
+        _ => Ok(()),
+    }
+}
 /// Longest reason a reviewer gives, in characters.
 const REVIEW_REASON: usize = 500;
 

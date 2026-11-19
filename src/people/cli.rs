@@ -338,7 +338,7 @@ pub enum OrgCmd {
         #[arg(long)]
         advice_curation: Option<bool>,
         /// Route advice for sessions a program runs (a harness named `:sdk`: `claude -p`, an SDK run) (default
-        /// false: advice is learned from people's sessions only, so a program's kind of task never has a note)
+        /// true: a program's sessions teach as people's do)
         #[arg(long)]
         advice_automated: Option<bool>,
         /// Run evals: sessions may name a split (`train` teaches advice by its caller's reward, one run enough for a

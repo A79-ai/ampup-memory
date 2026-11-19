@@ -1157,9 +1157,9 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_curation: Option<bool>,
     /// Whether advice is routed for sessions a program runs (a harness named `:sdk`: `claude -p`, an SDK run, a
-    /// review bot, an eval's generator). Off unless set true: advice is learned from people's sessions only, so a
-    /// program's own kind of task never has a note, and routing its lookups only costs model calls and seconds (on
-    /// a production deployment, over three days, 1,561 of them were served 6).
+    /// review bot, an eval's generator). On unless set false: a program's sessions teach as people's do, so a
+    /// scheduled agent's kind of task has notes of its own. An org whose programs only cost lookups (on a production
+    /// deployment, over three days, 1,561 of them were served 6 while programs taught nothing) turns it off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_automated: Option<bool>,
     /// Whether the scope runs evals: its sessions may name a split (`start_session`'s `split`). A `train` session,
@@ -2708,9 +2708,9 @@ impl Directory {
     }
 
     /// Whether advice in `scope` is routed for sessions a program runs (`Settings::advice_automated`): its team's
-    /// setting, else its org's; off where neither sets it, and in a scope the directory doesn't hold.
+    /// setting, else its org's; on where neither sets it, and in a scope the directory doesn't hold.
     pub fn advises_automated(&self, scope: &crate::Scope) -> bool {
-        self.setting(scope, |s| s.advice_automated, false)
+        self.setting(scope, |s| s.advice_automated, true)
     }
 
     /// Whether `scope` runs evals (`Settings::advice_eval`): its team's setting, else its org's; off where neither

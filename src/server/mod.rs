@@ -14071,11 +14071,11 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
     }
 }
 
-/// Whether advice is routed for session `l`: not for one a program runs (its harness named `:sdk`,
-/// [`crate::sessions::automated`]: `claude -p`, an SDK run, a review bot, an eval's generator), unless its scope's
-/// `advice_automated` setting asks. Advice is learned from people's sessions only, so a program's own kind of
-/// task never has a note: on one production deployment over three days, 1,561 lookups by automated programs were
-/// served 6, each costing the decisions model's calls and 1 to 12 s. An eval's session ([`crate::sessions::split`]) is
+/// Whether advice is routed for session `l`: for one a program runs (its harness named `:sdk`,
+/// [`crate::sessions::automated`]: `claude -p`, an SDK run, a review bot, an eval's generator) unless its scope's
+/// `advice_automated` setting is off (it is on by default: a program's sessions teach as people's do). An org turns it
+/// off where its programs' lookups only cost: on one production deployment over three days, while programs taught
+/// nothing, 1,561 of their lookups were served 6, each costing the decisions model's calls and 1 to 12 s. An eval's session ([`crate::sessions::split`]) is
 /// routed whatever the setting: the eval measures what advice does for it.
 async fn routes_for(store: &Store, scope: &Scope, l: &crate::qa_log::Logged) -> bool {
     if !crate::sessions::automated(l) || crate::sessions::split(l).is_some() {
