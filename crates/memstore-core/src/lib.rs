@@ -9766,6 +9766,9 @@ fn qa_log_schema() -> Result<Schema> {
         // The harness's own id for the conversation it ran in: a conversation the harness split into several
         // sessions (at a compaction, or after it went idle) has the same one on each, so they read as one.
         ("thread", false, PrimitiveType::String),
+        // Where an eval runs it, its split: `train` (it teaches advice by the reward its caller gives) or `test` (it
+        // reads advice and teaches nothing).
+        ("split", false, PrimitiveType::String),
     ])
 }
 

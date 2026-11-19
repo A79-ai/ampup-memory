@@ -13806,6 +13806,7 @@ fn session_tools() -> Vec<Value> {
                 "context": {"type": "string", "description": "What the user asked, with what came with it"},
                 "harness": {"type": "string", "description": "The client: claude-ai, chatgpt, copilot, ..."},
                 "thread": {"type": "string", "description": "The client's own id for this conversation, if it has one: the sessions one conversation is split into share it, so they read as one"},
+                "split": {"type": "string", "enum": ["train", "test"], "description": "Only for an eval harness: train (teaches advice by end_session's reward) or test (reads advice, teaches nothing)"},
                 "keep": KEEP_ARG.clone(),
             }},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
@@ -14074,9 +14075,10 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
 /// [`crate::sessions::automated`]: `claude -p`, an SDK run, a review bot, an eval's generator), unless its scope's
 /// `advice_automated` setting asks. Advice is learned from people's sessions only, so a program's own kind of
 /// task never has a note: on one production deployment over three days, 1,561 lookups by automated programs were
-/// served 6, each costing the decisions model's calls and 1 to 12 s.
+/// served 6, each costing the decisions model's calls and 1 to 12 s. An eval's session ([`crate::sessions::split`]) is
+/// routed whatever the setting: the eval measures what advice does for it.
 async fn routes_for(store: &Store, scope: &Scope, l: &crate::qa_log::Logged) -> bool {
-    if !crate::sessions::automated(l) {
+    if !crate::sessions::automated(l) || crate::sessions::split(l).is_some() {
         return true;
     }
     let on = crate::people::directory::Directory::load(store)

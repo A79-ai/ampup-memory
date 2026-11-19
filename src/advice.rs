@@ -835,6 +835,15 @@ pub async fn personal_runs(store: &Store, scope: &Scope) -> Option<usize> {
     }
 }
 
+/// Whether `scope` runs evals (`advice_eval`): a `train` session's caller reward is its outcome, and one such run is
+/// enough for a note, the team's included ([`crate::sessions::split`]).
+pub async fn evals(store: &Store, scope: &Scope) -> bool {
+    store
+        .directory()
+        .await
+        .is_ok_and(|d| d.dir.runs_evals(scope))
+}
+
 /// The server's `AMPUP_MEMORY_ADVICE_PERSONAL_RUNS`, where no team or org setting says ([`personal_runs`]).
 pub fn personal_runs_from_env() -> Option<usize> {
     std::env::var("AMPUP_MEMORY_ADVICE_PERSONAL_RUNS")
@@ -998,6 +1007,9 @@ struct Run {
     at: i64,
     /// Whether someone gave it its reward ([`given`]), not only a model's reading of it.
     given: bool,
+    /// Whether it is an eval's training session ([`crate::sessions::TRAIN`]): only a situation whose runs all are
+    /// takes an eval's bars ([`evals`]).
+    train: bool,
 }
 
 /// A rewarded run's reward and the advice it was served, for what later came of a note
@@ -1401,6 +1413,7 @@ async fn runs_and_overrides(
             // What became of the PRs a session opened, the surest reward it can have: it teaches as a whole.
             let pr = pr_outcome(&l);
             let given = given(&l);
+            let train = crate::sessions::split(&l) == Some(crate::sessions::TRAIN);
             // A person who read the whole trace graded it (`crate::qa_log::review`): it teaches as a whole too.
             let reviewed = crate::qa_log::reviewed(&l);
             // A session graded request by request teaches by each request the person's next move graded, in
@@ -1461,6 +1474,12 @@ async fn runs_and_overrides(
                 }
                 (_, Some(r), _) if reviewed => (r, Source::Person, l.reward_reason),
                 (Some("run"), Some(r), _) if !judged => (r, Source::Outcome, l.reward_reason),
+                // An eval's training session: its caller's reward is the eval's grader, not the agent's word.
+                (_, Some(r), _)
+                    if !judged && crate::sessions::split(&l) == Some(crate::sessions::TRAIN) =>
+                {
+                    (r, Source::Outcome, l.reward_reason)
+                }
                 (_, _, Some(rating)) => {
                     // The words they rated it with (`reward_run` with `by: "person"`), where they gave some.
                     let why = l
@@ -1496,6 +1515,7 @@ async fn runs_and_overrides(
                 advice,
                 at: l.asked_at,
                 given,
+                train,
             }]
         })
         .collect();
@@ -1504,14 +1524,14 @@ async fn runs_and_overrides(
 
 /// Whether a learn sorts `l` ([`runs`]): rewarded, rated or graded request by request, and not a session with no
 /// task or no transcript (one ended before its task was kept, or with nothing asked), which would be sorted by
-/// nothing and teach nothing, or an automated one (a `claude -p` reviewer, a probe, an eval's generator), no
-/// person's work.
+/// nothing and teach nothing, or one that teaches nothing ([`crate::sessions::teaches`]: an eval's test session, or
+/// an automated one outside an eval's training split, a `claude -p` reviewer or a probe, no person's work).
 pub(crate) fn sorts(l: &crate::qa_log::Logged) -> bool {
     (l.reward.is_some() || l.rating.is_some() || graded(l).is_some() || pr_outcome(l).is_some())
         && ((l.session.is_none() && l.kind.as_deref() != Some(crate::sessions::KIND))
             || ((crate::sessions::an_ask(&l.question) || graded(l).is_some())
                 && !l.episodes.is_empty()
-                && !crate::sessions::automated(l)))
+                && crate::sessions::teaches(l)))
 }
 
 /// Whether the reward `l` teaches by was given by someone, not only read by the engine's judge (a reason starting
@@ -1629,6 +1649,7 @@ fn task_runs(l: &crate::qa_log::Logged, body: &str, graded: &[(usize, usize, boo
                 at: l.asked_at,
                 // The person's own next message graded it.
                 given: true,
+                train: crate::sessions::split(l) == Some(crate::sessions::TRAIN),
             })
         })
         .collect()
@@ -4283,6 +4304,10 @@ async fn learn_space(
     // The team's notes are written from what enough people did ([`crate::sessions::min_learn_people`], at least
     // two, whatever the scope's serving bar), each item from runs of that many; a person's own, from that person
     // alone.
+    // Where the scope runs evals ([`evals`]), an eval's training runs are rewarded by its grader and one evaluator
+    // runs them: a situation whose runs all are training runs takes a note from one rewarded run of one person. Any
+    // other run (a person's session in the same scope) keeps the scope's bars, so it never writes a team note alone.
+    let eval = evals(store, scope).await;
     let min_people = if space.owner.is_some() {
         1
     } else {
@@ -4307,6 +4332,9 @@ async fn learn_space(
         None => None,
     };
     for ((c, s), rs) in &groups {
+        let trained = eval && rs.iter().all(|r| r.train);
+        let min_people = if trained { 1 } else { min_people };
+        let sooner = if trained { Some(1) } else { sooner };
         let sooner = sooner.filter(|n| *n > 1 || rs.iter().any(|r| r.given));
         let bar = |b: usize| sooner.map_or(b, |n| b.min(n));
         let wrong = rs.iter().filter(|r| !r.right).count();
