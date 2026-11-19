@@ -280,6 +280,22 @@ impl Offer {
         };
         let offered = overlay(Some(base), &catalog)
             .with_context(|| format!("episode type {} on schema {}", kind.name(), base.name))?;
+        // A catalog predicate the schema declares under another name (`same_as`) is offered alone, with the
+        // catalog's description, and stored under the schema's name ([`Offer::stored_as`]): one name per thing.
+        let checked = offered.clone();
+        let mut offered = offered;
+        for (ty, def) in &catalog.types {
+            for target in def.predicates.values().filter_map(|d| d.same_as.as_ref()) {
+                if base
+                    .types
+                    .get(ty)
+                    .is_some_and(|b| b.predicates.contains_key(target))
+                    && let Some(t) = offered.types.get_mut(ty)
+                {
+                    t.predicates.remove(target);
+                }
+            }
+        }
         let item_types: &[&str] = if statements { &[] } else { kind.items() };
         let items: HashSet<&str> = item_types.iter().copied().collect();
         let discover = offered
@@ -291,7 +307,7 @@ impl Offer {
         Ok(Offer {
             contract,
             kind,
-            checked: offered.clone(),
+            checked,
             offered,
             adds: catalog,
             actor,
@@ -299,6 +315,23 @@ impl Offer {
             discover,
             statements,
         })
+    }
+
+    /// The predicate a fact the model wrote as `predicate` on `ty` is stored as: the schema's, where the catalog
+    /// offered its own name for it (`same_as`), else `predicate`.
+    fn stored_as<'a>(&'a self, ty: &str, predicate: &'a str) -> &'a str {
+        self.adds
+            .types
+            .get(ty)
+            .and_then(|d| d.predicates.get(predicate))
+            .and_then(|d| d.same_as.as_deref())
+            .filter(|target| {
+                self.checked
+                    .types
+                    .get(ty)
+                    .is_some_and(|d| d.predicates.contains_key(*target))
+            })
+            .unwrap_or(predicate)
     }
 
     /// The item types the model may open: the catalog's, none for statements.
@@ -1173,19 +1206,27 @@ fn settle(
     };
     // Item ids are always the engine's. Whatever the model writes for an item is a label, local to this
     // reply: a handle (`C1`), a handle with its type in front (`commitment:C1`), or any id it made up or copied
-    // (`commitment:9ec42a3a#1`, `commitment:send-deck`). Each distinct label gets `<type>:<episode>#<n>`.
+    // (`commitment:9ec42a3a#1`, `commitment:send-deck`). Each distinct label gets `<type>:<episode>#<n>`. A label
+    // keeps the type it was written with: told to open items "under a handle like C1, C2", a model numbers each
+    // type from C1, so `objection:C1` and `commitment:C1` are two items, never one.
     let label_of = |s: &str| -> Option<String> {
         if is_handle(s) {
             return Some(s.to_string());
         }
         let (t, rest) = s.split_once(':')?;
-        if !items.contains(t) || rest.is_empty() {
-            return None;
-        }
-        Some(if is_handle(rest) {
-            rest.to_string()
-        } else {
-            s.to_string()
+        (items.contains(t) && !rest.is_empty()).then(|| s.to_string())
+    };
+    // A bare handle the model also wrote with its type in front (`objection:C1`, then `C1`) is that item, where
+    // only one type has it.
+    let resolve = |handles: &HashMap<String, String>, h: &str| -> Option<String> {
+        handles.get(h).cloned().or_else(|| {
+            let mut typed = handles
+                .iter()
+                .filter(|(k, _)| k.split_once(':').is_some_and(|(_, r)| r == h));
+            match (typed.next(), typed.next()) {
+                (Some((_, id)), None) => Some(id.clone()),
+                _ => None,
+            }
         })
     };
     // Items are named in the order the model opened them.
@@ -1199,7 +1240,7 @@ fn settle(
             r["predicate"].as_str().unwrap_or_default(),
         );
         if let Some(h) = label_of(s)
-            && !handles.contains_key(&h)
+            && resolve(&handles, &h).is_none()
             && let Some(ty) = s
                 .split_once(':')
                 .map(|(t, _)| t)
@@ -1243,7 +1284,7 @@ fn settle(
             Value::Null => String::new(),
             x => x.to_string(),
         };
-        let (mut subject, predicate, mut value, quote) = (
+        let (mut subject, mut predicate, mut value, quote) = (
             str_of("subject"),
             str_of("predicate"),
             str_of("value"),
@@ -1258,7 +1299,7 @@ fn settle(
             continue;
         }
         if let Some(h) = label_of(&subject) {
-            let Some(id) = handles.get(&h) else {
+            let Some(id) = resolve(&handles, &h) else {
                 dropped.push(drop(
                     "no_item",
                     format!("{subject} opens no item with {predicate}"),
@@ -1267,8 +1308,8 @@ fn settle(
             };
             subject = id.clone();
         }
-        if let Some(id) = label_of(&value).and_then(|h| handles.get(&h)) {
-            value = id.clone();
+        if let Some(id) = label_of(&value).and_then(|h| resolve(&handles, &h)) {
+            value = id;
         }
         // A doubled type prefix (account:account:hs-1) names the same subject.
         if let Some((a, rest)) = subject.split_once(':')
@@ -1322,6 +1363,9 @@ fn settle(
                 ));
                 continue;
             }
+        }
+        if let Some(ty) = offer.checked.entity_type(&subject) {
+            predicate = offer.stored_as(ty, &predicate).to_string();
         }
         if let Some(v) = offer
             .checked
