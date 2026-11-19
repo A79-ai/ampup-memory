@@ -1,10 +1,11 @@
-//! A recorded call or meeting: a sales call, a team's meeting, a note-taker's notes of one. The body is the
-//! transcript, as JSON from the recorder (turns with speaker, start and text, and the meeting's id, title and
-//! participants, and its notes' summary) or as `[mm:ss] Speaker: text` lines. A meeting with notes and no
-//! transcript is its summary alone. Facts cite a turn (its number, when it starts and who spoke) or a line of the
-//! summary (a span of it, under its heading). The engine writes the meeting's name (its title) and time, who was
-//! invited (from the participants), who attended (from who spoke) and the full name a participant listed only by
-//! their address speaks under; the model writes the rest, from `catalog.json`.
+//! A recorded call or meeting: a sales call, a team's meeting, a note-taker's notes of one, or a meeting on a calendar.
+//! The body is the transcript, as JSON from the recorder (turns with speaker, start and text, and the meeting's id,
+//! title and participants, and its notes' summary) or as `[mm:ss] Speaker: text` lines. A meeting with notes and no
+//! transcript is its summary alone; a calendar's event is the same JSON with no turns, its description as the summary,
+//! and its title (else who it lists) when it has no description. Facts cite a turn (its number, when it starts and who
+//! spoke), a line of the summary (a span of it, under its heading) or that title. The engine writes the meeting's name
+//! (its title) and time, who was invited (from the participants), who attended (from who spoke) and the full name a
+//! participant listed only by their address speaks under; the model writes the rest, from `catalog.json`.
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -17,7 +18,8 @@ pub struct SalesCall;
 
 /// The recorder's JSON: `turns` with `speaker` (or `speaker_id`), `start_ms` (or `start_time` in seconds) and
 /// `text`; `meeting` (`meeting:<id>`), `title`, `participants` (`{id, name}`) and `summary` (the notes' summary
-/// as Markdown, also read as `notes` or `summary_markdown`) when known. Turns, a summary, or both.
+/// as Markdown, also read as `notes` or `summary_markdown`) when known. Turns, a summary, or both; with neither,
+/// the title, else the participants.
 #[derive(Deserialize)]
 struct Body {
     #[serde(default)]
@@ -70,6 +72,32 @@ fn summary_units(summary: &str, first: usize) -> Vec<Unit> {
     out
 }
 
+/// The one unit of a body with no turns and no summary: its title, else who it lists, citing that field of the
+/// meeting. None when it has neither.
+fn title_unit(b: &Body) -> Option<Unit> {
+    let names: Vec<&str> = b
+        .participants
+        .iter()
+        .map(|p| p.name.trim())
+        .filter(|n| !n.is_empty())
+        .collect();
+    let (field, text) = match b.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        Some(title) => ("title", title.to_string()),
+        None if !names.is_empty() => ("participants", names.join(", ")),
+        None => return None,
+    };
+    Some(Unit {
+        index: 0,
+        speaker: None,
+        text,
+        cite: Cite::Field {
+            object: b.meeting.clone().unwrap_or_default(),
+            field: field.into(),
+            changed_at: None,
+        },
+    })
+}
+
 #[derive(Deserialize)]
 struct Turn {
     #[serde(alias = "speaker_id")]
@@ -98,6 +126,7 @@ impl EpisodeType for SalesCall {
             "granola:",
             "fireflies:",
             "fathom:",
+            "calendar:",
         ]
     }
     fn catalog_json(&self) -> &'static str {
@@ -116,10 +145,10 @@ impl EpisodeType for SalesCall {
         ]
     }
     fn instructions(&self) -> &'static str {
-        "A recorded call or meeting, as its transcript, its notes' summary, or both. On a sales call our reps \
-         (internal) talk with a prospect (external). Write simple statements the meeting makes, each citing the \
-         turn or summary line it is said in. Never judge status or progress: that is worked out later from many \
-         episodes."
+        "A recorded call or meeting, as its transcript, its notes' summary, or both; or a meeting on a calendar, as \
+         its description (what was planned, not what was said). On a sales call our reps (internal) talk with a \
+         prospect (external). Write simple statements the meeting makes, each citing the turn or summary line it \
+         is said in. Never judge status or progress: that is worked out later from many episodes."
     }
     fn units(&self, ep: &Episode) -> Result<Vec<Unit>> {
         let text = String::from_utf8_lossy(&ep.body);
@@ -132,6 +161,10 @@ impl EpisodeType for SalesCall {
                 .as_deref()
                 .map(|s| summary_units(s, turns))
                 .unwrap_or_default();
+            // A calendar's event with no description says what it is only by its title or who it lists.
+            if turns == 0 && summary.is_empty() {
+                return Ok(title_unit(&b).into_iter().collect());
+            }
             return Ok(b
                 .turns
                 .into_iter()

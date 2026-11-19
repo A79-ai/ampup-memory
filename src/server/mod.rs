@@ -16011,7 +16011,7 @@ async fn commit_remembered(
     who: &Principal,
     args: &Value,
 ) -> Result<(String, String)> {
-    commit_note(state, store, scope, who, args, false, None).await
+    commit_note(state, store, scope, who, args, false, None, vec![]).await
 }
 
 /// [`commit_remembered`] of what a person added in Studio (`/learn`), filed under [`crate::origin::LEARNED`] so it
@@ -16023,11 +16023,12 @@ async fn commit_learned(
     who: &Principal,
     args: &Value,
 ) -> Result<(String, String)> {
-    commit_note(state, store, scope, who, args, true, None).await
+    commit_note(state, store, scope, who, args, true, None, vec![]).await
 }
 
 /// [`commit_learned`] of a recording a person added in Studio, its transcript filed as a call
-/// ([`crate::origin::RECORDED`]), said at `at` (microseconds) when it is known when it was recorded.
+/// ([`crate::origin::RECORDED`]), said at `at` (microseconds) when it is known when it was recorded, and about
+/// `about` (the meeting it is the record of, so the engine's facts about it are kept).
 async fn commit_recorded(
     state: &State,
     store: &Store,
@@ -16035,10 +16036,12 @@ async fn commit_recorded(
     who: &Principal,
     args: &Value,
     at: Option<i64>,
+    about: Vec<String>,
 ) -> Result<(String, String)> {
-    commit_note(state, store, scope, who, args, true, at).await
+    commit_note(state, store, scope, who, args, true, at, about).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn commit_note(
     state: &State,
     store: &Store,
@@ -16047,6 +16050,7 @@ async fn commit_note(
     args: &Value,
     learned: bool,
     at: Option<i64>,
+    about: Vec<String>,
 ) -> Result<(String, String)> {
     let (source, body) = remember_args_as(args, learned)?;
     let (body, _) = redacted_for(store, scope, body).await?;
@@ -16097,6 +16101,7 @@ async fn commit_note(
     if let Some(at) = at {
         ep.occurred_at = at;
     }
+    ep.about = about;
     crate::episode_types::check(&ep).map_err(|e| ToolError(format!("{e:#}")))?;
     let readers = match entries.as_slice() {
         ["*"] => format!("everyone who reads {scope}"),
