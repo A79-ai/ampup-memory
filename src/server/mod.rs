@@ -50,6 +50,7 @@ mod routing;
 mod signin;
 pub mod studio;
 mod unsubscribe;
+mod upload;
 pub mod writer;
 
 /// Rebuild the catalog this often (`AMPUP_MEMORY_CATALOG_REFRESH_SECS`, default 300): inside SPCS its session
@@ -6851,7 +6852,13 @@ async fn handle(
             return Ok(match writes {
                 Writes::Scope => match learn::add(&state, &store, &scope, &who, &args).await {
                     Ok(v) => {
-                        crate::usage::METER.op(crate::usage::Op::Turn, who.user());
+                        // A part of a recording on its way is no turn: the recording is, once it is all here.
+                        let only_parts = ["added", "refused", "transcribing"]
+                            .iter()
+                            .all(|k| v[*k].as_array().is_none_or(|a| a.is_empty()));
+                        if !only_parts {
+                            crate::usage::METER.op(crate::usage::Op::Turn, who.user());
+                        }
                         reply(StatusCode::OK, v)
                     }
                     Err(ref e) if let Some(l) = crate::limits::LimitReached::of(e) => {
