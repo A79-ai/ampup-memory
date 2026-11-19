@@ -881,6 +881,35 @@ fn person_ref(pd: &schema::PredicateDef, value: &str, known: &[String]) -> Optio
     }
 }
 
+/// A ref value naming a subject by what it is (`table:mixpanel.mp_people`, or `mixpanel.mp_people` where the
+/// predicate refs one type), as the engine stores that subject ([`discovered`]): `table:mixpanel_mp_people`, where
+/// the facts about it are. Without this a link written as the text spells the name points at no entity. None for
+/// an id the episode is about or a person on it, an item, and a type the episode may not name by what it is.
+fn named_ref(
+    offer: &Offer,
+    named: &[String],
+    pd: &schema::PredicateDef,
+    value: &str,
+    known: &[String],
+) -> Option<String> {
+    if pd.value != ValueType::Ref || known.iter().any(|k| k == value) {
+        return None;
+    }
+    let typed = match (value.split_once(':'), &pd.to[..]) {
+        (Some(_), _) => value.to_string(),
+        (None, [t]) => format!("{t}:{value}"),
+        (None, _) => return None,
+    };
+    let (ty, _) = typed.split_once(':')?;
+    let fits = named.iter().any(|t| t == ty) && (pd.to.is_empty() || pd.to.iter().any(|t| t == ty));
+    if !fits {
+        return None;
+    }
+    discovered(offer, named, &typed, "")
+        .ok()
+        .filter(|v| v != value)
+}
+
 /// A subject the read discovers, named as the engine stores it: `<type>:<name>` with the name in lower case
 /// and its words joined by `_`, so every document that names one request type names the same entity. Its type is
 /// the one the model wrote, else the only one of `types` that declares the predicate, else the schema's
@@ -1372,6 +1401,14 @@ fn settle(
             .entity_type(&subject)
             .and_then(|t| offer.checked.predicate(t, &predicate))
             .and_then(|pd| person_ref(&pd, &value, known))
+        {
+            value = v;
+        }
+        if let Some(v) = offer
+            .checked
+            .entity_type(&subject)
+            .and_then(|t| offer.checked.predicate(t, &predicate))
+            .and_then(|pd| named_ref(offer, &named, &pd, &value, known))
         {
             value = v;
         }

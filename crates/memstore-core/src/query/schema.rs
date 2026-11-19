@@ -174,6 +174,18 @@ impl Writer {
     }
 }
 
+/// `<type>:<name>` as extraction stores a subject named by what it is: the name's words in lower case, joined by
+/// `_` (`table:Mixpanel.MP_People` is `table:mixpanel_mp_people`). None for an id with no type or no words.
+pub fn named_id(id: &str) -> Option<String> {
+    let (ty, name) = id.trim().split_once(':')?;
+    let words: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    (!ty.is_empty() && !words.is_empty()).then(|| format!("{ty}:{}", words.join("_")))
+}
+
 /// `extract.outcomes`: every episode (`true`), none (`false`, the default), or the episodes whose source starts
 /// with one of the prefixes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
