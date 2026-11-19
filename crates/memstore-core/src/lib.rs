@@ -6054,7 +6054,7 @@ impl Store {
 
     /// [`Store::maintain_over`] of the system tables alone (the ledger, the directory and its snapshots,
     /// installations, key usage, the audit log): they are the catalog's, not a scope's.
-    async fn maintain_system(
+    pub async fn maintain_system(
         &self,
         keep: usize,
         over: usize,
@@ -6078,6 +6078,8 @@ impl Store {
     ) -> Result<Vec<(String, usize, usize)>> {
         let mut out = vec![];
         for &(tns, name) in tables {
+            // Within the loops' rate of catalog reads, as their table reads are.
+            loads::turn().await;
             let ident = TableIdent::new(NamespaceIdent::new(tns.into()), name.into());
             if !self.has_table(&ident).await? {
                 continue;
@@ -9107,6 +9109,35 @@ impl Store {
             }
         }
         Ok((found, newest))
+    }
+
+    /// Per namespace with anything in the ledger, how many rows it has there and the newest one's time (µs), from
+    /// the ledger every server reads (its cached copy: no catalog read while warm). Either changes with every
+    /// commit there, on any branch, and when its rows are removed (an org deleted): how a background loop tells a
+    /// scope with something new from one it already went over, without reading the scope. Worked out once per
+    /// copy of the ledger.
+    pub async fn scope_versions(&self) -> Result<Arc<HashMap<String, (u64, i64)>>> {
+        type Versions = Arc<HashMap<String, (u64, i64)>>;
+        static LAST: Mutex<Option<(Arc<Vec<RecordBatch>>, Versions)>> = Mutex::new(None);
+        let snap = self.rows(SYSTEM_NS, LEDGER).await?;
+        if let Some((rows, v)) = LAST.lock().unwrap().as_ref()
+            && Arc::ptr_eq(rows, &snap.rows)
+        {
+            return Ok(v.clone());
+        }
+        let mut by: HashMap<String, (u64, i64)> = HashMap::new();
+        for b in snap.rows.iter() {
+            let sc = strings(b, "scope");
+            let recorded = timestamps(b, "recorded_at");
+            for i in 0..b.num_rows() {
+                let e = by.entry(sc[i].clone()).or_default();
+                e.0 += 1;
+                e.1 = e.1.max(recorded[i].unwrap_or_default());
+            }
+        }
+        let v: Versions = Arc::new(by);
+        *LAST.lock().unwrap() = Some((snap.rows.clone(), v.clone()));
+        Ok(v)
     }
 
     /// The ledger rows for one scope's namespace.
