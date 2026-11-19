@@ -1,6 +1,6 @@
 {
   "name": "software_team",
-  "version": 1,
+  "version": 2,
   "description": "A software team's working memory: the services it builds and runs, the changes that ship to them, the incidents and errors they have, the decisions taken and the procedures that fix things, from pull requests, error reports, chat threads, meeting notes and tickets.",
   "default_type": "topic",
   "types": {
@@ -92,19 +92,58 @@
       "description": "A chat account, by its id (slack_user:U024BE7LH); the person behind it is a person."
     },
     "account": {
-      "description": "A company the team deals with: a customer, a partner or a vendor, by its CRM id or its name (account:contoso)."
+      "description": "A company the team deals with: a customer, a partner or a vendor, by its CRM id (account:hs-8801) or its name (account:contoso).",
+      "predicates": {
+        "domain": {"type": "string"},
+        "industry": {"type": "string"},
+        "owner": {"type": "ref", "to": ["rep"], "description": "who owns it in the CRM"},
+        "status": {"type": "enum", "description": "its status in the CRM (open enum)"},
+        "account_type": {"type": "enum", "description": "the CRM's type for it: customer, partner, prospect (open enum)"},
+        "website": {"type": "string"},
+        "city": {"type": "string"},
+        "country": {"type": "string"}
+      }
     },
     "deal": {
-      "description": "A sale or renewal in the CRM, by its id."
+      "description": "A sale or renewal in the CRM, by its id (deal:hs-42).",
+      "predicates": {
+        "stage": {"type": "enum", "description": "the pipeline stage (open enum)"},
+        "amount": {"type": "money", "unit": "USD"},
+        "close_date": {"type": "date", "plan": true},
+        "owner": {"type": "ref", "to": ["rep"], "description": "who owns it in the CRM"},
+        "account": {"type": "ref", "to": ["account"], "part_of": true},
+        "deal_type": {"type": "enum", "description": "new business, renewal, upsell (open enum)"},
+        "next_step": {"type": "text"},
+        "lead_source": {"type": "string"},
+        "forecast_category": {"type": "enum", "description": "the CRM's forecast category (open enum)"},
+        "probability": {"type": "number", "description": "the CRM's chance of closing, in percent"},
+        "description": {"type": "text"}
+      }
     },
     "contact": {
-      "description": "Someone outside the team, as contact:<email>."
+      "description": "Someone outside the team, as contact:<email>, or contact:hs-<id> for a CRM contact record.",
+      "predicates": {
+        "email": {"type": "string"},
+        "title": {"type": "string", "freshness_days": 365},
+        "account": {"type": "ref", "to": ["account"], "part_of": true},
+        "company": {"type": "string", "description": "the company name on the CRM record, which may name a company that has no account"},
+        "owner": {"type": "ref", "to": ["rep"], "description": "who owns it in the CRM"},
+        "lifecycle_stage": {"type": "enum", "description": "the CRM's lifecycle stage (open enum)"}
+      }
     },
     "lead": {
-      "description": "A CRM lead, by its id."
+      "description": "A CRM lead, by its id (lead:hs-00Q5e).",
+      "predicates": {
+        "email": {"type": "string"},
+        "title": {"type": "string", "freshness_days": 365},
+        "company": {"type": "string"},
+        "status": {"type": "enum", "description": "its status in the CRM (open enum)"},
+        "lead_source": {"type": "string"},
+        "owner": {"type": "ref", "to": ["rep"], "description": "who owns it in the CRM"}
+      }
     },
     "rep": {
-      "description": "One of the team's own people on an email or a deal, as rep:<email>."
+      "description": "One of the team's own people on an email or a deal, as rep:<email>, or rep:hs-<id> for a CRM record's owner by their CRM user id."
     },
     "topic": {
       "description": "Anything else a colleague would look up by name: a process, a policy, a vendor's product, a customer request (topic:sso_rollout)."
