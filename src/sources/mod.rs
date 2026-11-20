@@ -4,13 +4,14 @@
 //! what changed as episodes through the same path `/ingest` takes (redaction, the episode types' checks, and a
 //! record sent again as it was being taken without a write).
 //!
-//! Each kind is a module here ([`github`]): it makes its [`Source`] from the command line's target and reads it
+//! Each kind is a module here ([`github`], [`git`]): it makes its [`Source`] from the command line's target and reads it
 //! from its [`Progress`]. Adding one is that module, its variant of [`Source`], and a line each in [`KINDS`],
 //! [`add`] and the round's dispatch.
 //!
 //! **Who reads it.** The groups the server reads as (`group:local` by default): on `serve --local` that's the one
 //! person whose machine it is.
 
+pub mod git;
 pub mod github;
 
 use std::collections::BTreeMap;
@@ -55,19 +56,25 @@ pub enum Source {
         /// RFC 3339: nothing last changed before it is read.
         since: String,
     },
+    Git {
+        /// The work tree's top directory, absolute.
+        path: String,
+        since: String,
+    },
 }
 
 impl Source {
     pub fn key(&self) -> String {
         match self {
             Source::Github { repo, .. } => format!("github:{repo}"),
+            Source::Git { path, .. } => format!("git:{path}"),
         }
     }
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Progress {
-    /// The newest change read (GitHub's `updated_at`): the next round reads from it.
+    /// The newest change read (GitHub's `updated_at`; for git, the last commit read): the next round reads from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cursor: Option<String>,
     /// When it was last read, in seconds since the epoch.
@@ -105,7 +112,7 @@ fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
 }
 
 /// The kinds `sources add` takes.
-pub const KINDS: &[&str] = &["github"];
+pub const KINDS: &[&str] = &["github", "git"];
 
 /// `sources add KIND TARGET [--since DATE]`: kept in `dir`; a running server reads it within a minute.
 pub fn add(dir: &Path, kind: &str, target: &str, since: Option<&str>) -> Result<Source> {
@@ -116,6 +123,7 @@ pub fn add(dir: &Path, kind: &str, target: &str, since: Option<&str>) -> Result<
     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let source = match kind {
         "github" => github::source(target, since)?,
+        "git" => git::source(target, since)?,
         _ => bail!("{kind:?} isn't a kind of source ({})", KINDS.join(", ")),
     };
     std::fs::create_dir_all(dir)?;
@@ -145,7 +153,14 @@ fn parse_since(d: &str) -> Result<chrono::DateTime<chrono::Utc>> {
 pub fn remove(dir: &Path, kind: &str, target: &str) -> Result<bool> {
     let path = dir.join(CONFIG);
     let mut config: Config = read_json(&path)?;
-    let key = format!("{kind}:{target}");
+    let key = match kind {
+        // As `add` kept it: the work tree's top directory, absolute (as given where it's gone).
+        "git" => format!(
+            "git:{}",
+            git::top(target).unwrap_or_else(|_| target.to_string())
+        ),
+        _ => format!("{kind}:{target}"),
+    };
     let before = config.sources.len();
     config.sources.retain(|s| s.key() != key);
     if config.sources.len() == before {
@@ -233,6 +248,7 @@ where
         let before = p.records;
         let read = match source {
             Source::Github { repo, since } => github::read(repo, since, &mut p, acl, write).await,
+            Source::Git { path, since } => git::read(path, since, &mut p, acl, write).await,
         };
         p.read_at = now;
         p.error = read.as_ref().err().map(|e| format!("{e:#}"));

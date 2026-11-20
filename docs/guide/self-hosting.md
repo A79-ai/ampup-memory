@@ -54,6 +54,17 @@ before the newest change read (the cursor in `DIR/sources-state.json`), and once
 GitHub lists a few records under an earlier time than they show. What's held already as sent isn't written again. `sources list` shows each source's records read, last read and last error; `sources remove` stops
 reading one (what it read stays).
 
+`ampup-memory sources add git PATH [--since DATE] [--dir DIR]` names a local repository instead: the path is kept as
+its work tree's top directory, absolute. The server reads it with the `git` on this machine (`PATH`, else
+`/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin`): no network, no token. Each commit reachable from the checked-out
+`HEAD`, merges left out (a merge's diffstat repeats its parents'), is one episode: its message, author, date and the
+files it touched with lines added and removed, never the diff itself. Its source is `git:OWNER/REPO@SHA` when the
+`origin` remote is on GitHub (about `repo:OWNER/REPO`, as the GitHub source writes it, and the pull request a
+squash-merged subject ends with, `(#N)`), else `git:DIRNAME@SHA`. The first read goes back 30 days unless `--since`
+says otherwise; later reads take only the commits after the last one read (`CURSOR..HEAD`), at most 5,000 a round.
+If that commit is gone (rewritten history, then garbage collection), the next read starts from `--since` again, and
+what's held already as sent isn't written again. Commits later rebased away stay in memory beside their rewrites.
+
 ### Any Iceberg REST catalog over S3
 
 This is the configuration the repository's catalog tests run (Apache Iceberg's REST fixture on MinIO,

@@ -110,6 +110,20 @@ ampup-memory sources remove github OWNER/REPO            # stops reading; what i
 
 A running server picks a new source up within a minute and reads each one every 10 minutes.
 
+### Your local git history, with no network at all
+
+`serve --local` also reads a repository on this machine with the `git` already installed: each commit's message,
+author, date and the files it touched (lines added and removed, not the diff). So "why did we change this file" and
+"who touched that" are answered from memory, offline, with no account anywhere.
+
+```bash
+ampup-memory sources add git ~/code/my-repo              # 30 days back; --since 2026-01-01 for more
+ampup-memory sources remove git ~/code/my-repo           # stops reading; what it read stays
+```
+
+It reads the commits on whatever branch is checked out, merges left out, and after that only the commits new since
+the last one it read.
+
 ## First memory, search and advice
 
 ```bash
