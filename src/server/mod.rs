@@ -444,6 +444,9 @@ pub struct Options {
     /// that has no sign-in. Such a server (`serve --local`, the only one that sets it) also serves the Studio, the
     /// web page for looking at your memory, at `/studio/` (`studio`).
     pub loopback_only: bool,
+    /// Read the sources named in this directory's `sources.json` (`crate::sources`) and write what they hold as
+    /// the server's groups: `serve --local`, the only one that sets it.
+    pub sources_dir: Option<std::path::PathBuf>,
     /// `remember_memory` and `/remember` commit straight into the served scope, whatever it is (a single
     /// person's own store: `serve --local`). Otherwise only an org's or team's memory the directory gave the
     /// caller is written this way.
@@ -722,6 +725,20 @@ pub async fn serve_with(
         Err(_) => Duration::from_secs(60),
     };
     tokio::spawn(reports::run(state.clone(), usage_persist));
+    // Sources this machine reads by itself (`serve --local`): GitHub repositories with the token it already holds.
+    if let Some(dir) = options.sources_dir.clone() {
+        let st = state.clone();
+        let acl: Vec<String> = st.groups.iter().map(|g| format!("group:{g}")).collect();
+        let write = move |body: Value| -> futures::future::BoxFuture<'static, Result<usize>> {
+            let st = st.clone();
+            Box::pin(async move {
+                let bytes = serde_json::to_vec(&body)?;
+                let out = ingest_episodes(&st, &st.scope, "sources", &bytes, None).await?;
+                Ok(out["committed"].as_u64().unwrap_or(0) as usize)
+            })
+        };
+        state.background("sources", crate::sources::run(dir, acl, write));
+    }
     if let Some(outbox) = crate::telemetry::Outbox::from_env()? {
         // The last limits answered hold until the control plane answers again.
         if let Some(l) = outbox.saved_limits() {

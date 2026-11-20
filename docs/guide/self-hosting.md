@@ -42,6 +42,18 @@ ampup-memory service install                 # or keep it running in the backgro
 - One process owns a directory at a time. Commands with `--local DIR` (`schema set`, `runs load`, `compile`,
   `advice`, `extract`, `load`, …) need the server stopped.
 
+#### Sources `serve --local` reads by itself
+
+`ampup-memory sources add github OWNER/REPO [--since DATE] [--dir DIR]` names a repository in `DIR/sources.json`.
+The server reads that file every minute and each source every 10 minutes, with the token this machine already
+holds (`GITHUB_TOKEN` or `GH_TOKEN` in the server's environment, else `gh auth token`; a public repository is read
+with none, at GitHub's lower rate). The token is never stored. Each issue and pull request is written as of its last
+update (source `github:OWNER/REPO#N`, the hosted connector's format) through the same path as `/ingest`, readable by
+the server's groups. The first read goes back 30 days unless `--since` says otherwise; later reads start an hour
+before the newest change read (the cursor in `DIR/sources-state.json`), and once a day four days before it, since
+GitHub lists a few records under an earlier time than they show. What's held already as sent isn't written again. `sources list` shows each source's records read, last read and last error; `sources remove` stops
+reading one (what it read stays).
+
 ### Any Iceberg REST catalog over S3
 
 This is the configuration the repository's catalog tests run (Apache Iceberg's REST fixture on MinIO,

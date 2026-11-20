@@ -96,6 +96,20 @@ use a key, the local Ollama, or no model, and keeps the answer in `~/.ampup-memo
 model (`HF_HUB_OFFLINE=1`, nothing fetched yet), search ranks by keyword alone. More in the
 [quickstart](https://docs.ampup.ai/ampup-memory/quickstart#offline-on-your-laptop).
 
+### Your GitHub repositories, with the login you already have
+
+`serve --local` reads a repository's issues and pull requests by itself, with the token this machine already
+holds (`GITHUB_TOKEN`, `GH_TOKEN`, else `gh auth token`). Nothing goes through anyone else, and nothing needs a
+public address.
+
+```bash
+ampup-memory sources add github OWNER/REPO               # 30 days back; --since 2026-01-01 for more
+ampup-memory sources list                                # records read, last read, any error
+ampup-memory sources remove github OWNER/REPO            # stops reading; what it read stays
+```
+
+A running server picks a new source up within a minute and reads each one every 10 minutes.
+
 ## First memory, search and advice
 
 ```bash

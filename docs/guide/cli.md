@@ -54,6 +54,16 @@ environment names. Stop the server first: one process owns a directory at a time
 - If something else holds the port, `install` says so and leaves it alone. `serve --local` in a terminal while the
   service runs says the service is already serving.
 
+### Sources the local server reads
+
+`ampup-memory sources add github OWNER/REPO [--since DATE] [--dir DIR]` has the local server (`serve --local` or the
+service) read a repository's issues and pull requests every 10 minutes, with the GitHub login already on this
+machine: `GITHUB_TOKEN` or `GH_TOKEN` where the server runs, else `gh auth token`. The service doesn't carry those
+variables, so under it the `gh` login is the one used (`gh` is found where it installs, whatever the service's
+`PATH`). The token is never stored. `sources list` shows each source's records read, last read and last error;
+`sources remove github OWNER/REPO` stops reading one, and what it read stays. More in
+[self-hosting](self-hosting.md#sources-serve---local-reads-by-itself).
+
 ## Writing and reading
 
 | Command | What it does |
