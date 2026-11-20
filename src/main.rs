@@ -849,9 +849,10 @@ struct AgentArgs {
 enum SourcesCmd {
     /// Read a source from now on
     Add {
-        #[arg(value_enum)]
-        kind: SourceKind,
-        /// OWNER/REPO
+        /// What kind of source
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(memstore::sources::KINDS))]
+        kind: String,
+        /// What to read: OWNER/REPO for github
         target: String,
         /// Read what changed since this date (YYYY-MM-DD or RFC 3339; default 30 days back)
         #[arg(long)]
@@ -862,8 +863,8 @@ enum SourcesCmd {
     },
     /// Stop reading a source (what it wrote stays in memory)
     Remove {
-        #[arg(value_enum)]
-        kind: SourceKind,
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(memstore::sources::KINDS))]
+        kind: String,
         target: String,
         #[arg(long, default_value = "~/.ampup-memory")]
         dir: String,
@@ -873,11 +874,6 @@ enum SourcesCmd {
         #[arg(long, default_value = "~/.ampup-memory")]
         dir: String,
     },
-}
-
-#[derive(Clone, Copy, clap::ValueEnum)]
-enum SourceKind {
-    Github,
 }
 
 #[derive(Subcommand)]
@@ -2717,28 +2713,25 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::Sources(cmd) => {
             match cmd {
                 SourcesCmd::Add {
-                    kind: SourceKind::Github,
+                    kind,
                     target,
                     since,
                     dir,
                 } => {
                     let dir = memstore::service::data_dir(dir)?;
-                    memstore::sources::add_github(&dir, target, since.as_deref())?;
+                    let source = memstore::sources::add(&dir, kind, target, since.as_deref())?;
                     println!(
-                        "reading github:{target} from {}: a running `serve --local` on {} starts within a minute",
+                        "reading {} from {}: a running `serve --local` on {} starts within a minute",
+                        source.key(),
                         since.as_deref().unwrap_or("30 days back"),
                         dir.display()
                     );
                 }
-                SourcesCmd::Remove {
-                    kind: SourceKind::Github,
-                    target,
-                    dir,
-                } => {
+                SourcesCmd::Remove { kind, target, dir } => {
                     let dir = memstore::service::data_dir(dir)?;
-                    match memstore::sources::remove(&dir, "github", target)? {
-                        true => println!("no longer reading github:{target}; what it wrote stays"),
-                        false => anyhow::bail!("github:{target} isn't a source"),
+                    match memstore::sources::remove(&dir, kind, target)? {
+                        true => println!("no longer reading {kind}:{target}; what it wrote stays"),
+                        false => anyhow::bail!("{kind}:{target} isn't a source"),
                     }
                 }
                 SourcesCmd::List { dir } => {
