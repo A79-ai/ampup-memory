@@ -69,6 +69,12 @@ instead, with the `git` on this machine and no network: each commit's message, a
 (lines added and removed, not the diff), on the checked-out branch, merges left out. `sources remove git PATH` stops
 reading it.
 
+`ampup-memory sources add linear WORKSPACE/TEAM [--since DATE]` reads a Linear team's issues, with their comments
+and linked pull requests, every 10 minutes, with a personal API key in the server's environment, `LINEAR_API_KEY`.
+`WORKSPACE` is the workspace's URL key and `TEAM` the team's key (`acme/ENG`). The key is never stored; the service
+doesn't get it (no key goes into its file), so run `serve --local` with it set. `sources remove linear
+WORKSPACE/TEAM` stops reading one.
+
 ## Writing and reading
 
 | Command | What it does |

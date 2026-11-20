@@ -65,6 +65,17 @@ says otherwise; later reads take only the commits after the last one read (`CURS
 If that commit is gone (rewritten history, then garbage collection), the next read starts from `--since` again, and
 what's held already as sent isn't written again. Commits later rebased away stay in memory beside their rewrites.
 
+`ampup-memory sources add linear WORKSPACE/TEAM [--since DATE]` names a Linear team: the workspace's URL key, as in
+its address, and the team's key (`acme/ENG`). The server reads it with a personal API key in its environment,
+`LINEAR_API_KEY` (from Linear's settings, Security & access); the key is never stored, and a key for another
+workspace, or one that can't see the team, is refused with the reason in `sources list`. Each issue is written with
+its comments (people's, not bots') and the merged GitHub pull requests linked to it (source
+`linear:WORKSPACE/ENG-123`, the hosted connector's format), and written again as a new version, retiring the last,
+whenever that text changes. Later reads start an hour before the newest change read; a new comment or a linked pull
+request counts as a change to its issue. A server a session starts by itself gets `LINEAR_API_KEY` from that
+session's environment; the background service doesn't (no key goes into its file), so run `serve --local` with the
+key set to read Linear.
+
 ### Any Iceberg REST catalog over S3
 
 This is the configuration the repository's catalog tests run (Apache Iceberg's REST fixture on MinIO,

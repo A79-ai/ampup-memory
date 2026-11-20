@@ -124,6 +124,20 @@ ampup-memory sources remove git ~/code/my-repo           # stops reading; what i
 It reads the commits on whatever branch is checked out, merges left out, and after that only the commits new since
 the last one it read.
 
+### Your Linear team, with a personal API key
+
+`serve --local` reads a Linear team's issues, with their comments and the merged pull requests linked to them,
+using a personal API key (Linear's settings, Security & access) in the server's environment as `LINEAR_API_KEY`.
+The key is never stored. The target is the workspace's URL key and the team's key.
+
+```bash
+LINEAR_API_KEY=lin_api_... ampup-memory serve --local    # or have it set where the agent starts the server
+ampup-memory sources add linear acme/ENG                 # 30 days back; --since 2026-01-01 for more
+```
+
+The background service (`ampup-memory service install`) never writes keys into its file, so it has no Linear key:
+run `serve --local` yourself to read Linear.
+
 ## First memory, search and advice
 
 ```bash

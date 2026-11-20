@@ -4,15 +4,16 @@
 //! what changed as episodes through the same path `/ingest` takes (redaction, the episode types' checks, and a
 //! record sent again as it was being taken without a write).
 //!
-//! Each kind is a module here ([`github`], [`git`]): it makes its [`Source`] from the command line's target and reads it
-//! from its [`Progress`]. Adding one is that module, its variant of [`Source`], and a line each in [`KINDS`],
-//! [`add`] and the round's dispatch.
+//! Each kind is a module here ([`github`], [`git`], [`linear`]): it makes its [`Source`] from the command line's
+//! target and reads it from its [`Progress`]. Adding one is that module, its variant of [`Source`], and a line each
+//! in [`KINDS`], [`add`] and the round's dispatch.
 //!
 //! **Who reads it.** The groups the server reads as (`group:local` by default): on `serve --local` that's the one
 //! person whose machine it is.
 
 pub mod git;
 pub mod github;
+pub mod linear;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,13 @@ pub enum Source {
         path: String,
         since: String,
     },
+    Linear {
+        /// The workspace's URL key, as in its address.
+        workspace: String,
+        team: String,
+        /// RFC 3339: nothing last changed before it is read.
+        since: String,
+    },
 }
 
 impl Source {
@@ -68,13 +76,17 @@ impl Source {
         match self {
             Source::Github { repo, .. } => format!("github:{repo}"),
             Source::Git { path, .. } => format!("git:{path}"),
+            Source::Linear {
+                workspace, team, ..
+            } => format!("linear:{workspace}/{team}"),
         }
     }
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
 pub struct Progress {
-    /// The newest change read (GitHub's `updated_at`; for git, the last commit read): the next round reads from it.
+    /// The newest change read (GitHub's `updated_at`, Linear's `updatedAt`; for git, the last commit read): the next
+    /// round reads from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cursor: Option<String>,
     /// When it was last read, in seconds since the epoch.
@@ -112,7 +124,7 @@ fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
 }
 
 /// The kinds `sources add` takes.
-pub const KINDS: &[&str] = &["github", "git"];
+pub const KINDS: &[&str] = &["github", "git", "linear"];
 
 /// `sources add KIND TARGET [--since DATE]`: kept in `dir`; a running server reads it within a minute.
 pub fn add(dir: &Path, kind: &str, target: &str, since: Option<&str>) -> Result<Source> {
@@ -124,6 +136,7 @@ pub fn add(dir: &Path, kind: &str, target: &str, since: Option<&str>) -> Result<
     let source = match kind {
         "github" => github::source(target, since)?,
         "git" => git::source(target, since)?,
+        "linear" => linear::source(target, since)?,
         _ => bail!("{kind:?} isn't a kind of source ({})", KINDS.join(", ")),
     };
     std::fs::create_dir_all(dir)?;
@@ -249,6 +262,11 @@ where
         let read = match source {
             Source::Github { repo, since } => github::read(repo, since, &mut p, acl, write).await,
             Source::Git { path, since } => git::read(path, since, &mut p, acl, write).await,
+            Source::Linear {
+                workspace,
+                team,
+                since,
+            } => linear::read(workspace, team, since, &mut p, acl, write).await,
         };
         p.read_at = now;
         p.error = read.as_ref().err().map(|e| format!("{e:#}"));
