@@ -54,6 +54,18 @@ before the newest change read (the cursor in `DIR/sources-state.json`), and once
 GitHub lists a few records under an earlier time than they show. What's held already as sent isn't written again. `sources list` shows each source's records read, last read and last error; `sources remove` stops
 reading one (what it read stays).
 
+`ampup-memory sources add github-prs OWNER/REPO` reads the same list but keeps only the merged pull requests, each
+read whole through GitHub's GraphQL API, in the hosted GitHub PR connector's format: one episode for the pull
+request (source `github:OWNER/REPO#N`: description, files changed, reviews, discussion) and one for each review
+thread a person started (`github:OWNER/REPO#N/thread/ID`: file and line, resolved or outdated, the diff hunk, the
+comments), dated at the merge. Each replaces its source's earlier versions, so a pull request read before it merged
+is replaced by its merged version. Bots' pull requests, reviews and comments, and threads a bot started, are left
+out; to leave out a review bot of your own that posts from a person's account, set
+`AMPUP_MEMORY_GITHUB_REVIEW_BOT` to how its review bodies start. GraphQL needs a token, even for a public
+repository. A pull request GitHub can't give whole, twice, is written as the issues list shows it. A round stops
+early, and goes on next round, when GitHub says to wait or fewer than 100 of its hourly points are left. With both
+`github` and `github-prs` on one repository, `github` leaves merged pull requests to `github-prs`.
+
 `ampup-memory sources add git PATH [--since DATE] [--dir DIR]` names a local repository instead: the path is kept as
 its work tree's top directory, absolute. The server reads it with the `git` on this machine (`PATH`, else
 `/usr/bin`, `/opt/homebrew/bin` or `/usr/local/bin`): no network, no token. Each commit reachable from the checked-out

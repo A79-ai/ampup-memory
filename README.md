@@ -110,6 +110,14 @@ ampup-memory sources remove github OWNER/REPO            # stops reading; what i
 
 A running server picks a new source up within a minute and reads each one every 10 minutes.
 
+#### Merged pull requests with their reviews
+
+`ampup-memory sources add github-prs OWNER/REPO` reads the repository's merged pull requests whole: the
+description, the files changed, the reviews and discussion, and each review thread with its diff, in the format
+hosted AmpUp Memory writes. What bots and AI reviewers wrote is left out. It needs a token, even for a public
+repository (`gh auth login` is enough). Add both kinds for a repository to get its issues and open pull requests
+too: `github` then leaves the merged ones to `github-prs`.
+
 ### Your local git history, with no network at all
 
 `serve --local` also reads a repository on this machine with the `git` already installed: each commit's message,

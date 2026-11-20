@@ -64,6 +64,11 @@ variables, so under it the `gh` login is the one used (`gh` is found where it in
 `sources remove github OWNER/REPO` stops reading one, and what it read stays. More in
 [self-hosting](self-hosting.md#sources-serve---local-reads-by-itself).
 
+`ampup-memory sources add github-prs OWNER/REPO` reads a repository's merged pull requests whole instead: the
+description, files changed, reviews and discussion, and each review thread with its diff, leaving out what bots
+wrote. It needs a token even for a public repository. Add `github` for the same repository too to get its issues and
+open pull requests; it then leaves the merged ones to `github-prs`.
+
 `ampup-memory sources add git PATH [--since DATE] [--dir DIR]` has it read a local repository's commit history
 instead, with the `git` on this machine and no network: each commit's message, author, date and the files it touched
 (lines added and removed, not the diff), on the checked-out branch, merges left out. `sources remove git PATH` stops

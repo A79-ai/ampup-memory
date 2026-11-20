@@ -50,7 +50,7 @@ pub fn source(repo: &str, since: String) -> Result<Source> {
 const GH_PLACES: &[&str] = &["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"];
 
 /// The GitHub token this machine already holds, if any: the environment's, else the `gh` CLI's.
-async fn github_token() -> Option<String> {
+pub(super) async fn github_token() -> Option<String> {
     for var in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(t) = std::env::var(var)
             && !t.trim().is_empty()
@@ -79,15 +79,15 @@ async fn github_token() -> Option<String> {
 }
 
 #[derive(Deserialize)]
-struct Issue {
-    number: u64,
+pub(super) struct Issue {
+    pub(super) number: u64,
     title: String,
     body: Option<String>,
     html_url: String,
     state: String,
-    updated_at: String,
+    pub(super) updated_at: String,
     user: Option<Login>,
-    pull_request: Option<Value>,
+    pub(super) pull_request: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -161,7 +161,7 @@ async fn issues_since(
 }
 
 /// An issue, or a pull request, as of its last update: the hosted GitHub connector's format.
-fn issue_episode(repo: &str, i: &Issue, acl: &[String]) -> Result<Value> {
+pub(super) fn issue_episode(repo: &str, i: &Issue, acl: &[String]) -> Result<Value> {
     let kind = if i.pull_request.is_some() {
         "pr"
     } else {
@@ -189,9 +189,13 @@ fn issue_episode(repo: &str, i: &Issue, acl: &[String]) -> Result<Value> {
 }
 
 /// Read one GitHub source from its cursor, writing as it goes; the cursor moves only past what was written.
+///
+/// `merged_elsewhere`: the repository is also a `github-prs` source, which writes its merged pull requests whole;
+/// here they're left to it, or each round would write the merged one back over the other.
 pub(super) async fn read<W>(
     repo: &str,
     since: &str,
+    merged_elsewhere: bool,
     p: &mut Progress,
     acl: &[String],
     write: &W,
@@ -200,6 +204,66 @@ where
     W: Fn(Value) -> BoxFuture<'static, Result<usize>>,
 {
     let token = github_token().await;
+    let mut each = Each {
+        repo,
+        acl,
+        merged_elsewhere,
+    };
+    read_issues(repo, since, p, token.as_deref(), write, &mut each).await
+}
+
+/// What a page of the issues list is written as. It gives what it could make and, where it stopped short, why:
+/// what it made is written, and the round ends there without moving past that page.
+pub(super) trait Episodes: Send {
+    fn of<'a>(
+        &'a mut self,
+        issues: &'a [Issue],
+    ) -> BoxFuture<'a, (Vec<Value>, Option<anyhow::Error>)>;
+}
+
+/// Each issue and pull request as of its last update.
+struct Each<'r> {
+    repo: &'r str,
+    acl: &'r [String],
+    merged_elsewhere: bool,
+}
+
+/// Whether an item of the issues list is a merged pull request.
+pub(super) fn merged(i: &Issue) -> bool {
+    i.pull_request
+        .as_ref()
+        .is_some_and(|p| p["merged_at"].is_string())
+}
+
+impl Episodes for Each<'_> {
+    fn of<'a>(
+        &'a mut self,
+        issues: &'a [Issue],
+    ) -> BoxFuture<'a, (Vec<Value>, Option<anyhow::Error>)> {
+        let made: Result<Vec<Value>> = issues
+            .iter()
+            .filter(|i| !(self.merged_elsewhere && merged(i)))
+            .map(|i| issue_episode(self.repo, i, self.acl))
+            .collect();
+        Box::pin(std::future::ready(match made {
+            Ok(episodes) => (episodes, None),
+            Err(e) => (vec![], Some(e)),
+        }))
+    }
+}
+
+/// The issues list read from the cursor, page by page, each page made into episodes by `episodes` and written.
+pub(super) async fn read_issues<W>(
+    repo: &str,
+    since: &str,
+    p: &mut Progress,
+    token: Option<&str>,
+    write: &W,
+    episodes: &mut dyn Episodes,
+) -> Result<()>
+where
+    W: Fn(Value) -> BoxFuture<'static, Result<usize>>,
+{
     let now = chrono::Utc::now().timestamp();
     // Picking up after a round cut short starts at the cursor itself: more records than a round reads can share
     // the overlap, and starting before it again would read the same pages forever.
@@ -228,22 +292,20 @@ where
     let mut done = false;
     let mut failed = None;
     for page in 1..=MAX_PAGES {
-        let issues = match issues_since(repo, token.as_deref(), &from, page).await {
+        let issues = match issues_since(repo, token, &from, page).await {
             Ok(i) => i,
             Err(e) => {
                 failed = Some(e);
                 break;
             }
         };
-        let mut episodes = Vec::with_capacity(issues.len());
-        for i in &issues {
-            episodes.push(issue_episode(repo, i, acl)?);
-        }
-        for chunk in episodes.chunks(BATCH) {
+        let (made, stopped) = episodes.of(&issues).await;
+        failed = stopped;
+        for chunk in made.chunks(BATCH) {
             match write(json!({ "episodes": chunk })).await {
                 Ok(n) => p.records += n as u64,
                 Err(e) => {
-                    failed = Some(e);
+                    failed = failed.or(Some(e));
                     break;
                 }
             }

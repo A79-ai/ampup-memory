@@ -4,7 +4,7 @@
 //! what changed as episodes through the same path `/ingest` takes (redaction, the episode types' checks, and a
 //! record sent again as it was being taken without a write).
 //!
-//! Each kind is a module here ([`github`], [`git`], [`linear`]): it makes its [`Source`] from the command line's
+//! Each kind is a module here ([`github`], [`github_prs`], [`git`], [`linear`]): it makes its [`Source`] from the command line's
 //! target and reads it from its [`Progress`]. Adding one is that module, its variant of [`Source`], and a line each
 //! in [`KINDS`], [`add`] and the round's dispatch.
 //!
@@ -13,6 +13,7 @@
 
 pub mod git;
 pub mod github;
+pub mod github_prs;
 pub mod linear;
 
 use std::collections::BTreeMap;
@@ -57,6 +58,8 @@ pub enum Source {
         /// RFC 3339: nothing last changed before it is read.
         since: String,
     },
+    #[serde(rename = "github-prs")]
+    GithubPrs { repo: String, since: String },
     Git {
         /// The work tree's top directory, absolute.
         path: String,
@@ -75,6 +78,7 @@ impl Source {
     pub fn key(&self) -> String {
         match self {
             Source::Github { repo, .. } => format!("github:{repo}"),
+            Source::GithubPrs { repo, .. } => format!("github-prs:{repo}"),
             Source::Git { path, .. } => format!("git:{path}"),
             Source::Linear {
                 workspace, team, ..
@@ -124,7 +128,7 @@ fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
 }
 
 /// The kinds `sources add` takes.
-pub const KINDS: &[&str] = &["github", "git", "linear"];
+pub const KINDS: &[&str] = &["github", "github-prs", "git", "linear"];
 
 /// `sources add KIND TARGET [--since DATE]`: kept in `dir`; a running server reads it within a minute.
 pub fn add(dir: &Path, kind: &str, target: &str, since: Option<&str>) -> Result<Source> {
@@ -135,6 +139,7 @@ pub fn add(dir: &Path, kind: &str, target: &str, since: Option<&str>) -> Result<
     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let source = match kind {
         "github" => github::source(target, since)?,
+        "github-prs" => github_prs::source(target, since)?,
         "git" => git::source(target, since)?,
         "linear" => linear::source(target, since)?,
         _ => bail!("{kind:?} isn't a kind of source ({})", KINDS.join(", ")),
@@ -260,7 +265,16 @@ where
         }
         let before = p.records;
         let read = match source {
-            Source::Github { repo, since } => github::read(repo, since, &mut p, acl, write).await,
+            Source::Github { repo, since } => {
+                let merged_elsewhere = config
+                    .sources
+                    .iter()
+                    .any(|s| matches!(s, Source::GithubPrs { repo: r, .. } if r == repo));
+                github::read(repo, since, merged_elsewhere, &mut p, acl, write).await
+            }
+            Source::GithubPrs { repo, since } => {
+                github_prs::read(repo, since, &mut p, acl, write).await
+            }
             Source::Git { path, since } => git::read(path, since, &mut p, acl, write).await,
             Source::Linear {
                 workspace,
