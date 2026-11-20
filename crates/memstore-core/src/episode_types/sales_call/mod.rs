@@ -19,7 +19,8 @@ pub struct SalesCall;
 /// The recorder's JSON: `turns` with `speaker` (or `speaker_id`), `start_ms` (or `start_time` in seconds) and
 /// `text`; `meeting` (`meeting:<id>`), `title`, `participants` (`{id, name}`) and `summary` (the notes' summary
 /// as Markdown, also read as `notes` or `summary_markdown`) when known. Turns, a summary, or both; with neither,
-/// the title, else the participants.
+/// the title, else the participants. `start` (ISO 8601: a time, or a date for an event that lasts all day, which
+/// `all_day` also says), when the body knows when the meeting starts, as a calendar's event does.
 #[derive(Deserialize)]
 struct Body {
     #[serde(default)]
@@ -32,6 +33,29 @@ struct Body {
     turns: Vec<Turn>,
     #[serde(default, alias = "notes", alias = "summary_markdown")]
     summary: Option<String>,
+    /// Read loosely, so a body whose `start` or `all_day` is of some other shape still reads.
+    #[serde(default)]
+    start: serde_json::Value,
+    #[serde(default)]
+    all_day: serde_json::Value,
+}
+
+/// When the meeting starts, as the body says it: a time in UTC (`2026-03-09T17:00:00Z`), or, for an event that
+/// lasts all day (a date, or `all_day`), its date as written (`2026-03-09`). None when the body has no start it
+/// can read.
+fn starts(b: &Body) -> Option<String> {
+    let start = b.start.as_str()?.trim();
+    let date = |s: &str| {
+        s.get(..10)
+            .filter(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok())
+            .map(str::to_string)
+    };
+    if b.all_day.as_bool() == Some(true) || start.len() == 10 {
+        return date(start);
+    }
+    let at = crate::query::schema::parse_instant(start).ok()?;
+    chrono::DateTime::from_timestamp_micros(at)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
 }
 
 /// A summary's lines as units, numbered on from `first`: each line that isn't a heading, a list's marker left out,
@@ -231,15 +255,15 @@ impl EpisodeType for SalesCall {
     /// Invited: every participant. Attended: a participant who speaks, cited at their first turn. Calendar
     /// participants are only invitees: a no-show is invited and never attends.
     /// Who speaks is [`participants::heard`], and a participant listed only by their address is also known by the
-    /// full name they speak under (`_alias`). The meeting's name is the recorder's title and its `scheduled_at` the
-    /// episode's time, so it is found by either.
+    /// full name they speak under (`_alias`). The meeting's name is the recorder's title and its `scheduled_at` when
+    /// it starts, as the body says ([`starts`]), else the episode's time, so it is found by either.
     fn engine_facts(&self, ep: &Episode, units: &[Unit]) -> Result<Vec<EngineFact>> {
         let text = String::from_utf8_lossy(&ep.body);
         if !text.trim_start().starts_with('{') {
             return Ok(vec![]);
         }
         let b: Body = serde_json::from_str(&text).context("sales_call body: not a transcript")?;
-        let Some(meeting) = b.meeting else {
+        let Some(meeting) = b.meeting.clone() else {
             return Ok(vec![]);
         };
         let fact = |predicate: &str, value: String, cite: Cite| EngineFact {
@@ -261,7 +285,10 @@ impl EpisodeType for SalesCall {
                 field("title"),
             ));
         }
-        if let Some(at) = chrono::DateTime::from_timestamp_micros(ep.occurred_at) {
+        // A calendar's event is sent when it last changed, which is not when it starts: its start is in the body.
+        if let Some(at) = starts(&b) {
+            out.push(fact("scheduled_at", at, field("start")));
+        } else if let Some(at) = chrono::DateTime::from_timestamp_micros(ep.occurred_at) {
             let at = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             out.push(fact("scheduled_at", at, field("occurred_at")));
         }
