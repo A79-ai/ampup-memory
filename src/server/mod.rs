@@ -4245,7 +4245,7 @@ async fn ingest_episodes(
         episodes.len(),
         same.len()
     );
-    crate::usage::METER.ingested(sizes);
+    crate::usage::METER.ingested(scope.org_name(), sizes);
     let mut out = json!({
         "committed": episodes.len() + same.len(),
         "episode_ids": episodes.iter().chain(&same).map(|e| e.episode_id.as_str()).collect::<Vec<_>>(),
@@ -10561,10 +10561,12 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
 ///
 /// Usage (`crate::usage`) goes every `every` too, the deployment's: this process's book added to every
 /// other process's report (`reports`) and the book an older engine kept in the catalog
-/// (`memory_system.usage_hours`), each hour sent when it changed since the control plane last took it,
-/// straight rather than through the spool (an hour's latest counters are all that matter). The alerts read
-/// every process's readings the same way. Each answer may carry the control plane's limits, which hold from
-/// then on.
+/// (`memory_system.usage_hours`), each hour (or, for a hosted deployment, each hour and org: `crate::usage::rows`)
+/// sent when it changed since the control plane last took it, straight rather than through the spool (an hour's
+/// latest counters are all that matter). None is sent before the control plane first answers this process, which
+/// says how. The alerts read every process's readings the same way. Each answer may carry the control plane's
+/// limits, the deployment's and each org's, which hold from then on (each org's written beside the reports, for
+/// every process: `reports::keep_org_limits`).
 async fn export_telemetry(
     state: Arc<State>,
     outbox: crate::telemetry::Outbox,
@@ -10599,6 +10601,8 @@ async fn export_telemetry(
     let mut kept_at = std::time::Instant::now();
     let mut delivered = None;
     let mut usage_at = std::time::Instant::now();
+    // The orgs' stops last answered, until kept beside the reports.
+    let mut org_limits: Option<std::collections::BTreeMap<String, crate::limits::PlanStop>> = None;
     loop {
         if std::time::Instant::now() >= kept_at {
             let store = state.store.read().unwrap().clone();
@@ -10732,7 +10736,7 @@ async fn export_telemetry(
                 retry_at = std::time::Instant::now();
             }
         }
-        if let (Some(kept), Some(took)) = (&kept, &mut delivered)
+        if let (Some(kept), Some(took), Some(per_org)) = (&kept, &mut delivered, outbox.per_org())
             && std::time::Instant::now() >= usage_at
             && std::time::Instant::now() >= retry_at
         {
@@ -10740,14 +10744,18 @@ async fn export_telemetry(
             let built = chrono::Utc::now();
             let mine = crate::usage::METER.book(built);
             let others = others_reports(&state).await;
-            let books = [mine.as_slice(), kept.as_slice()]
-                .into_iter()
-                .chain(others.iter().map(|r| r.usage.as_slice()));
-            let hours: Vec<crate::usage::Usage> = crate::usage::merge(books, built)
-                .into_iter()
-                .map(|(h, b)| b.usage(h))
-                .filter(|u| took.get(&u.hour) != Some(u))
-                .collect();
+            let by_org = std::iter::once(mine.as_slice())
+                .chain(others.iter().filter_map(|r| r.usage_by_org.as_deref()));
+            // Books without orgs: the catalog's, and an older process's report.
+            let legacy = std::iter::once(kept.as_slice()).chain(
+                others
+                    .iter()
+                    .filter(|r| r.usage_by_org.is_none())
+                    .map(|r| r.usage.as_slice()),
+            );
+            let merged = crate::usage::merge(by_org, legacy, built);
+            let gauges = crate::usage::METER.last_gauges();
+            let hours = crate::usage::rows(&merged, per_org, took, gauges.as_ref(), built);
             let sent = match crate::telemetry::DeploymentId::from_env() {
                 Ok(deployment) => {
                     let batch: Vec<crate::telemetry::Envelope> = hours
@@ -10768,8 +10776,8 @@ async fn export_telemetry(
                     if !hours.is_empty() {
                         let oldest = crate::usage::hour_of(built)
                             - chrono::TimeDelta::days(crate::usage::KEEP_DAYS);
-                        took.retain(|h, _| *h >= oldest);
-                        took.extend(hours.into_iter().map(|u| (u.hour, u)));
+                        took.extend(hours.into_iter().map(|u| ((u.hour, u.org.clone()), u)));
+                        took.retain(|(h, _), u| *h >= oldest && crate::usage::keep_taken(u, built));
                         // Kept for a restart: lost, every hour is sent once more (each send replaces).
                         if let Err(err) = reports::keep_delivered(&state, took).await {
                             eprintln!(
@@ -10819,6 +10827,24 @@ async fn export_telemetry(
             if *held != l {
                 eprintln!("telemetry: the control plane's limits are now {l:?}");
                 *held = l;
+            }
+        }
+        // Each org's: held here at once, and kept beside the reports for every other process (the cells serving
+        // those orgs), until kept.
+        if let Some(stops) = outbox.take_org_limits() {
+            crate::limits::set_plan_stops(stops.clone());
+            org_limits = Some(stops);
+        }
+        if let Some(stops) = &org_limits {
+            match reports::keep_org_limits(&state, stops).await {
+                Ok(()) => org_limits = None,
+                Err(err) => {
+                    eprintln!(
+                        "telemetry: the orgs' stops not kept for the other processes (retrying): {}",
+                        writer::redacted(&err)
+                    );
+                    reports::forget().await;
+                }
             }
         }
         tokio::time::sleep(tick).await;
@@ -10966,8 +10992,8 @@ async fn latest_inventory(state: &State) -> Result<crate::telemetry::Envelope> {
 async fn telemetry_inventory(state: &State) -> Result<crate::telemetry::Envelope> {
     use crate::telemetry::{CONTRACT, DeploymentId, Envelope, Payload};
     let store = state.store.read().unwrap().clone();
-    let (inventory, bytes) = crate::telemetry::holdings(&store).await?;
-    crate::usage::METER.gauges(inventory.facts, bytes);
+    let (inventory, by_org) = crate::telemetry::holdings(&store).await?;
+    crate::usage::METER.gauges(by_org);
     Ok(Envelope {
         contract: CONTRACT,
         deployment: DeploymentId::from_env()?,
