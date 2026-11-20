@@ -4,7 +4,7 @@
 //! what changed as episodes through the same path `/ingest` takes (redaction, the episode types' checks, and a
 //! record sent again as it was being taken without a write).
 //!
-//! Each kind is a module here ([`github`], [`github_prs`], [`git`], [`linear`]): it makes its [`Source`] from the command line's
+//! Each kind is a module here ([`github`], [`github_prs`], [`git`], [`linear`], [`sentry`]): it makes its [`Source`] from the command line's
 //! target and reads it from its [`Progress`]. Adding one is that module, its variant of [`Source`], and a line each
 //! in [`KINDS`], [`add`] and the round's dispatch.
 //!
@@ -15,6 +15,7 @@ pub mod git;
 pub mod github;
 pub mod github_prs;
 pub mod linear;
+pub mod sentry;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -72,6 +73,12 @@ pub enum Source {
         /// RFC 3339: nothing last changed before it is read.
         since: String,
     },
+    Sentry {
+        /// `ORG/PROJECT`.
+        project: String,
+        /// RFC 3339: no issue whose last event is before it is read.
+        since: String,
+    },
 }
 
 impl Source {
@@ -83,6 +90,7 @@ impl Source {
             Source::Linear {
                 workspace, team, ..
             } => format!("linear:{workspace}/{team}"),
+            Source::Sentry { project, .. } => format!("sentry:{project}"),
         }
     }
 }
@@ -107,6 +115,20 @@ pub struct Progress {
     pub(crate) records: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<String>,
+    /// Per record, the version last written, for a kind whose records change without a newer time to read them
+    /// from (Sentry's issues: a status or an assignee).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) versions: BTreeMap<String, Version>,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub struct Version {
+    /// What a change is told by (Sentry: status, assignee, comments, title, culprit, level).
+    pub(crate) key: String,
+    /// The record's own time when written (Sentry: its last event).
+    pub(crate) seen: String,
+    /// When it was written, in seconds since the epoch.
+    pub(crate) at: i64,
 }
 
 fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T> {
@@ -128,7 +150,7 @@ fn write_json(path: &Path, v: &impl Serialize) -> Result<()> {
 }
 
 /// The kinds `sources add` takes.
-pub const KINDS: &[&str] = &["github", "github-prs", "git", "linear"];
+pub const KINDS: &[&str] = &["github", "github-prs", "git", "linear", "sentry"];
 
 /// `sources add KIND TARGET [--since DATE]`: kept in `dir`; a running server reads it within a minute.
 pub fn add(dir: &Path, kind: &str, target: &str, since: Option<&str>) -> Result<Source> {
@@ -142,6 +164,7 @@ pub fn add(dir: &Path, kind: &str, target: &str, since: Option<&str>) -> Result<
         "github-prs" => github_prs::source(target, since)?,
         "git" => git::source(target, since)?,
         "linear" => linear::source(target, since)?,
+        "sentry" => sentry::source(target, since)?,
         _ => bail!("{kind:?} isn't a kind of source ({})", KINDS.join(", ")),
     };
     std::fs::create_dir_all(dir)?;
@@ -281,6 +304,9 @@ where
                 team,
                 since,
             } => linear::read(workspace, team, since, &mut p, acl, write).await,
+            Source::Sentry { project, since } => {
+                sentry::read(project, since, &mut p, acl, write).await
+            }
         };
         p.read_at = now;
         p.error = read.as_ref().err().map(|e| format!("{e:#}"));

@@ -80,6 +80,11 @@ and linked pull requests, every 10 minutes, with a personal API key in the serve
 doesn't get it (no key goes into its file), so run `serve --local` with it set. `sources remove linear
 WORKSPACE/TEAM` stops reading one.
 
+`ampup-memory sources add sentry ORG/PROJECT` reads a Sentry project's issues as incidents, with `SENTRY_AUTH_TOKEN`
+where the server runs, else the file `AMPUP_MEMORY_SENTRY_TOKEN_FILE` names, else `sentry-cli login`'s
+`~/.sentryclirc`. A server a session starts gets `SENTRY_AUTH_TOKEN` from that session. The service carries no token, but it carries `AMPUP_MEMORY_SENTRY_TOKEN_FILE` and reads
+`~/.sentryclirc`. `SENTRY_URL` points it at a self-hosted Sentry (default `https://sentry.io`).
+
 ## Writing and reading
 
 | Command | What it does |

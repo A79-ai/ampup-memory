@@ -726,7 +726,7 @@ pub async fn serve_with(
     };
     tokio::spawn(reports::run(state.clone(), usage_persist));
     // Sources this machine reads by itself (`serve --local`): GitHub repositories with the token it already holds,
-    // Linear teams with the key in its environment.
+    // Linear teams with the key in its environment, Sentry projects with a token it finds.
     if let Some(dir) = options.sources_dir.clone() {
         let st = state.clone();
         let acl: Vec<String> = st.groups.iter().map(|g| format!("group:{g}")).collect();

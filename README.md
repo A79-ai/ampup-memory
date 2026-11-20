@@ -146,6 +146,18 @@ ampup-memory sources add linear acme/ENG                 # 30 days back; --since
 The background service (`ampup-memory service install`) never writes keys into its file, so it has no Linear key:
 run `serve --local` yourself to read Linear.
 
+### Your Sentry projects
+
+`serve --local` also reads a Sentry project's issues, each written as an incident, with a Sentry token from the
+server's environment (`SENTRY_AUTH_TOKEN`), a file `AMPUP_MEMORY_SENTRY_TOKEN_FILE` names, or `sentry-cli login`'s
+`~/.sentryclirc`. The token needs to read the project's issues and events. For a self-hosted Sentry, or an
+organization kept in the EU, set `SENTRY_URL` (the default is `https://sentry.io`).
+
+```bash
+ampup-memory sources add sentry ORG/PROJECT              # 30 days back; --since 2026-01-01 for more
+ampup-memory sources remove sentry ORG/PROJECT
+```
+
 ## First memory, search and advice
 
 ```bash

@@ -88,6 +88,21 @@ request counts as a change to its issue. A server a session starts by itself get
 session's environment; the background service doesn't (no key goes into its file), so run `serve --local` with the
 key set to read Linear.
 
+`ampup-memory sources add sentry ORG/PROJECT [--since DATE] [--dir DIR]` names a Sentry project. The
+token is `SENTRY_AUTH_TOKEN` in the server's environment, else the file `AMPUP_MEMORY_SENTRY_TOKEN_FILE` names, else
+the one `sentry-cli login` keeps in `~/.sentryclirc`; it needs to read the project, its issues and their events (a
+personal token or an internal integration's; an organization token made for uploading releases can't). It is never
+stored. Sentry is `SENTRY_URL` (or `AMPUP_MEMORY_SENTRY_URL`, or `url` in `~/.sentryclirc`), else
+`https://sentry.io`: set it for a self-hosted Sentry, or to `https://de.sentry.io` for an organization in the EU.
+Each issue is written as it stands (source `sentry:ORG/PROJECT/issues/ID`, an `incident` episode in the hosted
+connector's format: status, counts, releases, error, stack and activity), and its new version retires the one before.
+The first read lists the issues with events since `--since`; later reads start an hour before the newest event read,
+and once a day 14 days back, for an issue resolved, ignored or assigned with no event since. An issue is written
+again when its state changes (status, assignee, comments, title, culprit, level), or, for new events alone, at most
+once a day, so a busy issue isn't written every round. A server a session starts by itself gets
+`SENTRY_AUTH_TOKEN` and `SENTRY_URL` from that session's environment; the background service has neither, but it
+carries `AMPUP_MEMORY_SENTRY_TOKEN_FILE` and `AMPUP_MEMORY_SENTRY_URL` and reads `~/.sentryclirc`.
+
 ### Any Iceberg REST catalog over S3
 
 This is the configuration the repository's catalog tests run (Apache Iceberg's REST fixture on MinIO,

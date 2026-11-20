@@ -83,6 +83,8 @@ pub fn carried_env() -> (Vec<(String, String)>, Vec<String>) {
 fn kept(name: &str) -> bool {
     const KEEP: &[&str] = &[
         "LINEAR_API_KEY",
+        "SENTRY_AUTH_TOKEN",
+        "SENTRY_URL",
         "HOME",
         "PATH",
         "USER",
