@@ -9054,6 +9054,27 @@ const PROVISIONER_OPS: [&str; 6] = [
     "show",
 ];
 
+/// The directory a provisioner key's check on `org` reads: this server's fold when it already shows `org` as one the
+/// key created, else the catalog read now. Servers' folds may be `AMPUP_MEMORY_MAX_STALENESS_MS` apart, so an org the
+/// key created through another server a moment ago may not be in this one's yet; refused on that fold, the sign-up
+/// service is told its own new org isn't its, and makes a second one.
+async fn provisioner_directory(
+    store: &Store,
+    org: &str,
+    key: &str,
+) -> Result<crate::people::directory::Directory> {
+    use crate::people::directory::Directory;
+    let dir = Directory::load(store).await?;
+    if dir
+        .orgs
+        .get(org)
+        .is_some_and(|o| crate::people::directory::created_by(o, key))
+    {
+        return Ok(dir);
+    }
+    Directory::fresh(store).await
+}
+
 /// `show {org}`'s limits and usage: `"limits"` (each one, null where unset) and `"usage"` (this month's model tokens,
 /// every server's, and the episodes the org holds), beside its view and in it.
 async fn with_limits(
@@ -9192,7 +9213,7 @@ async fn directory_change(
         if op == "show" {
             let org = req["org"].as_str().unwrap_or_default();
             let store = state.store.read().unwrap().clone();
-            let dir = Directory::load(&store).await?;
+            let dir = provisioner_directory(&store, org, key).await?;
             return match dir.orgs.get(org) {
                 Some(o) if crate::people::directory::created_by(o, key) => {
                     let mut v = json!({"view": o});
@@ -9302,7 +9323,10 @@ async fn directory_change(
     if req["op"] == "set_schema" {
         // Type an org's memory with a built-in schema or one given inline; never a path on this server.
         let org = req["org"].as_str().unwrap_or_default();
-        let dir = Directory::load(&store).await?;
+        let dir = match &via.provisioner {
+            Some(key) => provisioner_directory(&store, org, key).await?,
+            None => Directory::load(&store).await?,
+        };
         if let Some(key) = &via.provisioner {
             // A sign-up service gives the orgs it created a starting schema, as it gives them their limits: a
             // built-in by name, never one written by the caller, never proposed, and never over a schema the
