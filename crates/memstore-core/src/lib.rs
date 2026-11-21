@@ -2175,12 +2175,18 @@ impl Vis {
     /// corrects an earlier one). A closure the reader can't see is ignored for them, so it can
     /// neither end the fact nor override a closure they can see.
     pub fn valid_to(&self, f: &Fact, who: &Principal) -> Option<i64> {
+        self.valid_to_where(f, |episode| self.can_see_episode(episode, who))
+    }
+
+    /// When the fact stops being true for a reader who sees the episodes `sees` names: as [`Vis::valid_to`], for a
+    /// reader who isn't a principal (the operator's export reads every episode it keeps).
+    pub fn valid_to_where(&self, f: &Fact, sees: impl Fn(&str) -> bool) -> Option<i64> {
         let closed = self
             .closures
             .get(&f.fact_id)
             .into_iter()
             .flatten()
-            .find(|(_, episode)| self.can_see_episode(episode, who))
+            .find(|(_, episode)| sees(episode))
             .map(|(end, _)| *end);
         match (f.valid_to, closed) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -8941,13 +8947,16 @@ impl Store {
             if g.value_ref.as_deref() == Some(from) || g.value == from {
                 g.value = into.into();
             }
-            // Typed columns are filled again from the schema on write.
+            // Typed columns are filled again from the schema on write, but for a money value's currency, which
+            // its source gave it ([`schema::Schema::normalize`]).
+            if g.value_type.as_deref() != Some(query::schema::ValueType::Money.as_str()) {
+                g.unit = None;
+            }
             g.entity_type = None;
             g.value_type = None;
             g.value_num = None;
             g.value_ts = None;
             g.value_ref = None;
-            g.unit = None;
             if held.contains(&(g.predicate.clone(), g.value.clone())) {
                 continue;
             }
