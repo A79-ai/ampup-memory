@@ -158,6 +158,19 @@ ampup-memory sources add sentry ORG/PROJECT              # 30 days back; --since
 ampup-memory sources remove sentry ORG/PROJECT
 ```
 
+### Your Slack channels, with an app you make
+
+Make a Slack app in your own workspace from the read-only manifest in the
+[self-hosting guide](https://docs.ampup.ai/ampup-memory/self-hosting), install it, and give its bot token to the
+server in its environment (never a file):
+
+```bash
+export SLACK_BOT_TOKEN=xoxb-...                          # the app's Bot User OAuth Token
+ampup-memory sources add slack general                   # a channel's name or id; private ones need /invite first
+```
+
+Each message and thread reply is written as the hosted Slack connector writes it, with people's names.
+
 ## First memory, search and advice
 
 ```bash
