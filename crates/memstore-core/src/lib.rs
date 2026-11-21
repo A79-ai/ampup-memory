@@ -2520,6 +2520,89 @@ impl RowSays {
     }
 }
 
+/// A source's family, not its ids: `linear:…:<last>`; for what an author wrote ([`REMEMBER_SOURCE`]), its writer
+/// too, the author left out: `mcp:…:claude-code:…:<session>` (a hook's note), `mcp:…:memstore:session:…:<session>`
+/// (a session's record), `mcp:…:advice-trace:…:<session>`, `mcp:…:served`.
+fn source_family(s: &str) -> String {
+    let (Some((first, _)), Some((_, last))) = (s.split_once(':'), s.rsplit_once(':')) else {
+        return s.chars().take(24).collect();
+    };
+    if first == s || last == first {
+        return s.chars().take(24).collect();
+    }
+    // After the author: a service key's `key:<org>/<name>`, else an email.
+    let written = s
+        .strip_prefix(REMEMBER_SOURCE)
+        .and_then(|r| r.strip_prefix(':'))
+        .and_then(|r| match r.strip_prefix("key:") {
+            Some(k) => k.split_once(':').map(|(_, w)| w),
+            None => r.split_once(':').map(|(_, w)| w),
+        })
+        .filter(|w| *w != last);
+    let Some(written) = written else {
+        return format!("{first}:…:{last}");
+    };
+    let mut parts = written.split(':');
+    let mut kind = parts.next().unwrap_or_default().to_string();
+    // The engine's own records name what they are next: `memstore:session:`, `memstore:transcript:`.
+    if kind == "memstore"
+        && let Some(next) = parts.next()
+    {
+        kind = format!("{kind}:{next}");
+    }
+    format!("{first}:…:{kind}:…:{last}")
+}
+
+/// Says (at most once a minute a scope) why main doesn't hold an episode sent again but for its time
+/// ([`Store::held_but_time`]): what its newest row on main says otherwise, or that it is an older version of its
+/// document. Written, it makes the next read build the state in full ([`Vis::only_added`]).
+fn say_not_held(ns: &str, e: &Episode, held: &RowSays, newest_version: bool) {
+    static SAID: std::sync::LazyLock<Mutex<HashMap<String, Instant>>> =
+        std::sync::LazyLock::new(Mutex::default);
+    {
+        let mut said = SAID.lock().unwrap();
+        if said
+            .get(ns)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        said.insert(ns.to_string(), Instant::now());
+    }
+    let sent = RowSays::of(e);
+    let mut differs: Vec<&str> = vec![];
+    if held.source != sent.source {
+        differs.push("source");
+    }
+    if held.document != sent.document {
+        differs.push("document");
+    }
+    if held.about != sent.about {
+        differs.push("subjects");
+    }
+    if held.index_text != sent.index_text {
+        differs.push("text index");
+    }
+    if held.acl != sent.acl {
+        differs.push(
+            match (sent.acl.is_subset(&held.acl), held.acl.is_subset(&sent.acl)) {
+                (true, false) => "readers (fewer)",
+                (false, true) => "readers (more)",
+                _ => "readers",
+            },
+        );
+    }
+    if !newest_version {
+        differs.push("not its document's newest version");
+    }
+    eprintln!(
+        "held check on {ns} main: {} sent again but not held: {} ({})",
+        e.episode_id.chars().take(12).collect::<String>(),
+        differs.join(", "),
+        source_family(&e.source)
+    );
+}
+
 /// The newest committed row of each of `ids` in `episodes`, as a build ranks rows (the newest recorded wins; rows
 /// recorded at once are one state, their readers joined). `None` for one whose rows recorded at once say
 /// different things but their readers: a build's pick among them isn't one a rewrite can be said to match.
@@ -5132,14 +5215,7 @@ impl Store {
             }
             said.insert(ns.clone(), Instant::now());
         }
-        // A source's family, not its ids: `remember:…:conversation`, `linear:…`.
-        let family = |s: &str| match (s.split_once(':'), s.rsplit_once(':')) {
-            (Some((first, _)), Some((_, last))) if first != s && last != first => {
-                format!("{first}:…:{last}")
-            }
-            _ => s.chars().take(24).collect(),
-        };
-        let families: BTreeSet<String> = again.iter().map(|e| family(&e.source)).collect();
+        let families: BTreeSet<String> = again.iter().map(|e| source_family(&e.source)).collect();
         eprintln!(
             "episodes written again on {ns} main by {actor}: {} of {} (sources {})",
             again.len(),
@@ -5306,7 +5382,11 @@ impl Store {
                             .and_then(|v| v.first())
                             .is_some_and(|(_, id)| *id == e.episode_id)
                     });
-                    newest_version && held.but_time() == RowSays::of(e).but_time()
+                    let same = newest_version && held.but_time() == RowSays::of(e).but_time();
+                    if !same {
+                        say_not_held(&ns, e, held, newest_version);
+                    }
+                    same
                 })
                 .map(|e| e.episode_id.clone())
                 .collect();
