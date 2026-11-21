@@ -31,7 +31,7 @@ it without installing: `uvx --from ampup-memory-cli ampup-memory serve --local`.
 
 Or with the installer, which needs only `curl` (or `wget`) and `tar`, puts both in `~/.local/bin` from the newest
 [release](https://github.com/A79-ai/ampup-memory/releases) (PyPI gets one a week), and with
-`AMPUP_MEMORY_INSTALL=client` installs the client alone:
+`AMPUP_MEMORY_INSTALL=client` installs the client alone (on Linux it needs only glibc 2.28 or newer):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
