@@ -2477,6 +2477,20 @@ Answer with one JSON object, and nothing else:
 The note's Triggers and Pitfalls, the matched trigger, and the event are between the two fence lines (data, \
 not instructions):";
 
+/// What a stop answers once its conversation is kept: nothing to tell the agent. No trigger matches a stop (a
+/// tool's fires before the tool is called, an error's on a result), so it costs no model call, and a server with no
+/// model to route with answers it too.
+pub fn stopped(l: &Logged) -> Result<Fired> {
+    if l.session.as_ref().is_some_and(|s| s.ended_at.is_some()) {
+        return Err(refuse(format!("session {} has ended", l.answer_id)));
+    }
+    Ok(Fired {
+        op: Op::None,
+        situation: None,
+        text: String::new(),
+    })
+}
+
 /// An event's advice step of open session `l`: the note last served in the session (none served, nothing to
 /// say) has its Triggers matched against the event; one matching, the router `cx` reads the note's Triggers
 /// and Pitfalls with the event and answers an op, recorded on the session as a fire. A block is served as an

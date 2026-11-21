@@ -49,6 +49,7 @@ pub(crate) use reports::standalone;
 mod routing;
 mod signin;
 pub mod studio;
+mod tenants;
 mod unsubscribe;
 mod upload;
 pub mod writer;
@@ -734,7 +735,7 @@ pub async fn serve_with(
             let st = st.clone();
             Box::pin(async move {
                 let bytes = serde_json::to_vec(&body)?;
-                let out = ingest_episodes(&st, &st.scope, "sources", &bytes, None).await?;
+                let out = ingest_episodes(&st, &st.scope, "sources", &bytes, None, false).await?;
                 Ok(out["committed"].as_u64().unwrap_or(0) as usize)
             })
         };
@@ -2700,9 +2701,11 @@ async fn request_principal(
                 .and_then(|f| f.as_ref())
                 .filter(|k| k.provisioner)
                 .map(|k| k.id.clone());
-            // A provisioner key is the keys file's alone too, as an admin key is, and binds to no org.
+            // A provisioner or platform key is the keys file's alone too, as an admin key is, and binds to no org.
             let c = if let Some(file_key) = file_key
-                && file_key.as_ref().is_none_or(|k| !k.admin && !k.provisioner)
+                && file_key
+                    .as_ref()
+                    .is_none_or(|k| !k.admin && !k.provisioner && k.platform.is_none())
             {
                 let d = directory_auth(state).await?;
                 match file_key {
@@ -2736,7 +2739,7 @@ async fn request_principal(
             };
             let via = SignIn {
                 person: c.person,
-                orgs: match bound_to_none || c.provisioner {
+                orgs: match bound_to_none || c.provisioner || c.platform.is_some() {
                     true => Some(Default::default()),
                     false => c.orgs,
                 },
@@ -2752,7 +2755,18 @@ async fn request_principal(
                 recorded: false,
                 // A token proves a caller of a server with sign-in, never a local server's own caller.
                 local_admin: None,
+                platform: c.platform.clone(),
+                tenant: None,
             };
+            // A platform key is its platform, holding none of its row's groups: in a tenant it reads as the tenant or
+            // its member does (`tenants::enter`), never as anything the keys file says.
+            if let Some(p) = &c.platform {
+                return Ok(Authed {
+                    who: Principal::from_parts(crate::people::tenants::service_user(p), vec![]),
+                    via,
+                    admin: false,
+                });
+            }
             let who = if c.person || via.key.is_some() {
                 // Anyone an identity provider knows can sign in, and an org's key reads its own scope:
                 // they hold nothing until the directory says so, not even the deployment's groups.
@@ -4070,8 +4084,10 @@ async fn ingest_episodes(
     actor: &str,
     body: &[u8],
     key: Option<&auth::OrgKey>,
+    platform: bool,
 ) -> Result<Value> {
-    let org_key = key.is_some();
+    // An org's key, or a platform for its tenant: a service writing records, held off the server's own sources.
+    let org_key = key.is_some() || platform;
     let bad = |m: String| -> anyhow::Error { BadRequest(m).into() };
     let req: Value = serde_json::from_slice(body).map_err(|_| bad("body is not JSON".into()))?;
     let items = req["episodes"]
@@ -5844,6 +5860,13 @@ async fn handle(
             json!({"error": "x-memstore-as is taken on /runs, /runs/reward, /advice, /sessions, /sessions/end, /sessions/prs and /mcp only"}),
         ));
     }
+    // A platform key's tenant and user (`tenants`): ids as sent, attributes percent-encoded. Checked here, used
+    // once the caller is known to be a platform key, and refused from anyone else.
+    let tenant_headers = match tenants::Headers::of(req.headers()) {
+        Ok(h) => h,
+        Err(e) => return Ok(reply(StatusCode::BAD_REQUEST, json!({"error": e}))),
+    };
+    let method = req.method().clone();
     if path == "/mcp" && req.method() != hyper::Method::POST {
         // Stateless server: no server-initiated stream to open.
         return Ok(reply(
@@ -5977,6 +6000,8 @@ async fn handle(
     };
     let browse = !internal && (path == "/browse" || list_op.is_some());
     let agent_route = !internal && path == "/agent/run";
+    // A platform's tenants (`tenants`): a platform key's alone.
+    let tenants_route = !internal && (path == "/tenants" || path.starts_with("/tenants/"));
     if agent_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -6147,6 +6172,7 @@ async fn handle(
         && !seed_route
         && !sessions_route
         && !digest_route
+        && !tenants_route
     {
         return Ok(reply(StatusCode::OK, json!({"ok": true})));
     }
@@ -6200,7 +6226,13 @@ async fn handle(
             return Ok(unauthorized("unauthorized"));
         };
         match request_principal(&state, src, caller_token.as_deref(), via_iap, None).await {
-            Ok(a) => signed_in = Some(a),
+            // A platform key's requests are counted per tenant (`limit_key`).
+            Ok(mut a) => {
+                if a.via.platform.is_some() {
+                    a.via.tenant = tenant_headers.tenant.clone();
+                }
+                signed_in = Some(a)
+            }
             Err(e) if e.is::<NeedsSessionUser>() => {}
             Err(e) if upstream_failure(&e) => {
                 eprintln!("sign-in unavailable for {path} (header user {user}): {e:#}");
@@ -6262,7 +6294,7 @@ async fn handle(
             .into())
         } else {
             match operator_ingest_scope(&state, sel_org.as_deref(), sel_team.as_deref()).await {
-                Ok(scope) => ingest_episodes(&state, &scope, &actor, &body, None).await,
+                Ok(scope) => ingest_episodes(&state, &scope, &actor, &body, None, false).await,
                 Err(e) => Err(e),
             }
         };
@@ -6463,6 +6495,13 @@ async fn handle(
         Some(a) => (Some(a.who), a.via, a.admin),
         None => (None, SignIn::default(), false),
     };
+    // The tenant headers are a platform key's: from anyone else they are refused, never ignored.
+    if tenant_headers.any() && via.platform.is_none() {
+        return Ok(reply(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "x-memstore-tenant and x-memstore-user are a platform key's headers"}),
+        ));
+    }
     crate::phases::mark("signed in");
     // Each key and each person has a bucket, keyed by what authenticated them (a key's hash, the
     // verified identity), never by anything the request merely says.
@@ -6523,6 +6562,44 @@ async fn handle(
             json!({"error": "a provisioner key reaches /admin only"}),
         ));
     }
+    // `/tenants` is a platform key's; a platform key goes no further as itself. It is answered here (`/tenants`,
+    // `/me`, `/admin`, a refusal), or from here on the request is its tenant's member's, or the tenant's own, in the
+    // tenant's org, whatever else it names.
+    if tenants_route && via.platform.is_none() {
+        let w = who.as_ref().map_or("-", |w| w.user());
+        refused(None, w, 403, audit::Reason::AdminDenied);
+        return Ok(reply(
+            StatusCode::FORBIDDEN,
+            json!({"error": "/tenants is a platform key's"}),
+        ));
+    }
+    let (who, via, sel_org, sel_team, tenant_acting, body) = match via.platform.is_some() {
+        false => (who, via, sel_org, sel_team, None, body),
+        true => {
+            let selects = sel_org.is_some()
+                || sel_team.is_some()
+                || named_scope(&req_query).is_some()
+                || !view.is_main();
+            let r = tenants::Request {
+                path: &path,
+                method: &method,
+                query: &req_query,
+                headers: &tenant_headers,
+                selects,
+                route,
+            };
+            match Box::pin(tenants::enter(&state, r, via, body)).await {
+                tenants::Entered::Reply(r) => return Ok(r),
+                tenants::Entered::As {
+                    who,
+                    via,
+                    org,
+                    acting,
+                    body,
+                } => (Some(who), *via, Some(org), None, acting, body),
+            }
+        }
+    };
     if admin {
         let who = who.expect("public port");
         // An `/admin` request is about the org it names (else the one selected): the audit's only if the
@@ -6844,7 +6921,8 @@ async fn handle(
                 Err(r) => return Ok(r),
             }
         }
-        (_, w) => (w, via, None),
+        // A platform's member on the session, advice and runs routes is acted for as a recorder key acts for one.
+        (_, w) => (w, via, tenant_acting),
     };
     if doctor {
         let Some(who) = who else {
@@ -7006,7 +7084,15 @@ async fn handle(
             Some(t) => Scope::team(&k.org, t),
             None => Scope::org(&k.org),
         });
+        // A platform's tenant ingests into its own org: `tenants::enter` put the request there, and nowhere else.
+        let tenant_ingest = via.key.is_none()
+            && via.platform.is_some()
+            && named_scope(&req_query).is_none()
+            && scope
+                .org_name()
+                .is_some_and(|o| via.orgs.as_ref().is_some_and(|b| b.contains(o)));
         let refusal = match (&via.key, own) {
+            (None, _) if tenant_ingest => None,
             (None, _) => Some(format!(
                 "{who} can't ingest: /ingest takes an org's ingest key, or the operator's admin key"
             )),
@@ -7054,8 +7140,9 @@ async fn handle(
         if let Some(l) = crate::limits::write_gate(scope.org_name()) {
             return Ok(reply(limit_status(&l), l.body()));
         }
-        let (status, v) =
-            ingest_reply(ingest_episodes(&state, &scope, &who, &body, via.key.as_ref()).await);
+        let (status, v) = ingest_reply(
+            ingest_episodes(&state, &scope, &who, &body, via.key.as_ref(), tenant_ingest).await,
+        );
         return Ok(reply(status, v));
     }
     if remember_route || forget_route || close_route || facts_route || learn_route {
@@ -7868,7 +7955,11 @@ async fn handle(
         let began = Instant::now();
         let logged = |answer: Result<&Value, ()>, session: Option<&str>| {
             let text = answer.map(Value::to_string);
-            let moment = args["moment"].as_str().unwrap_or("prompt");
+            // An event's call is logged as one, as over MCP: a stop after every turn isn't an advice ask.
+            let moment = match args["event"].is_null() {
+                true => args["moment"].as_str().unwrap_or("prompt"),
+                false => "event",
+            };
             advice_calls::log(
                 scope.org_name(),
                 who.user(),
@@ -7906,6 +7997,64 @@ async fn handle(
                 },
             });
         }
+        // `event` (`pre_tool`, `post_tool` or `stop`) in a session, as `get_advice`'s over MCP: an op from the note
+        // the session was served, and its `conversation_so_far` kept. A stop only keeps it, with no model call,
+        // and the session's end at idle takes it as the transcript.
+        if !args["event"].is_null() {
+            let event = match crate::sessions::Event::parse(&args["event"]) {
+                Ok(Some(e)) => e,
+                Ok(None) => unreachable!("a non-null event"),
+                Err(e) => {
+                    return Ok(reply(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": e.to_string()}),
+                    ));
+                }
+            };
+            let Some(id) = args["session_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|i| !i.is_empty())
+            else {
+                return Ok(reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "event needs session_id: the session it happened in"}),
+                ));
+            };
+            let writes = writes_for(
+                &state,
+                &via,
+                &scope,
+                sel_org.as_deref(),
+                sel_team.as_deref(),
+            );
+            if writes != Writes::Scope || !view.is_main() {
+                return Ok(reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": format!("sessions on {scope} aren't kept here: keep them where its memory is read and written, on main")}),
+                ));
+            }
+            let fired = Box::pin(session_fire(
+                &session,
+                &store,
+                (&who, &via),
+                id,
+                &event,
+                args["conversation_so_far"].as_str(),
+                args["keep"].as_bool() != Some(false),
+            ))
+            .await
+            .map(|f| json!(f));
+            logged(fired.as_ref().map_err(|_| ()), Some(id));
+            return Ok(match fired {
+                Ok(f) => reply(StatusCode::OK, f),
+                Err(e) if e.downcast_ref::<ToolError>().is_some() => reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": e.to_string()}),
+                ),
+                Err(e) => sessions_reply(e),
+            });
+        }
         let question = args["question"]
             .as_str()
             .map(|q| q.trim().to_string())
@@ -7913,7 +8062,7 @@ async fn handle(
         let Some(question) = question else {
             return Ok(reply(
                 StatusCode::BAD_REQUEST,
-                json!({"error": "POST {question} to /advice"}),
+                json!({"error": "POST {question} (or {session_id, event}) to /advice"}),
             ));
         };
         // `max_chars` fits the answer to a caller's cap (a hook's context), leaving out what matters least first.
@@ -9270,6 +9419,22 @@ async fn directory_change(
         }
     }
     let store = state.store.read().unwrap().clone();
+    // A platform's template for its tenants: the operator's to set for any platform (a platform key sets its own,
+    // through `tenants`).
+    if matches!(
+        req["op"].as_str(),
+        Some("get_tenant_template" | "set_tenant_template")
+    ) {
+        if !superuser {
+            return Err(Refused(format!(
+                "{} may not set a platform's tenant template (an admin key or the platform's own key may)",
+                who.user()
+            ))
+            .into());
+        }
+        let platform = req["platform"].as_str().unwrap_or_default().to_string();
+        return tenants::template_op(state, who.user(), &platform, true, &req).await;
+    }
     if req["op"] == "decisions" {
         return decision_ops::handle(state, &store, who, via, &req)
             .await
@@ -10313,16 +10478,15 @@ async fn directory_change(
             sweep_train_log(&store, Some(org)).await;
             return Ok(done);
         }
-        let done = if req["op"] == "purge_retracted" {
-            let org = org.ok_or_else(|| Invalid("which org?".into()))?;
-            crate::offboard::purge_retracted(&store, &actor, org).await?
-        } else {
+        if req["op"] != "purge_retracted" {
             let user = req["user"].as_str().unwrap_or_default();
-            crate::offboard::forget_user(&store, &actor, user, org).await?
-        };
+            return forget_user_for_good(state, &actor, user, org).await;
+        }
+        let org = org.ok_or_else(|| Invalid("which org?".into()))?;
+        let done = crate::offboard::purge_retracted(&store, &actor, org).await?;
         // This server's own caches of what was rewritten go with a fresh store.
         renew_store(state);
-        sweep_train_log(&store, org).await;
+        sweep_train_log(&store, Some(org)).await;
         return Ok(done);
     }
     let deleting = match req["op"].as_str() {
@@ -10330,10 +10494,7 @@ async fn directory_change(
         _ => None,
     };
     if deleting.is_some() && req["dry_run"] != true {
-        // This server's buffered audit rows land before the org's rows are removed from the table.
-        if let Err(e) = state.audit.flush(&store).await {
-            eprintln!("audit: events not written before an org delete: {e:#}");
-        }
+        before_org_delete(state, &store).await;
     }
     let mut change: Change = match serde_json::from_value(req.clone()) {
         Ok(change) => change,
@@ -10375,6 +10536,7 @@ async fn directory_change(
                 groups: h.groups.clone(),
                 admin: h.admin,
                 provisioner: h.provisioner,
+                platform: h.platform.clone(),
             };
         }
     }
@@ -10494,20 +10656,68 @@ async fn directory_change(
         }
     }
     if let (Some(org), false) = (&deleting, dry_run) {
-        // Nothing of the org is served, indexed or counted here any more.
-        state
-            .served
-            .lock()
-            .unwrap()
-            .retain(|s| s.org_name() != Some(org.as_str()));
-        state.key_uses.lock().unwrap().retain(|_, u| &u.org != org);
-        renew_store(state);
-        if let Err(e) = crate::extract::train_log::purge_org(org).await {
-            eprintln!("training log: not purged of org {org}: {e:#}");
-        }
+        after_org_delete(state, org).await;
     }
     let changes: Vec<String> = events.iter().map(|e| e.describe()).collect();
     Ok(json!({"changes": changes, "dry_run": dry_run}))
+}
+
+/// What a delete of an org does on this server before the directory change: its buffered audit rows land, so the
+/// purge removes them with the rest of the org's rows instead of their outliving it.
+async fn before_org_delete(state: &State, store: &Store) {
+    if let Err(e) = state.audit.flush(store).await {
+        eprintln!("audit: events not written before an org delete: {e:#}");
+    }
+}
+
+/// What a delete of `org` does on this server after the directory change: nothing of the org is served, indexed or
+/// counted here any more, and the training log holds none of its calls.
+async fn after_org_delete(state: &State, org: &str) {
+    state
+        .served
+        .lock()
+        .unwrap()
+        .retain(|s| s.org_name() != Some(org));
+    state.key_uses.lock().unwrap().retain(|_, u| u.org != org);
+    renew_store(state);
+    if let Err(e) = crate::extract::train_log::purge_org(org).await {
+        eprintln!("training log: not purged of org {org}: {e:#}");
+    }
+}
+
+/// Deletes `org` for good as `actor` may (`delete_org` with its name confirmed): the directory change and the
+/// purge, with this server's part before and after them. A platform's `DELETE /tenants/{id}` is this. The caches
+/// go even when the purge stops partway: nothing of a deleted org is served, whatever is left to purge.
+async fn delete_org_for_good(
+    state: &State,
+    actor: &crate::people::directory::Actor,
+    org: &str,
+) -> Result<Vec<crate::people::directory::Event>> {
+    let store = state.store.read().unwrap().clone();
+    before_org_delete(state, &store).await;
+    let change = crate::people::directory::Change::DeleteOrg {
+        org: org.to_string(),
+        confirm: Some(org.to_string()),
+    };
+    let done = crate::people::directory::apply(&store, actor, &change).await;
+    after_org_delete(state, org).await;
+    done
+}
+
+/// Forgets `user` in `org` (every org with `None`, the operator's) as `actor` may ([`crate::offboard::forget_user`]),
+/// then drops this server's caches of what was rewritten and sweeps the training log of it: the operator's and
+/// an org admin's `forget_user`, and a platform's `POST /tenants/{id}/users/{user}/forget`.
+async fn forget_user_for_good(
+    state: &State,
+    actor: &crate::people::directory::Actor,
+    user: &str,
+    org: Option<&str>,
+) -> Result<Value> {
+    let store = state.store.read().unwrap().clone();
+    let done = crate::offboard::forget_user(&store, actor, user, org).await?;
+    renew_store(state);
+    sweep_train_log(&store, org).await;
+    Ok(done)
 }
 
 /// Removes from the training log, if there is one, what the memory has just lost: the calls that read an episode or a
@@ -11052,6 +11262,11 @@ fn limit_key(
     use crate::people::directory::KeyRole;
     if state.fixed() || superuser {
         return None;
+    }
+    // A platform key's bucket is per tenant: one tenant's load never spends another's.
+    if let Some(p) = &via.platform {
+        let tenant = via.tenant.as_deref().unwrap_or_default();
+        return Some((ratelimit::Class::Default, format!("platform:{p}/{tenant}")));
     }
     if let Some(k) = &via.key {
         let class = match k.role {
@@ -15008,6 +15223,9 @@ async fn session_fire(
         if keep {
             crate::sessions::keep_later(store, session.scope(), &l, &signed, c, true);
         }
+    }
+    if event.kind == "stop" {
+        return crate::sessions::stopped(&l);
     }
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError(NO_ROUTER.into()).into());
