@@ -2283,9 +2283,15 @@ async fn listen(
                                     Ok(studio::route(req.method(), req.uri().path()))
                                 }
                                 Err(req) => {
+                                    // Its reads of a scope wait for one state of it at most
+                                    // (`one_state_per_request`).
                                     let (r, limit) = crate::limits::watching(crate::loads::by(
                                         "request",
-                                        handle(state.clone(), req, internal),
+                                        crate::one_state_per_request(handle(
+                                            state.clone(),
+                                            req,
+                                            internal,
+                                        )),
                                     ))
                                     .await;
                                     // A write or a model call an org's limits refused, which the handler

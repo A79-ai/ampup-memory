@@ -1060,6 +1060,58 @@ impl View {
 tokio::task_local! {
     /// Set while a visibility state is built in the background ([`Store::refresh_vis_later`]): no read waits for it.
     static VIS_BACKGROUND: ();
+    /// The state each scope's reads that may lag were served in this request ([`one_state_per_request`]).
+    static REQUEST_STATES: Mutex<HashMap<(String, String), (Arc<Vis>, Arc<Added>)>>;
+}
+
+/// `fut`, a request: its reads of a scope that may be served the last state ([`Store::pin_lagging`],
+/// [`Store::lagging_view`]) are all served the state the first of them was, as one pinned session's reads are, so
+/// the request waits for a build at most once however many of its steps read the scope. A write it makes to the
+/// scope ([`Store::invalidate`], a commit) ends that: its next read is served a state that holds the write.
+pub async fn one_state_per_request<F: std::future::Future>(fut: F) -> F::Output {
+    REQUEST_STATES.scope(Mutex::default(), fut).await
+}
+
+/// The state this request's reads of `key` were served, while it may still be: no older than [`VIS_LAG_LIMIT`]
+/// and nothing in it aged out.
+fn request_state(key: &(String, String)) -> Option<(Arc<Vis>, Arc<Added>)> {
+    let (v, added) = REQUEST_STATES
+        .try_with(|m| m.lock().unwrap().get(key).cloned())
+        .ok()
+        .flatten()?;
+    let now = now_micros();
+    (v.built_at.elapsed() < VIS_LAG_LIMIT
+        && v.fresh_until.is_none_or(|t| now < t)
+        && added.fresh_until.is_none_or(|t| now < t))
+    .then_some((v, added))
+}
+
+/// This request wrote to `ns` (every scope, for the shared ledger): its reads of it are served a state that holds
+/// the write ([`one_state_per_request`]).
+fn request_wrote(ns: &str) {
+    let _ = REQUEST_STATES.try_with(|m| {
+        m.lock()
+            .unwrap()
+            .retain(|(n, _), _| ns != SYSTEM_NS && n != ns)
+    });
+}
+
+/// Held for a write to a scope: [`request_wrote`] when it begins and again when it ends, so that no read the request
+/// made meanwhile stands for a state after it.
+struct RequestWrites(String);
+
+impl RequestWrites {
+    fn to(scope: &Scope) -> RequestWrites {
+        let ns = scope.namespace();
+        request_wrote(&ns);
+        RequestWrites(ns)
+    }
+}
+
+impl Drop for RequestWrites {
+    fn drop(&mut self) {
+        request_wrote(&self.0);
+    }
 }
 
 /// Whether each lagged visibility read is checked against a fresh build of the same tables, and fails if it held
@@ -2506,25 +2558,57 @@ type Plan = (Instant, Table, Vec<FileScanTask>);
 type DecodedFiles = HashMap<String, Arc<Vec<RecordBatch>>>;
 /// The tables a visibility state was built from (see `Store::visibility_at`).
 type VisStamp = [Arc<Vec<RecordBatch>>; 8];
+/// Those tables as read ([`Store::vis_tables`]): ledger, episodes, quotes, schemas, closures, retractions,
+/// retention, governance.
+type VisTables = (
+    Snapshot,
+    Snapshot,
+    Snapshot,
+    Arc<Vec<RecordBatch>>,
+    Arc<Vec<RecordBatch>>,
+    Arc<Vec<RecordBatch>>,
+    Arc<Vec<RecordBatch>>,
+    Arc<Vec<RecordBatch>>,
+);
 type CachedVis = (VisStamp, Arc<Vis>);
 /// Held while one visibility state is built (see `Store::visibility_at`).
 type VisBuild = Arc<tokio::sync::Mutex<()>>;
+/// Per visibility key: its build's gate, and how many readers hold it ([`GateHeld`]).
+type VisBuilds = Arc<Mutex<HashMap<(String, String), (VisBuild, usize)>>>;
 
-/// Takes a visibility build's gate out of the map when dropped, if it is still that gate.
-struct GateGone<'a> {
-    builds: &'a Mutex<HashMap<(String, String), VisBuild>>,
+/// A reader's hold on a visibility key's build gate. The gate stays in the map while anyone holds it, so every
+/// reader of the key queues on the same gate and one build of it runs at a time; the last holder takes it out of
+/// the map, however it ends (built, failed, or dropped by a client that gave up). Keys include every followed
+/// cursor's pin, so none may stay behind.
+struct GateHeld {
+    builds: VisBuilds,
     key: (String, String),
     gate: VisBuild,
 }
 
-impl Drop for GateGone<'_> {
+impl GateHeld {
+    fn take(builds: &VisBuilds, key: &(String, String)) -> GateHeld {
+        let mut all = builds.lock().unwrap();
+        let (gate, holders) = all.entry(key.clone()).or_default();
+        *holders += 1;
+        GateHeld {
+            builds: builds.clone(),
+            key: key.clone(),
+            gate: gate.clone(),
+        }
+    }
+}
+
+impl Drop for GateHeld {
     fn drop(&mut self) {
-        let mut builds = self.builds.lock().unwrap();
-        if builds
-            .get(&self.key)
-            .is_some_and(|g| Arc::ptr_eq(g, &self.gate))
+        let mut all = self.builds.lock().unwrap();
+        if let Some((gate, holders)) = all.get_mut(&self.key)
+            && Arc::ptr_eq(gate, &self.gate)
         {
-            builds.remove(&self.key);
+            *holders -= 1;
+            if *holders == 0 {
+                all.remove(&self.key);
+            }
         }
     }
 }
@@ -3315,7 +3399,7 @@ pub struct Store {
     vis: Arc<Mutex<HashMap<(String, String), CachedVis>>>,
     /// Per visibility key: held while that state is built, so readers that miss it together wait for one
     /// build and take what it built rather than each building it again.
-    vis_builds: Arc<Mutex<HashMap<(String, String), VisBuild>>>,
+    vis_builds: VisBuilds,
     /// Per visibility key: its background build, while reads are served the last state.
     vis_refresh: Arc<Mutex<HashMap<(String, String), VisRefresh>>>,
     /// Per scope: when memory was last remembered or ingested into it through this store
@@ -3796,6 +3880,7 @@ impl Store {
     }
 
     pub fn invalidate(&self, ns: &str, name: &str) {
+        request_wrote(ns);
         if name == FACTS {
             *self
                 .plan_generation
@@ -4924,6 +5009,7 @@ impl Store {
         closures: &[Closure],
         adds: Option<&schema::Schema>,
     ) -> Result<String> {
+        let _writes = RequestWrites::to(scope);
         self.check_fence()?;
         validate_write(episodes, facts)?;
         // An org past its expiry takes no new memory (`crate::limits`), whichever way it comes; what changes only
@@ -5969,6 +6055,7 @@ impl Store {
         actor: &str,
         parents_of: &(dyn Fn(&Ledger) -> Result<Vec<String>> + Send + Sync),
     ) -> Result<()> {
+        let _writes = RequestWrites::to(scope);
         let ns = scope.namespace();
         let started = Instant::now();
         for attempt in 0u32.. {
@@ -7368,6 +7455,10 @@ impl Store {
     }
 
     /// [`Store::visibility_of`], with what was added since when the state is the last one ([`Added`]).
+    ///
+    /// Within a request ([`one_state_per_request`]), a read that may lag is served the state the request's first
+    /// such read of the scope was, until the request writes: one request waits for a build once at most, not once
+    /// per read of the scope it makes (its pin, then the answer log, then its notes).
     async fn view_of(
         &self,
         scope: &Scope,
@@ -7375,47 +7466,92 @@ impl Store {
         pinned: Option<(&str, &[String])>,
         may_lag: bool,
     ) -> Result<(Arc<Vis>, Arc<Added>)> {
-        let ns = scope.namespace();
+        let per_request = may_lag && pinned.is_none();
+        let key = (scope.namespace(), branch.to_string());
+        if per_request && let Some(v) = request_state(&key) {
+            return Ok(v);
+        }
+        // Boxed: every read of memory awaits this, and its future nested in theirs is deep.
+        let v = Box::pin(self.view_read(scope, branch, pinned, may_lag)).await?;
+        if per_request {
+            let _ = REQUEST_STATES.try_with(|m| m.lock().unwrap().insert(key, v.clone()));
+        }
+        Ok(v)
+    }
+
+    /// The tables a visibility state of `ns` is built from, read now: when the read began, the tables, and when
+    /// it ended.
+    async fn vis_tables(&self, ns: &str) -> Result<(Instant, VisTables, Instant)> {
         // When the tables were read: a write after it isn't in what is built from them.
         let read_at = Instant::now();
-        let (ledger, episodes, quotes, schemas, closures, retractions, retention, decisions) = tokio::try_join!(
+        let tables = tokio::try_join!(
             self.rows(SYSTEM_NS, LEDGER),
-            self.rows(&ns, EPISODES),
-            self.rows(&ns, QUOTES),
-            self.side_rows(&ns, SCHEMAS),
-            self.side_rows(&ns, CLOSURES),
-            self.side_rows(&ns, RETRACTIONS),
-            self.side_rows(&ns, RETENTION),
-            self.side_rows(&ns, governance::TABLE)
+            self.rows(ns, EPISODES),
+            self.rows(ns, QUOTES),
+            self.side_rows(ns, SCHEMAS),
+            self.side_rows(ns, CLOSURES),
+            self.side_rows(ns, RETRACTIONS),
+            self.side_rows(ns, RETENTION),
+            self.side_rows(ns, governance::TABLE)
         )?;
-        let stamp = [
-            ledger.rows.clone(),
-            episodes.rows.clone(),
-            quotes.rows.clone(),
-            schemas.clone(),
-            closures.clone(),
-            retractions.clone(),
-            retention.clone(),
-            decisions.clone(),
-        ];
+        Ok((read_at, tables, Instant::now()))
+    }
+
+    /// [`Store::view_of`] without the request's state.
+    async fn view_read(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        pinned: Option<(&str, &[String])>,
+        may_lag: bool,
+    ) -> Result<(Arc<Vis>, Arc<Added>)> {
+        let ns = scope.namespace();
+        let (mut read_at, tables, read_done) = self.vis_tables(&ns).await?;
+        let (
+            mut ledger,
+            mut episodes,
+            mut quotes,
+            mut schemas,
+            mut closures,
+            mut retractions,
+            mut retention,
+            mut decisions,
+        ) = tables;
+        let stamp_of =
+            |t: (&Snapshot, &Snapshot, &Snapshot), side: [&Arc<Vec<RecordBatch>>; 5]| -> VisStamp {
+                [
+                    t.0.rows.clone(),
+                    t.1.rows.clone(),
+                    t.2.rows.clone(),
+                    side[0].clone(),
+                    side[1].clone(),
+                    side[2].clone(),
+                    side[3].clone(),
+                    side[4].clone(),
+                ]
+            };
+        let mut stamp = stamp_of(
+            (&ledger, &episodes, &quotes),
+            [&schemas, &closures, &retractions, &retention, &decisions],
+        );
         let key = match pinned {
             None => (ns.clone(), branch.to_string()),
             // No branch name holds '@'.
             Some((pin, _)) => (ns.clone(), format!("{branch}@{pin}")),
         };
         // Episodes age out with no write to mark it: past `fresh_until` the state is rebuilt.
-        let cached = || {
+        let cached = |stamp: &VisStamp| {
             self.vis
                 .lock()
                 .unwrap()
                 .get(&key)
                 .filter(|(s, v)| {
-                    s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
+                    s.iter().zip(stamp).all(|(a, b)| Arc::ptr_eq(a, b))
                         && v.fresh_until.is_none_or(|t| now_micros() < t)
                 })
                 .map(|(_, v)| v.clone())
         };
-        if let Some(v) = cached() {
+        if let Some(v) = cached(&stamp) {
             metrics::VIS_READS.with_label_values(&["current"]).inc();
             return Ok((v, Arc::default()));
         }
@@ -7468,27 +7604,8 @@ impl Store {
                     self.refresh_vis_later(scope, branch, key.clone(), last.built_at + every);
                     metrics::VIS_READS.with_label_values(&["lagged"]).inc();
                     if vis_oracle() {
-                        // A fresh build of the same tables: what the lagged read held, it must hold too.
-                        let fresh =
-                            Box::pin(self.visibility_of(scope, branch, None, false)).await?;
-                        let same_tables =
-                            self.vis.lock().unwrap().get(&key).is_some_and(|(s, v)| {
-                                Arc::ptr_eq(v, &fresh)
-                                    && s.iter().zip(&stamp).all(|(a, b)| Arc::ptr_eq(a, b))
-                            });
-                        let view = View {
-                            vis: last.clone(),
-                            added: added.clone(),
-                        };
-                        if same_tables && let Some(why) = view.lost_in(&fresh) {
-                            metrics::VIS_ORACLE_DIVERGENCE.inc();
-                            eprintln!(
-                                "visibility oracle: a lagged read of {ns} held what a fresh build took away: {why}"
-                            );
-                            anyhow::bail!(
-                                "visibility oracle: a lagged read of {ns} held what a fresh build took away: {why}"
-                            );
-                        }
+                        self.lag_checked(scope, branch, &key, &stamp, &last, &added)
+                            .await?;
                     }
                     return Ok((last, added));
                 }
@@ -7507,27 +7624,178 @@ impl Store {
             }
         }
         metrics::VIS_READS.with_label_values(&["built"]).inc();
-        // One build of this state at a time: a reader that waited for another's build takes it, if it was
-        // built from the same tables this reader read.
-        let gate = self
-            .vis_builds
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_default()
-            .clone();
-        // However this reader ends (built, failed, or dropped mid-build by a client that gave up), the gate
-        // leaves the map: a reader waiting on it still holds it, and one arriving later finds the state cached
-        // or builds it under a new gate. Keys include every followed cursor's pin, so none may stay behind.
-        let _gone = GateGone {
-            builds: &self.vis_builds,
-            key: key.clone(),
-            gate: gate.clone(),
+        // One build of this key at a time, on one gate however many readers wait for it ([`GateHeld`]).
+        let held = GateHeld::take(&self.vis_builds, &key);
+        let (building, waited) = match held.gate.clone().try_lock_owned() {
+            Ok(g) => (g, false),
+            Err(_) => (held.gate.clone().lock_owned().await, true),
         };
-        let _building = gate.lock().await;
-        if let Some(v) = cached() {
+        if waited {
+            // A reader that waited for another's build takes the newest state built since it read its tables: one
+            // built from tables read after them holds every change they hold, a removal included (a table's cached
+            // rows only move forward). Otherwise it reads the tables again, so that its build serves every reader
+            // that queued behind the one it waited for: no reader waits for more than the build under way and one
+            // more, never a chain of them.
+            let newer = self
+                .vis
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|(_, v)| v.clone())
+                .filter(|v| {
+                    v.built_at >= read_done && v.fresh_until.is_none_or(|t| now_micros() < t)
+                });
+            if let Some(v) = newer {
+                if vis_oracle() {
+                    // It was built from a ledger holding at least every row of this scope the reader's did.
+                    let (rows, of) = (ledger.rows.clone(), ns.clone());
+                    let mine =
+                        tokio::task::spawn_blocking(move || ledger_print(&rows, &of)).await?;
+                    if v.ledger_print.0 < mine.0 {
+                        metrics::VIS_ORACLE_DIVERGENCE.inc();
+                        eprintln!(
+                            "visibility oracle: a reader of {ns} that waited was handed a state older than the tables it read"
+                        );
+                        anyhow::bail!(
+                            "visibility oracle: a reader of {ns} that waited was handed a state older than the tables it read"
+                        );
+                    }
+                }
+                return Ok((v, Arc::default()));
+            }
+            // A read that may lag takes the state just built when all that changed in the tables it read since that
+            // state's were read adds memory ([`Vis::only_added`]), as it would have been served before the build:
+            // no removal came after it.
+            let just_built = self.vis.lock().unwrap().get(&key).cloned();
+            if may_lag
+                && pinned.is_none()
+                && branch == MAIN
+                && vis_refresh_every().is_some()
+                && let Some((built_from, last)) = just_built
+                && last.built_at.elapsed() < VIS_LAG_LIMIT
+                && self
+                    .written
+                    .lock()
+                    .unwrap()
+                    .get(&ns)
+                    .is_none_or(|w| *w < last.built_at)
+                && last.fresh_until.is_none_or(|t| now_micros() < t)
+            {
+                let (of, on, now) = (last.clone(), ns.clone(), stamp.clone());
+                let found =
+                    tokio::task::spawn_blocking(move || of.only_added(&on, &built_from, &now))
+                        .await?;
+                if let Ok(added) = found {
+                    drop((building, held));
+                    let added = Arc::new(added);
+                    metrics::VIS_READS.with_label_values(&["lagged"]).inc();
+                    if vis_oracle() {
+                        self.lag_checked(scope, branch, &key, &stamp, &last, &added)
+                            .await?;
+                    }
+                    return Ok((last, added));
+                }
+            }
+            // A background build reads no table under the gate (a loop's read may wait its turn, `loads::turn`,
+            // and every reader queued here with it): it builds what it read.
+            if VIS_BACKGROUND.try_with(|_| ()).is_err() {
+                let tables;
+                (read_at, tables, _) = self.vis_tables(&ns).await?;
+                (
+                    ledger,
+                    episodes,
+                    quotes,
+                    schemas,
+                    closures,
+                    retractions,
+                    retention,
+                    decisions,
+                ) = tables;
+                stamp = stamp_of(
+                    (&ledger, &episodes, &quotes),
+                    [&schemas, &closures, &retractions, &retention, &decisions],
+                );
+            }
+        }
+        if let Some(v) = cached(&stamp) {
             return Ok((v, Arc::default()));
         }
+        // The build runs as a task of its own holding the gate until its state is cached: a reader that gives up
+        // mid-build (a client's timeout) neither leaves it running beside the next reader's build nor throws away
+        // what it built.
+        let (store, branch) = (self.clone(), branch.to_string());
+        let pinned = pinned.map(|(p, h)| (p.to_string(), h.to_vec()));
+        let tables = (
+            ledger,
+            episodes,
+            quotes,
+            schemas,
+            closures,
+            retractions,
+            retention,
+            decisions,
+        );
+        let key = key.clone();
+        let build = async move {
+            let _building = (held, building);
+            let pinned = pinned.as_ref().map(|(p, h)| (p.as_str(), h.as_slice()));
+            store
+                .view_built(&branch, pinned, key, tables, stamp, read_at)
+                .await
+        };
+        match VIS_BACKGROUND.try_with(|_| ()).is_ok() {
+            true => tokio::spawn(VIS_BACKGROUND.scope((), build)).await?,
+            false => tokio::spawn(build).await?,
+        }
+    }
+
+    /// [`vis_oracle`]: a fresh build of the tables `stamp` names holds all that a lagged read of them was served
+    /// (`last` and what was `added` since), or the read fails. Called holding no build gate: it builds.
+    async fn lag_checked(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        key: &(String, String),
+        stamp: &VisStamp,
+        last: &Arc<Vis>,
+        added: &Arc<Added>,
+    ) -> Result<()> {
+        let ns = &key.0;
+        // A fresh build of the same tables: what the lagged read held, it must hold too.
+        let fresh = Box::pin(self.visibility_of(scope, branch, None, false)).await?;
+        let same_tables = self.vis.lock().unwrap().get(key).is_some_and(|(s, v)| {
+            Arc::ptr_eq(v, &fresh) && s.iter().zip(stamp).all(|(a, b)| Arc::ptr_eq(a, b))
+        });
+        let view = View {
+            vis: last.clone(),
+            added: added.clone(),
+        };
+        if same_tables && let Some(why) = view.lost_in(&fresh) {
+            metrics::VIS_ORACLE_DIVERGENCE.inc();
+            eprintln!(
+                "visibility oracle: a lagged read of {ns} held what a fresh build took away: {why}"
+            );
+            anyhow::bail!(
+                "visibility oracle: a lagged read of {ns} held what a fresh build took away: {why}"
+            );
+        }
+        Ok(())
+    }
+
+    /// [`Store::view_read`]'s build of `key`'s state from `tables` (read at `read_at`; `stamp` names them), made
+    /// under the key's gate.
+    async fn view_built(
+        &self,
+        branch: &str,
+        pinned: Option<(&str, &[String])>,
+        key: (String, String),
+        tables: VisTables,
+        stamp: VisStamp,
+        read_at: Instant,
+    ) -> Result<(Arc<Vis>, Arc<Added>)> {
+        let ns = key.0.clone();
+        let (ledger, episodes, quotes, schemas, closures, retractions, retention, decisions) =
+            tables;
         // The state this one follows, to tell whether memory lost anything since (`Vis::removals`). A
         // pinned read's state follows no other.
         let prev = match pinned {
