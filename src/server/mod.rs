@@ -16461,19 +16461,6 @@ async fn commit_note(
         _ => return Err(ToolError("document is a key of at most 512 bytes".into()).into()),
     }
     let id = ep.episode_id.clone();
-    // What its writer's reads served them just before, recorded with it so reconcile can tell an echo of it
-    // (`crate::echo`).
-    let served = crate::echo::before(scope, who.user());
-    let mut eps = vec![ep];
-    if !served.is_empty() {
-        eps.push(crate::echo::record(&eps[0], who.user(), &served));
-    }
-    // A note theirs alone: their profile may be due a fold (`crate::profile`).
-    let note = eps[0].document.is_none()
-        && match entries.as_slice() {
-            [one] => *one == format!("user:{}", who.user()) || (state.fixed() && *one == "*"),
-            _ => false,
-        };
     // In a session, on its branch where its org gives each session one (`crate::sessions::branch_of`).
     let branch = match args["session_id"]
         .as_str()
@@ -16483,6 +16470,31 @@ async fn commit_note(
         Some(sid) => crate::sessions::branch_of(store, scope, who, sid, true).await?,
         None => None,
     };
+    // What its writer's reads served them just before, recorded with it so reconcile can tell an echo of it
+    // (`crate::echo`).
+    let served = crate::echo::before(scope, who.user());
+    let mut eps = vec![ep];
+    if !served.is_empty() {
+        eps.push(crate::echo::record(&eps[0], who.user(), &served));
+    }
+    // The same note sent again (a hook's write retried after it timed out, an agent remembering the same text twice)
+    // is the same episode with a new time: where main holds it already but for that time, it isn't written again,
+    // nor its facts or its record. Written, it would change only the time, and the next read would wait for a full
+    // build of the scope's state. A time the caller gave is theirs to change, and a session's branch is written.
+    if branch.is_none() && at.is_none() {
+        let held = store.held_but_time(scope, &eps).await?;
+        if held.contains(&id) {
+            eprintln!("remember into {scope}: {id} held on main already, not written again");
+            return Ok((id, readers));
+        }
+        eps.retain(|e| !held.contains(&e.episode_id));
+    }
+    // A note theirs alone: their profile may be due a fold (`crate::profile`).
+    let note = eps[0].document.is_none()
+        && match entries.as_slice() {
+            [one] => *one == format!("user:{}", who.user()) || (state.fixed() && *one == "*"),
+            _ => false,
+        };
     // A note is a fact too, citing it alone: read by who reads the note (`crate::note_facts`).
     let facts = crate::note_facts::facts_of(&eps[..1]);
     let readers = match &branch {

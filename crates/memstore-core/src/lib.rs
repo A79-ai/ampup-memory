@@ -2478,6 +2478,17 @@ impl RowSays {
         }
     }
 
+    /// What it says but when it occurred.
+    fn but_time(&self) -> (&str, &Option<String>, &[String], bool, &BTreeSet<String>) {
+        (
+            &self.source,
+            &self.document,
+            &self.about,
+            self.index_text,
+            &self.acl,
+        )
+    }
+
     /// Row `i` of an episodes batch (columns older files lack read as a new row of them would).
     fn at(b: &RecordBatch, i: usize) -> Self {
         let text = |c: &str| {
@@ -5150,31 +5161,127 @@ impl Store {
         episodes: &[Episode],
         sources: &BTreeSet<String>,
     ) -> Result<HeldAsIs> {
+        self.held_on_main(scope, episodes, sources, false).await
+    }
+
+    /// Of `episodes`, about to be written on main, those main holds already as they are but for when they occurred
+    /// ([`Store::held_as_is`], the time aside): a record its writer sends again with the time of this send (a
+    /// session's transcript at its second end, a note a hook sent again after a timeout). Written, it would change
+    /// only that time, and the next read of the scope would wait for a full build of the state
+    /// ([`Vis::only_added`]). A version of a document counts only while it is the document's newest version: the
+    /// time orders a document's versions, so an older one sent again is current again and is written. Unlike
+    /// `held_as_is`, it reads main as of the tables now ([`Store::held_state`]), not the last state as long as it is
+    /// recent: in a quiet scope that state ages while it still serves, and what was forgotten since counts.
+    pub async fn held_but_time(
+        &self,
+        scope: &Scope,
+        episodes: &[Episode],
+    ) -> Result<HashSet<String>> {
+        Ok(self
+            .held_on_main(scope, episodes, &BTreeSet::new(), true)
+            .await?
+            .same)
+    }
+
+    /// Main's state as of the tables as they are now, for [`Store::held_but_time`], from the last one built
+    /// (`built_from`, `last`), which holds one of `episodes`: none when getting it would take a full build.
+    /// - Nothing changed since: the last state.
+    /// - Something since may take memory away ([`Vis::only_added`] refuses it): none. The next read builds the state
+    ///   in full whatever this write does, and the write goes ahead as sent.
+    /// - Only additions since: the last state still says of each episode it holds what a build would (an episode
+    ///   it holds written again any other way is refused above), so it serves, but for a version of a document,
+    ///   where a newer version added since would be current. With one of those among `episodes`, the state is
+    ///   built for the tables now, the incremental build the next read would make, never a full one (unless a
+    ///   removal lands in between); none where the state is due its periodic full build.
+    async fn held_state(
+        &self,
+        scope: &Scope,
+        episodes: &[Episode],
+        built_from: VisStamp,
+        last: Arc<Vis>,
+    ) -> Result<Option<(VisStamp, Arc<Vis>)>> {
         let ns = scope.namespace();
-        let Some((stamp, vis)) = self
+        let (_, (ledger, rows, quotes, schemas, closures, retractions, retention, decisions), _) =
+            self.vis_tables(&ns).await?;
+        let now: VisStamp = [
+            ledger.rows,
+            rows.rows,
+            quotes.rows,
+            schemas,
+            closures,
+            retractions,
+            retention,
+            decisions,
+        ];
+        if built_from.iter().zip(&now).all(|(a, b)| Arc::ptr_eq(a, b)) {
+            return Ok(Some((built_from, last)));
+        }
+        let only_added = {
+            let (last, ns, built_from) = (last.clone(), ns.clone(), built_from.clone());
+            tokio::task::spawn_blocking(move || last.only_added(&ns, &built_from, &now).is_ok())
+                .await?
+        };
+        if !only_added {
+            return Ok(None);
+        }
+        let documents = episodes
+            .iter()
+            .any(|e| e.document.is_some() && last.acls.contains_key(&e.episode_id));
+        if !documents {
+            return Ok(Some((built_from, last)));
+        }
+        // A state due its periodic full build would be built in full here: the next read builds it so anyway.
+        if last.full_at.elapsed() >= VIS_FULL_EVERY {
+            return Ok(None);
+        }
+        let current = self.visibility(scope, MAIN).await?;
+        Ok(self
             .vis
             .lock()
             .unwrap()
-            .get(&(ns.clone(), MAIN.to_string()))
-            .cloned()
-        else {
+            .get(&(ns, MAIN.to_string()))
+            .filter(|(_, v)| Arc::ptr_eq(v, &current))
+            .cloned())
+    }
+
+    /// [`Store::held_as_is`], or, `any_time`, [`Store::held_but_time`].
+    async fn held_on_main(
+        &self,
+        scope: &Scope,
+        episodes: &[Episode],
+        sources: &BTreeSet<String>,
+        any_time: bool,
+    ) -> Result<HeldAsIs> {
+        let ns = scope.namespace();
+        let key = (ns.clone(), MAIN.to_string());
+        let Some((stamp, vis)) = self.vis.lock().unwrap().get(&key).cloned() else {
             return Ok(HeldAsIs::default());
         };
-        let written_since = self
-            .written
-            .lock()
-            .unwrap()
-            .get(&ns)
-            .is_some_and(|w| *w >= vis.built_at);
-        if vis.built_at.elapsed() >= VIS_LAG_LIMIT
-            || written_since
-            || vis.fresh_until.is_some_and(|t| now_micros() >= t)
+        if vis.fresh_until.is_some_and(|t| now_micros() >= t)
             || !episodes
                 .iter()
                 .any(|e| vis.acls.contains_key(&e.episode_id))
         {
             return Ok(HeldAsIs::default());
         }
+        let (stamp, vis) = match any_time {
+            false => {
+                let written_since = self
+                    .written
+                    .lock()
+                    .unwrap()
+                    .get(&ns)
+                    .is_some_and(|w| *w >= vis.built_at);
+                if vis.built_at.elapsed() >= VIS_LAG_LIMIT || written_since {
+                    return Ok(HeldAsIs::default());
+                }
+                (stamp, vis)
+            }
+            true => match self.held_state(scope, episodes, stamp, vis).await? {
+                Some(current) => current,
+                None => return Ok(HeldAsIs::default()),
+            },
+        };
         let (episodes, sources) = (episodes.to_vec(), sources.clone());
         Ok(tokio::task::spawn_blocking(move || {
             let ids: HashSet<&str> = episodes
@@ -5186,7 +5293,20 @@ impl Store {
             let same: HashSet<String> = episodes
                 .iter()
                 .filter(|e| {
-                    newest.get(&e.episode_id).and_then(Option::as_ref) == Some(&RowSays::of(e))
+                    let Some(held) = newest.get(&e.episode_id).and_then(Option::as_ref) else {
+                        return false;
+                    };
+                    if !any_time {
+                        return *held == RowSays::of(e);
+                    }
+                    let newest_version = e.document.as_ref().is_none_or(|d| {
+                        vis.documents
+                            .versions
+                            .get(d)
+                            .and_then(|v| v.first())
+                            .is_some_and(|(_, id)| *id == e.episode_id)
+                    });
+                    newest_version && held.but_time() == RowSays::of(e).but_time()
                 })
                 .map(|e| e.episode_id.clone())
                 .collect();

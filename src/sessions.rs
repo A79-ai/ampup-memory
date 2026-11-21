@@ -1675,14 +1675,33 @@ async fn keep_conversation(
     // The same conversation as last kept (a hook sending it again with nothing said since) is kept already: a
     // write of it again would only make the next read look at what main holds.
     if s.conversation.as_deref() != Some(ep.episode_id.as_str()) {
-        store
-            .commit_record(scope, who.user(), std::slice::from_ref(&ep))
-            .await?;
+        commit_unless_held(store, scope, who.user(), &ep).await?;
         s.conversation = Some(ep.episode_id);
     }
     // The PRs it opened or pushed to so far, so what becomes of one finds the session while it is still open.
     crate::session_prs::merge(&mut s.prs, crate::session_prs::links_in(&body));
     Ok(true)
+}
+
+/// Commits `ep`, the engine's record of a session (its conversation so far, its transcript), on main, unless main
+/// holds it already but for its time ([`Store::held_but_time`]): the same session's record sent again (its end
+/// after a reopen, the judge recovering what an end kept, a keep after a reopen) is the same episode with a new
+/// time, and written again it changes nothing but makes the next read of the scope wait for a full build.
+async fn commit_unless_held(store: &Store, scope: &Scope, actor: &str, ep: &Episode) -> Result<()> {
+    let one = std::slice::from_ref(ep);
+    if store
+        .held_but_time(scope, one)
+        .await?
+        .contains(&ep.episode_id)
+    {
+        eprintln!(
+            "sessions {scope}: {} held on main already, not written again",
+            ep.episode_id
+        );
+        return Ok(());
+    }
+    store.commit_record(scope, actor, one).await?;
+    Ok(())
 }
 
 /// The document each keep of session `id`'s conversation so far is a version of ([`keep_conversation`]).
@@ -2864,9 +2883,7 @@ pub async fn end(
     );
     if let Some(t) = &transcript {
         let ep = transcript_episode(signed, &id, &l.question, t, outcome, &s.acl);
-        store
-            .commit_record(scope, asker, std::slice::from_ref(&ep))
-            .await?;
+        commit_unless_held(store, scope, asker, &ep).await?;
         l.episodes.push(ep.episode_id);
     }
     l.answer = outcome.map(|o| head(o, MAX_OUTCOME));
@@ -3219,9 +3236,7 @@ pub async fn judge(
         return Ok(fresh);
     }
     if let Some((ep, task, c)) = recovered {
-        store
-            .commit_record(scope, &fresh.asker, std::slice::from_ref(&ep))
-            .await?;
+        commit_unless_held(store, scope, &fresh.asker, &ep).await?;
         fresh.episodes.push(ep.episode_id);
         crate::session_prs::merge(&mut fs.prs, crate::session_prs::links_in(&c));
         if fresh.question.trim().is_empty() {
