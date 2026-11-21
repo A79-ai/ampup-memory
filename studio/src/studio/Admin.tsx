@@ -1927,7 +1927,7 @@ function Trail({
 
 interface Branch {
   name: string;
-  skills: number;
+  skills: number | null;
 }
 interface Diff {
   main_changed: number;

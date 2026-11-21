@@ -92,7 +92,7 @@ export type SkillView = {
 };
 
 /** A branch of the scope, with how many compiled skills the reader may read on it. */
-export type Branch = { name: string; skills: number };
+export type Branch = { name: string; skills: number | null };
 
 export type EpisodeView = {
   episode_id: string;

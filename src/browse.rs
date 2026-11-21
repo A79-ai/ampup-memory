@@ -27,7 +27,8 @@
 //! `{"op": "sources", "prefixes"?, "top"?}` says what each source taught the memory (`crate::learned_from`);
 //! `{"op": "entity", "path": [...]}` reads one entity as its page shows it (`crate::entity_page`);
 //! `{"op": "episode", "id": "..."}` reads one episode with the facts that cite it; `{"op": "branches"}` names
-//! the scope's branches, each with how many compiled skills the caller may read there; `{"op": "schema"}` reads
+//! the scope's branches, each with how many compiled skills the caller may read there (null while a branch's state
+//! is still being built); `{"op": "schema"}` reads
 //! the scope's schema on the branch read, with every version committed there; `{"op": "lessons", …}` what it
 //! learned, lesson by lesson, with each one's trail (`crate::lessons`, also `POST /lessons`).
 
@@ -187,12 +188,29 @@ async fn branches(store: &Store, scope: &Scope, who: &Principal) -> Result<Value
     if names.is_empty() {
         names.push(crate::MAIN.to_string());
     }
-    let pinned = futures::future::try_join_all(names.iter().map(|b| store.pin(scope, b))).await?;
-    let out: Vec<Value> = names
-        .into_iter()
-        .zip(pinned)
-        .map(|(b, session)| json!({"name": b, "skills": skill_keys(&session, who).len()}))
-        .collect();
+    // Main as a request's reads pin it; another branch only as a state already built ([`Store::pin_if_built`]): a
+    // listing waits for no branch's build. A branch without one has its skills unknown (null) and is built in the
+    // background, one branch at a time, for the next listing.
+    let pinned = futures::future::try_join_all(names.iter().map(|b| async move {
+        match b == crate::MAIN {
+            true => store.pin_lagging(scope, b).await.map(Some),
+            false => store.pin_if_built(scope, b).await,
+        }
+    }))
+    .await?;
+    let mut unbuilt = vec![];
+    let mut out: Vec<Value> = Vec::with_capacity(names.len());
+    for (b, session) in names.into_iter().zip(pinned) {
+        let skills = match session {
+            Some(s) => json!(skill_keys(&s, who).len()),
+            None => {
+                unbuilt.push(b.clone());
+                Value::Null
+            }
+        };
+        out.push(json!({"name": b, "skills": skills}));
+    }
+    store.build_later(scope, unbuilt);
     Ok(json!({"branches": out}))
 }
 

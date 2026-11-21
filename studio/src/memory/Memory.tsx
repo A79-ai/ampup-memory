@@ -605,8 +605,8 @@ export function MemoryStudio({
   const branch = sel.branch ?? "main";
   // Skills usually live on a goal's branch: say where, when there are none on the one read.
   const elsewhere =
-    readable && !readable.some((b) => b.name === branch && b.skills > 0)
-      ? readable.filter((b) => b.name !== branch && b.skills > 0)
+    readable && !readable.some((b) => b.name === branch && (b.skills ?? 0) > 0)
+      ? readable.filter((b) => b.name !== branch && (b.skills ?? 0) > 0)
       : [];
   const pickBranch = (b: string) => choose({ team: sel.team, branch: b || undefined });
 

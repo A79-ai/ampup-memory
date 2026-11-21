@@ -6497,6 +6497,98 @@ impl Store {
         })
     }
 
+    /// [`Store::pin`] when it would build nothing: the branch's state already built is served only where
+    /// [`Store::pin`] would serve that same state (one built from the tables as they are now, or another branch's
+    /// state that a build of them gives unchanged, [`Vis::branch_unchanged`]). `None` where it would build: nothing
+    /// is built here, and nothing taken away since is ever counted.
+    pub async fn pin_if_built(&self, scope: &Scope, branch: &str) -> Result<Option<Session>> {
+        let ns = scope.namespace();
+        let key = (ns.clone(), branch.to_string());
+        let Some((built_from, last)) = self.vis.lock().unwrap().get(&key).cloned() else {
+            return Ok(None);
+        };
+        if last.fresh_until.is_some_and(|t| now_micros() >= t) {
+            return Ok(None);
+        }
+        let (_, tables, _) = self.vis_tables(&ns).await?;
+        let (ledger, episodes, quotes, schemas, closures, retractions, retention, decisions) =
+            tables;
+        let stamp: VisStamp = [
+            ledger.rows,
+            episodes.rows,
+            quotes.rows,
+            schemas,
+            closures,
+            retractions,
+            retention,
+            decisions,
+        ];
+        let current = built_from
+            .iter()
+            .zip(&stamp)
+            .all(|(a, b)| Arc::ptr_eq(a, b));
+        let same = current
+            || (branch != MAIN && last.full_at.elapsed() < VIS_FULL_EVERY && {
+                let (of, on, b) = (last.clone(), ns.clone(), branch.to_string());
+                tokio::task::spawn_blocking(move || {
+                    of.branch_unchanged(&on, &b, &built_from, &stamp).is_ok()
+                })
+                .await?
+            });
+        Ok(same.then(|| Session {
+            scope: scope.clone(),
+            branch: branch.to_string(),
+            vis: last,
+            at: None,
+            index: None,
+        }))
+    }
+
+    /// Build `branches`' states of `scope` in the background, one after another, each once however many ask: what
+    /// a listing that waits for no build ([`Store::pin_if_built`]) found unbuilt is there for the next one.
+    pub fn build_later(&self, scope: &Scope, branches: Vec<String>) {
+        let ns = scope.namespace();
+        let todo: Vec<String> = {
+            let mut all = self.vis_refresh.lock().unwrap();
+            branches
+                .into_iter()
+                .filter(|b| {
+                    let r = all.entry((ns.clone(), b.clone())).or_default();
+                    !std::mem::replace(&mut r.scheduled, true)
+                })
+                .collect()
+        };
+        if todo.is_empty() {
+            return;
+        }
+        let (store, scope) = (self.clone(), scope.clone());
+        tokio::spawn(loads::later(async move {
+            for b in todo {
+                let started = Instant::now();
+                let built = VIS_BACKGROUND
+                    .scope((), store.visibility_of(&scope, &b, None, false))
+                    .await;
+                if let Some(r) = store
+                    .vis_refresh
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(ns.clone(), b.clone()))
+                {
+                    r.scheduled = false;
+                }
+                match built {
+                    Ok(_) => eprintln!(
+                        "visibility of {ns} on {b} built in the background in {} ms",
+                        started.elapsed().as_millis()
+                    ),
+                    Err(e) => {
+                        eprintln!("visibility of {ns} on {b} not built in the background: {e:#}")
+                    }
+                }
+            }
+        }));
+    }
+
     /// Pin a read session to the branch's current ledger state (D-9).
     pub async fn pin(&self, scope: &Scope, branch: &str) -> Result<Session> {
         Ok(Session {
