@@ -11463,47 +11463,37 @@ async fn unmentioned(
             .iter()
             .any(|k| h[*k].as_str().is_some_and(|t| says(t, name)))
     };
-    let mut missing = vec![];
-    for name in names {
-        if hits.iter().any(|h| in_hit(h, &name)) {
-            continue;
-        }
-        let rank = search::Rank {
-            as_of: None,
-            diverse: false,
-            group: 0,
-            classic: false,
-        };
-        // Mentioned in any scope read is mentioned.
-        let facts = reads
-            .search(store, who, &name, 5, None, None, rank)
-            .await?
-            .items;
-        if facts.iter().any(|h| {
-            [&h.fact.entity, &h.fact.value]
-                .into_iter()
-                .chain(h.fact.quote.as_ref())
-                .any(|t| says(t, &name))
-        }) {
-            continue;
-        }
-        let passages = reads
-            .passages(
-                store,
-                who,
-                Some(&name),
-                &search::passages::PassageFilter::default(),
-                5,
-                rank,
-            )
-            .await?
-            .items;
-        if passages.iter().any(|p| says(&p.passage.text, &name)) {
-            continue;
-        }
-        missing.push(name);
-    }
-    Ok(missing)
+    let rank = search::Rank {
+        as_of: None,
+        diverse: false,
+        group: 0,
+        classic: false,
+    };
+    // Each name at once, and its facts and source text at once: each is a search of its own, with an embedding of
+    // its own, and one after another they cost a search what the search itself did.
+    let checked = futures::future::try_join_all(
+        names
+            .into_iter()
+            .filter(|name| !hits.iter().any(|h| in_hit(h, name)))
+            .map(|name| async move {
+                // Mentioned in any scope read is mentioned.
+                let any = search::passages::PassageFilter::default();
+                let (facts, passages) = tokio::join!(
+                    reads.search(store, who, &name, 5, None, None, rank),
+                    reads.passages(store, who, Some(&name), &any, 5, rank,)
+                );
+                let in_facts = facts?.items.iter().any(|h| {
+                    [&h.fact.entity, &h.fact.value]
+                        .into_iter()
+                        .chain(h.fact.quote.as_ref())
+                        .any(|t| says(t, &name))
+                });
+                let in_text = passages?.items.iter().any(|p| says(&p.passage.text, &name));
+                anyhow::Ok((!in_facts && !in_text).then_some(name))
+            }),
+    )
+    .await?;
+    Ok(checked.into_iter().flatten().collect())
 }
 
 /// The episodes a search's dates keep (from, to), from what [`search_dates`] returns: occurred on or after
