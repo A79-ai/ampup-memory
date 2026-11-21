@@ -595,6 +595,7 @@ impl Reads {
         whole: bool,
     ) -> Result<HashMap<String, freshness::Mark>> {
         let mut marks = self.fresh(store, who, facts, valid_at, whole).await?;
+        crate::phases::mark("freshness done");
         marks.extend(self.absence(store, who, facts, valid_at).await);
         Ok(marks)
     }

@@ -670,10 +670,23 @@ pub(super) async fn search(
             })
             .collect();
         // Each reads what it needs on its own: at once.
+        // Each marks its own end, so a slow search's line says which of them it waited for.
         let (tallies, marks, conflicts) = tokio::join!(
-            reads.tallies(store, who, &shown_facts),
-            reads.marks(store, who, &all, ask.valid_at, true),
-            reads.conflicts(store, who, &all, ask.valid_at),
+            async {
+                let t = reads.tallies(store, who, &shown_facts).await;
+                crate::phases::mark("tallies done");
+                t
+            },
+            async {
+                let m = reads.marks(store, who, &all, ask.valid_at, true).await;
+                crate::phases::mark("marks done");
+                m
+            },
+            async {
+                let c = reads.conflicts(store, who, &all, ask.valid_at).await;
+                crate::phases::mark("conflicts done");
+                c
+            },
         );
         (tallies?, marks?, conflicts?, origins)
     };
