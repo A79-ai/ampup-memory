@@ -54,6 +54,8 @@ export type Fact = {
   source_episodes: string[];
   quote: string | null;
   score?: number;
+  /** The search's mark on a hit that is not a close match; absent when it is one (or from a server before it). */
+  weak?: boolean;
 };
 
 export type EntityView = { path: string[]; entity: string; facts: Fact[] };

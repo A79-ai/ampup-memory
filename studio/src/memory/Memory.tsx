@@ -577,6 +577,9 @@ export function MemoryStudio({
 
   // Below 900px the tree is a drawer, closed on every move.
   const [drawer, setDrawer] = useState(false);
+  // Whether the tree is on screen: always when wide, unless the host draws the sections (then the "Folders" button
+  // shows it); narrow, only while its drawer is open. Hidden, it reads nothing.
+  const wide = useMedia("(min-width: 901px)");
   const searchRef = useRef<HTMLInputElement>(null);
   const go = useCallback((f: Focus) => {
     setDrawer(false);
@@ -959,7 +962,14 @@ export function MemoryStudio({
           <aside className="side" aria-label="Memory">
             <div className="side-scroll">
               <div className="side-section">Memory</div>
-              <Tree key={selKey} sel={sel} focus={focus} onFocus={go} reveal={reveal} />
+              <Tree
+                key={selKey}
+                sel={sel}
+                focus={focus}
+                onFocus={go}
+                reveal={reveal}
+                shown={drawer || (wide && !hostNav)}
+              />
             </div>
           </aside>
           <div className="scrim" onClick={() => setDrawer(false)} />
@@ -1211,5 +1221,18 @@ function BranchInput({ branch, onPick }: { branch: string; onPick: (b: string) =
         onBlur={() => v.trim() !== branch && onPick(v.trim())}
       />
     </form>
+  );
+}
+
+/** Whether a media query matches, kept up to date as the window changes. */
+function useMedia(query: string): boolean {
+  return useSyncExternalStore(
+    (on) => {
+      if (typeof matchMedia !== "function") return () => {};
+      const m = matchMedia(query);
+      m.addEventListener("change", on);
+      return () => m.removeEventListener("change", on);
+    },
+    () => typeof matchMedia !== "function" || matchMedia(query).matches,
   );
 }
