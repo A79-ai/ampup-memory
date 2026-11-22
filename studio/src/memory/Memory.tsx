@@ -403,7 +403,7 @@ export interface MemoryStudioProps {
    * transport's `admin` capability allows (the local caller, once their server lets them).
    */
   admin?: boolean;
-  /** Light, dark, or the system's (`system`). Light unless given. */
+  /** Light, dark, or the system's (`system`). The system's unless given. */
   theme?: "light" | "dark" | "system";
   /**
    * Where the host connects a source and an agent to the memory (a console's Sources and setup pages), for Home's
@@ -454,7 +454,7 @@ export function MemoryStudio({
   goals,
   handover,
   admin: isAdmin,
-  theme = "light",
+  theme = "system",
   connect,
   navigation = "sidebar",
   onNavigation,

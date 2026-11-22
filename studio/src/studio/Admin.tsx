@@ -2,7 +2,7 @@ import "./studio.css";
 import { Fragment, useCallback, useEffect, useState } from "react";
 import { ApiError, errorText, transport, type AreaOwner, type AreaOwnerKind } from "../transport";
 import { call } from "../memory/api";
-import { when } from "../memory/format";
+import { day, when } from "../memory/format";
 import { useChoice, useOption } from "../memory/hashOptions";
 import { EPISODE_TYPES } from "../memory/inspector";
 import { Markdown } from "../memory/markdown";
@@ -309,7 +309,7 @@ export function Owners({ sel }: { sel: Selection }) {
                   <td>{KIND_LABEL[o.kind]}</td>
                   <td>{o.owner}</td>
                   <td className="st-quiet">
-                    {o.setBy}, {new Date(o.setAt).toLocaleDateString()}
+                    {o.setBy}, {day(Date.parse(o.setAt) * 1000)}
                   </td>
                   <td className="st-act">
                     <button
@@ -384,7 +384,7 @@ function EntityOwners({ sel }: { sel: Selection }) {
                     </td>
                     <td>{o.user}</td>
                     <td className="st-quiet">
-                      {o.since ? new Date(o.since / 1000).toLocaleDateString() : "—"}
+                      {o.since ? day(o.since) : "—"}
                     </td>
                   </tr>
                 );
