@@ -19,6 +19,12 @@
 //! `since` keeps the lessons written at or after it (µs, an RFC 3339 time or a date); `limit` is 12 by default and
 //! at most 200, newest first, with the rest counted. `"probe": true` answers at once, with no lessons: whether the
 //! server has them. `"count": true` answers only how many there are (and whose), with no lessons and no trails.
+//!
+//! A page of them: `"show"?: "team" | "mine" | <user>` keeps the team's, the caller's own or one person's own (an
+//! admin's view of someone's), `"page"?: <lessons>` lists at most that many (1 to 200; all when absent) and
+//! `"after"?: <next>` starts after the last page's, whose `next` says where (null on the last page). `count` is how
+//! many `show` keeps, and `groups` how many there are of each whose (the team's, `owner` null, and each person's),
+//! with the runs they were learned from, the sessions they were served in and how many it helped, summed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -79,10 +85,228 @@ pub async fn run(
     if req["count"] == true {
         return count(store, session, reader, space, person, only, since).await;
     }
+    // Which of them the page shows: the team's, the reader's own, or one person's own (an admin's view of them).
+    let show = match req["show"].as_str().unwrap_or_default() {
+        "" => Show::All,
+        "team" => Show::Team,
+        "mine" => Show::Owner(me.clone()),
+        p if !reader.every_session && norm_id(p) != me => {
+            return Err(bad("you read only your own lessons and the team's"));
+        }
+        p => Show::Owner(norm_id(p)),
+    };
+    let page = match &req["page"] {
+        Value::Null => None,
+        v => Some(
+            v.as_u64()
+                .filter(|n| (1..=MAX_PAGE as u64).contains(n))
+                .ok_or_else(|| bad(format!("page is a whole number from 1 to {MAX_PAGE}")))?
+                as usize,
+        ),
+    };
+    let after = match &req["after"] {
+        Value::Null => None,
+        Value::String(a) => Some(cursor_of(a).ok_or_else(|| bad("after is a page's next"))?),
+        _ => return Err(bad("after is a page's next")),
+    };
+    let full = full_kept(store, session, reader, space, person, limit).await?;
+    let matching: Vec<&Value> = full
+        .lessons
+        .iter()
+        .filter(|v| {
+            only.is_none_or(|k| v["key"] == k)
+                && since.is_none_or(|t| v["learned_at"].as_i64().is_some_and(|at| at >= t))
+        })
+        .collect();
+    if only.is_some() && matching.is_empty() {
+        return Err(crate::browse::NotFound.into());
+    }
+    let groups = groups_of(&matching);
+    let shown: Vec<&Value> = matching.into_iter().filter(|v| show.holds(v)).collect();
+    let from = after.map_or(0, |a| shown.partition_point(|v| order(v) <= a));
+    let to = page.map_or(shown.len(), |n| (from + n).min(shown.len()));
+    let next = (to < shown.len()).then(|| cursor(shown[to - 1]));
+    Ok(json!({
+        "reader": {"user": reader.who.user(), "everyone": reader.every_session},
+        "people": full.owners,
+        "count": shown.len(),
+        "groups": groups,
+        "lessons": &shown[from..to],
+        "next": next,
+    }))
+}
+
+/// Lessons one page lists at most (`page`).
+const MAX_PAGE: usize = 200;
+
+/// Which lessons a page shows (`show`): all it reads, the team's, or one person's own.
+enum Show {
+    All,
+    Team,
+    Owner(String),
+}
+
+impl Show {
+    fn holds(&self, v: &Value) -> bool {
+        match self {
+            Show::All => true,
+            Show::Team => v["owner"].is_null(),
+            Show::Owner(o) => v["owner"].as_str().is_some_and(|w| norm_id(w) == *o),
+        }
+    }
+}
+
+/// A lesson's place in the order lessons are listed in: newest first, then by key, then by whose.
+type Order = (std::cmp::Reverse<i64>, String, String);
+
+fn order(v: &Value) -> Order {
+    (
+        std::cmp::Reverse(v["learned_at"].as_i64().unwrap_or_default()),
+        v["key"].as_str().unwrap_or_default().to_string(),
+        v["owner"].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+/// A page's `next`: where the next page starts, after the lesson `v`.
+fn cursor(v: &Value) -> String {
+    let (at, key, owner) = order(v);
+    format!("{}|{owner}|{key}", at.0)
+}
+
+fn cursor_of(s: &str) -> Option<Order> {
+    let (at, rest) = s.split_once('|')?;
+    let (owner, key) = rest.split_once('|')?;
+    Some((
+        std::cmp::Reverse(at.parse().ok()?),
+        key.to_string(),
+        owner.to_string(),
+    ))
+}
+
+/// The lessons by whose they are (the team's, `owner` null, or a person's own): how many, and the runs they were
+/// learned from, the sessions they were served in and how many it helped, summed: a page's tiles and tabs.
+fn groups_of(lessons: &[&Value]) -> Vec<Value> {
+    let mut by: BTreeMap<Option<&str>, [u64; 4]> = BTreeMap::new();
+    for v in lessons {
+        let g = by.entry(v["owner"].as_str()).or_default();
+        g[0] += 1;
+        g[1] += v["learned_from"]["runs"].as_u64().unwrap_or_default();
+        g[2] += v["served_in"]["sessions"].as_u64().unwrap_or_default();
+        g[3] += v["served_in"]["helped"].as_u64().unwrap_or_default();
+    }
+    by.into_iter()
+        .map(|(owner, [n, runs, sessions, helped])| {
+            json!({"owner": owner, "lessons": n, "runs": runs, "sessions": sessions, "helped": helped})
+        })
+        .collect()
+}
+
+/// Every lesson a reader reads of `space` (and `person`'s), with trails of `limit` entries, in the order they are
+/// listed, and the people whose own lessons are among them.
+struct Full {
+    lessons: Vec<Value>,
+    owners: BTreeSet<String>,
+}
+
+static FULL: std::sync::LazyLock<crate::kept_answers::Kept<Full>> =
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(200));
+
+/// [`full`], kept by memory state ([`crate::kept_answers`]) for main as it is now: it reads every person's advice
+/// map and notes, and the sessions log. Kept by the reader, what they read (`space`, `person`, `limit`) and the
+/// sessions log as well as main's state: a session logged since is a newer state, answered as main moving on is
+/// (the last answer while the next is worked out), and a session forgotten or retracted is a loss, never answered
+/// from what was kept before it.
+async fn full_kept(
+    store: &Store,
+    session: &Session,
+    reader: Reader<'_>,
+    space: &str,
+    person: Option<String>,
+    limit: usize,
+) -> Result<std::sync::Arc<Full>> {
+    let at = match session.on_main_now() {
+        true => {
+            let mark = crate::kept_answers::Mark::read(store, session.scope()).await?;
+            let now = store
+                .lagging_visibility(session.scope(), crate::MAIN)
+                .await?;
+            std::ptr::eq(session.vis(), &*now).then(|| crate::kept_answers::At::of(mark, &now))
+        }
+        false => None,
+    };
+    let log = std::sync::Arc::new(crate::sessions::list(store, session.scope()).await?);
+    let Some(mut at) = at else {
+        return Ok(std::sync::Arc::new(
+            full(
+                store,
+                session,
+                reader,
+                space,
+                person.as_deref(),
+                limit,
+                &log,
+            )
+            .await?,
+        ));
+    };
+    let newest = log.iter().map(|l| l.updated_at.max(l.asked_at)).max();
+    at.heads.push(format!(
+        "sessions {} {}",
+        log.len(),
+        newest.unwrap_or_default()
+    ));
+    let key = format!(
+        "{}\n{}\n{space}\n{}\n{limit}",
+        crate::kept_answers::reader_key(reader.who),
+        reader.every_session,
+        person.as_deref().unwrap_or_default()
+    );
+    let (store2, session2, who, every, space2) = (
+        store.clone(),
+        session.clone(),
+        reader.who.clone(),
+        reader.every_session,
+        space.to_string(),
+    );
+    FULL.get(
+        &session.scope().namespace(),
+        &key,
+        at,
+        true,
+        || async move {
+            let reader = Reader {
+                who: &who,
+                every_session: every,
+            };
+            full(
+                &store2,
+                &session2,
+                reader,
+                &space2,
+                person.as_deref(),
+                limit,
+                &log,
+            )
+            .await
+        },
+    )
+    .await
+}
+
+/// Every lesson `reader` reads of `space` (and `person`'s), each with its trails, as [`Full`] holds them.
+async fn full(
+    store: &Store,
+    session: &Session,
+    reader: Reader<'_>,
+    space: &str,
+    person: Option<&str>,
+    limit: usize,
+    log: &[Logged],
+) -> Result<Full> {
+    let me = norm_id(reader.who.user());
     let scope = session.scope();
-    let log = crate::sessions::list(store, scope).await?;
     let by_id: BTreeMap<&str, &Logged> = log.iter().map(|l| (l.answer_id.as_str(), l)).collect();
-    let people = people_of(&log, &me, reader.every_session, space, person.as_deref());
+    let people = people_of(log, &me, reader.every_session, space, person);
     let mut out: Vec<Value> = vec![];
     let mut owners: BTreeSet<String> = BTreeSet::new();
     for owner in &people {
@@ -96,7 +320,7 @@ pub async fn run(
         }
         let assigned = crate::advice::assigned(session, store, who, &mine).await?;
         for l in listed {
-            if let Some(v) = lesson(&l, Some(owner), &assigned, &log, &by_id, &me, reader, limit) {
+            if let Some(v) = lesson(&l, Some(owner), &assigned, log, &by_id, &me, reader, limit) {
                 owners.insert(owner.clone());
                 out.push(v);
             }
@@ -110,7 +334,7 @@ pub async fn run(
             let bar = crate::sessions::evidence_bar(store, scope).await?;
             let tallies = crate::sessions::evidence(store, scope).await?;
             for l in listed {
-                if let Some(mut v) = lesson(&l, None, &assigned, &log, &by_id, &me, reader, limit) {
+                if let Some(mut v) = lesson(&l, None, &assigned, log, &by_id, &me, reader, limit) {
                     // Ratified: by an admin, or backed by outcomes or people and past the evidence bar. Every
                     // lesson listed here is served either way.
                     let earned = tallies
@@ -131,25 +355,11 @@ pub async fn run(
             }
         }
     }
-    out.retain(|v| {
-        only.is_none_or(|k| v["key"] == k)
-            && since.is_none_or(|t| v["learned_at"].as_i64().is_some_and(|at| at >= t))
-    });
-    out.sort_by(|a, b| {
-        b["learned_at"]
-            .as_i64()
-            .cmp(&a["learned_at"].as_i64())
-            .then_with(|| a["key"].as_str().cmp(&b["key"].as_str()))
-    });
-    if only.is_some() && out.is_empty() {
-        return Err(crate::browse::NotFound.into());
-    }
-    Ok(json!({
-        "reader": {"user": reader.who.user(), "everyone": reader.every_session},
-        "people": owners,
-        "count": out.len(),
-        "lessons": out,
-    }))
+    out.sort_by_key(order);
+    Ok(Full {
+        lessons: out,
+        owners,
+    })
 }
 
 /// Whose own lessons a reader reads: their own, or for a reader of everyone's, everyone who ran or asked something

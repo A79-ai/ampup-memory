@@ -1125,8 +1125,38 @@ async fn advice_learns_from_each_graded_request_and_hands_its_preferences() {
             .any(|l| l["owner"] == "carol@acme.com"),
         "dave reads carol's lesson: {his}"
     );
-    let (status, his) = lessons(dave, json!({"person": "carol@acme.com"})).await;
+    let (status, his) = lessons(dave.clone(), json!({"person": "carol@acme.com"})).await;
     assert_eq!(status, 400, "dave asks for carol's lessons: {his}");
+    // A page of them is answered from what was kept for each reader: dave's pages never hold what alice's did, nor
+    // may he ask for a page of carol's.
+    let (status, his) = lessons(dave.clone(), json!({"page": 1})).await;
+    assert_eq!(status, 200, "{his}");
+    assert!(
+        !his.to_string().contains("carol@acme.com"),
+        "a page of dave's holds carol's: {his}"
+    );
+    let (status, his) = lessons(dave, json!({"page": 1, "show": "carol@acme.com"})).await;
+    assert_eq!(
+        status, 400,
+        "dave asks for a page of carol's lessons: {his}"
+    );
+    let (status, page) = lessons(
+        rig.token("alice@acme.com"),
+        json!({"page": 1, "show": "carol@acme.com"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{page}");
+    assert!(from_her_session(&page), "alice's page of carol's: {page}");
+
+    // Carol forgotten: what was kept for alice is never answered again, and her session is gone from it.
+    rig.admin(json!({"op": "forget_user", "user": "carol@acme.com", "org": "acme"}))
+        .await;
+    let (status, admin) = lessons(rig.token("alice@acme.com"), json!({})).await;
+    assert_eq!(status, 200, "{admin}");
+    assert!(
+        !from_her_session(&admin),
+        "alice reads carol's session after carol was forgotten: {admin}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

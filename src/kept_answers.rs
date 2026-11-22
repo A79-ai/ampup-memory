@@ -1,6 +1,6 @@
 //! Answers kept per reader and memory state, for the reads that go through every fact or record a reader may read
-//! to show a page: the review lists (conflicts, proposals, the dream's decisions), the lessons count and the
-//! entity graph.
+//! to show a page: the review lists (conflicts, proposals, the dream's decisions), the lessons and their count,
+//! the entity graph and the entities listed by type.
 //!
 //! - At the same memory state ([`At`]), a reader's answer is the same: it is kept, and answered again at once.
 //! - The state is main's visibility state itself (its build, [`crate::Vis::build`], beside its heads) and the facts
