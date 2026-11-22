@@ -9293,6 +9293,57 @@ impl Store {
         Ok(out)
     }
 
+    /// Who last changed each of `ids` in `scope` on main: the actor of the commit of its newest committed row (the
+    /// writer of its current ACL, an ACL change being a new row). An id with no committed row is left out.
+    pub async fn episode_changers(
+        &self,
+        scope: &Scope,
+        ids: &HashSet<String>,
+    ) -> Result<HashMap<String, String>> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ns = scope.namespace();
+        let (snap, vis, eps) = tokio::try_join!(
+            self.ledger_now(),
+            self.visibility(scope, MAIN),
+            self.rows(&ns, EPISODES)
+        )?;
+        let mut commits: HashMap<String, (String, i64)> = HashMap::new();
+        for b in snap.rows.iter() {
+            let (commit, actor, sc) = (
+                strings(b, "commit_id"),
+                strings(b, "actor"),
+                strings(b, "scope"),
+            );
+            let at = timestamps(b, "recorded_at");
+            for i in 0..b.num_rows() {
+                if sc[i] == ns {
+                    commits.insert(commit[i].clone(), (actor[i].clone(), at[i].unwrap_or(0)));
+                }
+            }
+        }
+        let mut newest: HashMap<String, (i64, String)> = HashMap::new();
+        for b in eps.rows.iter() {
+            let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
+            for i in 0..b.num_rows() {
+                if !ids.contains(&id[i]) || !vis.committed.contains(&commit[i]) {
+                    continue;
+                }
+                let Some((actor, at)) = commits.get(&commit[i]) else {
+                    continue;
+                };
+                match newest.get(&id[i]) {
+                    Some((seen, _)) if seen >= at => {}
+                    _ => {
+                        newest.insert(id[i].clone(), (*at, actor.clone()));
+                    }
+                }
+            }
+        }
+        Ok(newest.into_iter().map(|(id, (_, a))| (id, a)).collect())
+    }
+
     /// Episodes whose committed rows come from more than one source, each with its rows (source, ACL,
     /// recorded at), oldest first. Before remembered notes hashed their author into the id, the same text
     /// remembered by someone else (or already in memory from elsewhere) became a new row of the same
