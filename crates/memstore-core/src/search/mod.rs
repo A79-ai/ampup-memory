@@ -4075,7 +4075,7 @@ async fn ranked(
                     async move {
                         let t = std::time::Instant::now();
                         let (asked, embedded) = (ids.len(), scored.len());
-                        let ((mut rows, taken), (with, taken_with)) = tokio::try_join!(
+                        let ((mut rows, taken), (with, (taken_with, vecs_with))) = tokio::try_join!(
                             keyed_rows_counted(ds, ids),
                             fact_rows_counted(ds, scored)
                         )?;
@@ -4083,7 +4083,7 @@ async fn ranked(
                         if let Ok(mut l) = slow.lists.lock() {
                             l.push(format!(
                                 "part {part} vector rows {} ms {taken} of {asked} taken from storage without the embedding, \
-                                 {taken_with} of {embedded} with it",
+                                 {taken_with} of {embedded} with it, {vecs_with} embeddings",
                                 t.elapsed().as_millis(),
                             ));
                         }
