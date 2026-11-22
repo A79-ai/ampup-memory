@@ -699,19 +699,19 @@ export function Learned({
           <dl className="ap-tiles">
             <div>
               <dt>Lessons</dt>
-              <dd>{shown.length}</dd>
+              <dd>{shown.length.toLocaleString()}</dd>
             </div>
             <div>
               <dt>Runs learned from</dt>
-              <dd>{totals.runs}</dd>
+              <dd>{totals.runs.toLocaleString()}</dd>
             </div>
             <div>
               <dt>Sessions served</dt>
-              <dd>{totals.sessions}</dd>
+              <dd>{totals.sessions.toLocaleString()}</dd>
             </div>
             <div>
               <dt>Helped</dt>
-              <dd>{totals.helped}</dd>
+              <dd>{totals.helped.toLocaleString()}</dd>
             </div>
           </dl>
           <nav className="ap-chips lr-chips" aria-label="Whose lessons">
