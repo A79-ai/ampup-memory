@@ -1225,6 +1225,55 @@ fn fresh_removals() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How many times each scope namespace's memory lost something, as this process knows it: a forget, a delete, a
+/// retraction, a narrowed ACL (owner approval needed or not), a version retired, a retention policy, a purge or
+/// an offboarding made here (counted when it ends, however it ends), and any loss a build of main's state found
+/// ([`Vis::removals`], which covers what aged out and what another process took away). What is kept past new
+/// writes is kept under this count, read before the state it reads is pinned, and is never answered once it moved.
+static LOSSES: std::sync::LazyLock<Mutex<HashMap<String, u64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Scope namespace `ns`'s loss count ([`LOSSES`]). Read it before pinning the state an answer kept by it reads.
+pub fn losses(ns: &str) -> u64 {
+    *LOSSES.lock().unwrap().entry(ns.to_string()).or_insert(0)
+}
+
+/// `ns` lost something: and so did every namespace under it (`<ns>__…`, an org's teams), when `under`.
+fn lost(ns: &str, under: bool) {
+    let mut all = LOSSES.lock().unwrap();
+    *all.entry(ns.to_string()).or_insert(0) += 1;
+    if under {
+        for (k, n) in all.iter_mut() {
+            if k.strip_prefix(ns)
+                .is_some_and(|rest| rest.starts_with("__"))
+            {
+                *n += 1;
+            }
+        }
+    }
+}
+
+/// A removal from a scope namespace under way: its loss is counted when it ends, however it ends (a write made
+/// before an error counts too), so a read that pinned memory before it ended is never answered again after.
+pub(crate) struct Losing(String, bool);
+
+impl Losing {
+    pub(crate) fn of(ns: impl Into<String>) -> Losing {
+        Losing(ns.into(), false)
+    }
+
+    /// A removal from `ns` and every namespace under it (an org's teams).
+    pub(crate) fn under(ns: impl Into<String>) -> Losing {
+        Losing(ns.into(), true)
+    }
+}
+
+impl Drop for Losing {
+    fn drop(&mut self) {
+        lost(&self.0, self.1);
+    }
+}
+
 /// Documents kept in versions: each version's document, and each document's versions, newest
 /// first, as (occurred_at, episode id).
 #[derive(Clone, Default)]
@@ -8508,6 +8557,7 @@ impl Store {
         // Main's memory lost something: what was kept past new writes from before goes.
         if key.1 == MAIN && prev_removals != Some(vis.removals) {
             query::drop_lasting(&scope_ns, vis.removals);
+            lost(&scope_ns, false);
         }
         let mut cached = self.vis.lock().unwrap();
         // Pages pin their first page's heads ([`Session::resume`]): keep a few such states per scope, not one
@@ -9004,6 +9054,7 @@ impl Store {
         episode_id: &str,
         is_author: impl Fn(&str) -> bool,
     ) -> Result<bool> {
+        let _losing = Losing::of(scope.namespace());
         let ns = scope.namespace();
         self.invalidate(SYSTEM_NS, LEDGER);
         self.invalidate(&ns, EPISODES);
@@ -9134,6 +9185,7 @@ impl Store {
     /// must approve first, `governance::private_episodes`) takes readers away, now: each one's current readers
     /// the new ACL drops lose it at once (under [`FORGOTTEN`] when none stay), and only the widening waits.
     pub async fn revoke_held(&self, scope: &Scope, actor: &str, held: &[Episode]) -> Result<()> {
+        let _losing = Losing::of(scope.namespace());
         let current = self.current_episodes(scope).await?;
         let norm = |acl: &[String]| -> BTreeSet<String> {
             acl.iter()
@@ -9194,6 +9246,7 @@ impl Store {
         targets: &[AclTarget],
         acl: &[String],
     ) -> Result<usize> {
+        let _losing = Losing::of(scope.namespace());
         anyhow::ensure!(!acl.is_empty(), "an episode needs at least one ACL entry");
         let ns = scope.namespace();
         let want: BTreeSet<String> = acl.iter().map(|a| auth::norm_entry(a)).collect();
@@ -9377,6 +9430,9 @@ impl Store {
         targets: &[AclTarget],
         mark: Mark,
     ) -> Result<Vec<String>> {
+        // A delete or a release takes memory away; a newer version replacing its record (a re-sent document)
+        // doesn't count, as a build of the state doesn't count it ([`Vis::lost_since`]).
+        let _losing = (!matches!(mark, Mark::Supersede)).then(|| Losing::of(scope.namespace()));
         // Only a delete holds back the exact id or source it names; the others write the episodes they took.
         let superseded = mark != Mark::Delete;
         let mut ids: Vec<String> = self
@@ -9498,6 +9554,7 @@ impl Store {
         fact_id: Option<&str>,
         actor_prefix: Option<&str>,
     ) -> Result<usize> {
+        let _losing = Losing::of(scope.namespace());
         anyhow::ensure!(
             fact_id.is_some() != actor_prefix.is_some(),
             "retract one fact or one extractor"
@@ -9709,6 +9766,7 @@ impl Store {
         actor: &str,
         policy: &retention::Retention,
     ) -> Result<String> {
+        let _losing = Losing::of(scope.namespace());
         policy.check()?;
         self.ensure_scope(scope).await?;
         let ns = scope.namespace();

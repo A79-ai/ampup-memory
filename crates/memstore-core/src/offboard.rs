@@ -417,6 +417,7 @@ impl Store {
     /// table with purge (manifests, snapshots, metadata), then whatever is left under its location; then
     /// the namespace and its search indexes. Missing pieces are skipped, so it can be run again.
     pub async fn purge_namespace(&self, ns: &str) -> Result<usize> {
+        let _losing = crate::Losing::of(ns);
         let ident = NamespaceIdent::new(ns.into());
         let mut tables = 0;
         if self.catalog().namespace_exists(&ident).await? {
@@ -460,6 +461,7 @@ impl Store {
     /// Remove every ledger row of `org`'s scopes from the system ledger (after its memory is purged): the
     /// ledger then holds nothing of it either. Returns how many rows went.
     pub async fn forget_ledger(&self, org: &str) -> Result<usize> {
+        let _losing = crate::Losing::under(Scope::org(org)?.namespace());
         let own = Scope::org(org)?.namespace();
         let teams = format!("{own}__team_");
         let mut keep = |b: &arrow_array::RecordBatch| -> Result<arrow_array::BooleanArray> {
@@ -1916,6 +1918,7 @@ impl Store {
         user: &str,
         sole_reader: bool,
     ) -> Result<Forgotten> {
+        let _losing = crate::Losing::of(ns);
         self.sweep_rewrites(ns).await?;
         let ident = TableIdent::new(NamespaceIdent::new(ns.into()), EPISODES.into());
         if !self.catalog().table_exists(&ident).await? {
@@ -2349,6 +2352,7 @@ impl Store {
     /// rows out, the facts first and the episodes last, so a run stopped halfway finds the same episodes again.
     /// `episodes` is left as the erasure holds it.
     async fn erase_in(&self, ns: &str, mut erasure: Erasure<'_>) -> Result<Forgotten> {
+        let _losing = crate::Losing::of(ns);
         for name in ERASED_TABLES {
             self.rewrite_ns(ns, None, name, false, Some(&mut erasure), &quiet)
                 .await?;
@@ -2368,6 +2372,9 @@ impl Store {
         erasure: Option<&mut Erasure<'_>>,
         progress: Progress<'_>,
     ) -> Result<Option<Compacted>> {
+        let _losing = erasure
+            .is_some()
+            .then(|| crate::Losing::of(scope.map_or(SYSTEM_NS.to_string(), Scope::namespace)));
         let ns = scope.map_or(SYSTEM_NS.to_string(), Scope::namespace);
         self.rewrite_ns(&ns, scope, name, compact, erasure, progress)
             .await

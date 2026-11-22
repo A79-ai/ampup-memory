@@ -570,6 +570,23 @@ async fn changed_bases_require_a_new_review_and_private_evidence_none_until_shar
             all
         }
     };
+    // A page that keeps nothing (the note's entity) and the graph, which is kept per reader.
+    let get = |token: String, path: &'static str, body: Value| {
+        let url = e.url.clone();
+        async move {
+            let (status, answer) = post(&format!("{url}/{path}"), &token, &body).await;
+            assert_eq!(status, 200, "{body}: {answer}");
+            answer
+        }
+    };
+    let page = |token: String| {
+        get(
+            token,
+            "browse",
+            json!({"org":"acme","op":"entity","path":["entities","policy","refund-window"]}),
+        )
+    };
+    let graph = |token: String| get(token, "admin", json!({"org":"acme","op":"entity_graph"}));
     // The server's reads catch up with a commit made beside it within a few seconds. She reads it, and as its name
     // on each page that names it.
     let named = |all: &str| all.matches(r#""title":"xprivate-value name""#).count();
@@ -626,14 +643,19 @@ async fn changed_bases_require_a_new_review_and_private_evidence_none_until_shar
         memstore::governance::OwnerApprovalRequired::caused(&handed),
         "{handed:#}"
     );
+    // The server sees the change once it has read the commit made beside it. From the first page it shows gone
+    // (built after the loss), it is gone from every page: the graph built before the loss is never answered.
     let start = Instant::now();
-    while read(e.carol.clone()).await.contains("xprivate-value") {
+    while page(e.carol.clone()).await.contains("xprivate-value") {
         assert!(
             start.elapsed() < Duration::from_secs(20),
             "Carol still reads it once handed on"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    let theirs = graph(e.carol.clone()).await;
+    assert!(!theirs.contains("xprivate-value"), "{theirs}");
+    assert!(!read(e.carol.clone()).await.contains("xprivate-value"));
     assert!(!read(e.bob.clone()).await.contains("xprivate-value"));
     // Forgetting it stays immediate.
     e.store
@@ -645,14 +667,19 @@ async fn changed_bases_require_a_new_review_and_private_evidence_none_until_shar
         )
         .await
         .unwrap();
+    // The server sees the change once it has read the commit made beside it. From the first page it shows gone
+    // (built after the loss), it is gone from every page: the graph built before the loss is never answered.
     let start = Instant::now();
-    while read(e.carol.clone()).await.contains("xprivate-value") {
+    while page(e.carol.clone()).await.contains("xprivate-value") {
         assert!(
             start.elapsed() < Duration::from_secs(20),
             "still read after it was forgotten"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    let theirs = graph(e.carol.clone()).await;
+    assert!(!theirs.contains("xprivate-value"), "{theirs}");
+    assert!(!read(e.carol.clone()).await.contains("xprivate-value"));
 
     // Team membership is required even when the caller administers its organization.
     admin(

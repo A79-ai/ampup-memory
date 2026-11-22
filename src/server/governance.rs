@@ -141,6 +141,8 @@ const MAX_GRAPHS: usize = 500;
 struct KeptGraph {
     /// Main's heads it was built at.
     heads: Vec<String>,
+    /// The scope's loss count ([`crate::losses`]) read before it was built.
+    losses: u64,
     at: std::time::Instant,
     graph: Value,
     refreshing: bool,
@@ -152,8 +154,9 @@ static GRAPHS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, KeptGraph>>>
 
 /// [`graph`], kept: building it reads and decodes every fact the reader may read, seconds in a large org. At the
 /// same heads of main it is the same graph. Once main moved on, the kept one answers at once while the new one is
-/// built in the background for the next read; only a reader's first graph (or one after a restart) is built on
-/// the request.
+/// built in the background for the next read, but never once the scope lost something since it was built (a
+/// forget, a delete, a narrowed ACL, what aged out: [`crate::losses`], read before main is pinned): that read
+/// builds it. Only a reader's first graph (or one after a restart or a loss) is built on the request.
 async fn graph_kept(
     store: &Store,
     scope: &Scope,
@@ -161,6 +164,7 @@ async fn graph_kept(
     max: usize,
     keep: Option<&str>,
 ) -> Result<Value> {
+    let losses = crate::losses(&scope.namespace());
     let heads = store
         .lagging_visibility(scope, crate::MAIN)
         .await?
@@ -175,7 +179,9 @@ async fn graph_kept(
     );
     {
         let mut kept = GRAPHS.lock().unwrap();
-        if let Some(g) = kept.get_mut(&key) {
+        if let Some(g) = kept.get_mut(&key)
+            && g.losses == losses
+        {
             if g.heads != heads && !g.refreshing {
                 g.refreshing = true;
                 let (store, scope, reader, key, heads) = (
@@ -190,7 +196,7 @@ async fn graph_kept(
                     let built = graph(&store, &scope, &reader, max, keep.as_deref()).await;
                     let mut kept = GRAPHS.lock().unwrap();
                     match built {
-                        Ok(graph) => keep_graph(&mut kept, key, heads, graph),
+                        Ok(graph) => keep_graph(&mut kept, key, heads, losses, graph),
                         Err(e) => {
                             eprintln!("entity graph of {scope}: {e:#}");
                             if let Some(g) = kept.get_mut(&key) {
@@ -204,7 +210,13 @@ async fn graph_kept(
         }
     }
     let built = graph(store, scope, reader, max, keep).await?;
-    keep_graph(&mut GRAPHS.lock().unwrap(), key, heads, built.clone());
+    keep_graph(
+        &mut GRAPHS.lock().unwrap(),
+        key,
+        heads,
+        losses,
+        built.clone(),
+    );
     Ok(built)
 }
 
@@ -212,6 +224,7 @@ fn keep_graph(
     kept: &mut HashMap<String, KeptGraph>,
     key: String,
     heads: Vec<String>,
+    losses: u64,
     graph: Value,
 ) {
     if kept.len() >= MAX_GRAPHS && !kept.contains_key(&key) {
@@ -228,6 +241,7 @@ fn keep_graph(
         key,
         KeptGraph {
             heads,
+            losses,
             at: std::time::Instant::now(),
             graph,
             refreshing: false,
