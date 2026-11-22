@@ -42,7 +42,13 @@ export type AdviceView = {
   };
 };
 
-export type Listing = { path: string[]; children: Child[]; next: string | null };
+export type Listing = {
+  path: string[];
+  children: Child[];
+  next: string | null;
+  /** What the listed folder is called, where the console names it (a Slack channel's `#name` for its id). */
+  title?: string;
+};
 
 export type Fact = {
   fact_id: string;

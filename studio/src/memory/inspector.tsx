@@ -446,7 +446,13 @@ function FolderView({
             {root ? "Folder" : path.slice(0, -1).map(humanize).join(" / ")}
           </div>
           <h1 className="title">
-            {root ? root.title : oneDay ? utcDay(name) : humanize(name || "∅")}
+            {root
+              ? root.title
+              : s.status === "ok" && s.data.title
+                ? s.data.title
+                : oneDay
+                  ? utcDay(name)
+                  : humanize(name || "∅")}
           </h1>
           <div className="subtitle">
             {s.status === "ok" &&
