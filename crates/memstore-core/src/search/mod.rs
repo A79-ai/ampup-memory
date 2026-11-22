@@ -291,6 +291,17 @@ pub fn keyword_only(e: &anyhow::Error) {
 /// another, and each would wait out the embedder again): they use a cached query's vector, or rank by keyword
 /// alone. A query the API refuses fails alone.
 pub async fn embed_query(text: &str) -> Option<Vec<f32>> {
+    // `AMPUP_MEMORY_EMBED_DELAY_MS`: a wait before each query's embedding, so a measurement with the local embedder
+    // waits about as long as a remote one does (0.3-1 s), and what a search reads meanwhile overlaps it as it would.
+    static DELAY: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        std::env::var("AMPUP_MEMORY_EMBED_DELAY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    });
+    if *DELAY > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(*DELAY)).await;
+    }
     if QUERY_EMBED_FAILED
         .lock()
         .unwrap()
