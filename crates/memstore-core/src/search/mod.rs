@@ -1390,11 +1390,13 @@ pub fn memory_report() -> String {
     let (flat_parts, flat_bytes) = rows::flat_held();
     format!(
         "lance caches {} MB, open indexes {} fact + {passage_open} passage, index rows {} fact + {} keyed + \
-         {passage_rows} passage, flat vectors {flat_parts} parts {} MB, query vectors {}",
+         {passage_rows} passage, held whole {} fact rows {} MB, flat vectors {flat_parts} parts {} MB, query vectors {}",
         session().size_bytes() >> 20,
         OPEN.lock().unwrap().len(),
-        FACT_ROWS.len(),
+        FACT_VECS.len(),
         KEYED_ROWS.len(),
+        KEYED_ROWS.resident().0,
+        KEYED_ROWS.resident().1 >> 20,
         flat_bytes >> 20,
         TAIL_CACHE.lock().unwrap().len(),
     )
@@ -2765,13 +2767,71 @@ impl PreparedCandidates {
 #[cfg(test)]
 mod candidate_tests;
 
-/// Fact rows read from index parts (see [`rows`]) for a search's keyword lists, whose hits are scored by vector
-/// from their embedding: about 4 KB each with the embedding (on a production deployment), so at
-/// most a few hundred MB. `AMPUP_MEMORY_INDEX_FACT_ROWS` overrides.
+/// The embeddings of index rows (see [`rows`]) a search's keyword lists named: a keyword hit is scored by vector from
+/// its stored embedding. The rest of such a row comes from [`KEYED_ROWS`], so only this one column is read from
+/// storage for it (a take reads each column apart: on a production deployment a take of every column cost about what
+/// one without the embedding did). 6 KB each at 1536 dimensions, so at most a few hundred MB.
+/// `AMPUP_MEMORY_INDEX_FACT_ROWS` overrides.
 const FACT_ROWS_MAX: usize = 100_000;
 
-static FACT_ROWS: std::sync::LazyLock<rows::RowCache<FactRow>> =
+static FACT_VECS: std::sync::LazyLock<rows::RowCache<Vec<f32>>> =
     std::sync::LazyLock::new(|| rows::RowCache::new(index_knob("FACT_ROWS", FACT_ROWS_MAX)));
+
+fn decode_vecs(b: &RecordBatch) -> Result<Vec<Vec<f32>>> {
+    let vs = b
+        .column_by_name("vec")
+        .map(|c| c.as_fixed_size_list().clone())
+        .ok_or_else(|| anyhow::anyhow!("no vec in an index take"))?;
+    Ok((0..b.num_rows())
+        .map(|i| {
+            vs.value(i)
+                .as_primitive::<arrow_array::types::Float32Type>()
+                .values()
+                .to_vec()
+        })
+        .collect())
+}
+
+/// The bytes a decoded fact row takes in memory, about (its strings and lists, and the row itself).
+fn row_bytes(r: &FactRow) -> usize {
+    let f = &r.fact;
+    let opt = |s: &Option<String>| s.as_ref().map_or(0, |s| s.capacity());
+    std::mem::size_of::<FactRow>()
+        + r.file.capacity()
+        + r.commit.capacity()
+        + f.fact_id.capacity()
+        + f.entity.capacity()
+        + f.predicate.capacity()
+        + f.value.capacity()
+        + f.source_episodes.iter().map(|s| s.capacity() + 24).sum::<usize>()
+        + f.tags.iter().map(|s| s.capacity() + 24).sum::<usize>()
+        + opt(&f.quote)
+        + opt(&f.entity_type)
+        + opt(&f.value_type)
+        + opt(&f.value_ref)
+        + opt(&f.unit)
+        + opt(&f.cite)
+        + opt(&f.time_basis)
+        + r.vec.as_ref().map_or(0, |v| v.capacity() * 4)
+        // The map entry and its Arc.
+        + 48
+}
+
+/// The most bytes of index rows held whole in memory ([`KEYED_ROWS`], `rows::RowCache::hold`):
+/// `AMPUP_MEMORY_INDEX_RESIDENT_BYTES`, by default 1 GiB, or a tenth of the container's memory if that is less;
+/// 0 holds none. Rows without their embedding, about 1 KB each: a production deployment's 530k facts take about
+/// half a GB.
+fn resident_budget() -> usize {
+    static BUDGET: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        index_knob("RESIDENT_BYTES", crate::metrics::sized(1 << 30, 0.1))
+    });
+    *BUDGET
+}
+
+/// Hold `ds`'s rows (without their embedding) in memory, in the background: see [`KEYED_ROWS`].
+fn hold_rows(ds: &Dataset) {
+    KEYED_ROWS.hold_later(ds, FACT_COLUMNS, decode_rows, row_bytes, resident_budget());
+}
 
 fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
     let file = crate::strings(b, "data_file");
@@ -2796,9 +2856,18 @@ fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
 }
 
 /// Fact rows read by an entity's, a key's or some facts' ids ([`keyed`] scans, [`key_lookup`]), and a search's
-/// candidates that only a vector list named ([`ranked`]), without the embedding: a search's groups read every fact of their entities, thousands for a big deal, and the embedding,
-/// which only ranking uses, is most of a row (a few KB of about 4). About 1 KB each, so at most a few hundred MB.
-/// `AMPUP_MEMORY_INDEX_KEYED_ROWS` overrides.
+/// candidates (the rows a ranked list names, [`ranked`]), without the embedding: a search's groups read every fact of
+/// their entities, thousands for a big deal, and the embedding, which only ranking uses, is most of a row (a few KB
+/// of about 4). About 1 KB each, so at most a few hundred MB. `AMPUP_MEMORY_INDEX_KEYED_ROWS` overrides.
+///
+/// Each index part a read reaches is also held whole ([`hold_rows`], within [`resident_budget`]): its fragments read
+/// once, in order, in the background, and then every row of the part is answered from memory. A search's rows are a
+/// few hundred scattered over the whole index, so a cache of the rows read before missed nearly all of them: on a
+/// production deployment (530k facts) a search took 500-600 rows from storage in 0.5-3 s, more on a busy server.
+/// These are raw index rows, as they are in storage, before any reader's visibility: every read still filters them by
+/// the current files and the reader exactly as before (`current`, [`crate::Vis::allows`]). A fragment that leaves the
+/// part (compacted, rewritten) is dropped from memory, and rows deleted from a held fragment are dropped from it, at the
+/// next hold; deleting an index clears it all ([`forget_cached`]).
 const KEYED_ROWS_MAX: usize = 200_000;
 
 static KEYED_ROWS: std::sync::LazyLock<rows::RowCache<FactRow>> =
@@ -2809,11 +2878,12 @@ async fn keyed_rows(ds: &Dataset, ids: Vec<u64>) -> Result<HashMap<u64, Arc<Fact
     Ok(keyed_rows_counted(ds, ids).await?.0)
 }
 
-/// [`keyed_rows`], with how many rows it took from the part's files (the rest came from the row cache).
+/// [`keyed_rows`], with how many rows it took from the part's files (the rest came from memory).
 async fn keyed_rows_counted(
     ds: &Dataset,
     ids: Vec<u64>,
 ) -> Result<(HashMap<u64, Arc<FactRow>>, usize)> {
+    hold_rows(ds);
     if ids.is_empty() {
         return Ok((HashMap::new(), 0));
     }
@@ -2823,24 +2893,39 @@ async fn keyed_rows_counted(
     Ok((ids.into_iter().zip(rows).collect(), taken))
 }
 
-/// The rows `ids` of index part `ds`, by id: from the row cache, the missing ones in one read.
+/// The rows `ids` of index part `ds` with their embeddings, by id: the row from [`KEYED_ROWS`], the embedding from
+/// [`FACT_VECS`], each read from storage only when missing there.
 async fn fact_rows(ds: &Dataset, ids: Vec<u64>) -> Result<HashMap<u64, Arc<FactRow>>> {
     Ok(fact_rows_counted(ds, ids).await?.0)
 }
 
-/// [`fact_rows`], with how many rows it took from the part's files (the rest came from the row cache).
+/// [`fact_rows`], with how many rows and how many embeddings it took from the part's files.
 async fn fact_rows_counted(
     ds: &Dataset,
     ids: Vec<u64>,
-) -> Result<(HashMap<u64, Arc<FactRow>>, usize)> {
+) -> Result<(HashMap<u64, Arc<FactRow>>, (usize, usize))> {
     if ids.is_empty() {
-        return Ok((HashMap::new(), 0));
+        return Ok((HashMap::new(), (0, 0)));
     }
-    let columns: Vec<&str> = FACT_COLUMNS.iter().copied().chain(["vec"]).collect();
-    let (rows, taken) = FACT_ROWS
-        .get_counted(ds, &ids, &columns, decode_rows)
-        .await?;
-    Ok((ids.into_iter().zip(rows).collect(), taken))
+    let ((keyed, rows_taken), (vecs, vecs_taken)) = tokio::try_join!(
+        keyed_rows_counted(ds, ids.clone()),
+        FACT_VECS.get_counted(ds, &ids, &["vec"], decode_vecs)
+    )?;
+    let out = ids
+        .into_iter()
+        .zip(vecs)
+        .map(|(id, v)| {
+            let r = &keyed[&id];
+            let row = FactRow {
+                file: r.file.clone(),
+                commit: r.commit.clone(),
+                fact: r.fact.clone(),
+                vec: Some(v.as_ref().clone()),
+            };
+            (id, Arc::new(row))
+        })
+        .collect();
+    Ok((out, (rows_taken, vecs_taken)))
 }
 
 /// Whether a scan with `filter` reads few rows, which its scalar indexes find: an entity's, a key's, or
@@ -3487,7 +3572,13 @@ pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
             rows::ids(scan).await?;
         }
     }
-    passages::warm(store, scope, query, q.as_ref()).await
+    passages::warm(store, scope, query, q.as_ref()).await?;
+    // The parts' rows, held in memory in the background once the index files the first searches need are in, so
+    // reading them doesn't hold those up.
+    for ds in [&index.open, &index.closed].into_iter().flatten() {
+        hold_rows(ds);
+    }
+    Ok(())
 }
 
 /// Index rows fetched per search part start at this multiple of `k`, and grow by 4x while too
@@ -4064,10 +4155,10 @@ async fn ranked(
                     async move {
                         let t = std::time::Instant::now();
                         let asked = ids.len();
-                        let (rows, taken) = fact_rows_counted(ds, ids).await?;
+                        let (rows, (taken, vecs)) = fact_rows_counted(ds, ids).await?;
                         if let Ok(mut l) = slow.lists.lock() {
                             l.push(format!(
-                                "part {part} keyword rows {} ms {taken} of {asked} taken from storage",
+                                "part {part} keyword rows {} ms {taken} of {asked} taken from storage, {vecs} embeddings",
                                 t.elapsed().as_millis(),
                             ));
                         }
@@ -4799,7 +4890,7 @@ pub async fn remove_dir(dir: &str) -> Result<()> {
 /// with it (they reopen in the new session), so only one bounded session is ever in use.
 fn forget_cached() {
     drop_open(|_| true);
-    FACT_ROWS.clear();
+    FACT_VECS.clear();
     KEYED_ROWS.clear();
     rows::clear_flat();
     passages::forget_open("");
