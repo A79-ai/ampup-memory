@@ -1543,9 +1543,9 @@ impl Vis {
         // An episode readers have written again: a forget, a narrowed ACL or a new version, which its commit may
         // take away. Rows of a new commit are looked for in every file: one written before its commit lands
         // counts with it. Such a row is let through only when its episode is current here and the row says what
-        // the state's newest row of it says ([`RowSays`]: readers, time, document, source, subjects): a writer
-        // sending again what it sent before. Any other difference can take memory away in ways the state alone
-        // can't rule out.
+        // the state's newest row of it says ([`RowSays`]: readers, time, document, source, subjects), or all of it
+        // but the time: a writer sending again what it sent before. Any other difference can take memory away in
+        // ways the state alone can't rule out.
         let known = |e: &str| {
             self.acls.contains_key(e)
                 || self.retracted.contains(e)
@@ -1589,20 +1589,37 @@ impl Vis {
             let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
             let held = newest_rows(&built_from[1], &self.committed, &wanted);
             for ((b, i), e) in again.iter().zip(&ids) {
-                if held.get(e).and_then(Option::as_ref) != Some(&RowSays::at(b, *i)) {
-                    return Err(WRITTEN_AGAIN);
+                let says = RowSays::at(b, *i);
+                match held.get(e).and_then(Option::as_ref) {
+                    Some(h) if *h == says => {}
+                    // The same record sent again with the time of this send (a hook's note after a retry, the
+                    // record of what its writer was served, a connector's record read again): a build holds it
+                    // under the same readers, kind and subjects, and differs only in when it ages out
+                    // ([`retimed`]) and, for a version of a document, where its time places it among the
+                    // document's versions ([`Vis::extended`] places it so). Not a record of a conflict or a
+                    // restatement (a restatement counts from its record's time), nor one a newer version or a
+                    // delete hid and that came back, whose return a build dates.
+                    Some(h)
+                        if h.but_time() == says.but_time()
+                            && !says.source.starts_with(conflicts::SOURCE)
+                            && !self.revived.contains_key(e) => {}
+                    _ => return Err(WRITTEN_AGAIN),
                 }
             }
             rewritten.extend(ids);
         }
+        let now_us = now_micros();
+        // A record sent again ages from every row of it, as a build ages it: one dated past its retention is hidden
+        // by a build, and one that ages out sooner than this state does makes the state stale sooner.
+        let retimed = retimed(&again, &self.retention, now_us)?;
         let deleted_sources: HashSet<&str> = self
             .retraction_targets
             .iter()
             .filter_map(|t| t.strip_prefix("source:"))
             .collect();
-        let now_us = now_micros();
         let mut added = Added {
             rewritten,
+            fresh_until: retimed,
             ..Added::default()
         };
         if commits.is_empty() {
@@ -1898,7 +1915,11 @@ impl Vis {
             .collect();
         let now_us = now_micros();
         let mut hidden: HashSet<String> = HashSet::new();
-        let mut fresh_until = self.fresh_until;
+        // Records sent again but for their time age from their new rows too ([`Vis::only_added`]).
+        let mut fresh_until = match (self.fresh_until, added.fresh_until) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         // The committed rows among those, in table order: the new commits' wherever they are, and a new file's rows of
         // a commit main already held (written after it). Each is a new episode's (`only_added` refuses any other,
         // but one written again just as the state holds it, which changes nothing and is passed over).
@@ -1992,6 +2013,54 @@ impl Vis {
             let v = documents.versions.entry(d.to_string()).or_default();
             v.push((*at, e.to_string()));
             v.sort_by(|a, b| b.cmp(a));
+        }
+        // A version sent again but for its time takes the time of its newest committed row, as a build dates it
+        // ([`Documents::build`]): its rows are read again, those of the versions sent again alone.
+        let redated: HashSet<&str> = added
+            .rewritten
+            .iter()
+            .map(String::as_str)
+            .filter(|e| documents.of.contains_key(*e))
+            .collect();
+        if !redated.is_empty() {
+            let (mut of, mut newest) = (HashMap::new(), HashMap::new());
+            for b in now[1].iter() {
+                let docs = optional_strings(b, "document");
+                if docs.iter().all(Option::is_none) {
+                    continue;
+                }
+                let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
+                let (occurred, recorded) =
+                    (timestamps(b, "occurred_at"), timestamps(b, "recorded_at"));
+                for i in 0..b.num_rows() {
+                    if let Some(d) = &docs[i]
+                        && redated.contains(id[i].as_str())
+                        && committed.contains(&commit[i])
+                    {
+                        Documents::keep(
+                            &mut of,
+                            &mut newest,
+                            &id[i],
+                            d,
+                            occurred[i].unwrap_or_default(),
+                            recorded[i].unwrap_or(i64::MIN),
+                        );
+                    }
+                }
+            }
+            for (e, (d, at)) in of {
+                if let Some(was) = documents.of.insert(e.clone(), d.clone())
+                    && let Some(v) = documents.versions.get_mut(&was)
+                {
+                    v.retain(|(_, x)| *x != e);
+                    if v.is_empty() {
+                        documents.versions.remove(&was);
+                    }
+                }
+                let v = documents.versions.entry(d).or_default();
+                v.push((at, e));
+                v.sort_by(|a, b| b.cmp(a));
+            }
         }
         let replaced_sources: HashSet<&String> = self.superseded.values().collect();
         let (mut kinds, mut merges, mut source_acls) = (
@@ -10842,6 +10911,41 @@ pub fn newest_retention(
         None => retention::Retention::default(),
         Some((_, body)) => serde_json::from_str(&body)?,
     })
+}
+
+/// When the first of `rows` (episodes rows written again, of episodes a state holds) ages out under `policy` after
+/// `now`. Refused when one is past its age already: any row of an episode past its age expires it ([`expired`]), so
+/// a build hides that episode.
+fn retimed(
+    rows: &[(&RecordBatch, usize)],
+    policy: &retention::Retention,
+    now: i64,
+) -> std::result::Result<Option<i64>, &'static str> {
+    let mut next: Option<i64> = None;
+    if policy.rules.is_empty() {
+        return Ok(next);
+    }
+    for &(b, i) in rows {
+        let source = b
+            .column_by_name("source")
+            .expect("source")
+            .as_string::<i32>()
+            .value(i);
+        let Some(age) = policy.max_age_us(source) else {
+            continue;
+        };
+        let at = b
+            .column_by_name("occurred_at")
+            .map(|a| a.as_primitive::<TimestampMicrosecondType>())
+            .filter(|a| !a.is_null(i))
+            .map(|a| a.value(i));
+        let end = at.unwrap_or_default().saturating_add(age);
+        if end <= now {
+            return Err("an episode written again past its retention");
+        }
+        next = Some(next.map_or(end, |n| n.min(end)));
+    }
+    Ok(next)
 }
 
 /// The episodes past `policy` at `now`, and when the next one still kept ages out. Any row of an episode
