@@ -13091,7 +13091,8 @@ async fn mcp(
                         .map_err(runs_error)
                 }
                 "get_advice" => {
-                    Box::pin(get_advice_tool(state, session, &store, scope, who, via, writes, args)).await
+                    Box::pin(get_advice_tool(state, session, &store, scope, who, via, writes, args, hook))
+                        .await
                 }
                 "list_briefs" => list_briefs(session, &store, who, args)
                     .await
@@ -14887,7 +14888,7 @@ async fn public_suggestions(
 /// (`crate::sessions::useful`), and what isn't is answered as no new advice.
 #[allow(clippy::too_many_arguments)]
 async fn get_advice_tool(
-    state: &State,
+    state: &Arc<State>,
     session: &Session,
     store: &Store,
     scope: &Scope,
@@ -14895,14 +14896,130 @@ async fn get_advice_tool(
     via: &SignIn,
     writes: Writes,
     args: &Value,
+    hook: bool,
 ) -> Result<String> {
+    // A hook's call answers within its wait, whatever its step still waits on (a model, a read): see `advise_tool`.
+    // Not the event before a final answer, whose router has its own longer wait (`sessions::final_route_wait`).
+    let until = (hook && !before_final_answer(args)).then(|| Instant::now() + hook_advice_wait());
     crate::advice_lookups::traced(
         lookup_moment(args),
         Box::pin(advise_tool(
-            state, session, store, scope, who, via, writes, args,
+            state, session, store, scope, who, via, writes, args, until,
         )),
     )
     .await
+}
+
+/// How long a hook's `get_advice` takes at most, from when its tool starts (after sign-in and the read's pin):
+/// `AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS` (default 2,000). What its step finds later is handed on with the session's next
+/// hook call that has nothing to say (`sessions::hand_late`).
+fn hook_advice_wait() -> Duration {
+    Duration::from_millis(
+        std::env::var("AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(2_000),
+    )
+}
+
+/// `text`, a hook's answer in session `id`, or where it says nothing, the session's advice found after an earlier
+/// call went on (`sessions::take_late`): as an event's inform, or as a step's advice.
+async fn late_or(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    args: &Value,
+    text: String,
+) -> String {
+    if args["event"].is_null() {
+        if text.starts_with("Situation: ") {
+            return text;
+        }
+        return match crate::sessions::take_late(store, scope, who, id, false).await {
+            Some(late) => late.text,
+            None => text,
+        };
+    }
+    let said = serde_json::from_str::<Value>(&text)
+        .ok()
+        .is_none_or(|f| f["op"].as_str().is_some_and(|o| o != "none"));
+    if said || args["event"]["kind"] == "stop" {
+        return text;
+    }
+    match crate::sessions::take_late(store, scope, who, id, true).await {
+        Some(late) => serde_json::to_string_pretty(&crate::sessions::Fired {
+            op: crate::sessions::Op::Inform,
+            situation: Some(late.situation),
+            text: late.text,
+        })
+        .unwrap_or(text),
+        None => text,
+    }
+}
+
+/// Whether a `get_advice` call is the event before a harness's final answer (`sessions::final_answer`).
+fn before_final_answer(args: &Value) -> bool {
+    args["event"]["kind"] == "pre_tool"
+        && args["event"]["tool"]
+            .as_str()
+            .is_some_and(crate::sessions::final_answer)
+}
+
+/// What a hook's call answers when its step found nothing in its wait: an event's op of none, or no new advice.
+fn nothing_yet(args: &Value) -> String {
+    match args["event"].is_null() {
+        true => NO_NEW_ADVICE.into(),
+        false => serde_json::to_string_pretty(&crate::sessions::Fired {
+            op: crate::sessions::Op::None,
+            situation: None,
+            text: String::new(),
+        })
+        .unwrap_or_default(),
+    }
+}
+
+/// A hook's step answered after its call went on (`text`, in session `id`): kept for the session's next hook call
+/// that has nothing to say, with the note it comes from. Only advice is kept (an event's op, or a step's text
+/// that starts `Situation: `), never "no new advice".
+async fn hand_late(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    event: bool,
+    text: String,
+) {
+    let late = match event {
+        true => serde_json::from_str::<Value>(&text).ok().and_then(|f| {
+            (f["op"].as_str().is_some_and(|o| o != "none"))
+                .then(|| f["situation"].as_str().map(String::from))
+                .flatten()
+                .map(|situation| crate::sessions::Late {
+                    situation,
+                    text: f["text"].as_str().unwrap_or_default().to_string(),
+                    op: true,
+                })
+        }),
+        false if text.starts_with("Situation: ") => {
+            // The note the step served is the session's last.
+            match crate::sessions::find(store, scope, who, id).await {
+                Ok(l) => l
+                    .session
+                    .and_then(|s| s.served.last().cloned())
+                    .map(|situation| crate::sessions::Late {
+                        situation,
+                        text,
+                        op: false,
+                    }),
+                Err(_) => None,
+            }
+        }
+        false => None,
+    };
+    if let Some(late) = late {
+        crate::sessions::hand_late(scope, who, id, late);
+    }
 }
 
 /// Where in its session an advice call was asked (`crate::advice_lookups::Lookup::moment`): the moment it names,
@@ -14941,9 +15058,11 @@ impl Drop for OwedNotes<'_> {
 }
 
 /// [`get_advice_tool`]'s work, its lookup traced.
+/// A hook's call (`until` set) answers by `until` with what it has: its step and the notes that bear on its task each
+/// run on, and one still going then is left out, the step's answer handed on later (`hand_late`).
 #[allow(clippy::too_many_arguments)]
 async fn advise_tool(
-    state: &State,
+    state: &Arc<State>,
     session: &Session,
     store: &Store,
     scope: &Scope,
@@ -14951,6 +15070,7 @@ async fn advise_tool(
     via: &SignIn,
     writes: Writes,
     args: &Value,
+    until: Option<Instant>,
 ) -> Result<String> {
     // A hook's first ask of a session (`remembered`) is answered with the notes that bear on its task, alongside the
     // advice: the session's start came before the task was known, and handed none. So is an agent's first ask in a
@@ -15002,13 +15122,18 @@ async fn advise_tool(
     // Where they come in the advice's text and the call names its budget (only a hook's may), they are read first
     // and the advice is fitted to what they leave of it. A call that hands none answers as it did without them.
     let max_chars = args["max_chars"].as_u64().map(|n| n as usize);
+    // `early` is Some(None) when they weren't read in a hook's wait: they stay owed (`still_owed`) for the next ask.
     let (early, fitted);
     let args = match max_chars {
         Some(m) if owed && !hook_first => {
-            let notes = read_notes().await;
-            let took = crate::keep::text_with_notes(String::new(), notes.clone())
-                .chars()
-                .count();
+            let notes = match until {
+                Some(u) => tokio::time::timeout_at(u.into(), read_notes()).await.ok(),
+                None => Some(read_notes().await),
+            };
+            let took =
+                crate::keep::text_with_notes(String::new(), notes.clone().unwrap_or_default())
+                    .chars()
+                    .count();
             early = Some(notes);
             if took == 0 {
                 args
@@ -15027,31 +15152,127 @@ async fn advise_tool(
     // The session the call's id stands for, once resolved: a harness may name its session by its own id
     // ([`open_named`]), and what follows (the step's lookup, the lines handed) is the session's, not the name's.
     let mut resolved = None;
-    let (text, notes) = tokio::join!(
-        Box::pin(get_advice_step(
-            state,
-            session,
-            store,
-            scope,
-            who,
-            via,
-            writes,
-            args,
-            &mut resolved,
-        )),
-        async {
-            match (early, remembered) {
-                (Some(n), _) => Some(n),
-                (None, true) => Some(read_notes().await),
-                (None, false) => None,
-            }
+    let notes = async {
+        match (early, remembered) {
+            (Some(n), _) => n,
+            (None, true) => match until {
+                Some(u) => tokio::time::timeout_at(u.into(), read_notes()).await.ok(),
+                None => Some(read_notes().await),
+            },
+            (None, false) => None,
         }
-    );
+    };
+    let (text, notes) = match until {
+        None => {
+            tokio::join!(
+                Box::pin(get_advice_step(
+                    state,
+                    session,
+                    store,
+                    scope,
+                    who,
+                    via,
+                    writes,
+                    args,
+                    &mut resolved,
+                )),
+                notes
+            )
+        }
+        Some(u) => {
+            // The step on a task of its own: past the wait it goes on, and what it answers is kept for the next call.
+            let step = {
+                let (state, session, store, who, via, args) = (
+                    state.clone(),
+                    session.clone(),
+                    store.clone(),
+                    who.clone(),
+                    via.clone(),
+                    args.clone(),
+                );
+                async move {
+                    let mut resolved = None;
+                    let text = Box::pin(get_advice_step(
+                        &state,
+                        &session,
+                        &store,
+                        session.scope(),
+                        &who,
+                        &via,
+                        writes,
+                        &args,
+                        &mut resolved,
+                    ))
+                    .await;
+                    (text, resolved, (store, session, who, args))
+                }
+            };
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let began = Instant::now();
+            crate::log_org::spawn(crate::advice_lookups::carry(async move {
+                let out = step.await;
+                if let Err((text, resolved, (store, session, who, args))) = tx.send(out) {
+                    let id = resolved.or_else(|| {
+                        args["session_id"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|i| !i.is_empty())
+                            .map(String::from)
+                    });
+                    eprintln!(
+                        "get_advice: a hook's step took {} ms, past its wait{}",
+                        began.elapsed().as_millis(),
+                        if text.is_ok() { "" } else { " (and failed)" }
+                    );
+                    if let (Ok(text), Some(id)) = (text, id) {
+                        hand_late(
+                            &store,
+                            session.scope(),
+                            &who,
+                            &id,
+                            !args["event"].is_null(),
+                            text,
+                        )
+                        .await;
+                    }
+                }
+            }));
+            let stepped = async {
+                match tokio::time::timeout_at(u.into(), &mut rx).await {
+                    Ok(Ok((text, r, _))) => {
+                        resolved = r;
+                        text
+                    }
+                    Ok(Err(_)) => Ok(nothing_yet(args)),
+                    Err(_) => {
+                        // Closed first, so an answer that comes now is kept for the next call rather than lost.
+                        rx.close();
+                        match rx.try_recv() {
+                            Ok((text, r, _)) => {
+                                resolved = r;
+                                text
+                            }
+                            Err(_) => {
+                                crate::phases::mark("hook wait over");
+                                Ok(nothing_yet(args))
+                            }
+                        }
+                    }
+                }
+            };
+            tokio::join!(stepped, notes)
+        }
+    };
     // With no model to route advice with, a first ask still gets the notes that bear on its task (an agent's
     // advice step, routed on its own task, comes back as the error's text).
     let text = match text {
         Err(e) if remembered && format!("{e:#}").ends_with(NO_ROUTER) => NO_ROUTER.to_string(),
         t => t?,
+    };
+    // A hook's call with nothing to say hands on what an earlier one of the session's found after it went on.
+    let text = match (until, resolved.as_deref().or(id)) {
+        (Some(_), Some(sid)) => late_or(store, scope, who, sid, args, text).await,
+        _ => text,
     };
     let suggestions = public_suggestions(
         store,

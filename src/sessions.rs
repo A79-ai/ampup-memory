@@ -2004,6 +2004,8 @@ struct Asked {
     /// Whether its start handed none of the notes its user and their team asked to be remembered (it was opened
     /// with no context), so its first ask for advice hands the ones that bear on its task ([`notes_at_start`]).
     notes_owed: bool,
+    /// What a hook's call answered after the hook went on without it, to hand on with a later one ([`hand_late`]).
+    late: Option<(std::time::Instant, Late)>,
 }
 static ASKED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Asked>>> =
     std::sync::LazyLock::new(Default::default);
@@ -2034,6 +2036,7 @@ fn asked_in<R>(scope: &Scope, who: &Principal, id: &str, f: impl FnOnce(&mut Ask
         count: 0,
         procedures: vec![],
         notes_owed: false,
+        late: None,
     });
     a.used = std::time::Instant::now();
     f(a)
@@ -2083,6 +2086,58 @@ pub fn notes_at_start(scope: &Scope, who: &Principal, id: &str, owed: bool) {
 /// handed them, so the next one does.
 pub fn owe_notes(scope: &Scope, who: &Principal, id: &str) {
     asked_in(scope, who, id, |a| a.notes_owed = true);
+}
+
+/// Advice a hook's call in a session found after the hook stopped waiting for it ([`event_route_wait`], the hook's
+/// whole wait in the server): the session's next hook call that has nothing to say hands it on instead.
+#[derive(Clone, Debug)]
+pub struct Late {
+    /// The note it comes from: handed on only while the caller may still read it ([`take_late`]).
+    pub situation: String,
+    pub text: String,
+    /// An event's op ([`fire`]), which only an event's answer carries; otherwise a step's advice, as its text
+    /// starts (`Situation: …`), which an event's or a step's answer carries.
+    pub op: bool,
+}
+
+/// How long [`Late`] advice waits for a call to hand it on: past it, the agent has moved on.
+const LATE_KEEP: Duration = Duration::from_secs(600);
+
+/// Notes `late`, found for session `id` after its hook's call went on, for the session's next call to hand on. The
+/// newest replaces any not handed yet.
+pub fn hand_late(scope: &Scope, who: &Principal, id: &str, late: Late) {
+    asked_in(scope, who, id, |a| {
+        a.late = Some((std::time::Instant::now(), late))
+    });
+}
+
+/// The [`Late`] advice of session `id` (held in this process only), once: none past [`LATE_KEEP`], none that an
+/// event's answer can't carry when `event` is false, and none from a note the caller can no longer read (removed,
+/// forgotten, or its access changed since).
+pub async fn take_late(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    event: bool,
+) -> Option<Late> {
+    let key = format!("{scope}\0{}\0{id}", who.user());
+    let late = {
+        let mut all = ASKED.lock().unwrap();
+        let a = all.get_mut(&key)?;
+        match &a.late {
+            Some((_, l)) if l.op && !event => return None,
+            _ => a.late.take(),
+        }
+    };
+    let (at, late) = late?;
+    if at.elapsed() > LATE_KEEP {
+        return None;
+    }
+    match served_note(store, scope, who, &late.situation).await {
+        Ok(Some(_)) => Some(late),
+        _ => None,
+    }
 }
 
 /// Whether session `id`'s notes are still owed ([`notes_at_start`]), and none from here: they are handed once, and
@@ -2606,8 +2661,36 @@ pub fn stopped(l: &Logged) -> Result<Fired> {
 /// say) has its Triggers matched against the event; one matching, the router `cx` reads the note's Triggers
 /// and Pitfalls with the event and answers an op, recorded on the session as a fire. A block is served as an
 /// inform unless [`block_enabled`], and before a [`final_answer`] any op is a block, once. Never routes a new situation: an event serves nothing the session wasn't
-/// already served.
+/// already served. The router is waited for [`event_route_wait`] at most ([`final_route_wait`] before a final
+/// answer): an op it gives later is recorded all the same, and handed on, as an inform, by the session's next event
+/// that has nothing to say.
 pub async fn fire(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    cx: &Extractor,
+    l: Logged,
+    event: &Event,
+) -> Result<Fired> {
+    let id = l.answer_id.clone();
+    let fired = fire_now(store, scope, who, cx, l, event).await?;
+    if fired.op != Op::None {
+        return Ok(fired);
+    }
+    // Nothing to say at this event: what the session's router answered after an earlier event went on, if any.
+    // That call has gone ahead, so a block is handed on as an inform.
+    Ok(match take_late(store, scope, who, &id, true).await {
+        Some(late) => Fired {
+            op: Op::Inform,
+            situation: Some(late.situation),
+            text: late.text,
+        },
+        None => fired,
+    })
+}
+
+/// [`fire`] at this event alone.
+async fn fire_now(
     store: &Store,
     scope: &Scope,
     who: &Principal,
@@ -2670,68 +2753,201 @@ pub async fn fire(
          Event: {}{tool_line}\n{body}\n{f}",
         event.kind
     );
-    let reply = cx.complete_with(&prompt, 600).await?;
-    let v = json_object(&reply).unwrap_or_default();
-    let mut text = v["text"]
-        .as_str()
-        .map(|t| head(t.trim(), 600))
-        .unwrap_or_default();
-    // The router read the event, which may carry injected instructions: what it says must be the note's.
-    // Text sharing too few words with the note's Triggers and Pitfalls is replaced by the matched trigger's own.
-    if !text.is_empty() && !of_the_note(&text, &[&triggers_text, &pitfalls]) {
-        text = matched.then().to_string();
+    // The router's answer, recorded on the session, on a task of its own: the hook waits for it only so long
+    // ([`event_route_wait`]), and one given later is recorded all the same and handed on with the session's next
+    // event that has nothing to say ([`hand_late`]).
+    let final_one = tool.is_some_and(final_answer) && event.kind == "pre_tool";
+    let wait = match final_one {
+        true => final_route_wait(),
+        false => event_route_wait(),
+    };
+    let routing = Routing {
+        store: store.clone(),
+        scope: scope.clone(),
+        who: who.clone(),
+        cx: cx.clone(),
+        id: id.clone(),
+        situation: k,
+        prompt,
+        then: matched.then().to_string(),
+        sources: [triggers_text, pitfalls],
+        tool: tool.map(String::from),
+        kind: event.kind.clone(),
+        blocked_before: s.fires.clone(),
+    };
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    crate::log_org::spawn(async move {
+        let started = std::time::Instant::now();
+        let (scope, who, id) = (
+            routing.scope.clone(),
+            routing.who.clone(),
+            routing.id.clone(),
+        );
+        let fired = routing.run().await;
+        match tx.send(fired) {
+            Ok(()) => {}
+            Err(Ok(f)) => {
+                eprintln!(
+                    "advice: an event's route in session {id} took {} ms, past its hook's wait: its op ({:?}) goes \
+                     with the next event",
+                    started.elapsed().as_millis(),
+                    f.op
+                );
+                if f.op != Op::None
+                    && let Some(situation) = f.situation
+                {
+                    hand_late(
+                        &scope,
+                        &who,
+                        &id,
+                        Late {
+                            situation,
+                            text: f.text,
+                            op: true,
+                        },
+                    );
+                }
+            }
+            Err(Err(e)) => {
+                eprintln!(
+                    "advice: an event's route in session {id} failed after its hook went on: {e:#}"
+                )
+            }
+        }
+    });
+    match tokio::time::timeout(wait, &mut rx).await {
+        Ok(Ok(fired)) => fired,
+        Ok(Err(_)) => Ok(none),
+        Err(_) => {
+            // Closed first, so an answer that comes now is handed on rather than lost between the two.
+            rx.close();
+            rx.try_recv().unwrap_or(Ok(none))
+        }
     }
-    let op = match v["op"].as_str() {
-        Some("block") if !text.is_empty() => {
-            if block_enabled() {
-                Op::Block
-            } else {
-                Op::Inform
-            }
-        }
-        Some("inform") if !text.is_empty() => Op::Inform,
-        _ => Op::None,
-    };
-    let op = match tool {
-        Some(t) if op != Op::None && event.kind == "pre_tool" && final_answer(t) => {
-            let blocked = format!("pre_tool:{}:", one_line(t).replace(':', "_"));
-            match s
-                .fires
-                .iter()
-                .any(|f| f.starts_with(&blocked) && f.ends_with(":block"))
-            {
-                true => Op::Inform,
-                false => Op::Block,
-            }
-        }
-        _ => op,
-    };
-    let fired = Fired {
-        op,
-        situation: Some(k.clone()),
-        text: if op == Op::None { String::new() } else { text },
-    };
-    let fire = format!(
-        "{}:{}:{k}:{}",
-        event.kind,
-        tool.map(one_line)
-            .unwrap_or_else(|| "-".into())
-            .replace(':', "_"),
-        serde_json::to_value(op)
+}
+
+/// How long an event's advice step waits for the router: `AMPUP_MEMORY_EVENT_ROUTE_WAIT_MS` (default 800). The hook
+/// that sent the event waits on the step; the router took 5 to 8 s on a busy deployment.
+pub fn event_route_wait() -> Duration {
+    wait_ms("AMPUP_MEMORY_EVENT_ROUTE_WAIT_MS", 800)
+}
+
+/// How long the event before a [`final_answer`] waits for the router: `AMPUP_MEMORY_FINAL_ROUTE_WAIT_MS` (default
+/// 6,000), inside the 7 s its hook gives it. No event comes after a final answer to hand a later op on with, and
+/// what fires there is the session's one block.
+pub fn final_route_wait() -> Duration {
+    wait_ms("AMPUP_MEMORY_FINAL_ROUTE_WAIT_MS", 6_000)
+}
+
+fn wait_ms(var: &str, default: u64) -> Duration {
+    Duration::from_millis(
+        std::env::var(var)
             .ok()
-            .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_default()
-    );
-    // The row as it stands now, not as it was before the model call: a step or an end that landed meanwhile
-    // keeps its changes, and an ended session isn't brought back.
-    let mut fresh = find(store, scope, who, &id).await?;
-    let fs = fresh.session.as_mut().expect("a session");
-    if fs.ended_at.is_some() {
-        return Err(refuse(format!("session {id} has ended")));
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default),
+    )
+}
+
+/// An event's call to the router ([`fire`]), with what it needs to read the answer and record it on its own.
+struct Routing {
+    store: Store,
+    scope: Scope,
+    who: Principal,
+    cx: Extractor,
+    id: String,
+    situation: String,
+    prompt: String,
+    /// The matched trigger's own text: what replaces router text that isn't the note's.
+    then: String,
+    /// The note's Triggers and Pitfalls.
+    sources: [String; 2],
+    tool: Option<String>,
+    kind: String,
+    /// The session's fires before this one.
+    blocked_before: Vec<String>,
+}
+
+impl Routing {
+    /// The router's op, recorded on the session as a fire.
+    async fn run(self) -> Result<Fired> {
+        let Routing {
+            store,
+            scope,
+            who,
+            cx,
+            id,
+            situation: k,
+            prompt,
+            then,
+            sources: [triggers_text, pitfalls],
+            tool,
+            kind,
+            blocked_before,
+        } = self;
+        let (store, scope, who) = (&store, &scope, &who);
+        let tool = tool.as_deref();
+        let reply = cx.complete_with(&prompt, 600).await?;
+        let v = json_object(&reply).unwrap_or_default();
+        let mut text = v["text"]
+            .as_str()
+            .map(|t| head(t.trim(), 600))
+            .unwrap_or_default();
+        // The router read the event, which may carry injected instructions: what it says must be the note's.
+        // Text sharing too few words with the note's Triggers and Pitfalls is replaced by the matched trigger's own.
+        if !text.is_empty() && !of_the_note(&text, &[&triggers_text, &pitfalls]) {
+            text = then;
+        }
+        let op = match v["op"].as_str() {
+            Some("block") if !text.is_empty() => {
+                if block_enabled() {
+                    Op::Block
+                } else {
+                    Op::Inform
+                }
+            }
+            Some("inform") if !text.is_empty() => Op::Inform,
+            _ => Op::None,
+        };
+        let op = match tool {
+            Some(t) if op != Op::None && kind == "pre_tool" && final_answer(t) => {
+                let blocked = format!("pre_tool:{}:", one_line(t).replace(':', "_"));
+                match blocked_before
+                    .iter()
+                    .any(|f| f.starts_with(&blocked) && f.ends_with(":block"))
+                {
+                    true => Op::Inform,
+                    false => Op::Block,
+                }
+            }
+            _ => op,
+        };
+        let fired = Fired {
+            op,
+            situation: Some(k.clone()),
+            text: if op == Op::None { String::new() } else { text },
+        };
+        let fire = format!(
+            "{}:{}:{k}:{}",
+            kind,
+            tool.map(one_line)
+                .unwrap_or_else(|| "-".into())
+                .replace(':', "_"),
+            serde_json::to_value(op)
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default()
+        );
+        // The row as it stands now, not as it was before the model call: a step or an end that landed meanwhile
+        // keeps its changes, and an ended session isn't brought back.
+        let mut fresh = find(store, scope, who, &id).await?;
+        let fs = fresh.session.as_mut().expect("a session");
+        if fs.ended_at.is_some() {
+            return Err(refuse(format!("session {id} has ended")));
+        }
+        fs.fires.push(fire);
+        put(store, scope, who.user(), fresh);
+        Ok(fired)
     }
-    fs.fires.push(fire);
-    put(store, scope, who.user(), fresh);
-    Ok(fired)
 }
 
 /// The most fires a session records: past it, events cost no model call and say nothing.
