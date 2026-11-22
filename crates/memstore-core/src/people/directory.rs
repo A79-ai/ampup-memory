@@ -2924,10 +2924,11 @@ impl Directory {
         self.setting(scope, |s| s.advice_automated, true)
     }
 
-    /// Whether `scope` runs evals (`Settings::advice_eval`): its team's setting, else its org's; off where neither
-    /// sets it, and in a scope the directory doesn't hold.
+    /// Whether `scope` runs evals (`Settings::advice_eval`): its team's setting, else its org's, else the server's
+    /// `AMPUP_MEMORY_ADVICE_EVAL` (off unless set, [`evals_from_env`]), which a scope the directory doesn't hold (a
+    /// `serve --local` store's own) also gets.
     pub fn runs_evals(&self, scope: &crate::Scope) -> bool {
-        self.setting(scope, |s| s.advice_eval, false)
+        self.setting(scope, |s| s.advice_eval, evals_from_env())
     }
 
     /// Whether `scope` folds each person's notes into a profile and hands it at a session's start
@@ -5111,6 +5112,17 @@ pub fn parse_members(text: &str) -> Result<Vec<SyncMember>> {
         out.push(SyncMember { user, role, teams });
     }
     Ok(out)
+}
+
+/// Whether the server's `AMPUP_MEMORY_ADVICE_EVAL` (`1`, `true`, `on` or `yes`) runs evals where no team or org setting
+/// says (`Settings::advice_eval`): its operator grades the `train` sessions, so one graded run teaches a note.
+pub fn evals_from_env() -> bool {
+    std::env::var("AMPUP_MEMORY_ADVICE_EVAL").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
 }
 
 /// Whether the server's `AMPUP_MEMORY_PROFILE` (`1`, `true`, `on` or `yes`) turns profiles on where no team or org

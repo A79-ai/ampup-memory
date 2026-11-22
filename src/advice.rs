@@ -3617,6 +3617,16 @@ fn redundant_items(
 /// told the budget ([`BUDGET_RULE`]), and a note past it keeps its highest-value items ([`curb`]).
 const NOTE_BUDGET: usize = 1_500;
 
+/// The characters of a note an agent is served: `AMPUP_MEMORY_ADVICE_BUDGET`, else [`NOTE_BUDGET`]. A task whose
+/// right and wrong runs part on several checks (telling one cause from its look-alikes) needs room for each.
+fn note_budget() -> usize {
+    std::env::var("AMPUP_MEMORY_ADVICE_BUDGET")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|n: &usize| *n >= 500)
+        .unwrap_or(NOTE_BUDGET)
+}
+
 /// What the writer and the editor are told of [`NOTE_BUDGET`]; `{budget}` is filled in.
 const BUDGET_RULE: &str = "Keep the note short: an agent is served all of it but Freshness and Evidence, at most \
 {budget} characters, and items past that are dropped, the least valuable first. Write When in one or two sentences, \
@@ -3624,7 +3634,7 @@ and keep the items that change most what an agent does: a failure people hit, a 
 ";
 
 fn budget_rule() -> String {
-    BUDGET_RULE.replace("{budget}", &NOTE_BUDGET.to_string())
+    BUDGET_RULE.replace("{budget}", &note_budget().to_string())
 }
 
 /// Sessions the judge must have found an item redundant in (the agent did what it says, and would have without the
@@ -3737,7 +3747,8 @@ fn curb(
         }
     }
     let mut text = without(&drop);
-    while to_budget && size(&text) > NOTE_BUDGET {
+    let budget = note_budget();
+    while to_budget && size(&text) > budget {
         let last_step = steps_left(&drop) <= 1;
         let Some(i) = items
             .iter()
