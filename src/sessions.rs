@@ -1687,8 +1687,14 @@ async fn keep_conversation(
 /// holds it already but for its time ([`Store::held_but_time`]): the same session's record sent again (its end
 /// after a reopen, the judge recovering what an end kept, a keep after a reopen) is the same episode with a new
 /// time, and written again it changes nothing but makes the next read of the scope wait for a full build.
-async fn commit_unless_held(store: &Store, scope: &Scope, actor: &str, ep: &Episode) -> Result<()> {
+pub(crate) async fn commit_unless_held(
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    ep: &Episode,
+) -> Result<()> {
     let one = std::slice::from_ref(ep);
+    let _one = one_write(scope, &ep.episode_id).await;
     if store
         .held_but_time(scope, one)
         .await?
@@ -1702,6 +1708,47 @@ async fn commit_unless_held(store: &Store, scope: &Scope, actor: &str, ep: &Epis
     }
     store.commit_record(scope, actor, one).await?;
     Ok(())
+}
+
+/// One write of episode `id` in `scope` at a time, in this process, held until the write is done: the same record
+/// sent twice at once (a hook's copies, a retry racing the request it retries) is checked against main
+/// ([`Store::held_but_time`]) only once the first copy is written, and is held then. Checked at once, both would be
+/// written, the second after the next state holds the first, and the read after it would build the state in full.
+pub(crate) async fn one_write(scope: &Scope, id: &str) -> OneWrite {
+    let key = format!("{scope}\u{0}{id}");
+    let turn = WRITING
+        .lock()
+        .unwrap()
+        .entry(key.clone())
+        .or_default()
+        .clone();
+    OneWrite {
+        key,
+        _turn: turn.lock_owned().await,
+    }
+}
+
+static WRITING: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// A turn at writing one episode ([`one_write`]): the last one out takes its key away.
+pub(crate) struct OneWrite {
+    key: String,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for OneWrite {
+    fn drop(&mut self) {
+        let mut writing = WRITING.lock().unwrap();
+        // The map's and this turn's: no one else waits.
+        if writing
+            .get(&self.key)
+            .is_some_and(|t| std::sync::Arc::strong_count(t) <= 2)
+        {
+            writing.remove(&self.key);
+        }
+    }
 }
 
 /// The document each keep of session `id`'s conversation so far is a version of ([`keep_conversation`]).

@@ -999,6 +999,87 @@ pub struct Added {
     rewritten: HashSet<String>,
 }
 
+/// Main's state a write is checked against ([`Store::held_state`]), with what was added since it was built and the
+/// tables that holds, when it is the last state rather than one built for the tables now.
+struct HeldState {
+    stamp: VisStamp,
+    vis: Arc<Vis>,
+    added: Option<(VisStamp, Added)>,
+}
+
+/// Why [`Vis::only_added`] refuses when all that may take memory away since the state is an episode written again:
+/// no side table, rewrite or merge.
+const WRITTEN_AGAIN: &str = "an episode written again";
+
+/// How long a store remembers an episode it committed to main ([`SentHere`]).
+const SENT_HERE_FOR: Duration = Duration::from_secs(600);
+
+/// How many episodes a store remembers committing to main at most ([`SentHere`]).
+const SENT_HERE_MAX: usize = 4096;
+
+/// The most episodes a commit may hold for [`SentHere`] to keep them: a note, a record and its echo.
+const SENT_HERE_COMMIT: usize = 16;
+
+/// The episodes this store committed to main lately, versions of a document aside, each with what its row said and
+/// when: for a copy sent again while main's state can't be used ([`Store::sent_again`]). A removal made here clears
+/// its scope; one made anywhere shows in the tables, which the check reads.
+#[derive(Default)]
+struct SentHere {
+    rows: HashMap<(String, String), (RowSays, Instant)>,
+}
+
+impl SentHere {
+    /// Keeps what a commit of `episodes` to `ns`'s main wrote, versions of a document aside. When full, the stale go
+    /// first, then the oldest quarter, so a full map is swept once in a while, not at every commit.
+    fn insert(&mut self, ns: &str, episodes: &[Episode]) {
+        if self.rows.len() + episodes.len() > SENT_HERE_MAX {
+            self.rows.retain(|_, (_, at)| at.elapsed() < SENT_HERE_FOR);
+        }
+        if self.rows.len() + episodes.len() > SENT_HERE_MAX {
+            let mut ages: Vec<(Instant, (String, String))> = self
+                .rows
+                .iter()
+                .map(|(k, (_, at))| (*at, k.clone()))
+                .collect();
+            ages.sort_unstable_by_key(|(at, _)| *at);
+            for (_, k) in ages.into_iter().take(SENT_HERE_MAX / 4 + episodes.len()) {
+                self.rows.remove(&k);
+            }
+        }
+        let now = Instant::now();
+        for e in episodes.iter().filter(|e| e.document.is_none()) {
+            self.rows.insert(
+                (ns.to_string(), e.episode_id.clone()),
+                (RowSays::of(e), now),
+            );
+        }
+    }
+
+    /// Whether this store committed one of `episodes` to `ns`'s main within [`SENT_HERE_FOR`].
+    fn holds_any(&self, ns: &str, episodes: &[Episode]) -> bool {
+        episodes.iter().any(|e| {
+            self.rows
+                .get(&(ns.to_string(), e.episode_id.clone()))
+                .is_some_and(|(_, at)| at.elapsed() < SENT_HERE_FOR)
+        })
+    }
+
+    fn clear(&mut self, ns: &str) {
+        self.rows.retain(|(of, _), _| of != ns);
+    }
+}
+
+/// What [`Store::held_state`] found to check a write against.
+enum Held {
+    /// No state, and nothing else: none is held.
+    None,
+    /// A state of main.
+    State(Box<HeldState>),
+    /// No usable state, but these episodes this store wrote a moment ago just as they are sent again
+    /// ([`Store::sent_again`]): held.
+    Sent(HashSet<String>),
+}
+
 /// What main holds already of a write ([`Store::held_as_is`]).
 #[derive(Default)]
 pub struct HeldAsIs {
@@ -1486,13 +1567,13 @@ impl Vis {
             };
             let ids: Vec<String> = again.iter().map(|(b, i)| id_of(b, *i)).collect();
             if ids.iter().any(|e| !self.acls.contains_key(e)) {
-                return Err("an episode written again");
+                return Err(WRITTEN_AGAIN);
             }
             let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
             let held = newest_rows(&built_from[1], &self.committed, &wanted);
             for ((b, i), e) in again.iter().zip(&ids) {
                 if held.get(e).and_then(Option::as_ref) != Some(&RowSays::at(b, *i)) {
-                    return Err("an episode written again");
+                    return Err(WRITTEN_AGAIN);
                 }
             }
             rewritten.extend(ids);
@@ -3548,6 +3629,8 @@ pub struct Store {
     /// Per scope: when memory was last remembered or ingested into it through this store
     /// ([`Store::content_written`]): reads after it wait for a state that holds it.
     written: Arc<Mutex<HashMap<String, Instant>>>,
+    /// The episodes this store committed to main lately ([`SentHere`]).
+    sent_here: Arc<Mutex<SentHere>>,
     /// Per side table (`<ns>.<name>`: schemas, closures): when it was last found missing (a scope
     /// created before the table existed, not yet evolved by `ensure_scope`), so reads don't ask
     /// the catalog every time.
@@ -3651,6 +3734,7 @@ impl Store {
             vis_builds: Arc::default(),
             vis_refresh: Arc::default(),
             written: Arc::default(),
+            sent_here: Arc::default(),
             no_side_table: Arc::default(),
             clock_offset_us: 0,
             index_base: search::default_index_base(),
@@ -3740,6 +3824,7 @@ impl Store {
         self.vis_builds = other.vis_builds.clone();
         self.vis_refresh = other.vis_refresh.clone();
         self.written = other.written.clone();
+        self.sent_here = other.sent_here.clone();
         self.no_side_table = other.no_side_table.clone();
         self
     }
@@ -4273,6 +4358,8 @@ impl Store {
         actor: &str,
         closures: &[(&str, i64, &Episode)],
     ) -> Result<String> {
+        // What this store wrote lately may be taken away: none of it is held as written here ([`SentHere`]).
+        self.sent_here.lock().unwrap().clear(&scope.namespace());
         not_held(branch)?;
         let id = self.write_closures(scope, branch, closures).await?;
         let branch_name = branch.to_string();
@@ -5215,7 +5302,8 @@ impl Store {
             store.fence = None;
             tokio::spawn(async move { store.lead_commits().await });
         }
-        wait.await
+        let committed = wait
+            .await
             .map_err(|_| anyhow::anyhow!("the group-commit leader stopped"))?
             // The leader hands each commit its outcome as text (one failure can be several commits'); an owner's
             // refusal is typed again here, so a caller can tell it apart (`commit_extracted_on`).
@@ -5224,7 +5312,19 @@ impl Store {
                     true => governance::OwnerApprovalRequired.into(),
                     false => anyhow::anyhow!(e),
                 },
-            )
+            );
+        // A bulk commit (an ingest, a load) is not a copy anyone sends again: only a few episodes at a time are kept.
+        if committed.is_ok()
+            && branch == MAIN
+            && !episodes.is_empty()
+            && episodes.len() <= SENT_HERE_COMMIT
+        {
+            self.sent_here
+                .lock()
+                .unwrap()
+                .insert(&scope.namespace(), episodes);
+        }
+        committed
     }
 
     /// Says (at most once a minute a scope) who writes on main episodes its last state already holds: each such
@@ -5309,22 +5409,26 @@ impl Store {
     }
 
     /// Main's state as of the tables as they are now, for [`Store::held_but_time`], from the last one built
-    /// (`built_from`, `last`), which holds one of `episodes`: none when getting it would take a full build.
+    /// (`built_from`, `last`): none when getting it would take a full build, or when none of `episodes` can be on
+    /// main (the last state doesn't hold one and nothing was added since).
     /// - Nothing changed since: the last state.
     /// - Something since may take memory away ([`Vis::only_added`] refuses it): none. The next read builds the state
-    ///   in full whatever this write does, and the write goes ahead as sent.
+    ///   in full whatever this write does, and the write goes ahead as sent: waiting for that build here would make
+    ///   the writer wait seconds in a large scope.
     /// - Only additions since: the last state still says of each episode it holds what a build would (an episode
-    ///   it holds written again any other way is refused above), so it serves, but for a version of a document,
-    ///   where a newer version added since would be current. With one of those among `episodes`, the state is
-    ///   built for the tables now, the incremental build the next read would make, never a full one (unless a
-    ///   removal lands in between); none where the state is due its periodic full build.
+    ///   it holds written again any other way is refused above), so it serves, with what was added since
+    ///   ([`Added`]): an episode a write since added (the same record sent twice, its first copy committed after
+    ///   the state was built) is held when that write's row says the same. But for a version of a document the
+    ///   state holds, where a newer version added since would be current: with one of those among `episodes`, the
+    ///   state is built for the tables now, the incremental build the next read would make, never a full one
+    ///   (unless a removal lands in between); none where the state is due its periodic full build.
     async fn held_state(
         &self,
         scope: &Scope,
         episodes: &[Episode],
         built_from: VisStamp,
         last: Arc<Vis>,
-    ) -> Result<Option<(VisStamp, Arc<Vis>)>> {
+    ) -> Result<Held> {
         let ns = scope.namespace();
         let (_, (ledger, rows, quotes, schemas, closures, retractions, retention, decisions), _) =
             self.vis_tables(&ns).await?;
@@ -5338,26 +5442,60 @@ impl Store {
             retention,
             decisions,
         ];
+        let known = episodes
+            .iter()
+            .any(|e| last.acls.contains_key(&e.episode_id));
         if built_from.iter().zip(&now).all(|(a, b)| Arc::ptr_eq(a, b)) {
-            return Ok(Some((built_from, last)));
+            return Ok(match known {
+                true => Held::State(Box::new(HeldState {
+                    stamp: built_from,
+                    vis: last,
+                    added: None,
+                })),
+                false => Held::None,
+            });
         }
-        let only_added = {
-            let (last, ns, built_from) = (last.clone(), ns.clone(), built_from.clone());
-            tokio::task::spawn_blocking(move || last.only_added(&ns, &built_from, &now).is_ok())
-                .await?
+        let added = {
+            let (last, ns, built_from, now) =
+                (last.clone(), ns.clone(), built_from.clone(), now.clone());
+            tokio::task::spawn_blocking(move || last.only_added(&ns, &built_from, &now)).await?
         };
-        if !only_added {
-            return Ok(None);
+        let added = match added {
+            Ok(added) => added,
+            // Only episodes written again since: a copy this store wrote a moment ago, just as it is sent again, is
+            // held without the state. Written, it would land after the full build that is due read the tables, and
+            // the read after it would build in full again.
+            Err(WRITTEN_AGAIN) => {
+                let sent = self
+                    .sent_again(&ns, episodes, &built_from, &last, &now)
+                    .await?;
+                return Ok(match sent.is_empty() {
+                    true => Held::None,
+                    false => Held::Sent(sent),
+                });
+            }
+            Err(_) => return Ok(Held::None),
+        };
+        if !known
+            && !episodes
+                .iter()
+                .any(|e| added.episodes.contains_key(&e.episode_id))
+        {
+            return Ok(Held::None);
         }
         let documents = episodes
             .iter()
             .any(|e| e.document.is_some() && last.acls.contains_key(&e.episode_id));
         if !documents {
-            return Ok(Some((built_from, last)));
+            return Ok(Held::State(Box::new(HeldState {
+                stamp: built_from,
+                vis: last,
+                added: Some((now, added)),
+            })));
         }
         // A state due its periodic full build would be built in full here: the next read builds it so anyway.
         if last.full_at.elapsed() >= VIS_FULL_EVERY {
-            return Ok(None);
+            return Ok(Held::None);
         }
         let current = self.visibility(scope, MAIN).await?;
         Ok(self
@@ -5366,7 +5504,111 @@ impl Store {
             .unwrap()
             .get(&(ns, MAIN.to_string()))
             .filter(|(_, v)| Arc::ptr_eq(v, &current))
-            .cloned())
+            .cloned()
+            .map_or(Held::None, |(stamp, vis)| {
+                Held::State(Box::new(HeldState {
+                    stamp,
+                    vis,
+                    added: None,
+                }))
+            }))
+    }
+
+    /// Of `episodes`, sent again while main's last state (`last`, built from `built_from`) can't be used because
+    /// episodes were written again since ([`WRITTEN_AGAIN`]: no side table, rewrite or merge), those this store
+    /// committed to main within [`SENT_HERE_FOR`] ([`SentHere`]) just as they are sent, but for the time, and still so:
+    /// - not a version of a document (an older version sent again is current again), nor retracted in the state;
+    /// - the last state holds it with its newest row saying the same, or doesn't hold it and this store committed it
+    ///   after the state was built, so nothing the state reflects took it away;
+    /// - every row of it in the tables now (`now`), written anywhere, committed or not, says the same: a forget or
+    ///   an ACL change made since, here or on another server, is a row that differs;
+    /// - no side row (a retraction, closure, retention, schema or decision) whose commit landed since.
+    async fn sent_again(
+        &self,
+        ns: &str,
+        episodes: &[Episode],
+        built_from: &VisStamp,
+        last: &Arc<Vis>,
+        now: &VisStamp,
+    ) -> Result<HashSet<String>> {
+        let candidates: HashMap<String, RowSays> = {
+            let sent = self.sent_here.lock().unwrap();
+            episodes
+                .iter()
+                .filter(|e| e.document.is_none())
+                .filter_map(|e| {
+                    let (row, at) = sent.rows.get(&(ns.to_string(), e.episode_id.clone()))?;
+                    let fresh = at.elapsed() < SENT_HERE_FOR;
+                    let same = row.but_time() == RowSays::of(e).but_time();
+                    let after = last.acls.contains_key(&e.episode_id) || *at > last.built_at;
+                    let retracted = last.retracted.contains(&e.episode_id);
+                    (fresh && same && after && !retracted)
+                        .then(|| (e.episode_id.clone(), RowSays::of(e)))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let (built_from, last, now) = (built_from.clone(), last.clone(), now.clone());
+        Ok(tokio::task::spawn_blocking(move || {
+            // A side row written before its commit takes effect with it ([`Vis::only_added`] looks for one only once
+            // no episode was written again): one whose commit landed since, in any scope, may take memory away.
+            let Some(ledger) = added_batches(&built_from[0], &now[0]) else {
+                return HashSet::new();
+            };
+            let commits: HashSet<&str> = ledger
+                .iter()
+                .flat_map(|b| {
+                    let c = b
+                        .column_by_name("commit_id")
+                        .expect("commit_id")
+                        .as_string::<i32>();
+                    (0..b.num_rows()).map(move |i| c.value(i))
+                })
+                .collect();
+            let side_landed = now[2..].iter().flat_map(|t| t.iter()).any(|b| {
+                b.column_by_name("commit_id").is_some_and(|c| {
+                    let c = c.as_string::<i32>();
+                    (0..c.len()).any(|i| commits.contains(c.value(i)))
+                })
+            });
+            if side_landed {
+                return HashSet::new();
+            }
+            let known: HashSet<&str> = candidates
+                .keys()
+                .map(String::as_str)
+                .filter(|id| last.acls.contains_key(*id))
+                .collect();
+            let held = newest_rows(&built_from[1], &last.committed, &known);
+            let mut ok: HashSet<String> = candidates
+                .iter()
+                .filter(|(id, row)| {
+                    !known.contains(id.as_str())
+                        || held
+                            .get(*id)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|h| h.but_time() == row.but_time())
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for b in now[1].iter() {
+                let ids = b
+                    .column_by_name("episode_id")
+                    .expect("episode_id")
+                    .as_string::<i32>();
+                for i in 0..b.num_rows() {
+                    let id = ids.value(i);
+                    if ok.contains(id) && RowSays::at(b, i).but_time() != candidates[id].but_time()
+                    {
+                        ok.remove(id);
+                    }
+                }
+            }
+            ok
+        })
+        .await?)
     }
 
     /// [`Store::held_as_is`], or, `any_time`, [`Store::held_but_time`].
@@ -5382,29 +5624,49 @@ impl Store {
         let Some((stamp, vis)) = self.vis.lock().unwrap().get(&key).cloned() else {
             return Ok(HeldAsIs::default());
         };
-        if vis.fresh_until.is_some_and(|t| now_micros() >= t)
-            || !episodes
-                .iter()
-                .any(|e| vis.acls.contains_key(&e.episode_id))
-        {
-            return Ok(HeldAsIs::default());
-        }
-        let (stamp, vis) = match any_time {
+        let known = episodes
+            .iter()
+            .any(|e| vis.acls.contains_key(&e.episode_id));
+        let since = |w: &Mutex<HashMap<String, Instant>>| {
+            w.lock()
+                .unwrap()
+                .get(&ns)
+                .is_some_and(|w| *w >= vis.built_at)
+        };
+        let written_since = since(&self.written);
+        let aged = vis.fresh_until.is_some_and(|t| now_micros() >= t);
+        let HeldState { stamp, vis, added } = match any_time {
             false => {
-                let written_since = self
-                    .written
-                    .lock()
-                    .unwrap()
-                    .get(&ns)
-                    .is_some_and(|w| *w >= vis.built_at);
-                if vis.built_at.elapsed() >= VIS_LAG_LIMIT || written_since {
+                if aged || !known || vis.built_at.elapsed() >= VIS_LAG_LIMIT || written_since {
                     return Ok(HeldAsIs::default());
                 }
-                (stamp, vis)
+                HeldState {
+                    stamp,
+                    vis,
+                    added: None,
+                }
+            }
+            // An aged state is rebuilt by the next read, and none of `episodes` in the last state, none of which this
+            // store wrote lately ([`SentHere`]), holds none: either way none is held, with no table read, as for any
+            // brand-new note.
+            true if aged
+                || (!known && !self.sent_here.lock().unwrap().holds_any(&ns, episodes)) =>
+            {
+                return Ok(HeldAsIs::default());
             }
             true => match self.held_state(scope, episodes, stamp, vis).await? {
-                Some(current) => current,
-                None => return Ok(HeldAsIs::default()),
+                Held::State(current) => *current,
+                Held::None => return Ok(HeldAsIs::default()),
+                Held::Sent(same) => {
+                    eprintln!(
+                        "held check on {ns} main: {} sent again while a full build is due, held as written here",
+                        same.len()
+                    );
+                    return Ok(HeldAsIs {
+                        same,
+                        current: HashMap::new(),
+                    });
+                }
             },
         };
         let (episodes, sources) = (episodes.to_vec(), sources.clone());
@@ -5414,7 +5676,22 @@ impl Store {
                 .map(|e| e.episode_id.as_str())
                 .filter(|e| vis.acls.contains_key(*e))
                 .collect();
-            let newest = newest_rows(&stamp[1], &vis.committed, &ids);
+            let mut newest = newest_rows(&stamp[1], &vis.committed, &ids);
+            // An episode a write since the state added, not a version of a document: its newest row among what main
+            // holds now, that write's included.
+            if let Some((now, added)) = &added {
+                let since: HashSet<&str> = episodes
+                    .iter()
+                    .filter(|e| e.document.is_none() && !vis.acls.contains_key(&e.episode_id))
+                    .map(|e| e.episode_id.as_str())
+                    .filter(|e| added.episodes.contains_key(*e))
+                    .collect();
+                if !since.is_empty() {
+                    let committed: HashSet<String> =
+                        vis.committed.union(&added.commits).cloned().collect();
+                    newest.extend(newest_rows(&now[1], &committed, &since));
+                }
+            }
             let same: HashSet<String> = episodes
                 .iter()
                 .filter(|e| {
@@ -9255,6 +9532,20 @@ impl Store {
         acl: &[String],
     ) -> Result<usize> {
         let _losing = Losing::of(scope.namespace());
+        // What this store wrote lately and this change may take away is no longer held as written here
+        // ([`SentHere`]): the episodes it names, or, naming a source, all of the scope's.
+        {
+            let ns = scope.namespace();
+            let mut sent = self.sent_here.lock().unwrap();
+            for t in targets {
+                match t {
+                    AclTarget::Episode(id) => {
+                        sent.rows.remove(&(ns.clone(), id.clone()));
+                    }
+                    _ => sent.clear(&ns),
+                }
+            }
+        }
         anyhow::ensure!(!acl.is_empty(), "an episode needs at least one ACL entry");
         let ns = scope.namespace();
         let want: BTreeSet<String> = acl.iter().map(|a| auth::norm_entry(a)).collect();
@@ -9441,6 +9732,8 @@ impl Store {
         // A delete or a release takes memory away; a newer version replacing its record (a re-sent document)
         // doesn't count, as a build of the state doesn't count it ([`Vis::lost_since`]).
         let _losing = (!matches!(mark, Mark::Supersede)).then(|| Losing::of(scope.namespace()));
+        // What this store wrote lately may be taken away: none of it is held as written here ([`SentHere`]).
+        self.sent_here.lock().unwrap().clear(&scope.namespace());
         // Only a delete holds back the exact id or source it names; the others write the episodes they took.
         let superseded = mark != Mark::Delete;
         let mut ids: Vec<String> = self
@@ -9775,6 +10068,8 @@ impl Store {
         policy: &retention::Retention,
     ) -> Result<String> {
         let _losing = Losing::of(scope.namespace());
+        // What this store wrote lately may be taken away: none of it is held as written here ([`SentHere`]).
+        self.sent_here.lock().unwrap().clear(&scope.namespace());
         policy.check()?;
         self.ensure_scope(scope).await?;
         let ns = scope.namespace();

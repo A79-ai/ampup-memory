@@ -1419,8 +1419,11 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             if let Err(e) = kept {
                 warn(format!("the session's transcript wasn't kept: {e:#}"));
             }
-            // The rest of its markers: they outlive a compaction, not the harness session.
-            for kind in ["recalled", "remembered", "rated", "ratehint"] {
+            // The rest of its markers: they outlive a compaction, not the harness session. Not how far its note was
+            // remembered: an end that fires again with nothing said since (a run resumed and closed, a harness that
+            // ends a session more than once) would send the same note again, which the memory holds already
+            // (`prune_markers` takes it away with the rest a week on).
+            for kind in ["recalled", "rated", "ratehint"] {
                 if let Some(m) = marker(kind, session_of(&input)) {
                     let _ = std::fs::remove_file(m);
                 }

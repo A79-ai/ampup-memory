@@ -4839,7 +4839,13 @@ async fn learn_space(
         Episode::sourced(&space.source, &serde_json::to_vec_pretty(&map)?, &entries)
             .version_of(&space.map()),
     );
-    store.commit(scope, "advice:learn", &docs, &[]).await?;
+    // A version the pass wrote as it was (an index or map nothing changed) is the document's newest version again with
+    // a new time: written, it would change only that time, and the next read would build the scope's state in full.
+    let held = store.held_but_time(scope, &docs).await?;
+    docs.retain(|d| !held.contains(&d.episode_id));
+    if !docs.is_empty() {
+        store.commit(scope, "advice:learn", &docs, &[]).await?;
+    }
     Ok(done)
 }
 

@@ -16505,6 +16505,12 @@ async fn commit_note(
     // is the same episode with a new time: where main holds it already but for that time, it isn't written again,
     // nor its facts or its record. Written, it would change only the time, and the next read would wait for a full
     // build of the scope's state. A time the caller gave is theirs to change, and a session's branch is written.
+    // Copies sent at once are checked one after the other, each once the one before is written
+    // (`crate::sessions::one_write`).
+    let _one = match branch.is_none() && at.is_none() {
+        true => Some(crate::sessions::one_write(scope, &id).await),
+        false => None,
+    };
     if branch.is_none() && at.is_none() {
         let held = store.held_but_time(scope, &eps).await?;
         if held.contains(&id) {
