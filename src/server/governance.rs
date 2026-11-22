@@ -48,14 +48,13 @@ pub(super) async fn handle(
         "entity_owners" => serde_json::to_value(store.entity_owners_held(&scope).await?),
         "list_proposals" => {
             let limit = req["limit"].as_u64().unwrap_or(200).clamp(1, 500) as usize;
-            let entity = req["entity"].as_str().filter(|e| !e.is_empty());
-            let all = proposals_kept(store, &scope, &reader).await?;
-            let listed: Vec<&crate::governance::ProposalSummary> = all
-                .iter()
-                .filter(|p| entity.is_none_or(|e| p.entities.iter().any(|x| x == e)))
-                .take(limit)
-                .collect();
-            serde_json::to_value(json!({"proposals": listed}))
+            let listed = store.list_proposals(
+                &scope,
+                &reader,
+                req["entity"].as_str().filter(|e| !e.is_empty()),
+                limit,
+            );
+            serde_json::to_value(json!({"proposals": store.held(listed).await?}))
         }
         "entity_graph" => {
             // At most `limit` entities (default 300, the most a page draws), keeping `entity` among them.
@@ -108,51 +107,8 @@ pub(super) async fn handle(
     ) {
         let ns = format!("{}\n", scope.namespace());
         GRAPHS.lock().unwrap().retain(|k, _| !k.starts_with(&ns));
-        // And on the next read of the review lists, for whoever changed it first of all.
-        crate::kept_answers::changed(&scope.namespace());
     }
     Ok(json!({"org": org, "scope": scope.to_string(), "result": result}))
-}
-
-/// Each reader's proposals, by memory state.
-static PROPOSALS: std::sync::LazyLock<
-    crate::kept_answers::Kept<Vec<crate::governance::ProposalSummary>>,
-> = std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
-
-/// Every proposal `reader` may see, newest activity first ([`Store::list_proposals`]), kept by memory state: each
-/// list reads the governance tables and builds the visibility of every proposal's branch. Kept by main's state and
-/// every other branch's heads, and only main may have moved on for a kept list to answer while the next is made: a
-/// branch's change (a draft changed, evidence forgotten there) is listed on the read that follows it.
-async fn proposals_kept(
-    store: &Store,
-    scope: &Scope,
-    reader: &Principal,
-) -> Result<std::sync::Arc<Vec<crate::governance::ProposalSummary>>> {
-    let vis = store.lagging_visibility(scope, crate::MAIN).await?;
-    let mut at = crate::kept_answers::At::of(&vis);
-    at.pinned = store
-        .branch_heads_held(scope)
-        .await?
-        .into_iter()
-        .filter(|(b, _)| b != crate::MAIN)
-        .map(|(b, heads)| format!("{b} {}", heads.join(",")))
-        .collect();
-    PROPOSALS
-        .get(
-            &scope.namespace(),
-            &crate::kept_answers::reader_key(reader),
-            at,
-            true,
-            || {
-                let (store, scope, reader) = (store.clone(), scope.clone(), reader.clone());
-                async move {
-                    store
-                        .held(store.list_proposals(&scope, &reader, None, usize::MAX))
-                        .await
-                }
-            },
-        )
-        .await
 }
 
 /// The entity graph of `scope` as `reader` sees it ([`Store::entity_graph`]), each node named where its id says

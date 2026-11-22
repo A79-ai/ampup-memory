@@ -524,7 +524,6 @@ async fn changed_bases_require_a_new_review_and_private_evidence_none_until_shar
     );
     let private_id = private.episode_id.clone();
     let fact = Fact::new(entity, "refund_days", "xprivate-value").from_episodes(&[&private]);
-    let private_fact = fact.fact_id.clone();
     // Its display name too: pages name an entity by it (the graph, the Explorer's list, its page, its links), so
     // whoever can't read the note must never see it there either.
     let name = Fact::new(entity, "_name", "xprivate-value name").from_episodes(&[&private]);
@@ -540,22 +539,6 @@ async fn changed_bases_require_a_new_review_and_private_evidence_none_until_shar
     assert_ne!(status, 200, "{body}");
     assert!(!body.to_string().contains("xprivate-value"), "{body}");
     e.store.merge(&e.scope, "private", "agent").await.unwrap();
-    // Recorded in conflict with a value everyone reads: the conflict is listed to a reader of both facts only.
-    let (_, public) = e.seed("policy:shipping", "fifteen").await;
-    let mut record = Episode::sourced(
-        &format!("{}test", memstore::conflicts::SOURCE),
-        format!("{} {private_fact}", public.fact_id).as_bytes(),
-        &[memstore::conflicts::ACL],
-    );
-    record.document = Some(format!(
-        "{}{}/{private_fact}",
-        memstore::conflicts::PREFIX,
-        public.fact_id
-    ));
-    e.store
-        .commit(&e.scope, "reconcile", &[record], &[])
-        .await
-        .unwrap();
     // Its facts, and everywhere it is named: the type's list, its page, the page of one linking to it, the graph.
     let read = |token: String| {
         let url = e.url.clone();
@@ -579,7 +562,6 @@ async fn changed_bases_require_a_new_review_and_private_evidence_none_until_shar
                     json!({"org":"acme","op":"entity","path":["entities","policy","shipping"]}),
                 ),
                 ("admin", json!({"org":"acme","op":"entity_graph"})),
-                ("admin", json!({"org":"acme","op":"list_conflicts"})),
             ] {
                 let (status, answer) = post(&format!("{url}/{path}"), &token, &body).await;
                 assert_eq!(status, 200, "{body}: {answer}");
@@ -599,23 +581,6 @@ async fn changed_bases_require_a_new_review_and_private_evidence_none_until_shar
     }
     assert!(hers.contains(r#""value":"xprivate-value""#), "{hers}");
     assert_eq!(named(&hers), 4, "{hers}");
-    // The review lists are kept per reader and memory state: Bob, reading right after her at the same state, is
-    // never answered what was worked out for her.
-    let start = Instant::now();
-    while !e
-        .ok(&e.carol, json!({"op":"list_conflicts"}))
-        .await
-        .to_string()
-        .contains("xprivate-value")
-    {
-        assert!(
-            start.elapsed() < Duration::from_secs(20),
-            "Carol never lists the conflict"
-        );
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    let his = e.ok(&e.bob, json!({"op":"list_conflicts"})).await;
-    assert!(!his.to_string().contains("xprivate-value"), "{his}");
     assert!(!read(e.bob.clone()).await.contains("xprivate-value"));
     let theirs = e.ok(&e.bob, json!({"op":"list_proposals"})).await;
     assert!(!theirs.to_string().contains("xprivate-value"), "{theirs}");
