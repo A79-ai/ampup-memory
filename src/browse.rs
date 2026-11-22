@@ -174,7 +174,7 @@ pub async fn run(
             Ok(json!({"schema": session.schema().as_deref(), "history": history}))
         }
         op => Err(bad(format!(
-            "unknown op {op:?}: ls, entity, episode, branches, schema, sources, facts, advice, advice_usage or lessons"
+            "unknown op {op:?}: ls, entity, episode, branches, schema, sources, facts, advice, advice_usage, lessons or home"
         ))),
     }
 }

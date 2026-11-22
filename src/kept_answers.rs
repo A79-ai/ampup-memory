@@ -20,13 +20,18 @@
 //! - A change this server makes to what these read (a conflict resolved, a proposal decided, a dream decision
 //!   undone or applied, an owner set) drops the scope's answers ([`changed`]): its maker's next read is worked out
 //!   on it. Another server's change reaches this one's readers as any write does, within [`STALE`].
+//! - An answer is worked out once at a time: a read that finds the reader's being worked out waits for it rather
+//!   than working it out again, if it is at the same state, or (a read that may lag) at one an answer kept from
+//!   would be served at, as above. The work runs on its own, so a request that
+//!   stops waiting (a page closed, a read answered without it) doesn't stop it: the next read finds it kept.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
+use tokio::sync::watch;
 
 /// How old a kept answer may be and still be answered while the memory moved on (it never is past a loss).
 pub const STALE: Duration = Duration::from_secs(600);
@@ -112,9 +117,18 @@ pub fn changed(ns: &str) {
         .or_default() += 1;
 }
 
+/// An answer being worked out, for the reads that want the same.
+struct Running<T> {
+    at: At,
+    generation: u64,
+    /// Its outcome once worked out (a failure, said).
+    done: watch::Receiver<Option<Result<Arc<T>, String>>>,
+}
+
 /// One kind of kept answer, by scope and reader.
 pub struct Kept<T> {
     entries: Mutex<HashMap<String, Entry<T>>>,
+    running: Mutex<HashMap<String, Running<T>>>,
     /// Answers kept at most; past it, those older than [`STALE`] go, then the oldest.
     max: usize,
 }
@@ -123,6 +137,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
     pub fn new(max: usize) -> Self {
         Kept {
             entries: Mutex::new(HashMap::new()),
+            running: Mutex::new(HashMap::new()),
             max,
         }
     }
@@ -172,9 +187,54 @@ impl<T: Send + Sync + 'static> Kept<T> {
                 }
             }
         }
-        let answer = Arc::new(work().await?);
-        self.keep(ns, key, at, generation, answer.clone());
-        Ok(answer)
+        let mut done = {
+            let mut running = self.running.lock().unwrap();
+            match running.get(&key) {
+                Some(r)
+                    if r.generation == generation
+                        && (r.at == at || lag && r.at.lost_nothing(&at)) =>
+                {
+                    r.done.clone()
+                }
+                _ => {
+                    let (tx, rx) = watch::channel(None);
+                    running.insert(
+                        key.clone(),
+                        Running {
+                            at: at.clone(),
+                            generation,
+                            done: rx.clone(),
+                        },
+                    );
+                    let (job, ns) = (work(), ns.to_string());
+                    tokio::spawn(async move {
+                        let got = job.await.map(Arc::new);
+                        if let Ok(answer) = &got {
+                            self.keep(&ns, key.clone(), at.clone(), generation, answer.clone());
+                        }
+                        let mut running = self.running.lock().unwrap();
+                        if running
+                            .get(&key)
+                            .is_some_and(|r| r.at == at && r.generation == generation)
+                        {
+                            running.remove(&key);
+                        }
+                        drop(running);
+                        let _ = tx.send(Some(got.map_err(|e| format!("{e:#}"))));
+                    });
+                    rx
+                }
+            }
+        };
+        let got = done
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| anyhow!("a kept answer's work stopped before it was worked out"))?;
+        match got.as_ref() {
+            Some(Ok(answer)) => Ok(answer.clone()),
+            Some(Err(e)) => Err(anyhow!("{e}")),
+            None => unreachable!("waited for an outcome"),
+        }
     }
 
     /// Keeps `answer`, worked out at `at` under `generation`: unless the scope changed here since (the answer may

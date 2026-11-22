@@ -636,6 +636,49 @@ async fn changed_bases_require_a_new_review_and_private_evidence_none_until_shar
     assert!(!read(e.bob.clone()).await.contains("xprivate-value"));
     let theirs = e.ok(&e.bob, json!({"op":"list_proposals"})).await;
     assert!(!theirs.to_string().contains("xprivate-value"), "{theirs}");
+    // Home's one read is each reader's too: its week counts the note's source for her, never for him, and he owns
+    // no conflict he can't read both sides of. The admins' parts are refused to whoever isn't one, left out.
+    let home = |token: String| {
+        let url = e.url.clone();
+        async move {
+            let parts = [
+                "counts",
+                "week",
+                "lessons",
+                "branches",
+                "activity",
+                "proposals",
+                "conflicts",
+                "dream",
+                "schema",
+            ];
+            let body = json!({"org":"acme","op":"home","parts":parts});
+            let (status, answer) = post(&format!("{url}/browse"), &token, &body).await;
+            assert_eq!(status, 200, "{answer}");
+            serde_json::from_str::<Value>(&answer).unwrap()
+        }
+    };
+    let from_private = |h: &Value| {
+        h["week"]["by_source"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|s| s[0] == "private")
+    };
+    let start = Instant::now();
+    while !from_private(&home(e.carol.clone()).await) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "Carol's week never counts the note"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let his = home(e.bob.clone()).await;
+    assert!(!from_private(&his), "{his}");
+    assert!(!his.to_string().contains("xprivate"), "{his}");
+    assert_eq!(his["conflicts"], 0, "{his}");
+    assert!(his["activity"].is_null() && his["dream"].is_null(), "{his}");
+    assert!(home(e.alice.clone()).await["dream"].is_object());
     // Adding an entry no one holds lets no one else read it, so it stays immediate, and the note stays Carol's.
     e.store
         .change_acl(

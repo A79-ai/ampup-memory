@@ -11,7 +11,7 @@ import type { Branch, Focus, Me, Selection } from "./types";
 import { Icon } from "./ui";
 import { ReviewSection } from "./review";
 import { GraphSection } from "./graph";
-import { Home } from "./home";
+import { Home, type HomeSummary } from "./home";
 import { AddToMemoryDialog } from "./addToMemory";
 import { Advice, AdviceServing, Branches, NotAnswered, Owners, People } from "../studio/Admin";
 import { AdvicePage } from "../studio/AdvicePage";
@@ -515,23 +515,45 @@ export function MemoryStudio({
   } | null>(null);
   const memoryKey = JSON.stringify([sel.org, sel.team]);
   const selKey = JSON.stringify([sel.org, sel.team, sel.branch]);
-  const [schema, retrySchema] = useOrgSchema(sel, canBrowse);
+  // On Home (main read), its one read names the branches and counts the schema's types: neither is read here
+  // while it is out, nor after it answered them. undefined: not answered yet; null: a server with no such read.
+  const [homeSaid, setHomeSaid] = useState<{ key: string; h: HomeSummary | null } | null>(null);
+  const onHome = section === "home" && (sel.branch ?? "main") === "main";
+  const said = homeSaid?.key === selKey ? homeSaid.h : undefined;
+  const homeNames = onHome && (said === undefined || (said !== null && said.branches !== null));
+  const [schema, retrySchema] = useOrgSchema(sel, canBrowse && !(onHome && said !== null));
+  // The memory whose branches were named: not read again for it.
+  const named = useRef<string | null>(null);
+  const onSummary = useCallback(
+    (h: HomeSummary | null) => {
+      setHomeSaid({ key: selKey, h });
+      if (h?.branches && (sel.branch ?? "main") === "main") {
+        named.current = memoryKey;
+        setBranches({ key: memoryKey, list: h.branches });
+      }
+    },
+    [selKey, memoryKey],
+  );
 
   useEffect(() => {
-    if (!canBrowse) return;
+    if (!canBrowse || homeNames || named.current === memoryKey) return;
     let live = true;
     browse<{ branches: Branch[] | null }>(
       { op: "branches" },
       { org: sel.org, team: sel.team },
     ).then(
-      (r) => live && setBranches({ key: memoryKey, list: r.branches }),
+      (r) => {
+        if (!live) return;
+        named.current = memoryKey;
+        setBranches({ key: memoryKey, list: r.branches });
+      },
       // Unreachable is not "can't name them": pick nothing until it answers.
       () => live && setBranches({ key: memoryKey, list: undefined }),
     );
     return () => {
       live = false;
     };
-  }, [memoryKey, canBrowse]);
+  }, [memoryKey, canBrowse, homeNames]);
 
   useEffect(() => {
     if (!canBrowse) return;
@@ -664,7 +686,7 @@ export function MemoryStudio({
   );
 
   // For a host that draws the sections: tell it what they are whenever that changes.
-  const typeCount = schema?.types?.size;
+  const typeCount = schema?.types?.size ?? (onHome && said ? said.schema?.types : undefined);
   const navigationKey = JSON.stringify([
     visible.map((g) => [g.group, g.items.map((i) => i.id)]),
     section,
@@ -708,8 +730,8 @@ export function MemoryStudio({
             >
               <Icon name={i.icon} size={16} />
               <span>{i.label}</span>
-              {i.id === "schema" && schema?.types && (
-                <span className="studio-count">{schema.types.size}</span>
+              {i.id === "schema" && typeCount !== undefined && (
+                <span className="studio-count">{typeCount}</span>
               )}
             </button>
           ))}
@@ -990,6 +1012,7 @@ export function MemoryStudio({
                   return `${toHash(f)}${o.size ? `?${o}` : ""}`;
                 }}
                 connect={connect}
+                onSummary={onSummary}
                 // The "Add to memory" control, where the transport can learn. The dream's summary is Home's own
                 // read (an admin's).
                 addToMemory={transport.capabilities.learn ? <AddToMemoryDialog sel={sel} /> : undefined}

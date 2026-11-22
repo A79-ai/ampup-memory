@@ -37,6 +37,7 @@ mod dream_review;
 mod episode_page;
 mod file_keys;
 mod governance;
+mod home;
 mod join;
 mod learn;
 mod lobby;
@@ -8343,6 +8344,29 @@ async fn handle(
             who: &who,
             every_session,
         };
+        // Studio's Home: its numbers in one request (`home`).
+        if req["op"] == "home" {
+            return Ok(
+                match Box::pin(home::run(
+                    &state, &store, &session, reader, &via, superuser, &req,
+                ))
+                .await
+                {
+                    Ok(v) => {
+                        crate::usage::METER.op(crate::usage::Op::Read, who.user());
+                        reply(StatusCode::OK, v)
+                    }
+                    Err(e) => {
+                        eprintln!("home failed for {user}: {e:#}");
+                        crate::report::failure("home", &e);
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "browse failed"}),
+                        )
+                    }
+                },
+            );
+        }
         // Boxed: browse's future is large, and inline it would grow the handler's for every request.
         return Ok(
             match Box::pin(crate::browse::run(&store, &session, reader, &req)).await {
