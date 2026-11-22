@@ -1179,6 +1179,12 @@ fn request_wrote(ns: &str) {
     });
 }
 
+/// This request wrote to `scope` from a task of its own, which [`one_state_per_request`] doesn't reach: its next read
+/// of the scope is served a state that holds the write, as after a commit it made itself.
+pub fn request_wrote_to(scope: &Scope) {
+    request_wrote(&scope.namespace());
+}
+
 /// Held for a write to a scope: [`request_wrote`] when it begins and again when it ends, so that no read the request
 /// made meanwhile stands for a state after it.
 struct RequestWrites(String);
@@ -2830,8 +2836,11 @@ fn say_not_held(ns: &str, e: &Episode, held: &RowSays, newest_version: bool) {
 }
 
 /// The newest committed row of each of `ids` in `episodes`, as a build ranks rows (the newest recorded wins; rows
-/// recorded at once are one state, their readers joined). `None` for one whose rows recorded at once say
-/// different things but their readers: a build's pick among them isn't one a rewrite can be said to match.
+/// recorded at once are one state, their readers joined). Rows recorded at once that differ only in their time
+/// (copies of one record sent at once, committed together) say it with no time: the record is held as the build
+/// holds it, its time is not one of theirs, so it matches a row sent again but for its time ([`RowSays::but_time`])
+/// and never one sent exactly. `None` for one whose rows recorded at once say different things but their readers
+/// and time: a build's pick among them isn't one a rewrite can be said to match.
 fn newest_rows(
     episodes: &[RecordBatch],
     committed: &HashSet<String>,
@@ -2862,6 +2871,9 @@ fn newest_rows(
                         let mut row = row;
                         let mut acl = std::mem::take(&mut h.acl);
                         acl.append(&mut row.acl);
+                        if h.occurred_at != row.occurred_at {
+                            (h.occurred_at, row.occurred_at) = (None, None);
+                        }
                         (h == row).then_some(RowSays { acl, ..h })
                     });
                 }

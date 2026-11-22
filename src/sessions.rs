@@ -1706,7 +1706,7 @@ pub(crate) async fn commit_unless_held(
     ep: &Episode,
 ) -> Result<()> {
     let one = std::slice::from_ref(ep);
-    let _one = one_write(scope, &ep.episode_id).await;
+    let turn = one_write(scope, &ep.episode_id).await;
     if store
         .held_but_time(scope, one)
         .await?
@@ -1718,8 +1718,41 @@ pub(crate) async fn commit_unless_held(
         );
         return Ok(());
     }
-    store.commit_record(scope, actor, one).await?;
+    let (store, scope_of, actor, ep) =
+        (store.clone(), scope.clone(), actor.to_string(), ep.clone());
+    landed(scope, turn, async move {
+        store
+            .commit_record(&scope_of, &actor, std::slice::from_ref(&ep))
+            .await
+    })
+    .await?;
     Ok(())
+}
+
+/// Runs `commit`, a write of the record whose turn ([`one_write`]) is `turn`, in a task of its own that keeps the
+/// turn until the commit lands. A request dropped meanwhile (its caller gave up at its timeout, as a hook does)
+/// lands its commit all the same, as the group commit does: the next copy of the record must wait for it, and find
+/// it held. Let go with the request, the turn would let that copy be checked before the commit landed, and both
+/// would be written in one commit: rows recorded at once that differ in their time, which make the next read of
+/// the scope build its state in full. The task works for the request's org, and the request answers a limit the
+/// commit ran into as it would its own.
+pub(crate) async fn landed<T: Send + 'static>(
+    scope: &Scope,
+    turn: OneWrite,
+    commit: impl std::future::Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    crate::request_wrote_to(scope);
+    let (out, limit) = crate::log_org::spawn(async move {
+        let _turn = turn;
+        crate::limits::watching(commit).await
+    })
+    .await?;
+    crate::request_wrote_to(scope);
+    // A limit the commit ran into (an org's episode cap) answers the request as its refusal, not a failure.
+    if let Some(l) = limit {
+        crate::limits::raise(l);
+    }
+    out
 }
 
 /// One write of episode `id` in `scope` at a time, in this process, held until the write is done: the same record

@@ -16645,12 +16645,12 @@ async fn commit_note(
     // nor its facts or its record. Written, it would change only the time, and the next read would wait for a full
     // build of the scope's state. A time the caller gave is theirs to change, and a session's branch is written.
     // Copies sent at once are checked one after the other, each once the one before is written
-    // (`crate::sessions::one_write`).
-    let _one = match branch.is_none() && at.is_none() {
+    // (`crate::sessions::one_write`), even when the request that wrote it was dropped (`crate::sessions::landed`).
+    let mut turn = match branch.is_none() && at.is_none() {
         true => Some(crate::sessions::one_write(scope, &id).await),
         false => None,
     };
-    if branch.is_none() && at.is_none() {
+    if turn.is_some() {
         let held = store.held_but_time(scope, &eps).await?;
         if held.contains(&id) {
             eprintln!("remember into {scope}: {id} held on main already, not written again");
@@ -16666,14 +16666,22 @@ async fn commit_note(
         };
     // A note is a fact too, citing it alone: read by who reads the note (`crate::note_facts`).
     let facts = crate::note_facts::facts_of(&eps[..1]);
-    let readers = match &branch {
-        Some(b) => {
+    let readers = match (&branch, turn.take()) {
+        (Some(b), _) => {
             store.commit_on(scope, b, who.user(), &eps, &facts).await?;
             format!(
                 "{readers}, on this session's branch {b} (it merges into main once the session ends)"
             )
         }
-        None => {
+        (None, Some(turn)) => {
+            let (store, scope_of, user) = (store.clone(), scope.clone(), who.user().to_string());
+            crate::sessions::landed(scope, turn, async move {
+                store.commit(&scope_of, &user, &eps, &facts).await
+            })
+            .await?;
+            readers
+        }
+        (None, None) => {
             store.commit(scope, who.user(), &eps, &facts).await?;
             readers
         }
