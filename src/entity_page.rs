@@ -131,7 +131,7 @@ pub async fn run(
             Some((
                 id.as_str(),
                 json!({"source": source, "occurred_at": at, "type": vis.episode_type(id),
-                       "title": titled.get(id).and_then(|t| t.named.as_deref()),
+                       "title": titled.get(id).and_then(|t| t.shown()),
                        "origin": vis.episode_origin(id).map(|o| o.name()), "readers": readers}),
             ))
         })

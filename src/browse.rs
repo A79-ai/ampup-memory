@@ -553,14 +553,14 @@ async fn episode(store: &Store, session: &Session, who: &Principal, id: &str) ->
         .collect();
     let titled =
         crate::arrivals::titled(store, session, who, &[(e.id.clone(), e.source.clone())]).await?;
-    let title = titled.get(&e.id).and_then(|t| t.named.clone());
+    let title = titled.get(&e.id).and_then(|t| t.shown());
     let v = json!({"episode_id": e.id, "source": e.source, "path": path, "occurred_at": e.occurred_at,
                    "title": title, "about": e.about, "body": text, "truncated": truncated, "facts": cites});
     crate::names::attach(store, session, who, v, &eps).await
 }
 
 /// A source's page of children with each episode on it titled by what its type says it is (a call by its
-/// recorder's title), when it says ([`crate::arrivals::titled`]).
+/// recorder's title), else by its first line ([`crate::arrivals::Titled::shown`]).
 async fn sources_titled(
     store: &Store,
     session: &Session,
@@ -587,7 +587,7 @@ async fn sources_titled(
         let Some(t) = c["episode_id"].as_str().and_then(|id| titled.get(id)) else {
             continue;
         };
-        if let Some(name) = &t.named {
+        if let Some(name) = t.shown() {
             c["title"] = json!(name);
         }
     }
