@@ -413,6 +413,7 @@ export function Home({
                   n: served.waiting,
                   one: "team note served this week waits for ratifying",
                   many: "team notes served this week wait for ratifying",
+                  where: "on Advice, not counted in Review",
                 },
               !admin &&
                 pending !== undefined &&
@@ -491,11 +492,12 @@ export function Home({
                 />
               )}
               {asked?.served !== undefined && asked.of !== undefined && (
+                // Advice's details count the same (Serving's "Sessions served a note"), at 7 days.
                 <Tile
                   href={href({ kind: "serving" }, { days: String(WEEK_DAYS) })}
                   n={asked.served}
-                  label="sessions given advice"
-                  note={`of ${asked.of.toLocaleString()}`}
+                  label={asked.served === 1 ? "session served a note" : "sessions served a note"}
+                  note={`of ${asked.of.toLocaleString()} sessions`}
                 />
               )}
               {served && (
@@ -507,11 +509,13 @@ export function Home({
                 />
               )}
               {counts && count("sessions") > 0 && (
+                // Not the activity count above: the reader's own records in `sessions/`, kept since the memory began.
                 <Tile
                   href={href({ kind: "folder", path: ["sessions"] })}
                   n={count("sessions")}
-                  label="of your sessions kept"
-                  note="all time"
+                  label="of your session records kept"
+                  note="yours, all time"
+                  title="Your own records in the sessions/ folder, since the memory began: an ended session's record and a coding session's hook notes each count, so one coding session can count twice"
                 />
               )}
               {!done("activity", activityGot) && <TileSkeleton count={2} />}
@@ -610,6 +614,8 @@ interface NeedRow {
   many: string;
   /** Not the reader's to act on: shown, never as a call to act. */
   quiet?: boolean;
+  /** Where it waits, when that isn't Review (whose "Needs you" counts the rest). */
+  where?: string;
 }
 
 /**
@@ -648,11 +654,12 @@ function NeedsYou({ needs, settled }: { needs: (NeedRow | false | null | undefin
   );
 }
 
-function Need({ row: { href, n, one, many, quiet } }: { row: NeedRow }) {
+function Need({ row: { href, n, one, many, quiet, where } }: { row: NeedRow }) {
   return (
     <li className={`hm-need ${quiet ? "" : "hm-need-on"}`}>
       <a href={href}>
         <span className="hm-fig">{n.toLocaleString()}</span> {n === 1 ? one : many}
+        {where && <span className="muted"> · {where}</span>}
         <Icon name="chevron" size={12} />
       </a>
     </li>
