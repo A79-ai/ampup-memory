@@ -184,12 +184,22 @@ export function Home({
   useEffect(() => {
     let live = true;
     void (async () => {
+      // The proposals wait for their branches' states to be built, which a first ask doesn't wait for: asked for
+      // beside it, so that the wait starts with the page rather than once the first ask has answered.
+      const beside = browse<HomeSummary>({ op: "home", parts: ["proposals"] }, sel).catch(() => null);
       let h: HomeSummary;
       try {
         h = await browse<HomeSummary>({ op: "home" }, sel);
       } catch {
         if (live) setSaid({ key, h: null });
         return;
+      }
+      if (live && h.pending?.includes("proposals")) {
+        if (h.pending.length > 1) setSaid({ key, h });
+        const p = await beside;
+        if (p && !p.pending?.includes("proposals")) {
+          h = { ...h, proposals: p.proposals, pending: h.pending.filter((x) => x !== "proposals") };
+        }
       }
       for (let again = 0; live; again++) {
         if (!h.pending?.length || again === ASK_AGAIN) {
