@@ -909,6 +909,12 @@ pub async fn serve_with(
                     )
                     .await
                     {
+                        // Served facts waiting to be checked keep the scope gone over.
+                        Ok(d) if d.facts_waiting + d.facts_checked > 0
+                            && d.ended + d.judged + d.graded + d.unrewarded == 0 =>
+                        {
+                            settled = false
+                        }
                         Ok(d) if d.ended + d.judged + d.graded + d.unrewarded > 0 => {
                             settled = false;
                             eprintln!(
@@ -7475,6 +7481,8 @@ async fn handle(
             audit_read(&state, Some(&who), &via, &scope, path, &reads).await;
             // And what it served, so a note its caller writes next can be told an echo (`crate::echo`).
             crate::echo::note(&scope, who.user(), &reads.took().1);
+            // And which facts, to check against how the session went (`crate::served_checks`).
+            crate::served_checks::note(&scope, who.user(), &reads.served_facts());
         }
         return Ok(match answer {
             Some(v) => reply(StatusCode::OK, v),
@@ -8400,6 +8408,7 @@ async fn handle(
                 audit_read(&state, who.as_ref(), &via, &scope, route, &reads).await;
                 if let Some(w) = &who {
                     crate::echo::note(&scope, w.user(), &reads.took().1);
+                    crate::served_checks::note(&scope, w.user(), &reads.served_facts());
                 }
                 let mut r = reply(StatusCode::OK, v);
                 // server-side search time, for benchmarks that call through a tunnel
@@ -15842,7 +15851,7 @@ fn feedback_tool() -> Value {
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         "description": "Say whether a fact helped: positive, or negative / very_negative when it was wrong or \
             stale, with a short reason. One vote per person per fact (a later one replaces yours). Search shows \
-            each fact's tally and the reasons given, never who gave them.",
+            each fact's tally, never who gave it; the reasons go to the memory's owners.",
         "inputSchema": {"type": "object", "properties": {
             "fact_id": {"type": "string"},
             "signal": {"type": "string", "enum": ["positive", "negative", "very_negative"]},

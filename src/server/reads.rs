@@ -38,6 +38,8 @@ pub(super) struct Reads {
 struct Seen {
     items: usize,
     episodes: Vec<String>,
+    /// The facts of the caller's own scope these reads served, for `crate::served_checks`.
+    facts: Vec<String>,
 }
 
 impl Deref for Reads {
@@ -133,6 +135,11 @@ impl Reads {
     pub fn took(&self) -> (usize, Vec<String>) {
         let s = self.seen.lock().unwrap();
         (s.items, s.episodes.clone())
+    }
+
+    /// The facts of the caller's own scope the reads so far served (`crate::served_checks`).
+    pub fn served_facts(&self) -> Vec<String> {
+        self.seen.lock().unwrap().facts.clone()
     }
 
     /// The scopes read besides the caller's own, in the setting's order: what `get_advice` also routes over.
@@ -576,6 +583,16 @@ impl Reads {
         who: &Principal,
         facts: &[(String, Vec<String>)],
     ) -> Result<HashMap<String, crate::feedback::Tally>> {
+        // These are the facts a read serves: noted for a check against what came of them (`crate::served_checks`),
+        // which flags only those of the caller's own scope (feedback is per scope).
+        if crate::served_checks::on() {
+            let mut s = self.seen.lock().unwrap();
+            for (id, _) in facts {
+                if !s.facts.contains(id) {
+                    s.facts.push(id.clone());
+                }
+            }
+        }
         let mut out = crate::feedback::tallies(store, self.own.scope(), who, facts).await?;
         for s in &self.also {
             for (id, t) in crate::feedback::tallies(store, s.scope(), who, facts).await? {

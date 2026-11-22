@@ -3768,6 +3768,10 @@ pub struct Swept {
     pub graded: usize,
     /// Sessions whose judge's reward their verdicts no longer gave, dropped ([`drop_stale_reward`]).
     pub unrewarded: usize,
+    /// Sessions whose served facts were checked ([`crate::served_checks`]), and those whose check waits for them
+    /// to settle.
+    pub facts_checked: usize,
+    pub facts_waiting: usize,
 }
 
 /// Sessions a sweep tries to grade at most ([`grade_tasks`]): a scope's backlog is worked through a sweep at a time.
@@ -3857,6 +3861,34 @@ pub async fn sweep(
             l
         };
         let s = l.session.as_ref().expect("a session");
+        // The facts served in it, checked against how it went once it settled (`crate::served_checks`): a person's
+        // session, not a program's or an eval's, and only where advice learns: a team that turned learning off sends
+        // no transcript to a model. Once checked, what it served is no longer held, so a later sweep asks nothing.
+        let checkable = crate::served_checks::on()
+            && learning
+            && s.ended_at.is_some()
+            && !automated(&l)
+            && !discarded(&l)
+            && split(&l).is_none()
+            && crate::served_checks::holds(scope, &l.asker);
+        if checkable && last_step(&l) > settled {
+            done.facts_waiting += 1;
+        } else if checkable && let Some(d) = decider.as_ref() {
+            match crate::served_checks::check(store, scope, d, &l).await {
+                Ok(c) if c.asked > 0 => {
+                    done.facts_checked += 1;
+                    eprintln!(
+                        "sessions {scope}: {} served facts checked in {}, {} flagged",
+                        c.asked, l.answer_id, c.flagged
+                    )
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!(
+                    "sessions {scope}: checking served facts in {}: {e:#}",
+                    l.answer_id
+                ),
+            }
+        }
         // Where advice learns, every ended session is judged: how it turned out is what advice learns from. Where
         // an admin turned learning off, only the sessions that were routed advice are (the evidence for that
         // advice), so a transcript goes to no model for a team that opted out.
