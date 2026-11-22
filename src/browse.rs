@@ -165,7 +165,8 @@ pub async fn run(
             )?;
             crate::names::attach(store, session, who, page, &eps).await
         }
-        "branches" => branches(store, session.scope(), who).await,
+        // `build: false`: the branches not built are left so, not built in the background for the next listing.
+        "branches" => branches(store, session.scope(), who, req["build"] != false).await,
         // The schema the memory is typed with on the branch read, and every version committed there (oldest
         // first): it holds no memory, only the types and what its `extract` section names.
         "schema" => {
@@ -181,7 +182,7 @@ pub async fn run(
 
 /// The scope's branches, main first, each with the compiled skills the caller may read on it: a memory build
 /// often compiles on a branch of its own, so a reader on main learns where to look.
-async fn branches(store: &Store, scope: &Scope, who: &Principal) -> Result<Value> {
+async fn branches(store: &Store, scope: &Scope, who: &Principal, build: bool) -> Result<Value> {
     // Listed only: the ledger as this server holds it, and each branch's skills read at once.
     let mut names: Vec<String> = store.branch_heads_held(scope).await?.into_keys().collect();
     names.sort_by_key(|b| (b.as_str() != crate::MAIN, b.clone()));
@@ -210,7 +211,9 @@ async fn branches(store: &Store, scope: &Scope, who: &Principal) -> Result<Value
         };
         out.push(json!({"name": b, "skills": skills}));
     }
-    store.build_later(scope, unbuilt);
+    if build {
+        store.build_later(scope, unbuilt);
+    }
     Ok(json!({"branches": out}))
 }
 

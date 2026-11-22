@@ -1701,9 +1701,9 @@ impl Vis {
     /// before its commit landed); the ledger and episodes were only appended to; none of the scope's new commits
     /// is on this branch; each new commit on main follows only main's commits (no merge brings another branch's
     /// commits to main, where its deletes would hold here); and no new episode row is one of a commit this state
-    /// holds (read after its commit), is one this state knows (a row written again can narrow its ACL, which
-    /// main's newest row governs here), carries a deleted source, or ages out under retention before this state
-    /// would. Anything else is built.
+    /// holds (read after its commit), is one this state knows under readers other than those it holds it under (a
+    /// row written again can narrow its ACL, which main's newest row governs here), carries a deleted source, or
+    /// ages out under retention before this state would. Anything else is built.
     fn branch_unchanged(
         &self,
         ns: &str,
@@ -1771,7 +1771,7 @@ impl Vis {
         for b in &episodes {
             let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
             let (id, source) = (text("episode_id"), text("source"));
-            let commit = text("commit_id");
+            let (commit, acl) = (text("commit_id"), text("acl"));
             for i in 0..b.num_rows() {
                 // The ledger and the episodes are read apart, so a state can be built from a ledger that holds a
                 // commit and episodes that don't hold its rows yet: they arrive later, as new rows of a commit
@@ -1779,7 +1779,16 @@ impl Vis {
                 if self.committed.contains(commit.value(i)) {
                     return Err("rows of a commit the branch holds, read after it");
                 }
-                if known(id.value(i)) {
+                // A row written again on main governs the branch's readers of it by its ACL alone (its document,
+                // kind and time count only on the commits the branch holds, which this one isn't): one naming the
+                // readers the branch holds it under (a record sent again) changes nothing here. Its source and
+                // its age are looked at below, as a new episode's are.
+                if known(id.value(i))
+                    && !self
+                        .acls
+                        .get(id.value(i))
+                        .is_some_and(|held| same_readers(held, &split_list(acl.value(i))))
+                {
                     return Err("an episode written again");
                 }
                 // A delete naming a source hides every episode that ever carried it, wherever it was written.
@@ -6952,7 +6961,7 @@ impl Store {
             .zip(&stamp)
             .all(|(a, b)| Arc::ptr_eq(a, b));
         let same = current
-            || (branch != MAIN && last.full_at.elapsed() < VIS_FULL_EVERY && {
+            || (branch != MAIN && {
                 let (of, on, b) = (last.clone(), ns.clone(), branch.to_string());
                 tokio::task::spawn_blocking(move || {
                     of.branch_unchanged(&on, &b, &built_from, &stamp).is_ok()
@@ -8481,12 +8490,13 @@ impl Store {
         // Main's next state made from the last one, when all that changed since adds memory ([`Vis::extended`]):
         // what was appended is read, not every table again. Another branch's last state is served as it is when a
         // build of these tables gives the same one ([`Vis::branch_unchanged`]): an open proposal's branch is read
-        // for every listing of proposals, and main moves under it all the time.
+        // for every listing of proposals, and main moves under it all the time. Only main's made state is built in
+        // full every [`VIS_FULL_EVERY`]: a branch's kept state is the one a build gives, however long ago that was.
         let extended = match kept {
             Some((built_from, p))
                 if pinned.is_none()
                     && p.fresh_until.is_none_or(|t| now_micros() < t)
-                    && p.full_at.elapsed() < VIS_FULL_EVERY =>
+                    && (branch != MAIN || p.full_at.elapsed() < VIS_FULL_EVERY) =>
             {
                 let (ns, stamp, on) = (ns.clone(), stamp.clone(), branch.clone());
                 tokio::task::spawn_blocking(move || match on == MAIN {

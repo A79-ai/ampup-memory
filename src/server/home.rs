@@ -17,7 +17,12 @@
 //!   caller owns;
 //! - `dream` (an org's admins): its last pass, what waits and what it applied (as `dream_decisions` answers, with
 //!   no decisions);
-//! - `branches`: the memory's branches with their skills (`branches`); `schema`: how many types it declares.
+//! - `branches`: the memory's branches with their skills (`branches`), a branch whose state isn't built with none
+//!   known; `schema`: how many types it declares.
+//!
+//! Home builds no branch's visibility state: each is a build of the whole memory, seconds on a large one. The
+//! proposals are listed once every proposal's branch has its state, built meanwhile in the background one at a
+//! time, and wait no longer than the other parts asked for.
 //!
 //! The parts that read every fact or record are kept per reader by memory state ([`crate::kept_answers`]): the root
 //! counts, the review lists and the lessons are kept by their own ops; the week's facts, the advice served and the
@@ -64,8 +69,11 @@ const FIRST: Duration = Duration::from_secs(1);
 /// How long an ask for named parts (those a first ask said were pending) waits for them: well within a gateway's
 /// usual 30 s for a request.
 const AGAIN: Duration = Duration::from_secs(15);
-/// How often a wait for the root's counts looks again (they are counted in the background, by [`crate::browse`]).
+/// How often a wait for the root's counts looks again (they are counted in the background, by [`crate::browse`]),
+/// and a wait for the proposals' branches to be built.
 const COUNTS_EVERY: Duration = Duration::from_millis(250);
+/// How long the proposals are waited for once every other part asked for has answered.
+const BESIDE: Duration = Duration::from_millis(300);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
@@ -199,8 +207,10 @@ pub(super) async fn run(
             .await
             .map(|l| l["count"].clone())
     };
+    // Branches as built already: Home builds none (a branch's state is a build of the whole memory), so a branch
+    // not built has its skills unknown (null).
     let branches = async {
-        browse(json!({"op": "branches"}))
+        browse(json!({"op": "branches", "build": false}))
             .await
             .map(|b| b["branches"].clone())
     };
@@ -225,8 +235,16 @@ pub(super) async fn run(
         }
         Some(v)
     };
+    // Listed once every proposal's branch has its state built (a list reads each one's), built meanwhile in the
+    // background one after another: never on this request, side by side.
     let proposals = async {
-        let p = admin(json!({"op": "list_proposals"})).await?;
+        let p = loop {
+            let p = admin(json!({"op": "list_proposals", "built": true})).await?;
+            if !p["result"]["proposals"].is_null() {
+                break p;
+            }
+            tokio::time::sleep(COUNTS_EVERY).await;
+        };
         let all: Vec<&Value> = p["result"]["proposals"]
             .as_array()
             .into_iter()
@@ -252,16 +270,38 @@ pub(super) async fn run(
         d["result"]["decisions"] = json!([]);
         Some(d["result"].take())
     };
-    let (counts, week, lessons, branches, activity, proposals, conflicts, dream) = tokio::join!(
-        part(want("counts"), until, counts),
-        part(want("week"), until, week),
-        part(want("lessons"), until, lessons),
-        part(want("branches"), until, branches),
-        part(want("activity"), until, activity),
-        part(want("proposals"), until, proposals),
-        part(want("conflicts"), until, conflicts),
-        part(want("dream"), until, dream),
-    );
+    // The proposals wait for their branches' states to be built, which may take long after a restart: they hold no
+    // other part back, and are named pending once the rest has answered, unless they are all that was asked for.
+    let (rest_done, mut rest_heard) = tokio::sync::watch::channel(false);
+    let alone = wanted == ["proposals"];
+    let rest = async {
+        let got = tokio::join!(
+            part(want("counts"), until, counts),
+            part(want("week"), until, week),
+            part(want("lessons"), until, lessons),
+            part(want("branches"), until, branches),
+            part(want("activity"), until, activity),
+            part(want("conflicts"), until, conflicts),
+            part(want("dream"), until, dream),
+        );
+        let _ = rest_done.send(true);
+        got
+    };
+    let proposals = async {
+        let after_rest = async {
+            if alone {
+                return std::future::pending().await;
+            }
+            let _ = rest_heard.wait_for(|done| *done).await;
+            tokio::time::sleep(BESIDE).await;
+        };
+        tokio::select! {
+            got = part(want("proposals"), until, proposals) => got,
+            () = after_rest => Some(Err(Pending)),
+        }
+    };
+    let ((counts, week, lessons, branches, activity, conflicts, dream), proposals) =
+        tokio::join!(rest, proposals);
     let mut out = json!({"since": since});
     let mut pending = vec![];
     for (name, got) in [
@@ -293,15 +333,22 @@ pub(super) async fn run(
     Ok(out)
 }
 
-/// A part of the answer: none when not asked for; an error when not worked out by `until` (pending); else its
-/// answer (none when the caller may not read it, or it failed).
+/// A part not worked out in time: named in `pending`, for an ask again.
+struct Pending;
+
+/// A part of the answer: none when not asked for; [`Pending`] when not worked out by `until`; else its answer
+/// (none when the caller may not read it, or it failed).
 async fn part(
     asked: bool,
     until: tokio::time::Instant,
     work: impl Future<Output = Option<Value>>,
-) -> Option<Result<Option<Value>, tokio::time::error::Elapsed>> {
+) -> Option<Result<Option<Value>, Pending>> {
     match asked {
-        true => Some(tokio::time::timeout_at(until, work).await),
+        true => Some(
+            tokio::time::timeout_at(until, work)
+                .await
+                .map_err(|_| Pending),
+        ),
         false => None,
     }
 }

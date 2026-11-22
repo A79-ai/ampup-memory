@@ -2157,6 +2157,25 @@ impl Store {
             .collect())
     }
 
+    /// Whether every proposal's branch has its visibility state built already, as [`Store::pin_if_built`] serves
+    /// one: a list of proposals then builds none ([`Store::list_proposals`] reads each branch's state). Those not
+    /// built are built in the background, one after another ([`Store::build_later`]), for a later ask.
+    pub async fn proposal_branches_built(&self, scope: &Scope) -> Result<bool> {
+        let ledger = self.governance_ledger(scope).await?;
+        let state = self.governance_state(scope, &ledger).await?;
+        let branches: BTreeSet<String> =
+            state.proposals.values().map(|p| p.branch.clone()).collect();
+        let mut unbuilt = vec![];
+        for b in branches {
+            if self.pin_if_built(scope, &b).await?.is_none() {
+                unbuilt.push(b);
+            }
+        }
+        let built = unbuilt.is_empty();
+        self.build_later(scope, unbuilt);
+        Ok(built)
+    }
+
     /// The proposals this reader may see (all of whose evidence they may read), newest activity first;
     /// `entity` keeps only those that change it.
     pub async fn list_proposals(
