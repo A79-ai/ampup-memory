@@ -1839,6 +1839,8 @@ pub async fn hold(
         }
     }
     write_admin_map(store, scope, &mut map, "advice:hold").await?;
+    // What the advice page kept shows each note held or ratified as it was: worked out again on its next read here.
+    crate::kept_answers::changed(&scope.namespace());
     Ok(map.held)
 }
 
@@ -1865,6 +1867,8 @@ pub async fn ratify(
         }
     }
     write_admin_map(store, scope, &mut map, "advice:ratify").await?;
+    // What the advice page kept shows each note held or ratified as it was: worked out again on its next read here.
+    crate::kept_answers::changed(&scope.namespace());
     Ok(map.ratified.into_keys().collect())
 }
 

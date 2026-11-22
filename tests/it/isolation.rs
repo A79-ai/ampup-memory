@@ -1007,6 +1007,28 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     json!({"op": "sources", "top": 20}),
                     &mine_facts,
                 ),
+                // The sessions folder and the advice page, each twice: the second answered from what was
+                // kept for this caller, never another's.
+                (
+                    "/browse",
+                    json!({"op": "ls", "path": ["sessions"], "limit": 500}),
+                    &no_documents,
+                ),
+                (
+                    "/browse",
+                    json!({"op": "ls", "path": ["sessions"], "limit": 500}),
+                    &no_documents,
+                ),
+                (
+                    "/browse",
+                    json!({"op": "advice_usage", "days": 30}),
+                    &no_documents,
+                ),
+                (
+                    "/browse",
+                    json!({"op": "advice_usage", "days": 30}),
+                    &no_documents,
+                ),
                 // The filterable lists: every fact the caller may read (each with the sources of the episodes
                 // it cites, which are the caller's to see too), and the advice (none is learned here).
                 ("/facts/list", json!({"limit": 500}), &mine_facts),

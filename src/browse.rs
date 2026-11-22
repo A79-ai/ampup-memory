@@ -120,8 +120,7 @@ pub async fn run(
                         .ok_or_else(|| bad("days is a whole number of days, 1 to 3650"))?,
                 ),
             };
-            let since = days.map_or(0, |d| crate::now_micros() - d as i64 * 86_400_000_000);
-            crate::advice::usage(store, session.scope(), who, reader.every_session, since).await
+            usage_kept(store, session.scope(), reader, days).await
         }
         // What it learned, lesson by lesson, with where each came from and where it was served (`/lessons`).
         "lessons" => crate::lessons::run(store, session, reader, req).await,
@@ -141,8 +140,13 @@ pub async fn run(
                 .clamp(1, MAX_LIMIT);
             let after = req["after"].as_str();
             let narrow = Narrow::of(req, reader)?;
-            // The entities and their types, unnarrowed: kept ([`entities_kept`]).
-            if narrow.is_empty() && path.first().is_some_and(|p| p == "entities") && path.len() <= 2
+            // The entities and their types, and the sessions, unnarrowed: kept ([`entities_kept`]).
+            if narrow.is_empty()
+                && match path.first().map(String::as_str) {
+                    Some("entities") => path.len() <= 2,
+                    Some("sessions") => true,
+                    _ => false,
+                }
             {
                 return entities_kept(store, session, reader, &path, limit, after).await;
             }
@@ -295,12 +299,57 @@ impl Narrow {
     }
 }
 
-/// Each reader's listing of the entity types, or of one type's entities, by memory state (none: no such type).
+/// Each reader's advice page (`advice_usage`), by memory state and answer log.
+static USAGE: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
+
+/// `advice_usage` over the last `days` (none: all), kept by memory state and the scope's answer log
+/// ([`crate::kept_answers`]): it reads every note the reader may read and every session logged. Kept by the reader
+/// (who, every group they read as, and whether they read everyone's sessions) and the days asked for, and, for a
+/// window of days, the span of time it was asked in ([`crate::kept_answers::span`]): the window ends when the answer
+/// was worked out, never more than [`crate::kept_answers::STALE`] before now.
+async fn usage_kept(
+    store: &Store,
+    scope: &crate::Scope,
+    reader: Reader<'_>,
+    days: Option<u64>,
+) -> Result<Value> {
+    let mark = crate::kept_answers::Mark::read(store, scope).await?;
+    let now = store.lagging_visibility(scope, crate::MAIN).await?;
+    let log = crate::kept_answers::Log::read(store, scope).await?;
+    let at = crate::kept_answers::At::with_log(mark, &now, log);
+    let key = format!(
+        "{}\n{}\n{}",
+        crate::kept_answers::reader_key(reader.who),
+        reader.every_session,
+        days.map_or_else(
+            || "all".to_string(),
+            |d| format!("{d} in {}", crate::kept_answers::span())
+        )
+    );
+    let (store2, scope2, who, every) = (
+        store.clone(),
+        scope.clone(),
+        reader.who.clone(),
+        reader.every_session,
+    );
+    let usage = USAGE
+        .get(&scope.namespace(), &key, at, true, || async move {
+            let since = days.map_or(0, |d| crate::now_micros() - d as i64 * 86_400_000_000);
+            crate::advice::usage(&store2, &scope2, &who, every, since).await
+        })
+        .await?;
+    Ok((*usage).clone())
+}
+
+/// Each reader's listing of the entity types, of one type's entities, or of their sessions, by memory state (none: no
+/// such type or folder).
 static ENTITIES: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
     std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
 
-/// `ls` of `entities` or `entities/<type>`, unnarrowed, kept by memory state ([`crate::kept_answers`]) for main as it
-/// is now: listing them reads every fact the reader may read. Kept by the reader (who, and every group they read
+/// `ls` of `entities` or `entities/<type>`, or of `sessions` (and its folders), unnarrowed, kept by memory state
+/// ([`crate::kept_answers`]) for main as it is now: listing them reads every fact, or every episode, the reader may
+/// read. Kept by the reader (who, and every group they read
 /// as) and what they listed (the path, the page); a read of a branch or of a past state lists them itself.
 async fn entities_kept(
     store: &Store,

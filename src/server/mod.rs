@@ -10039,6 +10039,14 @@ async fn directory_change(
                 .map_err(|e| Refused(format!("{e:#}")))?,
             None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
         };
+        // The activity page: kept per reader and what they asked for, by memory state and the answer log
+        // (`activity_kept`).
+        if req["op"] == "activity" {
+            let mut v = activity_kept(&store, &scope, who, &req).await?;
+            v["org"] = json!(org);
+            v["scope"] = json!(scope.to_string());
+            return Ok(v);
+        }
         // A page of the log: read through the last visibility state with what was recorded since, never waiting
         // for a build of what was just written.
         let log = crate::qa_log::list(&store, &scope, None).await?;
@@ -10049,7 +10057,8 @@ async fn directory_change(
             };
             eprintln!("conversation: {} read {id} in {scope}", who.user());
             v
-        } else if req["op"] == "user_facts" {
+        } else {
+            // `user_facts`.
             let user = req["user"].as_str().map(str::trim).unwrap_or_default();
             if user.is_empty() {
                 anyhow::bail!("user_facts needs the person's id (user)");
@@ -10082,12 +10091,6 @@ async fn directory_change(
                 .map(|f| crate::browse::fact_json(f))
                 .collect();
             json!({"user": user, "facts": shown, "more": hits.len() > limit, "conversations": also.len()})
-        } else {
-            let (since, _) = audit_window(
-                &json!({"since_secs": req["since_secs"].as_i64().unwrap_or(30 * 86_400)}),
-            )?;
-            let limit = req["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
-            crate::activity::view(&log, req["user"].as_str(), since, limit)
         };
         v["org"] = json!(org);
         v["scope"] = json!(scope.to_string());
@@ -10873,6 +10876,47 @@ fn renew_store(state: &State) {
         Arc::new(Store::new(current.catalog()).sharing_directory(&current))
     };
     *state.store.write().unwrap() = fresh;
+}
+
+/// Each admin's activity page (`/admin {op: "activity"}`), by memory state and answer log.
+static ACTIVITY: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(200));
+
+/// `/admin {op: "activity"}` in `scope` for `who`, already let read it: every person's sessions and asks in the
+/// window, kept by memory state and the scope's answer log ([`crate::kept_answers`]), as it reads the whole log. Kept
+/// by the reader (who, and every group they read as), what they asked for (the person, the window, the page) and the
+/// span of time it was asked in ([`crate::kept_answers::span`]): the window ends when the answer was worked out, never
+/// more than [`crate::kept_answers::STALE`] before now.
+async fn activity_kept(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    req: &Value,
+) -> Result<Value> {
+    let since_secs = req["since_secs"].as_i64().unwrap_or(30 * 86_400);
+    audit_window(&json!({"since_secs": since_secs}))?;
+    let limit = req["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
+    let user = req["user"].as_str().map(String::from);
+    let mark = crate::kept_answers::Mark::read(store, scope).await?;
+    let now = store.lagging_visibility(scope, crate::MAIN).await?;
+    let log = crate::kept_answers::Log::read(store, scope).await?;
+    let at = crate::kept_answers::At::with_log(mark, &now, log);
+    let key = format!(
+        "{}\n{}\n{since_secs}\n{limit}\n{}",
+        crate::kept_answers::reader_key(who),
+        user.as_deref()
+            .map_or_else(String::new, |u| format!("user {u}")),
+        crate::kept_answers::span()
+    );
+    let (store2, scope2) = (store.clone(), scope.clone());
+    let v = ACTIVITY
+        .get(&scope.namespace(), &key, at, true, || async move {
+            let (since, _) = audit_window(&json!({"since_secs": since_secs}))?;
+            let log = crate::qa_log::list(&store2, &scope2, None).await?;
+            Ok(crate::activity::view(&log, user.as_deref(), since, limit))
+        })
+        .await?;
+    Ok((*v).clone())
 }
 
 /// An audit read's window: since when (µs since the epoch; `since_secs` ago, a day by default) and

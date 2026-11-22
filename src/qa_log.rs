@@ -1307,6 +1307,12 @@ impl StoreQaLog for Store {
         }) {
             forget_counts(scope);
         }
+        // Rows one person writes for another's entries (an admin clearing empty sessions, naming their tasks or
+        // marking them automated, a reviewer's grade) change what the activity and advice pages show of them: what
+        // was kept of those pages is worked out again on their next read here.
+        if rows.iter().any(|l| l.asker != actor) {
+            crate::kept_answers::changed(&ns);
+        }
         self.append_ledger(
             &id,
             scope,

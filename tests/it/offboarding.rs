@@ -1637,6 +1637,14 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let (status, text) = post(&format!("{s}/browse?org=acme"), &bob, &ls).await;
     assert_eq!(status, 200, "{text}");
     assert!(text.contains("xqmixedfact"), "{text}");
+    // Her activity as alice reads it, and alice's advice page (no note here: kept_notes puts one on it), kept for
+    // her: Carol's ask among the activity.
+    let (status, body) = admin_as(s, &alice, activity.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("xqcarolasked"), "{body}");
+    let usage = json!({"op": "advice_usage", "days": 30});
+    let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &usage).await;
+    assert_eq!(status, 200, "{text}");
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,
@@ -1645,6 +1653,19 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    // What was kept of her activity and of the advice page is never answered again: none of hers right after.
+    let (status, text) = admin_as(s, &alice, activity.clone()).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(
+        !text.contains("xqcarolasked") && !text.to_lowercase().contains("carol@acme.com"),
+        "her activity read right after the forget: {text}"
+    );
+    let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &usage).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(
+        !text.contains("xqcarolasked") && !text.to_lowercase().contains("carol@acme.com"),
+        "her sessions on the advice page right after the forget: {text}"
+    );
     // What was kept of them for bob is never answered again: none of hers is listed now.
     let (status, text) = post(&format!("{s}/browse?org=acme"), &bob, &ls).await;
     assert!(status == 200 || status == 404, "{text}");

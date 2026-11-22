@@ -4,7 +4,7 @@
 //!
 //! - At the same memory state ([`At`]), a reader's answer is the same: it is kept, and answered again at once.
 //! - The state is main's visibility state itself (its build, [`crate::Vis::build`], beside its heads) and the facts
-//!   table's snapshot as this server reads them: an answer read before the facts table, or the tables the
+//!   table's snapshot as this server reads them (and the answer log's rows, for an answer that reads them: [`Log`]): an answer read before the facts table, or the tables the
 //!   visibility state is built from (an episode's record, an ACL, a decision), caught up with a commit is worked
 //!   out again once they have. Heads alone don't say it: a state built while the episodes table lagged the ledger
 //!   has a commit's heads without its episodes.
@@ -38,6 +38,16 @@ use tokio::sync::watch;
 
 /// How old a kept answer may be and still be answered while the memory moved on (it never is past a loss).
 pub const STALE: Duration = Duration::from_secs(600);
+
+/// The [`STALE`]-long span of time now falls in: in the key of an answer over a window that ends now (the last 30 days),
+/// so a kept one is never answered for a window that ended more than [`STALE`] ago.
+pub fn span() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / STALE.as_secs()
+}
 
 /// What is read of a scope before the state an answer reads is pinned: its loss count and its facts table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +84,60 @@ pub struct At {
     /// Whatever else the answer read that must not have moved for its last answer to be served (other branches'
     /// heads, for a list of the proposals on them). Empty when nothing else.
     pub pinned: Vec<String>,
+    /// The scope's answer log as read before the answer was worked out, for an answer that reads it ([`Log`]).
+    log: Option<Log>,
+}
+
+/// The rows of a scope's answer log (`qa_log`) as this server holds them, held so no batch of them is freed (and its
+/// identity taken by another) while an answer worked out from them is kept. The log is only ever added to except by
+/// a removal (an offboarding, a retention policy, an erasure, here or on another server), which rewrites the files
+/// it removed rows from: a log that still holds every batch an answer's log held lost nothing since.
+#[derive(Clone)]
+pub struct Log(Arc<Vec<arrow_array::RecordBatch>>);
+
+impl Log {
+    /// The log of `scope` as the next read of it would have it.
+    pub async fn read(store: &crate::Store, scope: &crate::Scope) -> Result<Log> {
+        Ok(Log(store
+            .side_rows(&scope.namespace(), crate::QA_LOG)
+            .await?))
+    }
+
+    /// Each batch's identity: its first column, shared by every read of the same data file.
+    fn ids(&self) -> Vec<usize> {
+        let mut ids: Vec<usize> = self
+            .0
+            .iter()
+            .filter(|b| b.num_columns() > 0)
+            .map(|b| Arc::as_ptr(b.column(0)) as *const () as usize)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Whether `now` still holds every batch this held.
+    fn kept_in(&self, now: &Log) -> bool {
+        if Arc::ptr_eq(&self.0, &now.0) {
+            return true;
+        }
+        let now = now.ids();
+        self.ids().iter().all(|b| now.binary_search(b).is_ok())
+    }
+}
+
+/// The same rows: the same batches, though a refresh of the log may have read them into a new list.
+impl PartialEq for Log {
+    fn eq(&self, other: &Log) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.ids() == other.ids()
+    }
+}
+
+impl Eq for Log {}
+
+impl std::fmt::Debug for Log {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Log({} batches)", self.0.len())
+    }
 }
 
 impl At {
@@ -85,6 +149,17 @@ impl At {
             mark,
             removals: vis.removals,
             pinned: vec![],
+            log: None,
+        }
+    }
+
+    /// As [`At::of`], for an answer that also reads the scope's answer log, `log` as read before it is worked out
+    /// (after `mark`): it is answered again at once only at the same log, and while it is worked out again only
+    /// when the log lost nothing since ([`Log`]).
+    pub fn with_log(mark: Mark, vis: &crate::Vis, log: Log) -> At {
+        At {
+            log: Some(log),
+            ..At::of(mark, vis)
         }
     }
 
@@ -95,6 +170,11 @@ impl At {
             && self.mark.losses == now.mark.losses
             && self.mark.facts.1 == now.mark.facts.1
             && self.pinned == now.pinned
+            && match (&self.log, &now.log) {
+                (None, None) => true,
+                (Some(was), Some(now)) => was.kept_in(now),
+                _ => false,
+            }
     }
 }
 
