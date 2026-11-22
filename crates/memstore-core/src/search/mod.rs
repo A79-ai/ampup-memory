@@ -215,10 +215,11 @@ static QUERY_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<f32
 const QUERY_CACHE_MAX: usize = 1024;
 
 /// Search texts being embedded now: a search's facts and its source text are searched at once, and both
-/// embed the query, which is computed once.
+/// embed the query, which is computed once. A failure is shared too: those waiting with it don't each try again
+/// in turn, each waiting out the embedder's timeout.
 #[allow(clippy::type_complexity)]
 static EMBEDDING: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Vec<f32>>>>>,
+    std::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Result<Vec<f32>, (String, bool)>>>>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// The unit-length embedding of one text (a search's), from the cache of recent ones when it is there.
@@ -233,20 +234,39 @@ pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
         .or_default()
         .clone();
     let v = cell
-        .get_or_try_init(|| async {
-            let v = embed(vec![text.to_string()]).await?.remove(0);
+        .get_or_init(|| async {
+            let v = embed(vec![text.to_string()])
+                .await
+                .map_err(|e| (format!("{e:#}"), e.is::<embed::Unavailable>()))?
+                .remove(0);
             let mut cache = QUERY_CACHE.lock().unwrap();
             if cache.len() >= QUERY_CACHE_MAX {
                 cache.clear();
             }
             cache.insert(text.to_string(), v.clone());
-            anyhow::Ok(v)
+            Ok(v)
         })
         .await
-        .cloned();
+        .clone()
+        .map_err(|(e, unavailable)| match unavailable {
+            true => embed::Unavailable(e).into(),
+            false => anyhow::Error::msg(e),
+        });
     // Done (or failed, and the next search tries again): it is in the cache now.
     EMBEDDING.lock().unwrap().remove(text);
     v
+}
+
+/// How long one try at embedding a search's query through an API may take: `AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS`
+/// (default 1,000), two tries at most ([`embed::quick`]). It is also how long a search waits, twice over, for the
+/// unindexed tail's vectors ([`embed_tail_for_search`]).
+fn query_embed_try() -> std::time::Duration {
+    std::time::Duration::from_millis(
+        std::env::var("AMPUP_MEMORY_EMBED_QUERY_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1_000),
+    )
 }
 
 /// When a search last ranked by keyword alone for want of vectors, to say so once a [`embed::LOAD_REST`].
@@ -262,14 +282,89 @@ pub fn keyword_only(e: &anyhow::Error) {
     }
 }
 
-/// [`embed_text`], or None where the embedder fails ([`keyword_only`]).
+/// [`embed_text`] for a search, given about two seconds through an API ([`query_embed_try`]), or None where the
+/// embedder fails or doesn't answer in that time ([`keyword_only`]): the search ranks by keyword alone rather than
+/// wait on it (an API's request had no deadline, and five tries over 15 s of backoff).
+///
+/// Once an API has failed to embed a query in time ([`embed::Unavailable`]: no answer, rate limited, its own
+/// failure), the next [`QUERY_EMBED_REST`] of searches don't try again (one search makes several, one after
+/// another, and each would wait out the embedder again): they use a cached query's vector, or rank by keyword
+/// alone. A query the API refuses fails alone.
 pub async fn embed_query(text: &str) -> Option<Vec<f32>> {
-    embed_text(text).await.map_err(|e| keyword_only(&e)).ok()
+    if QUERY_EMBED_FAILED
+        .lock()
+        .unwrap()
+        .is_some_and(|t| t.elapsed() < QUERY_EMBED_REST)
+    {
+        return QUERY_CACHE.lock().unwrap().get(text).cloned();
+    }
+    let per_try = query_embed_try();
+    let unavailable = || *QUERY_EMBED_FAILED.lock().unwrap() = Some(std::time::Instant::now());
+    let quick = embed::quick(per_try, embed_text(text));
+    let r = match embed::provider() {
+        embed::Provider::Local { .. } => quick.await,
+        // The same text being embedded already, for something that isn't a search (without the deadlines
+        // [`embed::quick`] sets): no longer than this search's own tries.
+        _ => {
+            match tokio::time::timeout(per_try * embed::QUICK_ATTEMPTS + JOINED_SLACK, quick).await
+            {
+                Ok(r) => r,
+                Err(_) => Err(embed::Unavailable(format!(
+                    "embeddings: no reply in {} ms",
+                    (per_try * embed::QUICK_ATTEMPTS + JOINED_SLACK).as_millis()
+                ))
+                .into()),
+            }
+        }
+    };
+    r.map_err(|e| {
+        if e.is::<embed::Unavailable>() {
+            unavailable();
+        }
+        keyword_only(&e)
+    })
+    .ok()
 }
+
+/// How much longer than its own tries a search waits for an embedding of its text that something else started.
+const JOINED_SLACK: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// When a search's query last failed to embed ([`embed_query`]).
+static QUERY_EMBED_FAILED: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
+/// How long after a query fails to embed searches rank by keyword alone without trying ([`embed_query`]).
+const QUERY_EMBED_REST: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`embed_tail`], or None where the embedder fails ([`keyword_only`]): the tail is matched by its words.
 pub async fn embed_tail_or_none(texts: &[String]) -> Option<Vec<Vec<f32>>> {
     embed_tail(texts).await.map_err(|e| keyword_only(&e)).ok()
+}
+
+/// [`embed_tail_or_none`] for a search, which waits for it as long as for its query's two tries: the embedding runs
+/// on its own task, so one that takes longer is matched by its words now and still fills the tail cache for the
+/// next search.
+pub async fn embed_tail_for_search(texts: &[String]) -> Option<Vec<Vec<f32>>> {
+    let wait = query_embed_try() * 2;
+    let texts = texts.to_vec();
+    let n = texts.len();
+    let job = crate::log_org::spawn(async move { embed_tail_or_none(&texts).await });
+    match tokio::time::timeout(wait, job).await {
+        Ok(v) => v.ok().flatten(),
+        Err(_) => {
+            static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+            let mut at = SAID.lock().unwrap();
+            if at.is_none_or(|t| t.elapsed() >= embed::LOAD_REST) {
+                *at = Some(std::time::Instant::now());
+                eprintln!(
+                    "search: {n} unindexed texts weren't embedded in {} ms: matched by their words this time (their \
+                     embedding goes on, for the next search)",
+                    wait.as_millis()
+                );
+            }
+            None
+        }
+    }
 }
 
 /// Unit-length embeddings of `texts`, from the process's provider (`crate::search::embed`).
@@ -3733,7 +3828,7 @@ async fn ranked(
                         .iter()
                         .map(|(_, f)| fact_text(&f.entity, &f.predicate, &f.value))
                         .collect();
-                    embed_tail_or_none(&texts).await
+                    embed_tail_for_search(&texts).await
                 }
             };
             slow.mark("tail embedded");

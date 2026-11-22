@@ -1218,7 +1218,7 @@ pub async fn search(
             n if n > search::TAIL_EMBED_MAX => None,
             _ => {
                 let texts: Vec<String> = tail.iter().map(|p| p.text.clone()).collect();
-                search::embed_tail_or_none(&texts).await
+                search::embed_tail_for_search(&texts).await
             }
         }
     };
