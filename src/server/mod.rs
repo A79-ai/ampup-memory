@@ -6663,13 +6663,7 @@ async fn handle(
         return Ok(
             match directory_change(&state, &who, &via, superuser, &body).await {
                 Ok(v) => {
-                    if via.person
-                        && let Some((o, i)) = member_org(&state, Some(&who), &via, org).await
-                    {
-                        state
-                            .audit
-                            .signin(Some((&o, i)), who.user(), provider_of(&via));
-                    }
+                    record_signin(&state, &who, &via, org);
                     reply(StatusCode::OK, v)
                 }
                 // A dream job asked for an org past its limits (`dream_jobs::handle`).
@@ -6776,13 +6770,8 @@ async fn handle(
         (w, _) => w,
     };
     // The directory resolved the scope, so a person is a member of its org.
-    if let (Some(w), Ok(s)) = (&who, &scope)
-        && via.person
-        && let Some((o, i)) = member_org(&state, Some(w), &via, s.org_name()).await
-    {
-        state
-            .audit
-            .signin(Some((&o, i)), w.user(), provider_of(&via));
+    if let (Some(w), Ok(s)) = (&who, &scope) {
+        record_signin(&state, w, &via, s.org_name());
     }
     if me {
         let who = who.expect("public port");
@@ -8830,6 +8819,28 @@ async fn member_org(
         .access(who.user(), via)
         .contains_key(org)
         .then(|| (org.to_string(), o.created_at))
+}
+
+/// A person's sign-in into `org`, for the audit, if they belong to it: recorded beside the request rather than on its
+/// way, since whether they belong is the directory's, which a request in a burst may otherwise wait on another's
+/// reading of. Nothing the request answers depends on it.
+fn record_signin(state: &Arc<State>, who: &Principal, via: &SignIn, org: Option<&str>) {
+    if !via.person {
+        return;
+    }
+    let (state, who, via, org) = (
+        state.clone(),
+        who.clone(),
+        via.clone(),
+        org.map(String::from),
+    );
+    tokio::spawn(async move {
+        if let Some((o, i)) = member_org(&state, Some(&who), &via, org.as_deref()).await {
+            state
+                .audit
+                .signin(Some((&o, i)), who.user(), provider_of(&via));
+        }
+    });
 }
 
 /// The routes a personal key reaches: its member's reads, notes, sessions and advice, as an app or a script

@@ -3795,6 +3795,9 @@ struct DirState {
     /// The fold, when it was loaded, and the directory table snapshot it was folded from (none: not
     /// known). Held across a load, so concurrent loads are one load.
     folded: tokio::sync::Mutex<Option<HeldFold>>,
+    /// The same fold, set whenever `folded` is: read without waiting on a load under way, so a caller the fold
+    /// already serves doesn't wait for another caller's load to finish.
+    latest: std::sync::Mutex<Option<HeldFold>>,
     /// The last load's transient failure, when, and how long until the catalog is read again
     /// ([`retry::cooldown`]): meanwhile a load returns it at once rather than each request spending the quota.
     failed: std::sync::Mutex<Option<(Instant, Duration, String)>>,
@@ -7300,7 +7303,7 @@ impl Store {
             Err(e) if retry::is_transient(&e) => e,
             Err(e) => return Err(e),
         };
-        let held = self.dir.folded.lock().await.clone();
+        let held = self.dir.latest.lock().unwrap().clone();
         match held {
             Some((at, _, f)) if at.elapsed() < self.hard_staleness => {
                 static SAID: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
@@ -7322,11 +7325,26 @@ impl Store {
     /// first load. What a setting falls back to when the catalog can't be read now.
     pub async fn directory_held(&self) -> Option<Arc<directory::Folded>> {
         self.dir
-            .folded
+            .latest
             .lock()
-            .await
+            .unwrap()
             .as_ref()
             .map(|(_, _, f)| f.clone())
+    }
+
+    /// The fold as of `since` (none: any), if this server holds one that new: no catalog read, no wait.
+    fn directory_fold_after(&self, since: Option<Instant>) -> Option<Arc<directory::Folded>> {
+        match &*self.dir.latest.lock().unwrap() {
+            Some((at, _, f)) if since.is_none_or(|s| *at >= s) => Some(f.clone()),
+            _ => None,
+        }
+    }
+
+    /// Keep `fold` as this server's directory (`folded` is held by the caller), and publish it to readers that
+    /// don't take that lock.
+    fn keep_directory(&self, held: &mut Option<HeldFold>, fold: HeldFold) {
+        *self.dir.latest.lock().unwrap() = Some(fold.clone());
+        *held = Some(fold);
     }
 
     /// The directory as loaded after `since` (none: any load will do), reading the catalog if this
@@ -7335,6 +7353,10 @@ impl Store {
         &self,
         since: Option<Instant>,
     ) -> Result<Arc<directory::Folded>> {
+        // A fold new enough is served at once, even while another caller's load is under way.
+        if let Some(f) = self.directory_fold_after(since) {
+            return Ok(f);
+        }
         let mut held = self.dir.folded.lock().await;
         if let Some((at, _, f)) = &*held
             && since.is_none_or(|s| *at >= s)
@@ -7376,7 +7398,7 @@ impl Store {
         crate::limits::observe(&f.dir);
         // Dated by when the read began, not when it ended: a caller asking for a load after some instant
         // never gets a fold that read the catalog before it, though it finished after.
-        *held = Some((t0, sid, f.clone()));
+        self.keep_directory(&mut held, (t0, sid, f.clone()));
         Ok(f)
     }
 
@@ -7548,7 +7570,7 @@ impl Store {
                 let (table, f) = self.fold_directory(held.as_ref()).await?;
                 let table = table.context("memory_system.directory is gone")?;
                 let sid = table.metadata().current_snapshot().map(|s| s.snapshot_id());
-                *held = Some((read_at, sid, f.clone()));
+                self.keep_directory(&mut held, (read_at, sid, f.clone()));
                 (table, f)
             };
             if let Some((after, events)) = tried.take() {
@@ -7642,7 +7664,7 @@ impl Store {
                 .as_ref()
                 .is_none_or(|(_, _, f)| f.events <= after.events)
             {
-                *held = Some((read_at, sid, after.clone()));
+                self.keep_directory(&mut held, (read_at, sid, after.clone()));
                 // A change this server made holds here at once: an org's limits set now refuse its next write.
                 crate::limits::observe(&after.dir);
             }

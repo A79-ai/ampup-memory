@@ -2192,22 +2192,32 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // Nor its audit: the new acme's admin sees the new org's history only, never who ran the old one,
     // whom it forgot or which keys it had (the directory's log keeps the old org's changes forever),
     // whenever a server wrote it.
-    let (status, body) = admin_as(
-        s,
-        &zed,
-        json!({"op": "audit", "org": "acme", "since_secs": 86_400}),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let events: Value = serde_json::from_str(&body).unwrap();
-    let events = events["events"].as_array().unwrap();
-    // The new acme's own rows are there: its creation, and zed's sign-in this server recorded for it.
-    assert!(
-        events
+    // The new acme's own rows are there: its creation, and zed's sign-in this server recorded for it
+    // (the sign-in is recorded beside the request, so it may land a moment after the answer).
+    let mut body = String::new();
+    let mut signed_in = false;
+    for _ in 0..50 {
+        let (status, got) = admin_as(
+            s,
+            &zed,
+            json!({"op": "audit", "org": "acme", "since_secs": 86_400}),
+        )
+        .await;
+        assert_eq!(status, 200, "{got}");
+        body = got;
+        let events: Value = serde_json::from_str(&body).unwrap();
+        if events["events"]
+            .as_array()
+            .unwrap()
             .iter()
-            .any(|e| e["kind"] == "signin" && e["actor"] == "zed@acme.com"),
-        "{body}"
-    );
+            .any(|e| e["kind"] == "signin" && e["actor"] == "zed@acme.com")
+        {
+            signed_in = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(signed_in, "{body}");
     for old in ["alice@acme.com", "carol@acme.com", "bob@acme.com", "dash"] {
         assert!(
             !body.contains(old),
