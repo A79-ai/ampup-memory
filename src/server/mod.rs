@@ -11373,7 +11373,8 @@ async fn count_key_use(state: &State, via: &SignIn, org: &str) {
 }
 
 /// Row-at-a-time functions over HTTP. `/query` takes a query (see `query`) and returns its answer;
-/// `/search` takes (query, k?) and returns facts; `/episode`
+/// `/search` takes (query, k?) and returns facts (each `weak: true` where it only comes nearest a query
+/// nothing matches well, [`weak_match`]); `/episode`
 /// takes (episode_id, around?, max_chars?) and returns an excerpt of the episode's text centred on
 /// `around` (a fact's quote), or null when the episode doesn't exist or isn't visible.
 async fn search_rows(
@@ -12069,6 +12070,11 @@ async fn facts(
             v["conflict"] = c.to_json();
         }
         origin_json(&mut v, h.origin, h.fact.valid_from);
+        // Only the best of what matched poorly (`weak_match`): the score ranks this answer's facts against each
+        // other, so the nearest facts to a query nothing matches still score high.
+        if weak_match(h.terms_matched, h.distance) {
+            v["weak"] = json!(true);
+        }
         // How many independent sources say it (`crate::corroboration`): for the reader, never for ranking.
         let group: Vec<&crate::Fact> = h.group.iter().collect();
         v["corroboration"] = json!(reads.corroboration(who, &h.fact, &group));
@@ -12225,6 +12231,25 @@ async fn missed_json(
             v
         })
         .collect())
+}
+
+/// Whether a fact search's hit matches its query only weakly: it holds none of the query's informative words
+/// ([`search::fact_terms`]) and its meaning is no nearer the query's than what an unrelated text reaches with the
+/// embedding model (`unrelated_similarity`, or `AMPUP_MEMORY_RANK_WEAK_SIMILARITY`). A search always answers its best
+/// `k` and ranks them against each other, so a query nothing in memory matches still answers facts that score well;
+/// this says which are only the nearest of nothing. Said, never dropped: a paraphrase's best hit sits close above a
+/// nonsense word's. With OpenAI's text-embedding-3-small over one team's memory of 11k sources, a nonsense word's
+/// nearest facts shared none of its words, while every real query's hits shared a word with it.
+fn weak_match(terms_matched: usize, distance: Option<f32>) -> bool {
+    // Squared L2 between unit vectors: cosine is 1 - d/2.
+    let similarity = distance.map(|d| (1.0 - d / 2.0).max(0.0));
+    let floor = || {
+        search::knob(
+            "WEAK_SIMILARITY",
+            search::embed::provider().unrelated_similarity(),
+        )
+    };
+    terms_matched == 0 && similarity.is_none_or(|s| s < floor())
 }
 
 /// A fact's origin in a JSON answer ([`crate::origin`]): `origin`, and for an agent's the `origin_note` a text answer

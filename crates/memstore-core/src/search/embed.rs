@@ -220,6 +220,18 @@ impl Provider {
             } => format!("openrouter {model} ({dims} dims) at {base_url}"),
         }
     }
+
+    /// The cosine similarity below which a text's nearest stored text is no more than what an unrelated text
+    /// reaches with this model: each model spreads unrelated texts over its own range. Measured over a sales
+    /// memory with nonsense queries (best hit) against paraphrased ones: the default local model put nonsense at
+    /// 0.47-0.56 and paraphrases' best hits at 0.56-0.67; OpenAI's text-embedding-3-small put nonsense at
+    /// 0.32-0.39 and paraphrases at 0.42-0.74. Other models take 0.5 until measured.
+    pub fn unrelated_similarity(&self) -> f32 {
+        match self {
+            Provider::Local { code, .. } if code == DEFAULT_LOCAL_MODEL => 0.6,
+            _ => 0.5,
+        }
+    }
 }
 
 /// The fastembed model named `code`: its listed model code (`Xenova/bge-small-en-v1.5`), that
