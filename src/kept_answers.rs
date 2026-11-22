@@ -3,8 +3,11 @@
 //! entity graph.
 //!
 //! - At the same memory state ([`At`]), a reader's answer is the same: it is kept, and answered again at once.
-//! - The state is main's heads and the facts table's snapshot as this server reads them: an answer read before
-//!   the facts table caught up with a commit is worked out again once it has.
+//! - The state is main's visibility state itself (its build, [`crate::Vis::build`], beside its heads) and the facts
+//!   table's snapshot as this server reads them: an answer read before the facts table, or the tables the
+//!   visibility state is built from (an episode's record, an ACL, a decision), caught up with a commit is worked
+//!   out again once they have. Heads alone don't say it: a state built while the episodes table lagged the ledger
+//!   has a commit's heads without its episodes.
 //! - Once main moved on, a reader's last answer is answered at once while the new state's is worked out in the
 //!   background for the next read, but only while memory lost nothing since it was worked out, and for at most
 //!   [`STALE`]. Lost nothing: main's [`crate::Vis::removals`] is the same, so is the scope's loss count
@@ -62,6 +65,9 @@ impl Mark {
 pub struct At {
     /// The heads of the branch read (sorted, as [`crate::Vis::heads`] has them).
     pub heads: Vec<String>,
+    /// The visibility state read ([`crate::Vis::build`]): the same heads can be built into states that hold
+    /// different things while the tables they are built from catch up with each other.
+    vis: u64,
     mark: Mark,
     /// Main's [`crate::Vis::removals`]: an answer is never served past a change in it.
     pub removals: u64,
@@ -75,6 +81,7 @@ impl At {
     pub fn of(mark: Mark, vis: &crate::Vis) -> At {
         At {
             heads: vis.heads().to_vec(),
+            vis: vis.build(),
             mark,
             removals: vis.removals,
             pinned: vec![],

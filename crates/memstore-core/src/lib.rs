@@ -951,6 +951,8 @@ pub struct Vis {
     /// When the full build this state was made from read its tables ([`Vis::extended`]): past
     /// [`VIS_FULL_EVERY`], the next state is built in full.
     full_at: Instant,
+    /// Which build made this state ([`Vis::build`]): never the same for two states built apart.
+    build: u64,
 }
 
 /// The longest states are made from the last one ([`Vis::extended`]) before one is built in full again.
@@ -1300,6 +1302,12 @@ fn ledger_print(batches: &[RecordBatch], ns: &str) -> LedgerPrint {
     (n, a, b)
 }
 
+/// The next [`Vis::build`]: each state built gets one never used before.
+fn next_build() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The next fresh [`Vis::removals`]: a state with no earlier one to compare with gets one never used before.
 fn fresh_removals() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1431,6 +1439,15 @@ impl Vis {
     /// The heads this state sees from (sorted): two states with the same heads read the same commits.
     pub fn heads(&self) -> &[String] {
         &self.heads
+    }
+
+    /// Which build made this state, unique to it: what was worked out from one state holds for the same build, and
+    /// for no other. Two states with the same heads can hold different things: the tables a state is built from
+    /// are each read as this server last cached them, so one built while the episodes table lagged the ledger
+    /// holds a commit without its episodes (a conflict's record, say), which the next build of the same heads has.
+    /// A state kept as it is (only other scopes' ledger rows moved) keeps its build.
+    pub fn build(&self) -> u64 {
+        self.build
     }
 
     /// Why this main state, built from the tables `built_from`, must be built again before a read of the tables
@@ -2065,6 +2082,7 @@ impl Vis {
             ledger_print: print,
             built_at: read_at,
             full_at: self.full_at,
+            build: next_build(),
         })
     }
 
@@ -8739,6 +8757,7 @@ impl Store {
                 ledger_print: print,
                 built_at: read_at,
                 full_at: read_at,
+                build: next_build(),
             };
             vis.removals = match &prev {
                 Some(p) => match vis.lost_since(p) {
