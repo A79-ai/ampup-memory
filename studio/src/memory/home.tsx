@@ -65,6 +65,41 @@ function useGot<T>(key: string, on: boolean, load: () => Promise<T>): { data?: T
   return { data: mine?.data, done: !on || mine !== null };
 }
 
+/** How often, and how many times, Home asks again for the root's counts while the server is still counting them. */
+const RECOUNT_MS = 2000;
+const RECOUNT_TIMES = 30;
+
+/**
+ * The Explorer's root, with each folder's count: asked again while some folder has no count yet (the server counts
+ * a large memory in the background and answers the folders without counts meanwhile).
+ */
+function useRoot(key: string, sel: HomeProps["sel"]): { data?: Listing; done: boolean } {
+  const [got, setGot] = useState<Got<Listing> | null>(null);
+  useEffect(() => {
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const ask = (left: number) => {
+      browse<Listing>({ op: "ls", path: [] }, sel).then(
+        (data) => {
+          if (!live) return;
+          setGot({ key, data });
+          if (left > 0 && data.children.some((c) => c.count == null)) {
+            timer = setTimeout(() => ask(left - 1), RECOUNT_MS);
+          }
+        },
+        () => live && setGot((g) => (g?.key === key && g.data ? g : { key, failed: true })),
+      );
+    };
+    ask(RECOUNT_TIMES);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [key]);
+  const mine = got?.key === key ? got : null;
+  return { data: mine?.data, done: mine !== null };
+}
+
 function useRead<T>(key: string, on: boolean, load: () => Promise<T>): T | undefined {
   return useGot(key, on, load).data;
 }
@@ -99,7 +134,7 @@ export function Home({
   const since = useMemo(() => Date.now() * 1000 - WEEK_US, [key]);
 
   // What the memory holds: the Explorer's root, with each folder's count.
-  const rootGot = useGot(key, true, () => browse<Listing>({ op: "ls", path: [] }, sel));
+  const rootGot = useRoot(key, sel);
   const root = rootGot.data;
   // Each source and when it last brought something.
   const sources = useRead(key, true, () =>
@@ -143,8 +178,14 @@ export function Home({
   );
   const dream = dreamGot.data;
 
-  const count = (name: string) => root?.children.find((c) => c.name === name)?.count ?? 0;
-  const empty = root !== undefined && count("sources") === 0 && count("entities") === 0;
+  // A folder's count, null while the server is still counting it (a large memory's first read since a restart).
+  const counted = (name: string): number | null => {
+    const c = root?.children.find((c) => c.name === name);
+    return c === undefined ? (root ? 0 : null) : (c.count ?? null);
+  };
+  const count = (name: string) => counted(name) ?? 0;
+  // Empty only once counted: a memory still being counted is never said to be empty.
+  const empty = root !== undefined && counted("sources") === 0 && counted("entities") === 0;
 
   const weekFacts = useMemo(() => {
     if (!facts) return null;
@@ -393,7 +434,11 @@ export function Home({
                       ["skills", "skills"],
                     ] as const
                   ).map(([name, label]) =>
-                    name === "sources" || name === "entities" || count(name) > 0 ? (
+                    counted(name) === null ? (
+                      name === "sources" || name === "entities" ? (
+                        <TileSkeleton key={name} />
+                      ) : null
+                    ) : name === "sources" || name === "entities" || count(name) > 0 ? (
                       <Tile
                         key={name}
                         href={href({ kind: "folder", path: [name] })}
