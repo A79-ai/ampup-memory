@@ -11904,15 +11904,14 @@ async fn load_plan_once(catalog: &dyn Catalog, ns: &str) -> Result<(Table, Vec<F
     let tasks = match table.metadata().current_snapshot() {
         None => vec![],
         Some(_) => {
-            table
-                .scan()
-                .select_all()
-                .with_concurrency_limit(LOAD_CONCURRENCY)
-                .build()?
-                .plan_files()
-                .await?
-                .try_collect()
-                .await?
+            planned(
+                table
+                    .scan()
+                    .select_all()
+                    .with_concurrency_limit(LOAD_CONCURRENCY)
+                    .build()?,
+            )
+            .await?
         }
     };
     // A plan that takes long says where: the table's metadata, or listing its files from the manifests.
@@ -12204,15 +12203,27 @@ const LOAD_CONCURRENCY: usize = 64;
 
 /// Every scan task of the table's current snapshot.
 async fn plan_all(table: &Table) -> Result<Vec<FileScanTask>> {
-    Ok(table
-        .scan()
-        .select_all()
-        .with_concurrency_limit(LOAD_CONCURRENCY)
-        .build()?
-        .plan_files()
-        .await?
-        .try_collect()
-        .await?)
+    planned(
+        table
+            .scan()
+            .select_all()
+            .with_concurrency_limit(LOAD_CONCURRENCY)
+            .build()?,
+    )
+    .await
+}
+
+/// Every scan task `scan` plans, or an error, never part of them. The planner reads the manifests in tasks it
+/// spawns, and once the runtime is shutting down those are cancelled without a word: the plan's stream just ends, a
+/// few files or none into the table, and the caller would take a table missing files for the whole table. So a plan
+/// is answered only while the runtime still runs a task spawned after it (shutting down is for good, so one that
+/// runs says none of the planner's was cancelled).
+async fn planned(scan: iceberg::scan::TableScan) -> Result<Vec<FileScanTask>> {
+    let tasks = scan.plan_files().await?.try_collect().await?;
+    tokio::spawn(async {})
+        .await
+        .context("the runtime is shutting down: a plan made now may be missing files")?;
+    Ok(tasks)
 }
 
 /// The manifest list of `snapshot`; none for an encrypted one.
@@ -12326,11 +12337,17 @@ async fn read_appended(
         if full_keys != keys || misread.is_some() {
             eprintln!(
                 "AMPUP_MEMORY_CHECK_PLAN: the incremental plan of {} differs from the full plan: {} files only in it, \
-                 {} only in the full plan, new file read differently: {:?}",
+                 {} only in the full plan, new file read differently: {:?} (the full plan holds {} files, the snapshot \
+                 says {:?})",
                 meta.location(),
                 keys.difference(&full_keys).count(),
                 full_keys.difference(&keys).count(),
-                misread.map(|t| &t.data_file_path)
+                misread.map(|t| &t.data_file_path),
+                full.len(),
+                current
+                    .summary()
+                    .additional_properties
+                    .get("total-data-files")
             );
             std::process::abort();
         }
@@ -12610,7 +12627,7 @@ pub async fn scan_rows(
     if let Some(f) = filter {
         scan = scan.with_filter(f);
     }
-    let tasks: Vec<FileScanTask> = scan.build()?.plan_files().await?.try_collect().await?;
+    let tasks = planned(scan.build()?).await?;
     let reads = tasks.into_iter().map(|t| read_task(table, t));
     Ok(futures::future::try_join_all(reads)
         .await?
@@ -12735,14 +12752,7 @@ async fn live_rows(table: &Table) -> Result<Option<u64>> {
     {
         return Ok(Some(n));
     }
-    let tasks: Vec<FileScanTask> = table
-        .scan()
-        .select_all()
-        .build()?
-        .plan_files()
-        .await?
-        .try_collect()
-        .await?;
+    let tasks = planned(table.scan().select_all().build()?).await?;
     if tasks.iter().any(|t| !t.deletes.is_empty()) {
         return Ok(None);
     }
