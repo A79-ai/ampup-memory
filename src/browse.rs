@@ -965,28 +965,58 @@ async fn notes(store: &Store, session: &Session, who: &Principal, eps: &[Ep]) ->
 }
 
 /// The caller's own sessions among `eps`, each with the folders it is filed under (below `sessions/`): `ended/<day>`
-/// a session's record, `<harness>/<repo>` what a coding session's hooks kept as it went.
+/// a session's record, `<harness>/<repo>` what a coding session's hooks kept as it went. One entry per session, its
+/// latest save: a session's conversation is kept again at every step (each a new version of one document), and its
+/// record and transcript come beside it, so listing every episode showed one session dozens of times.
 fn filed<'a>(eps: &'a [Ep], who: &Principal) -> Vec<(Vec<String>, &'a Ep)> {
     let me = who.user();
-    eps.iter()
-        .filter_map(|e| {
-            let (author, rest) = crate::profile::author_of(&e.source)?;
-            if !author.eq_ignore_ascii_case(me) {
-                return None;
-            }
-            let at: Vec<String> = if crate::session_record_source(&e.source).is_some()
-                || rest.starts_with("session:")
-            {
-                vec!["ended".into(), day(e.occurred_at)]
+    let mut latest: BTreeMap<(bool, &str, &str), &Ep> = BTreeMap::new();
+    for e in eps {
+        let Some((author, rest)) = crate::profile::author_of(&e.source) else {
+            continue;
+        };
+        if !author.eq_ignore_ascii_case(me) {
+            continue;
+        }
+        // (ended, the folder's key, the session): an ended session's records by its id; a hook's note by its source.
+        let key =
+            if crate::session_record_source(&e.source).is_some() || rest.starts_with("session:") {
+                (true, "", session_of(rest))
             } else if crate::keep::hook_session_note(&e.source) {
+                (false, rest, "")
+            } else {
+                continue;
+            };
+        let held = latest.entry(key).or_insert(e);
+        if (e.occurred_at, e.recorded_at, &e.id) > (held.occurred_at, held.recorded_at, &held.id) {
+            *held = e;
+        }
+    }
+    latest
+        .into_iter()
+        .map(|((ended, rest, _), e)| {
+            let at: Vec<String> = if ended {
+                vec!["ended".into(), day(e.occurred_at)]
+            } else {
                 let parts: Vec<&str> = rest.split(':').collect();
                 vec![parts[0].into(), parts[1].into()]
-            } else {
-                return None;
             };
-            Some((at, e))
+            (at, e)
         })
         .collect()
+}
+
+/// The session a record of it is of, from its source past its author: `memstore:session:<id>` (and its
+/// `…:conversation`), `memstore:transcript:<harness>:<repo>:<id>`, or the older `session:<id>`.
+fn session_of(rest: &str) -> &str {
+    if let Some(r) = rest.strip_prefix(crate::TRANSCRIPT_SOURCE) {
+        return r.rsplit_once(':').map_or(r, |(_, id)| id);
+    }
+    let r = rest
+        .strip_prefix(crate::SESSION_SOURCE)
+        .or_else(|| rest.strip_prefix("session:"))
+        .unwrap_or(rest);
+    r.split(':').next().unwrap_or(r)
 }
 
 /// A note's or a session's title: its first line that says something, at most 90 characters.
