@@ -7164,15 +7164,6 @@ impl Store {
         .await
     }
 
-    /// Whether `memory_system.<name>` exists (see [`Store::has_table`]).
-    async fn system_table_exists(&self, name: &str) -> Result<bool> {
-        self.has_table(&TableIdent::new(
-            NamespaceIdent::new(SYSTEM_NS.into()),
-            name.into(),
-        ))
-        .await
-    }
-
     /// The directory table as it is now; none before the first change.
     async fn directory_table(&self) -> Result<Option<Table>> {
         let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), DIRECTORY.into());
@@ -7573,14 +7564,13 @@ impl Store {
     /// they were recorded. Empty before the first. Read fresh, not from the cache: connectors check a
     /// delivery against it moments after the installation is registered, maybe on another server.
     pub async fn installation_events(&self) -> Result<Vec<people::installations::Event>> {
-        if !self.system_table_exists(INSTALLATIONS).await? {
-            return Ok(vec![]);
-        }
-        let ident = TableIdent::new(NamespaceIdent::new(SYSTEM_NS.into()), INSTALLATIONS.into());
-        let table = self.catalog().load_table(&ident).await?;
+        // As the catalog holds them now (the table loaded on every call, so a register or revoke on any server
+        // shows at once), decoded only from the files appended since this server last read them: the table gains a
+        // data file per change, and reading every one of them on every list or check cost seconds. No table yet:
+        // none. Concurrent reads take turns on the table's load lock, one catalog read each.
         let mut events = vec![];
-        for b in scan_rows(&table, None, None).await? {
-            events.extend(installation_batch(&b));
+        for b in self.side_rows_now(SYSTEM_NS, INSTALLATIONS).await?.iter() {
+            events.extend(installation_batch(b));
         }
         events.sort_by_key(|e| e.at);
         Ok(events)
