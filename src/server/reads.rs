@@ -476,18 +476,18 @@ impl Reads {
         who: &Principal,
         ids: &[String],
     ) -> Result<HashMap<String, (usize, Episode)>> {
+        // Every scope at once: each reads only the episodes it holds and the caller may read there, so an episode
+        // is read twice only where two scopes hold it. Each keeps the first scope's.
+        let found = futures::future::try_join_all(
+            self.sessions()
+                .map(|s| s.episodes(store, who, ids))
+                .collect::<Vec<_>>(),
+        )
+        .await?;
         let mut out: HashMap<String, (usize, Episode)> = HashMap::new();
-        for (i, s) in self.sessions().enumerate() {
-            let todo: Vec<String> = ids
-                .iter()
-                .filter(|id| !out.contains_key(*id))
-                .cloned()
-                .collect();
-            if todo.is_empty() {
-                break;
-            }
-            for (id, ep) in s.episodes(store, who, &todo).await? {
-                out.insert(id, (i, ep));
+        for (i, eps) in found.into_iter().enumerate() {
+            for (id, ep) in eps {
+                out.entry(id).or_insert((i, ep));
             }
         }
         self.note(out.len(), out.keys().map(String::as_str));
@@ -503,11 +503,14 @@ impl Reads {
         values: &[String],
         valid_at: Option<i64>,
     ) -> Result<Vec<Fact>> {
-        let mut out = self.own.read_in(store, who, col, values, valid_at).await?;
-        for s in &self.also {
-            out.extend(s.read_in(store, who, col, values, valid_at).await?);
-        }
-        Ok(out)
+        // Every scope at once, the caller's own first in the answer.
+        let found = futures::future::try_join_all(
+            self.sessions()
+                .map(|s| s.read_in(store, who, col, values, valid_at))
+                .collect::<Vec<_>>(),
+        )
+        .await?;
+        Ok(found.into_iter().flatten().collect())
     }
 
     /// [`Session::read_where`] in every scope read, the caller's own first.
@@ -518,11 +521,14 @@ impl Reads {
         filter: &search::Filter,
         valid_at: Option<i64>,
     ) -> Result<Vec<Fact>> {
-        let mut out = self.own.read_where(store, who, filter, valid_at).await?;
-        for s in &self.also {
-            out.extend(s.read_where(store, who, filter, valid_at).await?);
-        }
-        Ok(out)
+        // Every scope at once, the caller's own first in the answer.
+        let found = futures::future::try_join_all(
+            self.sessions()
+                .map(|s| s.read_where(store, who, filter, valid_at))
+                .collect::<Vec<_>>(),
+        )
+        .await?;
+        Ok(found.into_iter().flatten().collect())
     }
 
     /// The first scope read (its index) holding episode `id` where the caller may read it.
