@@ -136,6 +136,10 @@ struct State {
     /// loaded only the scopes someone reads: a new server's first caller finds them as warm as the last one found
     /// the old server's, and a scope nobody has read for [`keep_warm_idle`] is left to its next reader.
     read_at: std::sync::Mutex<HashMap<Scope, Instant>>,
+    /// When `/installations` last gave a held list, so [`keep_warm`] keeps the cached installations from passing the
+    /// hard staleness limit while such lists come now and then (a plan page opened every few minutes), and stops when
+    /// they don't.
+    installations_listed_at: std::sync::Mutex<Option<Instant>>,
     /// Orgs' identity providers and service keys as last read from the directory, and when.
     providers: std::sync::Mutex<Option<(std::time::Instant, DirectoryAuth)>>,
     /// Seals orgs' provider client secrets for the directory, and opens them (`AMPUP_MEMORY_SECRET_KEY`).
@@ -665,6 +669,7 @@ pub async fn serve_with(
             || std::env::var("AMPUP_MEMORY_DIRECTORY").is_ok_and(|v| v == "required"),
         served: Default::default(),
         read_at: Default::default(),
+        installations_listed_at: Default::default(),
         providers: Default::default(),
         secret_key,
         secret_env: options.secret_env,
@@ -3781,7 +3786,17 @@ async fn installation_op(
                 ))
                 .into());
             }
-            let now = inst::fold(&store.installation_events().await?);
+            // `held: true` asks for a count shown to a person (a plan's connected apps), read from the cached table
+            // (`Store::installation_events_held`): a change on another server shows within the hard staleness limit.
+            // Without it a list is read as the table is now, as `get`, `register` and `revoke` are, for a caller that
+            // acts on what it lists or shows a change it just made.
+            let events = if req["held"] == true {
+                *state.installations_listed_at.lock().unwrap() = Some(Instant::now());
+                store.installation_events_held().await?
+            } else {
+                store.installation_events().await?
+            };
+            let now = inst::fold(&events);
             let list: Vec<_> = now
                 .values()
                 .filter(|i| {
@@ -4755,6 +4770,14 @@ async fn keep_warm(st: Arc<State>) {
         // A touch reloads only what is half way to the hard limit: what a read refreshed lately (a scope in use) is
         // left as it is, and the rest is reloaded every other touch or so, never at each one.
         let fresh_enough = store.hard_staleness() / 2;
+        // The installations a held list reads, while such lists still come.
+        let listed = *st.installations_listed_at.lock().unwrap();
+        if listed.is_some_and(|at| at.elapsed() < keep_warm_idle())
+            && let Err(e) =
+                Store::refreshing_after(fresh_enough, store.installation_events_held()).await
+        {
+            eprintln!("keep-warm of the installations failed: {e:#}");
+        }
         for scope in scopes {
             let t = Instant::now();
             match Store::refreshing_after(fresh_enough, search::warm(&store, &scope)).await {

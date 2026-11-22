@@ -7672,6 +7672,21 @@ impl Store {
         Ok(events)
     }
 
+    /// The installation events as [`Store::installation_events`] gives them, from the cached table as other side
+    /// tables are read ([`Store::side_rows`]): refreshed behind a read once `AMPUP_MEMORY_MAX_STALENESS_MS` old, and
+    /// waited for only when not cached yet or past `AMPUP_MEMORY_HARD_STALENESS_MS`. So a register or revoke on
+    /// another server shows here within the hard staleness limit at most, and on the read after the next refresh
+    /// behind one; this server's own changes show at once (they drop the cached rows). For a count shown to a person
+    /// (an org's connected apps), not for a check that acts on an installation: those read the table as it is now.
+    pub async fn installation_events_held(&self) -> Result<Vec<people::installations::Event>> {
+        let mut events = vec![];
+        for b in self.side_rows(SYSTEM_NS, INSTALLATIONS).await?.iter() {
+            events.extend(installation_batch(b));
+        }
+        events.sort_by_key(|e| e.at);
+        Ok(events)
+    }
+
     /// Record the installation events `plan` makes from the installations as they stand, as one
     /// commit that fails if anyone else wrote since they were read; then read again and re-plan, up
     /// to [`DIRECTORY_ATTEMPTS`] times. Plans are idempotent (registering what is registered makes
