@@ -7415,6 +7415,13 @@ async fn handle(
             },
         });
     }
+    // A session's start from a caller this server last counted at the day's most entries is refused here, before the
+    // request pins or reads anything: a hook at the cap tries again at each prompt, and each try cost seconds.
+    if let Some(who) = &who
+        && let Some(r) = capped_start(&scope, who, &path, &body)
+    {
+        return Ok(r);
+    }
     // What the request reads: the selected branch, pinned to the selected workspace snapshot if any.
     let store = state.store.read().unwrap().clone();
     let session = match crate::workspace::read_session(
@@ -7506,6 +7513,14 @@ async fn handle(
             crate::echo::note(&scope, who.user(), &reads.took().1);
             // And which facts, to check against how the session went (`crate::served_checks`).
             crate::served_checks::note(&scope, who.user(), &reads.served_facts());
+        }
+        // A start refused at a most a day says when one more fits, as the next start (refused before it reads) will.
+        if answer
+            .as_ref()
+            .is_some_and(|v| v["result"]["isError"] == true)
+            && let Some(r) = capped_start(&scope, &who, "/mcp", &body)
+        {
+            return Ok(r);
         }
         return Ok(match answer {
             Some(v) => reply(StatusCode::OK, v),
@@ -7894,6 +7909,13 @@ async fn handle(
         }
         return Ok(match done {
             Ok(v) => reply(StatusCode::OK, v),
+            // A start past the day's most says when one more fits, as the next start (refused before it reads) will.
+            Err(_)
+                if path == "/sessions"
+                    && let Some(r) = capped_start(&scope, &who, &path, &body) =>
+            {
+                r
+            }
             Err(e) => sessions_reply(e),
         });
     }
@@ -15555,6 +15577,48 @@ fn served_json(served: &crate::sessions::Served) -> Value {
             json!({"situation": null, "advice": null, "advice_pending": ADVICE_PENDING})
         }
     }
+}
+
+/// The refusal of a session's start (`POST /sessions`, or `start_session` on `/mcp` or `/mcp/hook`) from `who`, when
+/// this server last counted them at a most a day in `scope` ([`crate::qa_log::capped`]); None for any other request,
+/// or a caller not known to be capped. It reads nothing but the body.
+/// - `/sessions`: 429, with when one more fits as `Retry-After` and `retry_after_secs`.
+/// - `/mcp`: the tool's own answer, an error (`isError`) saying so, with `retry_after_secs` in its `_meta`. Never an
+///   HTTP error: an MCP host can take one for the connection failing.
+fn capped_start(
+    scope: &Scope,
+    who: &Principal,
+    path: &str,
+    body: &[u8],
+) -> Option<Response<Full<Bytes>>> {
+    if path != "/sessions" && path != "/mcp" {
+        return None;
+    }
+    let (why, secs) = crate::qa_log::capped(scope, who.user())?;
+    let answer = Response::builder().header("content-type", "application/json");
+    if path == "/mcp" {
+        let v: Value = serde_json::from_slice(body).ok()?;
+        if v["method"] != "tools/call" || v["params"]["name"] != "start_session" {
+            return None;
+        }
+        let call = json!({"jsonrpc": "2.0", "id": v["id"], "result": {
+            "content": [{"type": "text", "text": why}], "isError": true,
+            "_meta": {"retry_after_secs": secs, "daily_cap": true}}});
+        return Some(
+            answer
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from(call.to_string())))
+                .unwrap(),
+        );
+    }
+    let refused = json!({"error": why, "retry_after_secs": secs, "daily_cap": true});
+    Some(
+        answer
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header(hyper::header::RETRY_AFTER, secs.to_string())
+            .body(Full::new(Bytes::from(refused.to_string())))
+            .unwrap(),
+    )
 }
 
 /// A sessions route's error as its HTTP answer.

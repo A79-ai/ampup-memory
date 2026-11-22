@@ -355,6 +355,80 @@ pub async fn check_all(
         .map(|_| ())
 }
 
+/// The window the day's most entries is counted over (µs).
+const DAY_MICROS: i64 = 86_400_000_000;
+
+/// How long a refusal [`capped`] answers without counting again: an admin clearing empty sessions takes rows off a
+/// count, and another server may have counted since. Past it the next request counts as [`entries_cap`] does.
+const CAPPED_RECHECK: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A most a day a session's start is refused at: the log's entries ([`max_per_day`]), or the sessions started
+/// (`AMPUP_MEMORY_SESSIONS_PER_DAY`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Cap {
+    Entries,
+    Sessions,
+}
+
+/// Per scope (namespace), user and cap reached: until when (µs) one more fits, the most, and when that was counted.
+type Capped = HashMap<(String, String, Cap), (i64, usize, std::time::Instant)>;
+
+/// Who in which scope is at which most a day ([`Capped`]): set by [`entries_cap`] and by a session's start, read by
+/// [`capped`] before a session's start reads anything.
+static CAPPED: std::sync::LazyLock<std::sync::Mutex<Capped>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Notes whether one more entry or session (`cap`) from `user` would pass the day's most (`max`), given when each of
+/// theirs in the window was recorded (`times`, oldest first): then until the oldest one that must leave the window has.
+pub(crate) fn note_capped(scope: &Scope, user: &str, cap: Cap, times: &[i64], max: usize) {
+    let key = (scope.namespace(), user.to_string(), cap);
+    let mut capped = CAPPED.lock().unwrap();
+    match times.get(times.len().saturating_sub(max)) {
+        Some(t) if times.len() >= max => {
+            capped.insert(key, (t + DAY_MICROS, max, std::time::Instant::now()));
+        }
+        _ => {
+            capped.remove(&key);
+        }
+    }
+    // Entries past their time go with each note, so the map holds only who is capped now.
+    let now = now_micros();
+    capped.retain(|_, (until, _, _)| *until > now);
+}
+
+/// When `user` is at a most a day in `scope` as last counted here (within [`CAPPED_RECHECK`]): the refusal and the
+/// seconds until one more fits (the later of the two caps when both are reached). Reads nothing: for refusing a capped
+/// caller's next session before the request does any other work.
+pub(crate) fn capped(scope: &Scope, user: &str) -> Option<(String, u64)> {
+    let now = now_micros();
+    let (cap, max, left) = {
+        let all = CAPPED.lock().unwrap();
+        [Cap::Entries, Cap::Sessions]
+            .into_iter()
+            .filter_map(|cap| {
+                let (until, max, at) = *all.get(&(scope.namespace(), user.to_string(), cap))?;
+                (until > now && at.elapsed() < CAPPED_RECHECK).then_some((cap, max, until - now))
+            })
+            .max_by_key(|(_, _, left)| *left)?
+    };
+    let secs = (left as u64).div_ceil(1_000_000);
+    let what = match cap {
+        Cap::Entries => "logged",
+        Cap::Sessions => "started",
+    };
+    let things = match cap {
+        Cap::Entries => "entries",
+        Cap::Sessions => "sessions",
+    };
+    Some((
+        format!(
+            "daily cap reached, retry after {secs} s: {user} has {what} {max} or more {things} in {scope} today, \
+             the most a day"
+        ),
+        secs,
+    ))
+}
+
 /// Refused once `who` has added a day's most rows to the scope's log (answers, runs, sessions and their steps).
 pub(crate) async fn daily_cap(store: &Store, scope: &Scope, who: &Principal) -> Result<()> {
     entries_cap(store, scope, who, 1).await
@@ -367,10 +441,12 @@ pub(crate) async fn entries_cap(
     who: &Principal,
     adding: usize,
 ) -> Result<()> {
-    let today = store
-        .qa_rows_since(scope, who.user(), now_micros() - 86_400_000_000)
+    let times = store
+        .qa_row_times_since(scope, who.user(), now_micros() - DAY_MICROS)
         .await?;
+    let today = times.len();
     let max = max_per_day();
+    note_capped(scope, who.user(), Cap::Entries, &times, max);
     if today + adding > max {
         let who = who.user();
         return Err(Refused(if adding == 1 {
@@ -958,17 +1034,20 @@ fn newest(view: &View, chunks: &[Arc<Vec<Row>>], goal: Option<&str>) -> Vec<Logg
 pub(crate) trait StoreQaLog {
     async fn write_qa_rows(&self, scope: &Scope, actor: &str, rows: &[Logged]) -> Result<()>;
     async fn write_qa(&self, scope: &Scope, actor: &str, l: &Logged) -> Result<()>;
-    async fn qa_rows_since(&self, scope: &Scope, asker: &str, since: i64) -> Result<usize>;
+    async fn qa_rows_since(&self, scope: &Scope, asker: &str, since: i64) -> Result<usize> {
+        Ok(self.qa_row_times_since(scope, asker, since).await?.len())
+    }
+    async fn qa_row_times_since(&self, scope: &Scope, asker: &str, since: i64) -> Result<Vec<i64>>;
 }
 
 impl StoreQaLog for Store {
-    /// Rows `asker` added to the log since `since` (µs), ratings included; not the one row ending a session
-    /// `empty` (an admin's `clear_empty_sessions` writes one per session it clears, in the asker's name). Its
-    /// start was a row of its own, which counts, as does any other row of it.
-    async fn qa_rows_since(&self, scope: &Scope, asker: &str, since: i64) -> Result<usize> {
+    /// When each row `asker` added to the log since `since` (µs) was recorded, oldest first, ratings included; not
+    /// the one row ending a session `empty` (an admin's `clear_empty_sessions` writes one per session it clears, in
+    /// the asker's name). Its start was a row of its own, which counts, as does any other row of it.
+    async fn qa_row_times_since(&self, scope: &Scope, asker: &str, since: i64) -> Result<Vec<i64>> {
         let rows = self.side_rows(&scope.namespace(), QA_LOG).await?;
         let mut ended_empty = std::collections::HashSet::new();
-        let mut n = 0;
+        let mut n = vec![];
         for b in rows.iter() {
             let ended_by = optional_strings(b, "ended_by");
             for (((a, t), e), id) in strings(b, "asker")
@@ -983,9 +1062,10 @@ impl StoreQaLog for Store {
                 if e.as_deref() == Some("empty") && ended_empty.insert(id) {
                     continue;
                 }
-                n += 1;
+                n.extend(t);
             }
         }
+        n.sort_unstable();
         Ok(n)
     }
 

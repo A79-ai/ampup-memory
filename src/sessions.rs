@@ -386,7 +386,7 @@ pub async fn start(
         return Err(refuse(format!("no session {n} that you started")));
     }
     // A run that kept no transcript (a summarizer's) ends its session discarded: it never counts toward the cap.
-    let mut logged: std::collections::HashSet<String> = all
+    let mut logged: std::collections::HashMap<String, i64> = all
         .into_iter()
         .filter(|l| {
             l.kind.as_deref() == Some(KIND)
@@ -394,7 +394,7 @@ pub async fn start(
                 && l.asked_at >= since
                 && !discarded(l)
         })
-        .map(|l| l.answer_id)
+        .map(|l| (l.answer_id, l.asked_at))
         .collect();
     crate::phases::mark("sessions today");
     let harness = text(args, "harness").map(|h| head(h, 40));
@@ -448,13 +448,14 @@ pub async fn start(
     // cap while their rows wait for the flush.
     let (server, ns) = (store.server_id(), scope.namespace());
     let mut buffer = BUFFER.lock().unwrap();
-    logged.retain(|id| {
+    logged.retain(|id, _| {
         !buffer
             .get(&key(store, scope, id))
             .is_some_and(|h| discarded(&h.l))
     });
-    let today = logged.len()
-        + buffer
+    let mut times: Vec<i64> = logged.values().copied().collect();
+    times.extend(
+        buffer
             .iter()
             .filter(|((s, n, id), h)| {
                 *s == server
@@ -463,9 +464,20 @@ pub async fn start(
                     && h.l.kind.as_deref() == Some(KIND)
                     && h.l.asked_at >= since
                     && !discarded(&h.l)
-                    && !logged.contains(id)
+                    && !logged.contains_key(id)
             })
-            .count();
+            .map(|(_, h)| h.l.asked_at),
+    );
+    times.sort_unstable();
+    let today = times.len();
+    // Noted so the caller's next start is refused before it reads anything (`crate::qa_log::capped`).
+    crate::qa_log::note_capped(
+        scope,
+        who.user(),
+        crate::qa_log::Cap::Sessions,
+        &times,
+        max_per_day(),
+    );
     if today >= max_per_day() {
         return Err(refuse(format!(
             "{} has started {today} sessions in {scope} today, the most a day",
