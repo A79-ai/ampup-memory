@@ -3797,16 +3797,188 @@ async fn ranked(
         }
     };
 
-    // Embedding and storage reads are independent. Record each completion separately so a slow search
-    // still says which one it waited for, even when they finish out of order.
+    // The query's embedding is all a vector list waits for. Everything a keyword list needs (the index, its files,
+    // the unindexed tail's vectors, the terms to search), the keyword lists themselves and their rows are read
+    // while it is computed: on a production deployment the embedding took 0.3-1 s of a search, and the keyword
+    // lists with their rows another 0.1-1 s after it. Each completion is recorded on its own, so a slow search
+    // still says which it waited for.
     // `tail` is every current file the index doesn't hold, read directly below. Index rows are
     // trusted only for files that are still current with the same deletes.
-    let (q_vec, found) = tokio::join!(
+    // Borrowed by the reads below that run at once; logged when the search ends.
+    let slow = &slow;
+    let user_sql = filter.map(Filter::to_sql);
+    // Open rows are searched without a prefilter. Closed rows (the small part) are prefiltered
+    // to those still valid at `valid_at`; at the end of time (`i64::MAX`, "current") none can
+    // be, so that part is skipped.
+    let parts_of = |index: &OpenIndex| -> Vec<(Dataset, Option<String>)> {
+        [
+            index.open.as_ref().map(|d| (d.clone(), user_sql.clone())),
+            index
+                .closed
+                .as_ref()
+                .filter(|_| valid_at != Some(i64::MAX))
+                .map(|d| {
+                    let time = valid_at.map(|t| {
+                        format!("(valid_from IS NULL OR valid_from <= {t}) AND valid_to > {t}")
+                    });
+                    let both = match (time, &user_sql) {
+                        (Some(t), Some(u)) => Some(format!("({t}) AND ({u})")),
+                        (t, u) => t.or(u.clone()),
+                    };
+                    (d.clone(), both)
+                }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    };
+    let fetch = pool;
+    // Every ranked list of every part, in the order its rows are taken: per part each keyword ranking and the
+    // vector one; with a time named, also the best keyword and nearest matches stated in it, so the facts of
+    // that time are candidates however many others match better. A vector list is listed only with a query
+    // vector (below).
+    let lists_of = |parts: &[(Dataset, Option<String>)], keyword: usize| {
+        let mut out: Vec<(usize, Option<usize>, Option<String>)> = vec![];
+        for (part, (_, filter)) in parts.iter().enumerate() {
+            out.extend(
+                (0..keyword)
+                    .map(Some)
+                    .chain([None])
+                    .map(|s| (part, s, filter.clone())),
+            );
+            if let Some(w) = &window {
+                let only = format!("valid_from >= {} AND valid_from < {}", w.from, w.to);
+                let only = match filter {
+                    Some(f) => format!("({f}) AND ({only})"),
+                    None => only,
+                };
+                let first = (keyword > 0).then_some(Some(0));
+                out.extend(
+                    first
+                        .into_iter()
+                        .chain([None])
+                        .map(|s| (part, s, Some(only.clone()))),
+                );
+            }
+        }
+        out
+    };
+    let fts = |q: &lance_index::scalar::inverted::query::FtsQuery| {
+        FullTextSearchQuery::new_query(q.clone())
+    };
+    // One list's row ids, by keyword ranking `signal` or (None) by the query vector `q`.
+    let list = async |ds: &Dataset,
+                      part: usize,
+                      signal: Option<usize>,
+                      filter: Option<String>,
+                      keyword: &[(lance_index::scalar::inverted::query::FtsQuery, f32)],
+                      q: Option<&Float32Array>|
+           -> Result<Vec<(u64, Option<f32>)>> {
+        let t = std::time::Instant::now();
+        // Over-fetch: visibility filtering happens after ranking. The keyword limit must be on
+        // the query, which makes the index return the BM25 top-k; a scanner limit would
+        // truncate an unranked match stream instead.
+        let mut scan = ds.scan();
+        if let Some(f) = &filter {
+            scan.filter(f)?.prefilter(true);
+        }
+        let flat = match (signal, q) {
+            (None, Some(q)) => {
+                probe(scan.nearest("vec", q, fetch)?);
+                // A part with no vector index is searched by its embeddings held in memory.
+                rows::nearest_flat(ds, "vec", q, fetch, filter.as_deref()).await?
+            }
+            (Some(s), _) => {
+                scan.full_text_search(fts(&keyword[s].0).limit(Some(fetch as i64)))?;
+                None
+            }
+            (None, None) => anyhow::bail!("a vector list without a query vector"),
+        };
+        let how = match (signal, flat.is_some()) {
+            (Some(s), _) => format!("keyword {s}"),
+            (None, true) => "flat".to_string(),
+            (None, false) => "vector".to_string(),
+        };
+        let ids = match flat {
+            Some(ids) => ids,
+            None => rows::ids(scan).await?,
+        };
+        if let Ok(mut l) = slow.lists.lock() {
+            l.push(format!(
+                "part {part} {how} {} ms {} rows",
+                t.elapsed().as_millis(),
+                ids.len()
+            ));
+        }
+        Ok(ids)
+    };
+    // What the vector side needs from the keyword side: the parts and how many keyword rankings there are, once the
+    // index is open; then the ids the keyword lists named in each part, whose rows are read there (with their
+    // embedding). A side that fails drops its sender, and the other stops waiting on it.
+    let (setup_tx, setup_rx) =
+        tokio::sync::oneshot::channel::<(Vec<(Dataset, Option<String>)>, usize)>();
+    let (named_tx, named_rx) = tokio::sync::oneshot::channel::<Vec<HashSet<u64>>>();
+    let (vector_side, found) = tokio::join!(
         async {
             // None without an embedder (the local model not fetched, and offline): keyword lists alone.
             let v = embed_query(query).await;
             slow.mark("embed");
-            Ok::<_, anyhow::Error>(v.map(Float32Array::from))
+            let q_vec = v.map(Float32Array::from);
+            let (Some(q), Ok((parts, keywords))) = (q_vec.as_ref(), setup_rx.await) else {
+                return Ok::<_, anyhow::Error>((q_vec, vec![], vec![]));
+            };
+            // The vector lists as soon as both the vector and the index are in, beside the keyword lists.
+            let wanted = lists_of(&parts, keywords);
+            let by_vector: Vec<Vec<(u64, Option<f32>)>> =
+                futures::future::try_join_all(wanted.iter().filter(|l| l.1.is_none()).map(
+                    |(part, signal, filter)| {
+                        list(
+                            &parts[*part].0,
+                            *part,
+                            *signal,
+                            filter.clone(),
+                            &[],
+                            Some(q),
+                        )
+                    },
+                ))
+                .await?;
+            slow.mark("vector lists");
+            // The rows only vector lists name, read without the embedding, a tenth of the bytes, from the cache
+            // that keeps rows that way ([`KEYED_ROWS`]): on a production deployment most of a search's time was its
+            // rows read from storage, 1 to 5 s, the embeddings most of their bytes.
+            let Ok(named) = named_rx.await else {
+                return Ok((q_vec, by_vector, vec![]));
+            };
+            let vector_rows = futures::future::try_join_all(parts.iter().enumerate().map(
+                |(part, (ds, _))| {
+                    let ids: Vec<u64> = wanted
+                        .iter()
+                        .filter(|l| l.1.is_none())
+                        .zip(&by_vector)
+                        .filter(|(l, _)| l.0 == part)
+                        .flat_map(|(_, ids)| ids.iter().map(|(id, _)| *id))
+                        .filter(|id| !named[part].contains(id))
+                        .collect::<HashSet<u64>>()
+                        .into_iter()
+                        .collect();
+                    async move {
+                        let t = std::time::Instant::now();
+                        let asked = ids.len();
+                        let (rows, taken) = keyed_rows_counted(ds, ids).await?;
+                        if let Ok(mut l) = slow.lists.lock() {
+                            l.push(format!(
+                                "part {part} vector rows {} ms {taken} of {asked} taken from storage without the embedding",
+                                t.elapsed().as_millis(),
+                            ));
+                        }
+                        anyhow::Ok(rows)
+                    }
+                },
+            ))
+            .await?;
+            slow.mark("vector rows");
+            Ok((q_vec, by_vector, vector_rows))
         },
         async {
             let index = index_for(store, scope, pin).await?;
@@ -3832,50 +4004,99 @@ async fn ranked(
                 }
             };
             slow.mark("tail embedded");
-            Ok::<_, anyhow::Error>((index, current, tail_facts, tail_vecs))
+            let cols: Vec<&str> = FTS_FIELDS.iter().map(|f| f.0).collect();
+            let keep = fewest(
+                index.open.as_ref(),
+                &cols,
+                &ordered,
+                max_terms(),
+                term_rows_budget(),
+            )
+            .await;
+            if let Some(k) = &keep {
+                slow.searched
+                    .store(k.len(), std::sync::atomic::Ordering::Relaxed);
+            }
+            let keyword = keyword_queries(&ordered, rank.classic, keep.as_ref())?;
+            // The keyword lists, all at once, then their rows: only a keyword list's rows need their embedding (a
+            // keyword hit is scored by vector from it, `for_list`), so they are read with it, each part's in one
+            // read (see `fact_rows`).
+            let parts = parts_of(&index);
+            let wanted = lists_of(&parts, keyword.len());
+            let _ = setup_tx.send((parts.clone(), keyword.len()));
+            let by_keyword: Vec<Vec<(u64, Option<f32>)>> =
+                futures::future::try_join_all(wanted.iter().filter(|l| l.1.is_some()).map(
+                    |(part, signal, filter)| {
+                        list(
+                            &parts[*part].0,
+                            *part,
+                            *signal,
+                            filter.clone(),
+                            &keyword,
+                            None,
+                        )
+                    },
+                ))
+                .await?;
+            slow.mark("keyword lists");
+            let _ = named_tx.send(
+                (0..parts.len())
+                    .map(|part| {
+                        wanted
+                            .iter()
+                            .filter(|l| l.1.is_some())
+                            .zip(&by_keyword)
+                            .filter(|(l, _)| l.0 == part)
+                            .flat_map(|(_, ids)| ids.iter().map(|(id, _)| *id))
+                            .collect()
+                    })
+                    .collect(),
+            );
+            let keyword_rows = futures::future::try_join_all(parts.iter().enumerate().map(
+                |(part, (ds, _))| {
+                    let ids: Vec<u64> = wanted
+                        .iter()
+                        .filter(|l| l.1.is_some())
+                        .zip(&by_keyword)
+                        .filter(|(l, _)| l.0 == part)
+                        .flat_map(|(_, ids)| ids.iter().map(|(id, _)| *id))
+                        .collect();
+                    async move {
+                        let t = std::time::Instant::now();
+                        let asked = ids.len();
+                        let (rows, taken) = fact_rows_counted(ds, ids).await?;
+                        if let Ok(mut l) = slow.lists.lock() {
+                            l.push(format!(
+                                "part {part} keyword rows {} ms {taken} of {asked} taken from storage",
+                                t.elapsed().as_millis(),
+                            ));
+                        }
+                        anyhow::Ok(rows)
+                    }
+                },
+            ))
+            .await?;
+            slow.mark("keyword rows");
+            Ok::<_, anyhow::Error>((
+                index,
+                current,
+                tail_facts,
+                tail_vecs,
+                keyword,
+                by_keyword,
+                keyword_rows,
+            ))
         }
     );
-    let q_vec = q_vec?;
-    let (index, current, tail_facts, tail_vecs) = found?;
-    let current = index.trusted(current);
-    let cols: Vec<&str> = FTS_FIELDS.iter().map(|f| f.0).collect();
-    let keep = fewest(
-        index.open.as_ref(),
-        &cols,
-        &ordered,
-        max_terms(),
-        term_rows_budget(),
-    )
-    .await;
-    if let Some(k) = &keep {
-        slow.searched
-            .store(k.len(), std::sync::atomic::Ordering::Relaxed);
+    let (index, current, tail_facts, tail_vecs, keyword, by_keyword, mut fetched) = found?;
+    let (q_vec, by_vector, vector_rows) = vector_side?;
+    for (part, rows) in vector_rows.into_iter().enumerate() {
+        fetched[part].extend(rows);
     }
-    let keyword = keyword_queries(&ordered, rank.classic, keep.as_ref())?;
-    // Open rows are searched without a prefilter. Closed rows (the small part) are prefiltered
-    // to those still valid at `valid_at`; at the end of time (`i64::MAX`, "current") none can
-    // be, so that part is skipped.
-    let user_sql = filter.map(Filter::to_sql);
-    let parts: Vec<(&Dataset, Option<String>)> = [
-        index.open.as_ref().map(|d| (d, user_sql.clone())),
-        index
-            .closed
-            .as_ref()
-            .filter(|_| valid_at != Some(i64::MAX))
-            .map(|d| {
-                let time = valid_at.map(|t| {
-                    format!("(valid_from IS NULL OR valid_from <= {t}) AND valid_to > {t}")
-                });
-                let both = match (time, &user_sql) {
-                    (Some(t), Some(u)) => Some(format!("({t}) AND ({u})")),
-                    (t, u) => t.or(u.clone()),
-                };
-                (d, both)
-            }),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    slow.mark("rows");
+    let current = index.trusted(current);
+    let parts = parts_of(&index);
+    let wanted = lists_of(&parts, keyword.len());
     // Supersession: under now/as_of, a hit on a one-valued attribute is dropped when the reader
     // can see a newer version of it (see `newest_versions`). Decided per reader at read time,
     // never in the index, so a version one principal can't see never hides one they can.
@@ -3948,131 +4169,20 @@ async fn ranked(
             );
         }
     };
-    let fts = |q: &lance_index::scalar::inverted::query::FtsQuery| {
-        FullTextSearchQuery::new_query(q.clone())
-    };
-    let fetch = pool;
     // Whether some ranked list was cut at `fetch` rows (more candidates exist past it).
     let mut saturated = false;
-    // Every ranked list of every part is one query of the part's indexes for row ids, and all run at once. The
-    // rows come from the row cache after (see `fact_rows`), each part's missing ones in one read, and are
-    // taken list by list in this order.
-    let mut queries = vec![];
-    for (part, (ds, filter)) in parts.iter().enumerate() {
-        // Over-fetch: visibility filtering happens after ranking. The keyword limit must be on
-        // the query, which makes the index return the BM25 top-k; a scanner limit would
-        // truncate an unranked match stream instead.
-        // Each keyword ranking and the vector one; with a time named, also the best keyword and nearest
-        // matches stated in it, so the facts of that time are candidates however many others match better.
-        let vector = q_vec.as_ref().map(|_| None);
-        let mut lists: Vec<(Option<usize>, Option<String>)> = (0..keyword.len())
-            .map(Some)
-            .chain(vector)
-            .map(|s| (s, filter.clone()))
-            .collect();
-        if let Some(w) = &window {
-            let only = format!("valid_from >= {} AND valid_from < {}", w.from, w.to);
-            let only = match filter {
-                Some(f) => format!("({f}) AND ({only})"),
-                None => only,
-            };
-            let first = (!keyword.is_empty()).then_some(Some(0));
-            lists.extend(
-                first
-                    .into_iter()
-                    .chain(vector)
-                    .map(|s| (s, Some(only.clone()))),
-            );
-        }
-        for (signal, filter) in lists {
-            let mut scan = ds.scan();
-            if let Some(f) = &filter {
-                scan.filter(f)?.prefilter(true);
-            }
-            // A vector list is listed only with a query vector.
-            let q_vec = q_vec.as_ref();
-            match (signal, q_vec) {
-                (None, Some(q)) => {
-                    probe(scan.nearest("vec", q, fetch)?);
-                }
-                (None, None) => continue,
-                (Some(s), _) => {
-                    scan.full_text_search(fts(&keyword[s].0).limit(Some(fetch as i64)))?;
-                }
-            }
-            let log = &slow.lists;
-            queries.push(async move {
-                let t = std::time::Instant::now();
-                // A part with no vector index is searched by its embeddings held in memory.
-                let flat = match (signal, q_vec) {
-                    (None, Some(q)) => {
-                        rows::nearest_flat(ds, "vec", q, fetch, filter.as_deref()).await?
-                    }
-                    _ => None,
-                };
-                let how = match (signal, flat.is_some()) {
-                    (Some(s), _) => format!("keyword {s}"),
-                    (None, true) => "flat".to_string(),
-                    (None, false) => "vector".to_string(),
-                };
-                let ids = match flat {
-                    Some(ids) => ids,
-                    None => rows::ids(scan).await?,
-                };
-                if let Ok(mut l) = log.lock() {
-                    l.push(format!(
-                        "part {part} {how} {} ms {} rows",
-                        t.elapsed().as_millis(),
-                        ids.len()
-                    ));
-                }
-                anyhow::Ok((part, signal, ids))
-            });
-        }
-    }
-    let lists = futures::future::try_join_all(queries).await?;
-    slow.mark("lists");
-    // Only a keyword list's rows need their embedding (a keyword hit is scored by vector from it, `for_list`); a
-    // vector list's distance comes with its ids. So the rows only vector lists name are read without it, a
-    // tenth of the bytes, from the cache that keeps rows that way ([`KEYED_ROWS`]): on a production deployment
-    // most of a search's time was its rows read from storage, 1 to 5 s, the embeddings most of their bytes.
-    let fetched = futures::future::try_join_all(parts.iter().enumerate().map(|(part, (ds, _))| {
-        let mut keyword_ids: Vec<u64> = vec![];
-        let mut vector_ids: Vec<u64> = vec![];
-        for l in lists.iter().filter(|l| l.0 == part) {
-            let to = match l.1 {
-                Some(_) => &mut keyword_ids,
-                None => &mut vector_ids,
-            };
-            to.extend(l.2.iter().map(|(id, _)| *id));
-        }
-        let with_vec: HashSet<u64> = keyword_ids.iter().copied().collect();
-        vector_ids.retain(|id| !with_vec.contains(id));
-        let log = &slow.lists;
-        async move {
-            let t = std::time::Instant::now();
-            let asked = (keyword_ids.len(), vector_ids.len());
-            let (with, without) = tokio::try_join!(
-                fact_rows_counted(ds, keyword_ids),
-                keyed_rows_counted(ds, vector_ids)
-            )?;
-            if let Ok(mut l) = log.lock() {
-                l.push(format!(
-                    "part {part} rows {} ms {} of {} taken from storage, {} of {} without the embedding",
-                    t.elapsed().as_millis(),
-                    with.1 + without.1,
-                    asked.0 + asked.1,
-                    without.1,
-                    asked.1
-                ));
-            }
-            let mut rows = with.0;
-            rows.extend(without.0);
-            anyhow::Ok(rows)
-        }
-    }))
-    .await?;
-    slow.mark("rows");
+    // Every list in its place, its rows taken in that order.
+    let (mut by_keyword, mut by_vector) = (by_keyword.into_iter(), by_vector.into_iter());
+    let lists: Vec<_> = wanted
+        .iter()
+        .filter_map(|(part, signal, _)| {
+            let ids = match signal {
+                Some(_) => by_keyword.next(),
+                None => by_vector.next(),
+            }?;
+            Some((*part, *signal, ids))
+        })
+        .collect();
     for (part, signal, ids) in &lists {
         saturated |= ids.len() >= fetch;
         let rows = &fetched[*part];
