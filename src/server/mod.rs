@@ -7406,21 +7406,43 @@ async fn handle(
     }
     // A session's start from a caller this server last counted at the day's most entries is refused here, before the
     // request pins or reads anything: a hook at the cap tries again at each prompt, and each try cost seconds.
+    let store = state.store.read().unwrap().clone();
     if let Some(who) = &who
-        && let Some(r) = capped_start(&scope, who, &path, &body)
+        && let Some(r) = capped_start(&store, &scope, who, &path, &body)
     {
         return Ok(r);
     }
     // What the request reads: the selected branch, pinned to the selected workspace snapshot if any.
-    let store = state.store.read().unwrap().clone();
-    let session = match crate::workspace::read_session(
-        &store,
-        &scope,
-        view.branch.as_deref(),
-        view.at.as_deref(),
-    )
-    .await
-    {
+    let pinning =
+        crate::workspace::read_session(&store, &scope, view.branch.as_deref(), view.at.as_deref());
+    // A session's start from a caller not counted at the cap here: their entries are counted beside the pin, and one
+    // at the cap is refused as soon as that count says so, without waiting for the pin (a new server's first count
+    // of them, or another server's writes since). The start counts them first thing anyway, so it waits for the
+    // count either way, and its own count then reads the log this one loaded.
+    let pinned = match &who {
+        Some(who) if a_start(&path, &body) => {
+            let counting = crate::qa_log::count_entries(&store, &scope, who.user(), Instant::now());
+            let (mut pinning, mut counting) = (Box::pin(pinning), Box::pin(counting));
+            let (mut counted, mut pinned) = (false, None);
+            while !counted || pinned.is_none() {
+                tokio::select! {
+                    c = &mut counting, if !counted => {
+                        counted = true;
+                        if let Err(e) = c {
+                            eprintln!("counting {}'s entries in {scope} failed: {e:#}", who.user());
+                        }
+                        if let Some(r) = capped_start(&store, &scope, who, &path, &body) {
+                            return Ok(r);
+                        }
+                    }
+                    s = &mut pinning, if pinned.is_none() => pinned = Some(s),
+                }
+            }
+            pinned.expect("pinned")
+        }
+        _ => pinning.await,
+    };
+    let session = match pinned {
         Ok(s) => {
             crate::phases::mark("pinned");
             s
@@ -7507,7 +7529,7 @@ async fn handle(
         if answer
             .as_ref()
             .is_some_and(|v| v["result"]["isError"] == true)
-            && let Some(r) = capped_start(&scope, &who, "/mcp", &body)
+            && let Some(r) = capped_start(&store, &scope, &who, "/mcp", &body)
         {
             return Ok(r);
         }
@@ -7901,7 +7923,7 @@ async fn handle(
             // A start past the day's most says when one more fits, as the next start (refused before it reads) will.
             Err(_)
                 if path == "/sessions"
-                    && let Some(r) = capped_start(&scope, &who, &path, &body) =>
+                    && let Some(r) = capped_start(&store, &scope, &who, &path, &body) =>
             {
                 r
             }
@@ -13053,7 +13075,8 @@ async fn mcp(
                     // session opens (its advice routes meanwhile), so the start waits for the slower of the two.
                     let context = args["context"].as_str().map(str::trim).filter(|c| !c.is_empty());
                     let agent = args["max_chars"].is_null();
-                    let (started, (remembered, later)) = tokio::join!(
+                    // A start refused (at the day's most, say) answers at once: the notes are not waited for.
+                    let started = tokio::try_join!(
                         Box::pin(start_session(state, session, &store, who, via, args, agent)),
                         Box::pin(async {
                             let remembered = crate::keep::for_session(session, &store, who, state.fixed())
@@ -13071,7 +13094,7 @@ async fn mcp(
                             // get_advice hands the ones that bear on its task. Where the scope's agents are told
                             // what memory is for, and not to ask for advice when a task starts (`purpose`), an
                             // agent's start hands the newest that fit instead: it may never ask.
-                            match context {
+                            let notes = match context {
                                 Some(c) => {
                                     let judge = crate::keep::judges(&store, scope).await;
                                     (crate::keep::bearing_on(c, remembered, judge).await, None)
@@ -13080,11 +13103,12 @@ async fn mcp(
                                     (crate::keep::newest(remembered), None)
                                 }
                                 None => (Default::default(), Some((remembered.0.len(), remembered.1.len()))),
-                            }
+                            };
+                            Ok::<_, anyhow::Error>(notes)
                         }),
                     );
                     started
-                        .map(|(l, served)| {
+                        .map(|((l, served), (remembered, later))| {
                             // What the person opened with, in their words: the preferences in it are kept.
                             if args["keep"].as_bool() != Some(false) {
                                 let said = args["context"].as_str().unwrap_or_default();
@@ -15823,13 +15847,25 @@ fn served_json(served: &crate::sessions::Served) -> Value {
     }
 }
 
-/// The refusal of a session's start (`POST /sessions`, or `start_session` on `/mcp` or `/mcp/hook`) from `who`, when
-/// this server last counted them at a most a day in `scope` ([`crate::qa_log::capped`]); None for any other request,
-/// or a caller not known to be capped. It reads nothing but the body.
+/// Whether a request is a session's start: `POST /sessions`, or `start_session` on `/mcp` or `/mcp/hook`.
+fn a_start(path: &str, body: &[u8]) -> bool {
+    match path {
+        "/sessions" => true,
+        "/mcp" => serde_json::from_slice::<Value>(body)
+            .is_ok_and(|v| v["method"] == "tools/call" && v["params"]["name"] == "start_session"),
+        _ => false,
+    }
+}
+
+/// The refusal of a session's start ([`a_start`]) from `who`, when this server last counted them at a most a day in
+/// `scope` ([`crate::qa_log::capped`]); None for any other request, or a caller not known to be capped. It reads
+/// nothing but the body; their entries are counted again in the background when that count is due
+/// ([`crate::qa_log::recount_later`]).
 /// - `/sessions`: 429, with when one more fits as `Retry-After` and `retry_after_secs`.
 /// - `/mcp`: the tool's own answer, an error (`isError`) saying so, with `retry_after_secs` in its `_meta`. Never an
 ///   HTTP error: an MCP host can take one for the connection failing.
 fn capped_start(
+    store: &Store,
     scope: &Scope,
     who: &Principal,
     path: &str,
@@ -15845,6 +15881,7 @@ fn capped_start(
         if v["method"] != "tools/call" || v["params"]["name"] != "start_session" {
             return None;
         }
+        crate::qa_log::recount_later(store, scope, who.user());
         let call = json!({"jsonrpc": "2.0", "id": v["id"], "result": {
             "content": [{"type": "text", "text": why}], "isError": true,
             "_meta": {"retry_after_secs": secs, "daily_cap": true}}});
@@ -15855,6 +15892,7 @@ fn capped_start(
                 .unwrap(),
         );
     }
+    crate::qa_log::recount_later(store, scope, who.user());
     let refused = json!({"error": why, "retry_after_secs": secs, "daily_cap": true});
     Some(
         answer
