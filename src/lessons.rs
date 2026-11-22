@@ -76,26 +76,15 @@ pub async fn run(
         );
     }
 
-    let count_only = req["count"] == true;
+    if req["count"] == true {
+        return count(store, session, reader, space, person, only, since).await;
+    }
     let scope = session.scope();
     let log = crate::sessions::list(store, scope).await?;
     let by_id: BTreeMap<&str, &Logged> = log.iter().map(|l| (l.answer_id.as_str(), l)).collect();
-    // Whose own lessons: the caller's, or for a reader of everyone's, everyone who ran or asked something here.
-    let mut people: BTreeSet<String> = BTreeSet::new();
-    if space != "team" {
-        people.insert(me.clone());
-        if reader.every_session {
-            people.extend(log.iter().map(|l| norm_id(l.asker.trim())));
-        }
-        if let Some(p) = &person {
-            people.retain(|u| u == p);
-            people.insert(p.clone());
-        }
-        people.retain(|u| !u.is_empty());
-    }
+    let people = people_of(&log, &me, reader.every_session, space, person.as_deref());
     let mut out: Vec<Value> = vec![];
     let mut owners: BTreeSet<String> = BTreeSet::new();
-    let mut counts = 0;
     for owner in &people {
         // A person's own lessons are written for them alone: read as them (an admin reads them as `notes/` does).
         let as_owner = Principal::from_parts(owner.clone(), vec![]);
@@ -103,14 +92,6 @@ pub async fn run(
         let mine = Space::mine(owner);
         let listed = crate::advice::listed(session, store, who, &mine).await?;
         if listed.is_empty() {
-            continue;
-        }
-        if count_only {
-            let n = counted(&listed, only, since);
-            if n > 0 {
-                owners.insert(owner.clone());
-                counts += n;
-            }
             continue;
         }
         let assigned = crate::advice::assigned(session, store, who, &mine).await?;
@@ -124,9 +105,7 @@ pub async fn run(
     if space != "mine" && person.is_none() {
         let team = Space::team();
         let listed = crate::advice::listed(session, store, reader.who, &team).await?;
-        if count_only {
-            counts += counted(&listed, only, since);
-        } else if !listed.is_empty() {
+        if !listed.is_empty() {
             let assigned = crate::advice::assigned(session, store, reader.who, &team).await?;
             let bar = crate::sessions::evidence_bar(store, scope).await?;
             let tallies = crate::sessions::evidence(store, scope).await?;
@@ -152,17 +131,6 @@ pub async fn run(
             }
         }
     }
-    if count_only {
-        if only.is_some() && counts == 0 {
-            return Err(crate::browse::NotFound.into());
-        }
-        return Ok(json!({
-            "reader": {"user": reader.who.user(), "everyone": reader.every_session},
-            "people": owners,
-            "count": counts,
-            "lessons": [],
-        }));
-    }
     out.retain(|v| {
         only.is_none_or(|k| v["key"] == k)
             && since.is_none_or(|t| v["learned_at"].as_i64().is_some_and(|at| at >= t))
@@ -184,17 +152,151 @@ pub async fn run(
     }))
 }
 
-/// How many of `listed` are lessons the answer keeps: with a note, of the key asked for, learned at `since` or later.
-fn counted(listed: &[Listed], only: Option<&str>, since: Option<i64>) -> usize {
-    listed
+/// Whose own lessons a reader reads: their own, or for a reader of everyone's, everyone who ran or asked something
+/// here; only `person`'s where one is named; none for the team's (`space` `team`).
+fn people_of(
+    log: &[Logged],
+    me: &str,
+    every_session: bool,
+    space: &str,
+    person: Option<&str>,
+) -> BTreeSet<String> {
+    let mut people: BTreeSet<String> = BTreeSet::new();
+    if space != "team" {
+        people.insert(me.to_string());
+        if every_session {
+            people.extend(log.iter().map(|l| norm_id(l.asker.trim())));
+        }
+        if let Some(p) = person {
+            people.retain(|u| u == p);
+            people.insert(p.to_string());
+        }
+        people.retain(|u| !u.is_empty());
+    }
+    people
+}
+
+/// The lessons a reader reads, as (whose: none for the team's, key, when its note was written), kept by memory state
+/// ([`crate::kept_answers`]) for `"count": true`: reading them reads every person's advice map and notes.
+type Noted = Vec<(Option<String>, String, i64)>;
+
+static NOTED: std::sync::LazyLock<crate::kept_answers::Kept<Noted>> =
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
+
+/// `"count": true`: how many lessons there are, of `only` and learned at `since` or later, and whose.
+async fn count(
+    store: &Store,
+    session: &Session,
+    reader: Reader<'_>,
+    space: &str,
+    person: Option<String>,
+    only: Option<&str>,
+    since: Option<i64>,
+) -> Result<Value> {
+    // Kept only for main as it is now: a read of a branch or of a past state reads them itself. The request pinned
+    // its state before the scope's loss count could be read ([`crate::kept_answers::Mark`]): kept only when, read
+    // after it, main's state is still the one pinned.
+    let at = match session.on_main_now() {
+        true => {
+            let mark = crate::kept_answers::Mark::read(store, session.scope()).await?;
+            let now = store
+                .lagging_visibility(session.scope(), crate::MAIN)
+                .await?;
+            std::ptr::eq(session.vis(), &*now).then(|| crate::kept_answers::At::of(mark, &now))
+        }
+        false => None,
+    };
+    let noted = match at {
+        Some(at) => {
+            let key = format!(
+                "{}\n{}\n{space}\n{}",
+                crate::kept_answers::reader_key(reader.who),
+                reader.every_session,
+                person.as_deref().unwrap_or_default()
+            );
+            let (store, session2, who, every, space) = (
+                store.clone(),
+                session.clone(),
+                reader.who.clone(),
+                reader.every_session,
+                space.to_string(),
+            );
+            NOTED
+                .get(
+                    &session.scope().namespace(),
+                    &key,
+                    at,
+                    true,
+                    || async move {
+                        noted(&store, &session2, &who, every, &space, person.as_deref()).await
+                    },
+                )
+                .await?
+        }
+        None => std::sync::Arc::new(
+            noted(
+                store,
+                session,
+                reader.who,
+                reader.every_session,
+                space,
+                person.as_deref(),
+            )
+            .await?,
+        ),
+    };
+    let mut owners: BTreeSet<&str> = BTreeSet::new();
+    let mut counts = 0;
+    for (owner, _, _) in noted
         .iter()
-        .filter(|l| {
-            l.note
-                .as_ref()
-                .is_some_and(|(_, at, _)| since.is_none_or(|t| *at >= t))
-                && only.is_none_or(|k| l.key == k)
-        })
-        .count()
+        .filter(|(_, k, at)| since.is_none_or(|t| *at >= t) && only.is_none_or(|o| k == o))
+    {
+        counts += 1;
+        if let Some(o) = owner {
+            owners.insert(o);
+        }
+    }
+    if only.is_some() && counts == 0 {
+        return Err(crate::browse::NotFound.into());
+    }
+    Ok(json!({
+        "reader": {"user": reader.who.user(), "everyone": reader.every_session},
+        "people": owners,
+        "count": counts,
+        "lessons": [],
+    }))
+}
+
+/// Every lesson `who` reads that has a note: each person's own ([`people_of`]), then the team's.
+async fn noted(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    every_session: bool,
+    space: &str,
+    person: Option<&str>,
+) -> Result<Noted> {
+    let me = norm_id(who.user());
+    let log = crate::sessions::list(store, session.scope()).await?;
+    let mut out = vec![];
+    for owner in people_of(&log, &me, every_session, space, person) {
+        // A person's own lessons are written for them alone: read as them (an admin reads them as `notes/` does).
+        let as_owner = Principal::from_parts(owner.clone(), vec![]);
+        let reading = if owner == me { who } else { &as_owner };
+        for l in crate::advice::listed(session, store, reading, &Space::mine(&owner)).await? {
+            if let Some((_, at, _)) = l.note {
+                out.push((Some(owner.clone()), l.key, at));
+            }
+        }
+    }
+    if space != "mine" && person.is_none() {
+        for l in crate::advice::listed(session, store, who, &Space::team()).await? {
+            if let Some((_, at, _)) = l.note {
+                out.push((None, l.key, at));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// One lesson with its trail, as the caller may read it; none for a situation with no note (procedures only).

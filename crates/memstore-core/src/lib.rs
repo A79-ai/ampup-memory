@@ -8709,6 +8709,14 @@ impl Store {
         })
     }
 
+    /// The facts table of `scope` as this server reads it now: its snapshot's sequence number, and its facts
+    /// generation (the same while the table only gains files, a new one once a file it held is gone: an erasure,
+    /// a forget or a compaction, by any process). An answer read from the table is the same at the same two.
+    pub async fn facts_mark(&self, scope: &Scope) -> Result<(i64, u64)> {
+        let (seq, files) = self.fact_files_at(scope).await?;
+        Ok((seq, query::facts_generation(&scope.namespace(), seq, files)))
+    }
+
     /// The facts table's data files for `scope` by file key, with the sequence number of the snapshot
     /// they're from (0 for none), as one plan holds them: what a later snapshot no longer holds was
     /// rewritten away.

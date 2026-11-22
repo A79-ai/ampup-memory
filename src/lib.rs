@@ -72,6 +72,7 @@ pub mod listing;
 pub use memstore_client::hook;
 pub use memstore_client::hook_install;
 pub mod keep;
+pub mod kept_answers;
 pub mod mail;
 pub mod names;
 pub mod note_facts;
