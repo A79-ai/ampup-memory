@@ -1068,8 +1068,25 @@ async fn an_org_admin_decides_for_owners_and_owners_settle_conflicts() {
         0
     );
 
-    // A member sees the conflict but may not settle it; its owner may, and nobody of another org sees it.
-    let listed = e.ok(&e.carol, json!({"op":"list_conflicts"})).await;
+    // A member sees the conflict but may not settle it; its owner may, and nobody of another org sees it. The three
+    // values are one conflict, of one attribute, with the three pairs recorded among them; by pair, three.
+    let grouped = e.ok(&e.carol, json!({"op":"list_conflicts"})).await;
+    let groups = grouped["conflicts"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{grouped}");
+    assert_eq!(
+        (
+            &grouped["total"],
+            &grouped["total_groups"],
+            &grouped["total_pairs"]
+        ),
+        (&json!(1), &json!(1), &json!(3)),
+        "{grouped}"
+    );
+    assert_eq!(groups[0]["facts"].as_array().unwrap().len(), 3, "{grouped}");
+    assert_eq!(groups[0]["pairs"].as_array().unwrap().len(), 3, "{grouped}");
+    let listed = e
+        .ok(&e.carol, json!({"op":"list_conflicts","by":"pair"}))
+        .await;
     assert_eq!(listed["conflicts"].as_array().unwrap().len(), 3, "{listed}");
     let c = listed["conflicts"]
         .as_array()
