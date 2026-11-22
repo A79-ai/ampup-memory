@@ -763,16 +763,26 @@ struct Trial {
     since: i64,
 }
 
-/// Whether a note's rewrite is tried against it before it replaces it (`AMPUP_MEMORY_ADVICE_TRIALS`: `1`, `true`,
-/// `on` or `yes`; off unless set): a rewrite of a note that exists is kept as a candidate, served to about half the
+/// Whether a note's rewrite is tried against it before it replaces it (`AMPUP_MEMORY_ADVICE_TRIALS`, on unless set to
+/// `0`, `false`, `off` or `no`): a rewrite of a note that exists is kept as a candidate, served to about half the
 /// sessions routed to it, and replaces the note only once the rewarded runs served it beat those served the note.
 pub fn trials() -> bool {
-    std::env::var("AMPUP_MEMORY_ADVICE_TRIALS").is_ok_and(|v| {
-        matches!(
+    std::env::var("AMPUP_MEMORY_ADVICE_TRIALS").map_or(true, |v| {
+        !matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on" | "yes"
+            "0" | "false" | "off" | "no"
         )
     })
+}
+
+/// How long a trial may wait for enough rewarded runs before its rewrite is dropped and the note may be written
+/// again (`AMPUP_MEMORY_ADVICE_TRIAL_DAYS`, default 14; 0 or less waits forever). Where few runs are rewarded, a trial
+/// would otherwise hold its note unchanged, and serve an untried rewrite to half its sessions, indefinitely.
+fn trial_days() -> f64 {
+    std::env::var("AMPUP_MEMORY_ADVICE_TRIAL_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(14.0)
 }
 
 /// Rewarded runs each version of a note on trial needs before the two are compared
@@ -4566,11 +4576,23 @@ async fn learn_space(
                     map.trials.remove(&k);
                 }
                 Some(_) if tried.0 < min || stayed.0 < min => {
-                    if !rewriting {
+                    let days = trial_days();
+                    let age = (crate::now_micros() - t.since) as f64 / 86_400_000_000.0;
+                    if days > 0.0 && age >= days {
+                        // Too few rewarded runs to judge it in time: the note stays, and may be written again.
+                        eprintln!(
+                            "advice {served}: its rewrite on trial had {} rewarded runs and the note {} in {age:.1} days, \
+                             under {min} each: the note stays and the rewrite is dropped",
+                            tried.0, stayed.0
+                        );
+                        map.trials.remove(&k);
+                        done.trials_dropped += 1;
+                    } else if !rewriting {
                         done.trials_running += 1;
                         continue;
+                    } else {
+                        map.trials.remove(&k);
                     }
-                    map.trials.remove(&k);
                 }
                 Some((_, _, b)) => {
                     // Right more often: right ones over runs, compared without division.
