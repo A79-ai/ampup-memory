@@ -727,6 +727,10 @@ pub async fn serve_with(
         Err(_) => Duration::from_secs(60),
     };
     tokio::spawn(reports::run(state.clone(), usage_persist));
+    // Another cell's orgs can't be opened by the sender: such a cell measures what they hold itself, for its reports.
+    if !cell::is_default() {
+        tokio::spawn(reports::measure_cell(state.clone(), inventory_every()?));
+    }
     // Sources this machine reads by itself (`serve --local`): GitHub repositories with the token it already holds,
     // Linear teams with the key in its environment, Sentry projects with a token it finds.
     if let Some(dir) = options.sources_dir.clone() {
@@ -758,14 +762,7 @@ pub async fn serve_with(
             ),
             Err(_) => Duration::from_secs(60),
         };
-        let inventory_every = match std::env::var("AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS") {
-            Ok(v) => Duration::from_secs(
-                v.parse::<u64>()
-                    .context("AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS")?
-                    .max(60),
-            ),
-            Err(_) => Duration::from_secs(3600),
-        };
+        let inventory_every = inventory_every()?;
         let alerts_every = match std::env::var("AMPUP_MEMORY_ALERTS_EVAL_SECS") {
             Ok(v) => Duration::from_secs(
                 v.parse::<u64>()
@@ -10817,6 +10814,21 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
+/// How often the inventory is counted (`AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS`, at least 60, default 3600), and
+/// another cell's orgs' storage measured ([`reports::measure_cell`]).
+fn inventory_every() -> Result<Duration> {
+    Ok(
+        match std::env::var("AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS") {
+            Ok(v) => Duration::from_secs(
+                v.parse::<u64>()
+                    .context("AMPUP_MEMORY_TELEMETRY_INVENTORY_SECS")?
+                    .max(60),
+            ),
+            Err(_) => Duration::from_secs(3600),
+        },
+    )
+}
+
 /// Send this server's state to its control plane: every `every`, and as soon as its conditions change;
 /// its inventory every `inventory_every`, the first a few seconds after start; and the alerts its rules
 /// raise or clear (`crate::alerts`), evaluated every `alerts_every`, as soon as they do. It runs apart from
@@ -11019,7 +11031,16 @@ async fn export_telemetry(
                     .map(|r| r.usage.as_slice()),
             );
             let merged = crate::usage::merge(by_org, legacy, built);
-            let gauges = crate::usage::METER.last_gauges();
+            // Its own cell's as measured here, and each other cell's orgs' from that cell's newest measure.
+            let gauges = crate::usage::with_cells(
+                crate::usage::METER.last_gauges(),
+                cell::me(),
+                others
+                    .iter()
+                    .filter_map(|r| Some((r.cell.as_str(), r.stored.as_ref()?))),
+                cell::of_org,
+                built,
+            );
             let hours = crate::usage::rows(&merged, per_org, took, gauges.as_ref(), built);
             let sent = match crate::telemetry::DeploymentId::from_env() {
                 Ok(deployment) => {
