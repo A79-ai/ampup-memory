@@ -8436,6 +8436,10 @@ async fn handle(
         "/search" | "/episode" => Reads::of(&state, &store, session).await,
         _ => Reads::alone(session),
     };
+    let _turn = match (path.as_str(), &who) {
+        ("/search", Some(w)) => Some(state.limiter.search(&search_lane(&state, w, &via)).await),
+        _ => None,
+    };
     Ok(
         match search_rows(&state, &reads, who.as_ref(), &body, &path).await {
             Ok(v) => {
@@ -11369,6 +11373,12 @@ async fn telemetry_advice(state: &State) -> Result<crate::telemetry::Envelope> {
 /// Whose bucket a request comes out of, and which limit holds it: a service key's own (by its hash), or a
 /// person's (by the identity verified; a keys-file key's user, apart from that person's sign-ins). None: the operator's admin key
 /// (the deployment's own, which can change anything anyway), or a server that doesn't identify callers.
+/// Whose searches a search waits with for its turn ([`ratelimit::Limiter::search`]): the caller its rate limit
+/// counts (the same key, or the same person), else the caller's name.
+fn search_lane(state: &State, who: &Principal, via: &SignIn) -> String {
+    limit_key(state, who, via, false).map_or_else(|| format!("user:{}", who.user()), |(_, id)| id)
+}
+
 fn limit_key(
     state: &State,
     who: &Principal,
@@ -12693,6 +12703,8 @@ async fn mcp(
             );
             let result = match name {
                 "search_memory" => {
+                    let _turn = state.limiter.search(&search_lane(state, who, via)).await;
+                    crate::phases::mark("search turn");
                     let json_format = match args["format"].as_str() {
                         None | Some("text") => false,
                         Some("json") => true,
