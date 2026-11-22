@@ -304,6 +304,17 @@ async fn reads(s: &str, sel: &str, bearer: &str, ids: &[&str]) -> Option<String>
         assert_eq!(status, 200, "{path}{sel}: {text}");
         out.push_str(&text);
     }
+    // The Explorer's deals, kept per reader by memory state (twice: the second from what was kept): a deal whose
+    // facts went is gone from them.
+    for _ in 0..2 {
+        let ls = json!({"op": "ls", "path": ["entities", "deal"]});
+        let (status, text) = post(&format!("{s}/browse{sel}"), bearer, &ls).await;
+        if status == 401 || status == 403 {
+            return None;
+        }
+        assert!(status == 200 || status == 404, "/browse{sel}: {text}");
+        out.push_str(&text);
+    }
     let call = |name: &str, args: Value| json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}});
     let mut tools = vec![call("search_memory", json!({"query": "owner note deal"}))];
     for id in ids {
@@ -1621,6 +1632,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         json!({"op": "add_member", "org": "acme", "user": "alice@acme.com", "role": "admin"}),
     )
     .await;
+    // The Explorer's deals as bob reads them, kept for him: the one her note backs among them.
+    let ls = json!({"op": "ls", "path": ["entities", "deal"]});
+    let (status, text) = post(&format!("{s}/browse?org=acme"), &bob, &ls).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(text.contains("xqmixedfact"), "{text}");
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,
@@ -1629,6 +1645,15 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    // What was kept of them for bob is never answered again: none of hers is listed now.
+    let (status, text) = post(&format!("{s}/browse?org=acme"), &bob, &ls).await;
+    assert!(status == 200 || status == 404, "{text}");
+    for t in &carol_tags {
+        assert!(
+            !text.contains(t),
+            "{t} listed for bob right after the forget: {text}"
+        );
+    }
     let done: Value = serde_json::from_str(&body).unwrap();
     // Her four notes, both parts of her advice trace, her session transcript's three versions of two parts (the
     // two she forgot too) and her session's conversation so far.

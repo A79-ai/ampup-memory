@@ -989,6 +989,12 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     json!({"op": "ls", "path": ["entities", "deal"]}),
                     &mine_facts,
                 ),
+                // Again, answered from what was kept for this caller: never another's.
+                (
+                    "/browse",
+                    json!({"op": "ls", "path": ["entities", "deal"]}),
+                    &mine_facts,
+                ),
                 // Narrowed to what a source taught, and what each source taught: counted and named only from
                 // what the caller may read.
                 (

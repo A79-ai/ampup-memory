@@ -141,6 +141,11 @@ pub async fn run(
                 .clamp(1, MAX_LIMIT);
             let after = req["after"].as_str();
             let narrow = Narrow::of(req, reader)?;
+            // The entities and their types, unnarrowed: kept ([`entities_kept`]).
+            if narrow.is_empty() && path.first().is_some_and(|p| p == "entities") && path.len() <= 2
+            {
+                return entities_kept(store, session, reader, &path, limit, after).await;
+            }
             ls(store, session, reader, &path, limit, after, &narrow).await
         }
         // What each source taught the memory: its episodes, the facts drawn from them and the entities they are
@@ -287,6 +292,91 @@ impl Narrow {
             facts.retain(|f| theirs.contains(f.fact_id.as_str()));
         }
         Ok(facts)
+    }
+}
+
+/// Each reader's listing of the entity types, or of one type's entities, by memory state (none: no such type).
+static ENTITIES: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
+
+/// `ls` of `entities` or `entities/<type>`, unnarrowed, kept by memory state ([`crate::kept_answers`]) for main as it
+/// is now: listing them reads every fact the reader may read. Kept by the reader (who, and every group they read
+/// as) and what they listed (the path, the page); a read of a branch or of a past state lists them itself.
+async fn entities_kept(
+    store: &Store,
+    session: &Session,
+    reader: Reader<'_>,
+    path: &[String],
+    limit: usize,
+    after: Option<&str>,
+) -> Result<Value> {
+    let at = match session.on_main_now() {
+        true => {
+            let mark = crate::kept_answers::Mark::read(store, session.scope()).await?;
+            let now = store
+                .lagging_visibility(session.scope(), crate::MAIN)
+                .await?;
+            std::ptr::eq(session.vis(), &*now).then(|| crate::kept_answers::At::of(mark, &now))
+        }
+        false => None,
+    };
+    let Some(at) = at else {
+        return ls(
+            store,
+            session,
+            reader,
+            path,
+            limit,
+            after,
+            &Narrow::default(),
+        )
+        .await;
+    };
+    let key = format!(
+        "{}\n{}\n{limit}\n{}",
+        crate::kept_answers::reader_key(reader.who),
+        path.join("\u{1f}"),
+        after.unwrap_or_default()
+    );
+    let (store2, session2, who, every) = (
+        store.clone(),
+        session.clone(),
+        reader.who.clone(),
+        reader.every_session,
+    );
+    let (path, after) = (path.to_vec(), after.map(String::from));
+    let listed = ENTITIES
+        .get(
+            &session.scope().namespace(),
+            &key,
+            at,
+            true,
+            || async move {
+                let reader = Reader {
+                    who: &who,
+                    every_session: every,
+                };
+                let narrow = Narrow::default();
+                match ls(
+                    &store2,
+                    &session2,
+                    reader,
+                    &path,
+                    limit,
+                    after.as_deref(),
+                    &narrow,
+                )
+                .await
+                {
+                    Err(e) if e.is::<NotFound>() => Ok(None),
+                    got => got.map(Some),
+                }
+            },
+        )
+        .await?;
+    match &*listed {
+        Some(v) => Ok(v.clone()),
+        None => Err(NotFound.into()),
     }
 }
 
