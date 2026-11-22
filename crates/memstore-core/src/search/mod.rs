@@ -3924,6 +3924,8 @@ async fn ranked(
         .collect()
     };
     let fetch = pool;
+    // Whether candidates only vector lists found are scored by keyword too (below), from the whole any-terms lists.
+    let rescore = !rank.classic;
     // Every ranked list of every part, in the order its rows are taken: per part each keyword ranking and the
     // vector one; with a time named, also the best keyword and nearest matches stated in it, so the facts of
     // that time are candidates however many others match better. A vector list is listed only with a query
@@ -3957,13 +3959,15 @@ async fn ranked(
     let fts = |q: &lance_index::scalar::inverted::query::FtsQuery| {
         FullTextSearchQuery::new_query(q.clone())
     };
-    // One list's row ids, by keyword ranking `signal` or (None) by the query vector `q`.
+    // One list's row ids, by keyword ranking `signal` or (None) by the query vector `q`; a keyword list's every
+    // match, best first, when `whole` (it is cut to `fetch` where it is taken).
     let list = async |ds: &Dataset,
                       part: usize,
                       signal: Option<usize>,
                       filter: Option<String>,
                       keyword: &[(lance_index::scalar::inverted::query::FtsQuery, f32)],
-                      q: Option<&Float32Array>|
+                      q: Option<&Float32Array>,
+                      whole: bool|
            -> Result<Vec<(u64, Option<f32>)>> {
         let t = std::time::Instant::now();
         // Over-fetch: visibility filtering happens after ranking. The keyword limit must be on
@@ -3980,7 +3984,8 @@ async fn ranked(
                 rows::nearest_flat(ds, "vec", q, fetch, filter.as_deref()).await?
             }
             (Some(s), _) => {
-                scan.full_text_search(fts(&keyword[s].0).limit(Some(fetch as i64)))?;
+                let limit = (!whole).then_some(fetch as i64);
+                scan.full_text_search(fts(&keyword[s].0).limit(limit))?;
                 None
             }
             (None, None) => anyhow::bail!("a vector list without a query vector"),
@@ -4008,7 +4013,9 @@ async fn ranked(
     // embedding). A side that fails drops its sender, and the other stops waiting on it.
     let (setup_tx, setup_rx) =
         tokio::sync::oneshot::channel::<(Vec<(Dataset, Option<String>)>, usize)>();
-    let (named_tx, named_rx) = tokio::sync::oneshot::channel::<Vec<HashSet<u64>>>();
+    // Per part, the ids the keyword lists named, and the whole any-terms list (its rows are scored by keyword below).
+    type Whole = Option<Arc<Vec<(u64, Option<f32>)>>>;
+    let (named_tx, named_rx) = tokio::sync::oneshot::channel::<Vec<(HashSet<u64>, Whole)>>();
     let (vector_side, found) = tokio::join!(
         async {
             // None without an embedder (the local model not fetched, and offline): keyword lists alone.
@@ -4030,6 +4037,7 @@ async fn ranked(
                             filter.clone(),
                             &[],
                             Some(q),
+                            false,
                         )
                     },
                 ))
@@ -4049,17 +4057,33 @@ async fn ranked(
                         .zip(&by_vector)
                         .filter(|(l, _)| l.0 == part)
                         .flat_map(|(_, ids)| ids.iter().map(|(id, _)| *id))
-                        .filter(|id| !named[part].contains(id))
+                        .filter(|id| !named[part].0.contains(id))
                         .collect::<HashSet<u64>>()
                         .into_iter()
                         .collect();
+                    // Those the any-terms list holds too are scored by keyword below, by vector from their embedding
+                    // as every keyword hit is, so they are read with it.
+                    let listed: HashSet<u64> = ids.iter().copied().collect();
+                    let in_whole: HashSet<u64> = named[part]
+                        .1
+                        .iter()
+                        .flat_map(|all| all.iter().map(|(id, _)| *id))
+                        .filter(|id| listed.contains(id))
+                        .collect();
+                    let (scored, ids): (Vec<u64>, Vec<u64>) =
+                        ids.into_iter().partition(|id| in_whole.contains(id));
                     async move {
                         let t = std::time::Instant::now();
-                        let asked = ids.len();
-                        let (rows, taken) = keyed_rows_counted(ds, ids).await?;
+                        let (asked, embedded) = (ids.len(), scored.len());
+                        let ((mut rows, taken), (with, taken_with)) = tokio::try_join!(
+                            keyed_rows_counted(ds, ids),
+                            fact_rows_counted(ds, scored)
+                        )?;
+                        rows.extend(with);
                         if let Ok(mut l) = slow.lists.lock() {
                             l.push(format!(
-                                "part {part} vector rows {} ms {taken} of {asked} taken from storage without the embedding",
+                                "part {part} vector rows {} ms {taken} of {asked} taken from storage without the embedding, \
+                                 {taken_with} of {embedded} with it",
                                 t.elapsed().as_millis(),
                             ));
                         }
@@ -4115,7 +4139,15 @@ async fn ranked(
             let parts = parts_of(&index);
             let wanted = lists_of(&parts, keyword.len());
             let _ = setup_tx.send((parts.clone(), keyword.len()));
-            let by_keyword: Vec<Vec<(u64, Option<f32>)>> =
+            // Each part's any-terms list under the part's own filter is read whole: its scores are every
+            // keyword score the rescoring below needs (BM25's statistics are the index's, whatever a list's filter),
+            // so no second keyword query is run for the candidates only vector lists found. Scoring every match is
+            // the list's cost either way (Lance's combined-fields search scores every row holding a term); keeping
+            // them all adds a sort.
+            let whole = |part: usize, signal: Option<usize>, filter: &Option<String>| {
+                rescore && signal == Some(0) && *filter == parts[part].1
+            };
+            let mut by_keyword: Vec<Vec<(u64, Option<f32>)>> =
                 futures::future::try_join_all(wanted.iter().filter(|l| l.1.is_some()).map(
                     |(part, signal, filter)| {
                         list(
@@ -4125,21 +4157,36 @@ async fn ranked(
                             filter.clone(),
                             &keyword,
                             None,
+                            whole(*part, *signal, filter),
                         )
                     },
                 ))
                 .await?;
+            // Each part's whole any-terms list, and that list cut to `fetch` as the query's limit would have cut it
+            // (both are best first, ties by row id).
+            let mut matched: Vec<Whole> = vec![None; parts.len()];
+            for ((part, signal, filter), ids) in wanted
+                .iter()
+                .filter(|l| l.1.is_some())
+                .zip(by_keyword.iter_mut())
+            {
+                if whole(*part, *signal, filter) && matched[*part].is_none() {
+                    matched[*part] = Some(Arc::new(ids.clone()));
+                    ids.truncate(fetch);
+                }
+            }
             slow.mark("keyword lists");
             let _ = named_tx.send(
                 (0..parts.len())
                     .map(|part| {
-                        wanted
+                        let named = wanted
                             .iter()
                             .filter(|l| l.1.is_some())
                             .zip(&by_keyword)
                             .filter(|(l, _)| l.0 == part)
                             .flat_map(|(_, ids)| ids.iter().map(|(id, _)| *id))
-                            .collect()
+                            .collect();
+                        (named, matched[part].clone())
                     })
                     .collect(),
             );
@@ -4176,10 +4223,11 @@ async fn ranked(
                 keyword,
                 by_keyword,
                 keyword_rows,
+                matched,
             ))
         }
     );
-    let (index, current, tail_facts, tail_vecs, keyword, by_keyword, mut fetched) = found?;
+    let (index, current, tail_facts, tail_vecs, keyword, by_keyword, mut fetched, matched) = found?;
     let (q_vec, by_vector, vector_rows) = vector_side?;
     for (part, rows) in vector_rows.into_iter().enumerate() {
         fetched[part].extend(rows);
@@ -4282,8 +4330,9 @@ async fn ranked(
         take(&listed, *signal);
     }
     // Candidates the any-terms keyword ranking didn't reach (the vector list found them) that share a word
-    // with the query: their keyword score too, from the index (a keyword search over just them), so both
-    // signals rank every candidate.
+    // with the query: their keyword score too, so both signals rank every candidate. Their scores are in the part's
+    // whole any-terms list (`matched`), by the rows the lists read them from; a part without one (a classic ranking,
+    // no keyword list) asks the index (a keyword search over just them).
     let unscored: Vec<Lit> = hits
         .lock()
         .unwrap()
@@ -4292,23 +4341,43 @@ async fn ranked(
         .map(|h| Lit::Str(h.fact.fact_id.clone()))
         .collect();
     if !unscored.is_empty() && !keyword.is_empty() && !rank.classic {
+        let wanted_ids: HashSet<&str> = unscored
+            .iter()
+            .filter_map(|l| match l {
+                Lit::Str(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
         let only = Filter::In(Col::FactId, unscored.clone()).to_sql();
-        let scored = futures::future::try_join_all(parts.iter().map(|(ds, _)| {
-            let (only, n, any_terms) = (&only, unscored.len(), &keyword[0].0);
-            async move {
-                let mut scan = ds.scan();
-                scan.filter(only)?.prefilter(true);
-                scan.full_text_search(fts(any_terms).limit(Some(n as i64)))?;
-                let ids = rows::ids(scan).await?;
-                let rows = fact_rows(ds, ids.iter().map(|(id, _)| *id).collect()).await?;
-                anyhow::Ok(
-                    ids.iter()
-                        .map(|(id, x)| (rows[id].clone(), *x))
-                        .collect::<Vec<_>>(),
-                )
-            }
-        }))
-        .await?;
+        let scored =
+            futures::future::try_join_all(parts.iter().enumerate().map(|(part, (ds, _))| {
+                let (only, n, any_terms) = (&only, unscored.len(), &keyword[0].0);
+                let (matched, fetched, wanted_ids) = (&matched[part], &fetched[part], &wanted_ids);
+                async move {
+                    // The rows the lists read already, with their embedding (read with the vector lists' rows), with
+                    // their scores.
+                    if let Some(all) = matched {
+                        return anyhow::Ok(
+                            all.iter()
+                                .filter_map(|(id, x)| Some((fetched.get(id)?, *x)))
+                                .filter(|(r, _)| wanted_ids.contains(r.fact.fact_id.as_str()))
+                                .map(|(r, x)| (r.clone(), x))
+                                .collect::<Vec<_>>(),
+                        );
+                    }
+                    let mut scan = ds.scan();
+                    scan.filter(only)?.prefilter(true);
+                    scan.full_text_search(fts(any_terms).limit(Some(n as i64)))?;
+                    let ids = rows::ids(scan).await?;
+                    let rows = fact_rows(ds, ids.iter().map(|(id, _)| *id).collect()).await?;
+                    anyhow::Ok(
+                        ids.iter()
+                            .map(|(id, x)| (rows[id].clone(), *x))
+                            .collect::<Vec<_>>(),
+                    )
+                }
+            }))
+            .await?;
         for rows in &scored {
             take(rows, Some(0));
         }
