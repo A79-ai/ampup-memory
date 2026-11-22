@@ -2926,6 +2926,20 @@ pub async fn newest_versions(
     Ok(out)
 }
 
+/// Facts of entities of type `ty` by either name for it: the type the schema gave the entity, or the type its id
+/// starts with (`ty:…`). Where a schema types an entity apart from its id (an undeclared type in open mode, say),
+/// a reader asking by the id's type still finds it. The id's prefix is a range (`ty:` up to `ty;`, `;` following
+/// `:`), so SQL and the in-memory check agree and the entity index serves it.
+pub fn of_named_type(ty: &str) -> Filter {
+    Filter::Or(vec![
+        Filter::Eq(Col::EntityType, Lit::Str(ty.to_string())),
+        Filter::And(vec![
+            Filter::Cmp(Col::Entity, Op::Ge, Lit::Str(format!("{ty}:"))),
+            Filter::Cmp(Col::Entity, Op::Lt, Lit::Str(format!("{ty};"))),
+        ]),
+    ])
+}
+
 /// Facts of entities of type `ty`, and of any written before their scope had a schema (no type).
 pub fn of_type(ty: &str) -> Filter {
     Filter::Or(vec![

@@ -12656,10 +12656,7 @@ async fn mcp(
                         only.push(search::Filter::In(search::Col::Predicate, preds));
                     }
                     if let Some(t) = args["type"].as_str().filter(|t| !t.is_empty()) {
-                        only.push(search::Filter::Eq(
-                            search::Col::EntityType,
-                            search::Lit::Str(t.into()),
-                        ));
+                        only.push(search::of_named_type(t));
                     }
                     let (valid_at, rank_at, window) = match search_dates(args, as_of) {
                         Ok(d) => d,
@@ -13512,7 +13509,7 @@ fn tools(schema: Option<&crate::query::schema::Schema>) -> Value {
                 "inputSchema": {"type": "object", "properties": {
                     "query": {"type": "string", "description": "Words to search for"},
                     "predicates": {"type": "array", "items": {"type": "string"}, "description": "Only facts with these predicates (the schema in query_memory lists them)"},
-                    "type": {"type": "string", "description": "Only facts about entities of this type"},
+                    "type": {"type": "string", "description": "Only facts about entities of this type (as the schema types them, or as their id starts: deal for deal:…)"},
                     "k": {"type": "integer", "description": "How many results (default 10, at most 50); with format \"json\", how many facts (default 10, at most 500)"},
                     "order": {"type": "string", "enum": ["relevance", "newest"], "description": "Results best match first (default), or newest first"},
                     "max_chars": {"type": "integer", "description": "How long the answer may be, in characters (default 8000, 1000 to 60000): results past it come on the next page"},
