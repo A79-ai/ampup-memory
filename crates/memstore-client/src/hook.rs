@@ -97,6 +97,8 @@ const DETACHED: &str = "AMPUP_MEMORY_HOOK_DETACHED";
 
 #[path = "advice_traces.rs"]
 mod advice_traces;
+#[path = "index.rs"]
+pub mod index;
 #[path = "repo_advice.rs"]
 mod repo_advice;
 #[path = "transcripts.rs"]
