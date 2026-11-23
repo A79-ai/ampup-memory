@@ -416,6 +416,7 @@ async fn count(
         }
         false => None,
     };
+    crate::phases::mark("lessons pinned");
     let noted = match at {
         Some(at) => {
             let key = format!(

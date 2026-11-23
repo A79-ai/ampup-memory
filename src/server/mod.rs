@@ -7504,6 +7504,10 @@ async fn handle(
     // What the request reads: the selected branch, pinned to the selected workspace snapshot if any.
     let pinning =
         crate::workspace::read_session(&store, &scope, view.branch.as_deref(), view.at.as_deref());
+    // Home on main answers from what was worked out ahead: its pin, only checked against that, doesn't wait for a
+    // build or a table read for this server's own writes, as it doesn't for another's ([`crate::behind_own_writes`]).
+    // It pins again (as here, without that) when it works its parts out itself.
+    let pinning = crate::behind_own_writes(view.is_main() && home::asked(&path, &body), pinning);
     // A session's start from a caller not counted at the cap here: their entries are counted beside the pin, and one
     // at the cap is refused as soon as that count says so, without waiting for the pin (a new server's first count
     // of them, or another server's writes since). The start counts them first thing anyway, so it waits for the
@@ -11130,6 +11134,7 @@ async fn activity_kept(
     let now = store.lagging_visibility(scope, crate::MAIN).await?;
     let log = crate::kept_answers::Log::read(store, scope).await?;
     let at = crate::kept_answers::At::with_log(mark, &now, log);
+    crate::phases::mark("activity pinned");
     let key = format!(
         "{}\n{}\n{since_secs}\n{limit}\n{}",
         crate::kept_answers::reader_key(who),
@@ -11145,6 +11150,7 @@ async fn activity_kept(
             Ok(crate::activity::view(&log, user.as_deref(), since, limit))
         })
         .await?;
+    crate::phases::mark("activity read");
     Ok((*v).clone())
 }
 
