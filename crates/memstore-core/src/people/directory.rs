@@ -2231,6 +2231,11 @@ impl Directory {
         Ok(store.directory().await?.dir.clone())
     }
 
+    /// The directory a request is signed in and given its scope by ([`crate::Store::directory_behind`]).
+    pub async fn behind(store: &Store) -> Result<Self> {
+        Ok(store.directory_behind().await?.dir.clone())
+    }
+
     /// The directory read from the catalog now, never a fold from before this call.
     pub async fn fresh(store: &Store) -> Result<Self> {
         Ok(store

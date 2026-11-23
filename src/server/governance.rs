@@ -14,7 +14,14 @@ pub(super) async fn handle(
     let field = |k: &str| req[k].as_str().unwrap_or_default();
     let org = field("org");
     crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
-    let dir = Directory::load(store).await?;
+    // A read is decided by the directory requests are signed in by (`Directory::behind`); a change, by the
+    // directory at most the max staleness old.
+    let dir = match field("op") {
+        "entity_owners" | "list_proposals" | "entity_graph" | "get_proposal" | "list_conflicts" => {
+            Directory::behind(store).await?
+        }
+        _ => Directory::load(store).await?,
+    };
     let scope = dir.resolve(
         who.user(),
         via,

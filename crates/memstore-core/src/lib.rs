@@ -3798,6 +3798,8 @@ struct DirState {
     /// The same fold, set whenever `folded` is: read without waiting on a load under way, so a caller the fold
     /// already serves doesn't wait for another caller's load to finish.
     latest: std::sync::Mutex<Option<HeldFold>>,
+    /// Whether a load started for [`Store::directory_behind`] is under way: one at a time.
+    refreshing: std::sync::atomic::AtomicBool,
     /// The last load's transient failure, when, and how long until the catalog is read again
     /// ([`retry::cooldown`]): meanwhile a load returns it at once rather than each request spending the quota.
     failed: std::sync::Mutex<Option<(Instant, Duration, String)>>,
@@ -7319,6 +7321,72 @@ impl Store {
             }
             _ => Err(e),
         }
+    }
+
+    /// The directory a request is signed in and given its scope by: who is disabled, orgs' keys and providers, who
+    /// belongs where and with which role. As [`Store::directory`], except that a fold this server loaded within
+    /// [`Store::directory_lag`] is served at once while a newer one is loaded in the background (one load at a
+    /// time), rather than the request reading the catalog. So a key revoked, a member removed, a role changed or a
+    /// user disabled through another server takes effect here within the lag at most (and, while requests come,
+    /// within about the max staleness and one directory read); through this server, at once, as its own changes are
+    /// kept as they are made.
+    pub async fn directory_behind(&self) -> Result<Arc<directory::Folded>> {
+        let held = self.dir.latest.lock().unwrap().clone();
+        if let Some((at, _, f)) = held {
+            if at.elapsed() < self.max_staleness {
+                return Ok(f);
+            }
+            if at.elapsed() < self.directory_lag() {
+                self.refresh_directory();
+                return Ok(f);
+            }
+        }
+        self.directory().await
+    }
+
+    /// How far behind other servers [`Store::directory_behind`] may serve the directory: `AMPUP_MEMORY_DIRECTORY_LAG_MS`,
+    /// default 5000, never less than the max staleness.
+    pub fn directory_lag(&self) -> Duration {
+        env_millis("AMPUP_MEMORY_DIRECTORY_LAG_MS", 5_000).max(self.max_staleness)
+    }
+
+    /// Loads the directory in the background, unless a load started so is under way: the fold it makes is kept and
+    /// published as any load's is.
+    pub fn refresh_directory(&self) {
+        if self
+            .dir
+            .refreshing
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        /// Lets the next load start once this one ends, however it ends (done, failed, dropped).
+        struct Ended(Store);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                self.0
+                    .dir
+                    .refreshing
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let ended = Ended(self.clone());
+        tokio::spawn(loads::later(async move {
+            let store = &ended.0;
+            if let Err(e) = store.directory_loaded_after(Some(Instant::now())).await {
+                eprintln!("memstore: background load of the directory failed: {e:#}");
+            }
+        }));
+    }
+
+    /// How long ago the directory this server holds began loading: None before its first load.
+    pub fn directory_age(&self) -> Option<Duration> {
+        self.dir
+            .latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(at, _, _)| at.elapsed())
     }
 
     /// The directory as this server last folded it, however long ago, without reading the catalog: None before its

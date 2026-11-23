@@ -67,14 +67,15 @@ impl Reads {
         }
     }
 
-    /// The caller's scope and those its `reads` setting names, each this cell's, pinned on main as it is now. A
+    /// The caller's scope and those its `reads` setting names (in the directory requests are signed in by:
+    /// [`Store::directory_behind`]), each this cell's, pinned on main as it is now. A
     /// session on a branch or a snapshot reads its own scope alone. A scope that can't be opened now is left out
     /// (and said in the log): the caller's own memory is still answered.
     pub async fn of(state: &State, store: &Store, own: Session) -> Self {
         if !own.on_main_now() {
             return Reads::alone(own);
         }
-        let scopes: Vec<Scope> = match store.directory().await {
+        let scopes: Vec<Scope> = match store.directory_behind().await {
             Ok(d) => d.dir.reads(own.scope()),
             Err(e) => {
                 eprintln!(

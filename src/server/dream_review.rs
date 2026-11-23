@@ -49,7 +49,12 @@ pub(super) async fn handle(
     use crate::people::directory::{Directory, Invalid, Refused};
     let org = req["org"].as_str().unwrap_or_default();
     crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
-    let dir = Directory::load(store).await?;
+    // The list is decided by the directory requests are signed in by (`Directory::behind`); a review, by the
+    // directory at most the max staleness old.
+    let dir = match req["op"] == "dream_decisions" {
+        true => Directory::behind(store).await?,
+        false => Directory::load(store).await?,
+    };
     if !dir.is_admin(who.user(), via, org) {
         return Err(Refused(format!(
             "{} may not review org {org}'s dream (only its admins may)",

@@ -140,8 +140,15 @@ struct State {
     /// hard staleness limit while such lists come now and then (a plan page opened every few minutes), and stops when
     /// they don't.
     installations_listed_at: std::sync::Mutex<Option<Instant>>,
-    /// Orgs' identity providers and service keys as last read from the directory, and when.
-    providers: std::sync::Mutex<Option<(std::time::Instant, DirectoryAuth)>>,
+    /// Orgs' identity providers and service keys as last read from the directory: when, and the fold they were
+    /// read from.
+    providers: std::sync::Mutex<
+        Option<(
+            std::time::Instant,
+            Arc<crate::people::directory::Folded>,
+            DirectoryAuth,
+        )>,
+    >,
     /// Seals orgs' provider client secrets for the directory, and opens them (`AMPUP_MEMORY_SECRET_KEY`).
     secret_key: Option<auth::secret::SecretKey>,
     /// Where `env:` client secrets are looked up: the process environment unless the embedder gave one.
@@ -368,12 +375,6 @@ struct DirectoryAuth {
     /// Orgs bound to an Auth0 Organization, each with its id.
     auth0_orgs: Vec<(String, String)>,
 }
-
-/// Orgs' providers and keys are re-read from the directory at most this often (and after a change made
-/// here): a stream of tokens from unknown issuers, or of unknown keys, doesn't turn into a stream of
-/// catalog reads. So a key revoked through another server stops working here within this long, or, while the
-/// catalog can't be read, within the store's hard staleness limit ([`directory_auth`]).
-const PROVIDERS_TTL: Duration = Duration::from_secs(5);
 
 impl State {
     /// Audiences a signature-intact Google token may be minted for: `AMPUP_MEMORY_ID_AUDIENCE` plus this service's URLs.
@@ -1873,6 +1874,10 @@ pub async fn serve_with(
                 ),
             }
             st.ready.store(true, std::sync::atomic::Ordering::Release);
+            tokio::spawn(crate::loads::by(
+                "keep_directory",
+                keep_directory_fresh(st.clone()),
+            ));
             tokio::spawn(crate::loads::by("keep_warm", keep_warm(st)));
         });
     }
@@ -2717,32 +2722,55 @@ async fn request_principal(
                 .filter(|k| k.provisioner)
                 .map(|k| k.id.clone());
             // A provisioner or platform key is the keys file's alone too, as an admin key is, and binds to no org.
-            let c = if let Some(file_key) = file_key
-                && file_key
-                    .as_ref()
-                    .is_none_or(|k| !k.admin && !k.provisioner && k.platform.is_none())
-            {
-                let d = directory_auth(state).await?;
-                match file_key {
-                    Some(f) if !d.keys.iter().any(|k| k.sha256 == f.sha256) => {
-                        anyhow::ensure!(
-                            !state.directory_only,
-                            "api key {} is a keys-file key, which this server doesn't take (it reads every request through the directory): an org's memory takes one of the org's keys",
-                            f.id
-                        );
-                        bound_to_none = true;
-                        auth.authenticate(token).await?
-                    }
-                    _ => auth::org_key_caller(token, &d.keys)?,
+            // Signed in by the directory as this server holds it (`directory_auth`), and, when that refuses
+            // the bearer and is more than the max staleness old, again by the directory read now: a key, a
+            // provider or an org made through another server just now is taken here as soon as before.
+            let mut strict = false;
+            let c = loop {
+                let store = state.store.read().unwrap().clone();
+                let lagging = !strict
+                    && store
+                        .directory_age()
+                        .is_none_or(|a| a >= store.max_staleness());
+                let signed: Result<auth::Caller> = async {
+                    Ok(
+                        if let Some(file_key) = &file_key
+                            && file_key
+                                .as_ref()
+                                .is_none_or(|k| !k.admin && !k.provisioner && k.platform.is_none())
+                        {
+                            let d = directory_auth(state, strict).await?;
+                            match file_key {
+                                Some(f) if !d.keys.iter().any(|k| k.sha256 == f.sha256) => {
+                                    anyhow::ensure!(
+                                        !state.directory_only,
+                                        "api key {} is a keys-file key, which this server doesn't take (it reads every request through the directory): an org's memory takes one of the org's keys",
+                                        f.id
+                                    );
+                                    bound_to_none = true;
+                                    auth.authenticate(token).await?
+                                }
+                                _ => auth::org_key_caller(token, &d.keys)?,
+                            }
+                        } else {
+                            let d = if auth.wants_org_providers(token) {
+                                directory_auth(state, strict).await?
+                            } else {
+                                DirectoryAuth::default()
+                            };
+                            auth.authenticate_any(token, &d.providers, &d.auth0_orgs)
+                                .await?
+                        },
+                    )
                 }
-            } else {
-                let d = if auth.wants_org_providers(token) {
-                    directory_auth(state).await?
-                } else {
-                    DirectoryAuth::default()
-                };
-                auth.authenticate_any(token, &d.providers, &d.auth0_orgs)
-                    .await?
+                .await;
+                match signed {
+                    Err(_) if lagging => {
+                        strict = true;
+                        bound_to_none = false;
+                    }
+                    signed => break signed?,
+                }
             };
             anyhow::ensure!(!state.closures.any_disabled(&c.aliases), "user is disabled");
             if let Some(k) = &c.key {
@@ -2853,24 +2881,24 @@ async fn keys_file_watch(state: Arc<State>) {
 }
 
 /// The identity providers orgs connected (`memstore auth setup`) and their service keys (`memstore
-/// apikey create`).
-async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
-    if let Some((at, d)) = &*state.providers.lock().unwrap()
-        && at.elapsed() < PROVIDERS_TTL
-    {
-        return Ok(d.clone());
-    }
-    // Read now (with any request already reading it): what this server's fold says right now, so a key
-    // revoked through another server stops working here within the TTL, not the TTL and the fold's age.
-    let asked = std::time::Instant::now();
+/// apikey create`), from the directory requests are signed in by ([`Store::directory_behind`]): within its lag of
+/// what any server changed, and at once of what this one did. Worked out again only when that fold is a new one.
+///
+/// `strict`: from the directory at most the max staleness old ([`Store::directory`]), for a bearer the lagging one
+/// refused.
+async fn directory_auth(state: &State, strict: bool) -> Result<DirectoryAuth> {
     let store = state.store.read().unwrap().clone();
-    let folded = match store.directory_loaded_after(Some(asked)).await {
+    let read = match strict {
+        true => store.directory().await,
+        false => store.directory_behind().await,
+    };
+    let folded = match read {
         Ok(f) => f,
         // The catalog is throttling or down (as when every server restarts at once): the providers and keys read
         // last stand for up to the hard staleness limit, so callers already known here aren't refused or told to
         // retry for it. What changed in the directory since takes effect once it is read again.
         Err(e) if upstream_failure(&e) => match &*state.providers.lock().unwrap() {
-            Some((at, d)) if at.elapsed() < store.hard_staleness() => {
+            Some((at, _, d)) if at.elapsed() < store.hard_staleness() => {
                 static SAID: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
                 let mut said = SAID.lock().unwrap();
                 if said.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
@@ -2886,6 +2914,11 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
         },
         Err(e) => return Err(e),
     };
+    if let Some((_, f, d)) = &*state.providers.lock().unwrap()
+        && Arc::ptr_eq(f, &folded)
+    {
+        return Ok(d.clone());
+    }
     let dir = &folded.dir;
     let keys = dir
         .orgs
@@ -2925,7 +2958,7 @@ async fn directory_auth(state: &State) -> Result<DirectoryAuth> {
         keys,
         auth0_orgs,
     };
-    *state.providers.lock().unwrap() = Some((std::time::Instant::now(), d.clone()));
+    *state.providers.lock().unwrap() = Some((std::time::Instant::now(), folded.clone(), d.clone()));
     Ok(d)
 }
 
@@ -3829,7 +3862,7 @@ async fn installations_caller(
         state.token_auth().is_some(),
         "this needs AMPUP_MEMORY_CALLER_IDENTITY=token"
     );
-    let d = directory_auth(state).await?;
+    let d = directory_auth(state, true).await?;
     // As `request_principal` resolves it: a bearer the directory holds is that org key, whatever a keys file
     // says; a non-admin file key the directory doesn't hold is bound to no org, so it manages none.
     let c = auth::org_key_caller(token, &d.keys)?;
@@ -4798,6 +4831,32 @@ async fn keep_warm(st: Arc<State>) {
     }
 }
 
+/// Keeps the directory requests are signed in by ([`Store::directory_behind`]) loaded within a third of its lag
+/// while requests come through the directory here (within [`keep_warm_idle`]), so a request after a quiet spell is
+/// signed in and given its scope from it, never waiting for a directory read. A load others made since (a write's
+/// own, a flush's) counts: it is loaded only when no one did.
+async fn keep_directory_fresh(st: Arc<State>) {
+    if st.fixed() || st.role == Role::Worker {
+        return;
+    }
+    loop {
+        let store = st.store.read().unwrap().clone();
+        let every = store.directory_lag() / 3;
+        tokio::time::sleep(every).await;
+        let in_use = {
+            let idle = keep_warm_idle();
+            st.read_at
+                .lock()
+                .unwrap()
+                .values()
+                .any(|at| at.elapsed() < idle)
+        };
+        if in_use && store.directory_age().is_some_and(|age| age >= every) {
+            store.refresh_directory();
+        }
+    }
+}
+
 /// Embeds the lines advice routing ranks in `scope` ([`crate::advice::warm_lines`]): logged when it took a while (it
 /// embedded lines) or failed. A scope with no advice has no lines.
 async fn warm_advice(store: &Store, scope: &Scope) {
@@ -5574,7 +5633,7 @@ async fn sync_closures(state: &State) -> Result<()> {
     }
     let store = state.store.read().unwrap().clone();
     let f = store
-        .directory()
+        .directory_behind()
         .await
         .context("the directory (who is disabled) can't be read")?;
     if let Some((version, _)) = f.blocked {
@@ -8394,7 +8453,7 @@ async fn handle(
         let every_session = via.key.is_none()
             && matches!(scope, Scope::Org | Scope::NamedOrg(_))
             && match scope.org_name() {
-                Some(org) => Box::pin(crate::people::directory::Directory::load(&store))
+                Some(org) => Box::pin(crate::people::directory::Directory::behind(&store))
                     .await
                     .is_ok_and(|d| {
                         d.shows_activity(org) && (superuser || d.is_admin(who.user(), &via, org))
@@ -8831,6 +8890,16 @@ async fn member_org(
 ) -> Option<(String, i64)> {
     let store = state.store.read().unwrap().clone();
     let f = store.directory().await.ok()?;
+    member_org_in(&f, who, via, org)
+}
+
+/// [`member_org`] in the directory fold `f`.
+fn member_org_in(
+    f: &crate::people::directory::Folded,
+    who: Option<&Principal>,
+    via: &SignIn,
+    org: Option<&str>,
+) -> Option<(String, i64)> {
     if let Some(k) = &via.key {
         let o = f.dir.orgs.get(&k.org)?;
         return o
@@ -8965,8 +9034,21 @@ async fn select_scope(
         "this server doesn't identify callers, so it serves {} only",
         state.scope
     );
-    let dir = crate::people::directory::Directory::load(&store).await?;
-    let scope = dir.resolve(who.user(), via, org, team)?;
+    // Given by the directory as this server holds it, and, when that refuses and is more than the max staleness
+    // old, by the directory read now: a membership or an org made through another server just now is taken here
+    // as soon as before.
+    let lagging = store
+        .directory_age()
+        .is_none_or(|a| a >= store.max_staleness());
+    let mut dir = crate::people::directory::Directory::behind(&store).await?;
+    let scope = match dir.resolve(who.user(), via, org, team) {
+        Ok(s) => s,
+        Err(_) if lagging => {
+            dir = crate::people::directory::Directory::load(&store).await?;
+            dir.resolve(who.user(), via, org, team)?
+        }
+        Err(e) => return Err(e),
+    };
     if let Some(ws) = scope
         .org_name()
         .and_then(|o| crate::workspace::spec_of(&dir, o))
@@ -10017,7 +10099,8 @@ async fn directory_change(
         // people asked is theirs and their admins' alone.
         let org = req["org"].as_str().unwrap_or_default();
         crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
-        let dir = Directory::load(&store).await?;
+        // Reads, decided by the directory requests are signed in by (`Directory::behind`).
+        let dir = Directory::behind(&store).await?;
         if !superuser && !dir.is_admin(who.user(), via, org) {
             return Err(Refused(format!(
                 "{} may not read org {org}'s activity (only its admins may)",
@@ -11495,11 +11578,17 @@ async fn audit_read(
     route: &'static str,
     reads: &Reads,
 ) {
-    let (org, actor) = match key_caller(state, via).await {
-        Some((org, key)) => (Some(org), key),
+    // The org it is recorded under, from the directory the request was signed in by ([`Store::directory_behind`]),
+    // so a read never waits on a directory read for its audit.
+    let store = state.store.read().unwrap().clone();
+    let Ok(f) = store.directory_behind().await else {
+        return;
+    };
+    let (org, actor) = match &via.key {
+        Some(k) => (member_org_in(&f, None, via, None), k.user()),
         None => match who {
             Some(w) => (
-                member_org(state, Some(w), via, scope.org_name()).await,
+                member_org_in(&f, Some(w), via, scope.org_name()),
                 w.user().to_string(),
             ),
             None => return,

@@ -77,11 +77,12 @@ pub fn from_env() -> bool {
 }
 
 /// Whether `scope` records conflicts and its reads mark them: its team's `conflicts` setting, else its org's, else
-/// [`ENV`]. Off unless one of them turns it on. A directory that can't be read now answers as this server last read
+/// [`ENV`]. Off unless one of them turns it on, as the directory requests are signed in by has it
+/// ([`Store::directory_behind`]). A directory that can't be read now answers as this server last read
 /// it, and off before it ever has: never [`ENV`] alone, which a scope's own setting may contradict, so an error can't
 /// turn the setting over for one run.
 pub async fn on(store: &Store, scope: &crate::Scope) -> bool {
-    match store.directory().await {
+    match store.directory_behind().await {
         Ok(d) => d.dir.marks_conflicts(scope),
         Err(_) => store
             .directory_held()
