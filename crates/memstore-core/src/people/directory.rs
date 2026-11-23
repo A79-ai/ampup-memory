@@ -82,6 +82,11 @@ const MAX_COMPILE_BATCH: usize = 100;
 /// The most rewarded runs `advice_personal_runs` may name: the server's own bar for a person's first map
 /// (`AMPUP_MEMORY_ADVICE_MIN_NEW`) is 10 by default, and the setting only ever lowers bars.
 const MAX_PERSONAL_RUNS: usize = 10;
+/// The `advice_personal_runs` an org starts with: a person's own note at 2 of their rewarded sessions of a kind of
+/// task, written again after 2 new ones, instead of the server's bars (2 wrong or 4 right, then 5 new). One person
+/// using memory alone gets their own advice within days, where a team note never comes (it needs two people). 2, not
+/// 1: no note rests on a single run.
+pub const NEW_ORG_PERSONAL_RUNS: usize = 2;
 
 /// What a scope's `advice_personal_runs` says ([`Settings::advice_personal_runs`]): a number of rewarded runs (`0`
 /// unsets it), or `"off"`, which turns it off there whatever its org or the server says.
@@ -4152,6 +4157,13 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
         if let Some(a) = admin {
             out.push(ev("member.add").user(&user_id(a)).role(Role::Admin));
         }
+        // A new org's people get their own advice soon ([`NEW_ORG_PERSONAL_RUNS`]): set as its own setting, so its
+        // admins see it and may change it, and orgs made before keep theirs.
+        let starts = Settings {
+            advice_personal_runs: Some(PersonalRuns::Runs(NEW_ORG_PERSONAL_RUNS)),
+            ..Default::default()
+        };
+        out.push(ev("org.settings").detail(&serde_json::to_string(&starts)?));
         return Ok(out);
     }
     if let Change::DeleteOrg { confirm, .. } = change {
