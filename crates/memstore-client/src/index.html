@@ -305,7 +305,7 @@ pre.schema { margin: 0; font: 12.5px/1.5 var(--mono); background: var(--card); b
   </section>
 
   <footer class="foot">
-    <p><b>How these numbers are counted.</b> Tokens are estimated as characters ÷ 4 of what tools returned to the agent, not what you were billed. A repeat is the same file, the same command, the same error or the same lookup in a later session of the same repo. An error's cost is its output plus the next five steps the agent took. Git status checks and similar quick commands are left out. Headless runs (<code>claude -p</code>, SDK runs) are excluded.</p>
+    <p><b>How these numbers are counted.</b> Tokens are estimated as characters ÷ 4 of what tools returned to the agent, not what you were billed. A repeat is the same file, the same command, the same error or the same lookup in a later session of the same repo. An error's cost is what it returned; the five steps after it rank which errors get a note, but count only as themselves, so nothing is counted twice. Git status checks and similar quick commands are left out. Headless runs (<code>claude -p</code>, SDK runs) are excluded.</p>
     <p id="gen"></p>
   </footer>
 </main>
@@ -425,7 +425,7 @@ function legend() {
 
 function bars() {
   const box = $('bars'), max = Math.max(...DATA.by_kind.map(k => k.tok), 1);
-  const blurbs = { read: 'Opening a file a past session already read', run: 'Running a command a past session already ran', err: 'Hitting an error a past session already hit, and the steps after it', lookup: 'Fetching docs, an API or a tool result again', search: 'Grepping or listing to find where things live, again', agent: 'Asking a sub-agent the same question' };
+  const blurbs = { read: 'Opening a file a past session already read', run: 'Running a command a past session already ran', err: 'Hitting an error a past session already hit', lookup: 'Fetching docs, an API or a tool result again', search: 'Grepping or listing to find where things live, again', agent: 'Asking a sub-agent the same question' };
   box.innerHTML = DATA.by_kind.map(k => `
     <div class="bar"><div class="lab">${esc(k.label)}<small>${esc(blurbs[k.kind] || '')}</small></div>
       <div class="track"><div class="fill" style="width:${(k.tok / max * 100).toFixed(1)}%;background:var(--k-${KINDS[k.kind] ? k.kind : 'agent'})"></div></div>

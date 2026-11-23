@@ -6,15 +6,17 @@
 //!    (`claude -p`, an SDK run: an `sdk-*` entrypoint) and a sub-agent's own transcript are left out.
 //! 2. Spot: a repeat is a later session of the same repository going back for what an earlier one already had: the
 //!    same file read, command run, error hit, lookup (a web page, a search, another MCP server's tool), search of the
-//!    code or sub-agent question. Its cost is what the tool returned again (characters ÷ 4), an error's with the next
-//!    five steps after it. Quick checks (`git status`, `ls`, `pwd`, ...) are no repeat.
+//!    code or sub-agent question. Its cost is what the tool returned again (characters ÷ 4), once; the five steps
+//!    after an error rank which errors get a note but are counted only as themselves. Quick checks (`git status`, `ls`, `pwd`, ...) are no repeat.
 //! 3. Remember: each session the hooks didn't already keep (their context names no `AmpUp Memory session:`) is ended
 //!    into the memory as the hooks would have ended it (`end_session` under the harness's own session id: the
 //!    server opens it by that name, and a session sent before is found again, never twice), so the memory extracts
-//!    from it and learns advice from how it went. Not with `AMPUP_MEMORY_CAPTURE=off`, nor `--report-only`.
+//!    from it and learns advice from how it went, dated when it happened (its first entry's time, `occurred_at`). Not
+//!    with `AMPUP_MEMORY_CAPTURE=off`, nor `--report-only`.
 //! 4. Notes: the biggest repeats are handed to Claude through the person's own Claude Code (`claude -p`, which
 //!    signs in as Claude Code does: `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`, else their login), never
 //!    with hooks, plugins or tools, and nothing it runs is kept as a session. What it is given is redacted first.
+//!    It has [`NOTES_WAIT`] to answer; past that it is stopped and the report says the notes timed out.
 //!
 //! The report is one HTML page (`index.html`, the data in it), written under the client's config directory and
 //! opened in the browser.
@@ -126,6 +128,8 @@ const KEY_MAX: usize = 200;
 const AFTER_ERROR: usize = 5;
 /// What a note's writer sees of one occurrence's result.
 const SAMPLE_MAX: usize = 1_500;
+/// How long Claude may take to write the notes before it is stopped.
+const NOTES_WAIT: Duration = Duration::from_secs(300);
 /// Arcs on the timeline, at most.
 const ARCS_MAX: usize = 3_000;
 
@@ -133,7 +137,11 @@ const ARCS_MAX: usize = 3_000;
 struct Call {
     kind: Option<&'static str>,
     key: String,
+    /// What it returned, in tokens: its own output, counted once.
     tok: u64,
+    /// An error's: what the steps after it that dealt with it returned. It ranks errors and tells a note's writer
+    /// what fixed it, but is no part of what was paid for twice: those steps are counted as themselves.
+    after: u64,
     /// Its input and the start of what it returned, for a note's writer.
     sample: String,
 }
@@ -147,7 +155,9 @@ struct Session {
     calls: Vec<Call>,
     /// The hooks kept it already: their context is in its transcript.
     kept: bool,
-    entries: Vec<Value>,
+    /// What `end_session` takes for it (its trace, task, outcome and when it happened), for one the hooks didn't
+    /// keep: worked out as it is read, so no session's transcript is held past its reading.
+    end: Option<Value>,
 }
 
 /// One thing repeated across sessions: per session (in start order) its tokens and first sample.
@@ -156,12 +166,19 @@ struct Repeat<'a> {
     key: &'a str,
     repo: &'a str,
     sessions: Vec<(usize, u64, &'a str)>,
+    /// What the later sessions spent on the steps after it, for an error: how much it cost, beyond itself.
+    after: u64,
 }
 
 impl Repeat<'_> {
     /// What the sessions after the first paid for it again.
     fn respent(&self) -> u64 {
         self.sessions.iter().skip(1).map(|s| s.1).sum()
+    }
+
+    /// How much it is worth a note: what was paid for it again, and for an error the steps after it too.
+    fn weight(&self) -> u64 {
+        self.respent() + self.after
     }
 }
 
@@ -312,8 +329,22 @@ fn transcripts(root: &Path, since: f64) -> Vec<PathBuf> {
 
 /// A session, if it started at `since` or later, is a person's (not a program's), and asked anything.
 fn read_session(path: &Path, since: f64) -> Option<Session> {
-    let text = std::fs::read_to_string(path).ok()?;
+    // Read a line at a time, keeping only the conversation (its prompts, answers, tool calls and results): a long
+    // session's file is mostly what else Claude Code keeps (request records, attachments, snapshots), and is never
+    // held whole.
+    use std::io::BufRead as _;
+    let mut kept = false;
+    let mut text = String::new();
+    for line in std::io::BufReader::new(std::fs::File::open(path).ok()?).lines() {
+        let line = line.ok()?;
+        kept |= line.contains("AmpUp Memory session: ");
+        if line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"") {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
     let entries = entries_of(&text, Harness::ClaudeCode);
+    drop(text);
     let start = entries
         .iter()
         .find_map(|e| e["timestamp"].as_str().and_then(parse_time))?;
@@ -338,12 +369,23 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
         .unwrap_or_default()
         .to_string();
     let repo = super::repo_name(&json!({ "cwd": cwd }));
-    let kept = text.contains("AmpUp Memory session: ");
     let calls = calls_of(&entries, &cwd);
     let seg = segment(&entries, Harness::ClaudeCode);
+    drop(entries);
     if seg.prompts.is_empty() {
         return None;
     }
+    let end = (!kept).then(|| {
+        let mut args = json!({"session_id": id, "harness": Harness::ClaudeCode.name(), "transcript": seg.trace,
+                              "occurred_at": (start * 1e6) as i64});
+        if let Some(t) = seg.prompts.first() {
+            args["task"] = json!(clip(&redact(t), 1_000));
+        }
+        if let Some(o) = &seg.outcome {
+            args["outcome"] = json!(o);
+        }
+        args
+    });
     Some(Session {
         id,
         repo,
@@ -351,7 +393,7 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
         prompts: seg.prompts.len(),
         calls,
         kept,
-        entries,
+        end,
     })
 }
 
@@ -397,11 +439,12 @@ fn calls_of(entries: &[Value], cwd: &str) -> Vec<Call> {
                 kind: kind.filter(|_| !key.is_empty()),
                 key: clip(&key, KEY_MAX),
                 tok: out.chars().count() as u64 / 4,
+                after: 0,
                 sample: format!("{name} {shown}\n-> {}", clip(&out, SAMPLE_MAX)),
             });
         }
     }
-    // An error's cost goes on through the steps that dealt with it.
+    // What came after an error, the steps that dealt with it: kept beside its own cost, not in it.
     for i in 0..calls.len() {
         if calls[i].kind == Some("err") {
             let after: u64 = calls[i + 1..].iter().take(AFTER_ERROR).map(|c| c.tok).sum();
@@ -410,7 +453,7 @@ fn calls_of(entries: &[Value], cwd: &str) -> Vec<Call> {
                 .take(AFTER_ERROR)
                 .map(|c| clip(c.sample.lines().next().unwrap_or_default(), 300))
                 .collect();
-            calls[i].tok += after;
+            calls[i].after = after;
             if !next.is_empty() {
                 calls[i]
                     .sample
@@ -545,7 +588,7 @@ fn signature(out: &str) -> String {
 /// What was repeated across sessions of the same repository, the costliest first.
 fn repeats(sessions: &[Session]) -> Vec<Repeat<'_>> {
     // By (repo, kind, key): each session that went for it, its tokens and its first sample.
-    type Seen<'a> = Vec<(usize, u64, &'a str)>;
+    type Seen<'a> = (Vec<(usize, u64, &'a str)>, u64);
     let mut by: BTreeMap<(&str, &str, &str), Seen> = BTreeMap::new();
     for (i, s) in sessions.iter().enumerate() {
         for c in &s.calls {
@@ -553,23 +596,28 @@ fn repeats(sessions: &[Session]) -> Vec<Repeat<'_>> {
             let seen = by
                 .entry((s.repo.as_str(), kind, c.key.as_str()))
                 .or_default();
-            match seen.last_mut() {
+            match seen.0.last_mut() {
                 Some(last) if last.0 == i => last.1 += c.tok,
-                _ => seen.push((i, c.tok, c.sample.as_str())),
+                _ => seen.0.push((i, c.tok, c.sample.as_str())),
+            }
+            // The steps after an error, in the sessions after the first that hit it.
+            if seen.0.first().is_some_and(|f| f.0 != i) {
+                seen.1 += c.after;
             }
         }
     }
     let mut out: Vec<Repeat> = by
         .into_iter()
-        .filter(|(_, v)| v.len() > 1)
-        .map(|((repo, kind, key), sessions)| Repeat {
+        .filter(|(_, v)| v.0.len() > 1)
+        .map(|((repo, kind, key), (sessions, after))| Repeat {
             kind,
             key,
             repo,
             sessions,
+            after,
         })
         .collect();
-    out.sort_by_key(|r| std::cmp::Reverse(r.respent()));
+    out.sort_by_key(|r| std::cmp::Reverse(r.weight()));
     out
 }
 
@@ -606,14 +654,7 @@ async fn send(client: &Client, sessions: &[Session]) -> Indexed {
         .collect();
     done.already = sessions.len() - todo.len();
     for (n, s) in todo.iter().enumerate() {
-        let seg = segment(&s.entries, Harness::ClaudeCode);
-        let mut args = json!({"session_id": s.id, "harness": Harness::ClaudeCode.name(), "transcript": seg.trace});
-        if let Some(t) = seg.prompts.first() {
-            args["task"] = json!(clip(&redact(t), 1_000));
-        }
-        if let Some(o) = seg.outcome {
-            args["outcome"] = json!(o);
-        }
+        let Some(args) = s.end.clone() else { continue };
         eprint!("\rSending sessions to the memory: {}/{}", n + 1, todo.len());
         match client.tool("end_session", args).await {
             Ok(_) => done.sent += 1,
@@ -887,7 +928,7 @@ fn notes(
 ) -> (Vec<Value>, String) {
     let top: Vec<&Repeat> = repeats
         .iter()
-        .filter(|r| r.respent() > 0)
+        .filter(|r| r.weight() > 0)
         // With none to write, the page still shows what was repeated most.
         .take(if max == 0 { 12 } else { max })
         .collect();
@@ -902,7 +943,7 @@ fn notes(
                 "title": format!("{label}: {}", clip(r.key, 80)),
                 "text": format!("{} sessions in {} went back for this.", r.sessions.len(), r.repo),
                 "would_have_helped": format!("The {} later sessions, which read it again.", r.sessions.len() - 1),
-                "saves_tokens_estimate": r.respent(),
+                "saves_tokens_estimate": r.weight(),
                 "repo": r.repo,
                 "kind": r.kind,
                 "key": r.key,
@@ -929,7 +970,7 @@ fn notes(
         .enumerate()
         .map(|(i, r)| {
             json!({"id": i, "kind": r.kind, "repo": r.repo, "key": redact(r.key), "sessions": r.sessions.len(),
-                   "tokens_spent_again": r.respent(), "first_time": redact(r.sessions[0].2)})
+                   "tokens_spent_again": r.respent(), "steps_after_it": r.after, "first_time": redact(r.sessions[0].2)})
         })
         .collect();
     match write_notes(&asked, model) {
@@ -999,7 +1040,7 @@ fn write_notes(asked: &[Value], model: &str) -> Result<Vec<Value>> {
          (a procedure of several steps), fact (one thing true of the code or a tool), note (anything else). `title`: \
          one line. `text`: at most 3 sentences, concrete, naming the file, command or error. `would_have_helped`: one \
          sentence on what the later sessions did that the note would have spared them. `saves_tokens_estimate`: \
-         tokens it would have saved them, at most tokens_spent_again. `confidence`: how sure the sample makes you. \
+         tokens it would have saved them, at most tokens_spent_again plus steps_after_it (for an error, what the later sessions spent getting past it). `confidence`: how sure the sample makes you. \
          Write nothing you can't see in the sample; never repeat a secret. Answer with one note per id.\n\n{}",
         serde_json::to_string_pretty(asked)?
     );
@@ -1029,20 +1070,57 @@ fn write_notes(asked: &[Value], model: &str) -> Result<Vec<Value>> {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .context("can't run `claude` (is Claude Code installed and on PATH?)")?;
+    // Its output read as it comes, so a full pipe never stalls it, while this waits at most NOTES_WAIT: a `claude`
+    // stuck on a sign-in prompt or a stalled network is stopped, and the report is still written, without notes.
+    let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = vec![];
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let stdout = read(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
+    let stderr = read(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+    );
     {
         use std::io::Write as _;
         let mut stdin = child.stdin.take().context("claude's stdin")?;
         stdin.write_all(prompt.as_bytes())?;
     }
-    let out = child.wait_with_output()?;
-    let v: Value = serde_json::from_slice(&out.stdout).with_context(|| {
+    let deadline = std::time::Instant::now() + NOTES_WAIT;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("timed out after {} minutes", NOTES_WAIT.as_secs() / 60);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let (out, err) = (
+        stdout.join().unwrap_or_default(),
+        stderr.join().unwrap_or_default(),
+    );
+    let v: Value = serde_json::from_slice(&out).with_context(|| {
         format!(
-            "claude answered no JSON (exit {}): {}",
-            out.status,
-            clip(String::from_utf8_lossy(&out.stderr).trim(), 300)
+            "claude answered no JSON (exit {status}): {}",
+            clip(String::from_utf8_lossy(&err).trim(), 300)
         )
     })?;
-    if v["is_error"] == true || !out.status.success() {
+    if v["is_error"] == true || !status.success() {
         bail!(
             "{}",
             clip(v["result"].as_str().unwrap_or("claude failed"), 300)
