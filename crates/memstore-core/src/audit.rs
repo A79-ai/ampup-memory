@@ -809,10 +809,8 @@ impl Recorder {
         items: usize,
         episodes: &[String],
     ) {
-        let Some(org) = org_name(org) else {
-            return;
-        };
-        let mut e = Entry::new(now_us(), Kind::Read, Some(org), clean(actor));
+        // No org: the operator's view (an operator's read, `scope` naming what it read).
+        let mut e = Entry::new(now_us(), Kind::Read, org_name(org), clean(actor));
         e.scope = Some(clean(scope));
         e.path = Some(route.to_string());
         e.reads = items as i64;

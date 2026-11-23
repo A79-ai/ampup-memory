@@ -6870,6 +6870,12 @@ async fn handle(
                 if !w.groups().contains(&all) {
                     w.add_groups([all]);
                 }
+                // An operator, as the platform's support, reads all of the org's memory: what its people keep to
+                // themselves or share with a few too, not only what is shared with the whole org. Its own sign-in
+                // only, never a key made from it.
+                if operator_reads(&via) {
+                    w = w.reading_all();
+                }
             }
             Some(w)
         }
@@ -8979,11 +8985,23 @@ fn member_org_in(
         .then(|| (org.to_string(), o.created_at))
 }
 
+/// Whether this sign-in is an operator's own (through the operators' Organization, not a key made from it): it reads
+/// all of any org's memory it selects ([`Principal::reading_all`]), and its sign-ins and reads are audited in the
+/// operator's view rather than the org's.
+fn operator_reads(via: &SignIn) -> bool {
+    via.operator && via.key.is_none()
+}
+
 /// A person's sign-in into `org`, for the audit, if they belong to it: recorded beside the request rather than on its
 /// way, since whether they belong is the directory's, which a request in a burst may otherwise wait on another's
 /// reading of. Nothing the request answers depends on it.
 fn record_signin(state: &Arc<State>, who: &Principal, via: &SignIn, org: Option<&str>) {
     if !via.person {
+        return;
+    }
+    // An operator's sign-in is the platform's to know of, not the org's: the operator's view (no org).
+    if operator_reads(via) {
+        state.audit.signin(None, who.user(), provider_of(via));
         return;
     }
     let (state, who, via, org) = (
@@ -11773,14 +11791,15 @@ async fn audit_read(
         return;
     };
     let (items, episodes) = reads.took();
-    state.audit.read(
-        Some((&org, incarnation)),
-        &actor,
-        &scope.to_string(),
-        route,
-        items,
-        &episodes,
-    );
+    // An operator's read is in the operator's view (no org), with the scope it read: the platform keeps who of
+    // its support read what, and the org's own audit doesn't show it.
+    let org: crate::audit::OrgOf = match operator_reads(via) {
+        true => None,
+        false => Some((&org, incarnation)),
+    };
+    state
+        .audit
+        .read(org, &actor, &scope.to_string(), route, items, &episodes);
 }
 
 /// A service key's use, counted by its org (only an org the directory holds; `-` otherwise) and role.
