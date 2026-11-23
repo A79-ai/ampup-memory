@@ -15019,7 +15019,14 @@ async fn session_advice(
             // hands its lines on (it was, and 7 of the 21 notes judged unapplied on one production org from
             // 11-06 to 11-10 went out so).
             let found = match found {
-                Some(a) if decide && arm.as_deref() != Some("holdout") => {
+                // The holdout arm withholds a team note without asking, but serves a person's own note, which
+                // is asked about as in the other arm.
+                Some(a)
+                    if decide
+                        && (arm.as_deref() != Some(crate::sessions::HOLDOUT)
+                            || a.key.starts_with(crate::advice::MINE_KEY)
+                            || a.own.is_some()) =>
+                {
                     use crate::advice_lookups::outcome;
                     let withheld = if !crate::sessions::under_cap(session.scope(), who, id) {
                         Some(outcome::STEP_NOTHING)
@@ -15279,7 +15286,11 @@ async fn public_suggestions(
         let Ok(logged) = crate::sessions::find(store, scope, who, id).await else {
             return vec![];
         };
-        if logged.session.as_ref().is_none_or(|s| s.arm == "holdout") {
+        if logged
+            .session
+            .as_ref()
+            .is_none_or(|s| s.arm == crate::sessions::HOLDOUT)
+        {
             return vec![];
         }
     }
