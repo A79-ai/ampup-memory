@@ -109,6 +109,28 @@ enum Cmd {
         #[arg(long)]
         refresh: bool,
     },
+    /// Index the Claude Code sessions on this machine that started in the last N days: send the ones the memory
+    /// doesn't have yet to it, as the hooks would have at their end, and write Memory Replay, a page of what your
+    /// sessions went back for again (files, commands, errors, lookups) with the notes that would have spared them,
+    /// written by Claude through your own Claude Code (`claude -p`: its login, or CLAUDE_CODE_OAUTH_TOKEN from
+    /// `claude setup-token`)
+    Index {
+        /// How far back, in days
+        #[arg(long, default_value_t = 14)]
+        days: u64,
+        /// Write the report only: send nothing to the memory
+        #[arg(long)]
+        report_only: bool,
+        /// At most this many notes Claude writes (0: none, and Claude isn't run)
+        #[arg(long, default_value_t = 12)]
+        notes: usize,
+        /// The model Claude Code writes the notes with
+        #[arg(long, env = "AMPUP_MEMORY_INDEX_MODEL", default_value = "sonnet")]
+        model: String,
+        /// Don't open the report in the browser
+        #[arg(long)]
+        no_open: bool,
+    },
     /// The facts you may read, newest first, one a line (`/ampup-memory:facts`)
     Facts {
         /// Words the fact's value or quote holds
@@ -212,6 +234,22 @@ async fn run() -> Result<()> {
             dry_run,
         ),
         Cmd::Mcp => hook::bridge().await,
+        Cmd::Index {
+            days,
+            report_only,
+            notes,
+            model,
+            no_open,
+        } => {
+            hook::index::run(hook::index::Options {
+                days,
+                send: !report_only,
+                notes,
+                model,
+                open: !no_open,
+            })
+            .await
+        }
         Cmd::Doctor => hook::doctor().await,
         Cmd::Metric {
             name,
