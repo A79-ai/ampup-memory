@@ -2237,12 +2237,9 @@ async fn listen(
                         Some(Err(_)) if !probe => return Ok(busy(StatusCode::SERVICE_UNAVAILABLE)),
                         a => a,
                     };
-                    // Counted and timed by route template and status: never the caller's own path.
-                    // `/mcp/hook` is `/mcp` (the hooks' address for it), counted with it.
-                    let route = match req.uri().path() {
-                        "/mcp/hook" => "/mcp",
-                        p => audit::route(p),
-                    };
+                    // Counted and timed by route template and status: never the caller's own path. The hooks'
+                    // `/mcp/hook` apart from `/mcp`, and each console page's route apart from `other`.
+                    let route = audit::metric_route(req.uri().path());
                     let started = Instant::now();
                     // Its lines name the org it selected, then the one its scope is in (`log_org`).
                     let selected = selection(&req).0;
