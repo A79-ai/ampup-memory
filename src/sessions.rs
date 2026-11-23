@@ -2420,8 +2420,10 @@ pub enum Useful {
 
 /// Whether `advice`, found for the agent's `task` and the end of its `conversation`, is relevant to what it is
 /// doing now and would help it next: a decisions model answers, and advice below `AMPUP_MEMORY_ADVICE_USEFUL_MIN`
-/// (0.4) is dropped. With no decisions model, or none that answers, nothing is served: advice no one checked
-/// stays out of the way.
+/// (0.5) is dropped. With no decisions model, or none that answers, nothing is served: advice no one checked
+/// stays out of the way. The bar was 0.4: on one production org from 11-04 to 11-19, 14 of the 25 hand-ons a judge
+/// read with the message they were handed at were for another task (a request to resolve review comments handed a
+/// note on investigating incidents), 8 of them scored 0.40 to 0.49, and every one judged to fit scored 0.5 or more.
 ///
 /// With the `When` of the note the advice comes from, the same call also asks whether the agent's step is in that
 /// situation and the work asked for in none of its `Withhold when` cases, read with `asked`: what happened since the
@@ -2443,7 +2445,7 @@ pub async fn useful(
     let min = std::env::var("AMPUP_MEMORY_ADVICE_USEFUL_MIN")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
-        .unwrap_or(0.4);
+        .unwrap_or(0.5);
     let recent: String = {
         let n = conversation.chars().count();
         conversation.chars().skip(n.saturating_sub(3_000)).collect()
