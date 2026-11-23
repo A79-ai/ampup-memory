@@ -1787,25 +1787,6 @@ async fn read_map(
         .and_then(|(_, _, b)| serde_json::from_slice(&b).ok()))
 }
 
-/// Where each run of `space`'s map was sorted, as `who` may read the map: run id → its situation's key (without the
-/// `mine:` tag). Empty when there is no map they may read.
-pub(crate) async fn assigned(
-    session: &Session,
-    store: &Store,
-    who: &Principal,
-    space: &Space,
-) -> Result<BTreeMap<String, String>> {
-    Ok(read_map(session, store, who, space)
-        .await?
-        .map(|m| {
-            m.assign
-                .into_iter()
-                .map(|(run, (c, s))| (run, key(&c, &s)))
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
 /// The notes of `map` served to no one now: those an admin held ([`hold`]), those of situations whose task is the
 /// conversation itself ([`Situation::conversation`]), and those withheld by reward ([`crate::advice_curate`]), which
 /// only while `scope` curates advice, so turning curation off serves them again.
@@ -2379,9 +2360,36 @@ pub(crate) async fn listed(
     who: &Principal,
     space: &Space,
 ) -> Result<Vec<Listed>> {
+    Ok(listed_assigned(session, store, who, space).await?.0)
+}
+
+/// [`listed`], and where each run of `space`'s map was sorted (run id → its situation's key, without the `mine:`
+/// tag), as `who` may read the map; the map read once for both. Both empty when there is no map they may read.
+pub(crate) async fn listed_assigned(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    space: &Space,
+) -> Result<(Vec<Listed>, BTreeMap<String, String>)> {
     let Some(map) = read_map(session, store, who, space).await? else {
-        return Ok(vec![]);
+        return Ok((vec![], BTreeMap::new()));
     };
+    let assigned = map
+        .assign
+        .iter()
+        .map(|(run, (c, s))| (run.clone(), key(c, s)))
+        .collect();
+    Ok((listed_of(session, store, who, space, map).await?, assigned))
+}
+
+/// [`listed`] of `map`, read as `who` may read it.
+async fn listed_of(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    space: &Space,
+    map: Map,
+) -> Result<Vec<Listed>> {
     let held = withheld(store, session.scope(), Some(&map)).await;
     let mut notes = notes_of(session, store, who, space, map.notes.keys().cloned()).await?;
     let mut out = vec![];

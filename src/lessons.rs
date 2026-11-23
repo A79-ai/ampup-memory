@@ -29,6 +29,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
+use futures::StreamExt;
 use serde_json::{Value, json};
 
 use crate::advice::{Listed, Space};
@@ -296,6 +297,9 @@ async fn full_kept(
     .await
 }
 
+/// How many people's lessons [`full`] reads at once.
+const PEOPLE_PARALLEL: usize = 8;
+
 /// Every lesson `reader` reads of `space` (and `person`'s), each with its trails, as [`Full`] holds them.
 async fn full(
     store: &Store,
@@ -312,20 +316,26 @@ async fn full(
     let people = people_of(log, &me, reader.every_session, space, person);
     let mut out: Vec<Value> = vec![];
     let mut owners: BTreeSet<String> = BTreeSet::new();
-    for owner in &people {
-        // A person's own lessons are written for them alone: read as them (an admin reads them as `notes/` does).
-        let as_owner = Principal::from_parts(owner.clone(), vec![]);
-        let who = if *owner == me { reader.who } else { &as_owner };
-        let mine = Space::mine(owner);
-        let listed = crate::advice::listed(session, store, who, &mine).await?;
-        crate::phases::mark("lessons own listed");
-        if listed.is_empty() {
-            continue;
-        }
-        let assigned = crate::advice::assigned(session, store, who, &mine).await?;
-        crate::phases::mark("lessons own assigned");
+    // Each person's map and notes are read [`PEOPLE_PARALLEL`] people at a time: an admin reads everyone's, and
+    // one after another they took seconds on a server that hadn't kept the answer yet.
+    let me_ = me.as_str();
+    let each = futures::stream::iter(people.iter().cloned())
+        .map(|owner: String| async move {
+            // A person's own lessons are written for them alone: read as them (an admin reads them as `notes/`
+            // does).
+            let as_owner = Principal::from_parts(owner.clone(), vec![]);
+            let who = if owner == me_ { reader.who } else { &as_owner };
+            let (listed, assigned) =
+                crate::advice::listed_assigned(session, store, who, &Space::mine(&owner)).await?;
+            Ok::<_, anyhow::Error>((owner, listed, assigned))
+        })
+        .buffered(PEOPLE_PARALLEL)
+        .collect::<Vec<_>>()
+        .await;
+    for r in each {
+        let (owner, listed, assigned) = r?;
         for l in listed {
-            if let Some(v) = lesson(&l, Some(owner), &assigned, log, &by_id, &me, reader, limit) {
+            if let Some(v) = lesson(&l, Some(&owner), &assigned, log, &by_id, &me, reader, limit) {
                 owners.insert(owner.clone());
                 out.push(v);
             }
@@ -333,14 +343,12 @@ async fn full(
     }
     if space != "mine" && person.is_none() {
         let team = Space::team();
-        let listed = crate::advice::listed(session, store, reader.who, &team).await?;
-        crate::phases::mark("lessons team listed");
+        let ((listed, assigned), bar, tallies) = tokio::try_join!(
+            crate::advice::listed_assigned(session, store, reader.who, &team),
+            crate::sessions::evidence_bar(store, scope),
+            crate::sessions::evidence(store, scope),
+        )?;
         if !listed.is_empty() {
-            let assigned = crate::advice::assigned(session, store, reader.who, &team).await?;
-            crate::phases::mark("lessons team assigned");
-            let bar = crate::sessions::evidence_bar(store, scope).await?;
-            let tallies = crate::sessions::evidence(store, scope).await?;
-            crate::phases::mark("lessons team evidence");
             for l in listed {
                 if let Some(mut v) = lesson(&l, None, &assigned, log, &by_id, &me, reader, limit) {
                     // Ratified: by an admin, or backed by outcomes or people and past the evidence bar. Every
