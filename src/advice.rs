@@ -2225,20 +2225,18 @@ pub async fn trail(
 /// The most sessions [`usage`] lists for one note.
 const USAGE_SESSIONS: usize = 500;
 
-/// How a session went, as the advice page shows it: by what the person said (their rating, their next messages, what
-/// became of their PRs: [`crate::sessions::checked_outcome`]), else by the session judge, else unknown.
+/// How a session went, as the advice page shows it, by the same rule as the Learned page
+/// ([`crate::lessons::session_outcome`]): what came of its PRs, the person, a reward given for it (an eval's grader, a
+/// run's recorder), then the session judge; else unknown.
 fn session_outcome(l: &crate::qa_log::Logged) -> (Option<bool>, Option<&'static str>) {
-    if let Some(ok) = crate::sessions::checked_outcome(l) {
-        return (Some(ok), Some("person"));
-    }
-    let judged = l
+    let verdicts = l
         .session
         .as_ref()
         .and_then(|s| s.verdicts.as_deref())
         .and_then(|v| serde_json::from_str::<Value>(v).ok());
-    match judged.as_ref().and_then(|v| v["outcome"].as_str()) {
-        Some("succeeded") => (Some(true), Some("judge")),
-        Some("failed") => (Some(false), Some("judge")),
+    match crate::lessons::session_outcome(l, verdicts.as_ref()) {
+        ("good", by) => (Some(true), Some(by)),
+        ("bad", by) => (Some(false), Some(by)),
         _ => (None, None),
     }
 }

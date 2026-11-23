@@ -745,7 +745,10 @@ fn run_outcome(l: &Logged, at: Option<usize>) -> (Option<bool>, &'static str) {
 
 /// How a session went, and who said so, surest first: what came of its PRs, the person (their rating, or how their
 /// next messages graded its requests), a reward its agent or the person gave, then the judge's reading.
-fn session_outcome(l: &Logged, verdicts: Option<&Value>) -> (&'static str, &'static str) {
+pub(crate) fn session_outcome(
+    l: &Logged,
+    verdicts: Option<&Value>,
+) -> (&'static str, &'static str) {
     let s = l.session.as_ref();
     let mark = |ok: bool| if ok { "good" } else { "bad" };
     if let Some((r, _)) = s.and_then(|s| crate::session_prs::outcome(&s.prs, crate::now_micros())) {

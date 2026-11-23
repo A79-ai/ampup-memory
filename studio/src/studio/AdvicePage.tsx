@@ -19,8 +19,9 @@ interface Session {
   at: number;
   /** True went well, false went wrong, null no outcome. */
   went_well: boolean | null;
-  /** Whose word the outcome is: the person's (rating, next message, PRs) or the session judge's. */
-  by: "person" | "judge" | null;
+  /** Whose word the outcome is: what came of its PRs, the person's (rating, next message), a reward given for the
+   * session (an eval's grader, a run's recorder), or the session judge's. */
+  by: "pr" | "person" | "reward" | "judge" | null;
   /** Only in an admin's view. */
   user?: string;
 }
@@ -97,7 +98,12 @@ function Status({ a }: { a: Advice }) {
 
 function Outcome({ s }: { s: Session }) {
   if (s.went_well === null) return <span className="ap-muted">No outcome</span>;
-  const who = s.by === "person" ? "the person said" : "the session judge";
+  const who = {
+    pr: "what came of its PRs",
+    person: "the person said",
+    reward: "the reward it was given",
+    judge: "the session judge",
+  }[s.by ?? "judge"];
   return (
     <span className={s.went_well ? "ap-ok" : "ap-bad"} title={`By ${who}`}>
       {s.went_well ? "✓ Went well" : "✗ Went wrong"}
