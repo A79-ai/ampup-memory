@@ -218,14 +218,22 @@ pub struct Kept<T> {
     running: Mutex<HashMap<String, Running<T>>>,
     /// Answers kept at most; past it, those older than [`STALE`] go, then the oldest.
     max: usize,
+    /// Whether an answer may be kept: one that isn't is still answered to the reads that waited for it.
+    keepable: fn(&T) -> bool,
 }
 
 impl<T: Send + Sync + 'static> Kept<T> {
     pub fn new(max: usize) -> Self {
+        Self::new_if(max, |_| true)
+    }
+
+    /// [`Kept::new`], keeping only the answers `keepable` passes (a search ranked without its vectors, say).
+    pub fn new_if(max: usize, keepable: fn(&T) -> bool) -> Self {
         Kept {
             entries: Mutex::new(HashMap::new()),
             running: Mutex::new(HashMap::new()),
             max,
+            keepable,
         }
     }
 
@@ -327,7 +335,10 @@ impl<T: Send + Sync + 'static> Kept<T> {
     /// Keeps `answer`, worked out at `at` under `generation`: unless the scope changed here since (the answer may
     /// not hold the change), or lost something since `at` was marked (it would never be answered again).
     fn keep(&self, ns: &str, key: String, at: At, generation: u64, answer: Arc<T>) {
-        if self::generation(ns) != generation || crate::losses(ns) != at.mark.losses {
+        if self::generation(ns) != generation
+            || crate::losses(ns) != at.mark.losses
+            || !(self.keepable)(&answer)
+        {
             if let Some(e) = self.entries.lock().unwrap().get_mut(&key) {
                 e.refreshing = false;
             }

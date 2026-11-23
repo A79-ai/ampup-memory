@@ -49,6 +49,108 @@ impl Deref for Reads {
     }
 }
 
+/// One scope's fact search: its hits and, with `explain`, its misses; and whether it ranked with every vector it
+/// would have had given longer ([`search::unembedded`]).
+struct Searched {
+    hits: Vec<search::Hit>,
+    misses: Vec<search::Miss>,
+    whole: bool,
+}
+
+/// Each scope's fact searches, kept per reader, ask and memory state ([`crate::kept_answers`]): a search asked again
+/// at the same state is answered at once. Only an answer ranked with all its vectors is kept.
+static SEARCHES: std::sync::LazyLock<crate::kept_answers::Kept<Searched>> =
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new_if(500, |s| s.whole));
+
+/// [`Session::search_why`], answered from [`SEARCHES`] when the same reader asked the same of the same memory state.
+///
+/// Kept only for main as it is now, the state read being the newest this server serves (pinned after the scope's loss
+/// count and facts table were read, [`crate::kept_answers::Mark`]), and answered again only at exactly that state: the
+/// same visibility state (its build, heads and removals), loss count, facts table snapshot and generation, and the
+/// facts index's versions. A forget, a delete, a retraction or a narrowed ACL moves the loss count before it returns,
+/// and any write moves the state, so a search asked after either is worked out again. The key names the reader
+/// exactly ([`crate::kept_answers::reader_key`]) and everything the ranking reads from the ask: the query, `k`, the
+/// valid time, the filter, and the ranking (its time as the day it falls on, today without one: the day is all a
+/// ranking reads of it, unless it ranks by recency, which is never kept). An explanation, a cursor's page and a snapshot's read are worked
+/// out as before.
+#[allow(clippy::too_many_arguments)]
+async fn kept_search(
+    store: &Store,
+    s: &Session,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+    filter: Option<&search::Filter>,
+    rank: search::Rank,
+    explain: bool,
+) -> Result<(Vec<search::Hit>, Vec<search::Miss>)> {
+    let direct = || s.search_why(store, who, query, k, valid_at, filter, rank, explain);
+    let recency = rank.classic || search::knob("RECENCY", 0.0) > 0.0;
+    if explain || recency || !s.on_main_now() || s.index_pin().is_some() {
+        return direct().await;
+    }
+    let mark = crate::kept_answers::Mark::read(store, s.scope()).await?;
+    let now = store.lagging_visibility(s.scope(), MAIN).await?;
+    if !std::ptr::eq(s.vis(), &*now) {
+        return direct().await;
+    }
+    let mut at = crate::kept_answers::At::of(mark, &now);
+    at.heads.push(format!(
+        "facts index {:?}",
+        search::current_versions(store, s.scope()).await?
+    ));
+    // The day a query's relative time words are read as of: the ranking's, else today (as the ranking reads it).
+    let day = rank
+        .as_of
+        .filter(|&t| t > 0 && t < i64::MAX)
+        .and_then(chrono::DateTime::from_timestamp_micros)
+        .map(|d| d.date_naive())
+        .unwrap_or_else(|| chrono::Utc::now().date_naive());
+    let key = format!(
+        "{}\n{k}\n{valid_at:?}\n{filter:?}\n{day}\n{}\n{}\n{query}",
+        crate::kept_answers::reader_key(who),
+        rank.group,
+        rank.diverse,
+    );
+    let (store2, s2, who2, query2, filter2) = (
+        store.clone(),
+        s.clone(),
+        who.clone(),
+        query.to_string(),
+        filter.cloned(),
+    );
+    let got = SEARCHES
+        .get(
+            &s.scope().namespace(),
+            &key,
+            at,
+            false,
+            move || async move {
+                let before = search::unembedded();
+                let (hits, misses) = s2
+                    .search_why(
+                        &store2,
+                        &who2,
+                        &query2,
+                        k,
+                        valid_at,
+                        filter2.as_ref(),
+                        rank,
+                        false,
+                    )
+                    .await?;
+                Ok(Searched {
+                    hits,
+                    misses,
+                    whole: search::unembedded() == before,
+                })
+            },
+        )
+        .await?;
+    Ok((got.hits.clone(), got.misses.clone()))
+}
+
 /// Items read across scopes, best first, and the scope each came from where it isn't the caller's own (by fact id
 /// for facts, by episode id for passages): an index into [`Reads::scope_at`].
 pub(super) struct Scoped<T> {
@@ -242,10 +344,7 @@ impl Reads {
     ) -> Result<(Scoped<search::Hit>, Vec<(usize, search::Miss)>)> {
         let one = move |s: &Session| {
             let s = s.clone();
-            async move {
-                s.search_why(store, who, query, k, valid_at, filter, rank, explain)
-                    .await
-            }
+            async move { kept_search(store, &s, who, query, k, valid_at, filter, rank, explain).await }
         };
         if !self.fans_out() {
             let (items, missed) = one(&self.own).await?;

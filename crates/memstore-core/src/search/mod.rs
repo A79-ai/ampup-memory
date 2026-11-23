@@ -337,6 +337,19 @@ pub async fn embed_query(text: &str) -> Option<Vec<f32>> {
     .ok()
 }
 
+/// How many fact searches ranked without a vector they would have had given longer (their query's, or the unindexed
+/// tail's): a search's answer that may lack one is not kept to be answered again ([`unembedded`]).
+static UNEMBEDDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`UNEMBEDDED`]'s count: read before and after a search, an answer is whole when it didn't move.
+pub fn unembedded() -> u64 {
+    UNEMBEDDED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn ranked_unembedded() {
+    UNEMBEDDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// How much longer than its own tries a search waits for an embedding of its text that something else started.
 const JOINED_SLACK: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -4031,6 +4044,9 @@ async fn ranked(
         async {
             // None without an embedder (the local model not fetched, and offline): keyword lists alone.
             let v = embed_query(query).await;
+            if v.is_none() {
+                ranked_unembedded();
+            }
             slow.mark("embed");
             let q_vec = v.map(Float32Array::from);
             let (Some(q), Ok((parts, keywords))) = (q_vec.as_ref(), setup_rx.await) else {
@@ -4126,7 +4142,11 @@ async fn ranked(
                         .iter()
                         .map(|(_, f)| fact_text(&f.entity, &f.predicate, &f.value))
                         .collect();
-                    embed_tail_for_search(&texts).await
+                    let v = embed_tail_for_search(&texts).await;
+                    if v.is_none() {
+                        ranked_unembedded();
+                    }
+                    v
                 }
             };
             slow.mark("tail embedded");

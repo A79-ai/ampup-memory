@@ -982,11 +982,31 @@ async fn preferences_are_kept_from_what_people_type() {
     .await;
     assert_ne!(status, 200, "a writer key opens carol's note: {read}");
 
+    // Her search finds the note's fact, asked twice (the second answered from what was kept: the same ask of the
+    // same memory); asked again right after she forgets the note, it doesn't.
+    let fact_id = pinned["fact_id"].as_str().unwrap().to_string();
+    let ask = json!({"query": "Pin exact dependency versions", "format": "json", "k": 10});
+    for _ in 0..2 {
+        let (said, failed) = rig.tool(&carol, None, "search_memory", ask.clone()).await;
+        assert!(!failed, "{said}");
+        assert!(
+            said.contains(&fact_id),
+            "carol's search misses her note's fact: {said}"
+        );
+    }
+
     // A note carol forgets is gone from her notes, its fact with it.
     let (said, failed) = rig
         .tool(&carol, None, "forget_memory", json!({"episode_id": note}))
         .await;
     assert!(!failed, "{said}");
+    let (said, failed) = rig.tool(&carol, None, "search_memory", ask).await;
+    assert!(!failed, "{said}");
+    assert!(
+        !said.contains(&fact_id)
+            && !said.contains("Pin exact dependency versions, never caret ranges."),
+        "carol's search right after she forgot her note finds it: {said}"
+    );
     let mine = rig.browse(&carol, json!(["notes"])).await;
     assert!(
         !names(&mine).contains(&pinned["name"].as_str().unwrap().to_string()),
