@@ -13453,6 +13453,7 @@ async fn mcp(
                                 &l.answer_id,
                                 later.is_some_and(|(m, t)| m + t > 0),
                             );
+                            note_recalled(&store, session, who, &l.answer_id, "start", &remembered.0);
                             let out =
                                 session_started(&l, &served, session.vis().episode_type_counts(who));
                             (l.answer_id.clone(), crate::keep::with_remembered(out, remembered, later))
@@ -15436,6 +15437,45 @@ async fn hand_late(
     }
 }
 
+/// Records in open session `id` which of `who`'s own notes the notes `handed` to it carry learned preferences of
+/// (`crate::advice_lookups::outcome::RECALLED`), at `moment`: their use, as the advice page counts it. On a task of
+/// its own, after the answer: the hook never waits for it.
+fn note_recalled(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    id: &str,
+    moment: &'static str,
+    handed: &[String],
+) {
+    if !handed
+        .iter()
+        .any(|h| h.starts_with(crate::advice::LEARNED_MARK))
+    {
+        return;
+    }
+    let (store, session, who, id, handed) = (
+        store.clone(),
+        session.clone(),
+        who.clone(),
+        id.to_string(),
+        handed.to_vec(),
+    );
+    crate::log_org::spawn(async move {
+        let keys = match crate::advice::recalled(&session, &store, &who, &handed).await {
+            Ok(k) => k,
+            Err(e) => {
+                eprintln!("advice: session {id}'s recalled preferences weren't recorded: {e:#}");
+                return;
+            }
+        };
+        for k in keys {
+            let lookup = crate::advice_lookups::recall(moment, k);
+            crate::sessions::note_lookup(&store, session.scope(), &who, &id, Some(lookup)).await;
+        }
+    });
+}
+
 /// Where in its session an advice call was asked (`crate::advice_lookups::Lookup::moment`): the moment it names,
 /// else a hook's prompt (a hook fits advice to its context, `max_chars`) or the agent's own call.
 fn lookup_moment(args: &Value) -> &'static str {
@@ -15705,6 +15745,9 @@ async fn advise_tool(
     }
     if let Some((mine, team)) = notes {
         still_owed.id = None;
+        if let Some(sid) = resolved.as_deref().or(id) {
+            note_recalled(store, session, who, sid, lookup_moment(args), &mine);
+        }
         if !hook_first {
             return Ok(crate::keep::text_with_notes(text, (mine, team)));
         }

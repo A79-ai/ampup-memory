@@ -2222,8 +2222,9 @@ fn session_outcome(l: &crate::qa_log::Logged) -> (Option<bool>, Option<&'static 
     }
 }
 
-/// The team's advice as the advice page reads it (`/browse {op: "advice_usage"}`): each note `who` may read, how many
-/// people's sessions since `since` (µs) it was served in across the scope, how many of them went well or wrong
+/// The advice as the advice page reads it (`/browse {op: "advice_usage"}`): each team note `who` may read and each of
+/// `who`'s own (`mine: true`, its key `mine:`-tagged, used in their sessions only: served, or handed its preferences
+/// at a session's start, `recalled`), how many people's sessions since `since` (µs) it was used in across the scope, how many of them went well or wrong
 /// ([`session_outcome`]), whether it is ratified (by its evidence, or by an admin: [`ratify`]), and the sessions
 /// themselves: everyone's where `every` (the org's admins, where the org shows people's activity), else only
 /// `who`'s own. Counts are the scope's for everyone; no one else's session, question or name is in them. Programs'
@@ -2237,80 +2238,105 @@ pub async fn usage(
 ) -> Result<Value> {
     // A page of how advice is used: the last visibility state serves (see [`trail`]).
     let session = store.pin_lagging(scope, crate::MAIN).await?;
-    let space = Space::team();
-    let Some(m) = read_map(&session, store, who, &space).await? else {
-        return Ok(json!({"advice": [], "every": every}));
-    };
     let bar = crate::sessions::evidence_bar(store, scope).await?;
     let tallies = crate::sessions::evidence(store, scope).await?;
     let log = crate::qa_log::list(store, scope, None).await?;
-    let conversation = m.conversation();
-    let wanted = m
-        .notes
-        .keys()
-        .filter(|k| !conversation.contains(*k))
-        .cloned();
-    let mut notes = notes_of(&session, store, who, &space, wanted).await?;
+    let me = crate::auth::acl::norm_id(who.user());
     let mut out = vec![];
-    for (c, cat) in &m.categories {
-        for (s, sit) in &cat.situations {
-            let k = key(c, s);
-            if !m.notes.contains_key(&k) || conversation.contains(&k) {
-                continue;
-            }
-            let Some((note_id, learned_at, body)) = notes.remove(&k).flatten() else {
-                continue;
-            };
-            let (mut used, mut ok, mut bad, mut last) = (0usize, 0usize, 0usize, None::<i64>);
-            let mut people: BTreeSet<&str> = BTreeSet::new();
-            let mut sessions = vec![];
-            for l in &log {
-                let Some(part) = l.session.as_ref() else {
+    // The team's notes, then the reader's own (`mine:`): written for them alone and served to them at once, so
+    // never ratified, and used where a session was served one or was handed its preferences ([`recalled`]).
+    for space in [Space::team(), Space::mine(who.user())] {
+        let Some(m) = read_map(&session, store, who, &space).await? else {
+            continue;
+        };
+        let mine = space.owner.is_some();
+        let conversation = m.conversation();
+        let wanted = m
+            .notes
+            .keys()
+            .filter(|k| !conversation.contains(*k))
+            .cloned();
+        let mut notes = notes_of(&session, store, who, &space, wanted).await?;
+        for (c, cat) in &m.categories {
+            for (s, sit) in &cat.situations {
+                let bare = key(c, s);
+                if !m.notes.contains_key(&bare) || conversation.contains(&bare) {
+                    continue;
+                }
+                let Some((note_id, learned_at, body)) = notes.remove(&bare).flatten() else {
                     continue;
                 };
-                if l.asked_at < since || crate::sessions::automated(l) || !part.served.contains(&k)
-                {
-                    continue;
-                }
-                let (went, by) = session_outcome(l);
-                used += 1;
-                people.insert(&l.asker);
-                // When others last used it is theirs: a member hears only when they did.
-                if every || l.asker == who.user() {
-                    last = last.max(Some(l.asked_at));
-                }
-                match went {
-                    Some(true) => ok += 1,
-                    Some(false) => bad += 1,
-                    None => {}
-                }
-                if (every || l.asker == who.user()) && sessions.len() < USAGE_SESSIONS {
-                    let mut e = json!({"id": l.answer_id, "question": l.question, "at": l.asked_at,
-                                       "went_well": went, "by": by});
-                    if every {
-                        e["user"] = json!(l.asker);
+                // As sessions and their evidence name it.
+                let k = format!("{}{bare}", space.tag());
+                let (mut used, mut ok, mut bad, mut last, mut recalled) =
+                    (0usize, 0usize, 0usize, None::<i64>, 0usize);
+                let mut people: BTreeSet<&str> = BTreeSet::new();
+                let mut sessions = vec![];
+                for l in &log {
+                    let Some(part) = l.session.as_ref() else {
+                        continue;
+                    };
+                    // A person's own note is used in their own sessions only.
+                    if l.asked_at < since
+                        || crate::sessions::automated(l)
+                        || (mine && crate::auth::acl::norm_id(&l.asker) != me)
+                    {
+                        continue;
                     }
-                    sessions.push(e);
+                    let served = part.served.contains(&k);
+                    let handed = crate::advice_lookups::recalled(part).contains(k.as_str());
+                    if !served && !handed {
+                        continue;
+                    }
+                    if !served {
+                        recalled += 1;
+                    }
+                    let (went, by) = session_outcome(l);
+                    used += 1;
+                    people.insert(&l.asker);
+                    // When others last used it is theirs: a member hears only when they did.
+                    if every || l.asker == who.user() {
+                        last = last.max(Some(l.asked_at));
+                    }
+                    match went {
+                        Some(true) => ok += 1,
+                        Some(false) => bad += 1,
+                        None => {}
+                    }
+                    if (every || l.asker == who.user()) && sessions.len() < USAGE_SESSIONS {
+                        let mut e = json!({"id": l.answer_id, "question": l.question, "at": l.asked_at,
+                                           "went_well": went, "by": by});
+                        if !served {
+                            e["recalled"] = json!(true);
+                        }
+                        if every {
+                            e["user"] = json!(l.asker);
+                        }
+                        sessions.push(e);
+                    }
                 }
+                sessions.sort_by_key(|e| std::cmp::Reverse(e["at"].as_i64()));
+                let approved = m.ratified.contains_key(&bare);
+                // A note no judged session used yet has an empty tally: past a bar of 0, as `list_advice` reads it.
+                let earned = tallies.get(&k).cloned().unwrap_or_default().ratified(bar);
+                let unbacked = m.unbacked(&bare);
+                let mut v = json!({"key": k, "category": c, "situation": s, "when": sit.when,
+                    "note_id": note_id, "learned_at": learned_at, "text": String::from_utf8_lossy(&body),
+                    "used": used, "recalled": recalled, "people": people.len(), "went_well": ok,
+                    "went_wrong": bad, "no_outcome": used - ok - bad, "last_used_at": last,
+                    "ratified": !mine && team_ratified(approved, unbacked.is_some(), earned),
+                    "approved": approved, "sessions": sessions});
+                if mine {
+                    v["mine"] = json!(true);
+                }
+                if m.held.contains(&bare) {
+                    v["held"] = json!(true);
+                }
+                if let Some(why) = unbacked.filter(|_| !mine) {
+                    v["needs_backing"] = json!(why);
+                }
+                out.push(v);
             }
-            sessions.sort_by_key(|e| std::cmp::Reverse(e["at"].as_i64()));
-            let approved = m.ratified.contains_key(&k);
-            // A note no judged session used yet has an empty tally: past a bar of 0, as `list_advice` reads it.
-            let earned = tallies.get(&k).cloned().unwrap_or_default().ratified(bar);
-            let unbacked = m.unbacked(&k);
-            let mut v = json!({"key": k, "category": c, "situation": s, "when": sit.when,
-                "note_id": note_id, "learned_at": learned_at, "text": String::from_utf8_lossy(&body),
-                "used": used, "people": people.len(), "went_well": ok, "went_wrong": bad,
-                "no_outcome": used - ok - bad, "last_used_at": last,
-                "ratified": team_ratified(approved, unbacked.is_some(), earned), "approved": approved,
-                "sessions": sessions});
-            if m.held.contains(&k) {
-                v["held"] = json!(true);
-            }
-            if let Some(why) = unbacked {
-                v["needs_backing"] = json!(why);
-            }
-            out.push(v);
         }
     }
     out.sort_by(|a, b| {
@@ -4028,11 +4054,54 @@ pub async fn own_preferences(
     store: &Store,
     who: &crate::Principal,
 ) -> Result<Vec<String>> {
+    Ok(own_preferences_keyed(session, store, who)
+        .await?
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect())
+}
+
+/// What a hook or a session's start hands as a preference its own advice learned ([`own_preferences`]): the line
+/// starts with this ([`crate::keep::for_session`]).
+pub const LEARNED_MARK: &str = "(learned) ";
+
+/// The keys (`mine:`-tagged, as a session names its notes) of `who`'s own notes whose preferences are among the
+/// notes `handed` ([`LEARNED_MARK`] lines): what a session was handed of their advice besides what it was served.
+pub async fn recalled(
+    session: &crate::Session,
+    store: &Store,
+    who: &crate::Principal,
+    handed: &[String],
+) -> Result<Vec<String>> {
+    let said: Vec<&str> = handed
+        .iter()
+        .filter_map(|h| h.strip_prefix(LEARNED_MARK))
+        .map(str::trim)
+        .collect();
+    if said.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut out: Vec<String> = vec![];
+    for (k, p) in own_preferences_keyed(session, store, who).await? {
+        let k = format!("{MINE_KEY}{k}");
+        if said.contains(&p.as_str()) && !out.contains(&k) {
+            out.push(k);
+        }
+    }
+    Ok(out)
+}
+
+/// [`own_preferences`], each with its note's situation key (untagged).
+async fn own_preferences_keyed(
+    session: &crate::Session,
+    store: &Store,
+    who: &crate::Principal,
+) -> Result<Vec<(String, String)>> {
     let space = Space::mine(who.user());
     let prefix = space.note("");
     let (map, index) = (space.map(), space.index());
     let today = chrono::Utc::now().date_naive();
-    let mut out: Vec<String> = vec![];
+    let mut out: Vec<(String, String)> = vec![];
     for key in session.documents(who, &prefix, None) {
         if key == map || key == index {
             continue;
@@ -4046,10 +4115,15 @@ pub async fn own_preferences(
                 continue;
             };
             let text = rest.rfind("(runs:").map_or(rest, |at| &rest[..at]).trim();
-            if text.is_empty() || out.iter().any(|o| crate::keep::says_same(o, text)) {
+            if text.is_empty() || out.iter().any(|(_, o)| crate::keep::says_same(o, text)) {
                 continue;
             }
-            out.push(text.to_string());
+            let situation = key.strip_prefix(&prefix).unwrap_or(&key);
+            let situation = situation
+                .strip_suffix(TRIAL_SUFFIX)
+                .unwrap_or(situation)
+                .to_string();
+            out.push((situation, text.to_string()));
             if out.len() == OWN_PREFERENCES {
                 return Ok(out);
             }

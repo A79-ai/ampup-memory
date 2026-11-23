@@ -688,7 +688,8 @@ fn lesson(
             continue;
         };
         if crate::sessions::automated(x)
-            || !s.served.contains(&l.key)
+            || !(s.served.contains(&l.key)
+                || crate::advice_lookups::recalled(s).contains(l.key.as_str()))
             || owner.is_some_and(|o| norm_id(x.asker.trim()) != *o)
         {
             continue;
