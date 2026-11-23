@@ -7906,9 +7906,11 @@ impl Store {
                 ("group_ref", col(&|e| e.group_ref.as_deref())),
                 ("on_behalf_of", col(&|e| e.on_behalf_of.as_deref())),
             ];
-            match append(&*self.catalog(), &table, columns, OnConflict::Fail).await {
-                Ok(()) => {
-                    self.invalidate(SYSTEM_NS, INSTALLATIONS);
+            let before = self.generation(SYSTEM_NS, INSTALLATIONS);
+            match appended(&*self.catalog(), &table, columns, OnConflict::Fail).await {
+                Ok(after) => {
+                    // The cached rows move to the commit: a held list's next read doesn't wait for the catalog.
+                    self.wrote(SYSTEM_NS, INSTALLATIONS, after, before).await;
                     return Ok(events);
                 }
                 Err(e) if is_commit_conflict(&e) => {
@@ -8212,8 +8214,10 @@ impl Store {
             ))
         };
         let table = self.table(SYSTEM_NS, KEY_USAGE).await?;
-        append(
-            &*self.catalog(),
+        // The cached rows move to the commit: `show`'s next read of the keys' last uses doesn't wait for the catalog.
+        self.append_own(
+            SYSTEM_NS,
+            KEY_USAGE,
             &table,
             vec![
                 ("sha256", col(&|u| u.0.as_str())),
@@ -8224,7 +8228,6 @@ impl Store {
             OnConflict::Recommit,
         )
         .await?;
-        self.invalidate(SYSTEM_NS, KEY_USAGE);
         let written: BTreeSet<(String, String)> =
             uses.iter().map(|u| (u.1.clone(), u.0.clone())).collect();
         self.unwrite_gone(KEY_USAGE, written).await;
