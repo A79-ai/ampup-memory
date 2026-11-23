@@ -7618,6 +7618,7 @@ async fn handle(
         )
         .await;
         advice_calls::mcp_call(
+            &state.metrics,
             scope.org_name(),
             who.user(),
             &app,
