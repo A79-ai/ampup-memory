@@ -4709,6 +4709,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
                         crate::metrics::process_memory()
                     );
                     warm_advice(store, &scope).await;
+                    warm_qa_log(store, &scope).await;
                     // An org's episodes, as `show` counts them for a plan's page.
                     if matches!(scope, Scope::NamedOrg(_))
                         && let Some(org) = scope.org_name()
@@ -4843,7 +4844,11 @@ async fn keep_warm(st: Arc<State>) {
         }
         for scope in scopes {
             let t = Instant::now();
-            match Store::refreshing_after(fresh_enough, search::warm(&store, &scope)).await {
+            let touched = async {
+                search::warm(&store, &scope).await?;
+                crate::qa_log::warm(&store, &scope).await
+            };
+            match Store::refreshing_after(fresh_enough, touched).await {
                 Ok(()) if t.elapsed() > Duration::from_secs(5) => {
                     eprintln!("keep-warm of {scope} took {} ms", t.elapsed().as_millis())
                 }
@@ -4899,6 +4904,18 @@ async fn warm_advice(store: &Store, scope: &Scope) {
         ),
         Ok(_) => {}
         Err(e) => eprintln!("warming {scope}'s advice lines failed (routing embeds them): {e:#}"),
+    }
+}
+
+/// Loads `scope`'s QA log ([`crate::qa_log::warm`]): logged when it took a while or failed.
+async fn warm_qa_log(store: &Store, scope: &Scope) {
+    let t = Instant::now();
+    match crate::qa_log::warm(store, scope).await {
+        Ok(()) if t.elapsed() > Duration::from_millis(500) => {
+            eprintln!("warmed {scope}'s QA log in {} ms", t.elapsed().as_millis())
+        }
+        Ok(()) => {}
+        Err(e) => eprintln!("warming {scope}'s QA log failed (its first read loads it): {e:#}"),
     }
 }
 
