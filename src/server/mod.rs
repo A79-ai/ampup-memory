@@ -14095,6 +14095,18 @@ async fn skills_text(
 /// they may do there, whether a model extracts, routes advice and learns it, whether skills compile and advice is
 /// learned on its own there, and the notes the caller may read (how many passed the evidence bar), with the bar
 /// and the session arms.
+/// The console this deployment's org is managed in: `AMPUP_MEMORY_CONSOLE_URL`, else the control plane it enrolled
+/// with (which serves the console's pages on the same host), else none: a local or unenrolled server has no
+/// console to link to.
+fn console_url() -> Option<String> {
+    match std::env::var("AMPUP_MEMORY_CONSOLE_URL") {
+        Ok(v) if !v.trim().is_empty() => Some(v.trim().trim_end_matches('/').to_string()),
+        _ => crate::deployment::Credential::load(&crate::deployment::Credential::default_path())
+            .ok()
+            .map(|c| c.control_plane.trim_end_matches('/').to_string()),
+    }
+}
+
 async fn doctor_report(
     state: &State,
     who: &Principal,
@@ -14153,6 +14165,8 @@ async fn doctor_report(
         "user": who.user(),
         "scope": scope.to_string(),
         "may": may,
+        // Where the org's console is, for the client's links to its pages (`<console>/o/<org>/studio#/advice`).
+        "console": console_url(),
         "extraction": set(Extractor::from_env()),
         // Whether what's remembered with no goal reading it (a Claude Code session, a note) becomes facts.
         "extract_unclaimed": crate::extract::goal_blind_in(&store, scope).await,

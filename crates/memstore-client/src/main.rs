@@ -131,6 +131,30 @@ enum Cmd {
         #[arg(long)]
         no_open: bool,
     },
+    /// The facts you may read, newest first, one a line (`/ampup-memory:facts`)
+    Facts {
+        /// Words the fact's value or quote holds
+        text: Vec<String>,
+        /// How many (at most 500)
+        #[arg(long, default_value_t = 20)]
+        limit: u64,
+        /// Only facts from notes remembered in conversations
+        #[arg(long)]
+        mine: bool,
+    },
+    /// The advice you may read: your own and the team's, one situation a line (`/ampup-memory:advises`)
+    Advice {
+        /// Words the situation or its note holds
+        text: Vec<String>,
+        /// How many (at most 200)
+        #[arg(long, default_value_t = 20)]
+        limit: u64,
+        /// mine, team or all
+        #[arg(long, default_value = "all")]
+        space: String,
+    },
+    /// What the memory holds and what it learned and served this week (`/ampup-memory:stats`)
+    Stats,
     /// Install the newest release over this binary, if it is newer (a session's start runs this in the background)
     #[command(hide = true)]
     Update,
@@ -234,6 +258,15 @@ async fn run() -> Result<()> {
             filters,
             refresh,
         } => hook::metric(&name, evidence, limit, filters.as_deref(), refresh).await,
+        Cmd::Facts { text, limit, mine } => {
+            let t = text.join(" ");
+            hook::facts(Some(&t), limit, mine).await
+        }
+        Cmd::Advice { text, limit, space } => {
+            let t = text.join(" ");
+            hook::advice(Some(&t), limit, &space).await
+        }
+        Cmd::Stats => hook::stats().await,
         Cmd::Update => {
             update::now(VERSION).await;
             Ok(())
