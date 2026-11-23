@@ -2363,6 +2363,21 @@ pub(crate) async fn listed(
     Ok(listed_assigned(session, store, who, space).await?.0)
 }
 
+/// How long [`listed_assigned`] spent on each kind of read, for a slow page's log line.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ListedTimes {
+    /// Reading the map document.
+    pub map: std::time::Duration,
+    /// Whether the scope curates advice, for the notes withheld by reward.
+    pub withheld: std::time::Duration,
+    /// Reading the notes the map holds, and how many.
+    pub notes: std::time::Duration,
+    pub notes_read: usize,
+    /// Reading the notes of merged situations, one after another, and how many.
+    pub merged: std::time::Duration,
+    pub merged_read: usize,
+}
+
 /// [`listed`], and where each run of `space`'s map was sorted (run id → its situation's key, without the `mine:`
 /// tag), as `who` may read the map; the map read once for both. Both empty when there is no map they may read.
 pub(crate) async fn listed_assigned(
@@ -2370,16 +2385,21 @@ pub(crate) async fn listed_assigned(
     store: &Store,
     who: &Principal,
     space: &Space,
-) -> Result<(Vec<Listed>, BTreeMap<String, String>)> {
-    let Some(map) = read_map(session, store, who, space).await? else {
-        return Ok((vec![], BTreeMap::new()));
+) -> Result<(Vec<Listed>, BTreeMap<String, String>, ListedTimes)> {
+    let mut times = ListedTimes::default();
+    let started = std::time::Instant::now();
+    let map = read_map(session, store, who, space).await?;
+    times.map = started.elapsed();
+    let Some(map) = map else {
+        return Ok((vec![], BTreeMap::new(), times));
     };
     let assigned = map
         .assign
         .iter()
         .map(|(run, (c, s))| (run.clone(), key(c, s)))
         .collect();
-    Ok((listed_of(session, store, who, space, map).await?, assigned))
+    let listed = listed_of(session, store, who, space, map, &mut times).await?;
+    Ok((listed, assigned, times))
 }
 
 /// [`listed`] of `map`, read as `who` may read it.
@@ -2389,9 +2409,15 @@ async fn listed_of(
     who: &Principal,
     space: &Space,
     map: Map,
+    times: &mut ListedTimes,
 ) -> Result<Vec<Listed>> {
+    let started = std::time::Instant::now();
     let held = withheld(store, session.scope(), Some(&map)).await;
+    times.withheld = started.elapsed();
+    let started = std::time::Instant::now();
     let mut notes = notes_of(session, store, who, space, map.notes.keys().cloned()).await?;
+    times.notes = started.elapsed();
+    times.notes_read = map.notes.len();
     let mut out = vec![];
     for (c, cat) in &map.categories {
         for (s, sit) in &cat.situations {
@@ -2426,6 +2452,8 @@ async fn listed_of(
         }
     }
     // Merged situations whose notes have history: served no more, listed with where they went.
+    let started = std::time::Instant::now();
+    times.merged_read = map.merged.len();
     for (k, m) in &map.merged {
         let Some((id, at, body)) = session.document(store, who, &space.note(k), None).await? else {
             continue;
@@ -2447,6 +2475,7 @@ async fn listed_of(
             merged_into: Some(format!("{}{}", space.tag(), m.into)),
         });
     }
+    times.merged = started.elapsed();
     Ok(out)
 }
 
