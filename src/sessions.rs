@@ -3207,8 +3207,108 @@ pub async fn end(
                 .unwrap_or_default()
         ));
     }
+    // The PRs its agent merged: merged, for this session and the asker's others that opened or pushed to them. Only
+    // the repositories with a CI job send what became of a PR (`pr_event`); an agent that merges on the person's
+    // word shows it in the transcript.
+    let merges = transcript
+        .as_deref()
+        .map(crate::session_prs::merges_in)
+        .unwrap_or_default();
+    let others = match merges.is_empty() {
+        true => vec![],
+        false => list(store, scope).await?,
+    };
+    let event = crate::session_prs::Event {
+        kind: "merged".into(),
+        at: now_micros(),
+        by: None,
+    };
+    let merged: Vec<(String, u64)> = merges
+        .into_iter()
+        .filter_map(|(repo, n)| Some((repo.or_else(|| repo_of(&others, asker, n))?, n)))
+        .collect();
+    let s = l.session.as_mut().expect("a session");
+    for (repo, n) in &merged {
+        for p in s.prs.iter_mut().filter(|p| p.is(repo, *n, None)) {
+            crate::session_prs::note(p, event.clone());
+        }
+    }
     put(store, scope, asker, l.clone());
+    for (repo, n) in &merged {
+        let reached = reach(
+            store,
+            scope,
+            asker,
+            others.clone(),
+            repo,
+            *n,
+            None,
+            &event,
+            Some(&id),
+        );
+        eprintln!(
+            "sessions {scope}: {repo}#{n} merged in session {id}: {reached} other sessions of {asker}"
+        );
+    }
     Ok(l)
+}
+
+/// The repository of `asker`'s PR `number` a merge named none of (gh run in its checkout): the one their sessions
+/// link a PR of that number in, when it is one.
+fn repo_of(rows: &[Logged], asker: &str, number: u64) -> Option<String> {
+    let mut repos: Vec<String> = rows
+        .iter()
+        .filter(|l| l.asker == asker)
+        .filter_map(|l| l.session.as_ref())
+        .flat_map(|s| s.prs.iter())
+        .filter(|p| p.number == Some(number))
+        .map(|p| p.repo.to_ascii_lowercase())
+        .collect();
+    repos.sort();
+    repos.dedup();
+    match repos.as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// `event` for `user`'s sessions in `rows` that opened `repo`'s PR `number` or pushed to its `branch`, but session
+/// `except`; how many it reached.
+#[allow(clippy::too_many_arguments)]
+fn reach(
+    store: &Store,
+    scope: &Scope,
+    user: &str,
+    rows: Vec<Logged>,
+    repo: &str,
+    number: u64,
+    branch: Option<&str>,
+    event: &crate::session_prs::Event,
+    except: Option<&str>,
+) -> usize {
+    let mut reached = 0;
+    for mut l in rows {
+        if l.asker != user || except == Some(l.answer_id.as_str()) {
+            continue;
+        }
+        let Some(s) = l.session.as_mut() else {
+            continue;
+        };
+        let mut changed = false;
+        for p in s.prs.iter_mut().filter(|p| p.is(repo, number, branch)) {
+            if p.number.is_none() {
+                p.number = Some(number);
+                changed = true;
+            }
+            changed |= crate::session_prs::note(p, event.clone());
+        }
+        if changed {
+            crate::session_prs::dedupe(&mut s.prs);
+            reached += 1;
+            put(store, scope, user, l);
+        }
+    }
+    reached
 }
 
 /// Session `id`'s transcript `t` as the episode its end keeps (`<signed>memstore:session:<id>`, readable by `acl`), with its
@@ -3275,28 +3375,18 @@ pub async fn pr_event(
         at,
         by: args["by"].as_u64(),
     };
-    let mut reached = 0;
-    for mut l in list(store, scope).await? {
-        if l.asker != who.user() {
-            continue;
-        }
-        let Some(s) = l.session.as_mut() else {
-            continue;
-        };
-        let mut changed = false;
-        for p in s.prs.iter_mut().filter(|p| p.is(repo, number, branch)) {
-            if p.number.is_none() {
-                p.number = Some(number);
-                changed = true;
-            }
-            changed |= crate::session_prs::note(p, event.clone());
-        }
-        if changed {
-            crate::session_prs::dedupe(&mut s.prs);
-            reached += 1;
-            put(store, scope, who.user(), l);
-        }
-    }
+    let rows = list(store, scope).await?;
+    let reached = reach(
+        store,
+        scope,
+        who.user(),
+        rows,
+        repo,
+        number,
+        branch,
+        &event,
+        None,
+    );
     eprintln!(
         "sessions {scope}: {repo}#{number} {kind}: {reached} sessions of {}",
         who.user()
