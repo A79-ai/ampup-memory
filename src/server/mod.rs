@@ -10899,27 +10899,38 @@ async fn directory_change(
         let org = req["org"]
             .as_str()
             .ok_or_else(|| Invalid("which org?".into()))?;
-        // Sessions held here are written first, so none is left to write into the empty memory after (one written
-        // later anyway is older than the clear, and dropped: `sessions::still_theirs`).
-        if superuser {
-            crate::sessions::flush().await.context(
-                "sessions held here couldn't be written before the clear: nothing cleared",
-            )?;
-        }
-        let done = crate::offboard::clear_org(&store, &actor, org, req["confirm"].as_str()).await;
-        // Nothing of what was there is served from this server's caches, nor kept in the training log: also after
-        // a clear that stopped partway (run again, it finishes).
-        // Not after a refusal, which changed nothing.
-        let refused = done.as_ref().err().is_some_and(|e| {
-            e.downcast_ref::<crate::people::directory::Invalid>()
-                .is_some()
-                || e.downcast_ref::<crate::people::directory::Refused>()
+        let org = org.to_string();
+        let confirm = req["confirm"].as_str().map(String::from);
+        let state = state.clone();
+        // A clear takes minutes on a busy catalog: it runs on its own, so a caller that stops waiting (a client's
+        // timeout, a closed connection) never stops it halfway. The caller hears how it ended when it waits that long.
+        let clearing = tokio::spawn(async move {
+            // Sessions held here are written first, so none is left to write into the empty memory after (one
+            // written later anyway is older than the clear, and dropped: `sessions::still_theirs`).
+            if superuser {
+                crate::sessions::flush().await.context(
+                    "sessions held here couldn't be written before the clear: nothing cleared",
+                )?;
+            }
+            let done = crate::offboard::clear_org(&store, &actor, &org, confirm.as_deref()).await;
+            // Nothing of what was there is served from this server's caches, nor kept in the training log: also
+            // after a clear that stopped partway (run again, it finishes). Not after a refusal, which changed nothing.
+            let refused = done.as_ref().err().is_some_and(|e| {
+                e.downcast_ref::<crate::people::directory::Invalid>()
                     .is_some()
+                    || e.downcast_ref::<crate::people::directory::Refused>()
+                        .is_some()
+            });
+            if superuser && !refused {
+                after_org_delete(&state, &org).await;
+            }
+            match &done {
+                Ok(v) => eprintln!("clear_org {org}: done: {v}"),
+                Err(e) => eprintln!("clear_org {org}: failed: {e:#}"),
+            }
+            done
         });
-        if superuser && !refused {
-            after_org_delete(state, org).await;
-        }
-        return done;
+        return clearing.await.context("the clear stopped")?;
     }
     if req["op"] == "forget_user"
         || req["op"] == "export_org"

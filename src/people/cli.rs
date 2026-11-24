@@ -1142,7 +1142,9 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 }
                 None => {
                     let body = json!({"op": "clear_org", "org": org, "confirm": confirm});
-                    client::call("POST", "/admin", Some(body)).await?
+                    // Minutes on a busy catalog; the server finishes it even if this stops waiting.
+                    let wait = std::time::Duration::from_secs(30 * 60);
+                    client::call_waiting("POST", "/admin", Some(body), wait).await?
                 }
             };
             print_json(&v)?;
