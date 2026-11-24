@@ -1040,7 +1040,8 @@ pub struct SignIn {
     /// Signed in through the platform's Auth0 tenant for the operators' Organization
     /// (`AMPUP_MEMORY_AUTH0_OPERATORS_ORG`): an admin of every org without being its member ([`Directory::access`]),
     /// who also makes the changes that are the platform's ([`Change::operators`]: create orgs, bind them to Auth0,
-    /// set their limits).
+    /// set their limits). The server sets it too for the operator's admin key reading an org it selected on a route
+    /// that only reads, so it reads there as an org admin, audited as the operator's sign-in is.
     pub operator: bool,
     /// A recorder key acting for the member this names (`x-memstore-as`): what it records is the key's account of
     /// the member's work, never the member's own words, so nothing is kept as theirs from it (`memstore::keep`).

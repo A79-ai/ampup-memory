@@ -6752,6 +6752,18 @@ async fn handle(
         Some(a) => (Some(a.who), a.via, a.admin),
         None => (None, SignIn::default(), false),
     };
+    // The operator's admin key, in an org it selected on a route that only reads, reads there at the level of the
+    // org's admins (what the org shares with everyone, and their views), with its reads audited in the operator's view
+    // ([`operator_reads`]). It doesn't read what people keep to themselves: only the operator's own sign-in does.
+    // Anywhere else (a write, a team, no org selected) it is what it was.
+    let key_reads = operator_key_reads(&via, superuser, &path, sel_org.as_deref(), &req_query);
+    let via = match key_reads {
+        true => SignIn {
+            operator: true,
+            ..via
+        },
+        false => via,
+    };
     // The tenant headers are a platform key's: from anyone else they are refused, never ignored.
     if tenant_headers.any() && via.platform.is_none() {
         return Ok(reply(
@@ -6990,8 +7002,8 @@ async fn handle(
                 }
                 // An operator, as the platform's support, reads all of the org's memory: what its people keep to
                 // themselves or share with a few too, not only what is shared with the whole org. Its own sign-in
-                // only, never a key made from it.
-                if operator_reads(&via) {
+                // only, never a key made from it, nor the operator's admin key (`operator_key_reads`).
+                if operator_reads(&via) && !key_reads {
                     w = w.reading_all();
                 }
             }
@@ -9190,6 +9202,44 @@ fn member_org_in(
 /// operator's view rather than the org's.
 fn operator_reads(via: &SignIn) -> bool {
     via.operator && via.key.is_none()
+}
+
+/// The routes on which the operator's admin key reads an org it selects ([`operator_key_reads`]): those that only read
+/// its memory (search, queries, episodes, the Explorer's browse and its lists, lessons). Never one that writes
+/// (`/remember`, `/ingest`, `/facts`, `/sessions`, `/mcp`, whose tools write too).
+const OPERATOR_KEY_READS: [&str; 7] = [
+    "/search",
+    "/query",
+    "/episode",
+    "/browse",
+    "/facts/list",
+    "/advice/list",
+    "/lessons",
+];
+
+/// Whether this request is the operator's admin key (a keys-file key marked admin, no org's key, platform's or
+/// provisioner's) reading an org it selected (`org`) on one of [`OPERATOR_KEY_READS`]: it reads there as the org's
+/// admins do (what the org shares with everyone, and their views, as lessons), the org's scope only (not a team's, as
+/// an operator is in none), and its reads are audited in the operator's view ([`operator_reads`]). Not what people keep
+/// to themselves (a person's notes or profile): only the operator's own sign-in reads those. It already exports,
+/// ingests into and retracts in any org; this lets it read what the org's members read without being one.
+fn operator_key_reads(
+    via: &SignIn,
+    superuser: bool,
+    path: &str,
+    org: Option<&str>,
+    query: &str,
+) -> bool {
+    superuser
+        && !via.person
+        && !via.operator
+        && via.key.is_none()
+        && via.platform.is_none()
+        && via.provisioner.is_none()
+        && via.local_admin.is_none()
+        && org.is_some()
+        && named_scope(query).is_none()
+        && OPERATOR_KEY_READS.contains(&path)
 }
 
 /// A person's sign-in into `org`, for the audit, if they belong to it: recorded beside the request rather than on its

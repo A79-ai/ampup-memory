@@ -170,6 +170,8 @@ Callers are the ones in the review's threat model. In the table, ✓ means allow
   In an org it selects it reads every episode some reader may (`Principal::reading_all`, `auth::READS_ALL`), never
   one whose ACL holds only entries no reader holds (`auth::no_reader`: a forgotten episode); its sign-ins and reads
   are audited under no org (the operator's view), not the org's.
+  The operator's admin key, in an org it selects on the routes that only read (the server's `operator_key_reads`),
+  reads as the org's admins do, not every episode, the org's scope only; its reads are audited the same way.
   A person signed in through Auth0 for an org's Organization is a Member or Admin of that org only.
 - **Catalog write** is anyone with write access to `memory_system`. It bypasses every check, because it
   appends rows itself.

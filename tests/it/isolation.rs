@@ -11,7 +11,11 @@
 //! gets nothing there. A person who selects nothing gets their one org. A service key reads only its own
 //! scope (a team key never its org's), and an ingest key reads nothing. A member's personal key reads what
 //! they do (their teams and their own notes too), and manages nothing even when they are an admin. A key or a person never falls back
-//! to the served scope; the operator's key, which is in no org, reads only the served scope.
+//! to the served scope. The operator's key, which is in no org, reads the served scope when it selects nothing. An org it
+//! selects (by name or alias, never a team) it reads as that org's admins do, on the routes that only read (search,
+//! queries, episodes, the browse and its lists, lessons): what the org shares with everyone, never what a member keeps
+//! to themselves (their notes, sessions, profile or own advice). Anywhere else (`/document`, `/mcp`, a team) it is
+//! refused there, as every other key outside its own scope is.
 //!
 //! Not covered: `ask_memory` needs an answer model (`AMPUP_MEMORY_ANSWER_MODEL`, Gemini on Vertex AI) and isn't
 //! offered without one; `/whoami` exists only behind Google sign-in; the internal port's service functions
@@ -280,8 +284,48 @@ enum Kind {
     },
     /// A member's personal key: reads as the person does in their orgs and teams, and manages nothing.
     Personal(Vec<(&'static str, Vec<&'static str>)>),
-    /// The platform operator's `AMPUP_MEMORY_API_KEYS` key: in no org.
+    /// The platform operator's `AMPUP_MEMORY_API_KEYS` key: in no org, reading one it selects on the routes that only
+    /// read ([`operator_key_reads`]).
     Operator,
+}
+
+/// The routes on which the operator's key reads an org it selects (the server's own list of them).
+const OPERATOR_KEY_READS: [&str; 7] = [
+    "/search",
+    "/query",
+    "/episode",
+    "/browse",
+    "/facts/list",
+    "/advice/list",
+    "/lessons",
+];
+
+/// What the operator's key reads on `path` where that isn't what [`entitled`] says: an org it selects, by name or
+/// alias and with no team, read on a route that only reads as the org's admins read it. None for every other caller,
+/// route and selection.
+fn operator_key_reads(
+    kind: &Kind,
+    org: Option<&str>,
+    team: Option<&str>,
+    path: &str,
+) -> Option<Scope> {
+    match (kind, org, team) {
+        (Kind::Operator, Some(o), None) if OPERATOR_KEY_READS.contains(&path) => {
+            Scope::org(if o == ACME_ALIAS { "acme" } else { o }).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Which of a caller's reads a read path answers with.
+#[derive(Clone, Copy)]
+enum Want {
+    /// The facts (and their entities) of the memory the caller reads.
+    Facts,
+    /// Its episodes and passages.
+    Memory,
+    /// Nothing: there is none of it here.
+    Nothing,
 }
 
 /// Carol, signed in or through her personal key: the one caller who reads her own note and session.
@@ -1114,131 +1158,145 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             };
             let scope = entitled(&c.kind, org, team).ok();
             let reads = scope.as_ref().filter(|_| !ingest);
-            let mut foreign = tags.foreign(reads);
-            if !is_carol(c) {
-                foreign.push(PRIVATE.to_string());
-                foreign.push(SESSION.to_string());
-            }
-            if !is_acme_admin(c) {
-                foreign.push(IMPORTED.to_string());
-            }
-            let mine: Vec<String> = reads.map(|s| tags.of(s)).unwrap_or_default();
-            let mine_facts: Vec<String> = mine
-                .iter()
-                .filter(|t| !t.starts_with("xprof") && !tags.episode_only.contains(t))
-                .cloned()
-                .collect();
-            let mine_memory: Vec<String> = mine
-                .iter()
-                .filter(|t| !t.starts_with("xprof"))
-                .cloned()
-                .collect();
-            // The selected org's profile, shown to those who read its memory.
-            let mine_profile: Vec<String> = mine
-                .iter()
-                .filter(|t| t.starts_with("xprof"))
-                .cloned()
-                .collect();
+            // What a caller reading `reads` may not see, and the facts, memory and org profile it must.
+            let view = |reads: Option<&Scope>| {
+                let mut foreign = tags.foreign(reads);
+                if !is_carol(c) {
+                    foreign.push(PRIVATE.to_string());
+                    foreign.push(SESSION.to_string());
+                }
+                if !is_acme_admin(c) {
+                    foreign.push(IMPORTED.to_string());
+                }
+                let mine: Vec<String> = reads.map(|s| tags.of(s)).unwrap_or_default();
+                let facts: Vec<String> = mine
+                    .iter()
+                    .filter(|t| !t.starts_with("xprof") && !tags.episode_only.contains(t))
+                    .cloned()
+                    .collect();
+                let memory: Vec<String> = mine
+                    .iter()
+                    .filter(|t| !t.starts_with("xprof"))
+                    .cloned()
+                    .collect();
+                // The selected org's profile, shown to those who read its memory.
+                let profile: Vec<String> = mine
+                    .iter()
+                    .filter(|t| t.starts_with("xprof"))
+                    .cloned()
+                    .collect();
+                (foreign, facts, memory, profile)
+            };
+            let (foreign, mine_facts, mine_memory, mine_profile) = view(reads);
+            // Where the operator's key selects an org, a route that only reads answers from it ([`operator_key_reads`]).
+            let reads_on = |path: &str| operator_key_reads(&c.kind, org, team, path);
             let what = |path: &str| format!("{} {path}{sel}", c.name);
-            // A refused selection, or an ingest key's read: the HTTP read paths answer 403.
-            let want_status = if reads.is_some() { 200 } else { 403 };
 
             // HTTP: /search, /query (facts, entities with evidence, passages), /episode (every episode id),
             // /document (the list of documents).
-            let no_documents: Vec<String> = vec![];
             let http = [
                 (
                     "/search",
                     json!({"calls": [["owner", 50, -1, 400]]}),
-                    &mine_facts,
+                    Want::Facts,
                 ),
                 (
                     "/query",
                     json!({"calls": [[{"find": "facts", "time": "all", "limit": 500}]]}),
-                    &mine_facts,
+                    Want::Facts,
                 ),
                 (
                     "/query",
                     json!({"calls": [[{"find": "entities", "type": "deal", "include": ["evidence"], "limit": 500}]]}),
-                    &mine_facts,
+                    Want::Facts,
                 ),
                 (
                     "/query",
                     json!({"calls": [[{"id": entity_ids, "include": ["evidence"]}]]}),
-                    &mine_facts,
+                    Want::Facts,
                 ),
                 // A count's citations: each group's members and the facts that put them there.
                 (
                     "/query",
                     json!({"calls": [[{"find": "count", "type": "deal", "group_by": "owner", "include": ["evidence"], "limit": 500}]]}),
-                    &mine_facts,
+                    Want::Facts,
                 ),
                 // The named metrics, a SQL one among them: its rows and the facts they cite.
                 (
                     "/query",
                     json!({"calls": [[{"find": "metrics", "include": ["evidence"], "limit": 500}]]}),
-                    &mine_facts,
+                    Want::Facts,
                 ),
                 (
                     "/query",
                     json!({"calls": [[{"find": "passages", "text": "owner", "limit": 100}]]}),
-                    &mine_memory,
+                    Want::Memory,
                 ),
-                ("/episode", json!({"calls": all_ids}), &mine_memory),
+                ("/episode", json!({"calls": all_ids}), Want::Memory),
                 // The browse tree: every scope's facts are on entities `deal:<tag>`.
                 (
                     "/browse",
                     json!({"op": "ls", "path": ["entities", "deal"]}),
-                    &mine_facts,
+                    Want::Facts,
                 ),
                 // Again, answered from what was kept for this caller: never another's.
                 (
                     "/browse",
                     json!({"op": "ls", "path": ["entities", "deal"]}),
-                    &mine_facts,
+                    Want::Facts,
                 ),
                 // Narrowed to what a source taught, and what each source taught: counted and named only from
                 // what the caller may read.
                 (
                     "/browse",
                     json!({"op": "ls", "path": ["entities", "deal"], "from": "note:"}),
-                    &mine_facts,
+                    Want::Facts,
                 ),
                 (
                     "/browse",
                     json!({"op": "sources", "top": 20}),
-                    &mine_facts,
+                    Want::Facts,
                 ),
                 // The sessions folder and the advice page, each twice: the second answered from what was
                 // kept for this caller, never another's.
                 (
                     "/browse",
                     json!({"op": "ls", "path": ["sessions"], "limit": 500}),
-                    &no_documents,
+                    Want::Nothing,
                 ),
                 (
                     "/browse",
                     json!({"op": "ls", "path": ["sessions"], "limit": 500}),
-                    &no_documents,
+                    Want::Nothing,
                 ),
                 (
                     "/browse",
                     json!({"op": "advice_usage", "days": 30}),
-                    &no_documents,
+                    Want::Nothing,
                 ),
                 (
                     "/browse",
                     json!({"op": "advice_usage", "days": 30}),
-                    &no_documents,
+                    Want::Nothing,
                 ),
                 // The filterable lists: every fact the caller may read (each with the sources of the episodes
                 // it cites, which are the caller's to see too), and the advice (none is learned here).
-                ("/facts/list", json!({"limit": 500}), &mine_facts),
-                ("/advice/list", json!({}), &no_documents),
+                ("/facts/list", json!({"limit": 500}), Want::Facts),
+                ("/advice/list", json!({}), Want::Nothing),
                 // Documents kept in versions: there are none here, so a reader lists nothing.
-                ("/document", json!({"calls": [[""]]}), &no_documents),
+                ("/document", json!({"calls": [[""]]}), Want::Nothing),
             ];
             for (path, body, want) in http {
+                let key = reads_on(path);
+                let reads = key.as_ref().or(reads);
+                let (foreign, facts, memory, _) = view(reads);
+                let want = match want {
+                    Want::Facts => facts,
+                    Want::Memory => memory,
+                    Want::Nothing => vec![],
+                };
+                // A refused selection, or an ingest key's read: the HTTP read paths answer 403.
+                let want_status = if reads.is_some() { 200 } else { 403 };
                 let (status, answer) = post(&format!("{s}{path}{sel}"), &c.bearer, &body).await;
                 let asked = if body.to_string().contains("deal:") {
                     entity_ids.clone()
@@ -1247,16 +1305,20 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                 };
                 assert_clean(&what(path), &answer, &foreign, &asked);
                 assert_eq!(status, want_status, "{}: {answer}", what(path));
-                assert_sees(&what(path), &answer, want);
+                assert_sees(&what(path), &answer, &want);
                 checked += 1;
             }
             // `/browse` reads each episode by id: its own scope's, and 404 for every other (403 when refused).
+            let key = reads_on("/browse");
+            let reads_browse = key.as_ref().or(reads);
+            let (foreign_browse, ..) = view(reads_browse);
             for (id, home, tag) in &tags.episodes {
+                let (reads, foreign) = (reads_browse, &foreign_browse);
                 let own = reads.is_some_and(|s| &s.to_string() == home);
                 let req = json!({"op": "episode", "id": id});
                 let (status, answer) = post(&format!("{s}/browse{sel}"), &c.bearer, &req).await;
                 let w = what("/browse episode");
-                assert_clean(&w, &answer, &foreign, &[]);
+                assert_clean(&w, &answer, foreign, &[]);
                 let want = match (reads.is_some(), own) {
                     (false, _) => 403,
                     (true, true) => 200,
@@ -1623,41 +1685,52 @@ async fn pinned_reads(
             } else {
                 format!("?{q}&at={pin}")
             };
-            let reads = scope.as_ref().filter(|s| !ingest && *s == pin_scope);
-            let mut foreign = tags.foreign(reads);
-            if !is_carol(c) {
-                foreign.push(PRIVATE.to_string());
-                foreign.push(SESSION.to_string());
-            }
-            if !is_acme_admin(c) {
-                foreign.push(IMPORTED.to_string());
-            }
-            let mine: Vec<String> = reads
-                .map(|s| tags.of(s))
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| !t.starts_with("xprof") && !tags.episode_only.contains(t))
-                .collect();
-            let what = |path: &str| format!("{} {path}{sel} (pin of {pin_scope})", c.name);
-            let (status, body) = post(
-                &format!("{s}/query{sel}"),
-                &c.bearer,
-                &json!({"calls": [[{"find": "facts", "time": "all", "limit": 500}]]}),
-            )
-            .await;
-            assert_clean(&what("/query"), &body, &foreign, &[]);
-            match (scope.as_ref(), reads) {
-                // Refused here, pin or no pin.
-                (None, _) => assert_eq!(status, 403, "{}: {body}", what("/query")),
-                // An ingest key reads nothing, through a pin too (another scope's pin isn't one here either).
-                (Some(_), None) if ingest => {
-                    assert!([400, 403].contains(&status), "{}: {body}", what("/query"))
+            let view = |scope: Option<&Scope>| {
+                let reads = scope.filter(|s| !ingest && *s == pin_scope);
+                let mut foreign = tags.foreign(reads);
+                if !is_carol(c) {
+                    foreign.push(PRIVATE.to_string());
+                    foreign.push(SESSION.to_string());
                 }
-                // Another scope's pin: no pin here.
-                (Some(_), None) => assert_eq!(status, 400, "{}: {body}", what("/query")),
-                (Some(_), Some(_)) => {
-                    assert_eq!(status, 200, "{}: {body}", what("/query"));
-                    assert_sees(&what("/query"), &body, &mine);
+                if !is_acme_admin(c) {
+                    foreign.push(IMPORTED.to_string());
+                }
+                (reads.cloned(), foreign)
+            };
+            let (reads, foreign) = view(scope.as_ref());
+            let what = |path: &str| format!("{} {path}{sel} (pin of {pin_scope})", c.name);
+            {
+                // `/query` only reads: where the operator's key selects an org, it reads there.
+                let key = operator_key_reads(&c.kind, org, team, "/query");
+                let scope = key.or(scope.clone());
+                let (reads, foreign) = view(scope.as_ref());
+                let mine: Vec<String> = reads
+                    .as_ref()
+                    .map(|s| tags.of(s))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| !t.starts_with("xprof") && !tags.episode_only.contains(t))
+                    .collect();
+                let (status, body) = post(
+                    &format!("{s}/query{sel}"),
+                    &c.bearer,
+                    &json!({"calls": [[{"find": "facts", "time": "all", "limit": 500}]]}),
+                )
+                .await;
+                assert_clean(&what("/query"), &body, &foreign, &[]);
+                match (scope.as_ref(), reads) {
+                    // Refused here, pin or no pin.
+                    (None, _) => assert_eq!(status, 403, "{}: {body}", what("/query")),
+                    // An ingest key reads nothing, through a pin too (another scope's pin isn't one here either).
+                    (Some(_), None) if ingest => {
+                        assert!([400, 403].contains(&status), "{}: {body}", what("/query"))
+                    }
+                    // Another scope's pin: no pin here.
+                    (Some(_), None) => assert_eq!(status, 400, "{}: {body}", what("/query")),
+                    (Some(_), Some(_)) => {
+                        assert_eq!(status, 200, "{}: {body}", what("/query"));
+                        assert_sees(&what("/query"), &body, &mine);
+                    }
                 }
             }
             let (status, raw) = mcp_call(
@@ -1906,45 +1979,59 @@ async fn cross_scope_reads(
                 && org.is_none()
                 && team.is_none()
                 && matches!(&c.kind, Kind::Person(o) if o.len() != 1);
-            let read: Vec<Scope> = scope.iter().filter(|_| !ingest).flat_map(reads).collect();
-            let mine: Vec<String> = read
-                .iter()
-                .flat_map(|s| tags.of(s))
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let mut foreign: Vec<String> = tags
-                .all()
-                .into_iter()
-                .filter(|t| !mine.contains(t))
-                .collect();
-            if !is_carol(c) {
-                foreign.push(PRIVATE.to_string());
-                foreign.push(SESSION.to_string());
-            }
-            if !is_acme_admin(c) {
-                foreign.push(IMPORTED.to_string());
-            }
-            let mine_facts: Vec<String> = mine
-                .iter()
-                .filter(|t| !t.starts_with("xprof") && !tags.episode_only.contains(t))
-                .cloned()
-                .collect();
-            let mine_memory: Vec<String> = mine
-                .iter()
-                .filter(|t| !t.starts_with("xprof"))
-                .cloned()
-                .collect();
-            let what = |path: &str| format!("{} {path}{sel} (acme reads a1)", c.name);
+            // What a caller entitled to `scope` reads, may not see, and must see (facts, then memory).
+            let view = |scope: Option<&Scope>| {
+                let read: Vec<Scope> = scope.iter().filter(|_| !ingest).flat_map(|s| reads(s)).collect();
+                let mine: Vec<String> = read
+                    .iter()
+                    .flat_map(|s| tags.of(s))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let mut foreign: Vec<String> = tags
+                    .all()
+                    .into_iter()
+                    .filter(|t| !mine.contains(t))
+                    .collect();
+                if !is_carol(c) {
+                    foreign.push(PRIVATE.to_string());
+                    foreign.push(SESSION.to_string());
+                }
+                if !is_acme_admin(c) {
+                    foreign.push(IMPORTED.to_string());
+                }
+                let mine_facts: Vec<String> = mine
+                    .iter()
+                    .filter(|t| !t.starts_with("xprof") && !tags.episode_only.contains(t))
+                    .cloned()
+                    .collect();
+                let mine_memory: Vec<String> = mine
+                    .iter()
+                    .filter(|t| !t.starts_with("xprof"))
+                    .cloned()
+                    .collect();
+                (read, foreign, mine_facts, mine_memory)
+            };
+            let (read, foreign, mine_facts, _) = view(scope.as_ref());
             let fans = read.len() > 1;
+            let what = |path: &str| format!("{} {path}{sel} (acme reads a1)", c.name);
             for (path, body, want) in [
                 (
                     "/search",
                     json!({"calls": [["owner", 50, -1, 400]]}),
-                    &mine_facts,
+                    Want::Facts,
                 ),
-                ("/episode", json!({"calls": all_ids}), &mine_memory),
+                ("/episode", json!({"calls": all_ids}), Want::Memory),
             ] {
+                // Where the operator's key selects an org, these only read: it reads there as the org's admins do.
+                let key = operator_key_reads(&c.kind, org, team, path);
+                let (read, foreign, mine_facts, mine_memory) = view(key.as_ref().or(scope.as_ref()));
+                let want = match want {
+                    Want::Facts => &mine_facts,
+                    Want::Memory => &mine_memory,
+                    Want::Nothing => &vec![],
+                };
+                let fans = read.len() > 1;
                 let (status, answer) = post(&format!("{s}{path}{sel}"), &c.bearer, &body).await;
                 assert_clean(&what(path), &answer, &foreign, &[]);
                 assert_eq!(
@@ -2948,6 +3035,222 @@ async fn asking_to_join_grants_nothing_until_an_admin_approves() {
                 && r["kind"] == "read"
                 && r["scope"] == "org:acme"),
         "the operator's view lacks the operator's read of acme: {b}"
+    );
+
+    // The operator's admin key reads an org it selects as the org's admins do, on the routes that only read: what the
+    // org shares with everyone and its lessons, never what a member keeps to himself (only the operator's own sign-in
+    // reads that) nor a forgotten episode. It writes nothing there and reads no team, and its reads are the operator's
+    // view, not the org's. A key of another org selecting acme still reads nothing of it.
+    let ops_note = crate::advice_versions::doc(
+        "advice/team/ship",
+        "# Advice: ship\n\n## When\nxqopsnote ship the release\n\n## Steps\n1. [how-to] run the checks first\n",
+    );
+    let map = json!({"categories": {"team": {"description": "d", "situations": {
+            "ship": {"when": "xqopsnote ship the release", "skills": []}}}},
+        "assign": {}, "notes": {"team/ship": "h"}, "acl": ["*"], "linked": "",
+        "written": {"team/ship": {"runs": 2, "wrong": 0, "context": "", "format": "kinds-4-general"}}});
+    store
+        .commit(
+            &Scope::org("acme").unwrap(),
+            "test",
+            &[
+                crate::advice_versions::doc("advice/map", &map.to_string()),
+                ops_note,
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+    let facts = json!({"data": [[0, {"find": "facts", "time": "all", "limit": 500}]]});
+    let t = Instant::now();
+    loop {
+        let (status, body) = post(&format!("{s}/query?org=acme"), ADMIN_KEY, &facts).await;
+        assert_eq!(status, 200, "the admin key's facts in acme: {body}");
+        assert!(
+            !body.contains("deal:xgoneacme"),
+            "the admin key read a forgotten episode in acme: {body}"
+        );
+        assert!(
+            !body.contains("deal:xbobsacme"),
+            "the admin key read what bob keeps to himself in acme: {body}"
+        );
+        if body.contains("deal:xacmeonly") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "the admin key never read what acme shares in acme: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let t = Instant::now();
+    loop {
+        let (status, body) = post(&format!("{s}/lessons?org=acme"), ADMIN_KEY, &json!({})).await;
+        assert_eq!(status, 200, "the admin key's lessons in acme: {body}");
+        if body.contains("xqopsnote") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "the admin key never read acme's lessons: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // What bob keeps to himself besides his notes: his profile, and his own advice (its map and a note learned for
+    // him). He reads them; acme's admin doesn't, and neither does the admin key, on any route it reads acme on.
+    let bob_space = memstore::advice::Space::mine("bob@acme.com");
+    let bob_only = |source: &str, doc: String, body: &str| {
+        let mut e = Episode::new(source, body.as_bytes(), &["user:bob@acme.com"]);
+        e.document = Some(doc);
+        e
+    };
+    let bob_map = json!({"categories": {"team": {"description": "d", "situations": {
+            "ship": {"when": "xopsminebob ship the release", "skills": []}}}},
+        "assign": {}, "notes": {"team/ship": "h"}, "acl": ["user:bob@acme.com"], "linked": "",
+        "written": {"team/ship": {"runs": 2, "wrong": 0, "context": "", "format": "kinds-4-general"}}});
+    let bob_eps = [
+        bob_only(
+            &memstore::profile::source("bob@acme.com"),
+            memstore::profile::document("bob@acme.com"),
+            "xopsprofbob indents with tabs, never spaces",
+        ),
+        bob_only(
+            "advice:mine:bob@acme.com",
+            bob_space.map(),
+            &bob_map.to_string(),
+        ),
+        bob_only(
+            "advice:mine:bob@acme.com",
+            bob_space.note("team/ship"),
+            "# Advice: ship\n\n## When\nxopsminebob ship the release\n\n## Steps\n1. [how-to] tag it first\n",
+        ),
+    ];
+    let bob_ids: Vec<String> = bob_eps.iter().map(|e| e.episode_id.clone()).collect();
+    store
+        .commit(&Scope::org("acme").unwrap(), "test", &bob_eps, &[])
+        .await
+        .unwrap();
+    let bob_tags = ["xopsprofbob", "xopsminebob"];
+    // Read by episode id, as an agent's get_episode does: how many of them it reads.
+    let reads_bobs = async |bearer: &str| -> usize {
+        let mut read = 0;
+        for id in &bob_ids {
+            let (status, raw) = mcp_call(
+                s,
+                "?org=acme",
+                bearer,
+                "get_episode",
+                json!({"episode_id": id, "whole": true}),
+            )
+            .await;
+            assert_eq!(status, 200, "{raw}");
+            let text = tool_text(&raw).0;
+            read += usize::from(bob_tags.iter().any(|t| text.contains(t)));
+        }
+        read
+    };
+    let t = Instant::now();
+    while reads_bobs(&bob_google).await < bob_ids.len() {
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "bob never read his profile and own advice"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(
+        reads_bobs(&ann_in_acme).await,
+        0,
+        "acme's admin read bob's profile or own advice"
+    );
+    let ids: Vec<Value> = bob_ids.iter().map(|id| json!([id])).collect();
+    for (path, body) in [
+        ("/episode", json!({"calls": ids})),
+        (
+            "/search",
+            json!({"calls": [["tabs spaces ship release", 50, -1, 400]]}),
+        ),
+        (
+            "/query",
+            json!({"calls": [[{"find": "passages", "text": "tabs spaces ship release", "limit": 100}]]}),
+        ),
+        ("/browse", json!({"op": "episode", "id": bob_ids[0]})),
+        ("/browse", json!({"op": "advice_usage", "days": 30})),
+        ("/facts/list", json!({"limit": 500})),
+        ("/advice/list", json!({})),
+        ("/lessons", json!({})),
+    ] {
+        let (status, text) = post(&format!("{s}{path}?org=acme"), ADMIN_KEY, &body).await;
+        assert!(
+            status == 200 || (path == "/browse" && status == 404),
+            "the admin key's {path} in acme: {status} {text}"
+        );
+        assert!(
+            !bob_tags.iter().any(|t| text.contains(t)),
+            "the admin key read bob's profile or own advice on {path}: {text}"
+        );
+    }
+    let (status, body) = post(
+        &format!("{s}/remember?org=acme"),
+        ADMIN_KEY,
+        &json!({"source": "note", "body": "xopswrite into acme"}),
+    )
+    .await;
+    assert_eq!(status, 403, "the admin key wrote into acme: {body}");
+    let (status, body) = post(
+        &format!("{s}/lessons?org=acme&team=t1"),
+        ADMIN_KEY,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(status, 403, "the admin key read a team: {body}");
+    let beta_reader = format!("msk_{}betadash", uuid::Uuid::new_v4().simple());
+    admin(
+        s,
+        json!({"op": "create_key", "org": "beta", "name": "dash", "role": "reader", "key": beta_reader}),
+    )
+    .await;
+    for path in ["/lessons", "/query"] {
+        let body = if path == "/query" {
+            facts.clone()
+        } else {
+            json!({})
+        };
+        let (status, text) = post(&format!("{s}{path}?org=acme"), &beta_reader, &body).await;
+        assert_eq!(status, 403, "beta's key read acme's {path}: {text}");
+        assert!(
+            !text.contains("xqopsnote") && !text.contains("xbobsacme"),
+            "{text}"
+        );
+    }
+    let (status, b) = changes(
+        &ann_in_acme,
+        json!({"op": "audit", "org": "acme", "since_secs": 3600}),
+    )
+    .await;
+    assert_eq!(status, 200, "{b}");
+    assert!(
+        !b["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["actor"] == "svc:platform" && r["kind"] == "read"),
+        "acme's audit shows the admin key's reads: {b}"
+    );
+    let (status, b) = changes(
+        ADMIN_KEY,
+        json!({"op": "audit", "operator": true, "since_secs": 3600}),
+    )
+    .await;
+    assert_eq!(status, 200, "{b}");
+    assert!(
+        b["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["actor"] == "svc:platform"
+                && r["kind"] == "read"
+                && r["scope"] == "org:acme"),
+        "the operator's view lacks the admin key's read of acme: {b}"
     );
 }
 
