@@ -9752,6 +9752,7 @@ fn op_label(op: &str) -> &'static str {
         .iter()
         .chain(&DIRECTORY_KEY_OPS)
         .chain(&PROVISIONER_OPS)
+        .chain(&["orgs"])
         .find(|o| **o == op)
         .copied()
         .unwrap_or("admin op")
@@ -10283,6 +10284,37 @@ async fn directory_change(
         let folded = store.directory().await?;
         return Ok(json!({"check": check, "agrees": check.problems.is_empty(),
                          "loaded": {"events": folded.events, "from_snapshot": folded.snapshot_events}}));
+    }
+    if req["op"] == "orgs" {
+        // Every org on this server, each with what an operator's list of orgs shows: its member count, its admins
+        // and its Auth0 org. The operator's alone (an admin key, an Auth0 operator), as `show` lists every org to
+        // them only. Answered here from the directory requests are signed in by, never by an org's cell: it reads
+        // no org's memory, no key usage and no episode count, so one call costs the same however many orgs there are.
+        if !superuser && !via.operator {
+            return Err(Refused(format!(
+                "{} may not list every org (only the operator may)",
+                who.user()
+            ))
+            .into());
+        }
+        let folded = store.directory_behind().await?;
+        crate::phases::mark("directory read");
+        let orgs: Vec<Value> = folded
+            .dir
+            .orgs
+            .iter()
+            .map(|(name, o)| {
+                let admins: Vec<&String> = o
+                    .members
+                    .iter()
+                    .filter(|(_, r)| **r == crate::people::directory::Role::Admin)
+                    .map(|(m, _)| m)
+                    .collect();
+                json!({"org": name, "members": o.members.len(), "admins": admins,
+                       "auth0_org": o.auth0_org})
+            })
+            .collect();
+        return Ok(json!({ "orgs": orgs }));
     }
     if req["op"] == "show" {
         *state.shown_at.lock().unwrap() = Some(Instant::now());
