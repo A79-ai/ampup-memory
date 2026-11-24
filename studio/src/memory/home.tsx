@@ -65,7 +65,16 @@ export interface HomeSummary {
   lessons?: number | null;
   /** The team's notes served this week (with `week`). */
   advice?: { times: number; notes: number; waiting: number } | null;
-  activity?: { people: number; sessions: number; served?: number; of?: number } | null;
+  activity?: {
+    people: number;
+    sessions: number;
+    served?: number;
+    of?: number;
+    /** Sessions, runs and answers begun on each of the last 30 days (UTC day start, µs), oldest first. */
+    by_day?: [number, number][];
+  } | null;
+  /** The facts that took effect on each of the last 30 days (UTC day start, µs), oldest first (with `week`). */
+  month?: { facts: [number, number][] } | null;
   proposals?: { mine: number; pending: number } | null;
   conflicts?: number | null;
   dream?: DreamList | null;
@@ -78,7 +87,8 @@ export interface HomeSummary {
 const ASK_AGAIN = 5;
 
 /** The fields a pending part stands for: `week` brings the sources and the advice served too. */
-const fieldsOf = (part: string) => (part === "week" ? ["week", "sources", "advice"] : [part]);
+const fieldsOf = (part: string) =>
+  part === "week" ? ["week", "sources", "advice", "month"] : [part];
 
 /** `h` with what is still pending left out: null, as a part that failed. */
 function settled(h: HomeSummary): HomeSummary {
@@ -453,41 +463,15 @@ export function Home({
   ];
   const banners = needs.filter((r): r is NeedRow => !!r && r.n > 0);
 
-  // What the memory took in and gave out this week, by kind: each a row of the "This week" panel, with a bar against
-  // the largest. A kind the reader may not read (sessions, an admin's) or whose read failed is left out.
-  const weekRows = [
-    weekFacts && {
-      key: "facts",
-      label: "New facts",
-      n: weekFacts.count,
-      href: href({ kind: "folder", path: ["entities"] }),
-    },
-    weekFacts && {
-      key: "entities",
-      label: "Entities touched",
-      n: weekFacts.entities,
-      href: href({ kind: "folder", path: ["entities"] }),
-    },
-    one?.lessons != null && {
-      key: "advice",
-      label: "New advice",
-      n: one.lessons,
-      href: href({ kind: "learned" }),
-    },
-    served && {
-      key: "served",
-      label: "Advice served",
-      n: served.times,
-      href: href({ kind: "advice" }),
-    },
-    asked && {
-      key: "sessions",
-      label: "Sessions",
-      n: asked.sessions,
-      href: href({ kind: "people" }, { days: String(WEEK_DAYS) }),
-    },
-  ].filter((r): r is { key: string; label: string; n: number; href: string } => !!r);
-  const weekDone = done("week", factsGot);
+  // The last 30 days, a bar each: the facts learned (everyone who reads the memory) and, for the org's admins, the
+  // sessions, runs and answers begun. From a server before the month was counted, none.
+  const days = useMemo(() => {
+    const facts = one?.month?.facts;
+    if (!facts?.length) return null;
+    const asks = new Map((admin ? (one?.activity?.by_day ?? []) : []).map(([d, n]) => [d, n]));
+    return facts.map(([day, n]) => ({ day, facts: n, asks: asks.get(day) ?? 0 }));
+  }, [one, admin]);
+  const withAsks = admin && !!one?.activity?.by_day;
 
   // The memory's totals, one figure each: the four folders a reader fills first.
   const totals = [
@@ -503,7 +487,7 @@ export function Home({
         <div>
           <h1 className="hm-title">{scope}</h1>
           <p className="subtitle">
-            What your memory holds, and its week
+            What your memory holds, and its last 30 days
             {sel.branch && sel.branch !== "main" ? (
               <span className="mono">· branch {sel.branch}</span>
             ) : null}
@@ -554,14 +538,24 @@ export function Home({
           </div>
 
           <div className="hm-panels">
-            <section className="hm-panel" aria-labelledby="hm-week">
-              <h2 className="hm-panel-h" id="hm-week">
-                This week
+            <section className="hm-panel" aria-labelledby="hm-month">
+              <h2 className="hm-panel-h" id="hm-month">
+                Last 30 days
+                {days && (
+                  <span className="hm-legend">
+                    <span className="hm-key hm-key-facts" /> New facts
+                    {withAsks && (
+                      <>
+                        <span className="hm-key hm-key-asks" /> Sessions
+                      </>
+                    )}
+                  </span>
+                )}
               </h2>
-              {weekRows.some((r) => r.n > 0) ? (
-                <Bars rows={weekRows} />
+              {days ? (
+                <DailyChart days={days} asks={withAsks} />
               ) : (
-                <p className="hm-quiet-line">{weekDone ? "Nothing new this week" : ""}</p>
+                <p className="hm-quiet-line">{done("week", factsGot) ? "Nothing to chart yet" : ""}</p>
               )}
             </section>
 
@@ -670,23 +664,50 @@ function Stat({ href, label, n, note }: { href: string; label: string; n: number
   );
 }
 
-/** Rows with a bar each, sized against the largest. */
-function Bars({ rows }: { rows: { key: string; label: string; n: number; href: string }[] }) {
-  const max = Math.max(1, ...rows.map((r) => r.n));
+/**
+ * A bar a day, oldest on the left: the day's new facts stacked on its sessions (`asks`, the admins'), sized against
+ * the busiest day. Each bar says its day and counts on hover.
+ */
+function DailyChart({
+  days,
+  asks,
+}: {
+  days: { day: number; facts: number; asks: number }[];
+  asks: boolean;
+}) {
+  const max = Math.max(1, ...days.map((d) => d.facts + (asks ? d.asks : 0)));
+  const date = (us: number) =>
+    new Date(us / 1000).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+      timeZone: "UTC",
+    });
   return (
-    <ul className="hm-bars">
-      {rows.map((r) => (
-        <li key={r.key}>
-          <a href={r.href}>
-            <span className="hm-kind">{r.label}</span>
-            <span className="hm-track">
-              <span className="hm-bar" style={{ width: `${Math.max(2, (r.n / max) * 100)}%` }} />
-            </span>
-            <span className="hm-fig">{r.n.toLocaleString()}</span>
-          </a>
-        </li>
-      ))}
-    </ul>
+    <figure className="hm-chart">
+      <div className="hm-cols" role="img" aria-label="New facts and sessions, a bar for each of the last 30 days">
+        {days.map((d) => {
+          const total = d.facts + (asks ? d.asks : 0);
+          return (
+            <div
+              key={d.day}
+              className="hm-col"
+              title={`${date(d.day)}: ${d.facts.toLocaleString()} new ${d.facts === 1 ? "fact" : "facts"}${
+                asks ? `, ${d.asks.toLocaleString()} ${d.asks === 1 ? "session" : "sessions"}` : ""
+              }`}
+            >
+              <div className="hm-stack" style={{ height: `${(total / max) * 100}%` }}>
+                {d.facts > 0 && <span className="hm-seg hm-seg-facts" style={{ flexGrow: d.facts }} />}
+                {asks && d.asks > 0 && <span className="hm-seg hm-seg-asks" style={{ flexGrow: d.asks }} />}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+      <figcaption className="hm-axis">
+        <span>30 days ago</span>
+        <span>Today</span>
+      </figcaption>
+    </figure>
   );
 }
 

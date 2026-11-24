@@ -126,6 +126,9 @@ fn cursor(req: &Value) -> Result<Option<(i64, String)>> {
     }
 }
 
+/// A day, in µs: `facts {by_day: true}` counts by UTC day.
+const DAY_MICROS: i64 = 86_400_000_000;
+
 /// `facts`: see the module's description.
 pub async fn facts(
     store: &Store,
@@ -228,6 +231,19 @@ pub async fn facts(
         })
         .collect();
     let total = facts.len();
+    // `by_day: true`: how many of them took effect on each day (UTC), oldest first, before the page is cut: Home's
+    // chart of the month, without the facts themselves.
+    let by_day = (req["by_day"].as_bool() == Some(true)).then(|| {
+        let mut days: BTreeMap<i64, u64> = BTreeMap::new();
+        for f in &facts {
+            *days
+                .entry(f.valid_from.div_euclid(DAY_MICROS) * DAY_MICROS)
+                .or_default() += 1;
+        }
+        days.into_iter()
+            .map(|(d, n)| json!([d, n]))
+            .collect::<Vec<_>>()
+    });
     // A total order: newest first (or oldest), ties by id.
     let order = |a: &Fact, b: &Fact| {
         let by_time = if oldest {
@@ -284,7 +300,11 @@ pub async fn facts(
             v
         })
         .collect();
-    Ok(json!({"facts": page, "count": total, "cursor": next}))
+    let mut out = json!({"facts": page, "count": total, "cursor": next});
+    if let Some(d) = by_day {
+        out["by_day"] = json!(d);
+    }
+    Ok(out)
 }
 
 /// `advice`: see the module's description.
