@@ -3074,6 +3074,14 @@ async fn open_session(
     if !session_of(input).is_empty() {
         args["thread"] = json!(session_of(input));
     }
+    // `AMPUP_MEMORY_SPLIT=train|test`, for an eval harness that runs its agent through the plugin: a test session
+    // reads advice and teaches nothing, so held-out tasks stay held out.
+    if let Ok(split) = std::env::var("AMPUP_MEMORY_SPLIT") {
+        let split = split.trim().to_ascii_lowercase();
+        if split == "train" || split == "test" {
+            args["split"] = json!(split);
+        }
+    }
     let text = client.tool("start_session", kept_unless_off(args)).await?;
     let v: Value = serde_json::from_str(&text).context("start_session answered no JSON")?;
     let id = v["session_id"]
