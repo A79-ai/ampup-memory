@@ -810,11 +810,12 @@ pub async fn join(
         ),
         Err(e) => return Err(e),
     };
-    let member_of = |o: &str| me["memberships"].get(o).is_some();
-    let org = match org {
-        Some(o) if member_of(o) => o.to_string(),
-        Some(o) => return request_join(server, signed_in, o, &creds.user, &me).await,
-        None => {
+    // An alias of one of theirs is that org, kept under its own name.
+    let own = org.and_then(|o| member_org(&me, o));
+    let org = match (org, own) {
+        (_, Some(own)) => own,
+        (Some(o), None) => return request_join(server, signed_in, o, &creds.user, &me).await,
+        (None, None) => {
             let orgs: Vec<String> = me["memberships"]
                 .as_object()
                 .map(|m| m.keys().cloned().collect())
@@ -917,6 +918,20 @@ pub async fn join_with_key(
         }
     };
     use_context(server, &org, team)
+}
+
+/// The org of the caller's (`/me`) that `named` selects: one of that name, else the one that has it as an alias.
+pub fn member_org(me: &Value, named: &str) -> Option<String> {
+    if me["memberships"].get(named).is_some() {
+        return Some(named.to_string());
+    }
+    me["names"].as_object()?.iter().find_map(|(org, n)| {
+        n["aliases"]
+            .as_array()?
+            .iter()
+            .any(|a| a == named)
+            .then(|| org.clone())
+    })
 }
 
 /// Add a context for `org` (and `team`) on `server` and switch to it.
