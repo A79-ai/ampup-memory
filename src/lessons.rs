@@ -9,6 +9,9 @@
 //!   `prompt`, `stuck`, …), whether the judge found it helped, and how the session went, by the same order of who
 //!   said so.
 //!
+//! A note an org admin wrote rather than learned from runs (`crate::advice::write_admin`) says so: `written_by`, with
+//! the label they gave where it came from.
+//!
 //! What a caller reads is what they may read elsewhere: their own lessons and the team's, and in a trail the runs
 //! and sessions that are their own; everyone else's are only counted. An org's admins on the org's own memory, where
 //! the org shows its people's activity ([`crate::browse::Reader::every_session`], as `notes/` and the advice trail
@@ -800,6 +803,10 @@ fn lesson(
     // Why outcomes or people don't back it yet, so it isn't ratified: served all the same.
     if let Some(why) = &l.needs_backing {
         v["needs_backing"] = json!(why);
+    }
+    // A note an org admin wrote rather than one learned from runs: where they said it came from.
+    if let Some((label, at)) = &l.admin {
+        v["written_by"] = json!({"admin": true, "label": label, "at": at});
     }
     Some(v)
 }

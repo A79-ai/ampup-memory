@@ -9609,6 +9609,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "name_session_tasks",
     "hold_advice",
     "ratify_advice",
+    "write_advice",
     "learn_advice",
     "advice_status",
     "set_entity_owner",
@@ -10864,6 +10865,7 @@ async fn directory_change(
                 resort: false,
                 rewrite: Default::default(),
                 force: false,
+                note: None,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             let doing = match (ratifying, if ratifying { ratify } else { hold }) {
@@ -10918,6 +10920,143 @@ async fn directory_change(
             if hold { "held" } else { "released" }
         );
         return Ok(json!({"org": org, "scope": scope.to_string(), "held": held}));
+    }
+    if req["op"] == "write_advice" {
+        // A team note an org admin writes as it is, for one kind of task (`crate::advice::write_admin`): a team's
+        // runbook, or a note learned elsewhere, served as written and pinned against learning; `note` left out takes
+        // the note an admin wrote there out. The org's admins (or the operator); `dry_run: true` says what it would
+        // do and writes nothing. It writes the advice map, as a learn does: the writer lease's holder, while no
+        // learn runs in the scope.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not write advice in org {org} (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Invalid(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
+        };
+        let text = |f: &str| -> Result<String> {
+            match &req[f] {
+                Value::Null => Ok(String::new()),
+                Value::String(s) => Ok(s.clone()),
+                _ => Err(Invalid(format!("{f} is text")).into()),
+            }
+        };
+        let note = crate::advice::AdminNote {
+            category: text("category")?,
+            about: text("about")?,
+            situation: text("situation")?,
+            when: text("when")?,
+            note: match &req["note"] {
+                Value::Null => None,
+                Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                _ => {
+                    return Err(Invalid(
+                        "note is the note's markdown; leave it out to take the note out".into(),
+                    )
+                    .into());
+                }
+            },
+            label: text("label")?,
+        };
+        let acl: Option<Vec<String>> = match &req["acl"] {
+            Value::Null => None,
+            v => Some(serde_json::from_value(v.clone()).map_err(|_| {
+                Invalid("acl is a list of ACL entries, such as group:sales".into())
+            })?),
+        };
+        let dry_run = req["dry_run"] == true;
+        if !cell::mine(&scope) {
+            return Err(Refused(format!(
+                "{org} is served by its own cell: select it (?org={org} or x-memstore-org) to write its advice"
+            ))
+            .into());
+        }
+        let refused = |e: anyhow::Error| match e.downcast_ref::<crate::extract::Refused>() {
+            Some(r) => Refused(r.to_string()).into(),
+            None => e,
+        };
+        // Not the server doing the background writing: checked here (a dry run), so a note that can't be written is
+        // refused now, and queued for the writer (`crate::advice_requests`).
+        if !state.writer.holds() {
+            let would =
+                crate::advice::write_admin(&store, &scope, who.user(), acl.as_deref(), &note, true)
+                    .await
+                    .map_err(refused)?;
+            if dry_run {
+                return Ok(
+                    json!({"org": org, "scope": scope.to_string(), "dry_run": true,
+                                 "advice": would}),
+                );
+            }
+            let r = crate::advice_requests::Request {
+                op: "write".into(),
+                by: who.user().to_string(),
+                at: crate::now_micros(),
+                acl: acl.clone().unwrap_or_default(),
+                keys: [would.key.clone()].into(),
+                hold: false,
+                ratify: false,
+                min_wrong: 0,
+                resort: false,
+                rewrite: Default::default(),
+                force: false,
+                note: Some(note),
+            };
+            let id = crate::advice_requests::queue(&store, &scope, &r).await?;
+            eprintln!(
+                "write_advice: {} queued {} {} in {scope} for the writer ({id})",
+                who.user(),
+                would.action,
+                would.key
+            );
+            return Ok(json!({"org": org, "scope": scope.to_string(), "queued": id,
+                             "key": would.key, "action": would.action,
+                             "applies": QUEUED_FOR_WRITER}));
+        }
+        let _claim = match dry_run {
+            true => None,
+            false => Some(crate::advice_loop::claim(&scope).ok_or_else(|| {
+                Refused(format!(
+                    "advice is being learned in {scope}: try again when it is done"
+                ))
+            })?),
+        };
+        let wrote = crate::advice::write_admin(
+            &state.writing_store(),
+            &scope,
+            who.user(),
+            acl.as_deref(),
+            &note,
+            dry_run,
+        )
+        .await
+        .map_err(refused)?;
+        if !dry_run {
+            eprintln!(
+                "write_advice: {} {} {} in {scope}{}",
+                who.user(),
+                wrote.action,
+                wrote.key,
+                match &note.note {
+                    Some(_) => format!(" ({})", note.label.trim()),
+                    None => String::new(),
+                }
+            );
+        }
+        return Ok(
+            json!({"org": org, "scope": scope.to_string(), "dry_run": dry_run,
+                         "advice": wrote}),
+        );
     }
     if matches!(
         req["op"].as_str(),
@@ -10994,6 +11133,7 @@ async fn directory_change(
                 resort,
                 rewrite,
                 force,
+                note: None,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             eprintln!(
@@ -15192,6 +15332,15 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
                     "this server has no model to learn advice with"
                 )),
                 Err(e) => Err(e),
+            },
+            "write" => match &r.note {
+                Some(note) => {
+                    let acl = (!r.acl.is_empty()).then_some(r.acl.as_slice());
+                    crate::advice::write_admin(store, scope, &r.by, acl, note, false)
+                        .await
+                        .map(|w| format!("{} {}", w.action, w.key))
+                }
+                None => Err(anyhow::anyhow!("a write request holds no note")),
             },
             other => Err(anyhow::anyhow!("no advice op {other:?}")),
         };

@@ -74,6 +74,8 @@ interface Lesson {
   needs_backing?: string;
   /** A team lesson's: ratified by an admin, or backed and past the evidence bar. */
   ratified?: boolean;
+  /** A note an org admin wrote rather than one learned from runs, with the label they gave where it came from. */
+  written_by?: { admin: boolean; label: string; at: number };
   learned_from: {
     runs: number;
     right: number;
@@ -508,8 +510,13 @@ function LessonCard({
               Not ratified
             </span>
           ))}
+        {l.written_by && (
+          <span className="ap-badge" title={`Written by an admin: ${l.written_by.label}`}>
+            Written by an admin
+          </span>
+        )}
         <span className="ap-muted ap-small lr-date" title={when(l.learned_at)}>
-          learned {ago(l.learned_at)}
+          {l.written_by ? "written" : "learned"} {ago(l.learned_at)}
         </span>
       </div>
       <h2 className="lr-title">
@@ -519,6 +526,11 @@ function LessonCard({
       </h2>
       {whenText && <p className="lr-when">{inline(whenText)}</p>}
       {!mine && l.needs_backing && <p className="ap-muted ap-small">{l.needs_backing}</p>}
+      {l.written_by && (
+        <p className="ap-muted ap-small">
+          Written by an admin, not learned from runs: {l.written_by.label}
+        </p>
+      )}
       <NoteBody note={l.lesson} />
       {!mine && (
         <p className="ap-small lr-advice">
@@ -529,7 +541,7 @@ function LessonCard({
       )}
       <div className="lr-flow">
         <Trail
-          title="Learned from"
+          title={l.written_by ? "Runs of this kind of task" : "Learned from"}
           summary={
             <>
               {plural(f.runs, "run")}
