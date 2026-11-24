@@ -3440,7 +3440,16 @@ pub async fn end(
         .into(),
     );
     if let Some(t) = &transcript {
-        let mut ep = transcript_episode(signed, &id, &l.question, t, outcome, &s.acl);
+        let repo = repo_arg(args);
+        let mut ep = transcript_episode(
+            signed,
+            &id,
+            &l.question,
+            t,
+            outcome,
+            &s.acl,
+            repo.as_deref(),
+        );
         if let Some(at) = occurred {
             ep.occurred_at = at;
         }
@@ -3573,17 +3582,40 @@ fn transcript_episode(
     t: &str,
     outcome: Option<&str>,
     acl: &[String],
+    repo: Option<&str>,
 ) -> Episode {
-    let mut body = format!("Session {id}\n\nTask: {task}\n\nTrace:\n{t}\n");
+    // The repository it ran in, before its task (what reads the task takes what lies between `Task: ` and the trace).
+    let ran_in = repo.map_or(String::new(), |r| format!("Repo: {r}\n\n"));
+    let mut body = format!("Session {id}\n\n{ran_in}Task: {task}\n\nTrace:\n{t}\n");
     if let Some(o) = outcome {
         body.push_str(&format!("\nOutcome: {o}\n"));
     }
     let acl: Vec<&str> = acl.iter().map(String::as_str).collect();
-    Episode::sourced(
+    let mut ep = Episode::sourced(
         &format!("{signed}{}{id}", crate::SESSION_SOURCE),
         body.as_bytes(),
         &acl,
-    )
+    );
+    // About the repository, as a code host's connector names it, so what extraction finds in the session lands on
+    // the same entity as its pull requests' facts. Readable by the session's own reader alone, like the record.
+    if let Some(r) = repo {
+        ep.about = vec![format!("repo:{r}")];
+    }
+    ep
+}
+
+/// The repository `end_session` names (`repo`, the hook's `owner/name` from the checkout's origin), if it reads as
+/// one: two parts of letters, digits, `.`, `_` and `-`. Anything else names none, and the session ends all the same.
+fn repo_arg(args: &Value) -> Option<String> {
+    let r = text(args, "repo")?;
+    let (owner, name) = r.split_once('/')?;
+    let part = |p: &str| {
+        !p.is_empty()
+            && p.len() <= 100
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    (part(owner) && part(name)).then(|| r.to_string())
 }
 
 /// What became of a PR, for `who`'s sessions that opened it or pushed to its branch (`POST /sessions/prs`,
@@ -3788,7 +3820,7 @@ pub async fn judge(
                     }
                     _ => l.question.clone(),
                 };
-                let ep = transcript_episode(signed, &l.answer_id, &task, &c, None, &s.acl);
+                let ep = transcript_episode(signed, &l.answer_id, &task, &c, None, &s.acl, None);
                 let k = (
                     ep.episode_id.clone(),
                     String::from_utf8_lossy(&ep.body).into_owned(),

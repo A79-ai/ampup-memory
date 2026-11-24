@@ -15193,6 +15193,7 @@ fn session_tools() -> Vec<Value> {
                 "outcome": {"type": "string", "description": "How it turned out"},
                 "reward": {"type": "number", "minimum": -1, "maximum": 1, "description": "If known: -1 it went wrong, 1 it worked"},
                 "reason": {"type": "string", "description": "Why the reward"},
+                "repo": {"type": "string", "description": "The code repository the work was in, as owner/name (acme/api), if any"},
                 "keep": KEEP_ARG.clone(),
             }, "required": ["session_id"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},

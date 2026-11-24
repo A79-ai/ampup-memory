@@ -2432,6 +2432,32 @@ fn git_repo(input: &Value) -> Option<String> {
     last(&main.to_string_lossy())
 }
 
+/// `owner/name` of the checkout's GitHub origin (https, `git@github.com:` or `ssh://`), as the code host's connector
+/// names the repository (`repo:owner/name`), so a session's facts land on the entity its pull requests' do. None for
+/// another host or no origin. Nothing else of the URL (which can carry a token) is kept.
+fn github_slug(input: &Value) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", cwd_of(input), "config", "--get", "remote.origin.url"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let at = url.find("github.com")?;
+    if at > 0 && !url[..at].ends_with(['@', '/']) {
+        return None;
+    }
+    let rest = url[at + "github.com".len()..].strip_prefix([':', '/'])?;
+    let rest = rest.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let (owner, name) = rest.split_once('/')?;
+    let ok = |p: &str| {
+        !p.is_empty()
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    (ok(owner) && ok(name)).then(|| format!("{owner}/{name}"))
+}
+
 /// The repository the session works in: the top level of its directory's checkout, else the directory.
 fn repo_root(input: &Value) -> std::path::PathBuf {
     let cwd = cwd_of(input);
@@ -3544,6 +3570,10 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
     let capture = std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() != "off";
     let seg = capture.then(|| trace_since(input, harness));
     let mut args = json!({"session_id": id, "harness": harness.session_name()});
+    // The repository it ran in, so what is learned from it lands on that repository's entity.
+    if let Some(repo) = github_slug(input) {
+        args["repo"] = json!(repo);
+    }
     if let Some(seg) = seg {
         if !seg.trace.trim().is_empty() {
             args["transcript"] = json!(seg.trace);
