@@ -4460,6 +4460,82 @@ fn narrow_prefix(prefix: &str) -> bool {
         .is_some_and(|(kind, more)| !kind.trim().is_empty() && !more.trim().is_empty())
 }
 
+/// Source families the server files its own records under besides [`RESERVED_SOURCES`]: dreams' links
+/// ([`crate::dream::SOURCE`]), conflicts' records ([`crate::conflicts::SOURCE`]) and advice traces
+/// ([`crate::advice_traces::SOURCE`]). No ingested record is under them.
+const ENGINE_SOURCES: [&str; 3] = [
+    crate::dream::SOURCE,
+    crate::conflicts::SOURCE,
+    crate::advice_traces::SOURCE,
+];
+
+/// The most sources one `forget_source` names (as many as one `/ingest` batch writes).
+const MAX_FORGET_SOURCES: usize = MAX_INGEST_EPISODES;
+
+/// What a `forget_source` names, and how its audit names that: a `source_prefix` naming a source family and something
+/// in it (`<kind>:<more>`, [`narrow_prefix`]: never a whole org or a whole connector), or `sources`, a list of exact
+/// sources. Never under a source the server files itself ([`RESERVED_SOURCES`], [`ENGINE_SOURCES`]): its notes,
+/// sessions, goals, skills and advice go by their own ways (`forget_memory`, `forget_user`, retention).
+fn forget_source_targets(req: &Value) -> Result<(Vec<crate::AclTarget>, String)> {
+    use crate::people::directory::Invalid;
+    let engine = |s: &str| {
+        reserved_source(s)
+            || s.split_once(':').is_some_and(|(f, _)| {
+                let f = f.trim().to_ascii_lowercase();
+                ENGINE_SOURCES.iter().any(|e| e.trim_end_matches(':') == f)
+            })
+    };
+    let refuse_engine = |s: &str| -> Result<()> {
+        match engine(s) {
+            true => Err(Invalid(format!(
+                "{s:?} is under a source the server files itself ({}, {}): those go by their own ways (forget_memory, forget_user, retention)",
+                RESERVED_SOURCES.join(", "),
+                ENGINE_SOURCES.join(", ")
+            ))
+            .into()),
+            false => Ok(()),
+        }
+    };
+    match (&req["source_prefix"], &req["sources"]) {
+        (Value::String(p), Value::Null) => {
+            if !narrow_prefix(p) {
+                return Err(Invalid(format!(
+                    "source_prefix names a source family and something in it (<kind>:<more>, as doc:policy/), not {p:?}: a whole connector is too wide to delete by accident"
+                ))
+                .into());
+            }
+            refuse_engine(p)?;
+            Ok((
+                vec![crate::AclTarget::SourcePrefix(p.clone())],
+                format!("prefix {p:?}"),
+            ))
+        }
+        (Value::Null, Value::Array(a)) => {
+            if a.is_empty() || a.len() > MAX_FORGET_SOURCES {
+                return Err(Invalid(format!(
+                    "sources lists 1 to {MAX_FORGET_SOURCES} sources, got {}",
+                    a.len()
+                ))
+                .into());
+            }
+            let mut out = Vec::with_capacity(a.len());
+            for s in a {
+                let s = s
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| Invalid("sources are non-empty strings".into()))?;
+                refuse_engine(s)?;
+                out.push(crate::AclTarget::Source(s.to_string()));
+            }
+            Ok((out, format!("{} sources", a.len())))
+        }
+        _ => Err(Invalid(
+            "name exactly one of source_prefix (<kind>:<more>) or sources (a list of exact sources)".into(),
+        )
+        .into()),
+    }
+}
+
 /// Whether `source` is in a family the server owns, by the family before its first `:` (case aside).
 fn reserved_source(source: &str) -> bool {
     let family = source
@@ -9514,7 +9590,7 @@ const DIRECTORY_KEY_OPS: [&str; 7] = [
 /// the org's memory (its people's activity, advice, branches, owners and reviews, schema, offboarding). Not the
 /// directory's changes (it holds no local org), the operator's, or dreams (Kubernetes jobs): those are refused
 /// as not available locally.
-const LOCAL_ADMIN_OPS: [&str; 40] = [
+const LOCAL_ADMIN_OPS: [&str; 41] = [
     "show",
     "get_schema",
     "set_schema",
@@ -9552,6 +9628,7 @@ const LOCAL_ADMIN_OPS: [&str; 40] = [
     "apply_dream_decision",
     "dream_now",
     "forget_user",
+    "forget_source",
     "export_org",
     "purge_retracted",
     "retention",
@@ -10975,6 +11052,37 @@ async fn directory_change(
             done
         });
         return clearing.await.context("the clear stopped")?;
+    }
+    if req["op"] == "forget_source" {
+        // An import undone: an org's admins in their own org, the operator anywhere (`crate::offboard::forget_sources`).
+        let actor = Actor {
+            user: who.user().to_string(),
+            superuser,
+            via: via.clone(),
+            owner: false,
+            file_keys: Default::default(),
+        };
+        let org = req["org"]
+            .as_str()
+            .ok_or_else(|| Invalid("which org?".into()))?;
+        let (targets, named) = forget_source_targets(&req)?;
+        let dry_run = req["dry_run"] == true;
+        let done = crate::offboard::forget_sources(
+            &store,
+            &actor,
+            org,
+            req["team"].as_str(),
+            &targets,
+            &named,
+            dry_run,
+        )
+        .await?;
+        if !dry_run {
+            // This server's own caches of what was rewritten go with a fresh store, and the training log with it.
+            renew_store(state);
+            sweep_train_log(&store, Some(org)).await;
+        }
+        return Ok(done);
     }
     if req["op"] == "forget_user"
         || req["op"] == "export_org"

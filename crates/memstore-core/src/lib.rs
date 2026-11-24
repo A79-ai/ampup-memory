@@ -10115,7 +10115,19 @@ impl Store {
         prefix: &str,
     ) -> Result<Vec<String>> {
         let target = AclTarget::SourcePrefix(prefix.to_string());
-        self.retract_rows(scope, actor, std::slice::from_ref(&target), Mark::Release)
+        self.release_all(scope, actor, std::slice::from_ref(&target))
+            .await
+    }
+
+    /// [`Store::retract_released`] for several targets at once, in one commit: what any of them names now is gone
+    /// for every reader, and the same episode written again later is current again.
+    pub async fn release_all(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        targets: &[AclTarget],
+    ) -> Result<Vec<String>> {
+        self.retract_rows(scope, actor, targets, Mark::Release)
             .await
     }
 
