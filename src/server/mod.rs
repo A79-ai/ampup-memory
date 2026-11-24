@@ -728,6 +728,8 @@ pub async fn serve_with(
     }
     // Session rows are committed in batches, never per step (`crate::sessions::flush`).
     tokio::spawn(crate::sessions::flush_every());
+    // How many sessions' ends were under way, and refused for now, each minute.
+    tokio::spawn(crate::sessions::log_ends());
     // What this process counts (usage, alert readings), written for whichever process sends telemetry.
     let usage_persist = match std::env::var("AMPUP_MEMORY_USAGE_PERSIST_SECS") {
         Ok(v) => Duration::from_secs(
@@ -14102,6 +14104,14 @@ async fn mcp(
             }
             match result {
                 Ok(t) => ok(text(t, false)),
+                // A session's end refused for now: the tool's own error, saying when to send it again, as a start past
+                // the day's most does (`capped_start`), but no `daily_cap`: the hooks keep the end to send again.
+                Err(e) if e.downcast_ref::<crate::sessions::EndBusy>().is_some() => {
+                    let busy = e.downcast_ref::<crate::sessions::EndBusy>().expect("busy");
+                    let mut answer = text(busy.why.clone(), true);
+                    answer["_meta"] = json!({"retry_after_secs": busy.retry_after_secs});
+                    ok(answer)
+                }
                 Err(e) => {
                     eprintln!("mcp tool failed: {e:#}");
                     // Only messages written for the caller (bad arguments) are shown; the rest stay in the log.
@@ -16653,10 +16663,13 @@ async fn end_session(
         backfill,
     )
     .await?;
+    // Claimed before its row is read: an end of it already under way refuses this one for now, and one sent once that
+    // end lands reads the row it left.
+    let claim = crate::sessions::claim_end(scope, &resolved)?;
     let l = crate::sessions::find(store, scope, who, &resolved).await?;
     recorder_writes(via, &l)?;
     let signed = provenance(who, "");
-    let l = crate::sessions::end(store, scope, who.user(), &signed, l, args).await?;
+    let l = crate::sessions::end(store, scope, who.user(), &signed, l, args, Some(claim)).await?;
     // The person's messages in its transcript the session hasn't read yet: the preferences in them are kept.
     if args["keep"].as_bool() != Some(false) {
         let t = args["transcript"].as_str().unwrap_or_default();
@@ -16899,6 +16912,20 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
             .body(Full::new(Bytes::from(body.to_string())))
             .unwrap()
     };
+    // A session's end refused for now: 429, with when to send it again.
+    if let Some(busy) = e.downcast_ref::<crate::sessions::EndBusy>() {
+        return Response::builder()
+            .status(StatusCode::TOO_MANY_REQUESTS)
+            .header("content-type", "application/json")
+            .header(
+                hyper::header::RETRY_AFTER,
+                busy.retry_after_secs.to_string(),
+            )
+            .body(Full::new(Bytes::from(
+                json!({"error": busy.why, "retry_after_secs": busy.retry_after_secs}).to_string(),
+            )))
+            .unwrap();
+    }
     match e.downcast_ref::<crate::runs::Refused>() {
         Some(r)
             if r.0.contains("is a key")

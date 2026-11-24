@@ -1882,6 +1882,18 @@ pub(crate) async fn commit_unless_held(
     actor: &str,
     ep: &Episode,
 ) -> Result<()> {
+    commit_holding(store, scope, actor, ep, ()).await
+}
+
+/// [`commit_unless_held`], keeping `hold` until the commit lands, even when the request that asked for it is dropped
+/// first ([`landed`]): a session's end keeps its [`EndTurn`] so, and what is under way stays counted while it is.
+async fn commit_holding(
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    ep: &Episode,
+    hold: impl Send + 'static,
+) -> Result<()> {
     let one = std::slice::from_ref(ep);
     let turn = one_write(scope, &ep.episode_id).await;
     if store
@@ -1898,12 +1910,176 @@ pub(crate) async fn commit_unless_held(
     let (store, scope_of, actor, ep) =
         (store.clone(), scope.clone(), actor.to_string(), ep.clone());
     landed(scope, turn, async move {
+        let _hold = hold;
         store
             .commit_record(&scope_of, &actor, std::slice::from_ref(&ep))
             .await
     })
     .await?;
     Ok(())
+}
+
+/// How many sessions' ends one server works on at once (their transcripts read, built and committed):
+/// `AMPUP_MEMORY_SESSION_ENDS_AT_ONCE`, default 4, read once. Each end commits its transcript on its own, and a burst
+/// of them at once (a client sending every session's end again) holds that many transcripts and commits in memory.
+fn ends_at_once() -> usize {
+    static AT_ONCE: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        std::env::var("AMPUP_MEMORY_SESSION_ENDS_AT_ONCE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(4)
+    });
+    *AT_ONCE
+}
+
+/// How long an end waits for one of the [`ends_at_once`] before it is refused for now.
+const END_WAIT: Duration = Duration::from_secs(2);
+/// When an end refused for now ([`EndBusy`]) is worth sending again.
+const END_RETRY_SECS: u64 = 30;
+
+static END_SLOTS: std::sync::LazyLock<std::sync::Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Semaphore::new(ends_at_once())));
+/// The sessions whose end is under way in this process, by scope and id ([`claim_end`]).
+static ENDING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// What the ends did since they were last logged ([`log_ends`]).
+struct EndCounts {
+    most: std::sync::atomic::AtomicUsize,
+    begun: std::sync::atomic::AtomicU64,
+    refused: std::sync::atomic::AtomicU64,
+    /// When a refusal was last logged (unix seconds).
+    refusal_logged: std::sync::atomic::AtomicI64,
+}
+
+static ENDS: EndCounts = EndCounts {
+    most: std::sync::atomic::AtomicUsize::new(0),
+    begun: std::sync::atomic::AtomicU64::new(0),
+    refused: std::sync::atomic::AtomicU64::new(0),
+    refusal_logged: std::sync::atomic::AtomicI64::new(0),
+};
+
+/// A session's end refused for now: another end of it is under way, or this server works on as many ends as it
+/// takes at once ([`ends_at_once`]). Its caller sends it again after `retry_after_secs`; the text says it
+/// "can't be kept right now", which the hooks keep in their outbox to send again.
+#[derive(Debug)]
+pub struct EndBusy {
+    pub why: String,
+    pub retry_after_secs: u64,
+}
+
+impl std::fmt::Display for EndBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for EndBusy {}
+
+fn end_busy(id: &str, why: &str) -> anyhow::Error {
+    use std::sync::atomic::Ordering::Relaxed;
+    ENDS.refused.fetch_add(1, Relaxed);
+    let now = now_micros() / 1_000_000;
+    let last = ENDS.refusal_logged.load(Relaxed);
+    if now - last >= 10
+        && ENDS
+            .refusal_logged
+            .compare_exchange(last, now, Relaxed, Relaxed)
+            .is_ok()
+    {
+        eprintln!(
+            "sessions: end of {id} refused for now ({why}): {} under way, {} refused this minute (at most {} at \
+             once)",
+            ends_under_way(),
+            ENDS.refused.load(Relaxed),
+            ends_at_once()
+        );
+    }
+    EndBusy {
+        why: format!(
+            "session {id}'s end can't be kept right now: {why}; send it again in {END_RETRY_SECS} s"
+        ),
+        retry_after_secs: END_RETRY_SECS,
+    }
+    .into()
+}
+
+/// Session `id` of `scope` claimed for its end ([`claim_end`]); let go when dropped.
+pub struct EndClaim {
+    key: String,
+    id: String,
+}
+
+impl Drop for EndClaim {
+    fn drop(&mut self) {
+        ENDING.lock().unwrap().remove(&self.key);
+    }
+}
+
+/// Claims session `id` of `scope` for its end, before its row is read: an end of it already under way in this process
+/// refuses this one for now ([`EndBusy`]), rather than both doing the same work. Once that end lands, one sent again
+/// reads the row it left (ended, or reopened as [`end`] allows).
+pub fn claim_end(scope: &Scope, id: &str) -> Result<EndClaim> {
+    let key = format!("{scope}\u{0}{id}");
+    if !ENDING.lock().unwrap().insert(key.clone()) {
+        return Err(end_busy(id, "another end of it is under way"));
+    }
+    Ok(EndClaim {
+        key,
+        id: id.to_string(),
+    })
+}
+
+/// How many of the [`ends_at_once`] are held now: as the slots themselves count them.
+fn ends_under_way() -> usize {
+    ends_at_once().saturating_sub(END_SLOTS.available_permits())
+}
+
+/// An end under way: its session's claim and one of the [`ends_at_once`], both let go once the end is answered and
+/// its transcript's commit landed, whichever is later (the commit keeps a copy, [`commit_holding`]).
+#[derive(Clone)]
+struct EndTurn(#[allow(dead_code)] std::sync::Arc<(EndClaim, tokio::sync::OwnedSemaphorePermit)>);
+
+impl EndClaim {
+    /// Waits up to [`END_WAIT`] for one of the [`ends_at_once`]; refused for now ([`EndBusy`]) when none frees up.
+    async fn turn(self) -> Result<EndTurn> {
+        use std::sync::atomic::Ordering::Relaxed;
+        match tokio::time::timeout(END_WAIT, END_SLOTS.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => {
+                ENDS.most.fetch_max(ends_under_way(), Relaxed);
+                ENDS.begun.fetch_add(1, Relaxed);
+                Ok(EndTurn(std::sync::Arc::new((self, permit))))
+            }
+            _ => Err(end_busy(
+                &self.id,
+                &format!(
+                    "this server is ending the most sessions it takes at once ({})",
+                    ends_at_once()
+                ),
+            )),
+        }
+    }
+}
+
+/// Logs once a minute how many sessions' ends were under way and how many were refused for now ([`EndBusy`]), when
+/// any were.
+pub async fn log_ends() {
+    use std::sync::atomic::Ordering::Relaxed;
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let under_way = ends_under_way();
+        let most = ENDS.most.swap(under_way, Relaxed);
+        let begun = ENDS.begun.swap(0, Relaxed);
+        let refused = ENDS.refused.swap(0, Relaxed);
+        if begun + refused > 0 || most > 0 {
+            eprintln!(
+                "sessions: ends in the last minute: {begun} begun, {refused} refused for now, at most {most} under \
+                 way at once, {under_way} now (at most {} at once)",
+                ends_at_once()
+            );
+        }
+    }
 }
 
 /// Runs `commit`, a write of the record whose turn ([`one_write`]) is `turn`, in a task of its own that keeps the
@@ -3309,7 +3485,9 @@ pub fn discarded(l: &Logged) -> bool {
 
 /// Ends open session `l` of `asker`: its transcript (given, else the conversation so far) kept as an episode
 /// signed `signed` (`mcp:remember_memory:<asker>:`), its outcome and an explicit reward if given. Returns the
-/// entry as ended.
+/// entry as ended. With its `claim` ([`claim_end`], a caller's end; the idle sweep, one session at a time, has none),
+/// the transcript is read, built and committed only in one of the [`ends_at_once`], refused for now ([`EndBusy`])
+/// when none frees up.
 pub async fn end(
     store: &Store,
     scope: &Scope,
@@ -3317,6 +3495,7 @@ pub async fn end(
     signed: &str,
     mut l: Logged,
     args: &Value,
+    claim: Option<EndClaim>,
 ) -> Result<Logged> {
     let id = l.answer_id.clone();
     // Its owner ending a session the server ended idle, with the transcript: the whole transcript replaces the idle
@@ -3370,6 +3549,11 @@ pub async fn end(
         ),
     }
     .map(|t| t.min(now_micros()));
+    // What costs memory and a commit starts here: an end that would be refused above never waits for its turn.
+    let turn = match claim {
+        Some(c) => Some(c.turn().await?),
+        None => None,
+    };
     // The transcript given, else the last conversation the session was sent (its episode).
     let transcript = match (text(args, "transcript"), s.conversation.take()) {
         _ if discard => None,
@@ -3453,7 +3637,7 @@ pub async fn end(
         if let Some(at) = occurred {
             ep.occurred_at = at;
         }
-        commit_unless_held(store, scope, asker, &ep).await?;
+        commit_holding(store, scope, asker, &ep, turn.clone()).await?;
         l.episodes.push(ep.episode_id);
     }
     l.answer = outcome.map(|o| head(o, MAX_OUTCOME));
@@ -4547,7 +4731,7 @@ pub async fn sweep(
             };
             let asker = l.asker.clone();
             // One session failing doesn't hold up the rest: it is tried again at the next sweep.
-            match end(store, scope, &asker, &signed(&asker), l, &Value::Null).await {
+            match end(store, scope, &asker, &signed(&asker), l, &Value::Null, None).await {
                 Ok(l) => {
                     done.ended += 1;
                     l
