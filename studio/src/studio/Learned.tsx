@@ -488,10 +488,13 @@ function LessonCard({
   onLesson,
   onTrace,
   onAdvice,
+  days,
 }: {
   l: Lesson;
   me: string;
   focused: boolean;
+  /** The window its runs and sessions were counted over, as the server applied it (null: all of them). */
+  days?: number | null;
   onLesson: (id: string) => void;
   onTrace: (id: string) => void;
   /** Opens the lesson on Advice's Served tab; absent where it is shown there already. */
@@ -567,7 +570,7 @@ function LessonCard({
           rows={f.trail}
           hidden={others(f.hidden, "run")}
           more={f.more}
-          empty="No runs left in the log."
+          empty={days ? `No runs in the last ${days} days.` : "No runs left in the log."}
           render={(e) => <FromRow key={e.id} e={e} me={me} onTrace={onTrace} />}
         />
         <div className="lr-arrow" aria-hidden>
@@ -592,7 +595,7 @@ function LessonCard({
                 {s.good + s.bad ? ` · ${s.good} went well, ${s.bad} didn't` : ""}
               </>
             ) : (
-              "not yet"
+              days ? `none in the last ${days} days` : "not yet"
             )
           }
           dots={{ ok: s.good, bad: s.bad, other: s.sessions - s.good - s.bad }}
@@ -600,7 +603,9 @@ function LessonCard({
           hidden={others(s.hidden, "session")}
           more={s.more}
           empty={
-            mine
+            days
+              ? `Not handed in the last ${days} days.`
+              : mine
               ? "Not handed yet: it will be the next time this kind of task starts."
               : "Not handed yet: agents get it the next time someone starts this kind of task."
           }
@@ -671,6 +676,7 @@ export function LessonsFor({
           l={l}
           me={me}
           focused={false}
+          days={cur.data?.days ?? null}
           onLesson={onLesson}
           onTrace={onTrace}
         />
@@ -930,6 +936,7 @@ export function Learned({
                   l={l}
                   me={me}
                   focused={lessonId(l) === lesson}
+                  days={v?.days ?? null}
                   onLesson={onLesson}
                   onTrace={onTrace}
                   onAdvice={onAdvice}

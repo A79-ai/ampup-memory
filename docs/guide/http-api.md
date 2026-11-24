@@ -57,7 +57,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /browse` | `{op, path?, …}` | Memory as file trees: `sources/`, `entities/`, `skills/` |
 | `POST /facts/list` | `{entity?, entity_type?, predicate?, source?, tags?, status?, text?, limit?, cursor?}` | Facts the caller may read, newest first |
 | `POST /advice/list` | `{space?, category?, situation?, text?, …}` | Situations whose advice the caller may read, with evidence tallies |
-| `POST /lessons` | `{space?, person?, key?, since?, limit?}` | What it learned: each lesson with the runs it came from and the sessions it was served in, and how each went |
+| `POST /lessons` | `{space?, person?, key?, since?, limit?, days?, as_usage?}` | What it learned: each lesson with the runs it came from and the sessions it was served in, and how each went |
 | `POST /brief` | `{subject, refresh?}` | Where a subject stands (needs `extract.aggregates`) |
 | `POST /pin` | `{ttl_secs?}`, `{renew}`, `{release}` | A leased pin; read through it with `x-memstore-at: pin_…` or `?at=` |
 | `GET /me` | | The caller, their groups, selected scope, memberships, the org's memory profile |
@@ -132,6 +132,12 @@ curl -s localhost:8080/lessons -d '{"since": "2026-11-06"}'
   entry in full; `person` narrows to one person's own (a member may name only themselves, else 400).
 - `since` (µs, an RFC 3339 time or a date) keeps the lessons written at or after it; `key` reads one (404 if the
   caller may read no such lesson).
+- Counted as the Advice page counts (`/browse {"op": "advice_usage"}`, which takes the same `days`, and a `person`
+  under the same rule): `days` (1 to 3650; all when absent) counts only the runs and sessions asked in the last that
+  many days, in the totals, the trails and `groups` alike; `as_usage: true` reads the notes `advice_usage` lists, the
+  team's and the caller's own, or `person`'s own in their place, leaving out conversation situations' and merged
+  situations' notes. The answer echoes `days` and `as_usage` as it applied them, so a caption never claims a window
+  an older server ignored.
 
 Every read is filtered by what the caller may see. A path or id that holds nothing the caller may see answers 404,
 as if it didn't exist.

@@ -1334,7 +1334,7 @@ function ImpactScope() {
   const days = optionsOf(useSyncExternalStore(subscribe, () => location.hash)).get("days");
   const span = days === "7" || days === "90" ? days : "30";
   return (
-    <p className="memory ap-scope ap-muted ap-small">
+    <p className="ap-scope ap-muted ap-small">
       Counted apart from Served and Learned: &ldquo;Does advice help&rdquo; reads the team&apos;s notes and every
       judged session; &ldquo;When advice is given&rdquo; reads every lookup in the last {span} days.
     </p>
