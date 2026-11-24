@@ -214,6 +214,15 @@ pub enum OrgCmd {
         #[arg(long)]
         confirm: Option<String>,
     },
+    /// Empty an org's memory and keep the org (the operator only): every episode, fact, session, note and piece of
+    /// advice of it and its teams goes, with their search indexes; its members, teams, keys and settings stay, so the
+    /// same people sign in to an empty memory. For an org nobody is using while it runs
+    Clear {
+        org: String,
+        /// The org's name again: there is no undo
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Write the org's memory (its own and each team's) to a directory: facts, entities and episodes
     /// as JSON lines, one directory per scope (org admins, or the operator). No keys or secrets
     Export {
@@ -1121,6 +1130,18 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 }
                 None => {
                     let body = json!({"op": "retention", "org": org, "team": team, "rules": rules});
+                    client::call("POST", "/admin", Some(body)).await?
+                }
+            };
+            print_json(&v)?;
+        }
+        PeopleCmd::Org(OrgCmd::Clear { org, confirm }) => {
+            let v = match to.store {
+                Some(store) => {
+                    crate::offboard::clear_org(store, &owner(), org, confirm.as_deref()).await?
+                }
+                None => {
+                    let body = json!({"op": "clear_org", "org": org, "confirm": confirm});
                     client::call("POST", "/admin", Some(body)).await?
                 }
             };

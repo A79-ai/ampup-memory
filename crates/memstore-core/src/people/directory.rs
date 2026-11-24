@@ -163,6 +163,7 @@ pub const OPS: &[&str] = &[
     "org.create",
     "org.delete",
     "org.purged",
+    "org.cleared",
     "org.profile",
     "org.settings",
     "org.auth0",
@@ -342,6 +343,7 @@ impl Event {
             "org.create" => format!("create org {org}"),
             "org.delete" => format!("delete org {org}"),
             "org.purged" => format!("purge the memory of org {org}"),
+            "org.cleared" => format!("clear the memory of org {org}"),
             "member.forget" => match self
                 .detail
                 .as_deref()
@@ -626,6 +628,10 @@ pub struct Org {
     /// another incarnation; audit rows carry the one they were recorded for ([`crate::audit`]).
     #[serde(skip)]
     pub created_at: i64,
+    /// When its memory was last emptied (`org.cleared`, the operator's `clear_org`), µs; 0: never. What was asked or
+    /// written before it is no longer the org's: a slow writer that read it before the clear writes none of it after.
+    #[serde(skip)]
+    pub cleared_at: i64,
     /// What people see it called (`set_names`). None: its name, which is what its memory is kept under and
     /// never changes.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -659,6 +665,11 @@ pub struct SignInRequest {
 }
 
 impl Org {
+    /// Since when what is asked or written is this org's: its making, or the last time its memory was emptied.
+    pub fn since(&self) -> i64 {
+        self.created_at.max(self.cleared_at)
+    }
+
     /// The org as one of its members who isn't an admin sees it (`/admin {"op": "show"}`): themselves, with
     /// their role and teams, and the org's profile (which agents that connect are shown anyway). Not the
     /// other members, other people's keys, the provider, the domains or who asked to join: those are its admins'.
@@ -1622,6 +1633,8 @@ struct SnapOrg {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     signin_declined: BTreeMap<String, i64>,
     created_at: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    cleared_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_by: Option<String>,
     #[serde(default, skip_serializing_if = "crate::limits::OrgLimits::is_empty")]
@@ -1642,6 +1655,10 @@ struct SnapOrg {
     attrs: BTreeMap<String, MemberAttrs>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     forgotten: BTreeSet<String>,
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
 }
 
 /// A service key as a snapshot keeps it: with its hash, never when it was last used (not the log's).
@@ -2060,6 +2077,7 @@ impl Directory {
                 continue;
             };
             match (e.op.as_str(), team, user) {
+                ("org.cleared", _, _) => org.cleared_at = e.at,
                 ("team.create", Some(t), _) => {
                     org.teams.entry(t.into()).or_default();
                 }
@@ -2332,6 +2350,7 @@ impl Directory {
                     signin_approved: o.signin_approved.clone(),
                     signin_declined: o.signin_declined.clone(),
                     created_at: o.created_at,
+                    cleared_at: o.cleared_at,
                     created_by: o.created_by.clone(),
                     limits: o.own_limits.clone(),
                     workspace: o.workspace.clone(),
@@ -2416,6 +2435,7 @@ impl Directory {
                     signin_approved: o.signin_approved,
                     signin_declined: o.signin_declined,
                     created_at: o.created_at,
+                    cleared_at: o.cleared_at,
                     created_by: o.created_by,
                     limits: Default::default(),
                     workspace: o.workspace,

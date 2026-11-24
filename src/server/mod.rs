@@ -10887,6 +10887,40 @@ async fn directory_change(
                    "rewrite": req["rewrite"], "force": force}),
         );
     }
+    if req["op"] == "clear_org" {
+        // The operator empties an org's memory and keeps the org (`crate::offboard::clear_org`).
+        let actor = Actor {
+            user: who.user().to_string(),
+            superuser,
+            via: via.clone(),
+            owner: false,
+            file_keys: Default::default(),
+        };
+        let org = req["org"]
+            .as_str()
+            .ok_or_else(|| Invalid("which org?".into()))?;
+        // Sessions held here are written first, so none is left to write into the empty memory after (one written
+        // later anyway is older than the clear, and dropped: `sessions::still_theirs`).
+        if superuser {
+            crate::sessions::flush().await.context(
+                "sessions held here couldn't be written before the clear: nothing cleared",
+            )?;
+        }
+        let done = crate::offboard::clear_org(&store, &actor, org, req["confirm"].as_str()).await;
+        // Nothing of what was there is served from this server's caches, nor kept in the training log: also after
+        // a clear that stopped partway (run again, it finishes).
+        // Not after a refusal, which changed nothing.
+        let refused = done.as_ref().err().is_some_and(|e| {
+            e.downcast_ref::<crate::people::directory::Invalid>()
+                .is_some()
+                || e.downcast_ref::<crate::people::directory::Refused>()
+                    .is_some()
+        });
+        if superuser && !refused {
+            after_org_delete(state, org).await;
+        }
+        return done;
+    }
     if req["op"] == "forget_user"
         || req["op"] == "export_org"
         || req["op"] == "purge_retracted"
