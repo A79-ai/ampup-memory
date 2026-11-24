@@ -4397,6 +4397,10 @@ pub struct Pass {
     pub rewrite: BTreeSet<String>,
     /// Every note whose runs changed is updated, served lately or not (`AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS`).
     pub force: bool,
+    /// Notes, by key, an earlier pass of the same learn wrote ([`crate::advice_loop::learn_all`]): updated once their
+    /// runs changed, however few did, served lately or not, and never put on trial against themselves, as nobody was
+    /// served them yet.
+    pub written_now: BTreeSet<String>,
 }
 
 /// [`learn`] of the team's advice as `pass` asks.
@@ -4673,6 +4677,8 @@ async fn learn_space(
         let h = note_hash(rs, &[NOTE_FORMAT, &procedures]);
         // A note an admin asked to be written again whole (`learn_advice {rewrite: [...]}`) is, whatever changed.
         let rewriting = pass.rewrite.contains(&k);
+        // A note this learn wrote in an earlier pass takes the runs recorded since in full ([`Pass::written_now`]).
+        let just_written = pass.written_now.contains(&k);
         // A note whose rewrite is on trial: once each version has enough rewarded runs since the trial began, the
         // rewrite replaces the note if its runs went better, and is dropped if not; until then the note isn't written
         // again (unless an admin asks for it whole, which ends the trial).
@@ -4791,6 +4797,7 @@ async fn learn_space(
         if let Some(was) = map.written.get(&k)
             && !due(was)
             && !rewriting
+            && !just_written
         {
             done.waiting += 1;
             continue;
@@ -4798,7 +4805,8 @@ async fn learn_space(
         // A note nobody was served or routed to lately isn't updated: an edit costs a strong model's read of its
         // runs (most of what learning spends), and what it would change reaches no one. Its new runs stay new to it,
         // so the update it gets once it is used again takes them in. `force` updates every note.
-        if map.notes.contains_key(&k) && !rewriting && !pass.force && idle_days > 0 {
+        if map.notes.contains_key(&k) && !rewriting && !just_written && !pass.force && idle_days > 0
+        {
             if used.is_none() {
                 let since = crate::now_micros() - idle_days * 86_400_000_000;
                 let mut u = used_since(store, scope, since).await?;
@@ -5035,7 +5043,10 @@ async fn learn_space(
             // A rewrite of a note there is goes on trial against it ([`trials`]): kept as a candidate, served to
             // part of the sessions, while the note stays as it was.
             Ok(Some((text, _, _)))
-                if trials() && map.notes.contains_key(&k) && !pass.rewrite.contains(&k) =>
+                if trials()
+                    && map.notes.contains_key(&k)
+                    && !pass.rewrite.contains(&k)
+                    && !pass.written_now.contains(&k) =>
             {
                 let text = stamp_ids(&text, &k);
                 let (text, _) = curb(&text, &format!("{}{k}", space.tag()), &tally, today, true);

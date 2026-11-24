@@ -132,7 +132,12 @@ Rules that matter:
   (600) once `AMPUP_MEMORY_ADVICE_MIN_NEW` (10) new rewarded runs are in. `serve --local` learns in its own scope
   without the setting. `AMPUP_MEMORY_ADVICE_LEARN=off` stops the timer; `AMPUP_MEMORY_ADVICE=off` stops learning.
 - **By hand.** `ampup-memory advice <scope> [--acl …] [--min-wrong N] [--local DIR]`, or `/admin {"op":
-  "learn_advice", "org", "team"?}` on a server.
+  "learn_advice", "org", "team"?}` on a server. The admin op learns from every rewarded run not sorted yet, read as
+  the log is now (the server that learns may not be the one the runs were recorded on), and learns again, up to 5
+  passes, once runs recorded while it learned reach `AMPUP_MEMORY_ADVICE_MIN_NEW` (fewer wait for the timer).
+- **Where it stands.** `/admin {"op": "advice_status", "org", "team"?}` (the org's admins): rewarded runs, how many
+  are sorted and how many wait, situations and notes, the learn queued or under way (since when, which pass), what
+  the last one did and skipped (too few runs, too few people, waiting for more runs, idle), and the last error.
 - **Audience.** Learning reads every rewarded run in the scope, so only an org's admins start it or turn it on,
   and the notes are written for the audience they name (`--acl`, default `*`).
 

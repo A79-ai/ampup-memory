@@ -1071,6 +1071,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         ),
         (&bob, json!({"op": "advice_trail", "org": "acme"})),
         (&gary, json!({"op": "advice_trail", "org": "acme"})),
+        // Where the team's learning stands: the org's admins only, never a key.
+        (&bob, json!({"op": "advice_status", "org": "acme"})),
+        (&gary, json!({"op": "advice_status", "org": "acme"})),
+        (
+            &ALICE_FILE_KEY.to_string(),
+            json!({"op": "advice_status", "org": "acme"}),
+        ),
         // Ratifying a note serves it to everyone: the org's admins only, never a key.
         (
             &bob,
@@ -1092,6 +1099,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         (
             &alice,
             json!({"op": "advice_trail", "org": "acme", "team": "a1"}),
+        ),
+        (
+            &alice,
+            json!({"op": "advice_status", "org": "acme", "team": "a1"}),
         ),
         // A branch's diff and its merge into main: the org's admins, a team's only for its readers.
         (
@@ -1122,6 +1133,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             "{body}"
         );
     }
+    // The org's admin reads it: counts and note keys, no one's runs.
+    let (status, body) = admin_as(s, &alice, json!({"op": "advice_status", "org": "acme"})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body.contains("xqcarolasked") && !body.contains("xqmixedfact"),
+        "{body}"
+    );
     // The setting is the org's: a team's is refused, never taken and ignored.
     let (status, body) = admin_as(
         s,

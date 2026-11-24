@@ -9610,6 +9610,7 @@ const LOCAL_ADMIN_OPS: [&str; 41] = [
     "hold_advice",
     "ratify_advice",
     "learn_advice",
+    "advice_status",
     "set_entity_owner",
     "remove_entity_owner",
     "entity_owners",
@@ -10639,6 +10640,31 @@ async fn directory_change(
         v["scope"] = json!(scope.to_string());
         return Ok(v);
     }
+    if req["op"] == "advice_status" {
+        // Where the team's advice learning stands: counts of runs and notes, the learn under way and the last one,
+        // no one's runs. The org's admins (and the operator), as for `learn_advice`; a team's only for its readers.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not read org {org}'s advice status (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Invalid(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
+        };
+        let mut v = crate::advice_loop::status(&store, &scope).await?;
+        v["org"] = json!(org);
+        v["scope"] = json!(scope.to_string());
+        return Ok(v);
+    }
     if req["op"] == "branch_diff" || req["op"] == "merge_branch" {
         // A branch of the org's memory (or a team's) against main: what each changed since the branch was made and
         // the keys both changed differently, and merging it into main once none are left. Its admins (and the
@@ -10976,7 +11002,8 @@ async fn directory_change(
             );
             return Ok(
                 json!({"org": org, "team": req["team"], "learning": "queued", "queued": id,
-                             "applies": QUEUED_FOR_WRITER}),
+                             "applies": LEARN_QUEUED_FOR_WRITER,
+                             "status": {"op": "advice_status", "org": org, "team": req["team"]}}),
             );
         }
         // One learn at a time in a scope: the server's own timer (`crate::advice_loop`) may be learning there.
@@ -10995,8 +11022,9 @@ async fn directory_change(
                 resort,
                 rewrite,
                 force,
+                ..Default::default()
             };
-            let learn = crate::advice::learn_with(&store, &s, &cx, &acl, min_wrong, &pass);
+            let learn = crate::advice_loop::learn_all(&store, &s, &cx, &acl, min_wrong, pass, None);
             let done = crate::log_org::with(s.org_name(), learn).await;
             match done {
                 Ok(done) => eprintln!("advice {s:?}: {}", json!(done)),
@@ -11005,7 +11033,8 @@ async fn directory_change(
         });
         return Ok(
             json!({"org": org, "team": req["team"], "learning": true, "resort": resort,
-                   "rewrite": req["rewrite"], "force": force}),
+                   "rewrite": req["rewrite"], "force": force,
+                   "status": {"op": "advice_status", "org": org, "team": req["team"]}}),
         );
     }
     if req["op"] == "clear_org" {
@@ -15098,6 +15127,11 @@ async fn open_session(
 const QUEUED_FOR_WRITER: &str = "queued for the server doing the background writing, which applies it within a minute \
 (see the server's log, or the advice trail)";
 
+/// What an admin is told of a learn queued for the writer: where to follow it.
+const LEARN_QUEUED_FOR_WRITER: &str = "queued for the server doing the background writing, which starts it within a \
+minute and learns from every rewarded run not sorted yet; follow it with {\"op\": \"advice_status\"} (runs sorted \
+and waiting, the learn under way, what the last one did and skipped)";
+
 /// Applies the advice requests queued in `scope` for this server, the writer ([`crate::advice_requests`]), under the
 /// scope's learn claim its caller holds; whether every one was dealt with (applied, or failed and said so). Ones it
 /// stopped writing during are left for the next holder of the lease.
@@ -15140,10 +15174,19 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
                         resort: r.resort,
                         rewrite: r.rewrite.clone(),
                         force: r.force,
+                        ..Default::default()
                     };
-                    crate::advice::learn_with(store, scope, &cx, &r.acl, r.min_wrong, &pass)
-                        .await
-                        .map(|l| format!("learned: {}", json!(l)))
+                    crate::advice_loop::learn_all(
+                        store,
+                        scope,
+                        &cx,
+                        &r.acl,
+                        r.min_wrong,
+                        pass,
+                        Some(&id),
+                    )
+                    .await
+                    .map(|l| format!("learned: {}", json!(l)))
                 }
                 Ok(None) => Err(anyhow::anyhow!(
                     "this server has no model to learn advice with"
