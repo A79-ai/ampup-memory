@@ -1,18 +1,19 @@
 import "./home.css";
 import { useEffect, useMemo, useState } from "react";
-import { browse, call } from "./api";
+import { ApiError, browse, call } from "./api";
 import { ago, when } from "./format";
 import { appliedSaid, DreamSaid, dreamState } from "./review";
 import { needsMe, review, type DreamList } from "./review-api";
 import type { Branch, Child, Focus, Listing, Selection } from "./types";
-import { EmptyState, Icon } from "./ui";
-import { transport, type Resolved } from "../transport";
+import { EmptyState, ErrorState, Icon } from "./ui";
+import { errorText, transport, type Resolved } from "../transport";
 
 // Studio's Home (`#/home`): the memory being read (the org's, or the team picked) as its builders see it. What
 // changed this week, what was answered from it, and what waits on the reader, each number a link into the
 // section that holds it. Every number is one another section's read would give; one with no cheap read is left out,
 // and one the reader may not make (an admin's, a review's) is too. They come in one read (`home`), counts and short
-// lists only; from a server before it, a read each.
+// lists only; from a server before it, a read each. A server that fails the one read is not asked for each part
+// instead: Home shows its last answer, marked as not refreshed, or says it failed, with a way to try again.
 
 const WEEK_DAYS = 7;
 const WEEK_US = WEEK_DAYS * 86_400_000_000;
@@ -85,6 +86,18 @@ export interface HomeSummary {
 /** How many times Home asks again for the parts still worked out (an ask that failed included), before it leaves
  * them out. */
 const ASK_AGAIN = 5;
+/** How long Home waits before asking again after an ask failed, doubled with each failure in a row. */
+const AFTER_FAILED_MS = 1000;
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Whether the server doesn't know the one read (`home`): a server from before it, which refuses an op it doesn't
+ * know with a 400 "unknown op". Only that is answered with a read each; a server that fails it otherwise (5xx, a
+ * timeout, a dropped connection) is struggling, and a read each would only add to its load.
+ */
+const unknownOp = (e: unknown) =>
+  e instanceof ApiError && e.status === 400 && /unknown op/i.test(e.message);
 
 /** The fields a pending part stands for: `week` brings the sources and the advice served too. */
 const fieldsOf = (part: string) =>
@@ -236,13 +249,18 @@ export function Home({
   const key = JSON.stringify([sel.org, sel.team, sel.branch]);
 
   // Every number in one read, shown as it answers: the parts not worked out in time are asked for again. null: a
-  // server with no such read (or the read failed), and Home makes a read each, as before it.
+  // server with no such read (it refused the op as unknown), and Home makes a read each, as before it.
   const [said, setSaid] = useState<{ key: string; h: HomeSummary | null } | null>(null);
+  // The one read failed (other than as unknown): why, shown over the kept answer or on its own, with "Try again".
+  const [failed, setFailed] = useState<{ key: string; why: string } | null>(null);
+  // Bumped by "Try again": the one read is made again.
+  const [tries, setTries] = useState(0);
   // The answer the host kept from the last open, shown at once while the read is out (and, part by part, while the
   // server works out the rest), with a quiet "updating" beside the title. The fresh answer replaces it.
   const kept = useMemo(() => keptHome(sel), [key]);
   useEffect(() => {
     let live = true;
+    setFailed(null);
     void (async () => {
       // The proposals wait for their branches' states to be built, which a first ask doesn't wait for: asked for
       // beside it, so that the wait starts with the page rather than once the first ask has answered.
@@ -250,8 +268,10 @@ export function Home({
       let h: HomeSummary;
       try {
         h = await browse<HomeSummary>({ op: "home" }, sel);
-      } catch {
-        if (live) setSaid({ key, h: null });
+      } catch (e) {
+        if (!live) return;
+        if (unknownOp(e)) setSaid({ key, h: null });
+        else setFailed({ key, why: errorText(e) });
         return;
       }
       if (live && h.pending?.includes("proposals")) {
@@ -261,7 +281,7 @@ export function Home({
           h = { ...h, proposals: p.proposals, pending: h.pending.filter((x) => x !== "proposals") };
         }
       }
-      for (let again = 0; live; again++) {
+      for (let again = 0, fails = 0; live; again++) {
         if (!h.pending?.length || again === ASK_AGAIN) {
           setSaid({ key, h: settled(h) });
           if (keepable(h)) {
@@ -276,26 +296,33 @@ export function Home({
         setSaid({ key, h });
         try {
           h = { ...h, ...(await browse<HomeSummary>({ op: "home", parts: h.pending }, sel)) };
+          fails = 0;
         } catch {
-          // Asked again on the next turn: what it waited for goes on being worked out, and is kept for it.
+          // Asked again on the next turn, after a wait that grows with each failure in a row (none after the last
+          // ask): what it waited for goes on being worked out, and is kept for it.
+          if (again + 1 < ASK_AGAIN) await wait(AFTER_FAILED_MS * 2 ** fails++);
         }
       }
     })();
     return () => {
       live = false;
     };
-  }, [key]);
+  }, [key, tries]);
   // undefined until it answers; null: a read each.
   const fresh = said?.key === key ? said.h : undefined;
-  // Until the fresh answer is whole, the kept one fills in for what it hasn't answered yet. A fresh read that
-  // failed (null) drops it: Home then reads each part, as with a server before the one read. Made once per answer:
-  // a new object each render would tell the page around Home (`onSummary`) again on every render, which renders
-  // Home again.
+  // Until the fresh answer is whole, the kept one fills in for what it hasn't answered yet. A server without the
+  // one read (null) drops it: Home then reads each part. One that failed it leaves the kept answer as it is. Made
+  // once per answer: a new object each render would tell the page around Home (`onSummary`) again on every render,
+  // which renders Home again.
   const one = useMemo(
     () => (fresh === undefined ? kept : fresh && kept ? overKept(fresh, kept) : fresh),
     [fresh, kept],
   );
-  const updating = !!kept && (fresh === undefined || !!fresh?.pending?.length);
+  // Why the one read failed, for this selection: nothing fresh comes, and Home shows the kept answer as it was
+  // (not as "updating"), or, with none kept, says so.
+  const why = failed?.key === key ? failed.why : null;
+  const retry = () => setTries((n) => n + 1);
+  const updating = !why && !!kept && (fresh === undefined || !!fresh?.pending?.length);
   const each = one === null;
   useEffect(() => {
     if (one !== undefined) onSummary?.(one);
@@ -500,10 +527,22 @@ export function Home({
                 · updating
               </span>
             )}
+            {why && kept && (
+              <span className="hm-updating" role="status" title={why}>
+                · from your last visit, couldn't refresh.{" "}
+                <button type="button" className="link" onClick={retry}>
+                  Try again
+                </button>
+              </span>
+            )}
           </p>
         </div>
         {!empty && actions}
       </header>
+
+      {why && !kept && (
+        <ErrorState title="Couldn't read this memory's numbers" message={why} onRetry={retry} />
+      )}
 
       {/* Only what waits on the reader, one full-width banner each; nothing at all when nothing does. */}
       {banners.length > 0 && (
@@ -515,7 +554,7 @@ export function Home({
       )}
       {dream && <DreamSummary list={dream} href={href} />}
 
-      {empty ? (
+      {why && !kept ? null : empty ? (
         <NewMemory addToMemory={addToMemory} connect={connect} />
       ) : (
         <>
