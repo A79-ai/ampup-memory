@@ -551,7 +551,7 @@ export function People({
 
   if (off) {
     return (
-      <Sheet title="People">
+      <Sheet title="Traces">
         <div className="st-empty">
           <h2>Activity is off for {sel.org}</h2>
           <p className="st-quiet">
@@ -648,7 +648,7 @@ export function People({
 
   return (
     <Sheet
-      title={user ? user : "People"}
+      title={user ? user : "Traces"}
       facts={
         data && !user
           ? [

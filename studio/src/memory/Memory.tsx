@@ -290,7 +290,8 @@ function sectionOf(f: Focus | null, start: Section): Section {
       return "explorer";
   }
 }
-type Item = { id: Section; label: string; icon: string; to: Focus; reads: boolean };
+/** `hide`: a page that still answers at its link but isn't listed (the Graph is a tab of the Explorer). */
+type Item = { id: Section; label: string; icon: string; to: Focus; reads: boolean; hide?: boolean };
 // The sidebar follows a builder's journey: feed the memory and see what it learned (Memory), fix it (Review),
 // see it used (Answers), know it pays off (Impact), and shape what it learns (Build). Home sums them up.
 const SECTIONS: { group: string; items: Item[] }[] = [
@@ -308,7 +309,8 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         to: { kind: "folder", path: [] },
         reads: true,
       },
-      { id: "graph", label: "Graph", icon: "entity", to: { kind: "graph" }, reads: true },
+      // The Graph is the Explorer's second tab: lit as the Explorer.
+      { id: "graph", label: "Graph", icon: "entity", to: { kind: "graph" }, reads: true, hide: true },
       // Facts (a search) and Look up (a question through the agent tools): one page, two modes.
       {
         id: "search",
@@ -318,6 +320,15 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         reads: true,
       },
       { id: "ask", label: "Ask", icon: "chat", to: { kind: "agent" }, reads: true },
+      // What the memory answered: the reader's own sessions, and (the org's admins) the team's, a tab of the same
+      // section with each conversation's trace.
+      {
+        id: "sessions",
+        label: "Traces",
+        icon: "notes",
+        to: { kind: "folder", path: ["sessions"] },
+        reads: true,
+      },
     ],
   },
   // Who decides what reaches main: the proposals and conflicts waiting, and who owns what.
@@ -326,19 +337,6 @@ const SECTIONS: { group: string; items: Item[] }[] = [
     items: [
       { id: "review", label: "Review", icon: "check", to: { kind: "review" }, reads: true },
       { id: "owners", label: "Owners", icon: "lock", to: { kind: "owners" }, reads: true },
-    ],
-  },
-  // What the memory answered: the reader's sessions, and (for the org's admins) each conversation's trace.
-  {
-    group: "Answers",
-    items: [
-      {
-        id: "sessions",
-        label: "Sessions",
-        icon: "notes",
-        to: { kind: "folder", path: ["sessions"] },
-        reads: true,
-      },
     ],
   },
   // Whether it pays off: the advice served and how it went, what it learned, what it couldn't answer, who uses it.
@@ -356,7 +354,8 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         to: { kind: "handover" },
         reads: false,
       },
-      { id: "people", label: "People", icon: "user", to: { kind: "people" }, reads: true },
+      // The team's traces: the second tab of Traces, lit as it.
+      { id: "people", label: "Team traces", icon: "user", to: { kind: "people" }, reads: true, hide: true },
     ],
   },
   // What shapes what it learns: the types, the goals, the compiled skills, the branches, the tools agents call.
@@ -379,7 +378,8 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         to: { kind: "branches" },
         reads: true,
       },
-      { id: "tools", label: "Tools", icon: "tools", to: { kind: "tools" }, reads: true },
+      // The memory's tools, called one at a time: not listed, as the Playground runs them for a question.
+      { id: "tools", label: "Tools", icon: "tools", to: { kind: "tools" }, reads: true, hide: true },
     ],
   },
 ];
@@ -502,6 +502,11 @@ export function MemoryStudio({
   const section = visible.some((g) => g.items.some((i) => i.id === wanted))
     ? wanted
     : (visible[0]?.items[0]?.id ?? "schema");
+  // The sections the sidebar lists (and the host is told of); `lit`: the one shown as open.
+  const listed = visible
+    .map((g) => ({ ...g, items: g.items.filter((i) => !i.hide) }))
+    .filter((g) => g.items.length);
+  const lit = section === "graph" ? "explorer" : section === "people" ? "sessions" : section;
   const sel = useMemo<Selection>(() => {
     const q = new URLSearchParams(search);
     return { org, team: q.get("team") ?? undefined, branch: q.get("branch") ?? undefined };
@@ -695,20 +700,20 @@ export function MemoryStudio({
   // For a host that draws the sections: tell it what they are whenever that changes.
   const typeCount = schema?.types?.size ?? (onHome && said ? said.schema?.types : undefined);
   const navigationKey = JSON.stringify([
-    visible.map((g) => [g.group, g.items.map((i) => i.id)]),
-    section,
+    listed.map((g) => [g.group, g.items.map((i) => i.id)]),
+    lit,
     typeCount,
   ]);
   useEffect(() => {
     if (!onNavigation) return;
     onNavigation({
-      groups: visible.map((g) => ({
+      groups: listed.map((g) => ({
         group: g.group,
         items: g.items.map((i) => ({
           id: i.id,
           label: i.label,
           hash: toHash(i.to),
-          current: section === i.id,
+          current: lit === i.id,
           count: i.id === "schema" && typeCount ? typeCount : undefined,
         })),
       })),
@@ -725,14 +730,14 @@ export function MemoryStudio({
   ) : (
     <aside className="memory studio-nav" aria-label="Memory sections">
       {pickers}
-      {visible.map((g) => (
+      {listed.map((g) => (
         <div key={g.group} className="studio-group">
           {g.group && <div className="side-section">{g.group}</div>}
           {g.items.map((i) => (
             <button
               key={i.id}
-              className={`studio-item ${section === i.id ? "on" : ""}`}
-              aria-current={section === i.id ? "page" : undefined}
+              className={`studio-item ${lit === i.id ? "on" : ""}`}
+              aria-current={lit === i.id ? "page" : undefined}
               onClick={() => go(i.to)}
             >
               <Icon name={i.icon} size={16} />
@@ -773,6 +778,8 @@ export function MemoryStudio({
               onFocus={go}
             />
           ) : (
+            <>
+            <ExplorerTabs on="graph" go={go} />
             <GraphSection
               key={memoryKey}
               sel={sel}
@@ -780,6 +787,7 @@ export function MemoryStudio({
               focus={focus?.kind === "graph" ? focus.entity : undefined}
               onFocus={go}
             />
+            </>
           )}
         </section>
       </div>
@@ -815,6 +823,8 @@ export function MemoryStudio({
               onOpen={(id) => go({ kind: "conversation", id })}
             />
           ) : section === "people" ? (
+            <>
+            <TracesTabs on="team" go={go} team />
             <People
               sel={sel}
               user={focus?.kind === "people" ? focus.user : undefined}
@@ -822,6 +832,7 @@ export function MemoryStudio({
               onEpisode={(id) => go({ kind: "episode", id })}
               onTrace={(id) => go({ kind: "conversation", id })}
             />
+            </>
           ) : section === "learned" ? (
             <Learned
               key={memoryKey}
@@ -937,16 +948,8 @@ export function MemoryStudio({
     body = (
       <div className={`app ${hostNav ? "hosted" : ""} ${drawer ? "drawer-open" : ""}`}>
         <header className="bar">
-          <button
-            className="icon-btn menu-btn"
-            aria-label={drawer ? "Close the tree" : "Open the tree"}
-            onClick={() => setDrawer((d) => !d)}
-          >
-            <Icon name={drawer ? "close" : "menu"} />
-            {hostNav && <span className="menu-label">Folders</span>}
-          </button>
           <div className="bar-title">
-            <Icon name="explorer" size={16} /> Context tree
+            <ExplorerTabs on="tree" go={go} />
           </div>
           <button
             className="search-box search-open"
@@ -959,6 +962,16 @@ export function MemoryStudio({
             <Icon name="search" size={15} />
             <span>Search facts</span>
             <span className="kbd">⌘K</span>
+          </button>
+          {/* The folders' drawer, after the tabs: a quiet toggle at the bar's end. */}
+          <button
+            className="icon-btn menu-btn"
+            aria-label={drawer ? "Hide the folders" : "Show the folders"}
+            aria-expanded={drawer}
+            onClick={() => setDrawer((d) => !d)}
+          >
+            <Icon name={drawer ? "close" : "menu"} size={16} />
+            {hostNav && <span className="menu-label">{drawer ? "Hide folders" : "Folders"}</span>}
           </button>
         </header>
         {banners}
@@ -1143,29 +1156,7 @@ export function MemoryStudio({
             ) : (
               // Skills and Sessions: the Explorer's own folder, on a page of its own.
               <>
-                {section === "sessions" && (
-                  <div className="banner banner-note">
-                    <Icon name="notes" size={14} />
-                    <span>
-                      Your sessions, as the memory kept them.
-                      {admin ? (
-                        <>
-                          {" "}
-                          Everyone&rsquo;s, with each conversation&rsquo;s trace:{" "}
-                          <button className="link" onClick={() => go({ kind: "people" })}>
-                            People
-                          </button>
-                          .
-                        </>
-                      ) : null}{" "}
-                      The advice served in them:{" "}
-                      <button className="link" onClick={() => go({ kind: "advice" })}>
-                        Advice
-                      </button>
-                      .
-                    </span>
-                  </div>
-                )}
+                {section === "sessions" && <TracesTabs on="yours" go={go} team={admin} />}
                 {crumbs}
                 <Inspector
                   focus={
@@ -1238,5 +1229,61 @@ function useMedia(query: string): boolean {
       return () => m.removeEventListener("change", on);
     },
     () => typeof matchMedia !== "function" || matchMedia(query).matches,
+  );
+}
+
+/** The Explorer's two views: the context tree and the graph of the same memory. */
+function ExplorerTabs({ on, go }: { on: "tree" | "graph"; go: (f: Focus) => void }) {
+  const tab = (id: "tree" | "graph", label: string, icon: string, to: Focus) => (
+    <button
+      role="tab"
+      aria-selected={on === id}
+      className={`explorer-tab ${on === id ? "on" : ""}`}
+      onClick={() => on !== id && go(to)}
+    >
+      <Icon name={icon} size={14} /> {label}
+    </button>
+  );
+  return (
+    <div className="explorer-tabs" role="tablist" aria-label="Explorer">
+      {tab("tree", "Context tree", "explorer", { kind: "folder", path: [] })}
+      {tab("graph", "Graph", "entity", { kind: "graph" })}
+    </div>
+  );
+}
+
+/** Traces' two views: the reader's own sessions, and (the org's admins) the team's, person by person. */
+function TracesTabs({
+  on,
+  go,
+  team,
+}: {
+  on: "yours" | "team";
+  go: (f: Focus) => void;
+  team: boolean;
+}) {
+  if (!team) return null;
+  return (
+    // In Studio's styles wherever it is drawn: the Team tab's page is drawn outside them.
+    <div className="memory traces-bar">
+      <div className="explorer-tabs" role="tablist" aria-label="Traces">
+      <button
+        role="tab"
+        aria-selected={on === "yours"}
+        className={`explorer-tab ${on === "yours" ? "on" : ""}`}
+        onClick={() => on !== "yours" && go({ kind: "folder", path: ["sessions"] })}
+      >
+        <Icon name="notes" size={14} /> Yours
+      </button>
+      <button
+        role="tab"
+        aria-selected={on === "team"}
+        className={`explorer-tab ${on === "team" ? "on" : ""}`}
+        onClick={() => on !== "team" && go({ kind: "people" })}
+      >
+        <Icon name="user" size={14} /> Team
+      </button>
+      </div>
+    </div>
   );
 }

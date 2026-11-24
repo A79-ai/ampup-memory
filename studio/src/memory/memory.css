@@ -1469,6 +1469,36 @@
   .app-page {
     grid-template-rows: auto minmax(0, 1fr);
   }
+  /* The Explorer's tabs (Context tree, Graph), in its bar and above the graph. */
+  .explorer-tabs {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--r);
+    background: var(--sunken);
+  }
+  .explorer-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s1);
+    padding: 4px var(--s3);
+    border: 0;
+    border-radius: calc(var(--r) - 2px);
+    background: none;
+    color: var(--muted);
+    font: inherit;
+    font-size: var(--t-sm);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .explorer-tab:hover {
+    color: var(--ink);
+  }
+  .explorer-tab.on {
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: var(--shadow-sm);
+  }
   .bar-title {
     display: flex;
     align-items: center;
@@ -2421,10 +2451,35 @@
   }
   .menu-label {
     font-size: var(--t-sm);
-    font-weight: 600;
+    font-weight: 500;
+  }
+  .menu-btn {
+    color: var(--muted);
+    border-color: transparent;
+    background: none;
+  }
+  .menu-btn:hover {
+    color: var(--ink);
+    background: var(--sunken);
   }
   .search-open[hidden] {
     display: none;
+  }
+  /* The bar: the tabs, and the folders' toggle on its own line under them; no rule beneath. */
+  .bar {
+    flex-wrap: wrap;
+    height: auto;
+    row-gap: var(--s2);
+    padding-top: var(--s1);
+    padding-bottom: var(--s2);
+    border-bottom: 0;
+  }
+  .bar-title {
+    flex: 0 0 100%;
+  }
+  .menu-btn {
+    margin-left: -10px;
+    height: 30px;
   }
   /* Below 900px the tree is already a drawer over the page (above); wider, a column beside it. */
   @media (min-width: 901px) {
@@ -2548,4 +2603,17 @@
   .learned-summary > .banner {
     margin-bottom: var(--s4);
   }
+}
+
+/* Above the graph: the Explorer's tabs, on a line of their own. */
+.memory.rv-shell > .explorer-tabs {
+  display: flex;
+  width: max-content;
+  margin-bottom: var(--s4);
+}
+
+/* Traces' tabs (Yours, Team), on a line of their own above the page. */
+.memory.traces-bar {
+  background: none;
+  margin-bottom: var(--s4);
 }
