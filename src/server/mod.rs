@@ -9590,7 +9590,7 @@ const DIRECTORY_KEY_OPS: [&str; 7] = [
 /// the org's memory (its people's activity, advice, branches, owners and reviews, schema, offboarding). Not the
 /// directory's changes (it holds no local org), the operator's, or dreams (Kubernetes jobs): those are refused
 /// as not available locally.
-const LOCAL_ADMIN_OPS: [&str; 41] = [
+const LOCAL_ADMIN_OPS: &[&str] = &[
     "show",
     "get_schema",
     "set_schema",
