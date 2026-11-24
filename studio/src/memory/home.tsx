@@ -1,7 +1,7 @@
 import "./home.css";
 import { useEffect, useMemo, useState } from "react";
 import { browse, call } from "./api";
-import { when } from "./format";
+import { ago, when } from "./format";
 import { appliedSaid, DreamSaid, dreamState } from "./review";
 import { needsMe, review, type DreamList } from "./review-api";
 import type { Branch, Child, Focus, Listing, Selection } from "./types";
@@ -316,16 +316,6 @@ export function Home({
     ),
   );
   const facts = factsGot.data;
-  const lessonsGot = useGot(key, each && can.lessons, () =>
-    call<{ count: number }>(sel, "lessons", { since, count: true }),
-  );
-  const lessons = !can.lessons
-    ? undefined
-    : one
-      ? one.lessons == null
-        ? undefined
-        : { count: one.lessons }
-      : lessonsGot.data;
   const adviceGot = useGot(key, each, () =>
     browse<AdviceUsage>({ op: "advice_usage", days: WEEK_DAYS }, sel),
   );
@@ -412,7 +402,6 @@ export function Home({
 
   const waits = one && can.review ? (one.proposals ?? null) : null;
   const mine = waits ? waits.mine : proposals ? needsMe(proposals, me).length : undefined;
-  const pending = waits ? waits.pending : proposals?.filter((p) => p.status === "pending_review").length;
   const recent = ((one ? one.sources : sources?.children) ?? [])
     .map((c) => ({ c, at: c.latest ?? c.occurred_at ?? 0 }))
     .sort((a, b) => b.at - a.at);
@@ -431,14 +420,90 @@ export function Home({
     </div>
   );
 
+  const needs: (NeedRow | false | undefined)[] = [
+    mine !== undefined && {
+      key: "proposals",
+      href: href({ kind: "review" }, { tab: "proposals", filter: "mine" }),
+      n: mine,
+      one: "proposal needs your review",
+      many: "proposals need your review",
+    },
+    dream !== undefined && {
+      key: "dream",
+      href: href({ kind: "review" }, { tab: "needs" }),
+      n: dream.counts.waiting,
+      one: "dream decision waits for you",
+      many: "dream decisions wait for you",
+    },
+    conflicts !== undefined && {
+      key: "conflicts",
+      href: href({ kind: "review" }, { tab: "conflicts", mine: "1" }),
+      n: conflicts.total,
+      one: "conflict on what you own",
+      many: "conflicts on what you own",
+    },
+    admin &&
+      !!served && {
+        key: "advice",
+        href: href({ kind: "advice" }),
+        n: served.waiting,
+        one: "team note served this week waits for ratifying",
+        many: "team notes served this week wait for ratifying",
+      },
+  ];
+  const banners = needs.filter((r): r is NeedRow => !!r && r.n > 0);
+
+  // What the memory took in and gave out this week, by kind: each a row of the "This week" panel, with a bar against
+  // the largest. A kind the reader may not read (sessions, an admin's) or whose read failed is left out.
+  const weekRows = [
+    weekFacts && {
+      key: "facts",
+      label: "New facts",
+      n: weekFacts.count,
+      href: href({ kind: "folder", path: ["entities"] }),
+    },
+    weekFacts && {
+      key: "entities",
+      label: "Entities touched",
+      n: weekFacts.entities,
+      href: href({ kind: "folder", path: ["entities"] }),
+    },
+    one?.lessons != null && {
+      key: "advice",
+      label: "New advice",
+      n: one.lessons,
+      href: href({ kind: "learned" }),
+    },
+    served && {
+      key: "served",
+      label: "Advice served",
+      n: served.times,
+      href: href({ kind: "advice" }),
+    },
+    asked && {
+      key: "sessions",
+      label: "Sessions",
+      n: asked.sessions,
+      href: href({ kind: "people" }, { days: String(WEEK_DAYS) }),
+    },
+  ].filter((r): r is { key: string; label: string; n: number; href: string } => !!r);
+  const weekDone = done("week", factsGot);
+
+  // The memory's totals, one figure each: the four folders a reader fills first.
+  const totals = [
+    { name: "sources", label: "Episodes" },
+    { name: "entities", label: "Entities" },
+    { name: "notes", label: "Notes" },
+    { name: "advice", label: "Advice" },
+  ] as const;
+
   return (
     <div className="hm">
       <header className="hm-head">
         <div>
-          <div className="eyebrow">Home</div>
-          <h1 className="title">{scope}</h1>
+          <h1 className="hm-title">{scope}</h1>
           <p className="subtitle">
-            What changed this week, what it answered, and what needs you
+            What your memory holds, and its week
             {sel.branch && sel.branch !== "main" ? (
               <span className="mono">· branch {sel.branch}</span>
             ) : null}
@@ -456,229 +521,81 @@ export function Home({
         {!empty && actions}
       </header>
 
+      {/* Only what waits on the reader, one full-width banner each; nothing at all when nothing does. */}
+      {banners.length > 0 && (
+        <ul className="hm-banners" aria-label="Needs you">
+          {banners.map((r) => (
+            <Need key={r.key} row={r} />
+          ))}
+        </ul>
+      )}
       {dream && <DreamSummary list={dream} href={href} />}
 
       {empty ? (
         <NewMemory addToMemory={addToMemory} connect={connect} />
       ) : (
         <>
-          <NeedsYou
-            // Settled once every read behind a row has answered (or failed, or isn't the reader's to make).
-            settled={
-              done("proposals", proposalsGot) &&
-              done("conflicts", conflictsGot) &&
-              done("dream", dreamGot) &&
-              done("week", adviceGot)
-            }
-            needs={[
-              mine !== undefined && {
-                key: "proposals",
-                href: href({ kind: "review" }, { tab: "proposals", filter: "mine" }),
-                n: mine,
-                one: "proposal needs your review",
-                many: "proposals need your review",
-              },
-              dream !== undefined && {
-                key: "dream",
-                href: href({ kind: "review" }, { tab: "needs" }),
-                n: dream.counts.waiting,
-                one: "dream decision waits for you",
-                many: "dream decisions wait for you",
-              },
-              conflicts !== undefined && {
-                key: "conflicts",
-                href: href({ kind: "review" }, { tab: "conflicts", mine: "1" }),
-                n: conflicts.total,
-                one: "conflict on what you own",
-                many: "conflicts on what you own",
-              },
-              admin &&
-                served && {
-                  key: "advice",
-                  href: href({ kind: "advice" }),
-                  n: served.waiting,
-                  one: "team note served this week waits for ratifying",
-                  many: "team notes served this week wait for ratifying",
-                  where: "on Advice, not counted in Review",
-                },
-              !admin &&
-                pending !== undefined &&
-                mine === 0 && {
-                  key: "others",
-                  href: href({ kind: "review" }, { tab: "proposals", filter: "others" }),
-                  n: pending,
-                  one: "proposal waits on other owners",
-                  many: "proposals wait on other owners",
-                  quiet: true,
-                },
-            ]}
-          />
-
-          <section className="hm-sec" aria-labelledby="hm-learned">
-            <h2 className="h-section" id="hm-learned">
-              <Icon name="history" size={14} /> Learned this week
-            </h2>
-            <div className="hm-tiles">
-              {weekFacts && (
-                <Tile
-                  href={href({ kind: "folder", path: ["entities"] })}
-                  n={weekFacts.count}
-                  label="new facts"
-                  title="Facts whose time starts in the last 7 days"
+          <div className="hm-stats">
+            {totals.map(({ name, label }) =>
+              // Counting: no counts yet, or (episodes and entities, counted in the background) not this one yet. A
+              // folder the memory doesn't have counts 0.
+              counts && !((name === "sources" || name === "entities") && counts[name] == null) ? (
+                <Stat
+                  key={name}
+                  href={href({ kind: "folder", path: [name] })}
+                  label={label}
+                  n={count(name)}
+                  note="in memory"
                 />
-              )}
-              {weekFacts && (
-                <Tile
-                  href={href({ kind: "folder", path: ["entities"] })}
-                  n={weekFacts.entities}
-                  plus={weekFacts.sampled}
-                  label={
-                    weekFacts.entities === 1 ? "entity they are about" : "entities they are about"
-                  }
-                />
-              )}
-              {lessons && (
-                <Tile
-                  href={href({ kind: "learned" })}
-                  n={lessons.count}
-                  label="lessons from runs"
-                />
-              )}
-              {/* Each tile's place holds while its read is out, so the page doesn't jump as they land. */}
-              {!done("week", factsGot) && <TileSkeleton count={2} />}
-              {!done("lessons", lessonsGot) && <TileSkeleton />}
-            </div>
-            {weekFacts && weekFacts.bySource.length > 0 && (
-              <p className="hm-by">
-                {weekFacts.sampled ? `Of the newest ${FACT_SAMPLE}: ` : "From "}
-                {weekFacts.bySource.map(([p, n], i) => (
-                  <span key={p}>
-                    {i > 0 && ", "}
-                    <a className="link" href={href({ kind: "folder", path: ["sources", p] })}>
-                      {p}
-                    </a>{" "}
-                    <span className="hm-fig">{n.toLocaleString()}</span>
-                  </span>
-                ))}
-              </p>
+              ) : (
+                <StatSkeleton key={name} />
+              ),
             )}
-          </section>
+          </div>
 
-          <section className="hm-sec" aria-labelledby="hm-answered">
-            <h2 className="h-section" id="hm-answered">
-              <Icon name="chat" size={14} /> Answered this week
-            </h2>
-            <div className="hm-tiles">
-              {asked && (
-                <Tile
-                  href={href({ kind: "people" }, { days: String(WEEK_DAYS) })}
-                  n={asked.sessions}
-                  label="sessions and runs"
-                  note={`by ${asked.people} ${asked.people === 1 ? "person" : "people"}`}
-                />
-              )}
-              {asked?.served !== undefined && asked.of !== undefined && (
-                // Advice's details count the same (Serving's "Sessions served a note"), at 7 days.
-                <Tile
-                  href={href({ kind: "serving" }, { days: String(WEEK_DAYS) })}
-                  n={asked.served}
-                  label={asked.served === 1 ? "session served a note" : "sessions served a note"}
-                  note={`of ${asked.of.toLocaleString()} sessions`}
-                />
-              )}
-              {served && (
-                <Tile
-                  href={href({ kind: "advice" })}
-                  n={served.times}
-                  label="times advice was served"
-                  note={`${served.notes} ${served.notes === 1 ? "note" : "notes"}`}
-                />
-              )}
-              {counts && count("sessions") > 0 && (
-                // Not the activity count above: the reader's own records in `sessions/`, kept since the memory began.
-                <Tile
-                  href={href({ kind: "folder", path: ["sessions"] })}
-                  n={count("sessions")}
-                  label="of your session records kept"
-                  note="all time · one session can keep two"
-                  title="Your own records in the sessions/ folder, since the memory began: an ended session's record and a coding session's hook notes each count, so one coding session can count twice"
-                />
-              )}
-              {!done("activity", activityGot) && <TileSkeleton count={2} />}
-              {!done("week", adviceGot) && <TileSkeleton />}
-            </div>
-            {admin && (
-              <p className="hm-by">
-                What went unanswered:{" "}
-                <a className="link" href={href({ kind: "gaps" }, { days: String(WEEK_DAYS) })}>
-                  Not answered
-                </a>
-              </p>
-            )}
-          </section>
-
-          {
-            <section className="hm-sec" aria-labelledby="hm-held">
-              <h2 className="h-section" id="hm-held">
-                <Icon name="database" size={14} /> In memory
+          <div className="hm-panels">
+            <section className="hm-panel" aria-labelledby="hm-week">
+              <h2 className="hm-panel-h" id="hm-week">
+                This week
               </h2>
-              {/* The counts read every fact the reader may: the sources below don't wait for them. */}
-              {!done("counts", rootGot) && (
-                <div className="hm-tiles hm-tiles-sm">
-                  <TileSkeleton count={4} />
-                </div>
+              {weekRows.some((r) => r.n > 0) ? (
+                <Bars rows={weekRows} />
+              ) : (
+                <p className="hm-quiet-line">{weekDone ? "Nothing new this week" : ""}</p>
               )}
-              {counts && (
-                <div className="hm-tiles hm-tiles-sm">
-                  {(
-                    [
-                      ["sources", "episodes"],
-                      ["entities", "entities"],
-                      ["notes", "notes"],
-                      ["advice", "advice"],
-                      ["skills", "skills"],
-                    ] as const
-                  ).map(([name, label]) =>
-                    (name === "sources" || name === "entities") && counts[name] == null ? (
-                      <TileSkeleton key={name} />
-                    ) : name === "sources" || name === "entities" || count(name) > 0 ? (
-                      <Tile
-                        key={name}
-                        href={href({ kind: "folder", path: [name] })}
-                        n={count(name)}
-                        label={label}
-                      />
-                    ) : null,
-                  )}
-                </div>
-              )}
-              {recent.length > 0 && <p className="hm-by">Sources, by their newest episode:</p>}
-              {recent.length > 0 && (
+            </section>
+
+            <section className="hm-panel" aria-labelledby="hm-sources">
+              <h2 className="hm-panel-h" id="hm-sources">
+                Sources
+                <a className="hm-all" href={href({ kind: "folder", path: ["sources"] })}>
+                  View all <Icon name="chevron" size={12} />
+                </a>
+              </h2>
+              {recent.length > 0 ? (
                 <ul className="hm-sources" aria-label="Sources">
-                  {recent.slice(0, 8).map(({ c, at }) => (
+                  {recent.slice(0, 6).map(({ c, at }) => (
                     <SourceRow key={c.name} c={c} at={at} since={since} href={href} />
                   ))}
                 </ul>
+              ) : (
+                <p className="hm-quiet-line">No sources yet</p>
               )}
             </section>
-          }
+          </div>
         </>
       )}
     </div>
   );
 }
 
-/** Where a tile will be, while its read is out: its shape, shimmering. */
-function TileSkeleton({ count = 1 }: { count?: number }) {
+/** Where a figure will be, while its read is out: its shape, shimmering. */
+function StatSkeleton() {
   return (
-    <>
-      {Array.from({ length: count }, (_, i) => (
-        <div key={i} className="hm-tile hm-tile-sk" aria-hidden="true">
-          <span className="sk sk-n" />
-          <span className="sk sk-label" />
-        </div>
-      ))}
-    </>
+    <div className="hm-stat hm-stat-sk" aria-hidden="true">
+      <span className="sk sk-label" />
+      <span className="sk sk-n" />
+    </div>
   );
 }
 
@@ -698,55 +615,20 @@ interface NeedRow {
   n: number;
   one: string;
   many: string;
-  /** Not the reader's to act on: shown, never as a call to act. */
-  quiet?: boolean;
-  /** Where it waits, when that isn't Review (whose "Needs you" counts the rest). */
-  where?: string;
 }
 
-/**
- * What waits on the reader: a row per kind of thing with any waiting, none for what has nothing. With nothing, one
- * calm line, once every read has answered (before then, nothing: a row may still come).
- */
-function NeedsYou({ needs, settled }: { needs: (NeedRow | false | null | undefined)[]; settled: boolean }) {
-  const rows = needs.filter((r): r is NeedRow => !!r && r.n > 0);
-  const calls = rows.filter((r) => !r.quiet);
+/** One thing waiting on the reader, as a full-width banner into where it waits. */
+function Need({ row: { href, n, one, many } }: { row: NeedRow }) {
   return (
-    <section className="hm-sec" aria-labelledby="hm-needs" aria-busy={!settled}>
-      <h2 className="h-section" id="hm-needs">
-        <Icon name="alert" size={14} /> Needs you
-      </h2>
-      {!calls.length && !settled && (
-        // Before every read has answered, a row may still come: the rows' places, shimmering.
-        <div className="hm-needs" aria-hidden="true">
-          {[0, 1, 2].map((i) => (
-            <div key={i} className="sk hm-need-sk" />
-          ))}
-        </div>
-      )}
-      {!calls.length && settled && (
-        <p className="hm-calm">
-          <Icon name="check" size={14} /> Nothing needs you
-        </p>
-      )}
-      {rows.length > 0 && (
-        <ul className="hm-needs">
-          {rows.map((r) => (
-            <Need key={r.key} row={r} />
-          ))}
-        </ul>
-      )}
-    </section>
-  );
-}
-
-function Need({ row: { href, n, one, many, quiet, where } }: { row: NeedRow }) {
-  return (
-    <li className={`hm-need ${quiet ? "" : "hm-need-on"}`}>
+    <li className="hm-banner">
       <a href={href}>
-        <span className="hm-fig">{n.toLocaleString()}</span> {n === 1 ? one : many}
-        {where && <span className="muted"> · {where}</span>}
-        <Icon name="chevron" size={12} />
+        <Icon name="alert" size={14} />
+        <span>
+          <span className="hm-fig">{n.toLocaleString()}</span> {n === 1 ? one : many}
+        </span>
+        <span className="hm-banner-go">
+          Review <Icon name="chevron" size={12} />
+        </span>
       </a>
     </li>
   );
@@ -778,30 +660,33 @@ function DreamSummary({ list, href }: { list: DreamList; href: HrefOf }) {
   );
 }
 
-function Tile({
-  href,
-  n,
-  label,
-  note,
-  plus,
-  title,
-}: {
-  href: string;
-  n: number;
-  label: string;
-  note?: string;
-  plus?: boolean;
-  title?: string;
-}) {
+function Stat({ href, label, n, note }: { href: string; label: string; n: number; note?: string }) {
   return (
-    <a className="hm-tile" href={href} title={title}>
-      <span className="hm-n">
-        {n.toLocaleString()}
-        {plus ? "+" : ""}
-      </span>
-      <span className="hm-label">{label}</span>
+    <a className="hm-stat" href={href}>
+      <span className="hm-stat-label">{label}</span>
+      <span className="hm-n">{n.toLocaleString()}</span>
       {note && <span className="hm-note">{note}</span>}
     </a>
+  );
+}
+
+/** Rows with a bar each, sized against the largest. */
+function Bars({ rows }: { rows: { key: string; label: string; n: number; href: string }[] }) {
+  const max = Math.max(1, ...rows.map((r) => r.n));
+  return (
+    <ul className="hm-bars">
+      {rows.map((r) => (
+        <li key={r.key}>
+          <a href={r.href}>
+            <span className="hm-kind">{r.label}</span>
+            <span className="hm-track">
+              <span className="hm-bar" style={{ width: `${Math.max(2, (r.n / max) * 100)}%` }} />
+            </span>
+            <span className="hm-fig">{r.n.toLocaleString()}</span>
+          </a>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -813,11 +698,11 @@ function SourceRow({ c, at, since, href }: { c: Child; at: number; since: number
       : { kind: "folder", path: c.path };
   return (
     <li>
-      <a className="hm-source" href={href(to)}>
-        <Icon name="folder" size={14} />
+      <a className="hm-source" href={href(to)} title={at ? when(at) : undefined}>
+        <span className={`hm-dot ${fresh ? "hm-dot-on" : ""}`} aria-hidden="true" />
         <span className="hm-source-name mono">{c.name}</span>
+        <span className="hm-when">{at ? ago(at) : ""}</span>
         <span className="hm-fig">{(c.count ?? 1).toLocaleString()}</span>
-        <span className={fresh ? "hm-fresh" : "hm-quiet"}>{at ? when(at) : ""}</span>
       </a>
     </li>
   );
