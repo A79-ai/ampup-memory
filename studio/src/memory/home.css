@@ -118,8 +118,7 @@
     display: flex;
     flex-direction: column;
     gap: var(--s2);
-    min-height: 120px;
-    padding: var(--s5);
+    padding: var(--s4) var(--s5);
     background: var(--surface);
     border: 1px solid var(--line);
     border-radius: var(--r-lg);
@@ -346,4 +345,10 @@
 /* A host that draws the sections has its own search box: Home doesn't offer a second. */
 .memory-studio[data-navigation="host"] .memory .hm-search {
   display: none;
+}
+
+/* Home fits the window: nothing under its last panel (the pane's own bottom padding is for pages that scroll). */
+.memory .pane-inner:has(> .hm),
+.memory-studio[data-navigation] .memory .pane-inner:has(> .hm) {
+  padding-bottom: 0;
 }
