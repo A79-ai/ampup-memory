@@ -176,7 +176,8 @@ export function AdvicePage({
         (!q || `${a.situation} ${a.category}`.toLowerCase().includes(q)),
     );
   }, [all, filter, query]);
-  const chosen = list.find((a) => a.key === picked) ?? list[0];
+  // The note the link names, opened on a page of its own; none: the list.
+  const chosen = picked ? all.find((a) => a.key === picked) : undefined;
   const totals = all.reduce(
     (t, a) => ({
       used: t.used + a.used,
@@ -230,6 +231,26 @@ export function AdvicePage({
           known: yours appears here after a few of them.
         </p>
       ) : (
+        chosen ? (
+          <article className="ap-one">
+            <button className="ap-back" onClick={() => setPicked(null)}>
+              ← All advice
+            </button>
+            <Detail
+              a={chosen}
+              sel={sel}
+              admin={admin}
+              every={!!data?.every}
+              tab={tab}
+              setTab={setTab}
+              went={went}
+              setWent={setWent}
+              onTrace={onTrace}
+              onLearned={onLearned}
+              onChanged={() => setN((x) => x + 1)}
+            />
+          </article>
+        ) : (
         <>
           <div className="ap-tiles">
             <div>
@@ -263,82 +284,62 @@ export function AdvicePage({
             )}
           </div>
 
-          <div className="ap-split">
-            <nav className="ap-list" aria-label="Advice">
-              <div className="ap-filter">
-                <input
-                  type="search"
-                  placeholder="Filter advice"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  aria-label="Filter advice"
-                />
-                {admin && (
-                  <div className="ap-chips">
-                    <button
-                      className={filter === "all" ? "on" : ""}
-                      onClick={() => setFilter("all")}
-                    >
-                      All
-                    </button>
-                    <button
-                      className={filter === "waiting" ? "on" : ""}
-                      onClick={() => setFilter("waiting")}
-                    >
-                      Waiting for ratification ({queue.length})
-                    </button>
-                  </div>
-                )}
-              </div>
-              {list.length === 0 && (
-                <p className="ap-pad ap-muted ap-small">
-                  {filter === "waiting" ? "Nothing is waiting for ratification." : "No match."}
-                </p>
-              )}
-              {list.map((a) => (
-                <button
-                  key={a.key}
-                  className={`ap-item ${chosen?.key === a.key ? "on" : ""}`}
-                  aria-current={chosen?.key === a.key}
-                  onClick={() => {
-                    setPicked(a.key);
-                    setWent("all");
-                  }}
-                >
-                  <span className="ap-item-top">
-                    <b>{a.situation}</b>
-                    <span className="ap-num">{a.used}</span>
-                  </span>
-                  <span className="ap-item-sub">
-                    <span className="ap-muted ap-small">
-                      {a.category}
-                      {a.mine ? " · yours" : ""}
-                      {a.ratified ? " · ✓ ratified" : ""}
-                      {a.held ? " · held back" : ""}
-                    </span>
-                    <Bar a={a} />
-                  </span>
-                </button>
-              ))}
-            </nav>
-
-            {chosen && (
-              <Detail
-                a={chosen}
-                sel={sel}
-                admin={admin}
-                every={!!data?.every}
-                tab={tab}
-                setTab={setTab}
-                went={went}
-                setWent={setWent}
-                onTrace={onTrace}
-                onLearned={onLearned}
-                onChanged={() => setN((x) => x + 1)}
+          <nav className="ap-list" aria-label="Advice">
+            <div className="ap-filter">
+              <input
+                type="search"
+                placeholder="Filter advice"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                aria-label="Filter advice"
               />
+              {admin && (
+                <div className="ap-chips">
+                  <button className={filter === "all" ? "on" : ""} onClick={() => setFilter("all")}>
+                    All
+                  </button>
+                  <button
+                    className={filter === "waiting" ? "on" : ""}
+                    onClick={() => setFilter("waiting")}
+                  >
+                    Waiting for ratification ({queue.length})
+                  </button>
+                </div>
+              )}
+            </div>
+            {list.length === 0 && (
+              <p className="ap-pad ap-muted ap-small">
+                {filter === "waiting" ? "Nothing is waiting for ratification." : "No match."}
+              </p>
             )}
-          </div>
+            {list.map((a) => (
+              <button
+                key={a.key}
+                className="ap-item"
+                onClick={() => {
+                  setPicked(a.key);
+                  setTab("advice");
+                  setWent("all");
+                }}
+              >
+                <span className="ap-item-top">
+                  <b>{a.situation}</b>
+                  <span className="ap-num">{a.used}</span>
+                </span>
+                <span className="ap-item-sub">
+                  <span className="ap-muted ap-small">
+                    {a.category}
+                    {a.mine ? " · yours" : ""}
+                    {a.ratified ? " · ✓ ratified" : ""}
+                    {a.held ? " · held back" : ""}
+                  </span>
+                  <Bar a={a} />
+                </span>
+              </button>
+            ))}
+          </nav>
         </>
+        )
       )}
 
       {admin && diagnostics && (

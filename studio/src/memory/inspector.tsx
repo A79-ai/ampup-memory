@@ -318,13 +318,6 @@ function Overview({ sel, onFocus }: { sel: Selection; onFocus: (f: Focus) => voi
           sub="Calls, threads, notes and records, by the source they came from"
           onClick={() => onFocus({ kind: "folder", path: ["sources"] })}
         />
-        <StartRow
-          icon="tools"
-          cls="k-code"
-          title="Ask it as an agent would"
-          sub="Call the memory's tools and see exactly what an agent gets back"
-          onClick={() => onFocus({ kind: "tools" })}
-        />
       </div>
     </section>
   );

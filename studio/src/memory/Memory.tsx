@@ -850,7 +850,7 @@ export function MemoryStudio({
             </>
           ) : section === "learned" ? (
             <>
-            <AdviceTabs on="learned" go={go} />
+            <AdviceTabs on="learned" go={go} admin={admin} />
             <Learned
               key={memoryKey}
               sel={sel}
@@ -869,22 +869,25 @@ export function MemoryStudio({
             />
             </>
           ) : section === "advice" || section === "serving" ? (
-            // Serving's lookup tables now sit under the Advice page's diagnostics, with the evidence.
-            <>
-            <AdviceTabs on="served" go={go} />
-            <AdvicePage
-              sel={sel}
-              admin={admin}
-              onTrace={(id) => go({ kind: "conversation", id })}
-              onLearned={(lesson) => go({ kind: "learned", lesson })}
-              diagnostics={
-                <>
-                  <Advice sel={sel} onUser={toPerson} />
-                  <AdviceServing sel={sel} onUser={toPerson} />
-                </>
-              }
-            />
-            </>
+            // Advice's tabs: Served (each note), and for the org's admins Impact (`#/serving`): whether advice
+            // helps, and when it is given.
+            focus?.kind === "serving" && admin ? (
+              <>
+                <AdviceTabs on="impact" go={go} admin />
+                <Advice sel={sel} onUser={toPerson} />
+                <AdviceServing sel={sel} onUser={toPerson} />
+              </>
+            ) : (
+              <>
+                <AdviceTabs on="served" go={go} admin={admin} />
+                <AdvicePage
+                  sel={sel}
+                  admin={admin}
+                  onTrace={(id) => go({ kind: "conversation", id })}
+                  onLearned={(lesson) => go({ kind: "learned", lesson })}
+                />
+              </>
+            )
           ) : section === "gaps" ? (
             <NotAnswered
               sel={sel}
@@ -1120,14 +1123,6 @@ export function MemoryStudio({
                       <button className="btn btn-primary" type="submit" disabled={!query.trim()}>
                         Search
                       </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        title="Call search_memory as an agent would"
-                        onClick={() => go({ kind: "tools", tool: "search_memory" })}
-                      >
-                        <Icon name="tools" size={14} /> As an agent
-                      </button>
                     </form>
                     {focus?.kind === "search" && focus.query ? (
                       <Inspector
@@ -1321,8 +1316,19 @@ function TracesTabs({ on, go, team }: { on: "yours" | "team"; go: (f: Focus) => 
   );
 }
 
-/** Advice's two views: each note and how it was served, and every lesson with the runs it was learned from. */
-function AdviceTabs({ on, go }: { on: "served" | "learned"; go: (f: Focus) => void }) {
+/**
+ * Advice's views: each note and how it was served, every lesson with the runs it was learned from, and for the org's
+ * admins its impact (whether advice helps, and when it is given).
+ */
+function AdviceTabs({
+  on,
+  go,
+  admin,
+}: {
+  on: "served" | "learned" | "impact";
+  go: (f: Focus) => void;
+  admin: boolean;
+}) {
   return (
     <PageTabs
       label="Advice"
@@ -1331,6 +1337,9 @@ function AdviceTabs({ on, go }: { on: "served" | "learned"; go: (f: Focus) => vo
       tabs={[
         { id: "served", label: "Served", icon: "skill", to: { kind: "advice" } },
         { id: "learned", label: "Learned", icon: "history", to: { kind: "learned" } },
+        ...(admin
+          ? [{ id: "impact", label: "Impact", icon: "goal", to: { kind: "serving" } as Focus }]
+          : []),
       ]}
     />
   );
