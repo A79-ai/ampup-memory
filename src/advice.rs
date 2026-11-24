@@ -32,7 +32,10 @@
 //! recorder's own reward: a PR's fate, a verifier), then the person (their rating, or their next message, which
 //! accepted the work or corrected it), then a model's reading of the transcript (the judge's). A situation gets a
 //! team note once its runs come from the people bar's worth of people, whatever rewarded them, and the note is
-//! served; each lesson must cite runs of that many people, and a pitfall a run that went wrong ([`gated`]). Outcomes
+//! served; each lesson must cite runs of that many people, and a pitfall a run that went wrong ([`gated`]). An
+//! imported run an outcome rewarded (graded elsewhere and imported by an admin: [`crate::runs::import`]) stands in
+//! for those people on its own: it is evidence of what happened, not one person's habit, so an import alone can
+//! teach the team, while one person's own runs never do ([`enough_people`]). Outcomes
 //! and people decide only whether the note is **ratified** ([`backing`]): a failure they showed, against a success
 //! they showed, or successes they showed from two people, from the people bar's worth of people, and a step of the
 //! note resting on such runs. Until then it is listed as not ratified, with why ([`Map::needs_backing`]), and
@@ -992,7 +995,7 @@ fn backing(rs: &[&Run], min_people: usize) -> Option<String> {
             },
         ));
     }
-    (people.len() < min_people).then(|| {
+    (!enough_people(backed.iter().map(|r| **r), min_people)).then(|| {
         format!(
             "its backed runs come from {} {}, fewer than the {min_people} a team note needs{only}",
             people.len(),
@@ -3057,6 +3060,27 @@ fn judged(r: &Run) -> bool {
     r.source == Source::Judge
 }
 
+/// Whether `r` is an imported run ([`crate::runs::import`]) an outcome rewarded: graded elsewhere, by what happened,
+/// and recorded by no one of the team. It is evidence of an outcome, not one person's habit, so it carries a lesson
+/// on its own where a team note otherwise needs runs of several people ([`enough_people`]).
+fn imported(r: &Run) -> bool {
+    !judged(r) && crate::runs::is_import(&r.asker)
+}
+
+/// Whether `runs` rest on enough people for a team's note or lesson: runs of at least `min_people` people, or an
+/// imported run an outcome rewarded ([`imported`]). One person's own runs, however many, never do (`min_people`
+/// is at least 2 for a team: [`crate::sessions::min_learn_people`]); nor does an import's runs read only by a model.
+fn enough_people<'a>(runs: impl IntoIterator<Item = &'a Run>, min_people: usize) -> bool {
+    let mut people: BTreeSet<&str> = BTreeSet::new();
+    for r in runs {
+        if imported(r) {
+            return true;
+        }
+        people.insert(r.asker.as_str());
+    }
+    people.len() >= min_people
+}
+
 /// Accounts of the runs of `shown` whose trace is longer than an advisor sees ([`NOTE_TRACE`]), by run id: each
 /// read whole (up to [`REFLECT_TRACE`]) by `reflector`, a chat model, so a note is written from what each run did
 /// from its start, not only how it ended. A run whose reflection fails is shown as before, by the end of its trace;
@@ -3209,7 +3233,7 @@ fn runs_text_as(
     // team's, without their names.
     let mut people: Vec<&str> = vec![];
     for r in shown {
-        if !people.contains(&r.asker.as_str()) {
+        if !crate::runs::is_import(&r.asker) && !people.contains(&r.asker.as_str()) {
             people.push(&r.asker);
         }
     }
@@ -3218,7 +3242,14 @@ fn runs_text_as(
         .enumerate()
         .map(|(i, r)| {
             let new = seen.is_some_and(|s| !s.is_empty()) && !seen_before(r, seen);
-            let person = people.iter().position(|p| *p == r.asker).unwrap_or(0) + 1;
+            // An imported run was asked by none of the team's people ([`imported`]): said so, never numbered as one.
+            let asked = match crate::runs::is_import(&r.asker) {
+                true => "imported, graded elsewhere".to_string(),
+                false => format!(
+                    "asked by P{}",
+                    people.iter().position(|p| *p == r.asker).unwrap_or(0) + 1
+                ),
+            };
             // An outcome or the person says how a run went; a model's reading is shown as unverified. A lesson may rest
             // on either ([`gated`]); only the first back it.
             let went = match (r.source, r.right) {
@@ -3233,7 +3264,7 @@ fn runs_text_as(
                 Source::Judge => "",
             };
             let mut t = format!(
-                "### R{} (asked by P{person}, {went}, reward {}{by}{})\nTask: {}\n",
+                "### R{} ({asked}, {went}, reward {}{by}{})\nTask: {}\n",
                 i + 1,
                 r.reward,
                 if new { ", new" } else { "" },
@@ -3416,7 +3447,8 @@ fn cited(item: &str) -> (String, Option<(Vec<usize>, bool)>) {
 }
 
 /// `note`'s items of [`GATED`] sections, each without what it cites ([`cited`]), kept only where it rests on runs
-/// of at least `min_people` people of `shown` (its runs, as [`runs_text`] numbered them), whatever rewarded them,
+/// of at least `min_people` people of `shown` (its runs, as [`runs_text`] numbered them), whatever rewarded them, or
+/// on an imported run an outcome rewarded ([`enough_people`]),
 /// or, where the writer was shown some (`procedures`), on the procedures: so a team note holds no lesson only one
 /// person's runs show, and none that cites nothing. A pitfall rests on a run that went wrong. With 1 (a person's own
 /// note), every item is kept. The note, how many items were dropped, and how many steps it kept that rest on runs
@@ -3460,17 +3492,12 @@ fn gated(
             return None;
         }
         let procedures = procedures && had_procedures;
-        let people: BTreeSet<&str> = from.iter().map(|r| r.asker.as_str()).collect();
-        if !procedures && people.len() < min_people {
+        if !procedures && !enough_people(from.iter().copied(), min_people) {
             return None;
         }
         // Whether runs an outcome or a person rewarded back it: a model's reading of a run backs nothing.
-        let backed: BTreeSet<&str> = from
-            .iter()
-            .filter(|r| !judged(r))
-            .map(|r| r.asker.as_str())
-            .collect();
-        if section == "Steps" && (procedures || backed.len() >= min_people) {
+        let backed = enough_people(from.iter().copied().filter(|r| !judged(r)), min_people);
+        if section == "Steps" && (procedures || backed) {
             backed_steps.set(backed_steps.get() + 1);
         }
         Some(text)
@@ -4908,8 +4935,7 @@ async fn learn_space(
             done.too_few += 1;
             continue;
         }
-        let people: BTreeSet<&str> = rs.iter().map(|r| r.asker.as_str()).collect();
-        if people.len() < min_people {
+        if !enough_people(rs.iter().copied(), min_people) {
             done.few_people += 1;
             continue;
         }

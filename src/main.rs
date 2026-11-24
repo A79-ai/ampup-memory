@@ -1111,6 +1111,14 @@ enum RunsCmd {
         /// With --local and no --as: the groups `serve --local` was given (default `local`)
         #[arg(long, value_delimiter = ',')]
         groups: Vec<String>,
+        /// Import the runs as the org's, graded elsewhere, under this label (`import:<label>`) instead of as a
+        /// person: each line comes with its reward, and loading the file again records nothing new
+        #[arg(long, value_name = "LABEL", conflicts_with = "as_user")]
+        import: Option<String>,
+        /// With --import: who reads the imported traces (`user:<id>`, `group:<group>`; never `*`). Needed unless
+        /// --local, whose imports are kept to its groups
+        #[arg(long, value_delimiter = ',', requires = "import")]
+        acl: Vec<String>,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -1606,19 +1614,31 @@ async fn runs(store: &Store, cmd: RunsCmd) -> Result<()> {
         file,
         as_user,
         groups,
+        import,
+        acl,
         local,
     } = cmd;
-    let person = match (&as_user, &local) {
-        (Some(u), _) => Some(principal(u)),
-        (None, Some(_)) => None,
-        (None, None) => anyhow::bail!(
-            "runs are a person's: name whose with --as <user> (only a --local store has a caller of its own)"
+    let person = match (&as_user, &local, &import) {
+        (Some(u), _, _) => Some(principal(u)),
+        (None, Some(_), _) | (None, None, Some(_)) => None,
+        (None, None, None) => anyhow::bail!(
+            "runs are a person's: name whose with --as <user>, or import them as the org's with --import <label> \
+             (only a --local store has a caller of its own)"
         ),
     };
     let groups = if groups.is_empty() {
         vec!["local".to_string()]
     } else {
         groups
+    };
+    // An import's traces: kept to the ACL named, else on a --local store to its groups, as its runs are.
+    let acl = match (&import, acl.is_empty(), &local) {
+        (None, _, _) => vec![],
+        (Some(_), false, _) => acl,
+        (Some(_), true, Some(_)) => groups.iter().map(|g| format!("group:{g}")).collect(),
+        (Some(_), true, None) => anyhow::bail!(
+            "an import's traces are kept to who --acl names (the org's admins, `user:<id>,...`): name them"
+        ),
     };
     let text =
         std::fs::read_to_string(&file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
@@ -1641,15 +1661,24 @@ async fn runs(store: &Store, cmd: RunsCmd) -> Result<()> {
     anyhow::ensure!(!items.is_empty(), "{}: no runs", file.display());
     let t = std::time::Instant::now();
     let rewarded = items.iter().filter(|v| !v["reward"].is_null()).count();
-    let ids = memstore::runs::load(
-        store,
-        &Scope::parse(&scope)?,
-        person.as_ref(),
-        &groups,
-        &items,
-    )
-    .await
-    .map_err(|e| match e.downcast_ref::<memstore::runs::Refused>() {
+    let loaded = match &import {
+        Some(label) => {
+            memstore::runs::load_import(store, &Scope::parse(&scope)?, label, &acl, &items).await
+        }
+        None => memstore::runs::load(
+            store,
+            &Scope::parse(&scope)?,
+            person.as_ref(),
+            &groups,
+            &items,
+        )
+        .await
+        .map(|ids| memstore::runs::Imported {
+            recorded: ids.len(),
+            ids,
+        }),
+    };
+    let done = loaded.map_err(|e| match e.downcast_ref::<memstore::runs::Refused>() {
         Some(r) => {
             let at =
                 r.0.strip_prefix("runs[")
@@ -1663,14 +1692,23 @@ async fn runs(store: &Store, cmd: RunsCmd) -> Result<()> {
         }
         None => e,
     })?;
-    for id in &ids {
+    for id in &done.ids {
         println!("{id}");
     }
-    eprintln!(
-        "recorded {} runs ({rewarded} with rewards) in {scope} in {:.1}s",
-        ids.len(),
-        t.elapsed().as_secs_f64()
-    );
+    match &import {
+        Some(label) => eprintln!(
+            "imported {} new of {} runs as import:{label} in {scope} in {:.1}s ({} imported before)",
+            done.recorded,
+            done.ids.len(),
+            t.elapsed().as_secs_f64(),
+            done.ids.len() - done.recorded
+        ),
+        None => eprintln!(
+            "recorded {} runs ({rewarded} with rewards) in {scope} in {:.1}s",
+            done.ids.len(),
+            t.elapsed().as_secs_f64()
+        ),
+    }
     Ok(())
 }
 

@@ -6523,6 +6523,41 @@ async fn handle(
         let (status, v) = ingest_reply(done);
         return Ok(reply(status, v));
     }
+    // `/runs {import}` with the operator's admin key: into the org or team it selects ([`import_runs`]). Any other
+    // credential, and any other `/runs` body, is authenticated like every caller.
+    if runs_route
+        && path == "/runs"
+        && serde_json::from_slice::<Value>(&body).is_ok_and(|v| !v["import"].is_null())
+        && let Ok(actor) = require_admin(&state, caller_token.as_deref()).await
+    {
+        let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if !view.is_main() || named_scope(&req_query).is_some() {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "an import writes to main as it is now, in the org or team selected (x-memstore-org, x-memstore-team): drop the branch, snapshot and scope"}),
+            ));
+        }
+        return Ok(
+            match operator_ingest_scope(&state, sel_org.as_deref(), sel_team.as_deref()).await {
+                Ok(scope) => {
+                    let store = state.store.read().unwrap().clone();
+                    let who = Principal::new(&actor, &[]);
+                    let caller = (&who, &SignIn::default(), true, false);
+                    Box::pin(import_answer(&state, &store, &scope, caller, &args)).await
+                }
+                Err(e) => match e.downcast_ref::<BadRequest>() {
+                    Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
+                    None => {
+                        eprintln!("runs import failed: {e:#}");
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "runs import failed"}),
+                        )
+                    }
+                },
+            },
+        );
+    }
     // `/retract` with the operator's admin key: in the org or team it selects, else the served scope. Any
     // other credential is authenticated like every caller, and answered once its scope is resolved (below).
     if retract_route && let Ok(actor) = require_admin(&state, caller_token.as_deref()).await {
@@ -7861,6 +7896,11 @@ async fn handle(
         }
         let store = state.store.read().unwrap().clone();
         let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        // Graded runs imported as the org's (`{import: "<label>", runs: [...]}`), by its admin.
+        if path == "/runs" && !args["import"].is_null() {
+            let caller = (&who, &via, superuser, acting.is_some());
+            return Ok(Box::pin(import_answer(&state, &store, &scope, caller, &args)).await);
+        }
         // A batch (`{runs: [...]}`, `{rewards: [...]}`) answers with every id, in order; one, with its id.
         let ids = |r: Result<Vec<String>>| r.map(|ids| json!({"run_ids": ids}));
         let one = |r: Result<String>| r.map(|id| json!({"run_id": id}));
@@ -10440,9 +10480,13 @@ async fn directory_change(
                 .map_err(|e| Refused(format!("{e:#}")))?;
             let id = req["id"].as_str().unwrap_or_default();
             let log = crate::qa_log::list(&store, &scope, None).await?;
-            let theirs = log
-                .iter()
-                .any(|l| l.answer_id == id && l.asker == who.user());
+            // Runs imported as the org's (`crate::runs::import`) are no person's activity: its admins read them
+            // whatever the activity setting.
+            let admin = dir.is_admin(who.user(), via, org);
+            let theirs = log.iter().any(|l| {
+                l.answer_id == id
+                    && (l.asker == who.user() || (admin && crate::runs::is_import(&l.asker)))
+            });
             let found = match theirs {
                 true => crate::activity::transcript(&store, &scope, &log, id).await?,
                 false => None,
@@ -17032,6 +17076,192 @@ async fn record_runs(
         runs,
     )
     .await
+}
+
+/// [`import_runs`]'s answer: within the org's own limits (`crate::limits`), 403 for a caller who may not import,
+/// 400 for a refused import.
+async fn import_answer(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    caller: (&Principal, &SignIn, bool, bool),
+    args: &Value,
+) -> Reply {
+    if let Some(l) = crate::limits::write_gate(scope.org_name()) {
+        return json_reply(limit_status(&l), l.body());
+    }
+    match import_runs(state, store, scope, caller, args).await {
+        Ok(v) => json_reply(StatusCode::OK, v),
+        Err(e) => match (
+            e.downcast_ref::<Forbidden>(),
+            e.downcast_ref::<crate::runs::Refused>(),
+        ) {
+            (Some(Forbidden(m)), _) => {
+                eprintln!("runs import refused for {}: {m}", caller.0.user());
+                json_reply(StatusCode::FORBIDDEN, json!({"error": m}))
+            }
+            (_, Some(r)) => json_reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
+            _ => {
+                eprintln!("runs import failed: {e:#}");
+                crate::report::failure("runs import", &e);
+                json_reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "runs import failed"}),
+                )
+            }
+        },
+    }
+}
+
+/// `POST /runs {import: "<label>", runs: [...], acl?: [...]}`: graded runs imported as the org's, under the import
+/// source the label names ([`crate::runs::import`]). Only an admin of the scope's org signed in as themselves (as
+/// `/admin` takes them; never through a key), the operator, or the one caller of a server that identifies no one,
+/// may: a member records their own runs, a service
+/// key records none, and a recorder key acting for a member records that member's. Answers every run's id, in
+/// order, and how many were new.
+async fn import_runs(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    (who, via, superuser, acting): (&Principal, &SignIn, bool, bool),
+    args: &Value,
+) -> Result<Value> {
+    if acting {
+        return Err(Forbidden(
+            "an import is the org's, sent by one of its admins: a key acting for a member records that member's runs \
+             only"
+                .into(),
+        )
+        .into());
+    }
+    let dir = crate::people::directory::Directory::load(store).await?;
+    let admin = superuser
+        || operator_reads(via)
+        || state.fixed()
+        || (via.key.is_none()
+            && scope
+                .org_name()
+                .is_some_and(|o| dir.is_admin(who.user(), via, o)));
+    if !admin {
+        return Err(Forbidden(format!(
+            "{} may not import runs into {scope}: an import is the org's, and only its admins (or the operator) \
+             send one",
+            who.user()
+        ))
+        .into());
+    }
+    let label = match &args["import"] {
+        Value::String(l) => l.as_str(),
+        _ => {
+            return Err(crate::runs::Refused(
+                "import is the label naming where the runs come from, as a string".into(),
+            )
+            .into());
+        }
+    };
+    let runs = batch_of(&args["runs"], "runs")?;
+    let acl = import_acl(state, &dir, scope, who, &args["acl"])?;
+    let done = crate::runs::import(store, scope, who.user(), label, &acl, runs).await?;
+    let source = crate::runs::import_source(label)?;
+    eprintln!(
+        "runs: {} imported {} new of {} runs as {source} into {scope}, readable by {}",
+        who.user(),
+        done.recorded,
+        done.ids.len(),
+        acl.join(", ")
+    );
+    Ok(json!({"run_ids": done.ids, "recorded": done.recorded,
+              "already": runs.len() - done.recorded, "import": source}))
+}
+
+/// Who reads an import's traces in `scope` ([`import_runs`]): the `acl` it names, each a person of the scope's org
+/// (and team), `user:<id>`, or the whole of it, `group:<org>.all`, never `*`; else the org's admins who read the
+/// scope, each by their own entry, as the directory has them now (an admin made later reads them as they read
+/// every person's runs, through `conversation`). On a server that identifies no one, its one caller's groups, as
+/// its own runs are kept, or those of them the `acl` names.
+fn import_acl(
+    state: &State,
+    dir: &crate::people::directory::Directory,
+    scope: &Scope,
+    who: &Principal,
+    named: &Value,
+) -> Result<Vec<String>> {
+    let bad = |m: String| -> anyhow::Error { crate::runs::Refused(m).into() };
+    let named: Option<Vec<String>> = match named {
+        Value::Null => None,
+        Value::Array(a) if !a.is_empty() => Some(
+            a.iter()
+                .map(|e| e.as_str().map(|e| e.trim().to_string()))
+                .collect::<Option<_>>()
+                .ok_or_else(|| bad("acl entries are strings".into()))?,
+        ),
+        _ => return Err(bad("acl is a list of at least one entry".into())),
+    };
+    if state.fixed() {
+        let own: Vec<String> = who.groups().iter().map(|g| format!("group:{g}")).collect();
+        if own.is_empty() {
+            return Err(bad(format!(
+                "{} can't be named in an ACL, so the imported traces couldn't be kept to it",
+                who.user()
+            )));
+        }
+        return match named {
+            None => Ok(own),
+            Some(n) => match n.iter().find(|e| !own.contains(e)) {
+                Some(e) => Err(bad(format!(
+                    "acl names who reads the imported traces among this server's caller's groups ({}), not {e}",
+                    own.join(", ")
+                ))),
+                None => Ok(n),
+            },
+        };
+    }
+    let Some(org) = scope.org_name() else {
+        return Err(bad(format!(
+            "{scope} is no org's: runs are imported into an org or a team"
+        )));
+    };
+    let team = match scope {
+        Scope::Team(id) => id.split_once('/').map(|(_, t)| t),
+        _ => None,
+    };
+    let readers = |u: &str| dir.holds_member(u, org, team);
+    match named {
+        Some(n) => {
+            let all = format!("group:{}", auth::acl::org_wide(org));
+            for e in &n {
+                let ok = *e == all
+                    || e.strip_prefix("user:")
+                        .is_some_and(|u| auth::is_acl_id(u) && readers(u));
+                if !ok {
+                    return Err(bad(format!(
+                        "acl names who reads the imported traces within {scope}: a member, user:<id>, or the whole \
+                         org, {all}; not {e}"
+                    )));
+                }
+            }
+            Ok(n)
+        }
+        None => {
+            let admins: Vec<String> = dir
+                .orgs
+                .get(org)
+                .map(|o| {
+                    o.members
+                        .iter()
+                        .filter(|(u, r)| **r == crate::people::directory::Role::Admin && readers(u))
+                        .map(|(u, _)| format!("user:{u}"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if admins.is_empty() {
+                return Err(bad(format!(
+                    "{scope} has no admin of {org} to keep the imported traces to: name who reads them (acl)"
+                )));
+            }
+            Ok(admins)
+        }
+    }
 }
 
 /// A batch's items: a list of 1 to [`crate::runs::MAX_BATCH`].

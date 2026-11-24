@@ -36,6 +36,9 @@ const PRIVATE: &str = "xmineprivate";
 /// The tag of a session's transcript (`start_session` … `end_session`): its owner's alone.
 const SESSION: &str = "xsessionprivate";
 
+/// The tag of a run imported as an org's (`POST /runs {import}`): its trace is the org's admins' alone.
+const IMPORTED: &str = "ximportedrun";
+
 pub(crate) const CLIENT_ID: &str = "memstore-cli";
 pub(crate) const ADMIN_KEY: &str = "msk_platform_admin_for_isolation";
 
@@ -284,6 +287,11 @@ enum Kind {
 /// Carol, signed in or through her personal key: the one caller who reads her own note and session.
 fn is_carol(c: &Caller) -> bool {
     c.name.starts_with("a1 member")
+}
+
+/// Alice, acme's admin, signed in or through her personal key: the one caller who reads the run imported into acme.
+fn is_acme_admin(c: &Caller) -> bool {
+    c.name.starts_with("acme admin")
 }
 
 struct Caller {
@@ -737,6 +745,139 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // Runs graded elsewhere, imported as the org's (`POST /runs {import}`): only the org's admin imports, never a
+    // member, a key or another org's admin; the traces are the org's admins' alone, or members the import names,
+    // never anyone outside the org or everyone.
+    let imported_run = json!({"task": format!("{IMPORTED} reconcile the ledger"),
+                              "trace": format!("{IMPORTED} matched every entry"), "reward": 1});
+    let import = json!({"import": "ledger-export", "runs": [imported_run]});
+    for (bearer, sel, who) in [
+        (person("bob@acme.com"), "?org=acme", "a member"),
+        (carol.clone(), "?org=acme&team=a1", "a team member"),
+        (a_reader.clone(), "", "a reader key"),
+        (a_ingest.clone(), "", "an ingest key"),
+        (b_writer.clone(), "", "another org's writer key"),
+        (
+            person("gary@globex.com"),
+            "?org=acme",
+            "another org's admin",
+        ),
+        (
+            person("gary@globex.com"),
+            "?org=globex",
+            "an admin naming a member of another org",
+        ),
+    ] {
+        let mut body = import.clone();
+        if who.starts_with("an admin naming") {
+            body["acl"] = json!(["user:alice@acme.com"]);
+        }
+        let (status, raw) = post(&format!("{s}/runs{sel}"), &bearer, &body).await;
+        let want = if who.starts_with("an admin naming") {
+            400
+        } else {
+            403
+        };
+        assert_eq!(status, want, "{who} imported runs: {raw}");
+    }
+    let alice = person("alice@acme.com");
+    for acl in [
+        json!(["*"]),
+        json!(["user:erin@globex.com"]),
+        json!(["group:globex.all"]),
+    ] {
+        let mut body = import.clone();
+        body["acl"] = acl.clone();
+        let (status, raw) = post(&format!("{s}/runs?org=acme"), &alice, &body).await;
+        assert_eq!(status, 400, "an import readable by {acl}: {raw}");
+    }
+    let (status, raw) = post(&format!("{s}/runs?org=acme"), &alice, &import).await;
+    assert_eq!(status, 200, "alice's import: {raw}");
+    let done: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(done["recorded"], 1, "{raw}");
+    // The same file again records nothing new.
+    let (status, raw) = post(&format!("{s}/runs?org=acme"), &alice, &import).await;
+    let again: Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        status == 200 && again["recorded"] == 0 && again["run_ids"] == done["run_ids"],
+        "alice's import again: {raw}"
+    );
+    // The operator's admin key imports into the org it selects; the ids are the import source's, not the sender's.
+    let (status, raw) = post(&format!("{s}/runs?org=acme"), ADMIN_KEY, &import).await;
+    let by_operator: Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        status == 200 && by_operator["recorded"] == 0 && by_operator["run_ids"] == done["run_ids"],
+        "the operator's import of the same runs: {raw}"
+    );
+    let imported_id = done["run_ids"][0].as_str().unwrap().to_string();
+    let start = Instant::now();
+    let imported_episode = loop {
+        let logged = memstore::qa_log::list(&store, &Scope::org("acme").unwrap(), None)
+            .await
+            .unwrap();
+        // Only alice's import is in the log: every refused one left nothing.
+        let imports: Vec<_> = logged
+            .iter()
+            .filter(|l| memstore::runs::is_import(&l.asker))
+            .collect();
+        if let Some(l) = imports.first() {
+            assert!(
+                imports.len() == 1
+                    && l.answer_id == imported_id
+                    && l.asker == "import:ledger-export",
+                "the imported runs: {imports:?}"
+            );
+            break l
+                .episodes
+                .last()
+                .cloned()
+                .expect("the imported run's trace");
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the import never reached the log"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let start = Instant::now();
+    loop {
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &alice,
+            "get_episode",
+            json!({"episode_id": imported_episode}),
+        )
+        .await;
+        if raw.contains(IMPORTED) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "alice never read the imported trace: {raw}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // Its admin reads it as an entry of the org's log too, even where the org keeps each person's activity to
+    // themselves (an import is no person's); a member reads neither.
+    let read = json!({"op": "conversation", "org": "acme", "id": imported_id});
+    for activity in [false, true] {
+        admin(
+            s,
+            json!({"op": "set_settings", "org": "acme", "settings": {"activity": activity}}),
+        )
+        .await;
+        let (status, raw) = post(&format!("{s}/admin"), &alice, &read).await;
+        assert!(
+            status == 200 && raw.contains(IMPORTED),
+            "alice's conversation (activity {activity}): {raw}"
+        );
+        let (status, raw) = post(&format!("{s}/admin"), &person("bob@acme.com"), &read).await;
+        assert!(
+            status == 403 && !raw.contains(IMPORTED),
+            "bob's conversation (activity {activity}): {raw}"
+        );
+    }
     // Members' personal keys, each made by the member signed in as themselves: carol's (in team a1), and the
     // admin alice's, which reads as a member and manages nothing.
     let in_30_days = std::time::SystemTime::now()
@@ -954,6 +1095,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         .flat_map(|c| selections.iter().map(move |&sel| (c, sel)));
     let (tags, entity_ids, all_ids) = (&tags, &entity_ids, &all_ids);
     let session_episode = session_episode.as_str();
+    let imported_episode = imported_episode.as_str();
     let mut checked: usize = futures::stream::iter(runs)
         .map(|(c, (org, team))| async move {
             let mut checked = 0;
@@ -976,6 +1118,9 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             if !is_carol(c) {
                 foreign.push(PRIVATE.to_string());
                 foreign.push(SESSION.to_string());
+            }
+            if !is_acme_admin(c) {
+                foreign.push(IMPORTED.to_string());
             }
             let mine: Vec<String> = reads.map(|s| tags.of(s)).unwrap_or_default();
             let mine_facts: Vec<String> = mine
@@ -1238,6 +1383,10 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             let own = is_carol(c) && reads.is_some_and(|s| s.to_string() == "org:acme");
             let want = if own { vec![SESSION.to_string()] } else { vec![] };
             tools.push(("get_episode", json!({"episode_id": session_episode}), want));
+            // The imported run's trace: acme's admin reads it in acme's memory, no one else anywhere.
+            let own = is_acme_admin(c) && reads.is_some_and(|s| s.to_string() == "org:acme");
+            let want = if own { vec![IMPORTED.to_string()] } else { vec![] };
+            tools.push(("get_episode", json!({"episode_id": imported_episode}), want));
             for (tool, args, want) in tools {
                 let (status, raw) = mcp_call(s, &sel, &c.bearer, tool, args.clone()).await;
                 let w = what(&format!("/mcp {tool}"));
@@ -1479,6 +1628,9 @@ async fn pinned_reads(
             if !is_carol(c) {
                 foreign.push(PRIVATE.to_string());
                 foreign.push(SESSION.to_string());
+            }
+            if !is_acme_admin(c) {
+                foreign.push(IMPORTED.to_string());
             }
             let mine: Vec<String> = reads
                 .map(|s| tags.of(s))
@@ -1769,6 +1921,9 @@ async fn cross_scope_reads(
             if !is_carol(c) {
                 foreign.push(PRIVATE.to_string());
                 foreign.push(SESSION.to_string());
+            }
+            if !is_acme_admin(c) {
+                foreign.push(IMPORTED.to_string());
             }
             let mine_facts: Vec<String> = mine
                 .iter()

@@ -4,7 +4,8 @@
 //!
 //! - **learned from**: the runs and sessions its situation was learned from (the map's assignments), each with how
 //!   it went: right or wrong, and who said so (a person's grade or rating, what came of its PRs, a recorded reward,
-//!   or the judge);
+//!   or the judge); how many people they came from, and apart from them how many were imported as the org's
+//!   (`imported`) and from which import sources (`imports`, `import:<label>`: `crate::runs::import`);
 //! - **served in**: the sessions it was served in since, each with where in the session it was handed (`start`,
 //!   `prompt`, `stuck`, …), whether the judge found it helped, and how the session went, by the same order of who
 //!   said so.
@@ -475,8 +476,13 @@ fn people_of(
     let mut people: BTreeSet<String> = BTreeSet::new();
     if space != "team" {
         people.insert(me.to_string());
+        // An import source ([`crate::runs::import`]) is no one: it has no lessons of its own.
         if every_session {
-            people.extend(log.iter().map(|l| norm_id(l.asker.trim())));
+            people.extend(
+                log.iter()
+                    .filter(|l| !crate::runs::is_import(&l.asker))
+                    .map(|l| norm_id(l.asker.trim())),
+            );
         }
         if let Some(p) = person {
             people.retain(|u| u == p);
@@ -651,6 +657,8 @@ fn lesson(
     }
     let (mut runs, mut right, mut wrong, mut hidden) = (0, 0, 0, 0);
     let mut learners: BTreeSet<String> = BTreeSet::new();
+    // Runs imported as the org's (`crate::runs::import`), by their import source: counted apart from people.
+    let (mut imported, mut imports) = (0, BTreeSet::new());
     let mut learned: Vec<Value> = vec![];
     for (id, (outcomes, by)) in &sources {
         runs += outcomes.len();
@@ -661,8 +669,15 @@ fn lesson(
         right += r;
         wrong += w;
         let l = by_id.get(id);
-        if let Some(l) = l {
-            learners.insert(norm_id(l.asker.trim()));
+        match l {
+            Some(l) if crate::runs::is_import(&l.asker) => {
+                imported += outcomes.len();
+                imports.insert(l.asker.trim().to_string());
+            }
+            Some(l) => {
+                learners.insert(norm_id(l.asker.trim()));
+            }
+            None => {}
         }
         match l {
             Some(l) if readable(&l.asker) => learned.push(json!({
@@ -793,6 +808,7 @@ fn lesson(
         "status": status,
         "learned_from": {
             "runs": runs, "right": right, "wrong": wrong, "people": learners.len(),
+            "imported": imported, "imports": imports,
             "trail": learned, "more": more, "hidden": hidden,
         },
         "served_in": {
