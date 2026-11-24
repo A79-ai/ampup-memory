@@ -5,6 +5,7 @@ import { browse, call } from "../memory/api";
 import { when } from "../memory/format";
 import { useChoice, useOption } from "../memory/hashOptions";
 import { Markdown } from "../memory/markdown";
+import { LessonsFor } from "./Learned";
 import type { Selection } from "../memory/types";
 
 // Studio's Advice page: each team note agents were given, how often and to how many people, how those sessions
@@ -135,7 +136,7 @@ export function AdvicePage({
   admin: boolean;
   /** Opens a session's transcript. */
   onTrace: (id: string) => void;
-  /** Opens a team note on the Learned page: the runs it was learned from and where it was served. */
+  /** Opens a lesson on Advice's Learned tab (every lesson, by whose): `key`, or `key@owner` for a person's own. */
   onLearned?: (key: string) => void;
   /** The evidence and lookup tables, for admins. */
   diagnostics?: React.ReactNode;
@@ -161,7 +162,7 @@ export function AdvicePage({
   const [filter, setFilter] = useState<"all" | "waiting">("all");
   const [query, setQuery] = useState("");
   const [picked, setPicked] = useOption("note");
-  const [tab, setTab] = useState<"sessions" | "advice">("sessions");
+  const [tab, setTab] = useState<DetailTab>("advice");
   const [went, setWent] = useState<"all" | "well" | "wrong">("all");
   const [showDiag, setShowDiag] = useState(false);
 
@@ -356,6 +357,9 @@ export function AdvicePage({
   );
 }
 
+/** A note's tabs: its text (first), the sessions it was served in, and the runs it was learned from. */
+type DetailTab = "sessions" | "advice" | "learned";
+
 function Detail({
   a,
   sel,
@@ -373,8 +377,8 @@ function Detail({
   sel: Selection;
   admin: boolean;
   every: boolean;
-  tab: "sessions" | "advice";
-  setTab: (t: "sessions" | "advice") => void;
+  tab: DetailTab;
+  setTab: (t: DetailTab) => void;
   went: "all" | "well" | "wrong";
   setWent: (w: "all" | "well" | "wrong") => void;
   onTrace: (id: string) => void;
@@ -476,6 +480,14 @@ function Detail({
       <div className="ap-tabs" role="tablist">
         <button
           role="tab"
+          aria-selected={tab === "advice"}
+          className={tab === "advice" ? "on" : ""}
+          onClick={() => setTab("advice")}
+        >
+          The advice
+        </button>
+        <button
+          role="tab"
           aria-selected={tab === "sessions"}
           className={tab === "sessions" ? "on" : ""}
           onClick={() => setTab("sessions")}
@@ -484,26 +496,30 @@ function Detail({
         </button>
         <button
           role="tab"
-          aria-selected={tab === "advice"}
-          className={tab === "advice" ? "on" : ""}
-          onClick={() => setTab("advice")}
+          aria-selected={tab === "learned"}
+          className={tab === "learned" ? "on" : ""}
+          onClick={() => setTab("learned")}
         >
-          The advice
+          Learned from
         </button>
       </div>
-      {tab === "advice" ? (
+      {tab === "learned" ? (
+        <LessonsFor
+          sel={sel}
+          adviceKey={a.key}
+          mine={!!a.mine}
+          onLesson={(id) => onLearned?.(id)}
+          onTrace={onTrace}
+        />
+      ) : tab === "advice" ? (
         <div className="ap-note">
           <p className="ap-muted ap-small">
             Learned {when(a.learned_at)}
             {a.when ? ` · for: ${a.when}` : ""}
-            {onLearned && (
-              <>
-                {" · "}
-                <button className="ap-link" onClick={() => onLearned(a.key)}>
-                  The runs it was learned from: Learned →
-                </button>
-              </>
-            )}
+            {" · "}
+            <button className="ap-link" onClick={() => setTab("learned")}>
+              The runs it was learned from →
+            </button>
           </p>
           <Markdown text={a.text.replace(/ ?<!--i:[0-9a-f]+-->/g, "")} />
         </div>

@@ -344,8 +344,16 @@ const SECTIONS: { group: string; items: Item[] }[] = [
     group: "Impact",
     items: [
       { id: "advice", label: "Advice", icon: "skill", to: { kind: "advice" }, reads: true },
-      // What it learned: every lesson the person may read (their own and the team's; an admin's, everyone's).
-      { id: "learned", label: "Learned", icon: "history", to: { kind: "learned" }, reads: true },
+      // What it learned: every lesson the person may read (their own and the team's; an admin's, everyone's). The
+      // second tab of Advice, lit as it.
+      {
+        id: "learned",
+        label: "Learned",
+        icon: "history",
+        to: { kind: "learned" },
+        reads: true,
+        hide: true,
+      },
       { id: "gaps", label: "Not answered", icon: "quote", to: { kind: "gaps" }, reads: true },
       {
         id: "handover",
@@ -506,7 +514,14 @@ export function MemoryStudio({
   const listed = visible
     .map((g) => ({ ...g, items: g.items.filter((i) => !i.hide) }))
     .filter((g) => g.items.length);
-  const lit = section === "graph" ? "explorer" : section === "people" ? "sessions" : section;
+  const lit =
+    section === "graph"
+      ? "explorer"
+      : section === "people"
+        ? "sessions"
+        : section === "learned"
+          ? "advice"
+          : section;
   const sel = useMemo<Selection>(() => {
     const q = new URLSearchParams(search);
     return { org, team: q.get("team") ?? undefined, branch: q.get("branch") ?? undefined };
@@ -834,6 +849,8 @@ export function MemoryStudio({
             />
             </>
           ) : section === "learned" ? (
+            <>
+            <AdviceTabs on="learned" go={go} />
             <Learned
               key={memoryKey}
               sel={sel}
@@ -850,8 +867,11 @@ export function MemoryStudio({
                 setOptions({ note });
               }}
             />
+            </>
           ) : section === "advice" || section === "serving" ? (
             // Serving's lookup tables now sit under the Advice page's diagnostics, with the evidence.
+            <>
+            <AdviceTabs on="served" go={go} />
             <AdvicePage
               sel={sel}
               admin={admin}
@@ -864,6 +884,7 @@ export function MemoryStudio({
                 </>
               }
             />
+            </>
           ) : section === "gaps" ? (
             <NotAnswered
               sel={sel}
@@ -1252,38 +1273,65 @@ function ExplorerTabs({ on, go }: { on: "tree" | "graph"; go: (f: Focus) => void
   );
 }
 
-/** Traces' two views: the reader's own sessions, and (the org's admins) the team's, person by person. */
-function TracesTabs({
+/** A section's views, as tabs above its page (Traces: yours and the team's; Advice: served and learned). */
+function PageTabs({
+  label,
   on,
+  tabs,
   go,
-  team,
 }: {
-  on: "yours" | "team";
+  label: string;
+  on: string;
+  tabs: { id: string; label: string; icon: string; to: Focus }[];
   go: (f: Focus) => void;
-  team: boolean;
 }) {
-  if (!team) return null;
   return (
-    // In Studio's styles wherever it is drawn: the Team tab's page is drawn outside them.
+    // In Studio's styles wherever it is drawn: some of these pages are drawn outside them.
     <div className="memory traces-bar">
-      <div className="explorer-tabs" role="tablist" aria-label="Traces">
-      <button
-        role="tab"
-        aria-selected={on === "yours"}
-        className={`explorer-tab ${on === "yours" ? "on" : ""}`}
-        onClick={() => on !== "yours" && go({ kind: "folder", path: ["sessions"] })}
-      >
-        <Icon name="notes" size={14} /> Yours
-      </button>
-      <button
-        role="tab"
-        aria-selected={on === "team"}
-        className={`explorer-tab ${on === "team" ? "on" : ""}`}
-        onClick={() => on !== "team" && go({ kind: "people" })}
-      >
-        <Icon name="user" size={14} /> Team
-      </button>
+      <div className="explorer-tabs" role="tablist" aria-label={label}>
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            role="tab"
+            aria-selected={on === t.id}
+            className={`explorer-tab ${on === t.id ? "on" : ""}`}
+            onClick={() => on !== t.id && go(t.to)}
+          >
+            <Icon name={t.icon} size={14} /> {t.label}
+          </button>
+        ))}
       </div>
     </div>
+  );
+}
+
+/** Traces' two views: the reader's own sessions, and (the org's admins) the team's, person by person. */
+function TracesTabs({ on, go, team }: { on: "yours" | "team"; go: (f: Focus) => void; team: boolean }) {
+  if (!team) return null;
+  return (
+    <PageTabs
+      label="Traces"
+      on={on}
+      go={go}
+      tabs={[
+        { id: "yours", label: "Yours", icon: "notes", to: { kind: "folder", path: ["sessions"] } },
+        { id: "team", label: "Team", icon: "user", to: { kind: "people" } },
+      ]}
+    />
+  );
+}
+
+/** Advice's two views: each note and how it was served, and every lesson with the runs it was learned from. */
+function AdviceTabs({ on, go }: { on: "served" | "learned"; go: (f: Focus) => void }) {
+  return (
+    <PageTabs
+      label="Advice"
+      on={on}
+      go={go}
+      tabs={[
+        { id: "served", label: "Served", icon: "skill", to: { kind: "advice" } },
+        { id: "learned", label: "Learned", icon: "history", to: { kind: "learned" } },
+      ]}
+    />
   );
 }

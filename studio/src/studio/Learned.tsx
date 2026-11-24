@@ -481,7 +481,8 @@ function LessonCard({
   focused: boolean;
   onLesson: (id: string) => void;
   onTrace: (id: string) => void;
-  onAdvice: (key: string) => void;
+  /** Opens the lesson on Advice's Served tab; absent where it is shown there already. */
+  onAdvice?: (key: string) => void;
 }) {
   const f = l.learned_from;
   const s = l.served_in;
@@ -532,7 +533,7 @@ function LessonCard({
         </p>
       )}
       <NoteBody note={l.lesson} />
-      {!mine && (
+      {!mine && onAdvice && (
         <p className="ap-small lr-advice">
           <button className="ap-link" onClick={() => onAdvice(l.key)}>
             How often it is served, and ratifying it: Advice →
@@ -594,6 +595,66 @@ function LessonCard({
         />
       </div>
     </article>
+  );
+}
+
+/**
+ * The lessons behind one piece of advice (its key): the runs it was learned from and the sessions it was served in,
+ * for Advice's "Learned from" tab. `mine`: the reader's own note, else the team's.
+ */
+export function LessonsFor({
+  sel,
+  adviceKey,
+  mine,
+  onLesson,
+  onTrace,
+}: {
+  sel: Selection;
+  adviceKey: string;
+  mine: boolean;
+  onLesson: (id: string) => void;
+  onTrace: (id: string) => void;
+}) {
+  const [got, setGot] = useState<{ key: string; data?: Lessons; error?: unknown } | null>(null);
+  const key = JSON.stringify([sel.org, sel.team, sel.branch, adviceKey]);
+  useEffect(() => {
+    let live = true;
+    call<Lessons>(sel, "lessons", { key: adviceKey }).then(
+      (data) => live && setGot({ key, data }),
+      (error: unknown) => live && setGot({ key, error }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [key]);
+  const cur = got?.key === key ? got : null;
+  if (!cur) return <p className="ap-muted ap-pad-y">Reading where it was learned…</p>;
+  if (cur.error) return <p className="ap-error ap-pad-y">{errorText(cur.error)}</p>;
+  const me = cur.data?.reader.user ?? "";
+  const all = (cur.data?.lessons ?? []).filter((l) => l.key === adviceKey);
+  // The reader's own note is their lesson; the team's, the team's (an admin also reads other people's own).
+  const these = all.filter((l) => (mine ? l.space === "mine" && same(l.owner, me) : l.owner === null));
+  const shown = these.length ? these : all;
+  if (!shown.length) {
+    return (
+      <p className="ap-muted ap-pad-y">
+        No lesson behind it is left to read: the runs it was learned from may have aged out of the log.
+      </p>
+    );
+  }
+  return (
+    <div className="lr lr-for">
+      {shown.map((l) => (
+        <LessonCard
+          key={lessonId(l)}
+          l={l}
+          me={me}
+          focused={false}
+          onLesson={onLesson}
+          onTrace={onTrace}
+        />
+      ))}
+    </div>
   );
 }
 
