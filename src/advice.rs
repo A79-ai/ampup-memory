@@ -6531,6 +6531,8 @@ async fn route(
         Origin::Admin { label } => Some(label.clone()),
         _ => None,
     });
+    // Kept to write the text again from the note's helpful items alone, once it is found to fit ([`helpful_items`]).
+    let again = (note.clone(), procedures.clone(), more.clone());
     let (text, dropped) = fit(
         note,
         procedures,
@@ -6540,15 +6542,33 @@ async fn route(
         mine,
         admin.as_deref(),
     );
-    let fit = match check_fit {
+    let fitted = match check_fit {
         Some(d) => crate::advice_route::fits(d, question, when.as_ref(), &text).await,
         None => crate::advice_route::fits_chat(router, question, when.as_ref(), &text).await,
     };
     let key = format!("{}{}", space.tag(), lines[i].0);
-    if let Some(withheld) = fit.withheld() {
+    if let Some(withheld) = fitted.withheld() {
         crate::advice_lookups::step(mine, withheld, Some(key));
         return Ok(None);
     }
+    // A note fit whole is served its items that help with this very request: the decisions model weighs each.
+    let (text, dropped) = match (check_fit, again) {
+        (Some(d), (Some(note), procedures, more)) => {
+            match helpful_items(d, question, &note).await {
+                Some(kept) => fit(
+                    Some(kept),
+                    procedures,
+                    more,
+                    format,
+                    max_chars,
+                    mine,
+                    admin.as_deref(),
+                ),
+                None => (text, dropped),
+            }
+        }
+        _ => (text, dropped),
+    };
     crate::advice_lookups::step(mine, crate::advice_lookups::ROUTED, Some(key.clone()));
     // A procedure left out to fit is named in the text, not served.
     served.truncate(served.len().saturating_sub(dropped));
@@ -6565,6 +6585,53 @@ async fn route(
         unbacked,
         approved,
     }))
+}
+
+/// `note` (as it is served) with only its Steps, Pitfalls and Verification items the decisions model finds help with
+/// `question` ([`crate::advice_route::useful_items`], at [`crate::advice_route::item_min`]), steps numbered again and
+/// sections left with no item taken out. Where none reaches the bar, the one found most helpful: the note was found to
+/// fit whole. None where every item is kept, the note has fewer than two, the filter is off, or the items weren't
+/// weighed: the note is served as it is.
+async fn helpful_items(d: &crate::decide::Decider, question: &str, note: &str) -> Option<String> {
+    let min = crate::advice_route::item_min()?;
+    let items = std::cell::RefCell::new(vec![]);
+    map_items(note, |_, item| {
+        items.borrow_mut().push(item.to_string());
+        Some(item.to_string())
+    });
+    let items = items.into_inner();
+    if items.len() < 2 {
+        return None;
+    }
+    let ps = crate::advice_route::useful_items(d, question, note, &items).await?;
+    let mut keep: Vec<bool> = ps.iter().map(|p| *p >= min).collect();
+    if !keep.contains(&true) {
+        let best = (0..ps.len()).max_by(|&a, &b| ps[a].total_cmp(&ps[b]))?;
+        keep[best] = true;
+    }
+    let kept = keep.iter().filter(|k| **k).count();
+    crate::advice_lookups::items_kept(kept, items.len());
+    eprintln!(
+        "advice: {kept} of the note's {} items help with the request (bar {min}): {}",
+        items.len(),
+        ps.iter()
+            .map(|p| format!("{p:.2}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    if kept == items.len() {
+        return None;
+    }
+    let at = std::cell::Cell::new(0);
+    let (kept_text, _) = map_items(note, |_, item| {
+        let i = at.get();
+        at.set(i + 1);
+        keep.get(i)
+            .copied()
+            .unwrap_or(true)
+            .then(|| item.to_string())
+    });
+    Some(without_empty_sections(&kept_text))
 }
 
 /// The chat router's pick of one of `lines` among `among` (their indices), the ones that rank best for the question
