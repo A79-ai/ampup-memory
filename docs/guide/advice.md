@@ -313,6 +313,16 @@ ampup-memory compile org --sources kb: --local ./store                    # a la
 - **Audiences.** Sources with different ACLs never share a batch. A skill is readable by exactly its sources' ACL.
 - `compile_kind: errors` tells the compiler its sources are error reports, so each skill's *When* names the
   exception and message.
+- `compile_kind: changes` tells it its sources are records of single changes (pull requests, tickets, commits): a
+  skill is a procedure people repeat (`add-a-database-migration`), which each change is folded into, not one skill
+  per change; a one-off change gives none. `AMPUP_MEMORY_COMPILE_KIND` sets a kind for a server whose settings name
+  none (`serve --local`), and `ampup-memory compile --kind` for one run.
+- **`changes` rebuilds.** Once a scope compiles as `changes`, skills compiled from those sources under other
+  prompts (before the kind was set) aren't shown to the model, so the library is compiled again from the sources rather than from the old skills; those stay served
+  until `ampup-memory compile <scope> --retire` lists the ones whose every source the current compile has read, and
+  `--retire --apply` retires them on main (every version, kept in the ledger) and writes their indexes again. It
+  also retires the documents compiled under `goals/` before skills were compiled per scope. A new model under the
+  same prompt updates the library in place, as before, and other kinds never rebuild.
 - `AMPUP_MEMORY_COMPILE=off` turns compiling off for the server; `set_settings {"compile": false}` for one org or team.
 
 ## Models

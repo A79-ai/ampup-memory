@@ -134,7 +134,7 @@ impl std::str::FromStr for PersonalRuns {
     }
 }
 /// What a scope's compile sources may be said to be (`Settings::compile_kind`); `""` unsets it.
-pub const COMPILE_KINDS: &[&str] = &["", "errors"];
+pub const COMPILE_KINDS: &[&str] = &["", "errors", "changes"];
 /// How advice routes over a scope's compiled skills (`Settings::advice_skills`); `""` unsets it.
 pub const ADVICE_SKILLS: &[&str] = &["", "fallback", "together", "off"];
 /// How the MCP instructions and the session tools' descriptions read (`Settings::instructions`); `""` unsets it.
@@ -3847,7 +3847,7 @@ pub(crate) fn check_values(settings: &Settings) -> Result<()> {
         && !COMPILE_KINDS.contains(&k.as_str())
     {
         invalid!(
-            "invalid compile_kind {k:?}: \"errors\" (the sources are error reports), or \"\" to unset it"
+            "invalid compile_kind {k:?}: \"errors\" (the sources are error reports), \"changes\" (records of single changes: one skill per procedure they repeat), or \"\" to unset it"
         );
     }
     Ok(())

@@ -391,6 +391,20 @@ enum Cmd {
         /// At most this many sources this time
         #[arg(long, default_value_t = 100_000)]
         limit: usize,
+        /// What the sources are, over the scope's compile_kind setting (else AMPUP_MEMORY_COMPILE_KIND): errors
+        /// (error reports), or changes (pull requests, tickets, commits: one skill per procedure they repeat, not
+        /// one per change). Switching a library to changes compiles it again from the sources
+        #[arg(long)]
+        kind: Option<String>,
+        /// Compile nothing: list the skills an older prompt compiled whose sources the current compile has
+        /// read since (folded into the current skills, or no procedure at all), and the documents compiled
+        /// under goals/ before skills were per scope. With --apply, retire them on main (every version,
+        /// kept in the ledger, gone for readers) and write their audiences' indexes again
+        #[arg(long)]
+        retire: bool,
+        /// With --retire: retire what it lists
+        #[arg(long, requires = "retire")]
+        apply: bool,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -1529,6 +1543,15 @@ async fn schema_set(
     Ok(())
 }
 
+/// How `memstore compile` runs beyond its scope, sources, branch and limit.
+struct CompileHow<'a> {
+    /// `--kind`: what the sources are, over the scope's setting.
+    kind: Option<&'a str>,
+    /// `--retire`: list (with `apply`, retire) what the current compile no longer stands behind, compiling nothing.
+    retire: bool,
+    apply: bool,
+}
+
 /// `memstore compile`: the scope's skill library from `sources` (else the scope's own compile sources) on `branch`.
 async fn compile(
     store: &Store,
@@ -1536,6 +1559,7 @@ async fn compile(
     sources: Option<&str>,
     branch: &str,
     limit: usize,
+    how: CompileHow<'_>,
 ) -> Result<()> {
     let cx = memstore::extract::Extractor::compile_from_env()?.ok_or_else(|| {
         anyhow::anyhow!(
@@ -1551,6 +1575,8 @@ async fn compile(
     let dir = memstore::people::directory::Directory::load(store)
         .await
         .ok();
+    // The models its org (or team) names, as `serve` compiles it: the same compiler ids.
+    let cx = memstore::compile::scoped_models(&cx, dir.as_ref(), &scope_);
     let sources = match sources {
         Some(s) => memstore::compile::parse_sources(s),
         None => memstore::compile::sources_for(dir.as_ref(), &scope_),
@@ -1561,9 +1587,62 @@ async fn compile(
          compile_sources"
     );
     // The scope's batch size and what its sources are, as its settings say, as `serve` compiles it: a group of
-    // sources per prompt.
+    // sources per prompt. `--kind` names what they are for this run.
+    let kind = match how.kind {
+        Some(k) => Some(
+            memstore::compile::Kind::parse(k)
+                .ok_or_else(|| anyhow::anyhow!("--kind is errors or changes, not {k:?}"))?,
+        ),
+        None => None,
+    };
+    let mut groups = memstore::compile::plan(dir.as_ref(), &scope_, &sources);
+    if kind.is_some() {
+        for (_, opts) in &mut groups {
+            opts.kind = kind;
+        }
+    }
+    if how.retire {
+        anyhow::ensure!(
+            branch == memstore::MAIN,
+            "--retire retires on main, for every branch: drop --branch"
+        );
+        // Only a `changes` group rebuilds, so only its old skills are retired.
+        let ids: Vec<(Vec<String>, String)> = groups
+            .iter()
+            .filter(|(_, o)| o.kind == Some(memstore::compile::Kind::Changes))
+            .map(|(s, o)| (s.clone(), memstore::compile::compiler_id_with(s, &cx, o)))
+            .collect();
+        let r = memstore::compile::retire(store, &scope_, &ids, how.apply).await?;
+        for (slug, into) in &r.skills {
+            if into.is_empty() {
+                println!("  {slug}: no current skill cites its sources");
+            } else {
+                println!("  {slug}: folded into {}", into.join(", "));
+            }
+        }
+        let verb = if how.apply { "retired" } else { "would retire" };
+        println!(
+            "{scope}: {verb} {} skills an older prompt compiled ({} more wait for the current compile to read their sources) and {} versions of documents compiled under goals/",
+            r.skills.len(),
+            r.waiting,
+            r.goal_versions
+        );
+        if r.held_for_owners {
+            println!(
+                "nothing retired: facts on owned entities cite these versions, so their owners must approve"
+            );
+        } else if how.apply {
+            println!(
+                "{} episodes retired (kept in the ledger), {} audience indexes written again",
+                r.retired, r.indexes
+            );
+        } else if !r.skills.is_empty() || r.goal_versions > 0 {
+            println!("run again with --apply to retire them");
+        }
+        return Ok(());
+    }
     let mut down = 0;
-    for (sources, opts) in memstore::compile::plan(dir.as_ref(), &scope_, &sources) {
+    for (sources, opts) in groups {
         let r = memstore::compile::run_with(store, &scope_, branch, &sources, &cx, &opts, limit)
             .await?;
         println!(
@@ -2329,10 +2408,18 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             sources,
             branch,
             limit,
+            kind,
+            retire,
+            apply,
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
-            return compile(&store, scope, sources.as_deref(), branch, *limit).await;
+            let how = CompileHow {
+                kind: kind.as_deref(),
+                retire: *retire,
+                apply: *apply,
+            };
+            return compile(&store, scope, sources.as_deref(), branch, *limit, how).await;
         }
         Cmd::Advice {
             scope,
@@ -3006,8 +3093,18 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             sources,
             branch,
             limit,
+            kind,
+            retire,
+            apply,
             ..
-        } => compile(&store, &scope, sources.as_deref(), &branch, limit).await?,
+        } => {
+            let how = CompileHow {
+                kind: kind.as_deref(),
+                retire,
+                apply,
+            };
+            compile(&store, &scope, sources.as_deref(), &branch, limit, how).await?
+        }
         Cmd::Backfill {
             scope,
             dry_run,

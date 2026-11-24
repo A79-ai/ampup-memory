@@ -1513,7 +1513,7 @@ pub async fn serve_with(
                     let _org = LogOrg::of(&scope);
                     let mut quiet = true;
                     // The org's (or team's) models, where the operator chose them (`set_settings`).
-                    let cx = scoped_models(&cx, dir.as_ref(), &scope);
+                    let cx = crate::compile::scoped_models(&cx, dir.as_ref(), &scope);
                     // Its batch size and what its sources are, where its admins said (`set_settings`): a group
                     // of sources per prompt.
                     for (sources, opts) in crate::compile::plan(dir.as_ref(), &scope, &sources) {
@@ -3674,26 +3674,6 @@ impl std::error::Error for Forbidden {}
 
 /// `source_prefix` must be at least this long.
 const MIN_PREFIX: usize = 4;
-
-/// The compiler for `scope`: `cx` with the skill-library and AIP-graph models its org (or team) names
-/// (`set_settings {compile_model, aip_model}`), on `cx`'s backend; as it is where neither names one.
-fn scoped_models(
-    cx: &crate::extract::Extractor,
-    dir: Option<&crate::people::directory::Directory>,
-    scope: &Scope,
-) -> crate::extract::Extractor {
-    let Some(dir) = dir else {
-        return cx.clone();
-    };
-    let cx = match dir.model(scope, |s| s.compile_model.as_ref()) {
-        Some(m) => cx.with_model(&m),
-        None => cx.clone(),
-    };
-    match dir.model(scope, |s| s.aip_model.as_ref()) {
-        Some(m) => cx.with_aip_model(&m),
-        None => cx,
-    }
-}
 
 /// `/installations` (public port, an admin API key, or an org's own org-wide ingest key for that org's
 /// installations only: the connector service holds just that key for a hosted org): who owns each

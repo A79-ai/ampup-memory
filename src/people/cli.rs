@@ -269,7 +269,8 @@ pub enum OrgCmd {
         #[arg(long)]
         compile_batch: Option<usize>,
         /// What the compile sources are: errors (error reports: each skill's when names the exception and its
-        /// message) ("" unsets it)
+        /// message), or changes (pull requests, tickets, commits: one skill per procedure they repeat, not one
+        /// per change) ("" unsets it)
         #[arg(long)]
         compile_kind: Option<String>,
         /// The compile sources compile_kind is about (sentry:); the others compile with the usual prompt, under
