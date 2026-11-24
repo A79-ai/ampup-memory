@@ -4406,17 +4406,24 @@ const MAX_INGEST_AHEAD_US: i64 = 24 * 3600 * 1_000_000;
 
 /// Source families the server writes itself and reads back as its own: agents' notes and closures
 /// (`mcp:remember_memory:<author>:...`), goals (`goal:<id>`), compiled skills (`compile:skills`) and learned
-/// advice (`advice:learn`). An org's
+/// advice (`advice:learn`), and what extraction met that the schema has no type for (`schema-growth:`). An org's
 /// key may not ingest under them: with the same body its episode would be the server's (ids hash source and
 /// body, and the newest ACL row wins), and the server would take it for its own. Any `mcp:` source is
 /// refused, not just the tool it names today.
-const RESERVED_SOURCES: [&str; 4] = ["mcp:", "goal:", "compile:", "advice:"];
+const RESERVED_SOURCES: [&str; 5] = [
+    "mcp:",
+    "goal:",
+    "compile:",
+    "advice:",
+    crate::episode_types::SCHEMA_GROWTH_SOURCE,
+];
 
 /// Document keys the server writes itself: goals (`goals/`, from before they were retired), compiled skills and their AIP graphs
 /// ([`crate::compile::SKILLS`], [`crate::compile::AIP`]), learned advice ([`crate::advice::PREFIX`]), which
 /// `get_advice` serves as the scope's own, people's profiles and notes dream records ([`crate::profile::PREFIX`],
-/// [`crate::notes_dream::PREFIX`]), and sessions' transcripts ([`crate::transcripts::PREFIX`]).
-const RESERVED_DOCUMENTS: [&str; 8] = [
+/// [`crate::notes_dream::PREFIX`]), sessions' transcripts ([`crate::transcripts::PREFIX`]), and what extraction met that
+/// the schema has no type for ([`crate::schema_growth::DOC`]).
+const RESERVED_DOCUMENTS: [&str; 9] = [
     "goals/",
     crate::compile::SKILLS,
     crate::compile::AIP,
@@ -4425,6 +4432,7 @@ const RESERVED_DOCUMENTS: [&str; 8] = [
     crate::profile::PREFIX,
     crate::transcripts::PREFIX,
     crate::notes_dream::PREFIX,
+    crate::schema_growth::DOC,
 ];
 
 /// The largest version of a starter document a note may write (the hooks send files of up to this).

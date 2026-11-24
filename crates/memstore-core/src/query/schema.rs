@@ -970,7 +970,16 @@ impl Schema {
         }
         for (ty, nd) in &self.types {
             let Some(od) = old.types.get(ty) else {
-                out.push(format!("type {ty} added"));
+                // With what it holds, so a reviewer reads the type whole.
+                let preds: Vec<String> = nd
+                    .predicates
+                    .iter()
+                    .map(|(p, d)| format!("{p} ({})", d.value.as_str()))
+                    .collect();
+                out.push(match preds.is_empty() {
+                    true => format!("type {ty} added"),
+                    false => format!("type {ty} added: {}", preds.join(", ")),
+                });
                 continue;
             };
             for (p, np) in &nd.predicates {

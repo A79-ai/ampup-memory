@@ -397,6 +397,11 @@ pub enum OrgCmd {
         /// recorded for the owners to review, who may still approve what it rejected (default true)
         #[arg(long)]
         auto_review: Option<bool>,
+        /// Whether the schema grows with what extraction meets: where several episodes hold things of a kind it has
+        /// no type or predicate for, a model drafts an additive change for the entity owners to review (default
+        /// false)
+        #[arg(long)]
+        schema_growth: Option<bool>,
         /// Replace payment card numbers, US social security numbers, IBANs and international phone numbers in text
         /// written from now on with [card], [ssn], [iban] and [phone] before it is stored (default false)
         #[arg(long)]
@@ -1238,6 +1243,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             activity,
             session_branches,
             auto_review,
+            schema_growth,
             pii,
             digest,
         }) => {
@@ -1293,6 +1299,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 activity: *activity,
                 session_branches: *session_branches,
                 auto_review: *auto_review,
+                schema_growth: *schema_growth,
                 pii: *pii,
                 digest: *digest,
                 // Which sign-ins the org takes: the control plane's to set, with its own (`/admin set_settings`).

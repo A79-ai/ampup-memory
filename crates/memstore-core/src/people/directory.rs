@@ -1360,6 +1360,13 @@ pub struct Settings {
     /// unless set false (where a decisions model is configured: without one, every proposal waits for its owners).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_review: Option<bool>,
+    /// Whether the scope's schema grows with what extraction meets (`memstore::schema_growth`): where several
+    /// episodes hold things of a kind the schema has no type or predicate for, a model drafts an additive change
+    /// (new types, or new predicates on existing ones), which goes to the scope's entity owners for review, or is
+    /// set on main where no entity has an owner, as an admin's change would be. Its team's setting wins over its
+    /// org's; off unless set true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_growth: Option<bool>,
     /// Whether text written into the scope (ingest, `remember_memory`, a fact's closing reason) has its personal
     /// identifiers replaced before it is stored (`crate::pii`): payment card numbers, US social security numbers,
     /// IBANs and international phone numbers become `[card]`, `[ssn]`, `[iban]` and `[phone]`. Only text written
@@ -1422,6 +1429,7 @@ impl Settings {
             && self.activity.is_none()
             && self.session_branches.is_none()
             && self.auto_review.is_none()
+            && self.schema_growth.is_none()
             && self.pii.is_none()
             && self.digest.is_none()
             && self.require_mfa.is_none()
@@ -1464,6 +1472,9 @@ impl Settings {
         }
         if other.auto_review.is_some() {
             self.auto_review = other.auto_review;
+        }
+        if other.schema_growth.is_some() {
+            self.schema_growth = other.schema_growth;
         }
         if other.pii.is_some() {
             self.pii = other.pii;
@@ -2977,6 +2988,12 @@ impl Directory {
             .or(org.settings.advice_traces)
     }
 
+    /// Whether `scope`'s schema grows with what extraction meets (`Settings::schema_growth`): its team's setting,
+    /// else its org's; off where neither sets it, and in a scope the directory doesn't hold.
+    pub fn grows_schema(&self, scope: &crate::Scope) -> bool {
+        self.setting(scope, |s| s.schema_growth, false)
+    }
+
     /// Whether text written into `scope` has personal identifiers replaced first (`Settings::pii`): its team's
     /// setting, else its org's; off where neither sets it, and in a scope the directory doesn't hold.
     pub fn redacts_pii(&self, scope: &crate::Scope) -> bool {
@@ -3661,6 +3678,7 @@ impl Change {
                     && settings.activity.is_none()
                     && settings.session_branches.is_none()
                     && settings.auto_review.is_none()
+                    && settings.schema_growth.is_none()
                     && settings.pii.is_none()
                     && settings.digest.is_none()
             }
@@ -4632,7 +4650,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"compile_kind_sources\": [\"<source prefix>\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"compile_kind_sources\": [\"<source prefix>\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             check_values(settings)?;
