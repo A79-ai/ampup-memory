@@ -2272,7 +2272,8 @@ fn session_outcome(l: &crate::qa_log::Logged) -> (Option<bool>, Option<&'static 
 /// at a session's start, `recalled`), how many people's sessions since `since` (µs) it was used in across the scope, how many of them went well or wrong
 /// ([`session_outcome`]), whether it is ratified (by its evidence, or by an admin: [`ratify`]), and the sessions
 /// themselves: everyone's where `every` (the org's admins, where the org shows people's activity), else only
-/// `who`'s own. Counts are the scope's for everyone; no one else's session, question or name is in them. Programs'
+/// `who`'s own. With `person`, that person's own notes stand in for `who`'s (an admin's view of someone, as
+/// `/lessons` reads them; the caller checks `every`), each with its `owner`. Counts are the scope's for everyone; no one else's session, question or name is in them. Programs'
 /// sessions ([`crate::sessions::automated`]) are left out.
 pub async fn usage(
     store: &Store,
@@ -2280,28 +2281,37 @@ pub async fn usage(
     who: &Principal,
     every: bool,
     since: i64,
+    person: Option<&str>,
 ) -> Result<Value> {
     // A page of how advice is used: the last visibility state serves (see [`trail`]).
     let session = store.pin_lagging(scope, crate::MAIN).await?;
     let bar = crate::sessions::evidence_bar(store, scope).await?;
     let tallies = crate::sessions::evidence(store, scope).await?;
     let log = crate::qa_log::list(store, scope, None).await?;
-    let me = crate::auth::acl::norm_id(who.user());
+    let owner = person.unwrap_or(who.user());
+    let me = crate::auth::acl::norm_id(owner);
     let mut out = vec![];
     // The team's notes, then the reader's own (`mine:`): written for them alone and served to them at once, so
     // never ratified, and used where a session was served one or was handed its preferences ([`recalled`]).
-    for space in [Space::team(), Space::mine(who.user())] {
-        let Some(m) = read_map(&session, store, who, &space).await? else {
+    // Someone else's own notes are written for them alone: read as them (as `/lessons` reads them for an admin).
+    let as_owner = crate::Principal::from_parts(me.clone(), vec![]);
+    for space in [Space::team(), Space::mine(owner)] {
+        let mine = space.owner.is_some();
+        let reading = if mine && me != crate::auth::acl::norm_id(who.user()) {
+            &as_owner
+        } else {
+            who
+        };
+        let Some(m) = read_map(&session, store, reading, &space).await? else {
             continue;
         };
-        let mine = space.owner.is_some();
         let conversation = m.conversation();
         let wanted = m
             .notes
             .keys()
             .filter(|k| !conversation.contains(*k))
             .cloned();
-        let mut notes = notes_of(&session, store, who, &space, wanted).await?;
+        let mut notes = notes_of(&session, store, reading, &space, wanted).await?;
         for (c, cat) in &m.categories {
             for (s, sit) in &cat.situations {
                 let bare = key(c, s);
@@ -2373,6 +2383,7 @@ pub async fn usage(
                     "approved": approved, "sessions": sessions});
                 if mine {
                     v["mine"] = json!(true);
+                    v["owner"] = json!(owner);
                 }
                 if m.held.contains(&bare) {
                     v["held"] = json!(true);
@@ -2390,7 +2401,7 @@ pub async fn usage(
             .cmp(&a["used"].as_u64())
             .then_with(|| a["key"].as_str().cmp(&b["key"].as_str()))
     });
-    Ok(json!({"advice": out, "every": every, "since": since}))
+    Ok(json!({"advice": out, "every": every, "since": since, "person": person}))
 }
 
 /// How many advice notes are read from the object store at once: one at a time, a map of a few hundred notes

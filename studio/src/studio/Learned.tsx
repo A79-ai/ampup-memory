@@ -6,12 +6,15 @@ import { call } from "../memory/api";
 import { ago, when } from "../memory/format";
 import { useOption } from "../memory/hashOptions";
 import type { Selection } from "../memory/types";
+import { RangeSeg, scopeText, useAdviceScope } from "./adviceScope";
 
 // Studio's Learned page: each lesson AmpUp Memory learned from how runs went (memstore's `/lessons`, through
 // `Transport.call(sel, "lessons")`), its text first, then the runs it was learned from and the sessions it was
 // handed in since, with how each went and who said so. A person reads their own lessons and the team's; an org's
 // admin, everyone's (memstore decides). The Advice page is the other side of the team's lessons: how often each is
-// served, to whom, and ratifying it; a team lesson links there, and Advice links back here.
+// served, to whom, and ratifying it; a team lesson links there, and Advice links back here. Both count the same
+// notes over the same window (adviceScope.tsx): the team's and the reader's own (an admin may pick a person's own in
+// their place), and the runs and sessions asked in the window the link names.
 
 /** How a run or a session went (`/lessons`). */
 type Outcome = "right" | "wrong" | "good" | "bad" | "unclear" | "open";
@@ -121,6 +124,16 @@ interface Lessons {
   groups?: Group[];
   /** Where the next page starts; null on the last (an engine that pages lessons says it). */
   next?: string | null;
+  /** The window the runs and sessions were counted over, in days; null, all of them (an engine that counts by
+   * window echoes it). */
+  days?: number | null;
+  /** Read as the Advice page reads its notes (an engine that can echoes it). */
+  as_usage?: boolean;
+}
+
+/** What Learned asks `/lessons` for, beside its page: the notes and window Served counts. */
+function scoped(days: number | null, person: string): Record<string, unknown> {
+  return { as_usage: true, ...(days ? { days } : {}), ...(person ? { person } : {}) };
 }
 
 /** Lessons a page asks for at a time. */
@@ -606,20 +619,26 @@ export function LessonsFor({
   sel,
   adviceKey,
   mine,
+  owner,
+  days,
   onLesson,
   onTrace,
 }: {
   sel: Selection;
   adviceKey: string;
   mine: boolean;
+  /** Whose own note it is, where not the reader's (an admin's view of a person). */
+  owner?: string;
+  /** The window the note's page counts (null: all), so its trails count what its tiles do. */
+  days: number | null;
   onLesson: (id: string) => void;
   onTrace: (id: string) => void;
 }) {
   const [got, setGot] = useState<{ key: string; data?: Lessons; error?: unknown } | null>(null);
-  const key = JSON.stringify([sel.org, sel.team, sel.branch, adviceKey]);
+  const key = JSON.stringify([sel.org, sel.team, sel.branch, adviceKey, owner, days]);
   useEffect(() => {
     let live = true;
-    call<Lessons>(sel, "lessons", { key: adviceKey }).then(
+    call<Lessons>(sel, "lessons", { key: adviceKey, ...scoped(days, owner ?? "") }).then(
       (data) => live && setGot({ key, data }),
       (error: unknown) => live && setGot({ key, error }),
     );
@@ -633,7 +652,9 @@ export function LessonsFor({
   const me = cur.data?.reader.user ?? "";
   const all = (cur.data?.lessons ?? []).filter((l) => l.key === adviceKey);
   // The reader's own note is their lesson; the team's, the team's (an admin also reads other people's own).
-  const these = all.filter((l) => (mine ? l.space === "mine" && same(l.owner, me) : l.owner === null));
+  const these = all.filter((l) =>
+    mine ? l.space === "mine" && same(l.owner, owner ?? me) : l.owner === null,
+  );
   const shown = these.length ? these : all;
   if (!shown.length) {
     return (
@@ -694,12 +715,15 @@ function Empty({ filtered }: { filtered: boolean }) {
  */
 export function Learned({
   sel,
+  admin,
   lesson,
   onLesson,
   onTrace,
   onAdvice,
 }: {
   sel: Selection;
+  /** The org's admin: may pick a person whose own lessons stand in for theirs (`person` in the link). */
+  admin: boolean;
   /** The lesson the link names. */
   lesson?: string;
   onLesson: (id: string) => void;
@@ -709,15 +733,22 @@ export function Learned({
   onAdvice: (key: string) => void;
 }) {
   const [n, setN] = useState(0);
+  const { range, setRange, days, person } = useAdviceScope(admin);
   const [show, setShow] = useOption("show");
+  // What `show` asks for: "mine" is the reader's own, or the person's picked in their place.
+  const showAs = show === "mine" && person ? person : show;
   const [got, setGot] = useState<{ key: string; data?: Lessons; error?: unknown } | null>(null);
   const [more, setMore] = useState<{ key: string; busy: boolean; error?: unknown } | null>(null);
   // A page of the view (`show`) at a time: memstore keeps every lesson the reader reads and answers each page from
   // them, with how many of each whose there are for the tiles and tabs.
-  const key = JSON.stringify([sel.org, sel.team, sel.branch, show, n]);
+  const key = JSON.stringify([sel.org, sel.team, sel.branch, show, days, person, n]);
   useEffect(() => {
     let live = true;
-    call<Lessons>(sel, "lessons", { page: PAGE, ...(show ? { show } : {}) }).then(
+    call<Lessons>(sel, "lessons", {
+      page: PAGE,
+      ...scoped(days, person),
+      ...(showAs ? { show: showAs } : {}),
+    }).then(
       (data) => live && setGot({ key, data }),
       (error: unknown) => live && setGot({ key, error }),
     );
@@ -733,7 +764,12 @@ export function Learned({
   const loadMore = () => {
     if (!v || !next || (more?.key === key && more.busy)) return;
     setMore({ key, busy: true });
-    call<Lessons>(sel, "lessons", { page: PAGE, after: next, ...(show ? { show } : {}) }).then(
+    call<Lessons>(sel, "lessons", {
+      page: PAGE,
+      after: next,
+      ...scoped(days, person),
+      ...(showAs ? { show: showAs } : {}),
+    }).then(
       (page) => {
         setGot((g) =>
           g?.key === key && g.data
@@ -748,11 +784,12 @@ export function Learned({
 
   const all = useMemo(() => v?.lessons ?? [], [v]);
   const whose = (owner: string | null, s: string) =>
-    !s || (s === "team" ? owner === null : owner !== null && same(owner, s === "mine" ? me : s));
+    !s ||
+    (s === "team" ? owner === null : owner !== null && same(owner, s === "mine" ? person || me : s));
   // An engine that pages answers the view asked for; an older one, every lesson, filtered here.
   const shown = useMemo(
     () => (paged ? all : all.filter((l) => whose(l.owner, show))),
-    [all, paged, show, me],
+    [all, paged, show, me, person],
   );
   const groups: Group[] = useMemo(
     () =>
@@ -801,12 +838,12 @@ export function Learned({
     }),
     { lessons: 0, runs: 0, sessions: 0, helped: 0 },
   );
-  const people = (v?.people ?? []).filter((p) => !same(p, me));
+  // Whose own lessons are counted beside the team's is picked above both tabs (PersonPicker): here only which of
+  // the two to list.
   const tabs: { id: string; label: string }[] = [
     { id: "", label: "All" },
     { id: "team", label: "Team" },
-    { id: "mine", label: "Yours" },
-    ...(v?.reader.everyone ? people.map((p) => ({ id: p, label: p })) : []),
+    { id: "mine", label: person ? `${person}'s` : "Yours" },
   ];
   const picked = lesson && !found && !next ? lesson : null;
   const anyLessons = groups.some((g) => g.lessons > 0);
@@ -818,9 +855,18 @@ export function Learned({
         <span className="ap-muted">
           What separated the runs that went right from those that didn&apos;t, handed to agents the
           next time the same kind of task comes up
-          {v?.reader.everyone ? " · as an admin you see everyone's" : ""}
         </span>
+        <RangeSeg range={range} setRange={setRange} />
       </header>
+      {v && (
+        <p className="ap-scope ap-muted ap-small">
+          {/* As the server says it counted: an engine that predates counting as Advice does counts every lesson
+              the reader may read, over all time. */}
+          {v.as_usage
+            ? scopeText(person, v.days ?? null, "runs and sessions")
+            : `Counting every lesson you may read${v.reader.everyone ? " (as an admin, everyone's)" : ""}, over all time`}
+        </p>
+      )}
 
       {cur?.error ? (
         <p className="ap-pad ap-error" role="alert">
@@ -845,8 +891,8 @@ export function Learned({
               <dd>{totals.runs.toLocaleString()}</dd>
             </div>
             <div>
-              <dt>Sessions served</dt>
-              <dd>{totals.sessions.toLocaleString()}</dd>
+              <dt>Advice used</dt>
+              <dd>{totals.sessions.toLocaleString()} times</dd>
             </div>
             <div>
               <dt>Helped</dt>

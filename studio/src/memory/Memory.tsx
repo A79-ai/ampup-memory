@@ -15,6 +15,7 @@ import { Home, type HomeSummary } from "./home";
 import { AddToMemoryDialog } from "./addToMemory";
 import { Advice, AdviceServing, Branches, NotAnswered, Owners, People } from "../studio/Admin";
 import { AdvicePage } from "../studio/AdvicePage";
+import { PersonPicker, SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
 import { Trace } from "../studio/Trace";
 import { NAVIGATE, optionsOf, setOptions, subscribe, viewOf } from "./hashOptions";
@@ -825,6 +826,14 @@ export function MemoryStudio({
       go({ kind: "people", user });
       if (days) setOptions({ days });
     };
+    // Within Advice, a move to another tab or note keeps what every total is counted over: the window and whose
+    // own notes (adviceScope.tsx), plus any of `keep`.
+    const inAdvice = (f: Focus, keep: Record<string, string | null> = {}) => {
+      const now = optionsOf(location.hash);
+      const scope = Object.fromEntries(SCOPE_OPTIONS.map((k) => [k, now.get(k)]));
+      go(f);
+      setOptions({ ...scope, ...keep });
+    };
     return (
       <div {...root}>
         {nav}
@@ -850,22 +859,20 @@ export function MemoryStudio({
             </>
           ) : section === "learned" ? (
             <>
-            <AdviceTabs on="learned" go={go} admin={admin} />
+            <AdviceTabs on="learned" go={inAdvice} admin={admin} />
+            <PersonPicker sel={sel} admin={admin} />
             <Learned
               key={memoryKey}
               sel={sel}
+              admin={admin}
               lesson={focus?.kind === "learned" ? focus.lesson : undefined}
               onLesson={(lesson) => {
                 // Picking a lesson keeps whose lessons are shown.
                 const show = optionsOf(location.hash).get("show");
-                go({ kind: "learned", lesson });
-                if (show) setOptions({ show });
+                inAdvice({ kind: "learned", lesson }, { show });
               }}
               onTrace={(id) => go({ kind: "conversation", id })}
-              onAdvice={(note) => {
-                go({ kind: "advice" });
-                setOptions({ note });
-              }}
+              onAdvice={(note) => inAdvice({ kind: "advice" }, { note })}
             />
             </>
           ) : section === "advice" || section === "serving" ? (
@@ -873,18 +880,20 @@ export function MemoryStudio({
             // helps, and when it is given.
             focus?.kind === "serving" && admin ? (
               <>
-                <AdviceTabs on="impact" go={go} admin />
+                <AdviceTabs on="impact" go={inAdvice} admin />
+                <ImpactScope />
                 <Advice sel={sel} onUser={toPerson} />
                 <AdviceServing sel={sel} onUser={toPerson} />
               </>
             ) : (
               <>
-                <AdviceTabs on="served" go={go} admin={admin} />
+                <AdviceTabs on="served" go={inAdvice} admin={admin} />
+                <PersonPicker sel={sel} admin={admin} />
                 <AdvicePage
                   sel={sel}
                   admin={admin}
                   onTrace={(id) => go({ kind: "conversation", id })}
-                  onLearned={(lesson) => go({ kind: "learned", lesson })}
+                  onLearned={(lesson) => inAdvice({ kind: "learned", lesson })}
                 />
               </>
             )
@@ -1313,6 +1322,22 @@ function TracesTabs({ on, go, team }: { on: "yours" | "team"; go: (f: Focus) => 
         { id: "team", label: "Team", icon: "user", to: { kind: "people" } },
       ]}
     />
+  );
+}
+
+/**
+ * What Impact counts, which isn't what Served and Learned count: whether advice helps reads every judged session of
+ * the team's notes, and when advice is given reads every lookup in its own window (7, 30 or 90 days; 30 for a link
+ * that names all of them).
+ */
+function ImpactScope() {
+  const days = optionsOf(useSyncExternalStore(subscribe, () => location.hash)).get("days");
+  const span = days === "7" || days === "90" ? days : "30";
+  return (
+    <p className="memory ap-scope ap-muted ap-small">
+      Counted apart from Served and Learned: &ldquo;Does advice help&rdquo; reads the team&apos;s notes and every
+      judged session; &ldquo;When advice is given&rdquo; reads every lookup in the last {span} days.
+    </p>
   );
 }
 

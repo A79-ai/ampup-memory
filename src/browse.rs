@@ -123,7 +123,19 @@ pub async fn run(
                         .ok_or_else(|| bad("days is a whole number of days, 1 to 3650"))?,
                 ),
             };
-            usage_kept(store, session.scope(), reader, days).await
+            // One person's own notes instead of the reader's: an admin's view of someone (as `/lessons` reads
+            // them), or the reader naming themselves.
+            let person = match req["person"].as_str().filter(|p| !p.is_empty()) {
+                Some(p)
+                    if !reader.every_session
+                        && crate::auth::acl::norm_id(p)
+                            != crate::auth::acl::norm_id(who.user()) =>
+                {
+                    return Err(bad("you read only your own advice and the team's"));
+                }
+                p => p.map(crate::auth::acl::norm_id),
+            };
+            usage_kept(store, session.scope(), reader, days, person).await
         }
         // What it learned, lesson by lesson, with where each came from and where it was served (`/lessons`).
         "lessons" => crate::lessons::run(store, session, reader, req).await,
@@ -318,15 +330,17 @@ async fn usage_kept(
     scope: &crate::Scope,
     reader: Reader<'_>,
     days: Option<u64>,
+    person: Option<String>,
 ) -> Result<Value> {
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let now = store.lagging_visibility(scope, crate::MAIN).await?;
     let log = crate::kept_answers::Log::read(store, scope).await?;
     let at = crate::kept_answers::At::with_log(mark, &now, log);
     let key = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         crate::kept_answers::reader_key(reader.who),
         reader.every_session,
+        person.as_deref().unwrap_or_default(),
         days.map_or_else(
             || "all".to_string(),
             |d| format!("{d} in {}", crate::kept_answers::span())
@@ -341,7 +355,7 @@ async fn usage_kept(
     let usage = USAGE
         .get(&scope.namespace(), &key, at, true, || async move {
             let since = days.map_or(0, |d| crate::now_micros() - d as i64 * 86_400_000_000);
-            crate::advice::usage(&store2, &scope2, &who, every, since).await
+            crate::advice::usage(&store2, &scope2, &who, every, since, person.as_deref()).await
         })
         .await?;
     Ok((*usage).clone())

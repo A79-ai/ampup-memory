@@ -3,9 +3,10 @@ import { useEffect, useMemo, useState } from "react";
 import { ApiError, errorText } from "../transport";
 import { browse, call } from "../memory/api";
 import { when } from "../memory/format";
-import { useChoice, useOption } from "../memory/hashOptions";
+import { useOption } from "../memory/hashOptions";
 import { Markdown } from "../memory/markdown";
 import { LessonsFor } from "./Learned";
+import { RangeSeg, scopeText, useAdviceScope } from "./adviceScope";
 import type { Selection } from "../memory/types";
 
 // Studio's Advice page: each team note agents were given, how often and to how many people, how those sessions
@@ -13,6 +14,7 @@ import type { Selection } from "../memory/types";
 // the sessions are the reader's own, or everyone's for the org's admins. Admins ratify a note for the whole team
 // (`/admin {op: "ratify_advice"}`), and find the evidence and lookup tables under "Details". The note picked
 // is in the link (`#/advice?note=<key>`); where a note was learned from, run by run, is on the Learned page.
+// Every total here is counted as Learned counts it (adviceScope.tsx): the window and whose own notes, in the link.
 
 interface Session {
   id: string;
@@ -48,6 +50,8 @@ interface Advice {
   needs_backing?: string;
   /** The reader's own note (its key `mine:`): written for them alone, served to them at once, never ratified. */
   mine?: boolean;
+  /** Whose own note it is (an engine that takes `person` says it). */
+  owner?: string;
   /** Of `used`, the sessions handed only its learned preferences, at their start. */
   recalled?: number;
   sessions: Session[];
@@ -56,16 +60,11 @@ interface Usage {
   advice: Advice[];
   /** The sessions are everyone's (the reader is an admin of an org that shows people's activity). */
   every: boolean;
+  /** The sessions counted were asked at or after this (µs); 0, all of them. */
+  since?: number;
+  /** Whose own notes stand in for the reader's (an engine that takes `person` echoes it). */
+  person?: string | null;
 }
-
-/** The windows, as the link names them (`#/advice?days=7`; 30 days when it names none). */
-const RANGES = [
-  { id: "7", days: 7, label: "7 days" },
-  { id: "30", days: 30, label: "30 days" },
-  { id: "90", days: 90, label: "90 days" },
-  { id: "all", days: null, label: "All" },
-] as const;
-const RANGE_IDS = RANGES.map((r) => r.id);
 
 /** Waiting for an admin: used, and neither ratified nor held back. */
 const waiting = (a: Advice) => !a.mine && a.used > 0 && !a.ratified && !a.held;
@@ -87,7 +86,11 @@ function Bar({ a }: { a: Advice }) {
 
 function Status({ a }: { a: Advice }) {
   if (a.mine)
-    return (
+    return a.owner ? (
+      <span className="ap-badge ap-badge-ok" title={`Learned from ${a.owner}'s own sessions, for them alone`}>
+        {a.owner}&apos;s
+      </span>
+    ) : (
       <span className="ap-badge ap-badge-ok" title="Learned from your own sessions, for you alone">
         Yours
       </span>
@@ -141,15 +144,17 @@ export function AdvicePage({
   /** The evidence and lookup tables, for admins. */
   diagnostics?: React.ReactNode;
 }) {
-  // In the link, so Home's "this week" opens it at 7 days, and the diagnostics under it read the same window.
-  const [range, setRange] = useChoice("days", RANGE_IDS, "30");
-  const days = (RANGES.find((r) => r.id === range) ?? RANGES[1]).days;
+  // In the link, so Home's "this week" opens it at 7 days, and Learned beside it counts the same window and notes.
+  const { range, setRange, days, person } = useAdviceScope(admin);
   const [n, setN] = useState(0);
   const [got, setGot] = useState<{ key: string; data?: Usage; error?: unknown } | null>(null);
-  const key = JSON.stringify([sel.org, sel.team, sel.branch, days, n]);
+  const key = JSON.stringify([sel.org, sel.team, sel.branch, days, person, n]);
   useEffect(() => {
     let live = true;
-    browse<Usage>({ op: "advice_usage", ...(days ? { days } : {}) }, sel).then(
+    browse<Usage>(
+      { op: "advice_usage", ...(days ? { days } : {}), ...(person ? { person } : {}) },
+      sel,
+    ).then(
       (data) => live && setGot({ key, data }),
       (error: unknown) => live && setGot({ key, error }),
     );
@@ -166,7 +171,12 @@ export function AdvicePage({
   const [went, setWent] = useState<"all" | "well" | "wrong">("all");
   const [showDiag, setShowDiag] = useState(false);
 
-  const all = data?.advice ?? [];
+  // A person's own notes name them; the reader's own are "yours" (the engine names their owner either way).
+  const all = useMemo(
+    () =>
+      (data?.advice ?? []).map((a) => (a.mine && !data?.person ? { ...a, owner: undefined } : a)),
+    [data],
+  );
   const queue = all.filter(waiting);
   const list = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -200,19 +210,14 @@ export function AdvicePage({
           What agents were given, how often, and how it went
           {data && !data.every ? " · the sessions listed are yours" : ""}
         </span>
-        <div className="ap-seg" role="group" aria-label="Time range">
-          {RANGES.map((r) => (
-            <button
-              key={r.id}
-              aria-pressed={range === r.id}
-              className={range === r.id ? "on" : ""}
-              onClick={() => setRange(r.id)}
-            >
-              {r.label}
-            </button>
-          ))}
-        </div>
+        <RangeSeg range={range} setRange={setRange} />
       </header>
+      {data && (
+        <p className="ap-scope ap-muted ap-small">
+          {/* The window the server applied (`since`), and whose notes it read (`person`, echoed). */}
+          {scopeText(data.person ?? "", data.since ? days : null, "sessions")}
+        </p>
+      )}
 
       {cur?.error ? (
         <p className="ap-pad ap-error" role="alert">
@@ -241,6 +246,7 @@ export function AdvicePage({
               sel={sel}
               admin={admin}
               every={!!data?.every}
+              days={days}
               tab={tab}
               setTab={setTab}
               went={went}
@@ -329,7 +335,7 @@ export function AdvicePage({
                 <span className="ap-item-sub">
                   <span className="ap-muted ap-small">
                     {a.category}
-                    {a.mine ? " · yours" : ""}
+                    {a.mine ? (a.owner ? ` · ${a.owner}'s` : " · yours") : ""}
                     {a.ratified ? " · ✓ ratified" : ""}
                     {a.held ? " · held back" : ""}
                   </span>
@@ -366,6 +372,7 @@ function Detail({
   sel,
   admin,
   every,
+  days,
   tab,
   setTab,
   went,
@@ -378,6 +385,8 @@ function Detail({
   sel: Selection;
   admin: boolean;
   every: boolean;
+  /** The window the page counts (null: all), so the note's trails count what its tiles do. */
+  days: number | null;
   tab: DetailTab;
   setTab: (t: DetailTab) => void;
   went: "all" | "well" | "wrong";
@@ -445,7 +454,9 @@ function Detail({
       )}
       {a.mine && (
         <p className="ap-muted ap-small">
-          Learned from your own sessions and given to you alone, from the next one on.
+          {a.owner
+            ? `Learned from ${a.owner}'s own sessions and given to them alone, from the next one on.`
+            : "Learned from your own sessions and given to you alone, from the next one on."}
           {a.recalled
             ? ` ${a.recalled} of its ${a.used} ${a.used === 1 ? "use was" : "uses were"} its preferences, handed when a session started.`
             : ""}
@@ -509,6 +520,8 @@ function Detail({
           sel={sel}
           adviceKey={a.key}
           mine={!!a.mine}
+          owner={a.owner}
+          days={days}
           onLesson={(id) => onLearned?.(id)}
           onTrace={onTrace}
         />
