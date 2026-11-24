@@ -258,8 +258,48 @@
     align-items: flex-end;
     border-radius: 3px;
   }
-  .hm-col:hover {
+  .hm-col:hover,
+  .hm-col.on {
     background: var(--sunken);
+  }
+  .hm-col:focus-visible {
+    outline: none;
+    box-shadow: var(--focus);
+  }
+  .hm-cols {
+    position: relative;
+  }
+  /* The hovered day's card: its date, then each count with its key. */
+  .hm-tip {
+    position: absolute;
+    z-index: 2;
+    min-width: 168px;
+    padding: var(--s3) var(--s4);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow-lg);
+    pointer-events: none;
+    font-size: var(--t-sm);
+  }
+  .hm-tip-date {
+    margin-bottom: var(--s2);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .hm-tip-row {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    color: var(--muted);
+    line-height: 1.8;
+  }
+  .hm-tip-row b {
+    margin-left: auto;
+    padding-left: var(--s4);
+    color: var(--ink);
+    font-family: var(--mono);
+    font-weight: 500;
   }
   .hm-stack {
     width: 100%;

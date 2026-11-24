@@ -666,7 +666,7 @@ function Stat({ href, label, n, note }: { href: string; label: string; n: number
 
 /**
  * A bar a day, oldest on the left: the day's new facts stacked on its sessions (`asks`, the admins'), sized against
- * the busiest day. Each bar says its day and counts on hover.
+ * the busiest day. Hovering a bar (or focusing it) shows a card with its date and each count.
  */
 function DailyChart({
   days,
@@ -675,6 +675,7 @@ function DailyChart({
   days: { day: number; facts: number; asks: number }[];
   asks: boolean;
 }) {
+  const [on, setOn] = useState<number | null>(null);
   const max = Math.max(1, ...days.map((d) => d.facts + (asks ? d.asks : 0)));
   const date = (us: number) =>
     new Date(us / 1000).toLocaleDateString(undefined, {
@@ -682,26 +683,64 @@ function DailyChart({
       day: "numeric",
       timeZone: "UTC",
     });
+  const height = (d: { facts: number; asks: number }) =>
+    ((d.facts + (asks ? d.asks : 0)) / max) * 100;
+  const picked = on === null ? null : days[on];
   return (
     <figure className="hm-chart">
-      <div className="hm-cols" role="img" aria-label="New facts and sessions, a bar for each of the last 30 days">
-        {days.map((d) => {
-          const total = d.facts + (asks ? d.asks : 0);
-          return (
-            <div
-              key={d.day}
-              className="hm-col"
-              title={`${date(d.day)}: ${d.facts.toLocaleString()} new ${d.facts === 1 ? "fact" : "facts"}${
-                asks ? `, ${d.asks.toLocaleString()} ${d.asks === 1 ? "session" : "sessions"}` : ""
-              }`}
-            >
-              <div className="hm-stack" style={{ height: `${(total / max) * 100}%` }}>
-                {d.facts > 0 && <span className="hm-seg hm-seg-facts" style={{ flexGrow: d.facts }} />}
-                {asks && d.asks > 0 && <span className="hm-seg hm-seg-asks" style={{ flexGrow: d.asks }} />}
-              </div>
+      <div
+        className="hm-cols"
+        role="group"
+        aria-label="New facts and sessions, a bar for each of the last 30 days"
+        onMouseLeave={() => setOn(null)}
+      >
+        {days.map((d, i) => (
+          <div
+            key={d.day}
+            className={`hm-col ${on === i ? "on" : ""}`}
+            tabIndex={0}
+            aria-label={`${date(d.day)}: ${d.facts} new facts${asks ? `, ${d.asks} sessions` : ""}`}
+            onMouseEnter={() => setOn(i)}
+            onFocus={() => setOn(i)}
+            onBlur={() => setOn(null)}
+          >
+            <div className="hm-stack" style={{ height: `${height(d)}%` }}>
+              {d.facts > 0 && <span className="hm-seg hm-seg-facts" style={{ flexGrow: d.facts }} />}
+              {asks && d.asks > 0 && <span className="hm-seg hm-seg-asks" style={{ flexGrow: d.asks }} />}
             </div>
-          );
-        })}
+          </div>
+        ))}
+        {picked && on !== null && (
+          // Above a short bar, kept inside the chart at either end; beside a tall one, at the chart's top (on its
+          // right, or its left in the chart's right half), so it never leaves the panel or covers the bar.
+          <div
+            className="hm-tip"
+            role="tooltip"
+            style={
+              height(picked) > 45
+                ? on < days.length / 2
+                  ? { top: 0, left: `calc(${((on + 1) / days.length) * 100}% + 8px)` }
+                  : { top: 0, right: `calc(${((days.length - on) / days.length) * 100}% + 8px)` }
+                : {
+                    left: `${((on + 0.5) / days.length) * 100}%`,
+                    bottom: `calc(${height(picked)}% + 14px)`,
+                    transform: `translateX(${on < 3 ? "-12%" : on > days.length - 4 ? "-88%" : "-50%"})`,
+                  }
+            }
+          >
+            <div className="hm-tip-date">{date(picked.day)}</div>
+            {asks && (
+              <div className="hm-tip-row">
+                <span className="hm-key hm-key-asks" /> Sessions
+                <b>{picked.asks.toLocaleString()}</b>
+              </div>
+            )}
+            <div className="hm-tip-row">
+              <span className="hm-key hm-key-facts" /> New facts
+              <b>{picked.facts.toLocaleString()}</b>
+            </div>
+          </div>
+        )}
       </div>
       <figcaption className="hm-axis">
         <span>30 days ago</span>
