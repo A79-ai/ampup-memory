@@ -1058,7 +1058,8 @@ export function MemoryStudio({
       <div className="app app-page">
         {banners}
         <section className="pane">
-          <div className="pane-inner">
+          {/* The playground fills the pane: its conversation scrolls inside, under a composer that stays. */}
+          <div className={`pane-inner ${section === "ask" ? "pane-fill" : ""}`}>
             {section === "home" ? (
               <Home
                 key={selKey}
@@ -1078,7 +1079,12 @@ export function MemoryStudio({
                 addToMemory={transport.capabilities.learn ? <AddToMemoryDialog sel={sel} /> : undefined}
               />
             ) : section === "ask" ? (
-              <Agent sel={sel} />
+              <Agent
+                sel={sel}
+                onFocus={go}
+                connect={connect}
+                addToMemory={transport.capabilities.learn ? <AddToMemoryDialog sel={sel} /> : undefined}
+              />
             ) : section === "search" ? (
               <>
                 <div className="ask-modes" role="tablist" aria-label="Search">

@@ -102,7 +102,8 @@ export interface Arm {
   id: string;
   name: string;
   tools: string[];
-  model: "haiku" | "sonnet" | "opus";
+  /** A name memstore's `/agent/run` takes (its `MODELS`). */
+  model: "haiku" | "sonnet" | "opus" | "fable" | "gpt-sol" | "gpt-terra" | "deepseek" | "qwen";
   maxToolCalls: number;
   /** One every memory has, not saved and not deletable. */
   builtin?: boolean;
