@@ -557,7 +557,7 @@ export function MemoryStudio({
   } | null>(null);
   const memoryKey = JSON.stringify([sel.org, sel.team]);
   const selKey = JSON.stringify([sel.org, sel.team, sel.branch]);
-  // On Home (main read), its one read names the branches and counts the schema's types: neither is read here
+  // On Home (main read), its Home read names the branches and counts the schema's types: neither is read here
   // while it is out, nor after it answered them. undefined: not answered yet; null: a server with no such read.
   const [homeSaid, setHomeSaid] = useState<{ key: string; h: HomeSummary | null } | null>(null);
   const onHome = section === "home" && (sel.branch ?? "main") === "main";
