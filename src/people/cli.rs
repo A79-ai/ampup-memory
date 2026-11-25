@@ -317,6 +317,16 @@ pub enum OrgCmd {
         /// bot's), comma-separated user ids; they still teach their own notes. "" unsets it
         #[arg(long)]
         advice_learn_exclude: Option<String>,
+        /// How many people must each show the same thing in their own memory before everyone reads it: kept notes,
+        /// and with share_facts the facts the schema marks share (default: the server's AMPUP_MEMORY_SHARE_PEOPLE,
+        /// else 3; 2 to 50, 0 unsets it)
+        #[arg(long)]
+        share_people: Option<usize>,
+        /// Write a fact the schema marks share (a repo's commands and conventions) as the org's once share_people
+        /// people each showed it in their own memory, in words they all used, citing none of their sources (an org
+        /// setting; default false)
+        #[arg(long)]
+        share_facts: Option<bool>,
         /// Lead advice asked about an error to similar past errors and the PRs that fixed them, from the sentry: and
         /// github: episodes the caller reads (default false)
         #[arg(long)]
@@ -1236,6 +1246,8 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             advice_personal_runs,
             advice_skills,
             advice_learn_exclude,
+            share_people,
+            share_facts,
             error_leads,
             extract,
             extract_model,
@@ -1293,6 +1305,8 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                         .map(String::from)
                         .collect()
                 }),
+                share_people: *share_people,
+                share_facts: *share_facts,
                 error_leads: *error_leads,
                 extract: *extract,
                 extract_model: extract_model.clone(),

@@ -65,6 +65,7 @@ pub mod echo;
 pub mod entity_page;
 pub mod error_leads;
 pub mod extract;
+pub mod facts_share;
 pub mod feedback;
 pub mod harness;
 pub mod learned_from;

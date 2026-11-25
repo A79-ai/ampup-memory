@@ -254,6 +254,8 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
         }
     };
     let shared_source = format!("{}:{}", crate::REMEMBER_SOURCE, crate::origin::SHARED);
+    // The team's shares: a note enough people said, and a fact enough people's own memories showed.
+    let is_share = |source: &str| source == shared_source || crate::facts_share::is_source(source);
     let decided = |e: &Episode| {
         e.document.as_deref().is_some_and(|d| {
             d.starts_with(ENDS) || d.starts_with(DREAM_SAME) || d.starts_with(ALIASES)
@@ -262,7 +264,7 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
     };
     let mut records: Vec<&Episode> = eps
         .values()
-        .filter(|e| decided(e) || e.source == shared_source)
+        .filter(|e| decided(e) || is_share(&e.source))
         .collect();
     records.sort_by_key(|e| std::cmp::Reverse(e.recorded_at.unwrap_or_default()));
     records.truncate(MAX_READ);
@@ -283,7 +285,7 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
     }
     let mut want: Vec<String> = records
         .iter()
-        .filter(|e| e.source != shared_source)
+        .filter(|e| !is_share(&e.source))
         .map(|e| e.episode_id.clone())
         .collect();
     want.extend(reviews.values().map(|(_, id)| id.clone()));
@@ -340,7 +342,7 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
         let gone = !acl.is_empty() && acl.iter().all(|a| a == FORGOTTEN);
         let waiting = acl.iter().any(|a| a == WAITING_ACL);
         let (kind, key, mut parts): (&str, String, Vec<(&'static str, &str)>) =
-            if e.source == shared_source {
+            if is_share(&e.source) {
                 (
                     "share",
                     format!("{}{}", crate::keep::SHARED_KEY, e.episode_id),
@@ -526,7 +528,7 @@ fn summary(d: &Decision) -> String {
     }
 }
 
-fn view(d: &Decision, why: Option<&String>) -> Value {
+fn view(d: &Decision, why: Option<&String>, shared_at: usize) -> Value {
     let facts: Vec<Value> = d
         .facts
         .iter()
@@ -539,8 +541,7 @@ fn view(d: &Decision, why: Option<&String>) -> Value {
         .collect();
     let why = why.cloned().or_else(|| match d.kind {
         "share" => Some(format!(
-            "At least {} people said the same, each in their own memory",
-            crate::keep::SHARED_AT
+            "At least {shared_at} people said the same, each in their own memory"
         )),
         _ => None,
     });
@@ -678,6 +679,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         })
         .collect();
     let reasons = &kept.reasons;
+    let shared_at = crate::keep::people_in(store, scope).await;
     let key = scope.to_string();
     let available = dream::internal_scheduler().unwrap_or(false)
         && crate::extract::Extractor::dream_from_env()
@@ -685,7 +687,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
             .flatten()
             .is_some();
     Ok(json!({
-        "decisions": page.iter().map(|d| view(d, reasons.get(&d.id))).collect::<Vec<_>>(),
+        "decisions": page.iter().map(|d| view(d, reasons.get(&d.id), shared_at)).collect::<Vec<_>>(),
         "next_page": next.flatten(),
         "total": total,
         "counts": counts,
@@ -795,10 +797,11 @@ async fn review(
         .filter(|l| l.kind.as_deref() == Some(dream::REASON_KIND) && l.answer_id == id)
         .filter_map(|l| l.answer.map(|a| (l.answer_id, a)))
         .collect();
+    let shared_at = crate::keep::people_in(store, scope).await;
     Ok(after
         .iter()
         .find(|x| x.id == id)
-        .map(|x| view(x, reasons.get(id)))
+        .map(|x| view(x, reasons.get(id), shared_at))
         .unwrap_or(json!({"id": id})))
 }
 

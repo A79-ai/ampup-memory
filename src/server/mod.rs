@@ -1139,6 +1139,19 @@ pub async fn serve_with(
                             quiet = false;
                             eprintln!("sharing what people said in {scope} failed: {e:#}");
                         }
+                        // The facts of shared predicates enough people's own memories show, as the org's, where
+                        // its admins turned `share_facts` on (`crate::facts_share`); those fewer people back end.
+                        if let Err(e) = crate::log_org::with(
+                            org.as_deref(),
+                            crate::facts_share::share(store, &scope, agg),
+                        )
+                        .await
+                        {
+                            quiet = false;
+                            eprintln!(
+                                "sharing facts people's memories show in {scope} failed: {e:#}"
+                            );
+                        }
                         let due = crate::aggregate::When::Due;
                         let run = crate::aggregate::run_unless_running(
                             store, &scope, agg, due, None, None,
@@ -13550,12 +13563,13 @@ async fn mcp(
             };
             // Where sessions are kept, the lifecycle comes first: a client may read only the instructions' start.
             if writes == Writes::Scope {
+                let shared_at = crate::keep::people_in(&store, scope).await;
                 instructions = format!(
                     "{}\n\n{instructions}",
                     if purpose {
-                        purpose::lifecycle(offers_advice(&listed))
+                        purpose::lifecycle(offers_advice(&listed), shared_at)
                     } else {
-                        lifecycle_instructions(offers_advice(&listed))
+                        lifecycle_instructions(offers_advice(&listed), shared_at)
                     }
                 );
             }
@@ -13589,10 +13603,12 @@ async fn mcp(
                 json!([])
             };
             if may_write && writes != Writes::No {
+                let store = state.store.read().unwrap().clone();
+                let shared_at = crate::keep::people_in(&store, scope).await;
                 tools
                     .as_array_mut()
                     .unwrap()
-                    .push(remember_tool(writes, scope));
+                    .push(remember_tool(writes, scope, shared_at));
             }
             // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, and those learned
             // from runs (`crate::advice`: a note is `advice/<category>/<situation>`).
@@ -13687,7 +13703,8 @@ async fn mcp(
             let store = state.store.read().unwrap().clone();
             // What memory is for, with no call order, where the scope asks (`purpose`).
             if purpose::asks(&store, scope).await {
-                purpose::describe(tools, scope, writes == Writes::Scope);
+                let shared_at = crate::keep::people_in(&store, scope).await;
+                purpose::describe(tools, scope, writes == Writes::Scope, shared_at);
             }
             // Where the org gives each session a branch, the session's writes and reads name it.
             if let Some(org) = scope.org_name()
@@ -15360,7 +15377,7 @@ fn own_entry(who: &Principal) -> String {
         .unwrap_or_else(|| "user:<their email>".into())
 }
 
-fn lifecycle_instructions(advised: bool) -> String {
+fn lifecycle_instructions(advised: bool, shared_at: usize) -> String {
     // Where no hook records the conversation (ChatGPT, Claude Desktop, an IDE without memstore's hooks), what
     // should outlast it is kept only if the agent remembers it, in the turn it is said.
     format!(
@@ -15386,7 +15403,7 @@ fn lifecycle_instructions(advised: bool) -> String {
         } else {
             ""
         },
-        crate::keep::SHARED_AT
+        shared_at
     )
 }
 
@@ -17736,16 +17753,15 @@ async fn document_text(
 }
 
 /// The `remember_memory` tool, as offered where it writes.
-fn remember_tool(writes: Writes, scope: &Scope) -> Value {
+fn remember_tool(writes: Writes, scope: &Scope, shared_at: usize) -> Value {
     let description = match writes {
         Writes::Scope => format!(
             "Add text to this memory ({scope}) as a source episode: get_episode reads it, and start_session \
              hands the user's own back in later conversations. Call it without being asked when the user states \
              a preference, corrects you, or settles a decision or procedure, in that turn, and when they ask you \
              to remember something. It is theirs alone (`for` \"me\", the default): AmpUp Memory shares it with \
-             everyone in {scope} once at least {SHARED_AT} people have said the same. `for` \"team\" is for a \
+             everyone in {scope} once at least {shared_at} people have said the same. `for` \"team\" is for a \
              document or note that isn't anyone's feedback. Never small talk, secrets or raw tool output.",
-            SHARED_AT = crate::keep::SHARED_AT
         ),
         _ => "Queue text (a decision, a meeting note, a thread) for the team memory; facts are \
               extracted from it at the next scheduled ingest (about 15 minutes). By default it's visible to \
