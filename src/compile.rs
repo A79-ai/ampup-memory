@@ -213,12 +213,24 @@ pub fn parse_sources(list: &str) -> Vec<String> {
 }
 
 /// Whether an episode is one of the compile sources: its source has one of the prefixes (any, with `*`).
-/// Documents (skills, notes, other kept-in-versions writes) are never sources.
-fn selects(sources: &[String], source: &str, document: Option<&str>) -> bool {
-    document.is_none()
-        && sources
-            .iter()
-            .any(|p| p == "*" || source.starts_with(p.as_str()))
+/// Documents (skills, notes, other kept-in-versions writes) are never sources, but for a file or a web page a person
+/// added in Studio (`/learn`, [`crate::extract::ADDED`]`<who>/file/<name>` or `<who>/web/<address>`): that one is
+/// named by its document key, so
+/// `starter/added/` compiles every file added there (its source, `mcp:remember_memory:<who>:...`, is every note's).
+pub(crate) fn selects(sources: &[String], source: &str, document: Option<&str>) -> bool {
+    let name = match document {
+        None => source,
+        Some(d)
+            if d.starts_with(crate::extract::ADDED)
+                && (d.contains("/file/") || d.contains("/web/")) =>
+        {
+            d
+        }
+        Some(_) => return false,
+    };
+    sources
+        .iter()
+        .any(|p| p == "*" || name.starts_with(p.as_str()))
 }
 
 /// Sources per model call, and their text in all: `AMPUP_MEMORY_COMPILE_BATCH` (default 12; a scope's `compile_batch`
@@ -603,6 +615,140 @@ pub(crate) fn is_index(key: &str) -> bool {
 
 fn index_key(acl: &[String]) -> String {
     format!("{SKILLS}index{}", audience_suffix(acl))
+}
+
+/// Most skills [`citing`] looks at.
+const MAX_CITING: usize = 500;
+/// Most skill versions [`SEEN`] holds before it starts over.
+const MAX_SEEN: usize = 4096;
+/// Each skill version's slug, title and sources, by its episode id: a version never changes, so its body is read
+/// once, not at every look at what an import went into.
+/// A skill version's slug, title and sources ([`citing`]); none where its body isn't a skill.
+type Seen = Option<(String, String, Vec<String>)>;
+static SEEN: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Seen>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The current skills `who` may read on `session` that rest on any of `ids`, by episode: each one's slug and title
+/// (its first heading), in key order. Looks at most [`MAX_CITING`] skills; reads only the versions not seen before.
+pub(crate) async fn citing(
+    store: &Store,
+    session: &crate::Session,
+    who: &Principal,
+    ids: &std::collections::HashSet<String>,
+) -> Result<HashMap<String, Vec<(String, String)>>> {
+    let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let vis = session.vis();
+    // Each skill's current version the reader may read: the newest one they see.
+    let current: Vec<String> = vis
+        .document_versions(SKILLS)
+        .into_iter()
+        .filter(|(k, _)| !is_index(k))
+        .filter_map(|(_, versions)| {
+            versions
+                .into_iter()
+                .find(|id| vis.can_see_episode(id, who))
+                .map(String::from)
+        })
+        .take(MAX_CITING)
+        .collect();
+    for id in current {
+        let known = SEEN.lock().unwrap().get(&id).cloned();
+        let meta = match known {
+            Some(m) => m,
+            None => {
+                let m = session
+                    .episode_body(store, who, &id)
+                    .await?
+                    .and_then(|body| parse_skill(&body))
+                    .map(|(meta, text)| {
+                        let title = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("# "))
+                            .unwrap_or(&meta.slug)
+                            .to_string();
+                        (meta.slug, title, meta.sources)
+                    });
+                let mut seen = SEEN.lock().unwrap();
+                if seen.len() >= MAX_SEEN {
+                    seen.clear();
+                }
+                seen.insert(id.clone(), m.clone());
+                m
+            }
+        };
+        let Some((slug, title, sources)) = meta else {
+            continue;
+        };
+        for src in sources.iter().filter(|e| ids.contains(*e)) {
+            out.entry(src.clone())
+                .or_default()
+                .push((slug.clone(), title.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// The compiler this server runs (`AMPUP_MEMORY_COMPILE`…, as it started): none where it compiles nothing.
+static COMPILER: std::sync::LazyLock<Option<Extractor>> =
+    std::sync::LazyLock::new(|| Extractor::compile_from_env().ok().flatten());
+
+/// Whether a scope's imports are compiled here, and by which compilers: what an import's standing with compile
+/// ([`Standing::of`]) is read against.
+pub(crate) struct Standing {
+    /// The scope's compile sources, where this server compiles the scope at all; else none.
+    sources: Vec<String>,
+    /// The compiler ids its sources compile under now ([`plan`], [`compiler_id_with`]).
+    ids: Vec<String>,
+}
+
+impl Standing {
+    /// As `serve`'s compile loop decides it: a compile model on this server, and the scope's admins not having
+    /// turned compiling off, and compile sources.
+    pub(crate) fn of(dir: Option<&crate::people::directory::Directory>, scope: &Scope) -> Self {
+        let on = COMPILER.is_some() && dir.is_some_and(|d| d.compiles(scope));
+        let (Some(cx), true) = (COMPILER.as_ref(), on) else {
+            return Self {
+                sources: vec![],
+                ids: vec![],
+            };
+        };
+        let sources = sources_for(dir, scope);
+        let cx = scoped_models(cx, dir, scope);
+        let ids = plan(dir, scope, &sources)
+            .iter()
+            .map(|(srcs, opts)| compiler_id_with(srcs, &cx, opts))
+            .collect();
+        Self { sources, ids }
+    }
+
+    /// Where an episode stands: `compiled` (a current compiler read it), `failed` (it gave up on it), `pending`
+    /// (a source it will read), or `off` (not a source here, or this server compiles nothing). `reads` are the
+    /// episode's reads (reader, facts), as `Store::episode_reads` gives them.
+    pub(crate) fn state(
+        &self,
+        source: &str,
+        document: Option<&str>,
+        reads: &[(String, i64)],
+    ) -> &'static str {
+        let mine = |by: &str| self.ids.iter().any(|id| id == by);
+        if reads.iter().any(|(by, n)| mine(by) && *n != FAILED_TRY) {
+            "compiled"
+        } else if reads
+            .iter()
+            .filter(|(by, n)| mine(by) && *n == FAILED_TRY)
+            .count()
+            >= crate::EXTRACT_TRIES
+        {
+            "failed"
+        } else if selects(&self.sources, source, document) {
+            "pending"
+        } else {
+            "off"
+        }
+    }
 }
 
 /// A skill document's meta line and text.

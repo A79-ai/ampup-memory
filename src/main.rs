@@ -1356,6 +1356,11 @@ fn jemalloc_stats() -> String {
 }
 
 fn main() -> Result<()> {
+    // A document read for the server in a process of its own (`memstore::doc_text::isolated`): before anything starts.
+    let mut args = std::env::args();
+    if args.nth(1).as_deref() == Some(memstore::doc_text::CHILD_ARG) {
+        memstore::doc_text::child_main(&args.next().unwrap_or_default());
+    }
     // Under the background service (or `serve --local --background`): this process writes its own log, capped.
     // SAFETY: first in main: no other thread runs yet.
     unsafe { memstore::service::own_log_from_env() };

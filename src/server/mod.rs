@@ -6436,11 +6436,11 @@ async fn handle(
         .and_then(|v| v.to_str().ok()?.parse::<usize>().ok())
         .is_some_and(|n| n > max_body)
     {
-        // What `/learn` takes is said: a recording is sent whole, so a larger one can't be added this way.
+        // What `/learn` takes is said: send large files in requests of their own (a recording in parts).
         let error = match learn_route {
             true => format!(
-                "request too large: at most {} MB is added a request, and a recording is sent whole, so a larger \
-                 one can't be added this way yet",
+                "request too large: at most {} MB is added a request: send a large file in a request of its own \
+                 (a recording in parts, kind \"part\")",
                 MAX_INGEST_BODY >> 20
             ),
             false => "request too large".to_string(),

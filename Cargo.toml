@@ -79,6 +79,12 @@ ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 p256 = { version = "0.13", features = ["jwk", "pem"] }
 rsa = { version = "0.9", features = ["pem"] }
 tempfile = "3.27.0"
+# Text out of the PDFs and Word files added in Studio (src/doc_text.rs).
+pdf-extract = "0.12"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
+# A web page added in Studio, as Markdown (src/doc_text.rs).
+htmd = "0.6"
 
 [package]
 name = "memstore"
@@ -164,6 +170,10 @@ prometheus.workspace = true
 schemars.workspace = true
 ed25519-dalek.workspace = true
 p256.workspace = true
+pdf-extract.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+htmd.workspace = true
 
 [dev-dependencies]
 rand.workspace = true
