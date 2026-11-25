@@ -3739,9 +3739,9 @@ pub fn valid_auth0_org(id: &str) -> bool {
 }
 
 impl Change {
-    /// Whether an operator (`SignIn::operator`) may make this change in `dir`, as an admin key would:
-    /// create an org, bind (or rebind) it to Auth0, set its admins and members, choose its models, and make or
-    /// revoke its `ingest` keys (the control plane's feed into a new org; an ingest key only writes). Nothing else an
+    /// Whether an operator (`SignIn::operator`) or a super admin (`SignIn::super_admin`) may make this change in
+    /// `dir`, as an admin key would: create an org, bind (or rebind) it to Auth0, set its admins and members, set any
+    /// of its or its teams' settings (its models, training log and reads included), and make or revoke its `ingest` keys (the control plane's feed into a new org; an ingest key only writes). Nothing else an
     /// admin key may do (delete an org, its teams, other keys, providers, domains, profile, imports) is
     /// theirs directly, but an admin they make, themselves included, holds everything an org admin holds
     /// there: an ingest key reaches no further than that.
@@ -3757,46 +3757,9 @@ impl Change {
             | Change::DeclineSignIn { .. }
             | Change::SetNames { .. }
             | Change::SetLimits { .. } => true,
-            // An org's models, its training log, which scopes its readers also search and which sign-ins it
-            // takes (as binding it to Auth0 is theirs), and nothing else of its settings.
-            Change::SetSettings { settings, .. } => {
-                (settings.sets_models()
-                    || settings.train_log.is_some()
-                    || settings.advice_traces.is_some()
-                    || settings.reads.is_some()
-                    || settings.require_mfa.is_some()
-                    || settings.require_sso.is_some())
-                    && settings.compile.is_none()
-                    && settings.advice.is_none()
-                    && settings.advice_procedures.is_none()
-                    && settings.advice_evidence.is_none()
-                    && settings.advice_learn_people.is_none()
-                    && settings.advice_personal_runs.is_none()
-                    && settings.advice_skills.is_none()
-                    && settings.advice_learn_exclude.is_none()
-                    && settings.share_people.is_none()
-                    && settings.share_facts.is_none()
-                    && settings.extract.is_none()
-                    && settings.classic_ranking.is_none()
-                    && settings.freshness.is_none()
-                    && settings.conflicts.is_none()
-                    && settings.advice_curation.is_none()
-                    && settings.advice_automated.is_none()
-                    && settings.advice_eval.is_none()
-                    && settings.purge.is_none()
-                    && settings.profile.is_none()
-                    && settings.transcripts.is_none()
-                    && settings.instructions.is_none()
-                    && settings.notes_dream.is_none()
-                    && settings.fact_checks.is_none()
-                    && settings.notes_decide.is_none()
-                    && settings.activity.is_none()
-                    && settings.session_branches.is_none()
-                    && settings.auto_review.is_none()
-                    && settings.schema_growth.is_none()
-                    && settings.pii.is_none()
-                    && settings.digest.is_none()
-            }
+            // Any of an org's or team's settings, as its admins set them: the platform's support tunes an org it is
+            // helping (its advice, compiling, sharing, models, sign-ins) without making itself the org's admin.
+            Change::SetSettings { .. } => true,
             Change::CreateKey { role, .. } => *role == KeyRole::Ingest,
             Change::RevokeKey { org, name } | Change::SetKeySources { org, name, .. } => dir
                 .orgs
@@ -4306,9 +4269,11 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
     if let Some(p) = &actor.via.platform {
         crate::people::tenants::platform_may(dir, p, change)?;
     }
-    // An operator makes the changes that are theirs as an admin key would, and no other.
+    // An operator, or a super admin (`AMPUP_MEMORY_SUPER_ADMINS`, their own sign-in), makes the changes that are an
+    // operator's as an admin key would, and no other.
     let superuser = actor.superuser
-        || (actor.via.operator && change.operators(dir))
+        || ((actor.via.operator || (actor.via.super_admin && actor.via.key.is_none()))
+            && change.operators(dir))
         || actor.via.provisioner.is_some()
         || actor.via.platform.is_some();
     // Creating and deleting orgs is the catalog owner's; the rest is the org's admins'.
