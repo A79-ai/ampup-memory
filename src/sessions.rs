@@ -768,6 +768,25 @@ type Buffer = std::collections::HashMap<Key, Held>;
 static BUFFER: std::sync::LazyLock<std::sync::Mutex<Buffer>> =
     std::sync::LazyLock::new(Default::default);
 static VERSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What sessions hold in this process, for the server's memory log: rows not committed yet and their bytes,
+/// and the sessions whose hook state is tracked.
+pub fn memory_report() -> String {
+    let (held, bytes) = {
+        let b = BUFFER.lock().unwrap();
+        (
+            b.len(),
+            b.values()
+                .map(|h| crate::qa_log::logged_bytes(&h.l))
+                .sum::<usize>(),
+        )
+    };
+    format!(
+        "sessions held {held} ({} MB), tracked {}",
+        bytes >> 20,
+        ASKED.lock().unwrap().len()
+    )
+}
 /// Rows held that make [`flush_every`] flush before its interval is up.
 const FLUSH_ROWS: usize = 500;
 /// Rows held past which no session is opened (the catalog has been refusing the flush).

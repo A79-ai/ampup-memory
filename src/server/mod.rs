@@ -1924,10 +1924,12 @@ pub async fn serve_with(
             loop {
                 let store = st.store.read().unwrap().clone();
                 eprintln!(
-                    "memory: {} | store: {} | search: {}",
+                    "memory: {} | store: {} | search: {} | {} | {}",
                     crate::metrics::process_memory(),
                     store.memory_report(),
-                    search::memory_report()
+                    search::memory_report(),
+                    crate::qa_log::memory_report(),
+                    crate::sessions::memory_report()
                 );
                 tokio::time::sleep(Duration::from_secs(memory_every)).await;
             }

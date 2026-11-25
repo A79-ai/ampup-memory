@@ -1015,6 +1015,66 @@ type Decoded = (Arc<Vec<arrow_array::RecordBatch>>, Chunks);
 static DECODED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Decoded>>> =
     std::sync::LazyLock::new(Default::default);
 
+/// Roughly how many bytes `l` holds: its text, its lists and its session part (serialized length).
+pub fn logged_bytes(l: &Logged) -> usize {
+    let opt = |o: &Option<String>| o.as_ref().map_or(0, |s| s.len());
+    std::mem::size_of::<Logged>()
+        + l.answer_id.len()
+        + l.asker.len()
+        + opt(&l.goal)
+        + l.question.len()
+        + opt(&l.answer)
+        + opt(&l.rating)
+        + l.cited
+            .iter()
+            .chain(&l.episodes)
+            .map(|s| s.len() + 24)
+            .sum::<usize>()
+        + opt(&l.kind)
+        + opt(&l.reward_reason)
+        + l.session
+            .as_ref()
+            .map_or(0, |p| serde_json::to_vec(p).map_or(0, |v| v.len()))
+}
+
+/// What the decoded log holds, for the server's memory log: scopes, rows, the snapshots' Arrow bytes (kept
+/// alive here even once the table cache drops them) and the decoded rows' bytes (every 20th row sized).
+pub fn memory_report() -> String {
+    let all: Vec<(String, Decoded)> = DECODED
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let (mut rows, mut batches, mut decoded, mut largest) = (0, 0, 0, (0, String::new()));
+    for (name, (b, d)) in &all {
+        let n: usize = d.iter().map(|c| c.len()).sum();
+        let arrow: usize = b.iter().map(|b| b.get_array_memory_size()).sum();
+        let mut sampled = (0, 0);
+        for r in d.iter().flat_map(|c| c.iter()).step_by(20) {
+            sampled = (
+                sampled.0 + 1,
+                sampled.1 + logged_bytes(&r.logged) + r.commit.len(),
+            );
+        }
+        let bytes = (sampled.1 * n).checked_div(sampled.0).unwrap_or(0);
+        rows += n;
+        batches += arrow;
+        decoded += bytes;
+        if arrow + bytes > largest.0 {
+            largest = (arrow + bytes, name.clone());
+        }
+    }
+    format!(
+        "qa_log {} scopes {rows} rows, arrow {} MB, decoded ~{} MB (largest {} {} MB)",
+        all.len(),
+        batches >> 20,
+        decoded >> 20,
+        largest.1,
+        largest.0 >> 20
+    )
+}
+
 /// A batch's identity: its first column, shared by every read of the same data file.
 fn batch_id(b: &arrow_array::RecordBatch) -> usize {
     Arc::as_ptr(b.column(0)) as *const () as usize
