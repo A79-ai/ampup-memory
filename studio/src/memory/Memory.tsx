@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
 import { ApiError, browse, me as loadMe } from "./api";
 import { displayName } from "./format";
 import { Agent } from "./agent";
@@ -427,6 +428,11 @@ export interface MemoryStudioProps {
   navigation?: "sidebar" | "host";
   /** The sections this person has, and the one open, each time they change (for a host that draws them). */
   onNavigation?: (nav: StudioNavigation) => void;
+  /**
+   * With `host` navigation, an element of the host's (its sidebar's foot, say) where the memory and branch pickers
+   * are drawn instead of in a bar above the section.
+   */
+  pickersIn?: HTMLElement | null;
 }
 
 /** A section the host may draw: its link is the hash to set on the page that shows the studio. */
@@ -467,6 +473,7 @@ export function MemoryStudio({
   connect,
   navigation = "sidebar",
   onNavigation,
+  pickersIn,
 }: MemoryStudioProps) {
   const hostNav = navigation === "host";
   // Every call the pages make below goes through it.
@@ -738,7 +745,18 @@ export function MemoryStudio({
   }, [navigationKey, onNavigation]);
 
   const nav = hostNav ? (
-    pickers ? (
+    pickersIn ? (
+      pickers ? (
+        createPortal(
+          <div className="memory-studio studio-pickers-root" data-studio-theme={theme}>
+            <div className="memory studio-pickers-host" aria-label="Memory being read">
+              {pickers}
+            </div>
+          </div>,
+          pickersIn,
+        )
+      ) : null
+    ) : pickers ? (
       <div className="memory studio-bar" aria-label="Memory being read">
         {pickers}
       </div>
