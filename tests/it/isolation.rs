@@ -4913,11 +4913,73 @@ async fn a_platform_key_reaches_only_the_tenants_it_names() {
         }
     }
 
+    // A person's own document, kept in versions under its key: they read its newest version; another user of the
+    // tenant, the tenant itself and another platform's tenant of the same id read nothing of it.
+    for version in ["xdocfirst rep notes", "xdocsecond rep notes"] {
+        let (status, body) = platform_call(
+            s,
+            Method::POST,
+            "/ingest",
+            ACME_KEY,
+            &as_user("t_x", "u1"),
+            Some(
+                &json!({"episodes": [{"source": "note:xdoc", "document": "rep/u1", "body": version,
+                                       "occurred_at": now, "acl": ["user:u1"]}]}),
+            ),
+        )
+        .await;
+        assert_eq!(status, 200, "a version of u1's document: {body}");
+    }
+    let doc = json!({"calls": [["rep/u1"]]});
+    for (key, tenant, user, want) in [
+        (ACME_KEY, "t_x", "u1", Some("xdocsecond")),
+        (ACME_KEY, "t_x", "u2", None),
+        (GLOBEX_KEY, "t_x", "u1", None),
+    ] {
+        let who = format!("{key} {tenant}/{user}");
+        let (status, body) = platform_call(
+            s,
+            Method::POST,
+            "/document",
+            key,
+            &as_user(tenant, user),
+            Some(&doc),
+        )
+        .await;
+        assert_eq!(status, 200, "{who} /document: {body}");
+        let reply = &serde_json::from_str::<Value>(&body).unwrap()["replies"][0];
+        match want {
+            Some(tag) => {
+                let text = reply["text"].as_str().unwrap_or_default();
+                assert!(
+                    text.contains(tag) && !text.contains("xdocfirst"),
+                    "{who} reads the newest version: {body}"
+                );
+            }
+            None => assert!(reply.is_null(), "{who} reads nothing: {body}"),
+        }
+    }
+    let (status, body) = platform_call(
+        s,
+        Method::POST,
+        "/document",
+        ACME_KEY,
+        &as_user("t_x", ""),
+        Some(&doc),
+    )
+    .await;
+    assert_eq!(
+        status, 403,
+        "the tenant itself reads no one's document: {body}"
+    );
+    assert!(body.contains("user_required"), "{body}");
+
     // Without a tenant a platform key reads and writes nothing; it says who it is, and lists its tenants.
     for path in [
         "/search",
         "/query",
         "/episode",
+        "/document",
         "/ingest",
         "/remember",
         "/sessions",
