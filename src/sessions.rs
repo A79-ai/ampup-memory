@@ -1912,12 +1912,12 @@ async fn commit_holding(
     hold: impl Send + 'static,
 ) -> Result<()> {
     let one = std::slice::from_ref(ep);
+    crate::phases::mark("end: waiting its turn");
     let turn = one_write(scope, &ep.episode_id).await;
-    if store
-        .held_but_time(scope, one)
-        .await?
-        .contains(&ep.episode_id)
-    {
+    crate::phases::mark("end: held check");
+    let held = store.held_but_time(scope, one).await?;
+    crate::phases::mark("end: held checked");
+    if held.contains(&ep.episode_id) {
         eprintln!(
             "sessions {scope}: {} held on main already, not written again",
             ep.episode_id
@@ -3593,6 +3593,7 @@ pub async fn end(
         None => None,
     };
     // The transcript given, else the last conversation the session was sent (its episode).
+    crate::phases::mark("end: transcript");
     let transcript = match (text(args, "transcript"), s.conversation.take()) {
         _ if discard => None,
         (Some(t), _) => Some(crate::hook::redact(&tail(t, MAX_TRANSCRIPT))),
@@ -3698,9 +3699,11 @@ pub async fn end(
         .as_deref()
         .map(crate::session_prs::merges_in)
         .unwrap_or_default();
+    // The asker's own sessions only, all a merge reads (`repo_of`, `reach`): not a copy of the whole log.
+    crate::phases::mark("end: merges");
     let others = match merges.is_empty() {
         true => vec![],
-        false => list(store, scope).await?,
+        false => list_where(store, scope, |l| l.asker == asker).await?,
     };
     let event = crate::session_prs::Event {
         kind: "merged".into(),

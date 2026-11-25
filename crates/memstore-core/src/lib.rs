@@ -5502,8 +5502,11 @@ impl Store {
         {
             return Err(l.into());
         }
+        crate::phases::mark("commit: reserving");
         let capped = workspace::reserve(self, episodes.len()).await?;
+        crate::phases::mark("commit: workspace limits");
         let _workspace = workspace::check_write(self, scope, episodes.len(), facts.len()).await?;
+        crate::phases::mark("commit: closures");
         let ends: Vec<(&str, i64)> = closures
             .iter()
             .map(|c| (c.fact_id.as_str(), c.valid_to))
@@ -5513,8 +5516,11 @@ impl Store {
             .map(|c| (c.episode_id.as_str(), episodes))
             .collect();
         self.check_closures(scope, branch, &ends, &cited).await?;
+        crate::phases::mark("commit: typing facts");
         let facts = &self.typed(scope, branch, facts, adds).await?;
+        crate::phases::mark("commit: about");
         self.check_about(scope, branch, episodes).await?;
+        crate::phases::mark("commit: queued");
         // Main always exists; only a named branch needs a ledger read to check.
         if branch != MAIN {
             let ledger = self.ledger(scope).await?;
@@ -5557,7 +5563,8 @@ impl Store {
         }
         let committed = wait
             .await
-            .map_err(|_| anyhow::anyhow!("the group-commit leader stopped"))?
+            .map_err(|_| anyhow::anyhow!("the group-commit leader stopped"))
+            .inspect(|_| crate::phases::mark("commit: landed"))?
             // The leader hands each commit its outcome as text (one failure can be several commits'); an owner's
             // refusal is typed again here, so a caller can tell it apart (`commit_extracted_on`).
             .map_err(
