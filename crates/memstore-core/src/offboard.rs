@@ -3582,7 +3582,7 @@ async fn export_facts(
             let shown = match reader {
                 None => {
                     vis.committed.contains(&commit)
-                        && !vis.retracted_facts.contains(&f.fact_id)
+                        && !vis.withheld(&f)
                         && !f
                             .source_episodes
                             .iter()

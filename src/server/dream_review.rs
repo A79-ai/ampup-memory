@@ -328,7 +328,7 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
     // dream's record aside: it is the decision, not its evidence).
     let readable = |c: &str, f: &Fact| {
         vis.committed.contains(c)
-            && !vis.retracted_facts.contains(&f.fact_id)
+            && !vis.withheld(f)
             && f.source_episodes
                 .iter()
                 .all(|e| eps.get(e).is_some_and(decided) || vis.can_see_episode(e, reader))

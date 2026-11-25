@@ -401,6 +401,32 @@ async fn hits(s: &str, sel: &str, bearer: &str, query: &str) -> HashMap<String, 
     out
 }
 
+/// Every fact value `/search` serves `bearer` for `query`, those grouped under another hit's entity included.
+async fn values_served(s: &str, sel: &str, bearer: &str, query: &str) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(o) => {
+                if o.contains_key("fact_id") {
+                    out.push(o["value"].as_str().unwrap_or_default().into());
+                }
+                o.values().for_each(|v| walk(v, out));
+            }
+            Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let (status, text) = post(
+        &format!("{s}/search{sel}"),
+        bearer,
+        &json!({"data": [[0, query, 50]]}),
+    )
+    .await;
+    assert_eq!(status, 200, "/search{sel}: {text}");
+    let mut out = vec![];
+    walk(&serde_json::from_str(&text).unwrap(), &mut out);
+    out
+}
+
 /// `POST /feedback` as `bearer`: the HTTP status and the raw answer.
 async fn feedback(
     s: &str,
@@ -1643,6 +1669,132 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         !body.contains("xqalicepasted"),
         "what she forgot is read: {body}"
     );
+    // Only part of a note goes: Carol forgets the fact drawn from one sentence of it, by its id. No one reads that
+    // fact, a copy drawn again from another record of her words (a second record of the same conversation), or a
+    // passage of hers holding the sentence. The note's other fact stays, the same sentence in Bob's words stays,
+    // Bob may not forget her fact, and she may not forget one his words support too.
+    let sentence = "This week's xqoncall engineer for xqledger is Priya Raman (pager @praman).";
+    let note = remember(
+        s,
+        "?org=acme",
+        &carol,
+        &format!("xqledger runs on cluster xqblue7. {sentence}"),
+    )
+    .await;
+    let again = remember(
+        s,
+        "?org=acme",
+        &carol,
+        &format!("From the session: {sentence}"),
+    )
+    .await;
+    let bobs = remember(s, "?org=acme", &bob, sentence).await;
+    let quoted = |value: &str, from: &str, quote: &str| {
+        let mut f = Fact::new("deal:xqledger", "owner", value);
+        f.source_episodes = vec![from.to_string()];
+        f.quote = Some(quote.to_string());
+        f
+    };
+    let oncall = quoted("xqpriya", &note, sentence);
+    let facts = [
+        oncall.clone(),
+        quoted("xqblue7", &note, "xqledger runs on cluster xqblue7"),
+        quoted(
+            "xqpriyacopy",
+            &again,
+            "xqoncall engineer for xqledger is Priya Raman",
+        ),
+        quoted("xqpriyabob", &bobs, sentence),
+        {
+            let mut both = quoted("xqpriyaboth", &note, sentence);
+            both.source_episodes.push(bobs.clone());
+            both
+        },
+    ];
+    let both = facts[4].fact_id.clone();
+    store.commit(&acme, "extractor", &[], &facts).await.unwrap();
+    index(&store, std::slice::from_ref(&acme)).await;
+    // Within the server's staleness window.
+    let t = Instant::now();
+    loop {
+        let found = values_served(s, "?org=acme", &carol, "xqledger xqoncall priya cluster").await;
+        if [
+            "xqpriya",
+            "xqblue7",
+            "xqpriyacopy",
+            "xqpriyabob",
+            "xqpriyaboth",
+        ]
+        .iter()
+        .all(|v| found.iter().any(|f| f == v))
+        {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "not found before the forget: {found:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let as_bob = |name: &str, args: Value| {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": name, "arguments": args}});
+        let who = bob.clone();
+        async move { post(&format!("{s}/mcp?org=acme"), &who, &call).await.1 }
+    };
+    let body = as_bob("forget_memory", json!({"fact_id": oncall.fact_id})).await;
+    assert!(
+        body.contains("no fact") && !body.contains("forgot fact"),
+        "Bob forgot a fact drawn from Carol's words: {body}"
+    );
+    let found = values_served(s, "?org=acme", &carol, "xqledger xqoncall priya cluster").await;
+    assert!(found.iter().any(|f| f == "xqpriya"), "{found:?}");
+    let passages = json!({"data": [[0, {"find": "passages", "text": "xqoncall xqledger priya", "limit": 100}]]});
+    let (status, body) = post(&format!("{s}/query?org=acme"), &carol, &passages).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(&note[..16]) && body.contains(&again[..16]),
+        "her passages aren't found before the forget: {body}"
+    );
+    let body = tool("forget_memory", json!({"fact_id": both})).await;
+    assert!(
+        body.contains("no fact") && !body.contains("forgot fact"),
+        "Carol forgot a fact Bob's words support too: {body}"
+    );
+    let body = tool("forget_memory", json!({"fact_id": oncall.fact_id})).await;
+    assert!(
+        body.contains(&format!("forgot fact {}", oncall.fact_id)),
+        "{body}"
+    );
+    for who in [&carol, &bob, &alice] {
+        let found = values_served(s, "?org=acme", who, "xqledger xqoncall priya cluster").await;
+        for v in ["xqpriya", "xqpriyacopy"] {
+            assert!(
+                !found.iter().any(|f| f == v),
+                "{who} is served {v}, which Carol forgot: {found:?}"
+            );
+        }
+        assert!(
+            !found.iter().any(|f| f.contains("xqblue7. This week")),
+            "{who} is served Carol's note holding what she forgot: {found:?}"
+        );
+        for v in ["xqblue7", "xqpriyabob", "xqpriyaboth"] {
+            assert!(
+                found.iter().any(|f| f == v),
+                "{who} lost {v}, which nobody forgot: {found:?}"
+            );
+        }
+        let (status, body) = post(&format!("{s}/query?org=acme"), who, &passages).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            !body.contains(&note[..16]) && !body.contains(&again[..16]),
+            "{who} is served a passage of Carol's holding what she forgot: {body}"
+        );
+        assert!(
+            body.contains(&bobs[..16]),
+            "{who} lost Bob's passage: {body}"
+        );
+    }
     let forgot = dir.path().join("export-forgot");
     let (ok, out, err) = memstore(
         &home,
@@ -1817,11 +1969,14 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         );
     }
     let done: Value = serde_json::from_str(&body).unwrap();
-    // Her four notes, both parts of her advice trace, her session transcript's three versions of two parts (the
-    // two she forgot too) and her session's conversation so far.
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 10, "{body}");
-    // Her facts: three extracted, and her four notes' own (each note is a fact citing it alone).
-    assert_eq!(done["forgotten"]["acme"]["facts"], 7, "{body}");
+    // Her six notes with the records of what she was served before the last two, both parts of her advice trace,
+    // her session transcript's three versions of two parts (the two she forgot too) and her session's conversation
+    // so far.
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 14, "{body}");
+    // Her facts: seven extracted (the one she forgot and one Bob's words support too among them), and her six
+    // notes' own (each note is a fact citing it alone). The sentence she forgot goes with them.
+    assert_eq!(done["forgotten"]["acme"]["facts"], 13, "{body}");
+    assert_eq!(done["forgotten"]["acme"]["quotes"], 1, "{body}");
     // Her ownership, her decision and the proposal built on her note are in no file; the entity is unowned, the
     // inbox doesn't list the proposal, and a change to the entity publishes without review.
     for t in [

@@ -1132,6 +1132,7 @@ pub async fn search(
         vis.can_see_episode(&p.episode_id, who)
             && filter.matches(p)
             && vis.is_current(&p.episode_id, who, filter.occurred_to)
+            && !vis.holds_forgotten(&p.source, &p.text)
     };
     let tail = tail(store, scope, &files, &index.held).await?;
     mark!("tail");

@@ -13637,13 +13637,12 @@ async fn mcp(
                         answered with: no one reads it or the facts drawn from it any more. Only its author may. \
                         Given `matching` (words of it) instead, it forgets nothing: it lists your notes that hold \
                         them, with their ids, and the facts drawn from them that hold the words. When only part of a \
-                        note should go (one thing in it stopped being true), forget that fact by its `fact_id` with \
-                        the user's words as `reason`: it ends, history kept, and the rest of the note stays. Forget a \
-                        whole note only when the user wants all of it gone, confirmed first.",
+                        note should go, forget that fact by its `fact_id`: search serves no one it, or the sentence it \
+                        came from in what you wrote, and the rest of the note stays. Forget a whole note only \
+                        when the user wants all of it gone, confirmed first.",
                     "inputSchema": {"type": "object", "properties": {
                         "episode_id": {"type": "string"},
-                        "fact_id": {"type": "string", "description": "One fact to end, from a `matching` answer or search_memory"},
-                        "reason": {"type": "string", "description": "With fact_id: why, in the user's words"},
+                        "fact_id": {"type": "string", "description": "One fact of yours to forget, from a `matching` answer or search_memory"},
                         "matching": {"type": "string", "description": "Words of the note, when you don't have its id"},
                     }},
                 }));
@@ -14108,19 +14107,7 @@ async fn mcp(
                     let matching =
                         args["matching"].as_str().filter(|m| eid.is_empty() && !m.trim().is_empty());
                     match (fact, matching) {
-                        (Some(f), _) => {
-                            let reason = args["reason"]
-                                .as_str()
-                                .filter(|r| !r.trim().is_empty())
-                                .unwrap_or("the user asked to forget it");
-                            let mut a = json!({"fact_id": f, "reason": reason});
-                            if let Some(acl) = args.get("acl") {
-                                a["acl"] = acl.clone();
-                            }
-                            Box::pin(close(state, &store, scope, who, &a))
-                                .await
-                                .map(|(fact, ep)| format!("ended fact {fact}; the reason is episode {ep}"))
-                        }
+                        (Some(f), _) => Box::pin(forget_fact(&store, scope, who, f.trim())).await,
                         // Words, not an id: the caller's own notes that hold them, forgetting nothing yet.
                         (None, Some(m)) => Box::pin(forget_matching(session, &store, scope, who, m)).await,
                         (None, None) => forget(state, &store, scope, who, eid).await,
@@ -18099,8 +18086,8 @@ async fn forget_matching(
     if !parts.is_empty() {
         out.push_str(&format!(
             "What was drawn from what you remembered that holds those words:\n{}\nWhen only that part stopped \
-             being true or should no longer be used, forget each with forget_memory by its fact_id, the user's \
-             words as the reason: it ends, and the rest of each note stays. ",
+             being true or should no longer be used, forget each with forget_memory by its fact_id: no one reads \
+             it or the sentence it came from any more, and the rest of each note stays. ",
             parts.join("\n")
         ));
     }
@@ -18108,6 +18095,48 @@ async fn forget_matching(
         "Forget a whole note by its episode_id only when the user wants all of it gone; confirm with them first.",
     );
     Ok(out)
+}
+
+/// `forget_memory` with a `fact_id`: forget one fact drawn only from the caller's own words (a note, a session's
+/// record), and the sentence it quotes wherever they wrote it ([`Store::forget_fact`]): what is left of the note
+/// stays. The same answer for a fact that isn't theirs as for one that doesn't exist.
+async fn forget_fact(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    fact_id: &str,
+) -> Result<String> {
+    let missing = || {
+        ToolError(format!(
+            "no fact {fact_id} drawn from what you remembered in {scope}"
+        ))
+    };
+    let Some(fact) = store.fact_seen(scope, who, fact_id).await? else {
+        return Err(missing().into());
+    };
+    let vis = store.visibility(scope, MAIN).await?;
+    let me = crate::origin::sayer_id(&format!("{REMEMBER_SOURCE}:{}", who.user()));
+    // Every word it cites is theirs: a fact someone else's words also support isn't one person's to take away.
+    if fact.source_episodes.is_empty()
+        || !fact
+            .source_episodes
+            .iter()
+            .all(|e| vis.episode_sayer(e) == Some(me))
+    {
+        return Err(missing().into());
+    }
+    store
+        .forget_fact(scope, who.user(), fact_id, fact.quote.as_deref())
+        .await?;
+    Ok(match fact.quote {
+        Some(q) => format!(
+            "forgot fact {fact_id}: search serves no one it, or {q:?} from what you wrote, any more"
+        ),
+        None => format!(
+            "forgot fact {fact_id}: search serves no one it any more (it quotes no sentence, so other facts drawn from the \
+             same words stay)"
+        ),
+    })
 }
 
 /// `forget_memory` and `/forget`: forget an episode the caller remembered. The same answer for an episode

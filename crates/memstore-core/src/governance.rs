@@ -2737,7 +2737,7 @@ impl Store {
             .iter()
             .filter(|(c, f)| {
                 main.contains(c)
-                    && !vis.retracted_facts.contains(&f.fact_id)
+                    && !vis.withheld(f)
                     && !ended.contains(&f.fact_id)
                     && f.valid_to.is_none_or(|t| t > now)
             })
