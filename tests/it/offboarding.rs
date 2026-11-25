@@ -1840,7 +1840,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert!(body.contains("forgot") && body.contains(&vault), "{body}");
     let drawn = [
         quoted("xqdana", &vault, gone),
-        quoted("xqgreen3", &vault, "xqvault runs on cluster xqgreen3"),
+        // Worded as extraction words it, not as the note does: search shows what the note said beside it.
+        quoted(
+            "hosted by xqgreen3",
+            &vault,
+            "xqvault runs on cluster xqgreen3",
+        ),
     ];
     store.commit(&acme, "extractor", &[], &drawn).await.unwrap();
     index(&store, std::slice::from_ref(&acme)).await;
@@ -1849,7 +1854,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let t = Instant::now();
     loop {
         let found = values_served(s, "?org=acme", &carol, "xqvault xqpager dana cluster").await;
-        if found.iter().any(|f| f == "xqgreen3") {
+        if found.iter().any(|f| f == "hosted by xqgreen3") {
             break;
         }
         assert!(
@@ -1867,7 +1872,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             "{who} is served the sentence Carol forgot before it was drawn on: {found:?}"
         );
         assert!(
-            found.iter().any(|f| f == "xqgreen3"),
+            found.iter().any(|f| f == "hosted by xqgreen3"),
             "{who} lost xqgreen3: {found:?}"
         );
         let (status, body) = post(&format!("{s}/query?org=acme"), who, &vault_passages).await;
@@ -1875,6 +1880,15 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         assert!(
             !body.contains(&vault[..16]),
             "{who} is served a passage holding the sentence Carol forgot: {body}"
+        );
+        // Nor is it shown as what was said where a fact of the same note is cited.
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "search_memory", "arguments": {"query": "xqvault cluster xqgreen3 xqpager"}}});
+        let (_, body) = post(&format!("{s}/mcp?org=acme"), who, &call).await;
+        assert!(body.contains("hosted by xqgreen3"), "{who}: {body}");
+        assert!(
+            !body.contains("Dana Kim"),
+            "{who}'s search shows the sentence Carol forgot: {body}"
         );
         assert!(
             !body.contains(&recap[..16]),
