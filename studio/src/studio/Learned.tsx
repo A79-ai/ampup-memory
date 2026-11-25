@@ -844,13 +844,6 @@ export function Learned({
     }),
     { lessons: 0, runs: 0, sessions: 0, helped: 0 },
   );
-  // Whose own lessons are counted beside the team's is picked above both tabs (PersonPicker): here only which of
-  // the two to list.
-  const tabs: { id: string; label: string }[] = [
-    { id: "", label: "All" },
-    { id: "team", label: "Team" },
-    { id: "mine", label: person ? `${person}'s` : "Yours" },
-  ];
   const picked = lesson && !found && !next ? lesson : null;
   const anyLessons = groups.some((g) => g.lessons > 0);
 
@@ -905,21 +898,6 @@ export function Learned({
               <dd>{totals.helped.toLocaleString()}</dd>
             </div>
           </dl>
-          <nav className="ap-chips lr-chips" aria-label="Whose lessons">
-            {tabs.map((t) => (
-              <button
-                key={t.id || "all"}
-                className={show === t.id ? "on" : ""}
-                aria-pressed={show === t.id}
-                onClick={() => setShow(t.id || null)}
-              >
-                {t.label}{" "}
-                <span className="ap-num">
-                  {inView(t.id).reduce((k, g) => k + g.lessons, 0)}
-                </span>
-              </button>
-            ))}
-          </nav>
           {picked && (
             <p className="ap-pad ap-muted ap-small">
               The lesson this link names isn&apos;t in this view.{" "}

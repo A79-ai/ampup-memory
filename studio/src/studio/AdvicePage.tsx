@@ -171,11 +171,15 @@ export function AdvicePage({
   const [went, setWent] = useState<"all" | "well" | "wrong">("all");
   const [showDiag, setShowDiag] = useState(false);
 
+  // Whose notes the All / Mine / Team pill above the tabs shows (`show` in the link; none: all of them).
+  const [show] = useOption("show");
   // A person's own notes name them; the reader's own are "yours" (the engine names their owner either way).
   const all = useMemo(
     () =>
-      (data?.advice ?? []).map((a) => (a.mine && !data?.person ? { ...a, owner: undefined } : a)),
-    [data],
+      (data?.advice ?? [])
+        .filter((a) => (show === "mine" ? a.mine : show === "team" ? !a.mine : true))
+        .map((a) => (a.mine && !data?.person ? { ...a, owner: undefined } : a)),
+    [data, show],
   );
   const queue = all.filter(waiting);
   const list = useMemo(() => {
@@ -230,6 +234,10 @@ export function AdvicePage({
         </p>
       ) : !cur ? (
         <p className="ap-pad ap-muted">Reading the advice…</p>
+      ) : all.length === 0 && data?.advice?.length ? (
+        <p className="ap-pad ap-muted">
+          None of this advice is {show === "mine" ? "your own" : "the team's"}.
+        </p>
       ) : all.length === 0 ? (
         <p className="ap-pad ap-muted">
           No advice learned here yet, or none you may read. Advice is learned from sessions whose outcome is

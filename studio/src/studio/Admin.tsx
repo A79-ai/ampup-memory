@@ -502,12 +502,15 @@ function PartOf({ part }: { part?: { k: number; n: number; task: string } }) {
 export function People({
   sel,
   user,
+  everyone,
   onUser,
   onEpisode,
   onTrace,
 }: {
   sel: Selection;
   user?: string;
+  /** With no `user`: every session the log holds, newest first, in place of the table of people. */
+  everyone?: boolean;
   onUser: (u: string | undefined) => void;
   onEpisode: (id: string) => void;
   onTrace: (id: string) => void;
@@ -673,7 +676,7 @@ export function People({
         <Failed error={error} onRetry={reload} />
       ) : loading ? (
         <p className="st-quiet st-pad">Reading the answer log…</p>
-      ) : !user ? (
+      ) : !user && !everyone ? (
         people.length === 0 ? (
           <p className="st-quiet st-pad">No one used the memory in the last {days} days.</p>
         ) : (
