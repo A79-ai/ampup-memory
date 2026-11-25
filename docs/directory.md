@@ -170,6 +170,12 @@ Callers are the ones in the review's threat model. In the table, ✓ means allow
   In an org it selects it reads every episode some reader may (`Principal::reading_all`, `auth::READS_ALL`), never
   one whose ACL holds only entries no reader holds (`auth::no_reader`: a forgotten episode); its sign-ins and reads
   are audited under no org (the operator's view), not the org's.
+- **Super admin** is a person listed in `AMPUP_MEMORY_SUPER_ADMINS` (comma-separated emails, none by default), signed in
+  as themselves through the platform's Auth0 tenant by one of its own connections with a verified email (never an
+  Organization's enterprise connection, never a key): `SignIn::super_admin`, never `superuser`. They are an admin of
+  every org (`Directory::access`), keeping their teams where they are a member, and in an org they select they read
+  every episode some reader may, as an Auth0 op does; their sign-ins and reads stay in that org's audit. They make no
+  platform change (`Change::operators`). For the platform's engineers debugging.
   The operator's admin key, in an org it selects on the routes that only read (the server's `operator_key_reads`),
   reads as the org's admins do, not every episode, the org's scope only; its reads are audited the same way.
   A person signed in through Auth0 for an org's Organization is a Member or Admin of that org only.

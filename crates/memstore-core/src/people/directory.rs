@@ -1045,6 +1045,11 @@ pub struct SignIn {
     /// set their limits). The server sets it too for the operator's admin key reading an org it selected on a route
     /// that only reads, so it reads there as an org admin, audited as the operator's sign-in is.
     pub operator: bool,
+    /// One of the people the server makes super admins (`AMPUP_MEMORY_SUPER_ADMINS`,
+    /// [`crate::auth::listed_super_admin`]), signed in as themselves through the platform's Auth0 tenant: an admin of
+    /// every org ([`Directory::access`]), who reads all of the memory of an org they select, while staying the member
+    /// they are where they are one. Never a key's.
+    pub super_admin: bool,
     /// A recorder key acting for the member this names (`x-memstore-as`): what it records is the key's account of
     /// the member's work, never the member's own words, so nothing is kept as theirs from it (`memstore::keep`).
     pub recorded: bool,
@@ -2706,6 +2711,18 @@ impl Directory {
             }
             teams.extend(by_group);
             out.insert(name.clone(), Access { role, teams });
+        }
+        // A super admin is an admin of every org, as the platform's engineers debugging it: where they are a member
+        // they keep their teams; elsewhere they are in none (a team keeps its memory from its org's admins too).
+        if via.super_admin && via.person {
+            for name in self.orgs.keys() {
+                out.entry(name.clone())
+                    .and_modify(|a| a.role = Role::Admin)
+                    .or_insert(Access {
+                        role: Role::Admin,
+                        teams: BTreeSet::new(),
+                    });
+            }
         }
         out
     }

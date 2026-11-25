@@ -2863,6 +2863,7 @@ async fn request_principal(
                 auth0_org: c.auth0_org,
                 mfa: c.mfa,
                 operator: c.operator,
+                super_admin: c.super_admin,
                 unverified: c.unverified,
                 recorded: false,
                 // A token proves a caller of a server with sign-in, never a local server's own caller.
@@ -7107,7 +7108,7 @@ async fn handle(
                 // An operator, as the platform's support, reads all of the org's memory: what its people keep to
                 // themselves or share with a few too, not only what is shared with the whole org. Its own sign-in
                 // only, never a key made from it, nor the operator's admin key (`operator_key_reads`).
-                if operator_reads(&via) && !key_reads {
+                if (operator_reads(&via) || super_admin_reads(&via)) && !key_reads {
                     w = w.reading_all();
                 }
             }
@@ -9358,6 +9359,13 @@ fn member_org_in(
 /// operator's view rather than the org's.
 fn operator_reads(via: &SignIn) -> bool {
     via.operator && via.key.is_none()
+}
+
+/// Whether this sign-in is a super admin's own (`AMPUP_MEMORY_SUPER_ADMINS`, never a key): like an operator's, it reads
+/// all of any org's memory it selects ([`Principal::reading_all`]); unlike one, its sign-ins and reads stay in the
+/// org's audit, and where it is a member it stays one.
+fn super_admin_reads(via: &SignIn) -> bool {
+    via.super_admin && via.person && via.key.is_none()
 }
 
 /// The routes on which the operator's admin key reads an org it selects ([`operator_key_reads`]): those that only read
