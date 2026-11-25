@@ -1,0 +1,227 @@
+//! The text of a document file a person adds (Studio's "Add to memory", `/learn`): a PDF's or a Word file's, read
+//! here so what it says is filed as text, as a Markdown or text file's is.
+//!
+//! - A PDF's text is what its pages draw, in reading order as the file lays it out. A scan (pages that are images)
+//!   has none, and is refused, saying so: nothing here reads text off an image.
+//! - A Word file (`.docx`) is read from its main part (`word/document.xml`): each paragraph a line, a heading
+//!   style as a Markdown heading, a list item as `- `, a table row's cells joined with ` | `. So a procedure's
+//!   steps and headings reach the compiler as the author wrote them.
+//!
+//! Either is parsed by a library that may panic on a malformed file: [`text_of`] catches that and says the file
+//! couldn't be read. [`parts`] cuts a long text at paragraph breaks into pieces no longer than a limit, so a long
+//! document is filed whole, as several items, rather than refused or cut.
+
+use std::io::Read;
+
+/// The document types read here, by what a file's name ends in.
+pub const TYPES: [&str; 2] = ["pdf", "docx"];
+
+/// The text of a document of type `ext` (one of [`TYPES`]), its blank runs folded. Err is why it isn't read, as a
+/// person adding it is told.
+pub fn text_of(ext: &str, bytes: &[u8]) -> Result<String, String> {
+    let read = std::panic::catch_unwind(|| match ext {
+        "pdf" => pdf(bytes),
+        "docx" => docx(bytes),
+        other => Err(format!(".{other} isn't a document read here")),
+    })
+    .unwrap_or_else(|_| Err("it couldn't be read: the file looks damaged".into()))?;
+    let text = tidy(&read);
+    if text.trim().is_empty() {
+        return Err(match ext {
+            "pdf" => "it has no text to read (a scan, or pages that are images): \
+                      save it with its text, or paste the text instead"
+                .into(),
+            _ => "it has no text".into(),
+        });
+    }
+    Ok(text)
+}
+
+fn pdf(bytes: &[u8]) -> Result<String, String> {
+    pdf_extract::extract_text_from_mem(bytes).map_err(|e| {
+        let e = e.to_string();
+        if e.to_ascii_lowercase().contains("encrypt") || e.contains("password") {
+            "it is password-protected: save a copy without the password".into()
+        } else {
+            "it couldn't be read as a PDF".to_string()
+        }
+    })
+}
+
+fn docx(bytes: &[u8]) -> Result<String, String> {
+    use quick_xml::events::Event;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|_| "it couldn't be read as a Word file".to_string())?;
+    let mut xml = String::new();
+    zip.by_name("word/document.xml")
+        .map_err(|_| "it couldn't be read as a Word file (no document in it)".to_string())?
+        // A document part is text; a bomb that inflates past this isn't read at all.
+        .take(64 << 20)
+        .read_to_string(&mut xml)
+        .map_err(|_| "it couldn't be read as a Word file".to_string())?;
+    let mut reader = quick_xml::Reader::from_str(&xml);
+    let mut out = String::new();
+    // The paragraph being read: its text, and how it starts (a heading's `#`s, a list item's `- `).
+    let (mut para, mut lead) = (String::new(), String::new());
+    let mut in_text = false;
+    let mut cells: Vec<String> = vec![];
+    let mut depth = 0usize; // Tables inside tables: only the outermost row is joined.
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                "t" => in_text = true,
+                "tbl" => depth += 1,
+                "tc" if depth == 1 => cells.push(String::new()),
+                // A numbered or bulleted paragraph (its level and list inside), unless a heading.
+                "numPr" if lead.is_empty() => lead = "- ".into(),
+                _ => {}
+            },
+            Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                "tab" => para.push('\t'),
+                "br" | "cr" => para.push('\n'),
+                "pStyle" => {
+                    if let Some(v) = attr(&e, "val") {
+                        lead = heading(&v)
+                            .map(|n| format!("{} ", "#".repeat(n)))
+                            .unwrap_or_default();
+                    }
+                }
+                "numPr" if lead.is_empty() => lead = "- ".into(),
+                _ => {}
+            },
+            Ok(Event::Text(t)) if in_text => {
+                para.push_str(t.as_ref());
+            }
+            Ok(Event::GeneralRef(r)) if in_text => {
+                // An entity in a run's text (`&amp;`): its character.
+                if let Ok(Some(c)) = r.resolve_char_ref() {
+                    para.push(c);
+                } else {
+                    para.push_str(match r.as_ref() {
+                        "amp" => "&",
+                        "lt" => "<",
+                        "gt" => ">",
+                        "quot" => "\"",
+                        "apos" => "'",
+                        _ => "",
+                    });
+                }
+            }
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                "t" => in_text = false,
+                "p" => {
+                    let line = para.trim();
+                    let line = if line.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{lead}{line}")
+                    };
+                    if depth > 0 {
+                        // A cell's paragraphs, one cell.
+                        if let Some(c) = cells.last_mut().filter(|_| !line.is_empty()) {
+                            if !c.is_empty() {
+                                c.push(' ');
+                            }
+                            c.push_str(&line);
+                        }
+                    } else {
+                        // A heading starts a block of its own.
+                        if lead.starts_with('#') && !out.is_empty() && !out.ends_with("\n\n") {
+                            out.push('\n');
+                        }
+                        out.push_str(&line);
+                        out.push_str(if lead.starts_with('#') || line.is_empty() {
+                            "\n\n"
+                        } else {
+                            "\n"
+                        });
+                    }
+                    para.clear();
+                    lead.clear();
+                }
+                "tr" if depth == 1 => {
+                    if cells.iter().any(|c| !c.is_empty()) {
+                        out.push_str(&cells.join(" | "));
+                        out.push('\n');
+                    }
+                    cells.clear();
+                }
+                "tbl" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        out.push('\n');
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) => break,
+            Err(_) => return Err("it couldn't be read as a Word file".into()),
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// An attribute's value by its local name (`w:val` is `val`).
+fn attr(e: &quick_xml::events::BytesStart, name: &str) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.local_name().as_ref() == name)
+        .map(|a| a.value.into_owned())
+}
+
+/// A paragraph style's heading level: `Title` 1, `Heading1`..`Heading6` (and `heading 2`, as some writers name
+/// them) theirs; else none.
+fn heading(style: &str) -> Option<usize> {
+    let s = style.to_ascii_lowercase().replace(' ', "");
+    if s == "title" {
+        return Some(1);
+    }
+    let n: usize = s.strip_prefix("heading")?.parse().ok()?;
+    (1..=6).contains(&n).then_some(n)
+}
+
+/// Trailing spaces off each line, runs of blank lines folded to one, form feeds (a PDF's page breaks) as blank lines.
+fn tidy(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut blank = 0;
+    for line in text.replace('\u{c}', "\n\n").lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            blank += 1;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(if blank > 0 { "\n\n" } else { "\n" });
+        }
+        blank = 0;
+        out.push_str(line);
+    }
+    out.push('\n');
+    out
+}
+
+/// `text` in pieces of at most `max` bytes, cut at a paragraph break where one is near the end, else at a line
+/// break, else at a space, else anywhere on a character boundary. One piece where it fits.
+pub fn parts(text: &str, max: usize) -> Vec<String> {
+    let mut out = vec![];
+    let mut rest = text.trim();
+    while rest.len() > max {
+        let mut end = max;
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let head = &rest[..end];
+        // A break in the last half of the piece, so no piece is tiny.
+        let cut = ["\n\n", "\n", " "]
+            .iter()
+            .find_map(|b| head.rfind(b).filter(|&i| i > max / 2))
+            .unwrap_or(end);
+        out.push(rest[..cut].trim_end().to_string());
+        rest = rest[cut..].trim_start();
+    }
+    if !rest.is_empty() {
+        out.push(rest.to_string());
+    }
+    out
+}

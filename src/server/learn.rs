@@ -8,7 +8,9 @@
 //!   an agent's note; an Ask answer kept stays a note (its words are the model's). Each is filed as a starter
 //!   document (`starter/added/...`), so extraction reads it wherever it reads anything ([`crate::extract::STARTER`]),
 //!   even where it reads nothing else no goal names. The same text added again is the same episode, not a new one.
-//!   Items are `file` (text, by its name), `paste`, `answer` (a question and its answer) and `recording`: a
+//!   Items are `file` (text, by its name; a PDF or Word file's text, [`crate::doc_text`], filed as parts cut at
+//!   paragraph breaks where it is longer than one item holds, each `<name> (part <n>)`), `paste`, `answer` (a
+//!   question and its answer) and `recording`: a
 //!   recording's transcript (`turns` of `{speaker, start_ms?, text}`, the media file's `sha256`, `title?`,
 //!   `recorded_at?`), filed as one call or meeting ([`crate::episode_types::sales_call`]) whose facts cite its turns.
 //!   It is what its speakers said, not the person's own statement: filed under [`crate::origin::RECORDED`], not
@@ -51,6 +53,10 @@ const MAX_TEXT: usize = super::STARTER_MAX_BYTES;
 const TEXT_TYPES: [&str; 12] = [
     "txt", "text", "md", "markdown", "csv", "tsv", "json", "jsonl", "ndjson", "yaml", "yml", "log",
 ];
+/// Largest document file (a PDF, a Word file) one item may be: what fits, as base64, in a request `/learn` takes.
+const MAX_DOCUMENT: usize = 5 << 20;
+/// Most parts one document is filed as ([`read_document`]): about 2 MB of text.
+const MAX_PARTS: usize = 32;
 /// What a file's name ends in where it is a recording, as Studio names them: transcribed where the server is set to
 /// ([`crate::transcribe`]) and its type is one [`TRANSCRIBED`] names, else refused, saying why.
 const MEDIA_TYPES: [&str; 14] = [
@@ -168,41 +174,56 @@ pub(super) async fn add(
             }
             continue;
         }
-        let item = match read(raw) {
+        // A document (a PDF, a Word file) is read off the runtime's threads, its parser being slow on a long one,
+        // and may come back as several parts.
+        let read_items = match document_type(raw) {
+            Some(ext) => {
+                let raw = raw.clone();
+                tokio::task::spawn_blocking(move || read_document(&raw, &ext))
+                    .await
+                    .unwrap_or_else(|_| Err("it couldn't be read".into()))
+            }
+            None => read(raw).map(|i| vec![i]),
+        };
+        let read_items = match read_items {
             Ok(i) => i,
             Err(why) => {
                 refused.push(json!({"name": item_name(raw), "reason": why}));
                 continue;
             }
         };
-        let commit = match (&item.recording, &item.media) {
-            (Some(rec), _) => file_recording(state, store, scope, who, whose, &author, rec).await,
-            (None, Some((ext, bytes))) => {
-                file_media(
-                    state, store, scope, who, whose, &author, &item.name, ext, bytes, None,
-                )
-                .await
+        for item in read_items {
+            let commit = match (&item.recording, &item.media) {
+                (Some(rec), _) => {
+                    file_recording(state, store, scope, who, whose, &author, rec).await
+                }
+                (None, Some((ext, bytes))) => {
+                    file_media(
+                        state, store, scope, who, whose, &author, &item.name, ext, bytes, None,
+                    )
+                    .await
+                }
+                (None, None) => file_text(state, store, scope, who, whose, &author, &item).await,
+            };
+            match commit {
+                Ok(f) => {
+                    fresh |= f.new;
+                    readers = f.readers;
+                    let mut ep = Episode::new(&super::provenance(who, &f.source), b"", &[]);
+                    ep.episode_id = f.id.clone();
+                    ep.document = Some(f.key);
+                    kept.push(ep);
+                    added.push(
+                        json!({"name": item.name, "kind": item.kind, "episode_id": f.id,
+                                      "source": f.source, "bytes": f.bytes, "new": f.new}),
+                    );
+                }
+                // What the item itself is refused for (a body no episode type reads, say): that item alone.
+                Err(e) => match refusal(&e) {
+                    Some(why) => refused.push(json!({"name": item.name, "reason": why})),
+                    None => return Err(e),
+                },
             }
-            (None, None) => file_text(state, store, scope, who, whose, &author, &item).await,
-        };
-        match commit {
-            Ok(f) => {
-                fresh |= f.new;
-                readers = f.readers;
-                let mut ep = Episode::new(&super::provenance(who, &f.source), b"", &[]);
-                ep.episode_id = f.id.clone();
-                ep.document = Some(f.key);
-                kept.push(ep);
-                added.push(
-                    json!({"name": item.name, "kind": item.kind, "episode_id": f.id,
-                                  "source": f.source, "bytes": f.bytes, "new": f.new}),
-                );
-            }
-            // What the item itself is refused for (a body no episode type reads, say): that item alone.
-            Err(e) => match refusal(&e) {
-                Some(why) => refused.push(json!({"name": item.name, "reason": why})),
-                None => return Err(e),
-            },
         }
     }
     let reading = to_read(store, scope, &kept).await?;
@@ -821,9 +842,6 @@ fn read(v: &Value) -> std::result::Result<Item, String> {
                 .rsplit_once('.')
                 .map(|(_, e)| e.to_ascii_lowercase())
                 .unwrap_or_default();
-            if ext == "pdf" {
-                return Err("PDFs aren't read here yet: copy its text and paste it instead".into());
-            }
             if MEDIA_TYPES.contains(&ext.as_str()) {
                 let bytes = read_media(v, &ext)?;
                 return Ok(Item {
@@ -836,13 +854,18 @@ fn read(v: &Value) -> std::result::Result<Item, String> {
             }
             if !TEXT_TYPES.contains(&ext.as_str()) {
                 return Err(format!(
-                    "{} files aren't read: text, Markdown, CSV, JSON and YAML are ({})",
+                    "{} files aren't read: text, Markdown, CSV, JSON, YAML, PDF and Word are ({})",
                     if ext.is_empty() {
                         "untyped".to_string()
                     } else {
                         format!(".{ext}")
                     },
-                    TEXT_TYPES.map(|t| format!(".{t}")).join(", ")
+                    TEXT_TYPES
+                        .iter()
+                        .chain(&crate::doc_text::TYPES)
+                        .map(|t| format!(".{t}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
             }
             match (v["text"].as_str(), v["base64"].as_str()) {
@@ -879,6 +902,64 @@ fn read(v: &Value) -> std::result::Result<Item, String> {
         recording: None,
         media: None,
     })
+}
+
+/// The type of a document file (`pdf`, `docx`: [`crate::doc_text::TYPES`]) an item is, if it is one.
+fn document_type(v: &Value) -> Option<String> {
+    if v["kind"].as_str().unwrap_or("file") != "file" {
+        return None;
+    }
+    let name = item_name(v);
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    crate::doc_text::TYPES
+        .contains(&ext.as_str())
+        .then_some(ext)
+}
+
+/// A document file as sent (base64): its text ([`crate::doc_text`]), as one item, or, where it is longer than one
+/// item holds ([`MAX_TEXT`]), as parts cut at paragraph breaks, each named `<name> (part <n>)`. A part keeps its
+/// name (and so its document) whatever the count, so the same file added again is a new version of each part.
+/// Err is why it is refused.
+fn read_document(v: &Value, ext: &str) -> std::result::Result<Vec<Item>, String> {
+    let name = item_name(v);
+    let Some(b) = v["base64"].as_str().map(str::trim) else {
+        return Err("a document is sent as base64".into());
+    };
+    if b.len() / 4 * 3 > MAX_DOCUMENT + 3 {
+        return Err(format!(
+            "it's {:.1} MB: a document is at most {} MB",
+            (b.len() / 4 * 3) as f64 / (1 << 20) as f64,
+            MAX_DOCUMENT >> 20
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b)
+        .map_err(|_| "its base64 doesn't decode".to_string())?;
+    // NUL can't be stored as text.
+    let text = crate::doc_text::text_of(ext, &bytes)?.replace('\0', "");
+    let parts = crate::doc_text::parts(&text, MAX_TEXT);
+    if parts.len() > MAX_PARTS {
+        return Err(format!(
+            "it has {} KB of text: at most {} KB of one document is added, so split it",
+            text.len().div_ceil(1024),
+            MAX_PARTS * MAX_TEXT / 1024
+        ));
+    }
+    let n = parts.len();
+    Ok(parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| Item {
+            kind: "file",
+            name: match n {
+                1 => name.clone(),
+                _ => format!("{name} (part {})", i + 1),
+            },
+            text,
+            recording: None,
+            media: None,
+        })
+        .collect())
 }
 
 /// A recording's file as sent (base64), if this server transcribes it: Err is why not.

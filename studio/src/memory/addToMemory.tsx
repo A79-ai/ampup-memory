@@ -16,11 +16,15 @@ const MAX_BYTES = 64 * 1024;
 const TEXT_TYPES = [
   "txt", "text", "md", "markdown", "csv", "tsv", "json", "jsonl", "ndjson", "yaml", "yml", "log",
 ];
+/** Documents memstore reads the text of (its `doc_text::TYPES`), filed in parts where long. */
+const DOCUMENT_TYPES = ["pdf", "docx"];
+/** The largest document file memstore takes (its `/learn` `MAX_DOCUMENT`). */
+const MAX_DOCUMENT_BYTES = 5 * 1024 * 1024;
 /** Recordings: sent in parts and transcribed where memstore is set to (it says why not where it isn't). */
 const MEDIA_TYPES = [
   "mp4", "mov", "m4v", "webm", "mp3", "wav", "m4a", "aac", "ogg", "oga", "opus", "flac",
 ];
-const ACCEPT = [...TEXT_TYPES, ...MEDIA_TYPES].map((t) => `.${t}`).join(",");
+const ACCEPT = [...TEXT_TYPES, ...DOCUMENT_TYPES, ...MEDIA_TYPES].map((t) => `.${t}`).join(",");
 /** The bytes in each part of a recording but its last, as memstore's `/learn` takes them (`upload::PART`). */
 const PART = 3 * 1024 * 1024;
 
@@ -33,8 +37,8 @@ const isRecording = (name: string) => MEDIA_TYPES.includes(extOf(name));
 /** Why a file isn't sent at all, by its type, before its size: a recording is never "split it". */
 function unreadType(name: string): string | undefined {
   const ext = extOf(name);
-  if (TEXT_TYPES.includes(ext) || MEDIA_TYPES.includes(ext)) return undefined;
-  return `${ext ? `.${ext} files aren't` : "files without an extension aren't"} read: text, Markdown, CSV, JSON, YAML, audio and video are`;
+  if (TEXT_TYPES.includes(ext) || DOCUMENT_TYPES.includes(ext) || MEDIA_TYPES.includes(ext)) return undefined;
+  return `${ext ? `.${ext} files aren't` : "files without an extension aren't"} read: text, Markdown, CSV, JSON, YAML, PDF, Word, audio and video are`;
 }
 /** How often the receipt is read again while extraction runs, and for how long at most; longer while a recording
  * is transcribed. */
@@ -274,7 +278,13 @@ async function sendRecording(
 function readFile(f: File): Promise<LearnItem | { refused: string; name: string }> {
   const unread = unreadType(f.name);
   if (unread) return Promise.resolve({ name: f.name, refused: unread });
-  if (f.size > MAX_BYTES)
+  if (DOCUMENT_TYPES.includes(extOf(f.name))) {
+    if (f.size > MAX_DOCUMENT_BYTES)
+      return Promise.resolve({
+        name: f.name,
+        refused: `it's ${(f.size / (1024 * 1024)).toFixed(1)} MB: a document is at most ${MAX_DOCUMENT_BYTES / (1024 * 1024)} MB`,
+      });
+  } else if (f.size > MAX_BYTES)
     return Promise.resolve({
       name: f.name,
       refused: `it's ${Math.ceil(f.size / 1024)} KB: at most ${MAX_BYTES / 1024} KB is added at a time, so split it`,
