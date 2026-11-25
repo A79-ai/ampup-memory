@@ -82,7 +82,12 @@ the root's counts, the week's facts, lessons and advice served, the reviews wait
 counts and short lists, each part null where the caller may not read it; parts not worked out within a second are
 named in `pending`, to ask for again with `"parts": [...]`). The root's folders carry a `count` once the
 caller's counts are worked out, in the background: a first listing may show every folder without one, and after the
-memory moves on a listing answers the last counts while newer ones are counted. A path is a JSON array of segments:
+memory moves on a listing answers the last counts while newer ones are counted. `advice_usage` (the Advice page)
+lists each advice note the caller may read with how often it was used and how those sessions went, over the last
+`days` (all when absent) and with `person`'s own notes in place of the caller's (as `/lessons` below); the list
+carries each note's counts and `sessions_count`, not its sessions. `"note": "<key>"` reads that one note with its
+`sessions` (the caller's own, or everyone's for those who read everyone's), and lists nothing for a note the caller
+may not read. A path is a JSON array of segments:
 
 ```bash
 curl -s localhost:8080/browse -d '{"op": "ls", "path": ["sources"]}'

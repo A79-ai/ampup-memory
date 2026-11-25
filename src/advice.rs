@@ -2271,10 +2271,12 @@ fn session_outcome(l: &crate::qa_log::Logged) -> (Option<bool>, Option<&'static 
 /// The advice as the advice page reads it (`/browse {op: "advice_usage"}`): each team note `who` may read and each of
 /// `who`'s own (`mine: true`, its key `mine:`-tagged, used in their sessions only: served, or handed its preferences
 /// at a session's start, `recalled`), how many people's sessions since `since` (µs) it was used in across the scope, how many of them went well or wrong
-/// ([`session_outcome`]), whether it is ratified (by its evidence, or by an admin: [`ratify`]), and the sessions
-/// themselves: everyone's where `every` (the org's admins, where the org shows people's activity), else only
-/// `who`'s own. With `person`, that person's own notes stand in for `who`'s (an admin's view of someone, as
-/// `/lessons` reads them; the caller checks `every`), each with its `owner`. Counts are the scope's for everyone; no one else's session, question or name is in them. Programs'
+/// ([`session_outcome`]), whether it is ratified (by its evidence, or by an admin: [`ratify`]), and how many sessions
+/// it lists (`sessions_count`): everyone's where `every` (the org's admins, where the org shows people's activity),
+/// else only `who`'s own. The sessions themselves only with `note`, the key of the one note listed then (none: no
+/// note by that key that `who` may read): every note's would make the list megabytes. With `person`, that person's
+/// own notes stand in for `who`'s (an admin's view of someone, as `/lessons` reads them; the caller checks `every`),
+/// each with its `owner`. Counts are the scope's for everyone; no one else's session, question or name is in them. Programs'
 /// sessions ([`crate::sessions::automated`]) are left out.
 pub async fn usage(
     store: &Store,
@@ -2283,6 +2285,7 @@ pub async fn usage(
     every: bool,
     since: i64,
     person: Option<&str>,
+    note: Option<&str>,
 ) -> Result<Value> {
     // A page of how advice is used: the last visibility state serves (see [`trail`]).
     let session = store.pin_lagging(scope, crate::MAIN).await?;
@@ -2298,6 +2301,10 @@ pub async fn usage(
     let as_owner = crate::Principal::from_parts(me.clone(), vec![]);
     for space in [Space::team(), Space::mine(owner)] {
         let mine = space.owner.is_some();
+        // One note is in the space its key is tagged for.
+        if note.is_some_and(|n| n.starts_with(MINE_KEY) != mine) {
+            continue;
+        }
         let reading = if mine && me != crate::auth::acl::norm_id(who.user()) {
             &as_owner
         } else {
@@ -2311,21 +2318,27 @@ pub async fn usage(
             .notes
             .keys()
             .filter(|k| !conversation.contains(*k))
+            .filter(|k| note.is_none_or(|n| n.strip_prefix(space.tag()) == Some(k.as_str())))
             .cloned();
         let mut notes = notes_of(&session, store, reading, &space, wanted).await?;
         for (c, cat) in &m.categories {
             for (s, sit) in &cat.situations {
                 let bare = key(c, s);
-                if !m.notes.contains_key(&bare) || conversation.contains(&bare) {
+                // As sessions and their evidence name it.
+                let k = format!("{}{bare}", space.tag());
+                if !m.notes.contains_key(&bare)
+                    || conversation.contains(&bare)
+                    || note.is_some_and(|n| n != k)
+                {
                     continue;
                 }
                 let Some((note_id, learned_at, body)) = notes.remove(&bare).flatten() else {
                     continue;
                 };
-                // As sessions and their evidence name it.
-                let k = format!("{}{bare}", space.tag());
                 let (mut used, mut ok, mut bad, mut last, mut recalled) =
                     (0usize, 0usize, 0usize, None::<i64>, 0usize);
+                // The sessions listed for the reader, and how many (at most [`USAGE_SESSIONS`]).
+                let mut listed = 0usize;
                 let mut people: BTreeSet<&str> = BTreeSet::new();
                 let mut sessions = vec![];
                 for l in &log {
@@ -2359,16 +2372,19 @@ pub async fn usage(
                         Some(false) => bad += 1,
                         None => {}
                     }
-                    if (every || l.asker == who.user()) && sessions.len() < USAGE_SESSIONS {
-                        let mut e = json!({"id": l.answer_id, "question": l.question, "at": l.asked_at,
-                                           "went_well": went, "by": by});
-                        if !served {
-                            e["recalled"] = json!(true);
+                    if (every || l.asker == who.user()) && listed < USAGE_SESSIONS {
+                        listed += 1;
+                        if note.is_some() {
+                            let mut e = json!({"id": l.answer_id, "question": l.question,
+                                               "at": l.asked_at, "went_well": went, "by": by});
+                            if !served {
+                                e["recalled"] = json!(true);
+                            }
+                            if every {
+                                e["user"] = json!(l.asker);
+                            }
+                            sessions.push(e);
                         }
-                        if every {
-                            e["user"] = json!(l.asker);
-                        }
-                        sessions.push(e);
                     }
                 }
                 sessions.sort_by_key(|e| std::cmp::Reverse(e["at"].as_i64()));
@@ -2381,7 +2397,10 @@ pub async fn usage(
                     "used": used, "recalled": recalled, "people": people.len(), "went_well": ok,
                     "went_wrong": bad, "no_outcome": used - ok - bad, "last_used_at": last,
                     "ratified": !mine && team_ratified(approved, unbacked.is_some(), earned),
-                    "approved": approved, "sessions": sessions});
+                    "approved": approved, "sessions_count": listed});
+                if note.is_some() {
+                    v["sessions"] = json!(sessions);
+                }
                 if mine {
                     v["mine"] = json!(true);
                     v["owner"] = json!(owner);

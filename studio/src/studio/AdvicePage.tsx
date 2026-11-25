@@ -11,7 +11,8 @@ import type { Selection } from "../memory/types";
 
 // Studio's Advice page: each team note agents were given, how often and to how many people, how those sessions
 // went, and the sessions themselves (memstore's `/browse {op: "advice_usage"}`). Everyone sees the org's counts;
-// the sessions are the reader's own, or everyone's for the org's admins. Admins ratify a note for the whole team
+// the sessions are the reader's own, or everyone's for the org's admins. The list reads the counts alone; a note's
+// sessions are read when it is opened (`note`). Admins ratify a note for the whole team
 // (`/admin {op: "ratify_advice"}`), and find the evidence and lookup tables under "Details". The note picked
 // is in the link (`#/advice?note=<key>`); where a note was learned from, run by run, is on the Advice tab (Learned.tsx).
 // Every total here is counted as Learned counts it (adviceScope.tsx): the window and whose own notes, in the link.
@@ -54,7 +55,11 @@ interface Advice {
   owner?: string;
   /** Of `used`, the sessions handed only its learned preferences, at their start. */
   recalled?: number;
-  sessions: Session[];
+  /** The sessions listed for the reader (theirs, or everyone's for an admin), newest first: read with `note`. An
+   * engine before `note` sends every note's with the list. */
+  sessions?: Session[];
+  /** How many sessions `sessions` lists, sent with the list without them. */
+  sessions_count?: number;
 }
 interface Usage {
   advice: Advice[];
@@ -255,6 +260,8 @@ export function AdvicePage({
               admin={admin}
               every={!!data?.every}
               days={days}
+              person={person}
+              reread={n}
               tab={tab}
               setTab={setTab}
               went={went}
@@ -381,6 +388,8 @@ function Detail({
   admin,
   every,
   days,
+  person,
+  reread,
   tab,
   setTab,
   went,
@@ -395,6 +404,10 @@ function Detail({
   every: boolean;
   /** The window the page counts (null: all), so the note's trails count what its tiles do. */
   days: number | null;
+  /** Whose own notes the list read in place of the reader's, so the note's sessions are read the same way. */
+  person: string;
+  /** Bumped to read the note's sessions again (after ratifying it, say). */
+  reread: number;
   tab: DetailTab;
   setTab: (t: DetailTab) => void;
   went: "all" | "well" | "wrong";
@@ -405,7 +418,32 @@ function Detail({
 }) {
   const [busy, setBusy] = useState(false);
   const [said, setSaid] = useState<{ key: string; text: string; error?: boolean } | null>(null);
-  const sessions = a.sessions.filter(
+  // The note's sessions, read on their own (`note`): the list sends only counts. Already in the list from an engine
+  // before `note`, which also answers the read with the whole list (its note picked out by key).
+  const [retry, setRetry] = useState(0);
+  const [read, setRead] = useState<{ key: string; sessions?: Session[]; error?: unknown } | null>(null);
+  const listed = a.sessions;
+  const readKey = JSON.stringify([sel.org, sel.team, sel.branch, days, person, a.key, reread, retry, !listed]);
+  useEffect(() => {
+    if (listed) return;
+    let live = true;
+    browse<Usage>(
+      { op: "advice_usage", note: a.key, ...(days ? { days } : {}), ...(person ? { person } : {}) },
+      sel,
+    ).then(
+      (u) =>
+        live &&
+        setRead({ key: readKey, sessions: u.advice.find((x) => x.key === a.key)?.sessions ?? [] }),
+      (error: unknown) => live && setRead({ key: readKey, error }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [readKey]);
+  const got = read?.key === readKey ? read : null;
+  const all = listed ?? got?.sessions;
+  const count = a.sessions_count ?? all?.length;
+  const sessions = (all ?? []).filter(
     (s) => went === "all" || (went === "well" ? s.went_well === true : s.went_well === false),
   );
   const ratify = async (on: boolean) => {
@@ -512,7 +550,8 @@ function Detail({
           className={tab === "sessions" ? "on" : ""}
           onClick={() => setTab("sessions")}
         >
-          {every ? "Sessions" : "Your sessions"} ({a.sessions.length})
+          {every ? "Sessions" : "Your sessions"}
+          {count === undefined ? "" : ` (${count})`}
         </button>
         <button
           role="tab"
@@ -554,9 +593,18 @@ function Detail({
               </button>
             ))}
           </div>
-          {sessions.length === 0 ? (
+          {got?.error ? (
+            <p className="ap-pad-y ap-error" role="alert">
+              {errorText(got.error)}{" "}
+              <button className="ap-btn2" onClick={() => setRetry((x) => x + 1)}>
+                Try again
+              </button>
+            </p>
+          ) : !all ? (
+            <p className="ap-muted ap-pad-y">Reading its sessions…</p>
+          ) : sessions.length === 0 ? (
             <p className="ap-muted ap-pad-y">
-              {a.sessions.length === 0
+              {all.length === 0
                 ? every
                   ? "No session used it in this range."
                   : `It was used ${a.used} times in this range, none of them in your sessions.`

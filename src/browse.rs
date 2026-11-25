@@ -112,8 +112,8 @@ pub async fn run(
         // The filterable lists (`crate::listing`): `/facts/list` and `/advice/list` are these ops.
         "facts" => crate::listing::facts(store, session, who, req).await,
         "advice" => crate::listing::advice(store, session, who, req).await,
-        // The advice page: each team note's use, outcomes and sessions, everyone's sessions for those who read
-        // everyone's notes (an org's admins, where it shows people's activity), else the reader's own.
+        // The advice page: each team note's use and outcomes, and with `note`, that note's sessions: everyone's for
+        // those who read everyone's notes (an org's admins, where it shows people's activity), else the reader's own.
         "advice_usage" => {
             let days = match &req["days"] {
                 Value::Null => None,
@@ -135,7 +135,17 @@ pub async fn run(
                 }
                 p => p.map(crate::auth::acl::norm_id),
             };
-            usage_kept(store, session.scope(), reader, days, person).await
+            // One note's key: that note alone, with its sessions (the list carries only their count).
+            let note = match &req["note"] {
+                Value::Null => None,
+                v => Some(
+                    v.as_str()
+                        .filter(|k| !k.is_empty() && k.len() <= 1024)
+                        .ok_or_else(|| bad("note is an advice note's key"))?
+                        .to_string(),
+                ),
+            };
+            usage_kept(store, session.scope(), reader, days, person, note).await
         }
         // What it learned, lesson by lesson, with where each came from and where it was served (`/lessons`).
         "lessons" => crate::lessons::run(store, session, reader, req).await,
@@ -320,9 +330,10 @@ impl Narrow {
 static USAGE: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
     std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
 
-/// `advice_usage` over the last `days` (none: all), kept by memory state and the scope's answer log
-/// ([`crate::kept_answers`]): it reads every note the reader may read and every session logged. Kept by the reader
-/// (who, every group they read as, and whether they read everyone's sessions) and the days asked for, and, for a
+/// `advice_usage` over the last `days` (none: all), of every note or only `note`, kept by memory state and the scope's
+/// answer log ([`crate::kept_answers`]): it reads every note the reader may read and every session logged. Kept by
+/// the reader (who, every group they read as, and whether they read everyone's sessions), the note and the days asked
+/// for, and, for a
 /// window of days, the span of time it was asked in ([`crate::kept_answers::span`]): the window ends when the answer
 /// was worked out, never more than [`crate::kept_answers::STALE`] before now.
 async fn usage_kept(
@@ -331,16 +342,19 @@ async fn usage_kept(
     reader: Reader<'_>,
     days: Option<u64>,
     person: Option<String>,
+    note: Option<String>,
 ) -> Result<Value> {
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let now = store.lagging_visibility(scope, crate::MAIN).await?;
     let log = crate::kept_answers::Log::read(store, scope).await?;
     let at = crate::kept_answers::At::with_log(mark, &now, log);
     let key = format!(
-        "{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}",
         crate::kept_answers::reader_key(reader.who),
         reader.every_session,
         person.as_deref().unwrap_or_default(),
+        // None for the list: a note's key is never empty.
+        note.as_deref().unwrap_or_default(),
         days.map_or_else(
             || "all".to_string(),
             |d| format!("{d} in {}", crate::kept_answers::span())
@@ -355,7 +369,16 @@ async fn usage_kept(
     let usage = USAGE
         .get(&scope.namespace(), &key, at, true, || async move {
             let since = days.map_or(0, |d| crate::now_micros() - d as i64 * 86_400_000_000);
-            crate::advice::usage(&store2, &scope2, &who, every, since, person.as_deref()).await
+            crate::advice::usage(
+                &store2,
+                &scope2,
+                &who,
+                every,
+                since,
+                person.as_deref(),
+                note.as_deref(),
+            )
+            .await
         })
         .await?;
     Ok((*usage).clone())
