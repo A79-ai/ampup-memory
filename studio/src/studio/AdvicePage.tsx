@@ -13,7 +13,7 @@ import type { Selection } from "../memory/types";
 // went, and the sessions themselves (memstore's `/browse {op: "advice_usage"}`). Everyone sees the org's counts;
 // the sessions are the reader's own, or everyone's for the org's admins. Admins ratify a note for the whole team
 // (`/admin {op: "ratify_advice"}`), and find the evidence and lookup tables under "Details". The note picked
-// is in the link (`#/advice?note=<key>`); where a note was learned from, run by run, is on the Learned page.
+// is in the link (`#/advice?note=<key>`); where a note was learned from, run by run, is on the Advice tab (Learned.tsx).
 // Every total here is counted as Learned counts it (adviceScope.tsx): the window and whose own notes, in the link.
 
 interface Session {
@@ -139,7 +139,7 @@ export function AdvicePage({
   admin: boolean;
   /** Opens a session's transcript. */
   onTrace: (id: string) => void;
-  /** Opens a lesson on Advice's Learned tab (every lesson, by whose): `key`, or `key@owner` for a person's own. */
+  /** Opens a lesson on the Advice tab (every lesson, by whose): `key`, or `key@owner` for a person's own. */
   onLearned?: (key: string) => void;
   /** The evidence and lookup tables, for admins. */
   diagnostics?: React.ReactNode;
@@ -203,13 +203,13 @@ export function AdvicePage({
   );
   const tooOld =
     cur?.error instanceof ApiError && /unknown op/.test(errorText(cur.error))
-      ? "This deployment's engine predates the Advice page: it shows once the engine is updated."
+      ? "This deployment's engine predates the Serving tab: it shows once the engine is updated."
       : null;
 
   return (
     <div className="studio ap">
       <header className="ap-head">
-        <h1>Advice</h1>
+        <h1>Serving</h1>
         <span className="ap-muted">
           What agents were given, how often, and how it went
           {data && !data.every ? " · the sessions listed are yours" : ""}

@@ -497,7 +497,7 @@ function LessonCard({
   days?: number | null;
   onLesson: (id: string) => void;
   onTrace: (id: string) => void;
-  /** Opens the lesson on Advice's Served tab; absent where it is shown there already. */
+  /** Opens the lesson on the Serving tab; absent where it is shown there already. */
   onAdvice?: (key: string) => void;
 }) {
   const f = l.learned_from;
@@ -850,7 +850,7 @@ export function Learned({
   return (
     <div className="studio ap lr">
       <header className="ap-head">
-        <h1>Learned</h1>
+        <h1>Advice</h1>
         <span className="ap-muted">
           What separated the runs that went right from those that didn&apos;t, handed to agents the
           next time the same kind of task comes up

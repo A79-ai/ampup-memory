@@ -1,7 +1,7 @@
 import "./advice-page.css";
 import { useChoice, useOption } from "../memory/hashOptions";
 
-// What every total in Advice is counted over, shared by its Served and Learned tabs: one window (`days` in the link:
+// What every total in Advice is counted over, shared by its Advice and Serving tabs: one window (`days` in the link:
 // 7, 30, 90 or all; 30 when it names none) and one set of notes (the team's and the reader's own, or for the org's
 // admins one person's own in the reader's place: `person` in the link), shown all at once or only the reader's own or
 // the team's (`show`: the All / Mine / Team pill above both tabs). Moving between the tabs keeps all three.

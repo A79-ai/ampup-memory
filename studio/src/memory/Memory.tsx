@@ -352,9 +352,10 @@ const SECTIONS: { group: string; items: Item[] }[] = [
   {
     group: "Impact",
     items: [
-      { id: "advice", label: "Advice", icon: "skill", to: { kind: "advice" }, reads: true },
+      // Advice opens on its first tab, the lessons (`#/learned`); `#/advice` is its Serving tab.
+      { id: "advice", label: "Advice", icon: "skill", to: { kind: "learned" }, reads: true },
       // What it learned: every lesson the person may read (their own and the team's; an admin's, everyone's). The
-      // second tab of Advice, lit as it.
+      // first tab of Advice, lit as it.
       {
         id: "learned",
         label: "Learned",
@@ -850,7 +851,7 @@ export function MemoryStudio({
             />
             </>
           ) : section === "advice" || section === "serving" ? (
-            // Advice's tabs: Served (each note), and for the org's admins Impact (`#/serving`): whether advice
+            // Advice's tabs: Serving (each team note), and for the org's admins Impact (`#/serving`): whether advice
             // helps, and when it is given.
             focus?.kind === "serving" && admin ? (
               <>
@@ -1322,7 +1323,7 @@ function TracesTabs({ on, go, team }: { on: Whose; go: (f: Focus) => void; team:
 }
 
 /**
- * What Impact counts, which isn't what Served and Learned count: whether advice helps reads every judged session of
+ * What Impact counts, which isn't what Advice and Serving count: whether advice helps reads every judged session of
  * the team's notes, and when advice is given reads every lookup in its own window (7, 30 or 90 days; 30 for a link
  * that names all of them).
  */
@@ -1331,15 +1332,16 @@ function ImpactScope() {
   const span = days === "7" || days === "90" ? days : "30";
   return (
     <p className="ap-scope ap-muted ap-small">
-      Counted apart from Served and Learned: &ldquo;Does advice help&rdquo; reads the team&apos;s notes and every
+      Counted apart from Advice and Serving: &ldquo;Does advice help&rdquo; reads the team&apos;s notes and every
       judged session; &ldquo;When advice is given&rdquo; reads every lookup in the last {span} days.
     </p>
   );
 }
 
 /**
- * Advice's views: each note and how it was served, every lesson with the runs it was learned from, and for the org's
- * admins its impact (whether advice helps, and when it is given).
+ * Advice's views, in this order: Advice (every lesson with the runs it was learned from, `#/learned`), Serving (each
+ * team note and how it was served, `#/advice`), and for the org's admins Impact (whether advice helps, and when it is
+ * given, `#/serving`).
  */
 function AdviceTabs({
   on,
@@ -1356,8 +1358,8 @@ function AdviceTabs({
       on={on}
       go={go}
       tabs={[
-        { id: "served", label: "Served", icon: "skill", to: { kind: "advice" } },
-        { id: "learned", label: "Learned", icon: "history", to: { kind: "learned" } },
+        { id: "learned", label: "Advice", icon: "history", to: { kind: "learned" } },
+        { id: "served", label: "Serving", icon: "skill", to: { kind: "advice" } },
         ...(admin
           ? [{ id: "impact", label: "Impact", icon: "goal", to: { kind: "serving" } as Focus }]
           : []),
