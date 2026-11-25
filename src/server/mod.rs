@@ -15801,7 +15801,8 @@ async fn session_moment(
 
 /// What a hook's step hands the agent of `text`, the lines of a note its session was served: them, if the session
 /// is under its cap and the decisions model finds them useful now (with the note's `When`, `when`, and the step in
-/// it, read with `asked`), else nothing new. The lookup is recorded either way.
+/// it, read with `asked`), else nothing new, and the note is not asked about again until the user's next message. The
+/// lookup is recorded whenever the model is asked.
 async fn hand_on(
     store: &Store,
     scope: &Scope,
@@ -15825,6 +15826,12 @@ async fn hand_on(
         crate::sessions::note_lookup(store, scope, who, id, lookup).await;
         return Ok(NO_NEW_ADVICE.into());
     }
+    // A note turned down at an earlier step waits for the user's next message: no model call, nothing recorded.
+    if let Some(k) = situation.as_deref()
+        && crate::sessions::declined(scope, who, id, k)
+    {
+        return Ok(NO_NEW_ADVICE.into());
+    }
     let useful = crate::sessions::useful(question, conversation, text, when, Some(asked))
         .await
         .map_err(runs_error)?;
@@ -15838,6 +15845,9 @@ async fn hand_on(
     );
     crate::sessions::note_lookup(store, scope, who, id, lookup).await;
     if useful != Useful::Yes {
+        if let Some(k) = situation.as_deref() {
+            crate::sessions::decline(scope, who, id, k);
+        }
         return Ok(NO_NEW_ADVICE.into());
     }
     crate::sessions::hand(scope, who, id, text);

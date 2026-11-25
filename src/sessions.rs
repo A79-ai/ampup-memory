@@ -2351,6 +2351,9 @@ struct Asked {
     handed: std::collections::HashSet<u64>,
     /// Pieces of advice handed on.
     count: usize,
+    /// Notes (by situation) whose lines the decisions model turned down at a step since the user's last message:
+    /// not asked about again until the user says something new ([`declined`]).
+    declined: std::collections::HashSet<String>,
     /// The procedures the session was served with no note (`Served::Procedures`), by situation: they are not
     /// recorded in the session, so the steps of a skill are ranked from here.
     procedures: Vec<(String, String)>,
@@ -2387,6 +2390,7 @@ fn asked_in<R>(scope: &Scope, who: &Principal, id: &str, f: impl FnOnce(&mut Ask
         stepped: None,
         handed: Default::default(),
         count: 0,
+        declined: Default::default(),
         procedures: vec![],
         notes_owed: false,
         late: None,
@@ -2420,8 +2424,25 @@ pub fn new_at_step(scope: &Scope, who: &Principal, id: &str, question: &str) -> 
         let h = hash_of(question);
         let new = a.stepped != Some(h);
         a.stepped = Some(h);
+        if new {
+            a.declined.clear();
+        }
         new
     })
+}
+
+/// Whether the decisions model turned down note `situation` at an earlier step of session `id` since the user's
+/// last message ([`decline`]): asked again at every step, it said no again (one session on a production deployment
+/// had one note judged 25 times in two hours, none handed on), so it waits for the user's next message.
+pub fn declined(scope: &Scope, who: &Principal, id: &str, situation: &str) -> bool {
+    asked_in(scope, who, id, |a| a.declined.contains(situation))
+}
+
+/// Notes that the decisions model turned down note `situation` at a step of session `id` ([`declined`]).
+pub fn decline(scope: &Scope, who: &Principal, id: &str, situation: &str) {
+    asked_in(scope, who, id, |a| {
+        a.declined.insert(situation.to_string());
+    });
 }
 
 /// Whether session `id` may be handed more advice by its hooks: it is under its cap.
