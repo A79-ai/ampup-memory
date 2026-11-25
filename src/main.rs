@@ -1,3 +1,6 @@
+// The CLI's async commands nest deep (a digest awaits the whole store), past the default 128.
+#![recursion_limit = "256"]
+
 use std::path::PathBuf;
 
 use anyhow::Result;

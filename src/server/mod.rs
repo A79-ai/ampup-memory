@@ -13634,7 +13634,9 @@ async fn mcp(
                     "description": "Forget something you remembered (remember_memory), by the episode id it \
                         answered with: no one reads it or the facts drawn from it any more. Only its author may. \
                         Given `matching` (words of it) instead, it forgets nothing: it lists your notes that hold \
-                        them, with their ids, to confirm with the user first.",
+                        them, with their ids, and the facts drawn from them that hold the words. When only part of a \
+                        note should go (one thing in it stopped being true), end that fact with close_memory and keep \
+                        the note; forget a whole note only when the user wants all of it gone, confirmed first.",
                     "inputSchema": {"type": "object", "properties": {
                         "episode_id": {"type": "string"},
                         "matching": {"type": "string", "description": "Words of the note, when you don't have its id"},
@@ -14097,20 +14099,7 @@ async fn mcp(
                     let eid = args["episode_id"].as_str().unwrap_or_default();
                     match args["matching"].as_str().filter(|m| eid.is_empty() && !m.trim().is_empty()) {
                         // Words, not an id: the caller's own notes that hold them, forgetting nothing yet.
-                        Some(m) => crate::keep::own_matching(session, &store, who, m).await.map(|found| {
-                            match found.is_empty() {
-                                true => format!("none of your notes holds every word of {m:?}"),
-                                false => format!(
-                                    "your notes holding {m:?}, newest first (nothing forgotten yet: confirm \
-                                     with the user, then forget one by its episode_id):\n{}",
-                                    found
-                                        .iter()
-                                        .map(|(id, t)| format!("- {id}: {t}"))
-                                        .collect::<Vec<_>>()
-                                        .join("\n")
-                                ),
-                            }
-                        }),
+                        Some(m) => Box::pin(forget_matching(session, &store, scope, who, m)).await,
                         None => forget(state, &store, scope, who, eid).await,
                     }
                 }
@@ -18016,6 +18005,86 @@ async fn post_facts(
     }
     store.commit(scope, who.user(), &[], &facts).await?;
     Ok(facts.into_iter().map(|f| f.fact_id).collect())
+}
+
+/// `forget_memory` given words rather than an id: the caller's own notes that hold them and, where a note says more than
+/// the part someone wants gone, the facts drawn from them that hold the words, each one to end with close_memory.
+/// Forgets nothing.
+async fn forget_matching(
+    session: &crate::Session,
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    m: &str,
+) -> Result<String> {
+    let found = crate::keep::own_matching(session, store, who, m).await?;
+    // Its informative words: "who is on call for ledgerline" asks about "call" and "ledgerline", which a fact
+    // names, not "who" or "is".
+    const ASKING: [&str; 12] = [
+        "who", "what", "when", "where", "which", "how", "about", "told", "said", "that", "this",
+        "the",
+    ];
+    let words: Vec<String> = crate::search::terms(m)
+        .into_iter()
+        .filter(|w| {
+            w.chars().count() >= 3
+                && !ASKING.contains(&w.as_str())
+                && !STOPWORDS.contains(&w.as_str())
+        })
+        .collect();
+    // A note often says more than the part someone wants gone ("forget who's on call" from a note that also says
+    // where the service runs): the open facts drawn from what they wrote (notes, their sessions' records) that hold
+    // the words, each one to end on its own.
+    let facts = match words.is_empty() {
+        true => vec![],
+        false => {
+            store
+                .facts_from(scope, who, who.user(), &HashSet::new(), 2_000)
+                .await?
+                .0
+        }
+    };
+    let parts: Vec<String> = facts
+        .iter()
+        .filter(|f| f.valid_to.is_none())
+        .filter(|f| {
+            let held = crate::search::terms(&format!("{} {} {}", f.entity, f.predicate, f.value));
+            words.iter().all(|w| held.contains(w))
+        })
+        .take(10)
+        .map(|f| {
+            format!(
+                "- {}: {} · {}: {}",
+                f.fact_id, f.entity, f.predicate, f.value
+            )
+        })
+        .collect();
+    if found.is_empty() && parts.is_empty() {
+        return Ok(format!("none of your notes holds every word of {m:?}"));
+    }
+    let mut out = String::new();
+    if !found.is_empty() {
+        out.push_str(&format!(
+            "your notes holding {m:?}, newest first (nothing forgotten yet):\n{}\n",
+            found
+                .iter()
+                .map(|(id, t)| format!("- {id}: {t}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !parts.is_empty() {
+        out.push_str(&format!(
+            "What was drawn from what you remembered that holds those words:\n{}\nWhen only that part stopped \
+             being true or should no longer be used, end those facts with close_memory, the user's words as the \
+             reason: the rest of each note stays. ",
+            parts.join("\n")
+        ));
+    }
+    out.push_str(
+        "Forget a whole note by its episode_id only when the user wants all of it gone; confirm with them first.",
+    );
+    Ok(out)
 }
 
 /// `forget_memory` and `/forget`: forget an episode the caller remembered. The same answer for an episode
