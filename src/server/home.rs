@@ -30,7 +30,7 @@
 //! The parts that read every fact or record are kept per reader by memory state ([`crate::kept_answers`]): the root
 //! counts, the review lists and the lessons are kept by their own ops; the week's facts, the advice served and the
 //! sources here, for the hour the week is counted back from. The advice served and the activity are counted from the
-//! answer log as kept with them, which may be up to [`crate::kept_answers::STALE`] behind it: a session logged since
+//! answer log as kept with them, which may be up to [`crate::kept_answers::SUMMARY_STALE`] behind it: a session logged since
 //! counts once they are worked out again.
 //!
 //! A first ask waits [`FIRST`] for its parts, counted from when the request began (signing in and pinning the
@@ -85,7 +85,7 @@ const SOURCES_SHOWN: usize = 8;
 
 /// The week's facts, the advice served and the sources, as one reader reads them at one memory state.
 static WEEK: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
 
 /// The parts of the answer, by name (`week` also answers `sources` and `advice`).
 const PARTS: [&str; 9] = [
@@ -121,8 +121,8 @@ const RENEW: Duration = Duration::from_secs(120);
 /// (the root's counts, the dream's records, the answer log, ...), so a run's cost grows with the readers it works
 /// out, while under steady writes main's state moves every few seconds and every answer is always due. Taking the
 /// one worked out longest ago (or never) each run, an org's readers take turns: with the default
-/// [`run_every`] and fewer than ten of them watched, each is worked out again within
-/// [`crate::kept_answers::STALE`], and an ask with none kept young enough works out its own parts.
+/// [`run_every`] and fewer than ten of them watched, each is worked out again within ten minutes, and an ask with none
+/// kept young enough works out its own parts.
 const PER_RUN: usize = 1;
 /// How long an answer worked out ahead waits for its parts (the proposals main's state can't tell, for their
 /// branches' states): one not [`settled`] by then is worked out again at the next run, so a memory whose branches
@@ -144,7 +144,7 @@ const REFRESH_AT_ONCE: usize = 2;
 
 /// Each watched reader's last answer, worked out ahead, by memory and reader ([`ahead_key`]).
 static AHEAD: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
 
 /// The readers whose answers are worked out ahead: by scope namespace, then by [`ahead_key`].
 static WATCHED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashMap<String, Watched>>>> =

@@ -12183,13 +12183,13 @@ fn renew_store(state: &State) {
 
 /// Each admin's activity page (`/admin {op: "activity"}`), by memory state and answer log.
 static ACTIVITY: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(200));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200));
 
 /// `/admin {op: "activity"}` in `scope` for `who`, already let read it: every person's sessions and asks in the
 /// window, kept by memory state and the scope's answer log ([`crate::kept_answers`]), as it reads the whole log. Kept
-/// by the reader (who, and every group they read as), what they asked for (the person, the window, the page) and the
-/// span of time it was asked in ([`crate::kept_answers::span`]): the window ends when the answer was worked out, never
-/// more than [`crate::kept_answers::STALE`] before now.
+/// by the reader (who, and every group they read as) and what they asked for (the person, the window, the page): the
+/// window ends when the answer was worked out ([`crate::kept_answers::At::windowed`]), never more than
+/// [`crate::kept_answers::SUMMARY_STALE`] before now.
 async fn activity_kept(
     store: &Store,
     scope: &Scope,
@@ -12203,14 +12203,13 @@ async fn activity_kept(
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let now = store.lagging_visibility(scope, crate::MAIN).await?;
     let log = crate::kept_answers::Log::read(store, scope).await?;
-    let at = crate::kept_answers::At::with_log(mark, &now, log);
+    let at = crate::kept_answers::At::with_log(mark, &now, log).windowed();
     crate::phases::mark("activity pinned");
     let key = format!(
-        "{}\n{}\n{since_secs}\n{limit}\n{}",
+        "{}\n{}\n{since_secs}\n{limit}",
         crate::kept_answers::reader_key(who),
         user.as_deref()
             .map_or_else(String::new, |u| format!("user {u}")),
-        crate::kept_answers::span()
     );
     let (store2, scope2) = (store.clone(), scope.clone());
     let v = ACTIVITY

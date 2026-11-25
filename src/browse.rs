@@ -336,14 +336,13 @@ impl Narrow {
 
 /// Each reader's advice page (`advice_usage`), by memory state and answer log.
 static USAGE: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
 
 /// `advice_usage` over the last `days` (none: all), of every note or only `note`, kept by memory state and the scope's
 /// answer log ([`crate::kept_answers`]): it reads every note the reader may read and every session logged. Kept by
 /// the reader (who, every group they read as, and whether they read everyone's sessions), the note and the days asked
-/// for, and, for a
-/// window of days, the span of time it was asked in ([`crate::kept_answers::span`]): the window ends when the answer
-/// was worked out, never more than [`crate::kept_answers::STALE`] before now.
+/// for. A window of days ends when the answer was worked out ([`crate::kept_answers::At::windowed`]), never more than
+/// [`crate::kept_answers::SUMMARY_STALE`] before now.
 async fn usage_kept(
     store: &Store,
     scope: &crate::Scope,
@@ -356,6 +355,10 @@ async fn usage_kept(
     let now = store.lagging_visibility(scope, crate::MAIN).await?;
     let log = crate::kept_answers::Log::read(store, scope).await?;
     let at = crate::kept_answers::At::with_log(mark, &now, log);
+    let at = match days {
+        Some(_) => at.windowed(),
+        None => at,
+    };
     let key = format!(
         "{}\n{}\n{}\n{}\n{}",
         crate::kept_answers::reader_key(reader.who),
@@ -363,10 +366,7 @@ async fn usage_kept(
         person.as_deref().unwrap_or_default(),
         // None for the list: a note's key is never empty.
         note.as_deref().unwrap_or_default(),
-        days.map_or_else(
-            || "all".to_string(),
-            |d| format!("{d} in {}", crate::kept_answers::span())
-        )
+        days.map_or_else(|| "all".to_string(), |d| d.to_string())
     );
     let (store2, scope2, who, every) = (
         store.clone(),

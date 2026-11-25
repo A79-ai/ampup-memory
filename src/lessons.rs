@@ -270,7 +270,7 @@ struct Full {
 }
 
 static FULL: std::sync::LazyLock<crate::kept_answers::Kept<Full>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(200));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200));
 
 /// [`full`], kept by memory state ([`crate::kept_answers`]) for main as it is now: it reads every person's advice
 /// map and notes, and the sessions log. Kept by the reader, what they read (`space`, `person`, `limit`) and the
@@ -286,7 +286,7 @@ async fn full_kept(
     limit: usize,
     days: Option<u64>,
 ) -> Result<std::sync::Arc<Full>> {
-    // The window ends when the answer is worked out: kept by the span of time it was asked in, as `advice_usage`.
+    // The window ends when the answer is worked out ([`crate::kept_answers::At::windowed`]), as `advice_usage`.
     let since = move || days.map_or(0, |d| crate::now_micros() - d as i64 * 86_400_000_000);
     let at = match session.on_main_now() {
         true => {
@@ -300,7 +300,10 @@ async fn full_kept(
                     let mut at = crate::kept_answers::At::with_log(mark, &now, log);
                     let (held, newest) = crate::sessions::held_mark(store, session.scope());
                     at.heads.push(format!("held sessions {held} {newest}"));
-                    Some(at)
+                    Some(match days {
+                        Some(_) => at.windowed(),
+                        None => at,
+                    })
                 }
                 false => None,
             }
@@ -320,10 +323,7 @@ async fn full_kept(
         crate::kept_answers::reader_key(reader.who),
         reader.every_session,
         want.key(),
-        days.map_or_else(
-            || "all".to_string(),
-            |d| format!("{d} in {}", crate::kept_answers::span())
-        )
+        days.map_or_else(|| "all".to_string(), |d| d.to_string())
     );
     let (store2, session2, who, every, want2) = (
         store.clone(),
@@ -560,7 +560,7 @@ fn people_of(log: &[Logged], me: &str, every_session: bool, want: &Want) -> BTre
 type Noted = Vec<(Option<String>, String, i64)>;
 
 static NOTED: std::sync::LazyLock<crate::kept_answers::Kept<Noted>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
 
 /// `"count": true`: how many lessons there are, of `only` and learned at `since` or later, and whose.
 async fn count(
