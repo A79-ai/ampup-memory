@@ -224,6 +224,7 @@ ecb 0.1.2 (MIT) https://github.com/magic-akari/ecb
 ecdsa 0.16.9 (Apache-2.0 OR MIT) https://github.com/RustCrypto/signatures/tree/master/ecdsa
 ed25519 2.2.3 (Apache-2.0 OR MIT) https://github.com/RustCrypto/signatures/tree/master/ed25519
 ed25519-dalek 2.2.0 (BSD-3-Clause) https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek
+ego-tree 0.11.1 (ISC) https://github.com/rust-scraper/ego-tree
 either 1.19.0 (MIT OR Apache-2.0) https://github.com/rayon-rs/either
 elliptic-curve 0.13.8 (Apache-2.0 OR MIT) https://github.com/RustCrypto/traits/tree/master/elliptic-curve
 encoding_rs 0.8.42 ((Apache-2.0 OR MIT) AND BSD-3-Clause) https://github.com/hsivonen/encoding_rs
@@ -282,6 +283,8 @@ hkdf 0.12.4 (MIT OR Apache-2.0) https://github.com/RustCrypto/KDFs/
 hmac 0.12.1 (MIT OR Apache-2.0) https://github.com/RustCrypto/MACs
 hmac 0.13.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/MACs
 hostname 0.4.2 (MIT) https://github.com/djc/hostname
+htmd 0.6.1 (Apache-2.0) https://github.com/letmutex/htmd
+html5ever 0.40.1 (MIT OR Apache-2.0) https://github.com/servo/html5ever
 http 1.5.0 (MIT OR Apache-2.0) https://github.com/hyperium/http
 http-body 1.1.0 (MIT) https://github.com/hyperium/http-body
 http-body-util 0.1.5 (MIT) https://github.com/hyperium/http-body
@@ -368,6 +371,7 @@ lz4-sys 1.11.1+lz4-1.10.0 (MIT AND BSD-2-Clause) https://github.com/10xGenomics/
 lz4_flex 0.13.1 (MIT) https://github.com/pseitz/lz4_flex
 macro_rules_attribute 0.2.3 (Apache-2.0 OR MIT OR Zlib) https://github.com/danielhenrymantilla/macro_rules_attribute-rs
 macro_rules_attribute-proc_macro 0.2.3 (Apache-2.0 OR MIT OR Zlib) https://github.com/danielhenrymantilla/macro_rules_attribute-rs
+markup5ever 0.40.0 (MIT OR Apache-2.0) https://github.com/servo/html5ever
 matrixmultiply 0.3.11 (MIT OR Apache-2.0) https://github.com/bluss/matrixmultiply/
 md-5 0.10.6 (MIT OR Apache-2.0) https://github.com/RustCrypto/hashes
 md-5 0.11.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/hashes
@@ -386,6 +390,7 @@ multiversion_no_op 1.0.0 (Apache-2.0 OR MIT) https://github.com/hsivonen/multive
 murmur3 0.5.2 (MIT OR Apache-2.0) https://github.com/stusmall/murmur3
 ndarray 0.16.1 (MIT OR Apache-2.0) https://github.com/rust-ndarray/ndarray
 ndarray 0.17.2 (MIT OR Apache-2.0) https://github.com/rust-ndarray/ndarray
+new_debug_unreachable 1.0.6 (MIT) https://github.com/mbrubeck/rust-debug-unreachable
 nix 0.31.3 (MIT) https://github.com/nix-rust/nix
 nom 7.1.3 (MIT) https://github.com/Geal/nom
 nom 8.0.0 (MIT) https://github.com/rust-bakery/nom
@@ -455,7 +460,9 @@ percent-encoding 2.3.2 (MIT OR Apache-2.0) https://github.com/servo/rust-url/
 permutation 0.4.1 (Apache-2.0 OR MIT) https://github.com/jeremysalwen/rust-permutations
 petgraph 0.8.3 (MIT OR Apache-2.0) https://github.com/petgraph/petgraph
 phf 0.12.1 (MIT) https://github.com/rust-phf/rust-phf
+phf 0.14.0 (MIT) https://github.com/rust-phf/rust-phf
 phf_shared 0.12.1 (MIT) https://github.com/rust-phf/rust-phf
+phf_shared 0.14.0 (MIT) https://github.com/rust-phf/rust-phf
 pin-project 1.1.13 (Apache-2.0 OR MIT) https://github.com/taiki-e/pin-project
 pin-project-internal 1.1.13 (Apache-2.0 OR MIT) https://github.com/taiki-e/pin-project
 pin-project-lite 0.2.17 (Apache-2.0 OR MIT) https://github.com/taiki-e/pin-project-lite
@@ -470,6 +477,7 @@ postscript 0.14.1 (Apache-2.0 OR MIT) https://github.com/bodoni/postscript
 potential_utf 0.1.6 (Unicode-3.0) https://github.com/unicode-org/icu4x
 powerfmt 0.2.1 (MIT OR Apache-2.0) https://github.com/jhpratt/powerfmt
 ppv-lite86 0.2.21 (MIT OR Apache-2.0) https://github.com/cryptocorrosion/cryptocorrosion
+precomputed-hash 0.1.1 (MIT) https://github.com/emilio/precomputed-hash
 prettyplease 0.3.0 (MIT OR Apache-2.0) https://github.com/dtolnay/prettyplease
 primeorder 0.13.6 (Apache-2.0 OR MIT) https://github.com/RustCrypto/elliptic-curves/tree/master/primeorder
 proc-macro2 1.0.107 (MIT OR Apache-2.0) https://github.com/dtolnay/proc-macro2
@@ -586,6 +594,7 @@ static_assertions 1.1.0 (MIT OR Apache-2.0) https://github.com/nvzqz/static-asse
 std_prelude 0.2.12 (MIT) https://github.com/vitiral/std_prelude
 stfu8 0.2.7 (MIT OR Apache-2.0) https://github.com/vitiral/stfu8
 stop-words 0.10.1 (MIT OR Apache-2.0) https://github.com/cmccomb/rust-stop-words
+string_cache 0.11.0 (MIT OR Apache-2.0) https://github.com/servo/string-cache
 stringprep 0.1.5 (MIT OR Apache-2.0) https://github.com/sfackler/rust-stringprep
 strsim 0.11.1 (MIT) https://github.com/rapidfuzz/strsim-rs
 strum 0.27.2 (MIT) https://github.com/Peternator7/strum
@@ -598,6 +607,7 @@ synstructure 0.14.0 (MIT) https://github.com/mystor/synstructure
 tagptr 0.2.0 (MIT OR Apache-2.0) https://github.com/oliver-giersch/tagptr.git
 tap 1.0.1 (MIT) https://github.com/myrrlyn/tap
 tempfile 3.27.0 (MIT OR Apache-2.0) https://github.com/Stebalien/tempfile
+tendril 0.5.1 (MIT OR Apache-2.0) https://github.com/servo/html5ever
 thiserror 2.0.21 (MIT OR Apache-2.0) https://github.com/dtolnay/thiserror
 thiserror-impl 2.0.21 (MIT OR Apache-2.0) https://github.com/dtolnay/thiserror
 thread-tree 0.3.3 (MIT OR Apache-2.0) https://github.com/bluss/thread-tree
@@ -664,6 +674,7 @@ uuid 1.27.0 (Apache-2.0 OR MIT) https://github.com/uuid-rs/uuid
 vsimd 0.8.0 (MIT) https://github.com/Nugine/simd
 walkdir 2.5.0 (Unlicense OR MIT) https://github.com/BurntSushi/walkdir
 want 0.3.2 (MIT) https://github.com/seanmonstar/want
+web_atoms 0.3.0 (MIT OR Apache-2.0) https://github.com/servo/html5ever
 webpki-roots 1.0.9 (CDLA-Permissive-2.0) https://github.com/rustls/webpki-roots
 weezl 0.1.12 (MIT OR Apache-2.0) https://github.com/image-rs/weezl
 winnow 1.0.4 (MIT) https://github.com/winnow-rs/winnow
@@ -1574,6 +1585,7 @@ Used by:
   encoding_rs 0.8.42
   fastembed 7.1.1
   fastembed 7.1.1
+  htmd 0.6.1
   libsais-rs 0.2.2
   multiversion_no_op 1.0.0
   ort-sys 2.0.0-rc.13
@@ -11074,6 +11086,7 @@ Used by:
   hashbrown 0.16.1
   hashbrown 0.17.1
   heck 0.5.0
+  html5ever 0.40.1
   httparse 1.10.1
   hyper-rustls 0.27.10
   idna 1.1.0
@@ -11086,6 +11099,7 @@ Used by:
   linux-raw-sys 0.12.1
   lock_api 0.4.14
   log 0.4.34
+  markup5ever 0.40.0
   matrixmultiply 0.3.11
   mime 0.3.17
   ndarray 0.16.1
@@ -11133,7 +11147,9 @@ Used by:
   sqlparser 0.62.0
   sqlparser_derive 0.5.0
   stable_deref_trait 1.2.1
+  string_cache 0.11.0
   tempfile 3.27.0
+  tendril 0.5.1
   thread-tree 0.3.3
   tikv-jemalloc-sys 0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7
   tikv-jemallocator 0.6.1
@@ -11149,6 +11165,7 @@ Used by:
   unicode-width 0.2.2
   url 2.5.8
   uuid 1.27.0
+  web_atoms 0.3.0
   xattr 1.6.1
   xmlparser 0.13.6
 --------------------------------------------------------------------------------
@@ -16393,6 +16410,28 @@ CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 --------------------------------------------------------------------------------
 ISC License (ISC)
 Used by:
+  ego-tree 0.11.1
+--------------------------------------------------------------------------------
+
+Copyright © 2016, June McEnroe <june@causal.agency>
+Copyright © 2024-2025, rust-scraper Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+
+--------------------------------------------------------------------------------
+ISC License (ISC)
+Used by:
   rustls-webpki 0.103.15
 --------------------------------------------------------------------------------
 
@@ -16937,6 +16976,7 @@ THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License (MIT)
 Used by:
+  new_debug_unreachable 1.0.6
   ordered-float 2.10.1
   ordered-float 4.6.0
   ordered-float 5.5.0
@@ -17402,6 +17442,35 @@ Used by:
 MIT License
 
 Copyright (c) 2017 Elliot Linder <darfink@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+--------------------------------------------------------------------------------
+MIT License (MIT)
+Used by:
+  precomputed-hash 0.1.1
+--------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2017 Emilio Cobos Álvarez
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -18327,7 +18396,9 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 MIT License (MIT)
 Used by:
   phf 0.12.1
+  phf 0.14.0
   phf_shared 0.12.1
+  phf_shared 0.14.0
 --------------------------------------------------------------------------------
 
 The MIT License (MIT)

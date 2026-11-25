@@ -7,6 +7,9 @@
 //!   style as a Markdown heading, a list item as `- `, a table row's cells joined with ` | `. So a procedure's
 //!   steps and headings reach the compiler as the author wrote them.
 //!
+//! - A web page (`.html`, a page fetched for Import from the web) as Markdown: its headings, lists, tables and
+//!   links kept, its scripts, styles, navigation, header, footer, forms and media left out ([`html`]).
+//!
 //! Either is parsed by a library that may panic on a malformed file: [`text_of`] catches that and says the file
 //! couldn't be read. [`parts`] cuts a long text at paragraph breaks into pieces no longer than a limit, so a long
 //! document is filed whole, as several items, rather than refused or cut.
@@ -160,6 +163,56 @@ fn docx(bytes: &[u8]) -> Result<String, String> {
         }
     }
     Ok(out)
+}
+
+/// A web page's title (its `<title>`, else its first `<h1>`), and its text as Markdown, blank runs folded.
+pub fn html(page: &str) -> (Option<String>, String) {
+    let conv = htmd::HtmlToMarkdown::builder()
+        .skip_tags(vec![
+            "head", "script", "style", "noscript", "template", "nav", "header", "footer", "aside",
+            "form", "button", "select", "svg", "canvas", "iframe", "img", "picture", "video",
+            "audio",
+        ])
+        .build();
+    // The page's own content where it marks it (`<main>`, else `<article>`): the menus and sidebars around it
+    // aren't what the page says.
+    let body = ["main", "article"]
+        .iter()
+        .find_map(|t| element(page, t))
+        .unwrap_or(page);
+    let text = conv.convert(body).map(|t| tidy(&t)).unwrap_or_default();
+    let title = tag_text(page, "title")
+        .or_else(|| tag_text(page, "h1"))
+        .filter(|t| !t.is_empty());
+    (title, text)
+}
+
+/// The first `<tag ...>` to the last `</tag>` in `page`, where it holds a good part of the page's text (a `<main>`
+/// that wraps only a banner isn't the content).
+fn element<'a>(page: &'a str, tag: &str) -> Option<&'a str> {
+    let lower = page.to_ascii_lowercase();
+    let start = lower.find(&format!("<{tag}"))?;
+    // `<mainframe>` or `<articles>` isn't one.
+    if !lower[start + 1 + tag.len()..].starts_with(['>', ' ', '\n', '\t', '\r']) {
+        return None;
+    }
+    let end = lower.rfind(&format!("</{tag}>"))? + tag.len() + 3;
+    (end > start && (end - start) * 5 >= page.len()).then(|| &page[start..end])
+}
+
+/// The text of the first `<tag ...>...</tag>` in `page`, entities decoded and whitespace folded, at most 120 chars.
+fn tag_text(page: &str, tag: &str) -> Option<String> {
+    let lower = page.to_ascii_lowercase();
+    let open = lower.find(&format!("<{tag}"))?;
+    let start = open + lower[open..].find('>')? + 1;
+    let end = start + lower[start..].find(&format!("</{tag}"))?;
+    let inner = htmd::convert(&page[start..end]).unwrap_or_default();
+    let folded: String = inner
+        .replace(['#', '*', '_', '`'], "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(folded.chars().take(120).collect())
 }
 
 /// An attribute's value by its local name (`w:val` is `val`).

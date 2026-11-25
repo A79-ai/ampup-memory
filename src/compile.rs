@@ -213,13 +213,19 @@ pub fn parse_sources(list: &str) -> Vec<String> {
 }
 
 /// Whether an episode is one of the compile sources: its source has one of the prefixes (any, with `*`).
-/// Documents (skills, notes, other kept-in-versions writes) are never sources, but for a file a person added in
-/// Studio (`/learn`, [`crate::extract::ADDED`]`<who>/file/<name>`): that one is named by its document key, so
+/// Documents (skills, notes, other kept-in-versions writes) are never sources, but for a file or a web page a person
+/// added in Studio (`/learn`, [`crate::extract::ADDED`]`<who>/file/<name>` or `<who>/web/<address>`): that one is
+/// named by its document key, so
 /// `starter/added/` compiles every file added there (its source, `mcp:remember_memory:<who>:...`, is every note's).
-fn selects(sources: &[String], source: &str, document: Option<&str>) -> bool {
+pub(crate) fn selects(sources: &[String], source: &str, document: Option<&str>) -> bool {
     let name = match document {
         None => source,
-        Some(d) if d.starts_with(crate::extract::ADDED) && d.contains("/file/") => d,
+        Some(d)
+            if d.starts_with(crate::extract::ADDED)
+                && (d.contains("/file/") || d.contains("/web/")) =>
+        {
+            d
+        }
         Some(_) => return false,
     };
     sources
@@ -609,6 +615,47 @@ pub(crate) fn is_index(key: &str) -> bool {
 
 fn index_key(acl: &[String]) -> String {
     format!("{SKILLS}index{}", audience_suffix(acl))
+}
+
+/// Most skills [`citing`] reads.
+const MAX_CITING: usize = 500;
+
+/// The current skills `who` may read on `session` that rest on any of `ids`, by episode: each one's slug and title
+/// (its first heading), in key order. Reads at most [`MAX_CITING`] skills.
+pub(crate) async fn citing(
+    store: &Store,
+    session: &crate::Session,
+    who: &Principal,
+    ids: &std::collections::HashSet<String>,
+) -> Result<HashMap<String, Vec<(String, String)>>> {
+    let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    for key in session
+        .documents(who, SKILLS, None)
+        .into_iter()
+        .filter(|k| !is_index(k))
+        .take(MAX_CITING)
+    {
+        let Some((_, _, body)) = session.document(store, who, &key, None).await? else {
+            continue;
+        };
+        let Some((meta, text)) = parse_skill(&body) else {
+            continue;
+        };
+        let title = text
+            .lines()
+            .find_map(|l| l.strip_prefix("# "))
+            .unwrap_or(&meta.slug)
+            .to_string();
+        for id in meta.sources.iter().filter(|e| ids.contains(*e)) {
+            out.entry(id.clone())
+                .or_default()
+                .push((meta.slug.clone(), title.clone()));
+        }
+    }
+    Ok(out)
 }
 
 /// A skill document's meta line and text.

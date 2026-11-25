@@ -31,7 +31,7 @@
 //! An ingest key may use neither: the receipt reads memory. A queued memory (an inbox) refuses: what it would
 //! learn comes at the next ingest, with nothing to show now.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use anyhow::Result;
@@ -55,6 +55,12 @@ const TEXT_TYPES: [&str; 12] = [
 ];
 /// Largest document file (a PDF, a Word file) one item may be: what fits, as base64, in a request `/learn` takes.
 const MAX_DOCUMENT: usize = 5 << 20;
+/// Largest web page fetched for one `url` item.
+const MAX_PAGE: usize = 5 << 20;
+/// Least text a page must have to be added: less is a page that draws itself with JavaScript, or a sign-in.
+const MIN_PAGE_TEXT: usize = 200;
+/// How the server names itself to the sites it fetches pages from.
+const AGENT: &str = concat!("AmpUp-Memory/", env!("CARGO_PKG_VERSION"), " (page import)");
 /// Most parts one document is filed as ([`read_document`]): about 2 MB of text.
 const MAX_PARTS: usize = 32;
 /// What a file's name ends in where it is a recording, as Studio names them: transcribed where the server is set to
@@ -89,6 +95,9 @@ struct Item {
     recording: Option<Recording>,
     /// A recording's file (its type, its bytes), transcribed and then filed as one ([`file_media`]).
     media: Option<(String, Vec<u8>)>,
+    /// A web page's address (`<url>`, or `<url> (part <n>)` for a part of a long one): what it is filed by, so
+    /// the same page added again is its next version whatever its title says now.
+    origin: Option<String>,
 }
 
 /// A recording's transcript: the media file it is of (its name, and its SHA-256 in hex, which keys it), who spoke
@@ -176,14 +185,15 @@ pub(super) async fn add(
         }
         // A document (a PDF, a Word file) is read off the runtime's threads, its parser being slow on a long one,
         // and may come back as several parts.
-        let read_items = match document_type(raw) {
-            Some(ext) => {
+        let read_items = match (raw["kind"].as_str() == Some("url"), document_type(raw)) {
+            (true, _) => read_url(raw).await,
+            (false, Some(ext)) => {
                 let raw = raw.clone();
                 tokio::task::spawn_blocking(move || read_document(&raw, &ext))
                     .await
                     .unwrap_or_else(|_| Err("it couldn't be read".into()))
             }
-            None => read(raw).map(|i| vec![i]),
+            (false, None) => read(raw).map(|i| vec![i]),
         };
         let read_items = match read_items {
             Ok(i) => i,
@@ -532,8 +542,22 @@ pub(super) async fn status(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
+    // `recent`: the caller's own latest imports, newest first, instead of ids they name (Studio's Processing panel).
+    let recent = args["recent"]
+        .as_u64()
+        .map(|n| (n as usize).clamp(1, MAX_STATUS));
+    let (ids, listed) = match recent {
+        Some(n) if ids.is_empty() => recent_imports(store, session, who, n).await?,
+        _ => (ids, HashMap::new()),
+    };
     if ids.is_empty() && upload_ids.is_empty() {
-        return Err(ToolError("body is {episode_ids: [...], upload_ids?: [...]}".into()).into());
+        if recent.is_some() {
+            return Ok(json!({"done": true, "items": [], "uploads": []}));
+        }
+        return Err(ToolError(
+            "body is {episode_ids: [...], upload_ids?: [...]} or {recent: n}".into(),
+        )
+        .into());
     }
     if ids.len() > MAX_STATUS || upload_ids.len() > MAX_STATUS {
         return Err(ToolError(format!("at most {MAX_STATUS} episodes a request")).into());
@@ -609,6 +633,44 @@ pub(super) async fn status(
             session
                 .read_in(store, who, Col::FactId, &known_ids, Some(i64::MAX))
                 .await?
+        }
+    };
+    // Where each stands with compile: read into the skill library (and the skills it rests in that the caller may
+    // read), waiting for it (a compile source of this memory), or not a source at all.
+    let compiled: HashSet<String> = seen
+        .iter()
+        .filter(|id| {
+            reads.get(*id).is_some_and(|rows| {
+                rows.iter()
+                    .any(|(by, n)| by.starts_with("compile:") && *n != crate::FAILED_TRY)
+            })
+        })
+        .cloned()
+        .collect();
+    let skills = crate::compile::citing(store, session, who, &compiled).await?;
+    let compile_sources = match crate::people::directory::Directory::load(store).await {
+        Ok(d) => crate::compile::sources_for(Some(&d), &scope),
+        Err(_) => crate::compile::sources_for(None, &scope),
+    };
+    let sources_of: HashMap<String, String> = match compile_sources.is_empty() {
+        true => HashMap::new(),
+        false => session
+            .episode_sources(store, who, &seen)
+            .await?
+            .into_iter()
+            .map(|(id, (source, _))| (id, source))
+            .collect(),
+    };
+    let compile_state = |id: &str| -> &'static str {
+        if compiled.contains(id) {
+            "compiled"
+        } else if sources_of
+            .get(id)
+            .is_some_and(|src| crate::compile::selects(&compile_sources, src, vis.document_of(id)))
+        {
+            "pending"
+        } else {
+            "off"
         }
     };
     let refusals = crate::extract::refusals(&scope);
@@ -712,6 +774,18 @@ pub(super) async fn status(
             {
                 v["refused"] = json!({"facts": r.refused, "why": r.why});
             }
+            v["compile"] = json!(compile_state(id));
+            if let Some(sk) = skills.get(id) {
+                v["skills"] = sk
+                    .iter()
+                    .map(|(slug, title)| json!({"slug": slug, "title": title}))
+                    .collect();
+            }
+            if let Some(m) = listed.get(id).and_then(Value::as_object) {
+                for (k, x) in m {
+                    v[k] = x.clone();
+                }
+            }
             if state == "failed" {
                 v["reason"] = json!("extraction gave up on it after repeated failures");
             } else if state == "not_read" {
@@ -723,12 +797,56 @@ pub(super) async fn status(
     // On a server that doesn't extract (it doesn't hold the writer lease), what the one that does commits shows here
     // only once this one's cached tables are read again: while a person waits on a receipt, that is at its next
     // look, not when they next age out.
+    let compiling = seen.iter().any(|id| compile_state(id) == "pending");
     if pending && !state.writer.holds() {
         fresh(store, &scope);
     }
     Ok(
-        json!({"done": !pending && uploads_done, "extraction": mode, "items": items, "uploads": uploads}),
+        json!({"done": !pending && uploads_done, "compiling": compiling, "extraction": mode, "items": items,
+               "uploads": uploads}),
     )
+}
+
+/// The caller's own latest imports (what `/learn` filed for them under [`DOCUMENTS`]), newest first, at most `n`: each
+/// one's episode (its current version), with what the Processing panel shows of it (`name`, `kind`, `added_at`).
+async fn recent_imports(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    n: usize,
+) -> Result<(Vec<String>, HashMap<String, Value>)> {
+    let prefix = format!("{DOCUMENTS}{}/", author_of(who));
+    let mut keyed: Vec<(i64, String)> = session
+        .documents(who, &prefix, None)
+        .into_iter()
+        .filter_map(|k| session.version_number(who, &k, None).map(|(_, t)| (t, k)))
+        .collect();
+    keyed.sort_by(|a, b| b.cmp(a));
+    keyed.truncate(n);
+    let (mut ids, mut listed) = (vec![], HashMap::new());
+    for (_, key) in keyed {
+        let Some((id, at, body)) = session.document(store, who, &key, None).await? else {
+            continue;
+        };
+        let rest = key.strip_prefix(&prefix).unwrap_or(&key);
+        let (kind, tail) = rest.split_once('/').unwrap_or(("file", rest));
+        // A page by its address (its text's first line); anything else by its key's last part.
+        let name = match kind {
+            "web" => String::from_utf8_lossy(&body[..body.len().min(2048)])
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("Source: "))
+                .map(str::to_string)
+                .unwrap_or_else(|| tail.to_string()),
+            _ => tail.to_string(),
+        };
+        listed.insert(
+            id.clone(),
+            json!({"name": name, "kind": kind, "key": key, "added_at": at}),
+        );
+        ids.push(id);
+    }
+    Ok((ids, listed))
 }
 
 /// The current facts citing any of `ids` that `who` may read, notes' own facts aside: a column scan for each id,
@@ -824,6 +942,7 @@ fn read(v: &Value) -> std::result::Result<Item, String> {
             text: String::new(),
             recording: Some(recording),
             media: None,
+            origin: None,
         });
     }
     let text = match kind {
@@ -850,6 +969,7 @@ fn read(v: &Value) -> std::result::Result<Item, String> {
                     text: String::new(),
                     recording: None,
                     media: Some((ext, bytes)),
+                    origin: None,
                 });
             }
             if !TEXT_TYPES.contains(&ext.as_str()) {
@@ -901,6 +1021,7 @@ fn read(v: &Value) -> std::result::Result<Item, String> {
         text,
         recording: None,
         media: None,
+        origin: None,
     })
 }
 
@@ -958,6 +1079,81 @@ fn read_document(v: &Value, ext: &str) -> std::result::Result<Vec<Item>, String>
             text,
             recording: None,
             media: None,
+            origin: None,
+        })
+        .collect())
+}
+
+/// A public web page a person named (`{kind: "url", url}`): fetched where the server may fetch from
+/// ([`crate::auth::fetch::fetch_public`]: https, public addresses only, every redirect vetted), its text as
+/// Markdown ([`crate::doc_text::html`]; a PDF's or plain text's as it is), named by its title and filed by its
+/// address, in parts where long ([`read_document`]'s). A page with almost no text (one that draws itself with
+/// JavaScript, or a sign-in) is refused, saying so. Err is why it is refused.
+async fn read_url(v: &Value) -> std::result::Result<Vec<Item>, String> {
+    let url = v["url"].as_str().map(str::trim).unwrap_or_default();
+    if url.is_empty() {
+        return Err("a url item names its url".into());
+    }
+    let page = crate::auth::fetch::fetch_public(url, MAX_PAGE, AGENT).await?;
+    let ct = page
+        .content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let body = page.body;
+    let (title, text) = tokio::task::spawn_blocking(move || -> std::result::Result<_, String> {
+        match ct.as_str() {
+            "" | "text/html" | "application/xhtml+xml" => {
+                Ok(crate::doc_text::html(&String::from_utf8_lossy(&body)))
+            }
+            "application/pdf" => Ok((None, crate::doc_text::text_of("pdf", &body)?)),
+            t if t.starts_with("text/") => Ok((None, String::from_utf8_lossy(&body).into_owned())),
+            t => Err(format!("it is {t}, not a page or a document that is read")),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err("the page couldn't be read".into()))?;
+    let text = text.replace('\0', "");
+    if text.trim().len() < MIN_PAGE_TEXT {
+        return Err(
+            "the page has almost no text: one that needs JavaScript or a sign-in isn't read".into(),
+        );
+    }
+    // The address it ended at, less its fragment: what it is filed by.
+    let mut at = page.url;
+    at.set_fragment(None);
+    let at = at.to_string();
+    let name = title.unwrap_or_else(|| at.trim_start_matches("https://").to_string());
+    let parts = crate::doc_text::parts(&text, MAX_TEXT);
+    if parts.len() > MAX_PARTS {
+        return Err(format!(
+            "it has {} KB of text: at most {} KB of one page is added",
+            text.len().div_ceil(1024),
+            MAX_PARTS * MAX_TEXT / 1024
+        ));
+    }
+    let n = parts.len();
+    Ok(parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let (name, origin) = match n {
+                1 => (name.clone(), at.clone()),
+                _ => (
+                    format!("{name} (part {})", i + 1),
+                    format!("{at} (part {})", i + 1),
+                ),
+            };
+            Item {
+                kind: "web",
+                name,
+                text: format!("Source: {at}\n\n{text}"),
+                recording: None,
+                media: None,
+                origin: Some(origin),
+            }
         })
         .collect())
 }
@@ -1069,8 +1265,16 @@ fn read_recording(v: &Value, name: &str) -> std::result::Result<Recording, Strin
 
 /// An item's name as given (a file's, without its folders), else a name for its kind.
 pub(super) fn item_name(v: &Value) -> String {
-    let given = v["name"].as_str().unwrap_or_default();
-    let base = given.rsplit(['/', '\\']).next().unwrap_or_default();
+    // A page is named by its address until it is read.
+    let given = match (v["name"].as_str(), v["kind"].as_str()) {
+        (Some(n), _) => n,
+        (None, Some("url")) => v["url"].as_str().unwrap_or_default(),
+        _ => "",
+    };
+    let base = match v["kind"].as_str() {
+        Some("url") => given.trim(),
+        _ => given.rsplit(['/', '\\']).next().unwrap_or_default(),
+    };
     let clean: String = base
         .chars()
         .filter(|c| !c.is_control())
@@ -1124,6 +1328,18 @@ fn filed(item: &Item, author: &str) -> (String, String) {
             format!("{learned}:upload:{}", part(&item.name)),
             format!("{DOCUMENTS}{author}/file/{}", part(&item.name)),
         ),
+        // A page by its address: the host in its source, and the address (cut, with a digest of it whole so two
+        // long ones stay apart) in its key.
+        "web" => {
+            let origin = item.origin.as_deref().unwrap_or(&item.name);
+            let bare = origin.trim_start_matches("https://");
+            let host = bare.split(['/', '?', '#', ' ']).next().unwrap_or_default();
+            let whole = hex(&sha2::Sha256::digest(origin.as_bytes())[..4]);
+            (
+                format!("{learned}:web:{}", part(host)),
+                format!("{DOCUMENTS}{author}/web/{}-{whole}", part(bare)),
+            )
+        }
         kind => {
             // Named by its first words, as a reader would recognise it.
             let words: Vec<&str> = item.text.split_whitespace().take(8).collect();
