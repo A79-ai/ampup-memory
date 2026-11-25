@@ -1576,6 +1576,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
 
     checked += pinned_reads(s, &callers, &selections, tags).await;
     checked += cross_scope_reads(s, &store, &callers, &selections, tags, &person).await;
+    checked += feedback_reaches_only_readers(s, &carol, &person).await;
 
     // Taken out of the org, carol's personal key goes with her: refused on every read, at once.
     admin(
@@ -1606,6 +1607,161 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     eprintln!("checked {checked} responses");
+}
+
+/// Feedback (`POST /feedback`, `feedback_memory`) goes only on a fact its giver may read. Everyone else is refused:
+/// outside the scope as on any write there, and in it (another org's or team's fact, or another person's own note)
+/// with the answer a fact that doesn't exist gets, and their vote counts nowhere. A fact's tally reaches only
+/// those who read the fact. Carol votes on her team's fact and on her own note in acme.
+async fn feedback_reaches_only_readers(
+    s: &str,
+    carol: &str,
+    person: &impl Fn(&str) -> String,
+) -> usize {
+    let mut checked = 0;
+    let (bob, alice, erin) = (
+        person("bob@acme.com"),
+        person("alice@acme.com"),
+        person("erin@globex.com"),
+    );
+    let (team, org, globex) = ("?org=acme&team=a1", "?org=acme", "?org=globex");
+    // Every hit `bearer` gets from `/search` for `query`: the facts as search returns them.
+    let hits = |sel: &str, bearer: &str, query: &str| {
+        let (sel, bearer, query) = (sel.to_string(), bearer.to_string(), query.to_string());
+        async move {
+            fn walk(v: &Value, out: &mut Vec<Value>) {
+                match v {
+                    Value::Object(o) if o.contains_key("fact_id") => out.push(v.clone()),
+                    Value::Object(o) => o.values().for_each(|v| walk(v, out)),
+                    Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+                    _ => {}
+                }
+            }
+            let (status, raw) = post(
+                &format!("{s}/search{sel}"),
+                &bearer,
+                &json!({"data": [[0, query, 50]]}),
+            )
+            .await;
+            let mut out = vec![];
+            if status == 200 {
+                walk(&serde_json::from_str(&raw).unwrap(), &mut out);
+            }
+            (status, raw, out)
+        }
+    };
+    let vote = |sel: &str, bearer: &str, fact: &str, signal: &str| {
+        let (url, bearer) = (format!("{s}/feedback{sel}"), bearer.to_string());
+        let body = json!({"fact_id": fact, "signal": signal, "reason": "xfeedbackreason"});
+        async move { post(&url, &bearer, &body).await }
+    };
+    // Her own note in acme (no one else's to read) and her team's fact.
+    let note = json!({"source": "notes", "body": "xfeedbackmine carol's own owner note"});
+    let (_, raw) = mcp_call(s, org, carol, "remember_memory", note).await;
+    let (text, failed) = tool_text(&raw);
+    assert!(
+        !failed && text.contains("visible to user:carol@acme.com"),
+        "{raw}"
+    );
+    let ep = text
+        .split("episode ")
+        .nth(1)
+        .and_then(|t| t.split(',').next())
+        .unwrap();
+    let mine = format!("note:{ep}");
+    let (_, raw, found) = hits(team, carol, "xteamalpha1 owner").await;
+    let team_fact = found
+        .iter()
+        .find(|h| h["value"] == "xteamalpha1")
+        .and_then(|h| h["fact_id"].as_str())
+        .unwrap_or_else(|| panic!("carol finds her team's fact: {raw}"))
+        .to_string();
+    for (sel, fact) in [(team, &team_fact), (org, &mine)] {
+        let (status, body) = vote(sel, carol, fact, "positive").await;
+        assert_eq!(status, 200, "carol's vote on {fact}: {body}");
+    }
+    // Refused, as a fact that doesn't exist is: what the refusal says, with the fact's id in place of a made-up one.
+    let nonexistent = "note:0000000000000000000000000000000000000000000000000000000000000000";
+    for (who, bearer, sel, fact) in [
+        ("bob", &bob, org, &mine),
+        ("bob", &bob, org, &team_fact),
+        ("alice", &alice, org, &mine),
+        ("alice", &alice, org, &team_fact),
+        ("erin", &erin, globex, &mine),
+        ("erin", &erin, globex, &team_fact),
+    ] {
+        let (status, body) = vote(sel, bearer, fact, "very_negative").await;
+        let (s2, missing) = vote(sel, bearer, nonexistent, "very_negative").await;
+        assert_eq!(status, 404, "{who} voted on {fact} in {sel}: {body}");
+        assert_eq!(
+            (status, body.replace(fact.as_str(), "<fact>")),
+            (s2, missing.replace(nonexistent, "<fact>")),
+            "{who} on {fact} in {sel} is told apart from a fact that doesn't exist"
+        );
+        // Over MCP too: the same answer as for a fact that doesn't exist.
+        let args = |f: &str| json!({"fact_id": f, "signal": "very_negative"});
+        let (_, raw) = mcp_call(s, sel, bearer, "feedback_memory", args(fact)).await;
+        let (_, raw2) = mcp_call(s, sel, bearer, "feedback_memory", args(nonexistent)).await;
+        let ((text, failed), (text2, _)) = (tool_text(&raw), tool_text(&raw2));
+        assert!(failed, "{who} feedback_memory on {fact} in {sel}: {raw}");
+        assert_eq!(
+            text.replace(fact.as_str(), "<fact>"),
+            text2.replace(nonexistent, "<fact>"),
+            "{who} feedback_memory on {fact} in {sel}"
+        );
+        checked += 3;
+    }
+    // Selecting a scope they aren't in, people are refused before any fact is looked at.
+    for (who, bearer, sel) in [
+        ("bob", &bob, team),
+        ("alice", &alice, team),
+        ("erin", &erin, org),
+    ] {
+        let (status, body) = vote(sel, bearer, &team_fact, "very_negative").await;
+        assert_eq!(status, 403, "{who} voted in {sel}: {body}");
+        checked += 1;
+    }
+    // None of those counts: Carol's tallies hold her vote alone.
+    let one = json!({"positive": 1, "negative": 0, "very_negative": 0});
+    let t = Instant::now();
+    loop {
+        let (_, _, a) = hits(team, carol, "xteamalpha1 owner").await;
+        let (_, _, b) = hits(org, carol, "xfeedbackmine owner note").await;
+        let tally = |hs: &[Value], id: &str| {
+            hs.iter()
+                .find(|h| h["fact_id"] == id)
+                .map(|h| h["feedback"].clone())
+        };
+        let (ta, tb) = (tally(&a, &team_fact), tally(&b, &mine));
+        if ta.as_ref() == Some(&one) && tb.as_ref() == Some(&one) {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "carol's tallies: {ta:?} {tb:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // No one who can't read a fact gets its tally (or the fact) from search.
+    for (who, bearer, sel, query) in [
+        ("bob", &bob, org, "xfeedbackmine owner note"),
+        ("alice", &alice, org, "xfeedbackmine owner note"),
+        ("bob", &bob, org, "xteamalpha1 owner"),
+        ("erin", &erin, globex, "xteamalpha1 xfeedbackmine owner"),
+    ] {
+        let (status, raw, found) = hits(sel, bearer, query).await;
+        assert_eq!(status, 200, "{who} {sel}: {raw}");
+        assert!(
+            !raw.contains(&mine) && !raw.contains(&team_fact) && !raw.contains("xfeedbackmine"),
+            "{who} reads a fact (or its tally) in {sel}: {raw}"
+        );
+        assert!(
+            found.iter().all(|h| h["feedback"]["positive"] != 1),
+            "{who} gets carol's vote in {sel}: {raw}"
+        );
+        checked += 1;
+    }
+    checked
 }
 
 /// Pinned reads (`memstore::pins`): a long-running reader pins the memory it reads (`POST /pin`) and reads it

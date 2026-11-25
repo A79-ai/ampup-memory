@@ -1321,6 +1321,11 @@ pub struct Settings {
     /// `AMPUP_MEMORY_NOTES_DREAM_ON` decides (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes_dream: Option<bool>,
+    /// Whether a fact served in a session that the conversation shows wrong is flagged as its person's negative
+    /// feedback (`memstore::served_checks`): true, flagged; false, not checked, and no flag it gave before is
+    /// counted. Unset, the server's `AMPUP_MEMORY_SERVED_FACT_CHECKS` decides (`on` unless set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fact_checks: Option<bool>,
     /// Whether the notes a session is handed (a person's own and what their team shares) are picked by a decisions
     /// model judging which bear on the task (`memstore::keep::bearing_on`), on the route the server's extraction
     /// takes. Set false, a person's notes never go to that model: the ones that share a word with the task are
@@ -1423,6 +1428,7 @@ impl Settings {
             && self.transcripts.is_none()
             && self.instructions.is_none()
             && self.notes_dream.is_none()
+            && self.fact_checks.is_none()
             && self.notes_decide.is_none()
             && self.reads.is_none()
             && self.purge.is_none()
@@ -1544,6 +1550,9 @@ impl Settings {
         }
         if other.notes_dream.is_some() {
             self.notes_dream = other.notes_dream;
+        }
+        if other.fact_checks.is_some() {
+            self.fact_checks = other.fact_checks;
         }
         if other.notes_decide.is_some() {
             self.notes_decide = other.notes_decide;
@@ -3075,6 +3084,12 @@ impl Directory {
         self.setting(scope, |s| s.notes_dream, default)
     }
 
+    /// Whether facts served in `scope` that a session shows wrong are flagged (`Settings::fact_checks`): its team's
+    /// setting, else its org's; none where neither sets it (the server's mode decides).
+    pub fn fact_checks(&self, scope: &crate::Scope) -> Option<bool> {
+        self.team_or_org(scope, |s| s.fact_checks)
+    }
+
     /// Whether the notes a session in `scope` is handed may be judged by a decisions model
     /// (`Settings::notes_decide`): its team's setting, else its org's; on where neither sets it, and in a scope the
     /// directory doesn't hold.
@@ -3674,6 +3689,7 @@ impl Change {
                     && settings.transcripts.is_none()
                     && settings.instructions.is_none()
                     && settings.notes_dream.is_none()
+                    && settings.fact_checks.is_none()
                     && settings.notes_decide.is_none()
                     && settings.activity.is_none()
                     && settings.session_branches.is_none()
@@ -4650,7 +4666,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"compile_kind_sources\": [\"<source prefix>\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"compile_kind_sources\": [\"<source prefix>\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             check_values(settings)?;

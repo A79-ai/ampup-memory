@@ -28,6 +28,8 @@ use crate::Store;
 use crate::people::client::{self, Config, Context, Credentials};
 use crate::people::directory::{self, Actor, Change, Directory, Profile, Role, SyncMember};
 
+// A command line, parsed once a run: a big variant (the settings flags) costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub enum PeopleCmd {
     /// Create an org and switch to it (catalog owner or a platform admin key)
@@ -173,6 +175,8 @@ pub struct InviteArgs {
     role: String,
 }
 
+// A command line, parsed once a run: a big variant (the settings flags) costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub enum OrgCmd {
     /// Set up an org's memory: a few questions about what matters, then teams and next steps
@@ -377,6 +381,11 @@ pub enum OrgCmd {
         /// people's notes off it and hands the ones that share a word with the task (default true)
         #[arg(long)]
         notes_decide: Option<bool>,
+        /// Flag a fact served in a session that the conversation shows wrong, as its person's negative feedback;
+        /// false checks nothing and stops counting the flags it gave (default: the server's
+        /// AMPUP_MEMORY_SERVED_FACT_CHECKS, on)
+        #[arg(long)]
+        fact_checks: Option<bool>,
         /// Other scopes of the org its readers also search, comma-separated (team:<org>/<team>; "" unsets them;
         /// the operator only)
         #[arg(long)]
@@ -1238,6 +1247,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             instructions,
             notes_dream,
             notes_decide,
+            fact_checks,
             reads,
             purge,
             activity,
@@ -1288,6 +1298,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 instructions: instructions.clone(),
                 notes_dream: *notes_dream,
                 notes_decide: *notes_decide,
+                fact_checks: *fact_checks,
                 reads: reads.as_deref().map(|r| {
                     r.split(',')
                         .map(str::trim)

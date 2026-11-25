@@ -4689,6 +4689,8 @@ pub async fn sweep(
     let (mut tried, mut rejudged) = (0, 0);
     let before = now_micros() - idle.as_micros() as i64;
     let settled = now_micros() - judge_wait().as_micros() as i64;
+    // What the served-fact checks do here (`crate::served_checks::Mode`): read once a sweep.
+    let fact_checks = crate::served_checks::Mode::of(store, scope).await;
     let sessions: Vec<Logged> = list(store, scope)
         .await?
         .into_iter()
@@ -4748,7 +4750,7 @@ pub async fn sweep(
         // The facts served in it, checked against how it went once it settled (`crate::served_checks`): a person's
         // session, not a program's or an eval's, and only where advice learns: a team that turned learning off sends
         // no transcript to a model. Once checked, what it served is no longer held, so a later sweep asks nothing.
-        let checkable = crate::served_checks::on()
+        let checkable = fact_checks != crate::served_checks::Mode::Off
             && learning
             && s.ended_at.is_some()
             && !automated(&l)
@@ -4758,12 +4760,22 @@ pub async fn sweep(
         if checkable && last_step(&l) > settled {
             done.facts_waiting += 1;
         } else if checkable && let Some(d) = decider.as_ref() {
-            match crate::served_checks::check(store, scope, d, &l).await {
+            // Reads a little before its start count as its own (a hook's recall beside its start), never ones
+            // before the end of the person's session that came before it.
+            let before = sessions
+                .iter()
+                .filter(|o| o.asker == l.asker && o.answer_id != l.answer_id)
+                .filter_map(|o| o.session.as_ref()?.ended_at)
+                .filter(|e| *e <= l.asked_at)
+                .max();
+            let from =
+                (l.asked_at - crate::served_checks::EARLY).max(before.map_or(i64::MIN, |e| e + 1));
+            match crate::served_checks::check(store, scope, d, &l, from).await {
                 Ok(c) if c.asked > 0 => {
                     done.facts_checked += 1;
                     eprintln!(
-                        "sessions {scope}: {} served facts checked in {}, {} flagged",
-                        c.asked, l.answer_id, c.flagged
+                        "sessions {scope}: {} served facts checked in {}, {} sure wrong, {} flagged",
+                        c.asked, l.answer_id, c.sure, c.flagged
                     )
                 }
                 Ok(_) => {}

@@ -131,6 +131,14 @@ enum Cmd {
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// How sure the served-fact checks' model is that each case's conversation shows each of its facts wrong
+    /// (`served_checks::judge`, the decisions model the environment names): one JSON line a case
+    #[command(hide = true)]
+    FactChecksEval {
+        /// JSON lines, each `{id, facts: [{about, attribute, value}], conversation: [{person|agent: text}] |
+        /// transcript: "User: ...\nClaude: ..."}`; other fields are passed through
+        cases: PathBuf,
+    },
     /// Answer a corpus's gold questions through the fact-key API
     Eval {
         dir: PathBuf,
@@ -2532,6 +2540,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
         Cmd::Mcp => return memstore::hook::bridge().await,
         Cmd::Doctor => return memstore::hook::doctor().await,
+        Cmd::FactChecksEval { cases } => return fact_checks_eval(cases).await,
         Cmd::SupportBundle {
             engine,
             admin_key_file,
@@ -3311,6 +3320,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         Cmd::Check(c) => println!("{}", check(c, catalog, &store).await?),
         Cmd::People(p) => memstore::people::cli::run(&p, Some(&store)).await?,
         Cmd::VerifyCorpus { .. }
+        | Cmd::FactChecksEval { .. }
         | Cmd::Hook { .. }
         | Cmd::Mcp
         | Cmd::Doctor
@@ -3936,4 +3946,28 @@ async fn serve_local(dir: &str, port: u16, scope: Scope, groups: Vec<String>) ->
         },
     )
     .await
+}
+
+/// `fact-checks-eval`: each case's facts put to the decisions model as the served-fact checks put them.
+async fn fact_checks_eval(cases: &std::path::Path) -> anyhow::Result<()> {
+    use memstore::served_checks::{Shown, conversation, judge};
+    let d = memstore::decide::Decider::from_env()?.ok_or_else(|| {
+        anyhow::anyhow!("no decisions model: set AMPUP_MEMORY_DECIDE and its key")
+    })?;
+    let text = std::fs::read_to_string(cases)?;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut case: serde_json::Value = serde_json::from_str(line)?;
+        let facts: Vec<Shown> = serde_json::from_value(case["facts"].clone())?;
+        let said = match case["conversation"].as_array() {
+            Some(c) => c.clone(),
+            None => conversation(case["transcript"].as_str().unwrap_or_default()),
+        };
+        case["likely"] = match judge(&d, &facts, &said).await {
+            Ok(p) => serde_json::json!(p),
+            Err(e) => serde_json::json!(format!("{e:#}")),
+        };
+        case["shown"] = serde_json::json!(said);
+        println!("{case}");
+    }
+    Ok(())
 }
