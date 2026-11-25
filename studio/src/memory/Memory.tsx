@@ -8,14 +8,14 @@ import { Inspector } from "./inspector";
 import { SchemaView, useOrgSchema } from "./schema";
 import { Tools } from "./tools";
 import { Tree } from "./tree";
-import type { Branch, Focus, Me, Selection } from "./types";
+import type { Focus, Me, Selection } from "./types";
 import { Icon } from "./ui";
 import { ReviewSection } from "./review";
 import { GraphSection } from "./graph";
 import { Home, type HomeSummary } from "./home";
 import { AddToMemory, AddToMemoryDialog } from "./addToMemory";
 import { ImportActivity } from "./importActivity";
-import { Advice, AdviceServing, Branches, NotAnswered, Owners, People } from "../studio/Admin";
+import { Advice, AdviceServing, NotAnswered, Owners, People } from "../studio/Admin";
 import { AdvicePage } from "../studio/AdvicePage";
 import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
@@ -243,11 +243,6 @@ type Section =
 /** The sections only the org's admins see. Advice is everyone's: a member sees the counts and their own sessions. */
 const ADMIN: Section[] = ["people", "gaps", "branches", "owners"];
 
-/** The branches the server makes for a change while it waits on its owners' review: what extraction holds for them
- * (`held-`), a fact an admin added (`fact-`) or a conflict they settled (`resolve-`). Nobody reads one: the branch
- * picker leaves them out, and Branches lists them for the admin who settles one. */
-const WORKING_BRANCH = /^(held|fact|resolve)-/;
-
 /** The sections that need more of the transport than reading the memory: each hidden where it lacks it. */
 const NEEDS: Partial<Record<Section, keyof Resolved>> = {
   people: "admin",
@@ -380,7 +375,7 @@ const SECTIONS: { group: string; items: Item[] }[] = [
       { id: "people", label: "Team traces", icon: "user", to: { kind: "people" }, reads: true, hide: true },
     ],
   },
-  // What shapes what it learns: the types, the goals, the compiled skills, the branches, the tools agents call.
+  // What shapes what it learns: the types, the goals, the compiled skills, the tools agents call.
   {
     group: "Build",
     items: [
@@ -391,13 +386,6 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         label: "Skills",
         icon: "skill",
         to: { kind: "folder", path: ["skills"] },
-        reads: true,
-      },
-      {
-        id: "branches",
-        label: "Branches",
-        icon: "branch",
-        to: { kind: "branches" },
         reads: true,
       },
       // The memory's tools, called one at a time: not listed, as the Playground runs them for a question.
@@ -567,58 +555,25 @@ export function MemoryStudio({
           : section;
   const sel = useMemo<Selection>(() => {
     const q = new URLSearchParams(search);
-    return { org, team: q.get("team") ?? undefined, branch: q.get("branch") ?? undefined };
+    // Studio reads main only: it names no branch, and a link's `branch` is not followed.
+    return { org, team: q.get("team") ?? undefined };
   }, [org, search]);
   const [who, setWho] = useState<{ key: string; me?: Me; error?: ApiError | Error } | null>(null);
   const [query, setQuery] = useState("");
   // Bumped when Import adds something, so its Processing panel reads again at once.
   const [imported, setImported] = useState(0);
-  // The memory's branches with their skills (null: a memstore that can't name them).
-  const [branches, setBranches] = useState<{
-    key: string;
-    list: Branch[] | null | undefined;
-  } | null>(null);
   const memoryKey = JSON.stringify([sel.org, sel.team]);
   const selKey = JSON.stringify([sel.org, sel.team, sel.branch]);
-  // On Home (main read), its Home read names the branches and counts the schema's types: neither is read here
-  // while it is out, nor after it answered them. undefined: not answered yet; null: a server with no such read.
+  // On Home, its Home read counts the schema's types: it isn't read here while that is out, nor after it answered. undefined: not answered yet; null: a server with no such read.
   const [homeSaid, setHomeSaid] = useState<{ key: string; h: HomeSummary | null } | null>(null);
-  const onHome = section === "home" && (sel.branch ?? "main") === "main";
+  const onHome = section === "home";
   const said = homeSaid?.key === selKey ? homeSaid.h : undefined;
-  const homeNames = onHome && (said === undefined || (said !== null && said.branches !== null));
   const [schema, retrySchema] = useOrgSchema(sel, canBrowse && !(onHome && said !== null));
-  // The memory whose branches were named: not read again for it.
-  const named = useRef<string | null>(null);
   const onSummary = useCallback(
-    (h: HomeSummary | null) => {
-      setHomeSaid({ key: selKey, h });
-      if (h?.branches && (sel.branch ?? "main") === "main") {
-        named.current = memoryKey;
-        setBranches({ key: memoryKey, list: h.branches });
-      }
-    },
-    [selKey, memoryKey],
+    (h: HomeSummary | null) => setHomeSaid({ key: selKey, h }),
+    [selKey],
   );
 
-  useEffect(() => {
-    if (!canBrowse || homeNames || named.current === memoryKey) return;
-    let live = true;
-    browse<{ branches: Branch[] | null }>(
-      { op: "branches" },
-      { org: sel.org, team: sel.team },
-    ).then(
-      (r) => {
-        if (!live) return;
-        named.current = memoryKey;
-        setBranches({ key: memoryKey, list: r.branches });
-      },
-      // Unreachable is not "can't name them": pick nothing until it answers.
-      () => live && setBranches({ key: memoryKey, list: undefined }),
-    );
-    return () => {
-      live = false;
-    };
-  }, [memoryKey, canBrowse, homeNames]);
 
   useEffect(() => {
     if (!canBrowse) return;
@@ -693,16 +648,6 @@ export function MemoryStudio({
     focus && (focus.kind === "folder" || focus.kind === "entity" || focus.kind === "skill")
       ? focus.path
       : null;
-  const branchList = branches?.key === memoryKey ? branches.list : undefined;
-  // What a person reads: not the branches a change waits on for its owners (Branches lists those, to settle).
-  const readable = branchList && branchList.filter((b) => !WORKING_BRANCH.test(b.name));
-  const branch = sel.branch ?? "main";
-  // Skills usually live on a goal's branch: say where, when there are none on the one read.
-  const elsewhere =
-    readable && !readable.some((b) => b.name === branch && (b.skills ?? 0) > 0)
-      ? readable.filter((b) => b.name !== branch && (b.skills ?? 0) > 0)
-      : [];
-  const pickBranch = (b: string) => choose({ team: sel.team, branch: b || undefined });
 
   const pickers = canBrowse && (
     <div className="studio-pickers">
@@ -727,32 +672,6 @@ export function MemoryStudio({
         <div className="context-label mono" title="The memory you are reading">
           {me?.scope ?? `org:${org}`}
         </div>
-      )}
-      {readable === undefined ? null : readable ? (
-        readable.length > 1 || branch !== "main" ? (
-          <select
-            className="field mono"
-            aria-label="Branch"
-            title="The branch you are reading: compiled skills usually live on their goal's branch"
-            value={branch}
-            onChange={(e) => pickBranch(e.target.value)}
-          >
-            {!readable.some((b) => b.name === branch) && <option value={branch}>{branch}</option>}
-            {readable.map((b) => (
-              <option key={b.name} value={b.name}>
-                {b.name}
-                {b.skills ? ` (${b.skills} skills)` : ""}
-              </option>
-            ))}
-          </select>
-        ) : hostNav ? null : (
-          <div className="context-label" title="The branch you are reading">
-            <Icon name="branch" size={14} />
-            main
-          </div>
-        )
-      ) : (
-        <BranchInput key={branch} branch={branch} onPick={pickBranch} />
       )}
     </div>
   );
@@ -871,7 +790,6 @@ export function MemoryStudio({
     section === "advice" ||
     section === "learned" ||
     section === "serving" ||
-    section === "branches" ||
     section === "owners" ||
     section === "gaps"
   ) {
@@ -960,10 +878,8 @@ export function MemoryStudio({
               onEpisode={(id) => go({ kind: "episode", id })}
               onTrace={(id) => go({ kind: "conversation", id })}
             />
-          ) : section === "owners" ? (
-            <Owners sel={sel} />
           ) : (
-            <Branches sel={sel} branches={branchList} />
+            <Owners sel={sel} />
           )}
         </section>
       </Frame>
@@ -986,22 +902,6 @@ export function MemoryStudio({
       {(error || refused) && (
         <div className="banner banner-error" role="alert">
           <Icon name="alert" size={14} /> {error?.message ?? refused}
-        </div>
-      )}
-      {elsewhere.length > 0 && (section === "explorer" || section === "skills") && (
-        <div className="banner banner-note">
-          <Icon name="branch" size={14} /> No compiled skills on{" "}
-          <span className="mono">{branch}</span>. They are on{" "}
-          {elsewhere.map((b, i) => (
-            <span key={b.name}>
-              {i > 0 && ", "}
-              <button className="link mono" onClick={() => pickBranch(b.name)}>
-                {b.name}
-              </button>{" "}
-              ({b.skills})
-            </span>
-          ))}
-          .
         </div>
       )}
     </div>
@@ -1303,28 +1203,6 @@ function partsOf(letters: string | undefined): AskParts {
 const lettersOf = (p: AskParts) =>
   `${p.facts ? "f" : ""}${p.advice ? "a" : ""}${p.episodes ? "e" : ""}`;
 
-/** The branch to read, by name, for a memstore that can't list its branches. */
-function BranchInput({ branch, onPick }: { branch: string; onPick: (b: string) => void }) {
-  const [v, setV] = useState(branch);
-  return (
-    <form
-      onSubmit={(e) => {
-        e.preventDefault();
-        onPick(v.trim());
-      }}
-    >
-      <input
-        className="field mono"
-        aria-label="Branch"
-        title="The branch you are reading (this server can't list them): compiled skills usually live on their goal's branch"
-        placeholder="branch: main"
-        value={v}
-        onChange={(e) => setV(e.target.value)}
-        onBlur={() => v.trim() !== branch && onPick(v.trim())}
-      />
-    </form>
-  );
-}
 
 /** Whether a media query matches, kept up to date as the window changes. */
 function useMedia(query: string): boolean {

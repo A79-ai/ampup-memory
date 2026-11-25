@@ -117,13 +117,7 @@ function BranchLabel({ branch }: { branch: string }) {
       : branch.startsWith("held-")
         ? "Held from extraction for its owners"
         : null;
-  return said ? (
-    <span title={`Its draft branch: ${branch}`}>{said}</span>
-  ) : (
-    <span className="mono" title="Its draft branch">
-      {branch}
-    </span>
-  );
+  return <span>{said ?? "A proposed change"}</span>;
 }
 
 const STALE_TEXT: Record<string, string> = {

@@ -239,7 +239,7 @@ export function SchemaView({
               </span>
             )}
             {schema.versions != null && schema.versions > 1 && (
-              <span>{schema.versions} versions on this branch</span>
+              <span>{schema.versions} versions</span>
             )}
             {base?.extract?.sources?.prefixes?.length ? (
               <span>

@@ -565,9 +565,6 @@ export function Home({
           <h1 className="hm-title">{scope}</h1>
           <p className="subtitle">
             What your memory holds, and its last 30 days
-            {sel.branch && sel.branch !== "main" ? (
-              <span className="mono">· branch {sel.branch}</span>
-            ) : null}
             {updating && (
               <span
                 className="hm-updating"
