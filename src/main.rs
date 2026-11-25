@@ -1319,6 +1319,9 @@ enum CheckCmd {
 /// Not in a dylib build: the dependencies' dylib allocates with the system allocator, and memory one allocator
 /// hands out and the other frees aborts the process at startup.
 #[cfg(not(feature = "dylib"))]
+mod heap_profile;
+
+#[cfg(not(feature = "dylib"))]
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -1374,6 +1377,8 @@ fn main() -> Result<()> {
     let _ = memstore::metrics::ALLOCATOR_STATS.set(jemalloc_stats);
     #[cfg(not(feature = "dylib"))]
     let _ = memstore::metrics::ALLOCATED.set(jemalloc_allocated);
+    #[cfg(not(feature = "dylib"))]
+    heap_profile::start();
     let cli = Cli::parse();
     if let Some(c) = &cli.context {
         memstore::people::client::override_context(c);

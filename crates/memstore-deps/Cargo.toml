@@ -64,6 +64,7 @@ quick_cache.workspace = true
 libc.workspace = true
 tikv-jemalloc-ctl.workspace = true
 tikv-jemallocator.workspace = true
+backtrace.workspace = true
 prometheus.workspace = true
 schemars.workspace = true
 ed25519-dalek.workspace = true

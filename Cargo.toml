@@ -68,7 +68,10 @@ quick_cache = "0.6"
 # statvfs, for the disk_usage alert (src/alerts.rs).
 libc = "0.2"
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
-tikv-jemallocator = "0.6"
+# profiling: compiled in, sampling only when _RJEM_MALLOC_CONF=prof:true (src/heap_profile.rs).
+tikv-jemallocator = { version = "0.6", features = ["profiling"] }
+# Names the heap profile's allocation sites (src/heap_profile.rs): the version sentry already builds.
+backtrace = "0.3.76"
 prometheus = { version = "0.14", default-features = false }
 schemars = { version = "1", features = ["chrono04"] }
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
@@ -156,6 +159,7 @@ parking_lot.workspace = true
 libc.workspace = true
 tikv-jemalloc-ctl.workspace = true
 tikv-jemallocator.workspace = true
+backtrace.workspace = true
 prometheus.workspace = true
 schemars.workspace = true
 ed25519-dalek.workspace = true
