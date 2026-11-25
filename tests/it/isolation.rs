@@ -4078,6 +4078,8 @@ pub(crate) async fn dream_notes(
     )
     .await;
     assert!(!tool_text(&raw).1, "{raw}");
+    // The end holds its transcript for the next flush; the dream reads what is committed.
+    memstore::sessions::flush().await.unwrap();
     let ex = memstore::extract::Extractor::notes_dream_from_env()
         .unwrap()
         .expect("a model");

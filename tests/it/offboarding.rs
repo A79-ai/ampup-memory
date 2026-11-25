@@ -3056,6 +3056,15 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
         !in_files("xpfoldzero").is_empty() && !files_with(&warehouse, &dream_id).is_empty(),
         "her notes, profile and notes dream are stored"
     );
+    // A session she ends just before: its transcript is held for the next flush, not committed by its end.
+    let ended = tool(
+        &carol,
+        "end_session",
+        json!({"session_id": "held-transcript-session", "task": "tidy the docs",
+               "transcript": "User: tidy the docs, xpheldtranscript\nClaude: tidied", "outcome": "done"}),
+    )
+    .await;
+    assert!(ended.contains("\"ended\""), "{ended}");
     let (status, body) = admin_as(
         s,
         &alice,
@@ -3063,6 +3072,13 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    // The flush after the forget writes nothing of hers: her held transcript is dropped, not committed.
+    memstore::sessions::flush().await.unwrap();
+    assert_eq!(
+        in_files("xpheldtranscript"),
+        Vec::<PathBuf>::new(),
+        "her session's transcript, held when she was forgotten, was written after"
+    );
     assert!(
         profile().await.is_none(),
         "her profile after she was forgotten"
