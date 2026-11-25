@@ -20,6 +20,12 @@ const TEXT_TYPES = [
 const DOCUMENT_TYPES = ["pdf", "docx"];
 /** The largest document file memstore takes (its `/learn` `MAX_DOCUMENT`). */
 const MAX_DOCUMENT_BYTES = 5 * 1024 * 1024;
+/** The most base64 one `/learn` request carries: under memstore's 8 MB a request (`MAX_INGEST_BODY`), with room. */
+const MAX_REQUEST = 6 * 1024 * 1024;
+/** The most pages one `/learn` request fetches (memstore's `MAX_URLS`). */
+const MAX_PAGES = 5;
+/** Whether an item is a document file, sent in a request of its own. */
+const isDocument = (it: LearnItem) => it.kind === "file" && DOCUMENT_TYPES.includes(extOf(it.name));
 /** Recordings: sent in parts and transcribed where memstore is set to (it says why not where it isn't). */
 const MEDIA_TYPES = [
   "mp4", "mov", "m4v", "webm", "mp3", "wav", "m4a", "aac", "ogg", "oga", "opus", "flac",
@@ -368,9 +374,48 @@ export function AddToMemory({ sel, onOpen, onAdded, title = "Add to memory" }: A
       const pages = [...urls, ...(url.trim() && !urls.includes(url.trim()) ? [url.trim()] : [])];
       for (const u of pages) items.push({ kind: "url", url: u });
       if (pages.length) setProgress(pages.length > 1 ? `Fetching ${pages.length} pages…` : "Fetching the page…");
-      const answer: Added = items.length
-        ? await learn(sel, items, whose)
-        : { added: [], refused: [], scope: "", readers: "", extraction: "on" };
+      // A request holds at most MAX_REQUEST of base64: each document (up to 5 MB, 6.7 MB as base64) goes in one of
+      // its own, the rest together while they fit. One request too large would refuse everything in it.
+      const batches: LearnItem[][] = [];
+      let size = 0;
+      for (const it of items) {
+        const n = "base64" in it ? it.base64.length : "text" in it ? it.text.length : 1024;
+        if (isDocument(it)) {
+          batches.push([it]);
+          continue;
+        }
+        const last = batches.at(-1);
+        const pages = (b: LearnItem[]) => b.filter((x) => x.kind === "url").length;
+        if (
+          !last ||
+          size + n > MAX_REQUEST ||
+          last.some(isDocument) ||
+          (it.kind === "url" && pages(last) >= MAX_PAGES)
+        ) {
+          batches.push([it]);
+          size = n;
+        } else {
+          last.push(it);
+          size += n;
+        }
+      }
+      const answer: Added = { added: [], refused: [], scope: "", readers: "", extraction: "on" };
+      for (const [i, batch] of batches.entries()) {
+        if (batches.length > 1) setProgress(`Adding ${i + 1} of ${batches.length}…`);
+        try {
+          const a = await learn(sel, batch, whose);
+          answer.added.push(...a.added);
+          answer.refused.push(...a.refused);
+          answer.scope = a.scope;
+          answer.readers = a.readers;
+          answer.extraction = a.extraction;
+        } catch (e) {
+          // That request alone failed: its items say why, the others stand.
+          const reason = errorText(e);
+          for (const it of batch)
+            answer.refused.push({ name: "name" in it && it.name ? it.name : "url" in it ? it.url : "Pasted text", reason });
+        }
+      }
       setAdded({ ...answer, transcribing, refused: [...answer.refused, ...refusedHere] });
       setFiles([]);
       setText("");

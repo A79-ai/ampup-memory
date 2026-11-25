@@ -57,6 +57,10 @@ const TEXT_TYPES: [&str; 12] = [
 const MAX_DOCUMENT: usize = 5 << 20;
 /// Largest web page fetched for one `url` item.
 const MAX_PAGE: usize = 5 << 20;
+/// Most pages one request fetches: the rest are refused, to be added again.
+const MAX_URLS: usize = 5;
+/// How long one request's pages may take, fetched together.
+const PAGES_TIME: std::time::Duration = std::time::Duration::from_secs(30);
 /// Least text a page must have to be added: less is a page that draws itself with JavaScript, or a sign-in.
 const MIN_PAGE_TEXT: usize = 200;
 /// How the server names itself to the sites it fetches pages from.
@@ -170,7 +174,32 @@ pub(super) async fn add(
     let mut kept: Vec<Episode> = vec![];
     let mut readers = String::new();
     let mut fresh = false;
-    for raw in items {
+    // The pages, fetched at once, before anything is filed: at most MAX_URLS a request, all within PAGES_TIME, so a
+    // request with slow pages still answers within a load balancer's patience. Each is filed in its place below.
+    let deadline = tokio::time::Instant::now() + PAGES_TIME;
+    let mut pages: HashMap<usize, std::result::Result<Vec<Item>, String>> =
+        futures::future::join_all(
+            items
+                .iter()
+                .enumerate()
+                .filter(|(_, raw)| raw["kind"].as_str() == Some("url"))
+                .enumerate()
+                .map(|(n, (i, raw))| async move {
+                    let got = match n < MAX_URLS {
+                        false => Err(format!(
+                            "at most {MAX_URLS} pages are added a request: add it again"
+                        )),
+                        true => tokio::time::timeout_at(deadline, read_url(raw))
+                            .await
+                            .unwrap_or_else(|_| Err("the page took too long to fetch".into())),
+                    };
+                    (i, got)
+                }),
+        )
+        .await
+        .into_iter()
+        .collect();
+    for (at, raw) in items.iter().enumerate() {
         // A piece of a recording sent in parts ([`super::upload`]): kept until the last, then transcribed apart.
         if raw["kind"].as_str() == Some("part") {
             match super::upload::part(state, store, scope, who, whose, &author, raw).await {
@@ -186,13 +215,10 @@ pub(super) async fn add(
         // A document (a PDF, a Word file) is read off the runtime's threads, its parser being slow on a long one,
         // and may come back as several parts.
         let read_items = match (raw["kind"].as_str() == Some("url"), document_type(raw)) {
-            (true, _) => read_url(raw).await,
-            (false, Some(ext)) => {
-                let raw = raw.clone();
-                tokio::task::spawn_blocking(move || read_document(&raw, &ext))
-                    .await
-                    .unwrap_or_else(|_| Err("it couldn't be read".into()))
-            }
+            (true, _) => pages
+                .remove(&at)
+                .unwrap_or_else(|| Err("the page couldn't be read".into())),
+            (false, Some(ext)) => read_document(raw, &ext).await,
             (false, None) => read(raw).map(|i| vec![i]),
         };
         let read_items = match read_items {
@@ -635,44 +661,27 @@ pub(super) async fn status(
                 .await?
         }
     };
-    // Where each stands with compile: read into the skill library (and the skills it rests in that the caller may
-    // read), waiting for it (a compile source of this memory), or not a source at all.
-    let compiled: HashSet<String> = seen
-        .iter()
-        .filter(|id| {
-            reads.get(*id).is_some_and(|rows| {
-                rows.iter()
-                    .any(|(by, n)| by.starts_with("compile:") && *n != crate::FAILED_TRY)
-            })
-        })
-        .cloned()
-        .collect();
-    let skills = crate::compile::citing(store, session, who, &compiled).await?;
-    let compile_sources = match crate::people::directory::Directory::load(store).await {
-        Ok(d) => crate::compile::sources_for(Some(&d), &scope),
-        Err(_) => crate::compile::sources_for(None, &scope),
-    };
-    let sources_of: HashMap<String, String> = match compile_sources.is_empty() {
-        true => HashMap::new(),
-        false => session
-            .episode_sources(store, who, &seen)
-            .await?
-            .into_iter()
-            .map(|(id, (source, _))| (id, source))
-            .collect(),
-    };
-    let compile_state = |id: &str| -> &'static str {
-        if compiled.contains(id) {
-            "compiled"
-        } else if sources_of
-            .get(id)
-            .is_some_and(|src| crate::compile::selects(&compile_sources, src, vis.document_of(id)))
-        {
-            "pending"
-        } else {
-            "off"
+    // Where each stands with compile, for the Processing panel (`recent`) alone: read into the skill library (and
+    // the skills it rests in that the caller may read), given up on, waiting (a source this server compiles), or
+    // not a source here. A receipt's quick looks don't pay for it.
+    let mut compile_of: HashMap<String, &'static str> = HashMap::new();
+    let mut skills: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    if recent.is_some() {
+        let dir = crate::people::directory::Directory::load(store).await.ok();
+        let standing = crate::compile::Standing::of(dir.as_ref(), &scope);
+        let sources = session.episode_sources(store, who, &seen).await?;
+        for id in &seen {
+            let rows = reads.get(id).map(Vec::as_slice).unwrap_or_default();
+            let src = sources.get(id).map(|(s, _)| s.as_str()).unwrap_or_default();
+            compile_of.insert(id.clone(), standing.state(src, vis.document_of(id), rows));
         }
-    };
+        let compiled: HashSet<String> = compile_of
+            .iter()
+            .filter(|(_, s)| **s == "compiled")
+            .map(|(id, _)| id.clone())
+            .collect();
+        skills = crate::compile::citing(store, session, who, &compiled).await?;
+    }
     let refusals = crate::extract::refusals(&scope);
     let fact = |f: &crate::Fact| json!({"fact_id": f.fact_id, "entity": f.entity, "predicate": f.predicate, "value": f.value});
     // Where each stands with extraction, as its reads say: read (or citing facts already), given up on, or neither.
@@ -774,7 +783,9 @@ pub(super) async fn status(
             {
                 v["refused"] = json!({"facts": r.refused, "why": r.why});
             }
-            v["compile"] = json!(compile_state(id));
+            if let Some(c) = compile_of.get(id) {
+                v["compile"] = json!(c);
+            }
             if let Some(sk) = skills.get(id) {
                 v["skills"] = sk
                     .iter()
@@ -797,7 +808,7 @@ pub(super) async fn status(
     // On a server that doesn't extract (it doesn't hold the writer lease), what the one that does commits shows here
     // only once this one's cached tables are read again: while a person waits on a receipt, that is at its next
     // look, not when they next age out.
-    let compiling = seen.iter().any(|id| compile_state(id) == "pending");
+    let compiling = compile_of.values().any(|c| *c == "pending");
     if pending && !state.writer.holds() {
         fresh(store, &scope);
     }
@@ -1041,7 +1052,7 @@ fn document_type(v: &Value) -> Option<String> {
 /// item holds ([`MAX_TEXT`]), as parts cut at paragraph breaks, each named `<name> (part <n>)`. A part keeps its
 /// name (and so its document) whatever the count, so the same file added again is a new version of each part.
 /// Err is why it is refused.
-fn read_document(v: &Value, ext: &str) -> std::result::Result<Vec<Item>, String> {
+async fn read_document(v: &Value, ext: &str) -> std::result::Result<Vec<Item>, String> {
     let name = item_name(v);
     let Some(b) = v["base64"].as_str().map(str::trim) else {
         return Err("a document is sent as base64".into());
@@ -1057,7 +1068,10 @@ fn read_document(v: &Value, ext: &str) -> std::result::Result<Vec<Item>, String>
         .decode(b)
         .map_err(|_| "its base64 doesn't decode".to_string())?;
     // NUL can't be stored as text.
-    let text = crate::doc_text::text_of(ext, &bytes)?.replace('\0', "");
+    // Read in a process of its own: a file that inflates without bound, or loops its parser, ends that one.
+    let text = crate::doc_text::isolated(ext, bytes)
+        .await?
+        .replace('\0', "");
     let parts = crate::doc_text::parts(&text, MAX_TEXT);
     if parts.len() > MAX_PARTS {
         return Err(format!(
@@ -1103,18 +1117,24 @@ async fn read_url(v: &Value) -> std::result::Result<Vec<Item>, String> {
         .trim()
         .to_string();
     let body = page.body;
-    let (title, text) = tokio::task::spawn_blocking(move || -> std::result::Result<_, String> {
-        match ct.as_str() {
-            "" | "text/html" | "application/xhtml+xml" => {
-                Ok(crate::doc_text::html(&String::from_utf8_lossy(&body)))
+    // A PDF behind the link is read as an uploaded one is, in a process of its own.
+    let (title, text) = if ct == "application/pdf" {
+        (None, crate::doc_text::isolated("pdf", body).await?)
+    } else {
+        tokio::task::spawn_blocking(move || -> std::result::Result<_, String> {
+            match ct.as_str() {
+                "" | "text/html" | "application/xhtml+xml" => {
+                    Ok(crate::doc_text::html(&String::from_utf8_lossy(&body)))
+                }
+                t if t.starts_with("text/") => {
+                    Ok((None, String::from_utf8_lossy(&body).into_owned()))
+                }
+                t => Err(format!("it is {t}, not a page or a document that is read")),
             }
-            "application/pdf" => Ok((None, crate::doc_text::text_of("pdf", &body)?)),
-            t if t.starts_with("text/") => Ok((None, String::from_utf8_lossy(&body).into_owned())),
-            t => Err(format!("it is {t}, not a page or a document that is read")),
-        }
-    })
-    .await
-    .unwrap_or_else(|_| Err("the page couldn't be read".into()))?;
+        })
+        .await
+        .unwrap_or_else(|_| Err("the page couldn't be read".into()))?
+    };
     let text = text.replace('\0', "");
     if text.trim().len() < MIN_PAGE_TEXT {
         return Err(

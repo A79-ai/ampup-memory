@@ -11,10 +11,136 @@
 //!   links kept, its scripts, styles, navigation, header, footer, forms and media left out ([`html`]).
 //!
 //! Either is parsed by a library that may panic on a malformed file: [`text_of`] catches that and says the file
-//! couldn't be read. [`parts`] cuts a long text at paragraph breaks into pieces no longer than a limit, so a long
+//! couldn't be read. Those libraries also inflate every compressed stream in full, and may loop on a malformed file,
+//! so the server reads a person's file in a process of its own, limited in memory and time ([`isolated`]). [`parts`] cuts a long text at paragraph breaks into pieces no longer than a limit, so a long
 //! document is filed whole, as several items, rather than refused or cut.
 
 use std::io::Read;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+/// The hidden argument the server's own binary is run with to read one document in a process of its own
+/// ([`isolated`], [`child_main`]).
+pub const CHILD_ARG: &str = "__doc-text";
+/// The address space a reading process may take (Linux): a file whose streams inflate past it (a decompression
+/// bomb) ends that process, not the server.
+const CHILD_MEMORY: u64 = 1536 << 20;
+/// How long one document may take to read, wall clock (the process is killed then) and CPU (its own limit).
+const CHILD_TIME: Duration = Duration::from_secs(30);
+/// Most text one document gives: more than any document is filed as ([`parts`]' 32 items of 64 KB, with room).
+const MAX_OUT: usize = 4 << 20;
+/// Documents read at once on this server: each is a process of its own.
+static READERS: LazyLock<tokio::sync::Semaphore> = LazyLock::new(|| tokio::sync::Semaphore::new(2));
+
+/// [`text_of`] in a process of its own: the server's binary run with [`CHILD_ARG`], the file on its stdin, its text
+/// on its stdout, its memory limited ([`CHILD_MEMORY`]) and killed after [`CHILD_TIME`]. The parsers inflate every
+/// stream they meet in full, with no limit of their own, and a malformed file can send them into a loop: here
+/// either ends that process, and the person is told the file couldn't be read. A process that isn't the server's
+/// binary (a test linking the server in) reads none.
+pub async fn isolated(ext: &str, bytes: Vec<u8>) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let exe = std::env::current_exe()
+        .ok()
+        .filter(|p| {
+            p.file_stem().is_some_and(|n| {
+                n.to_string_lossy() == env!("CARGO_PKG_NAME")
+                    || n.to_string_lossy() == "ampup-memory"
+            })
+        })
+        .ok_or_else(|| "documents aren't read by this process".to_string())?;
+    let _slot = READERS
+        .acquire()
+        .await
+        .map_err(|_| "the server is stopping".to_string())?;
+    let mut child = tokio::process::Command::new(exe)
+        .arg(CHILD_ARG)
+        .arg(ext)
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| {
+            eprintln!("doc_text: couldn't start a reader: {e}");
+            "it couldn't be read just now".to_string()
+        })?;
+    let mut stdin = child.stdin.take().expect("piped");
+    let mut stdout = child.stdout.take().expect("piped");
+    let run = async {
+        // Written while the output is read: neither side waits on a full pipe.
+        let write = async move {
+            let _ = stdin.write_all(&bytes).await;
+            drop(stdin);
+        };
+        let read = async {
+            let mut out = Vec::new();
+            let _ = (&mut stdout)
+                .take(MAX_OUT as u64 + 1)
+                .read_to_end(&mut out)
+                .await;
+            out
+        };
+        let ((), out) = tokio::join!(write, read);
+        let status = child.wait().await;
+        (status, out)
+    };
+    let (status, out) = match tokio::time::timeout(CHILD_TIME, run).await {
+        Ok(v) => v,
+        // Dropped: the child is killed (`kill_on_drop`).
+        Err(_) => return Err("it took too long to read: the file may be damaged".into()),
+    };
+    let text = String::from_utf8_lossy(&out).into_owned();
+    match status.ok().and_then(|s| s.code()) {
+        Some(0) if out.len() <= MAX_OUT => Ok(text),
+        Some(0) => Err("it has too much text to add: split it".into()),
+        // [`child_main`]'s refusal, as it said it.
+        Some(2) => Err(text),
+        // Killed (its memory or CPU limit) or failed: the file, as far as anyone can tell.
+        _ => {
+            Err("it couldn't be read: the file looks damaged, or expands far past its size".into())
+        }
+    }
+}
+
+/// The reading process ([`isolated`]): limits itself, reads the file from stdin, writes its text to stdout (exit
+/// 0) or why it is refused (exit 2). Runs first in `main`, before anything else starts.
+pub fn child_main(ext: &str) -> ! {
+    use std::io::Write;
+    limit_self();
+    let mut bytes = Vec::new();
+    if std::io::stdin()
+        .take(64 << 20)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        std::process::exit(1);
+    }
+    let (code, out) = match text_of(ext, &bytes) {
+        Ok(t) => (0, t),
+        Err(why) => (2, why),
+    };
+    let mut o = std::io::stdout().lock();
+    let _ = o.write_all(out.as_bytes());
+    let _ = o.flush();
+    std::process::exit(code)
+}
+
+/// This process's address space and CPU time, capped ([`CHILD_MEMORY`], [`CHILD_TIME`]). Best effort: where a
+/// platform doesn't enforce one (macOS doesn't cap the address space), the wall-clock kill still holds.
+fn limit_self() {
+    let cap = |resource, n: u64| {
+        let r = libc::rlimit {
+            rlim_cur: n as libc::rlim_t,
+            rlim_max: n as libc::rlim_t,
+        };
+        // SAFETY: setrlimit reads `r` and changes only this process's limits.
+        unsafe { libc::setrlimit(resource, &r) };
+    };
+    cap(libc::RLIMIT_AS, CHILD_MEMORY);
+    cap(libc::RLIMIT_DATA, CHILD_MEMORY);
+    cap(libc::RLIMIT_CPU, CHILD_TIME.as_secs());
+}
 
 /// The document types read here, by what a file's name ends in.
 pub const TYPES: [&str; 2] = ["pdf", "docx"];

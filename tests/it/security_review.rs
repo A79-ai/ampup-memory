@@ -1014,22 +1014,26 @@ async fn a_member_can_t_import_a_page_from_internal_hosts() {
         "https://[fe80::1]/".into(),
         "https://no-such-host.invalid/".into(),
     ];
-    let items: Vec<Value> = targets
-        .iter()
-        .map(|u| json!({"kind": "url", "url": u}))
-        .collect();
-    let t = Instant::now();
-    let (status, body) = post(&s, "/learn", &bob, &json!({"items": items, "for": "team"})).await;
-    assert_eq!(status, 200, "{body}");
-    assert!(
-        t.elapsed() < Duration::from_secs(10),
-        "{} pages took {:?}: was any tried?",
-        targets.len(),
-        t.elapsed()
-    );
-    assert_eq!(body["added"], json!([]), "{body}");
-    let refused = body["refused"].as_array().unwrap();
-    assert_eq!(refused.len(), targets.len(), "{body}");
+    // Five a request, as many as one fetches.
+    let mut refused: Vec<Value> = vec![];
+    for chunk in targets.chunks(5) {
+        let items: Vec<Value> = chunk
+            .iter()
+            .map(|u| json!({"kind": "url", "url": u}))
+            .collect();
+        let t = Instant::now();
+        let (status, body) =
+            post(&s, "/learn", &bob, &json!({"items": items, "for": "team"})).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "{chunk:?} took {:?}: was any tried?",
+            t.elapsed()
+        );
+        assert_eq!(body["added"], json!([]), "{body}");
+        refused.extend(body["refused"].as_array().unwrap().iter().cloned());
+    }
+    assert_eq!(refused.len(), targets.len(), "{refused:?}");
     let said: std::collections::BTreeSet<&str> = refused
         .iter()
         .map(|r| r["reason"].as_str().unwrap())
@@ -1037,7 +1041,7 @@ async fn a_member_can_t_import_a_page_from_internal_hosts() {
     assert_eq!(
         said.into_iter().collect::<Vec<_>>(),
         vec![auth::fetch::NOT_PUBLIC],
-        "the refusals differ: {body}"
+        "the refusals differ: {refused:?}"
     );
     // The same over http: refused before anything is resolved.
     let (_, body) = post(

@@ -11,6 +11,8 @@ const RECENT = 12;
 /** How often it reads again while something is in flight, and while nothing is. */
 const BUSY_MS = 3000;
 const IDLE_MS = 30_000;
+/** How long it reads quickly while the same imports stay in flight; then at the idle pace, saying so. */
+const BUSY_FOR_MS = 5 * 60_000;
 
 type Item = {
   episode_id: string;
@@ -18,7 +20,7 @@ type Item = {
   kind?: string;
   added_at?: number;
   status: "pending" | "read" | "failed" | "not_read" | "unknown";
-  compile?: "compiled" | "pending" | "off";
+  compile?: "compiled" | "pending" | "failed" | "off";
   facts?: unknown[];
   skills?: { slug: string; title: string }[];
   reason?: string;
@@ -32,6 +34,7 @@ function stage(i: Item): string {
   if (i.status === "pending") return "Reading for facts…";
   if (i.compile === "pending") return "Compiling into skills…";
   if (i.status === "failed") return i.reason ?? "Couldn't be read";
+  if (i.compile === "failed") return "Couldn't be compiled into skills";
   const facts = i.facts?.length ?? 0;
   const parts = [`${facts} ${facts === 1 ? "fact" : "facts"}`];
   if (i.compile === "compiled") {
@@ -61,15 +64,29 @@ export function ImportActivity({
   onOpen: (f: Focus) => void;
 }) {
   const [items, setItems] = useState<Item[] | null>(null);
+  const [slow, setSlow] = useState(false);
   useEffect(() => {
     let live = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // When what is in flight now first was: the same imports in flight for long are read at the idle pace.
+    let since = 0;
+    let busy = "";
     const poll = () =>
       call<Recent>(sel, "learn", { op: "status", recent: RECENT })
         .then((r) => {
           if (!live) return;
           setItems(r.items);
-          timer = setTimeout(poll, r.items.some(inFlight) ? BUSY_MS : IDLE_MS);
+          const now = r.items
+            .filter(inFlight)
+            .map((i) => i.episode_id)
+            .join(",");
+          if (now !== busy) {
+            busy = now;
+            since = Date.now();
+          }
+          const long = !!now && Date.now() - since > BUSY_FOR_MS;
+          setSlow(long);
+          timer = setTimeout(poll, now && !long ? BUSY_MS : IDLE_MS);
         })
         .catch(() => {
           if (live) timer = setTimeout(poll, IDLE_MS);
@@ -126,7 +143,14 @@ export function ImportActivity({
       <div className="imp-head">Processing</div>
       <div className="imp-body">
         {flying.length ? (
-          <ul className="imp-list">{flying.map(row)}</ul>
+          <>
+            <ul className="imp-list">{flying.map(row)}</ul>
+            {slow && (
+              <p className="muted imp-slow">
+                Taking longer than usual: this panel checks again every half minute.
+              </p>
+            )}
+          </>
         ) : (
           <div className={`imp-empty ${done.length ? "is-compact" : ""}`}>
             <Icon name="skill" size={18} />

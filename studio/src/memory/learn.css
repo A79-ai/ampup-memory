@@ -514,3 +514,8 @@
     max-height: 70dvh;
   }
 }
+.memory .imp-slow {
+  margin: 0;
+  padding: 0 16px 8px;
+  font-size: 12px;
+}
