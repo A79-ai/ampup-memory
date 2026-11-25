@@ -1005,6 +1005,24 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         raw.contains("carol_cli") && !raw.contains("alice_cli"),
         "carol's view of her keys: {raw}"
     );
+    // The same view's fields alone (a directory read on any cell): hers still, nothing of the org's.
+    let (_, raw) = post(
+        &format!("{s}/admin"),
+        &carol,
+        &json!({"op": "show", "org": "acme", "fields": ["members", "keys", "pending", "limits"]}),
+    )
+    .await;
+    assert!(
+        raw.contains("carol_cli") && !raw.contains("alice_cli") && !raw.contains("bob@acme.com"),
+        "carol's directory fields: {raw}"
+    );
+    let (status, raw) = post(
+        &format!("{s}/admin"),
+        &carol,
+        &json!({"op": "standing", "org": "acme"}),
+    )
+    .await;
+    assert_eq!(status, 403, "a member read the org's standing: {raw}");
     let callers = [
         Caller {
             name: "a1 member's personal key",

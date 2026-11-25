@@ -60,7 +60,7 @@ Details of advice, runs and sessions: [advice.md](advice.md).
 | `POST /lessons` | `{space?, person?, key?, since?, limit?, days?, as_usage?}` | What it learned: each lesson with the runs it came from and the sessions it was served in, and how each went |
 | `POST /brief` | `{subject, refresh?}` | Where a subject stands (needs `extract.aggregates`) |
 | `POST /pin` | `{ttl_secs?}`, `{renew}`, `{release}` | A leased pin; read through it with `x-memstore-at: pin_…` or `?at=` |
-| `GET /me` | | The caller, their groups, selected scope, memberships, the org's memory profile |
+| `GET /me` | | The caller, their groups, selected scope and its `org`, memberships, the org's memory profile, and `capabilities`: for each org they belong to, `{admin, activity, review, lessons}`, what the `/admin` reads of its admins, owner review and `/lessons` would answer them (from the directory, so an org whose cell is down still says) |
 | `GET /doctor` | | What the memory runs for this caller: extraction, compiling, advice and its evidence bar |
 | `GET /ready` | | 503 until warm-up is done, then 200 |
 
@@ -174,7 +174,7 @@ as if it didn't exist.
 
 | Route | What it does |
 |---|---|
-| `POST /admin` | Directory and settings ops as JSON: `create_team`, `invite`, `set_settings`, `get_schema`, `set_schema`, `learn_advice`, `audit`, `retention`, `forget_user`, `export_org`, `snapshot`, `check_directory`, `orgs` (the operator's: every org with its member count, admins and Auth0 org, in one call answered from the directory, `{orgs: [{org, members, admins, auth0_org}]}`), …; `"dry_run": true` where it applies |
+| `POST /admin` | Directory and settings ops as JSON: `create_team`, `invite`, `set_settings`, `get_schema`, `set_schema`, `learn_advice`, `audit`, `retention`, `forget_user`, `export_org`, `snapshot`, `check_directory`, `orgs` (the operator's: every org with its member count, admins and Auth0 org, in one call answered from the directory, `{orgs: [{org, members, admins, auth0_org}]}`), `show {org, fields}` (only those fields of the org's view, as `show` gives them to the caller, from the directory: no usage, and answered by the server asked, never the org's cell), `standing {org}` (what `show`'s limits say, from the directory: `{org, limits: {monthly_model_tokens, max_episodes, expires_at}, expired}`, to whoever `show` gives them), …; `"dry_run": true` where it applies |
 | `POST /closure` | Push a user's group changes or disable them (admin key) |
 | `POST /team`, `DELETE /team` | Replace or clear a team csv on every server (admin key) |
 | `POST /installations` | Register which org owns a connector installation (admin key) |

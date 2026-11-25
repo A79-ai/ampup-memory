@@ -6888,10 +6888,13 @@ async fn handle(
         let req = serde_json::from_slice::<Value>(&body).unwrap_or_default();
         let named = req["org"].as_str().map(String::from);
         let org = named.as_deref().or(sel_org.as_deref());
+        // A read of the directory alone is every cell's (the directory is in the shared catalog): answered by the
+        // server asked, so it answers while the org's cell is down.
+        let anywhere = directory_read(&req);
         // An op on another cell's org is that cell's to do, where the org's memory is: sent there whatever the op
         // (a delete, a forget, a schema, a new org's tables). A forget in every org is each cell's in its own.
         if let Some((method, uri, headers)) = &head {
-            if let Some(o) = named.as_deref().filter(|o| cell::elsewhere(o)) {
+            if let Some(o) = named.as_deref().filter(|o| !anywhere && cell::elsewhere(o)) {
                 let to = cell::forward_read((o, None), method, uri, headers.clone(), body.clone());
                 return Ok(to.await);
             }
@@ -6904,7 +6907,7 @@ async fn handle(
         // another in its body): refused before anything changes.
         if let Some(o) = named
             .as_deref()
-            .filter(|o| !memstore_core::cell::holds_org(o))
+            .filter(|o| !anywhere && !memstore_core::cell::holds_org(o))
         {
             return Ok(misdirected(o));
         }
@@ -7086,6 +7089,37 @@ async fn handle(
             ),
             _ => Value::Null,
         };
+        // The org this request is in (its scope's), and what the caller may do in each org they belong to, each as
+        // the ops it names decide it, from the directory alone: a page shows a section to whoever its calls would
+        // answer, without trying them, and an org whose cell is down still says (none is named to ask).
+        // - `admin`: the org admins' reads (`activity`, `advice_trail`, branches, traces): its admin, or an admin key;
+        // - `activity`: whether the org shows its people's activity, without which `activity` and `advice_trail`
+        //   are refused to its admins too;
+        // - `review`: owner review and the entity graph (`entity_owners`, proposals, conflicts): whoever reads the org;
+        // - `lessons`: what the memory learned (`/lessons`): whoever reads the org.
+        // `/admin` itself is refused to every key (a directory key manages its org's members only), to a provisioner
+        // and on a server that identifies no one.
+        let org = scope.as_ref().ok().and_then(|s| s.org_name());
+        let capabilities: serde_json::Map<String, Value> = match &dir {
+            Ok(d) => {
+                let manages = !(state.fixed() && via.local_admin.is_none())
+                    && via.provisioner.is_none()
+                    && via.key.is_none();
+                let orgs = memberships.as_object().into_iter().flat_map(|m| m.keys());
+                orgs.map(|o| {
+                    let member = d.resolve(who.user(), &via, Some(o), None).is_ok();
+                    let can = json!({
+                        "admin": manages && (superuser || d.is_admin(who.user(), &via, o)),
+                        "activity": d.shows_activity(o),
+                        "review": manages && member,
+                        "lessons": reads && member,
+                    });
+                    (o.clone(), can)
+                })
+                .collect()
+            }
+            Err(_) => Default::default(),
+        };
         let (scope, refused) = match &scope {
             Ok(s) => (json!(s.to_string()), Value::Null),
             Err(e) => (Value::Null, json!(e.to_string())),
@@ -7096,7 +7130,8 @@ async fn handle(
             json!({"user": who.user(), "groups": who.groups(), "admin": superuser || via.operator, "scope": scope,
                    "refused": refused, "memberships": memberships, "names": names, "profile": profile,
                    "signed_in_for": via.orgs, "provider_groups": via.groups, "api_key": via.key,
-                   "auth0_orgs": auth0_orgs, "pending": pending, "signin": signin}),
+                   "auth0_orgs": auth0_orgs, "pending": pending, "signin": signin, "org": org,
+                   "capabilities": capabilities}),
         ));
     }
     if let Ok(s) = &scope {
@@ -9678,8 +9713,9 @@ async fn served_workspace(
 
 /// The `/admin` ops a directory key may send (`KeyRole::Directory`): its org's view, and the changes `plan`
 /// lets it make there.
-const DIRECTORY_KEY_OPS: [&str; 7] = [
+const DIRECTORY_KEY_OPS: [&str; 8] = [
     "show",
+    "standing",
     "add_member",
     "remove_member",
     "add_to_team",
@@ -9740,13 +9776,14 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
 
 /// The `/admin` ops a provisioner key may send ([`SignIn::provisioner`]). `set_schema` only as its handler
 /// allows one: a built-in by name, on an org it created that has no schema yet.
-const PROVISIONER_OPS: [&str; 6] = [
+const PROVISIONER_OPS: [&str; 7] = [
     "create_org",
     "set_auth0_org",
     "create_key",
     "set_limits",
     "set_schema",
     "show",
+    "standing",
 ];
 
 /// The directory a provisioner key's check on `org` reads: this server's fold when it already shows `org` as one the
@@ -9776,10 +9813,101 @@ fn op_label(op: &str) -> &'static str {
         .iter()
         .chain(&DIRECTORY_KEY_OPS)
         .chain(&PROVISIONER_OPS)
-        .chain(&["orgs"])
+        .chain(&["orgs", "standing"])
         .find(|o| **o == op)
         .copied()
         .unwrap_or("admin op")
+}
+
+/// What an org's directory holds, as `show {org}`'s view has it: what `show` may be asked for alone (`fields`),
+/// never its usage, which counts the org's memory on its cell.
+const ORG_FIELDS: &[&str] = &[
+    "members",
+    "teams",
+    "profile",
+    "provider",
+    "auth0_org",
+    "domains",
+    "groups",
+    "keys",
+    "workspace",
+    "settings",
+    "team_settings",
+    "pending",
+    "signin_requests",
+    "signin_approved",
+    "created_by",
+    "limits",
+    "tenant",
+    "attrs",
+    "display_name",
+    "aliases",
+];
+
+/// Whether an `/admin` request reads the directory alone, which is in the catalog every cell shares: `standing`,
+/// and `show` of one org's `fields`. The server asked answers it, never the org's cell, so it answers while that
+/// cell is down.
+fn directory_read(req: &Value) -> bool {
+    req["op"] == "standing" || (req["op"] == "show" && !req["fields"].is_null())
+}
+
+/// `show`'s `fields`: None when it asks for the whole view (with the org's usage); else each one named, all
+/// [`ORG_FIELDS`].
+fn org_fields(req: &Value) -> Result<Option<Vec<String>>> {
+    use crate::people::directory::Invalid;
+    let named = match &req["fields"] {
+        Value::Null => return Ok(None),
+        Value::Array(a) => a,
+        _ => return Err(Invalid("fields is a list of the org's directory fields".into()).into()),
+    };
+    if req["org"].is_null() {
+        return Err(Invalid("fields are one org's: name it (org)".into()).into());
+    }
+    let mut out = Vec::with_capacity(named.len());
+    for f in named {
+        match f.as_str() {
+            Some("usage") => {
+                return Err(Invalid(
+                    "usage isn't in the directory: show without fields counts it, on the org's cell".into(),
+                )
+                .into());
+            }
+            Some(f) if ORG_FIELDS.contains(&f) => out.push(f.to_string()),
+            _ => {
+                return Err(Invalid(format!(
+                    "{f} isn't one of an org's directory fields: {}",
+                    ORG_FIELDS.join(", ")
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// `view` (an org's, as `show` gives it to its caller) with only `fields` kept: what the caller may see of each,
+/// as without them. No org (null) stays null.
+fn only_fields(view: Value, fields: &[String]) -> Value {
+    match view {
+        Value::Object(mut m) => {
+            m.retain(|k, _| fields.iter().any(|f| f == k));
+            Value::Object(m)
+        }
+        v => v,
+    }
+}
+
+/// `standing {org}`: what the org is held to (its limits, as `show` gives them) and whether its time ran out (a
+/// trial's end), from the directory alone: no usage, which counts its memory on its cell.
+fn standing(name: &str, org: Option<&crate::people::directory::Org>) -> Value {
+    match org {
+        Some(o) => json!({
+            "org": name,
+            "limits": crate::limits::limits_json(&o.limits),
+            "expired": o.limits.expires_at.is_some_and(|t| t <= chrono::Utc::now()),
+        }),
+        None => json!({"org": name, "limits": null, "expired": null}),
+    }
 }
 
 /// `show {org}`'s limits and usage: `"limits"` (each one, null where unset) and `"usage"` (this month's model tokens,
@@ -10028,17 +10156,28 @@ async fn directory_change(
             ))
             .into());
         }
-        if op == "show" {
-            *state.shown_at.lock().unwrap() = Some(Instant::now());
+        if op == "show" || op == "standing" {
+            // `fields` and `standing` read the directory alone: no usage counted.
+            let fields = match op {
+                "show" => org_fields(&req)?,
+                _ => None,
+            };
+            if op == "show" && fields.is_none() {
+                *state.shown_at.lock().unwrap() = Some(Instant::now());
+            }
             let org = req["org"].as_str().unwrap_or_default();
             let store = state.store.read().unwrap().clone();
             let dir = provisioner_directory(&store, org, key).await?;
             return match dir.orgs.get(org) {
-                Some(o) if crate::people::directory::created_by(o, key) => {
-                    let mut v = json!({"view": o});
-                    with_limits(&store, org, o, &mut v).await;
-                    Ok(v)
-                }
+                Some(o) if crate::people::directory::created_by(o, key) => match (op, fields) {
+                    ("standing", _) => Ok(standing(org, Some(o))),
+                    (_, Some(f)) => Ok(json!({"view": only_fields(json!(o), &f)})),
+                    _ => {
+                        let mut v = json!({"view": o});
+                        with_limits(&store, org, o, &mut v).await;
+                        Ok(v)
+                    }
+                },
                 _ => Err(Refused(format!(
                     "a provisioner key reads only the orgs it created, and {org:?} is not one"
                 ))
@@ -10340,14 +10479,32 @@ async fn directory_change(
             .collect();
         return Ok(json!({ "orgs": orgs }));
     }
-    if req["op"] == "show" {
-        *state.shown_at.lock().unwrap() = Some(Instant::now());
+    if req["op"] == "show" || req["op"] == "standing" {
+        // `fields`: only those of the org's view, from the directory alone (`directory_read`): its keys' last uses
+        // only when its keys are asked for, and never its usage. `standing`: its limits, from the directory alone.
+        let fields = match req["op"] == "show" {
+            true => org_fields(&req)?,
+            false => None,
+        };
+        let keys = req["op"] == "show"
+            && fields
+                .as_ref()
+                .is_none_or(|f| f.iter().any(|f| f == "keys"));
+        if keys {
+            *state.shown_at.lock().unwrap() = Some(Instant::now());
+        }
         // An admin key and an operator see every org; a person sees the orgs they belong to. A read, decided by the
         // directory requests are signed in by (`Directory::behind`): this server's own changes show at once.
         let dir = Directory::behind(&store).await?;
         crate::phases::mark("directory read");
-        let dir = dir.with_usage(&state.key_usage(&store).await);
-        crate::phases::mark("key usage read");
+        let dir = match keys {
+            true => {
+                let dir = dir.with_usage(&state.key_usage(&store).await);
+                crate::phases::mark("key usage read");
+                dir
+            }
+            false => dir,
+        };
         let access = dir.access(who.user(), via);
         let mine = |o: &str| superuser || via.operator || access.contains_key(o);
         // The whole org: the operator, its admins (a person: a file key in an admin's name manages nothing),
@@ -10359,18 +10516,45 @@ async fn directory_change(
                     via.directory_key().is_some() || a.role == crate::people::directory::Role::Admin
                 })
         };
+        if req["op"] == "standing" {
+            // Whoever sees the org's limits in `show`: its whole view's readers. A member who isn't an admin sees
+            // themselves there, without them.
+            let o = req["org"]
+                .as_str()
+                .ok_or_else(|| Invalid("standing is one org's: name it (org)".into()))?;
+            return match (whole(o), mine(o)) {
+                (true, _) => Ok(standing(o, dir.orgs.get(o))),
+                (false, true) => Err(Refused(format!(
+                    "{} may not read org {o}'s standing (only its admins may)",
+                    who.user()
+                ))
+                .into()),
+                (false, false) => {
+                    Err(Refused(format!("{} is not a member of org {o}", who.user())).into())
+                }
+            };
+        }
         return Ok(match req["org"].as_str() {
             None => json!({"view": dir.orgs.keys().filter(|o| mine(o)).collect::<Vec<_>>()}),
-            Some(o) if whole(o) => {
-                let mut v = json!({"view": dir.orgs.get(o)});
-                if let Some(org) = dir.orgs.get(o) {
-                    with_limits(&store, o, org, &mut v).await;
-                    crate::phases::mark("usage counted");
+            Some(o) if whole(o) => match &fields {
+                Some(f) => json!({"view": only_fields(json!(dir.orgs.get(o)), f)}),
+                None => {
+                    let mut v = json!({"view": dir.orgs.get(o)});
+                    if let Some(org) = dir.orgs.get(o) {
+                        with_limits(&store, o, org, &mut v).await;
+                        crate::phases::mark("usage counted");
+                    }
+                    v
                 }
-                v
-            }
+            },
             Some(o) if mine(o) => match (dir.orgs.get(o), access.get(o)) {
-                (Some(org), Some(a)) => json!({"view": org.member_view(who.user(), a)}),
+                (Some(org), Some(a)) => {
+                    let view = org.member_view(who.user(), a);
+                    json!({"view": match &fields {
+                        Some(f) => only_fields(view, f),
+                        None => view,
+                    }})
+                }
                 _ => json!({"view": null}),
             },
             Some(o) => {
