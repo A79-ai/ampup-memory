@@ -134,7 +134,7 @@ impl std::str::FromStr for PersonalRuns {
     }
 }
 /// What a scope's compile sources may be said to be (`Settings::compile_kind`); `""` unsets it.
-pub const COMPILE_KINDS: &[&str] = &["", "errors", "changes"];
+pub const COMPILE_KINDS: &[&str] = &["", "errors", "changes", "conversations"];
 /// How advice routes over a scope's compiled skills (`Settings::advice_skills`); `""` unsets it.
 pub const ADVICE_SKILLS: &[&str] = &["", "fallback", "together", "off"];
 /// How the MCP instructions and the session tools' descriptions read (`Settings::instructions`); `""` unsets it.
@@ -1172,6 +1172,13 @@ pub struct Settings {
     /// org's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_kind_sources: Option<Vec<String>>,
+    /// A kind for each group of the scope's compile sources: kind -> the source prefixes it is about
+    /// (`{"changes": ["github:"], "conversations": ["slack:", "email:"]}`). Each kind's sources compile with its
+    /// prompt, under a compiler id of their own (`crate::compile::plan`), so adding a group compiles no other again;
+    /// sources no kind here names compile as `compile_kind` and `compile_kind_sources` say. An empty map unsets it,
+    /// back to the org's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_kinds: Option<BTreeMap<String, Vec<String>>>,
     /// Whether the engine learns advice from the scope's rewarded runs and sessions on its own, and judges those
     /// nobody rewarded (`crate::advice_loop`): model calls over every recorder's traces. On unless set false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1407,6 +1414,7 @@ impl Settings {
             && self.compile_batch.is_none()
             && self.compile_kind.is_none()
             && self.compile_kind_sources.is_none()
+            && self.compile_kinds.is_none()
             && self.advice.is_none()
             && self.advice_procedures.is_none()
             && self.advice_evidence.is_none()
@@ -1466,6 +1474,9 @@ impl Settings {
         }
         if other.compile_kind_sources.is_some() {
             self.compile_kind_sources = other.compile_kind_sources;
+        }
+        if other.compile_kinds.is_some() {
+            self.compile_kinds = other.compile_kinds;
         }
         if other.advice.is_some() {
             self.advice = other.advice;
@@ -2784,6 +2795,12 @@ impl Directory {
         })
     }
 
+    /// The kind for each group of `scope`'s compile sources (`Settings::compile_kinds`): its team's, else its org's;
+    /// none where neither sets one (`{}` is unset), or in a scope the directory doesn't hold.
+    pub fn compile_kinds(&self, scope: &crate::Scope) -> Option<BTreeMap<String, Vec<String>>> {
+        self.team_or_org(scope, |s| s.compile_kinds.clone().filter(|m| !m.is_empty()))
+    }
+
     /// A setting of `scope`'s team where it sets one, else of its org; none in a scope the directory doesn't hold.
     fn team_or_org<T>(
         &self,
@@ -3838,6 +3855,29 @@ pub(crate) fn check_values(settings: &Settings) -> Result<()> {
             }
         }
     }
+    if let Some(kinds) = &settings.compile_kinds {
+        if kinds.values().map(Vec::len).sum::<usize>() > 50 {
+            invalid!("compile_kinds names at most 50 source prefixes");
+        }
+        let mut named = BTreeSet::new();
+        for (k, prefixes) in kinds {
+            if k.is_empty() || !COMPILE_KINDS.contains(&k.as_str()) || prefixes.is_empty() {
+                invalid!(
+                    "invalid compile_kinds entry {k:?}: a kind (\"errors\", \"changes\", \"conversations\") and the source prefixes it is about; {{}} unsets it"
+                );
+            }
+            for p in prefixes {
+                if p.trim().is_empty() || p.trim() != p || p.len() > 200 || p == "*" {
+                    invalid!(
+                        "invalid compile_kinds prefix {p:?} for {k}: a source prefix (slack:) the kind is about"
+                    );
+                }
+                if !named.insert(p.as_str()) {
+                    invalid!("compile_kinds names {p:?} for more than one kind");
+                }
+            }
+        }
+    }
     if let Some(users) = &settings.advice_learn_exclude {
         if users.len() > 50 {
             invalid!("advice_learn_exclude names at most 50 accounts");
@@ -3881,7 +3921,7 @@ pub(crate) fn check_values(settings: &Settings) -> Result<()> {
         && !COMPILE_KINDS.contains(&k.as_str())
     {
         invalid!(
-            "invalid compile_kind {k:?}: \"errors\" (the sources are error reports), \"changes\" (records of single changes: one skill per procedure they repeat), or \"\" to unset it"
+            "invalid compile_kind {k:?}: \"errors\" (the sources are error reports), \"changes\" (records of single changes: one skill per procedure they repeat), \"conversations\" (meetings, chat threads, email: one skill per procedure that recurs in them), or \"\" to unset it"
         );
     }
     Ok(())
@@ -4666,7 +4706,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\", \"compile_kind_sources\": [\"<source prefix>\"], \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             check_values(settings)?;

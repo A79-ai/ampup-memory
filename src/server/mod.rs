@@ -1519,6 +1519,7 @@ pub async fn serve_with(
                     // Its batch size and what its sources are, where its admins said (`set_settings`): a group
                     // of sources per prompt.
                     for (sources, opts) in crate::compile::plan(dir.as_ref(), &scope, &sources) {
+                        let id = crate::compile::compiler_id_with(&sources, &cx, &opts);
                         match crate::compile::run_with(
                             &store,
                             &scope,
@@ -1534,7 +1535,7 @@ pub async fn serve_with(
                                 if r.episodes + r.failed > 0 {
                                     quiet = false;
                                     eprintln!(
-                                        "compiled {scope} ({}): {} sources, {} skills, {} AIP graphs ({} dropped), {} failed ({} with the API down)",
+                                        "compiled {scope} ({} as {id}): {} sources, {} skills, {} AIP graphs ({} dropped), {} failed ({} with the API down)",
                                         sources.join(","),
                                         r.episodes,
                                         r.skills,

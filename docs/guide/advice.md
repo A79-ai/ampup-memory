@@ -310,14 +310,30 @@ ampup-memory compile org --sources kb: --local ./store                    # a la
   `AMPUP_MEMORY_COMPILE_MAX_TOKENS` and `AMPUP_MEMORY_COMPILE_PARALLEL`.
 - **Grounded.** Sources go in under handles (`SRC1`, …); a skill that cites none is dropped, and a graph that
   fails validation isn't written.
-- **Audiences.** Sources with different ACLs never share a batch. A skill is readable by exactly its sources' ACL.
+- **Audiences.** Sources with different audiences never share a batch. A source's audience is its ACL less the
+  entries another of its entries already covers: beside `group:<org>.all` (what the org shares with all of it), a
+  `user:` entry of an org member (someone the directory holds, or an address at a domain the org admits) adds no reader, so an email shared with the org and
+  its owner compiles with the org's other sources. A `user:` entry for anyone else (an outside address) stays, and
+  so do other groups. A skill is readable by exactly that audience, which every one of its sources' ACLs allows.
 - `compile_kind: errors` tells the compiler its sources are error reports, so each skill's *When* names the
   exception and message.
 - `compile_kind: changes` tells it its sources are records of single changes (pull requests, tickets, commits): a
   skill is a procedure people repeat (`add-a-database-migration`), which each change is folded into, not one skill
   per change; a one-off change gives none. `AMPUP_MEMORY_COMPILE_KIND` sets a kind for a server whose settings name
   none (`serve --local`), and `ampup-memory compile --kind` for one run.
-- **`changes` rebuilds.** Once a scope compiles as `changes`, skills compiled from those sources under other
+- `compile_kind: conversations` does the same for meetings, chat threads and email: a skill is a procedure people
+  repeat in them (`run-a-discovery-call`, `handle-a-pricing-objection`, `triage-a-customer-reported-bug`), written
+  only once at least two conversations show it, and later conversations fold into it; chatter, status updates and
+  small talk give none. Recurrence is judged within a round (a batch of sources), so a procedure that only ever
+  shows up once per round gets no skill.
+- **A kind per group of sources.** `compile_kinds` names a kind for each group of a scope's sources:
+  `{"changes": ["github:"], "conversations": ["slack:", "email:", "meeting:"]}`. Each kind's sources compile with
+  its prompt under a compiler id of their own, so adding a group compiles no other group again. Sources it doesn't
+  name compile as `compile_kind` (and `compile_kind_sources`) say, as before. A scope that compiles its pull requests
+  as `changes` adds its conversations by adding their prefixes to `compile_sources` and naming them in
+  `compile_kinds` under `conversations`: the pull requests keep their compiler id and nothing of them is read again.
+  With `*` in `compile_sources` the sources can't be split, and `compile_kind` is about all of them.
+- **`changes` and `conversations` rebuild.** Once a scope compiles as `changes` (or `conversations`), skills compiled from those sources under other
   prompts (before the kind was set) aren't shown to the model, so the library is compiled again from the sources rather than from the old skills; those stay served
   until `ampup-memory compile <scope> --retire` lists the ones whose every source the current compile has read, and
   `--retire --apply` retires them on main (every version, kept in the ledger) and writes their indexes again. It

@@ -273,14 +273,20 @@ pub enum OrgCmd {
         #[arg(long)]
         compile_batch: Option<usize>,
         /// What the compile sources are: errors (error reports: each skill's when names the exception and its
-        /// message), or changes (pull requests, tickets, commits: one skill per procedure they repeat, not one
-        /// per change) ("" unsets it)
+        /// message), changes (pull requests, tickets, commits: one skill per procedure they repeat, not one
+        /// per change), or conversations (meetings, chat threads, email: one skill per procedure that recurs in
+        /// them) ("" unsets it)
         #[arg(long)]
         compile_kind: Option<String>,
         /// The compile sources compile_kind is about (sentry:); the others compile with the usual prompt, under
         /// a compiler id of their own ("" unsets it: the kind is about every compile source)
         #[arg(long)]
         compile_kind_sources: Option<String>,
+        /// A kind for each group of compile sources, each under a compiler id of its own:
+        /// changes=github:;conversations=slack:,email: ("" unsets it). Sources it doesn't name compile as
+        /// compile_kind and compile_kind_sources say
+        #[arg(long)]
+        compile_kinds: Option<String>,
         /// Learn advice from rewarded runs and judged sessions on its own (default true; false turns it off)
         #[arg(long)]
         advice: Option<bool>,
@@ -1222,6 +1228,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             compile_batch,
             compile_kind,
             compile_kind_sources,
+            compile_kinds,
             advice,
             advice_procedures,
             advice_evidence,
@@ -1267,6 +1274,12 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 compile_kind_sources: compile_kind_sources
                     .as_deref()
                     .map(crate::compile::parse_sources),
+                compile_kinds: compile_kinds.as_deref().map(|m| {
+                    m.split(';')
+                        .filter_map(|g| g.split_once('='))
+                        .map(|(k, p)| (k.trim().to_string(), crate::compile::parse_sources(p)))
+                        .collect()
+                }),
                 advice: *advice,
                 advice_procedures: *advice_procedures,
                 advice_evidence: *advice_evidence,

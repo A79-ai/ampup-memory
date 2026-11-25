@@ -219,10 +219,12 @@ async fn compile_settings_change_only_the_scopes_that_set_them() {
     let org_opts = Options {
         batch: Some(4),
         kind: None,
+        ..Options::default()
     };
     let eng_opts = Options {
         batch: Some(2),
         kind: Some(Kind::Errors),
+        ..Options::default()
     };
     assert_eq!(compile::options_for(Some(&d), &acme), org_opts);
     assert_eq!(compile::options_for(Some(&d), &ops), org_opts);
