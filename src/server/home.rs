@@ -39,6 +39,17 @@
 //! [...]`) waits up to [`AGAIN`] for them, joining that work rather than starting it again; the root's counts,
 //! counted in the background, are waited for as they land.
 //!
+//! Answered at once: an ask on main is answered before the request pins anything (a pin may wait seconds for a build
+//! of main) from the asker's last whole answer ([`AHEAD`], kept by the reader key below), marked `kept` with its age,
+//! when it is younger than [`KEPT_FOR`] and memory lost nothing since it was worked out, as a kept answer is checked
+//! ([`crate::kept_answers`]): the scope's loss count (every forget, delete, retraction, narrowed ACL, retention,
+//! purge and offboarding made here, and every loss a build of main found), main's removals, the facts table's
+//! generation and the answer log, with main's last built state checked against the tables as read now, never built
+//! for it ([`crate::Store::main_lost_nothing`]). Its numbers may then lag what was added since: the asker's next answer is
+//! worked out in the background meanwhile once it is old enough ([`due`]), for the next open. Where it can't be told without a build,
+//! the ask goes on as below. An ask that works its parts out itself keeps its whole answer the same way, or, with
+//! parts pending, has the whole worked out in the background for its ask again.
+//!
 //! Worked out ahead: whoever asks for Home is watched for [`WATCHED_FOR`] after, and their whole answer is worked out
 //! again in the background once main's state moved (the answer log growing alone doesn't count: the parts that read
 //! it lag it as their kept answers do), and every [`RENEW`] while it doesn't. A run works out at most [`PER_RUN`]
@@ -50,9 +61,9 @@
 //! answers with the last answer worked out ([`AHEAD`]) when it was worked out at the state the ask finds, or at one
 //! before it that memory lost nothing since ([`crate::kept_answers`]: no forget, delete, retraction, narrowed ACL,
 //! offboarding or rewrite of the facts or answer log between them, and no change here to the review lists) and
-//! that is younger than [`crate::kept_answers::STALE`] (its numbers then miss only what was added since, until the
-//! loop's next answers, normally a run or two later), and works its parts out itself (as above) only when there is
-//! none. Each answer is one reader's, never another's:
+//! that is younger than [`KEPT_FOR`] (its numbers then miss only what was added since, until its next answer is
+//! worked out), and works its parts out itself (as above) only when there is none. Each answer is one reader's,
+//! never another's:
 //! kept by who they are and every group they read as, how they signed in, and whether the directory lets them read
 //! the admins' parts (an admin of the memory's org, an org that shows its people's activity), as the ask finds
 //! them. Not per memory and shared between readers: every part reads only what its reader may read, so the same
@@ -119,6 +130,17 @@ const PER_RUN: usize = 1;
 const AHEAD_WAIT: Duration = Duration::from_secs(5);
 /// How many memories' answers are worked out at once, across the server.
 const AT_ONCE: usize = 1;
+/// How old a reader's kept answer may be and still answer an ask at once, while memory lost nothing since it was
+/// worked out: Home's numbers are a summary, and the ask has the next answer worked out meanwhile ([`refresh`]).
+const KEPT_FOR: Duration = Duration::from_secs(3600);
+/// How long an answer an ask has worked out in the background ([`refresh`]) waits for its parts: as long as an ask
+/// again waits, so the proposals main's state can't tell are in it.
+const REFRESH_WAIT: Duration = AGAIN;
+/// How old a kept answer served at once is before an ask has it worked out again ([`due`]), when main's state moved
+/// since.
+const REFRESH_AFTER: Duration = Duration::from_secs(30);
+/// How many answers asks have worked out in the background at once, across the server (the loop's runs aside).
+const REFRESH_AT_ONCE: usize = 2;
 
 /// Each watched reader's last answer, worked out ahead, by memory and reader ([`ahead_key`]).
 static AHEAD: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
@@ -130,6 +152,14 @@ static WATCHED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashMap<Str
 
 /// The turns of [`AT_ONCE`].
 static TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(AT_ONCE);
+
+/// The turns of [`REFRESH_AT_ONCE`].
+static REFRESH_TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(REFRESH_AT_ONCE);
+
+/// The readers whose answer an ask has being worked out in the background ([`refresh`]), by scope namespace and
+/// [`ahead_key`]: one at a time each.
+static REFRESHING: std::sync::LazyLock<std::sync::Mutex<HashSet<(String, String)>>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// When each org's last run began, by org (a person's own memory: by its namespace): a run is due [`run_every`]
 /// after it.
@@ -177,6 +207,119 @@ pub(super) fn asked(path: &str, body: &[u8]) -> bool {
     path == "/browse" && serde_json::from_slice::<Value>(body).is_ok_and(|v| v["op"] == "home")
 }
 
+/// The parts an ask wants: those named in `parts` (a first ask said they were pending), else every part.
+fn wanted_of(req: &Value) -> Vec<&'static str> {
+    match req["parts"].as_array() {
+        Some(asked) => PARTS
+            .into_iter()
+            .filter(|p| asked.iter().any(|a| a == p))
+            .collect(),
+        None => PARTS.to_vec(),
+    }
+}
+
+/// A Home ask on main answered at once, before the request pins anything, from the asking reader's last answer
+/// ([`AHEAD`]): when there is one memory lost nothing since (checked as [`checked_now`] reads main, never waiting
+/// for a build), younger than [`KEPT_FOR`] and with every part asked for. It says so (`kept`: how old it is), and
+/// when it is old enough ([`due`]), the reader's next answer is worked out in the background ([`refresh`]). None: the ask is answered as before ([`run`]).
+pub(super) async fn at_once(
+    state: &Arc<State>,
+    store: &Store,
+    scope: &Scope,
+    reader: crate::browse::Reader<'_>,
+    via: &SignIn,
+    superuser: bool,
+    req: &Value,
+) -> Option<Value> {
+    crate::phases::mark("home");
+    let wanted = wanted_of(req);
+    let key = ahead_key(store, scope, reader, via, superuser).await;
+    watch(state, scope, reader, via, superuser, &key);
+    let out = tokio::time::timeout(first_left(), kept(store, scope, &key, &wanted))
+        .await
+        .ok()
+        .flatten();
+    if out.is_some() {
+        crate::phases::mark("home at once");
+    }
+    out
+}
+
+/// The `wanted` parts of `key`'s kept answer, when memory lost nothing since it was worked out (see [`at_once`]).
+async fn kept(store: &Store, scope: &Scope, key: &str, wanted: &[&str]) -> Option<Value> {
+    let ns = scope.namespace();
+    let at = match crate::behind_own_writes(true, checked_now(store, scope)).await {
+        Ok(Ok(at)) => at,
+        Ok(Err(why)) => {
+            crate::phases::mark("home kept unchecked");
+            crate::phases::mark(why);
+            return None;
+        }
+        Err(e) => {
+            eprintln!("home: the kept answer in {scope} not checked: {e:#}");
+            return None;
+        }
+    };
+    let Some((kept, exact, age)) = AHEAD.peek_within(&ns, key, &at, KEPT_FOR) else {
+        crate::phases::mark("home kept none");
+        return None;
+    };
+    let out = parts_of(&kept, wanted, age)?;
+    if due(exact, age) {
+        refresh(&ns, key);
+    }
+    Some(out)
+}
+
+/// Main's state as it is now, as a kept answer is checked against: the loss count and the facts table read first,
+/// then main's last built state where the tables as read now show nothing taken from it since
+/// ([`Store::main_lost_nothing`]), then the answer log. Where only a build of main could tell, why.
+async fn checked_now(
+    store: &Store,
+    scope: &Scope,
+) -> Result<std::result::Result<crate::kept_answers::At, &'static str>> {
+    let mark = crate::kept_answers::Mark::read(store, scope).await?;
+    let vis = match store.main_lost_nothing(scope).await? {
+        Ok(vis) => vis,
+        Err(why) => return Ok(Err(why)),
+    };
+    let log = crate::kept_answers::Log::read(store, scope).await?;
+    Ok(Ok(crate::kept_answers::At::with_log(mark, &vis, log)))
+}
+
+/// The `wanted` parts of a kept answer, marked as kept (`kept`: how long ago it was worked out): none when a part
+/// asked for again is pending in it. Every part asked for: the whole answer, its pending parts named, for an ask
+/// again.
+fn parts_of(kept: &Value, wanted: &[&str], age: Duration) -> Option<Value> {
+    let mark = json!({"age_ms": age.as_millis() as u64});
+    if wanted.len() == PARTS.len() {
+        let mut out = kept.clone();
+        out["kept"] = mark;
+        return Some(out);
+    }
+    let pending = |p: &&str| {
+        kept["pending"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x == p))
+    };
+    if wanted.iter().any(pending) {
+        return None;
+    }
+    let mut out = json!({"since": kept["since"], "pending": [], "kept": mark});
+    for p in wanted {
+        let fields: &[&str] = match *p {
+            "week" => &["week", "sources", "advice", "month"],
+            p => &[p],
+        };
+        for f in fields {
+            if let Some(v) = kept.get(*f) {
+                out[*f] = v.clone();
+            }
+        }
+    }
+    Some(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     state: &Arc<State>,
@@ -189,21 +332,16 @@ pub(super) async fn run(
 ) -> Result<Value> {
     crate::phases::mark("home");
     // `parts`: those a first ask said were pending, waited for longer; else every part.
-    let wanted: Vec<&str> = match req["parts"].as_array() {
-        Some(asked) => PARTS
-            .into_iter()
-            .filter(|p| asked.iter().any(|a| a == p))
-            .collect(),
-        None => PARTS.to_vec(),
-    };
+    let wanted = wanted_of(req);
     // Main as it is now: the answer worked out ahead, where there is one this ask may have. The ask's pin may be
     // behind this server's own writes ([`crate::behind_own_writes`], as the server pins a Home ask): enough to check
     // a kept answer against, whose mark refuses one from before any removal, but not to work one out from, so the
     // parts are worked out on main pinned again, as any other read pins it.
     let pinned;
+    let mut keep = None;
     let session = match session.on_main_now() {
         true => {
-            let key = ahead_key(store, session, reader, via, superuser).await;
+            let key = ahead_key(store, session.scope(), reader, via, superuser).await;
             watch(state, session.scope(), reader, via, superuser, &key);
             // A first ask looks within `FIRST` too (the answer log's first read since a restart is a catalog
             // read): past it every part is pending, as below.
@@ -214,24 +352,35 @@ pub(super) async fn run(
                     .map_err(|_| ()),
                 false => Ok(ahead(store, session, &key, &wanted).await),
             };
+            let ns = session.scope().namespace();
             match found {
                 Ok(Some(out)) => {
                     crate::phases::mark("home ahead");
                     return Ok(out);
                 }
                 Ok(None) => {}
-                Err(()) => return Ok(json!({"since": week_since(), "pending": wanted})),
+                Err(()) => {
+                    // Worked out in the background meanwhile, for the ask again and the next open.
+                    refresh(&ns, &key);
+                    return Ok(json!({"since": week_since(), "pending": wanted}));
+                }
             }
-            // A first ask waits for the pin within `FIRST` too: past it every part is pending, worked out ahead
-            // meanwhile (the ask watched its reader) for the ask again.
-            let pin = store.pin_lagging(session.scope(), crate::MAIN);
-            pinned = match first {
+            // A first ask waits for the pin within `FIRST` too: past it every part is pending, worked out in the
+            // background meanwhile for the ask again. Pinned with what the answer is kept by, read before it.
+            let generation = crate::kept_answers::generation(&ns);
+            let pin = state_now(store, session.scope());
+            let (at, _, s) = match first {
                 false => pin.await?,
                 true => match tokio::time::timeout(first_left(), pin).await {
                     Ok(s) => s?,
-                    Err(_) => return Ok(json!({"since": week_since(), "pending": wanted})),
+                    Err(_) => {
+                        refresh(&ns, &key);
+                        return Ok(json!({"since": week_since(), "pending": wanted}));
+                    }
                 },
             };
+            pinned = s;
+            keep = Some((ns, key, at, generation));
             crate::phases::mark("home pinned");
             &pinned
         }
@@ -243,7 +392,7 @@ pub(super) async fn run(
         false => first_left(),
     };
     let until = tokio::time::Instant::now() + wait;
-    answer(
+    let out = answer(
         state,
         store,
         session,
@@ -253,7 +402,18 @@ pub(super) async fn run(
         until,
         Some(BESIDE),
     )
-    .await
+    .await?;
+    // On main: a whole answer is the reader's kept answer, for their next ask; one with parts still pending has
+    // its whole worked out in the background, for the ask again and the next open.
+    if let Some((ns, key, at, generation)) = keep {
+        let whole =
+            wanted.len() == PARTS.len() && out["pending"].as_array().is_none_or(|p| p.is_empty());
+        match whole {
+            true => AHEAD.put(&ns, &key, at, generation, out.clone()),
+            false => refresh(&ns, &key),
+        }
+    }
+    Ok(out)
 }
 
 /// What is left of a first ask's [`FIRST`], counted from when its request began.
@@ -529,12 +689,12 @@ async fn answer(
 /// and never the answers worked out while they could.
 async fn ahead_key(
     store: &Store,
-    session: &Session,
+    scope: &Scope,
     reader: crate::browse::Reader<'_>,
     via: &SignIn,
     superuser: bool,
 ) -> String {
-    let (admin, shows) = match session.scope().org_name() {
+    let (admin, shows) = match scope.org_name() {
         Some(org) => match store.directory_behind().await {
             Ok(f) => (
                 f.dir.is_admin(reader.who.user(), via, org),
@@ -614,35 +774,62 @@ async fn ahead(store: &Store, session: &Session, key: &str, wanted: &[&str]) -> 
     let (at, _, _) = crate::behind_own_writes(true, state_now(store, session.scope()))
         .await
         .ok()?;
-    let (kept, _, _) = AHEAD.peek(&ns, key, &at)?;
-    // Counted back from this hour, not the last (worked out again as the hour turns).
-    if kept["since"] != week_since() {
-        return None;
+    let (kept, exact, age) = AHEAD.peek_within(&ns, key, &at, KEPT_FOR)?;
+    if due(exact, age) {
+        refresh(&ns, key);
     }
-    if wanted.len() == PARTS.len() {
-        return Some((*kept).clone());
-    }
-    let pending = |p: &&str| {
-        kept["pending"]
-            .as_array()
-            .is_some_and(|l| l.iter().any(|x| x == p))
+    parts_of(&kept, wanted, age)
+}
+
+/// Whether a kept answer served `age` old is worked out again in the background ([`refresh`]): once it is older than
+/// [`RENEW`], or than [`REFRESH_AFTER`] when main's state moved since. Under steady writes it always has, and a
+/// console asking every few seconds would otherwise work an answer out at every ask.
+fn due(exact: bool, age: Duration) -> bool {
+    age >= RENEW || (!exact && age >= REFRESH_AFTER)
+}
+
+/// Works out `key`'s answer in the background, for the ask that found none kept young enough (or an old one), unless
+/// it is being worked out for an ask already: at most [`REFRESH_AT_ONCE`] at once across the server, beside the
+/// loop's runs, waiting [`REFRESH_WAIT`] for its parts.
+fn refresh(ns: &str, key: &str) {
+    let Some(w) = WATCHED
+        .lock()
+        .unwrap()
+        .get(ns)
+        .and_then(|r| r.get(key))
+        .cloned()
+    else {
+        return;
     };
-    if wanted.iter().any(pending) {
-        return None;
+    let id = (ns.to_string(), key.to_string());
+    if !REFRESHING.lock().unwrap().insert(id.clone()) {
+        return;
     }
-    let mut out = json!({"since": kept["since"], "pending": []});
-    for p in wanted {
-        let fields: &[&str] = match *p {
-            "week" => &["week", "sources", "advice", "month"],
-            p => &[p],
-        };
-        for f in fields {
-            if let Some(v) = kept.get(*f) {
-                out[*f] = v.clone();
-            }
+    tokio::spawn(crate::loads::by("home_ahead", async move {
+        let (ns, key) = &id;
+        let worked = async {
+            let _turn = REFRESH_TURNS.acquire().await?;
+            work_out(ns, key, &w, REFRESH_WAIT, true).await
         }
-    }
-    Some(out)
+        .await;
+        match worked {
+            Ok(worked) => {
+                if let Some(w) = WATCHED
+                    .lock()
+                    .unwrap()
+                    .get_mut(ns)
+                    .and_then(|r| r.get_mut(key))
+                {
+                    w.worked = Some(worked);
+                }
+            }
+            Err(e) => eprintln!(
+                "home: {}'s answer in {ns} not worked out for an ask: {e:#}",
+                w.who.user()
+            ),
+        }
+        REFRESHING.lock().unwrap().remove(&id);
+    }));
 }
 
 /// Works out the answers of a memory's watched readers ahead, while any is watched: at most [`PER_RUN`] a run, the one
@@ -756,6 +943,33 @@ async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<Worked>> 
     }
     // Once more after this at the next run, unless this is that once more.
     let again = moved || last.is_none_or(|l| !l.again);
+    work_on(ns, key, w, (store, at, main, session), AHEAD_WAIT, again)
+        .await
+        .map(Some)
+}
+
+/// Works out `w`'s answer at main's state now, waiting `wait` for its parts; `again`: it is worked out once more at
+/// the loop's next run (its parts may have answered from earlier states).
+async fn work_out(ns: &str, key: &str, w: &Watched, wait: Duration, again: bool) -> Result<Worked> {
+    let store = w.state.store.read().unwrap().clone();
+    let (at, main, session) = state_now(&store, &w.scope).await?;
+    work_on(ns, key, w, (store, at, main, session), wait, again).await
+}
+
+/// [`work_out`] at a state already read.
+async fn work_on(
+    ns: &str,
+    key: &str,
+    w: &Watched,
+    (store, at, main, session): (
+        Arc<Store>,
+        crate::kept_answers::At,
+        crate::kept_answers::At,
+        Session,
+    ),
+    wait: Duration,
+    again: bool,
+) -> Result<Worked> {
     let w = w.clone();
     AHEAD
         .renew(ns, key, at, move || async move {
@@ -763,7 +977,7 @@ async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<Worked>> 
                 who: &w.who,
                 every_session: w.every_session,
             };
-            let until = tokio::time::Instant::now() + AHEAD_WAIT;
+            let until = tokio::time::Instant::now() + wait;
             answer(
                 &w.state,
                 &store,
@@ -777,11 +991,11 @@ async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<Worked>> 
             .await
         })
         .await?;
-    Ok(Some(Worked {
+    Ok(Worked {
         when: std::time::Instant::now(),
         main: Some(main),
         again,
-    }))
+    })
 }
 
 /// Whether an answer worked out ahead has every part: none pending, and every branch's skills known (a branch's

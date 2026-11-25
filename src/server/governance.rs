@@ -138,8 +138,9 @@ static PROPOSALS: std::sync::LazyLock<
 
 /// Every proposal `reader` may see, newest activity first ([`Store::list_proposals`]), kept by memory state: each
 /// list reads the governance tables and builds the visibility of every proposal's branch. Kept by main's state and
-/// every other branch's heads, and only main may have moved on for a kept list to answer while the next is made: a
-/// branch's change (a draft changed, evidence forgotten there) is listed on the read that follows it.
+/// the heads of every branch a proposal is on (the only others a list reads), and only main may have moved on for a
+/// kept list to answer while the next is made: a proposal's branch's change (a draft changed, evidence forgotten
+/// there) is listed on the read that follows it.
 async fn proposals_kept(
     store: &Store,
     scope: &Scope,
@@ -149,7 +150,7 @@ async fn proposals_kept(
     let vis = store.lagging_visibility(scope, crate::MAIN).await?;
     let mut at = crate::kept_answers::At::of(mark, &vis);
     at.pinned = store
-        .branch_heads_held(scope)
+        .proposal_branch_heads_held(scope)
         .await?
         .into_iter()
         .filter(|(b, _)| b != crate::MAIN)

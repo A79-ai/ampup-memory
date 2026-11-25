@@ -7806,6 +7806,33 @@ async fn handle(
     {
         return Ok(r);
     }
+    // Studio's Home on main, answered at once from the asker's kept answer where memory lost nothing since it was
+    // worked out ([`home::at_once`]), before anything is pinned: a pin may wait seconds for a build of main. Only a
+    // caller who may read, as the read routes below check; else, or with none kept, it goes on as any read.
+    if browse
+        && view.is_main()
+        && via.may_read()
+        && home::asked(&path, &body)
+        && let Some(who) = &who
+    {
+        let every_session = every_session(&store, &scope, who, &via, superuser).await;
+        let reader = crate::browse::Reader { who, every_session };
+        let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+        if let Some(v) = Box::pin(home::at_once(
+            &state, &store, &scope, reader, &via, superuser, &req,
+        ))
+        .await
+        {
+            if let Some(((org, i), key)) = key_caller(&state, &via).await {
+                state
+                    .audit
+                    .key_use((&org, i), &key, &scope.to_string(), route, false);
+                count_key_use(&state, &via, &org).await;
+            }
+            crate::usage::METER.op(crate::usage::Op::Read, who.user());
+            return Ok(reply(StatusCode::OK, v));
+        }
+    }
     // What the request reads: the selected branch, pinned to the selected workspace snapshot if any.
     let pinning =
         crate::workspace::read_session(&store, &scope, view.branch.as_deref(), view.at.as_deref());
@@ -8839,19 +8866,7 @@ async fn handle(
                 json!({"scopes": scopes, "scope": scope.to_string()}),
             ));
         }
-        // Every person's sessions on the advice page, not only the caller's own: an org's admins (and the operator)
-        // on the org's own memory, never a service key or in a team's (isolated from its org's admins), and only
-        // where the org shows its people's activity, as Studio's activity does. Notes are read by their ACL alone.
-        let every_session = via.key.is_none()
-            && matches!(scope, Scope::Org | Scope::NamedOrg(_))
-            && match scope.org_name() {
-                Some(org) => Box::pin(crate::people::directory::Directory::behind(&store))
-                    .await
-                    .is_ok_and(|d| {
-                        d.shows_activity(org) && (superuser || d.is_admin(who.user(), &via, org))
-                    }),
-                None => false,
-            };
+        let every_session = every_session(&store, &scope, &who, &via, superuser).await;
         let reader = crate::browse::Reader {
             who: &who,
             every_session,
@@ -9441,6 +9456,28 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
 
 /// A service key's org (and incarnation, see [`member_org`]) and audit id: a directory key (imported
 /// file keys included) is `key:<org>/<name>` in its org. A keys-file key reads no org's memory.
+/// Whether a browse reads every person's sessions on the advice page, not only the caller's own: an org's admins
+/// (and the operator) on the org's own memory, never a service key or in a team's (isolated from its org's admins),
+/// and only where the org shows its people's activity, as Studio's activity does. Notes are read by their ACL alone.
+async fn every_session(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    via: &SignIn,
+    superuser: bool,
+) -> bool {
+    via.key.is_none()
+        && matches!(scope, Scope::Org | Scope::NamedOrg(_))
+        && match scope.org_name() {
+            Some(org) => Box::pin(crate::people::directory::Directory::behind(store))
+                .await
+                .is_ok_and(|d| {
+                    d.shows_activity(org) && (superuser || d.is_admin(who.user(), via, org))
+                }),
+            None => false,
+        }
+}
+
 async fn key_caller(state: &State, via: &SignIn) -> Option<((String, i64), String)> {
     let k = via.key.as_ref()?;
     Some((member_org(state, None, via, None).await?, k.user()))

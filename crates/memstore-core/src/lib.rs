@@ -7271,6 +7271,69 @@ impl Store {
         }))
     }
 
+    /// Main's last built state, when the tables as this server reads them now show nothing taken from it since it
+    /// was built: for checking an answer kept from that state ([`Vis::removals`]) without waiting for a build. Where
+    /// only a build could tell (a removal may have come, something aged out, or none is built), why: nothing is built
+    /// here. Read behind this server's own writes ([`behind_own_writes`]), as a kept answer's check reads: an own
+    /// removal moves [`losses`] when it ends, which the caller compares too.
+    ///
+    /// As [`Vis::only_added`] decides, but a closure, a quote or a decision written since doesn't count: none takes
+    /// away what a reader may read (a closure ends a fact's validity, a decision picks which approved value a read
+    /// serves, a quote adds a source's words; a build after one finds no loss, [`Vis::lost_since`]), and on a busy
+    /// memory one lands every minute or so, each costing a lagging read a build. With the visibility oracle on
+    /// (debug builds), a fresh build checks it took nothing away that the state holds.
+    pub async fn main_lost_nothing(
+        &self,
+        scope: &Scope,
+    ) -> Result<std::result::Result<Arc<Vis>, &'static str>> {
+        let ns = scope.namespace();
+        let key = (ns.clone(), MAIN.to_string());
+        let Some((built_from, last)) = self.vis.lock().unwrap().get(&key).cloned() else {
+            return Ok(Err("main's state not built"));
+        };
+        if last.fresh_until.is_some_and(|t| now_micros() >= t) {
+            return Ok(Err("main's state aged out"));
+        }
+        let (_, tables, _) = BEHIND_OWN_WRITES.scope(true, self.vis_tables(&ns)).await?;
+        let (ledger, episodes, quotes, schemas, closures, retractions, retention, decisions) =
+            tables;
+        let stamp: VisStamp = [
+            ledger.rows,
+            episodes.rows,
+            quotes.rows,
+            schemas,
+            closures,
+            retractions,
+            retention,
+            decisions,
+        ];
+        if built_from
+            .iter()
+            .zip(&stamp)
+            .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return Ok(Ok(last));
+        }
+        // Quotes, closures and decisions: as the state was built from them.
+        let mut now = stamp.clone();
+        for i in [2, 4, 7] {
+            now[i] = built_from[i].clone();
+        }
+        let (of, on) = (last.clone(), ns.clone());
+        let added = match tokio::task::spawn_blocking(move || of.only_added(&on, &built_from, &now))
+            .await?
+        {
+            Ok(added) if added.fresh_until.is_none_or(|t| now_micros() < t) => added,
+            Ok(_) => return Ok(Err("main's state aged out")),
+            Err(why) => return Ok(Err(why)),
+        };
+        if vis_oracle() {
+            self.lag_checked(scope, MAIN, &key, &stamp, &last, &Arc::new(added))
+                .await?;
+        }
+        Ok(Ok(last))
+    }
+
     /// Build `branches`' states of `scope` in the background, one after another, each once however many ask: what
     /// a listing that waits for no build ([`Store::pin_if_built`]) found unbuilt is there for the next one.
     pub fn build_later(&self, scope: &Scope, branches: Vec<String>) {

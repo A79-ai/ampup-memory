@@ -191,7 +191,9 @@ struct Entry<T> {
 /// answered again.
 static GENERATIONS: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
 
-fn generation(ns: &str) -> u64 {
+/// How many times this server changed scope namespace `ns`'s reviewed memory ([`changed`]): read before an answer
+/// kept with [`Kept::put`] is worked out.
+pub fn generation(ns: &str) -> u64 {
     GENERATIONS.lock().unwrap().get(ns).copied().unwrap_or(0)
 }
 
@@ -354,12 +356,37 @@ impl<T: Send + Sync + 'static> Kept<T> {
     /// worked out or started here. With it, whether it was worked out at `at` itself (not only at a state it may be
     /// answered at while the next is worked out) and how old it is.
     pub fn peek(&self, ns: &str, reader: &str, at: &At) -> Option<(Arc<T>, bool, Duration)> {
+        self.peek_within(ns, reader, at, STALE)
+    }
+
+    /// [`Kept::peek`], for an answer that may be up to `age` old while the memory moved on (a summary whose numbers
+    /// may lag): never past a loss, as any kept answer.
+    pub fn peek_within(
+        &self,
+        ns: &str,
+        reader: &str,
+        at: &At,
+        age: Duration,
+    ) -> Option<(Arc<T>, bool, Duration)> {
         let key = format!("{ns}\n{reader}");
         let kept = self.entries.lock().unwrap();
         let e = kept.get(&key).filter(|e| e.generation == generation(ns))?;
         let exact = e.at == *at;
-        (exact || e.at.lost_nothing(at) && e.made.elapsed() < STALE)
+        (exact || e.at.lost_nothing(at) && e.made.elapsed() < age)
             .then(|| (e.answer.clone(), exact, e.made.elapsed()))
+    }
+
+    /// Keeps `answer` for `reader`, worked out at `at` (its mark read before the state it read was pinned) under the
+    /// scope's [`generation`] read before it was worked out: as an answer [`Kept::get`] worked out is kept (not when
+    /// the scope changed here or lost something since).
+    pub fn put(&self, ns: &str, reader: &str, at: At, generation: u64, answer: T) {
+        self.keep(
+            ns,
+            format!("{ns}\n{reader}"),
+            at,
+            generation,
+            Arc::new(answer),
+        );
     }
 
     /// The answer for `reader` at `at` worked out again by `work`, whatever is kept (one already being worked out at
