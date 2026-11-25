@@ -903,7 +903,8 @@ impl TryFrom<AdviceFields> for Advice {
 pub struct SessionTotals {
     pub started: u64,
     pub open: u64,
-    /// Ended by the agent (`end_session`, or its hook).
+    /// Ended by the agent (`end_session`, or its hook). A session ended discarded (its run kept no transcript) counts
+    /// in neither this nor `ended_idle`, only in `started`; one ended empty (nothing asked in it) counts nowhere.
     pub ended_by_agent: u64,
     /// Ended by the server once idle: an agent that never called `end_session`.
     pub ended_idle: u64,

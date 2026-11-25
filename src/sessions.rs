@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 
 use crate::extract::Extractor;
 use crate::people::directory::Directory;
-use crate::qa_log::{Logged, SessionPart};
+use crate::qa_log::{Ended, Logged, SessionPart};
 use crate::runs::Refused;
 use crate::{Episode, MAIN, Principal, Scope, Store, now_micros};
 use sha2::Digest as _;
@@ -988,7 +988,7 @@ fn put(store: &Store, scope: &Scope, actor: &str, l: Logged) {
             || (l
                 .session
                 .as_ref()
-                .is_some_and(|s| s.ended_by.as_deref() == Some("idle"))
+                .is_some_and(|s| s.ended() == Some(Ended::Idle))
                 && h.l.updated_at > l.updated_at)
         {
             return;
@@ -1049,9 +1049,7 @@ pub async fn clear_empty(
 ) -> Result<BTreeMap<String, usize>> {
     let empty = |l: &Logged| {
         l.session.as_ref().is_some_and(|s| {
-            s.ended_at.is_some()
-                && !matches!(s.ended_by.as_deref(), Some("discarded" | "empty"))
-                && s.conversation.is_none()
+            s.ended_at.is_some() && s.ended().is_none_or(Ended::counts) && s.conversation.is_none()
         }) && l.question.trim().is_empty()
             && l.episodes.is_empty()
             && l.answer.is_none()
@@ -1076,7 +1074,7 @@ pub async fn clear_empty(
         }
         *counts.entry(l.asker.clone()).or_insert(0) += 1;
         if !dry_run {
-            l.session.as_mut().expect("a session").ended_by = Some("empty".into());
+            l.session.as_mut().expect("a session").end_as(Ended::Empty);
             hold(&mut buffer, store, scope, actor, l);
         }
     }
@@ -1750,10 +1748,9 @@ pub async fn flush_every() {
 
 /// An explicit or empty end is final; only an idle end can be resumed by its owner.
 fn ended_final(l: &Logged) -> bool {
-    l.session.as_ref().is_some_and(|s| {
-        s.ended_at.is_some()
-            && matches!(s.ended_by.as_deref(), Some("agent" | "discarded" | "empty"))
-    })
+    l.session
+        .as_ref()
+        .is_some_and(|s| s.ended_at.is_some() && s.ended().is_some_and(Ended::is_final))
 }
 
 /// This server's session rows of `scope` held for the next flush ([`BUFFER`]), as a mark that moves whenever one is
@@ -2707,7 +2704,7 @@ fn reopen_idle(l: &mut Logged) -> bool {
     let s = l.session.as_mut().expect("a session");
     // An empty end is final, as an agent's is (the log ranks it over later rows): a harness that comes back to one
     // starts a new session.
-    if s.ended_at.is_none() || s.ended_by.as_deref() != Some("idle") {
+    if s.ended_at.is_none() || s.ended() != Some(Ended::Idle) {
         return false;
     }
     s.ended_at = None;
@@ -3996,7 +3993,7 @@ pub async fn mark_automated(
 pub fn discarded(l: &Logged) -> bool {
     l.session
         .as_ref()
-        .is_some_and(|s| matches!(s.ended_by.as_deref(), Some("discarded" | "empty")))
+        .is_some_and(|s| s.ended().is_some_and(|e| !e.counts()))
 }
 
 /// Ends open session `l` of `asker`: its transcript (given, else the conversation so far) kept as an episode
@@ -4130,18 +4127,15 @@ pub async fn end(
         && l.question.trim().is_empty();
     let s = l.session.as_mut().expect("a session");
     // The sweep ends a session with no arguments; an agent (or its hook) with its own.
-    s.ended_by = Some(
-        if discard {
-            "discarded"
-        } else if empty {
-            "empty"
-        } else if args.is_null() {
-            "idle"
-        } else {
-            "agent"
-        }
-        .into(),
-    );
+    s.end_as(if discard {
+        Ended::Discarded
+    } else if empty {
+        Ended::Empty
+    } else if args.is_null() {
+        Ended::Idle
+    } else {
+        Ended::Agent
+    });
     if let Some(t) = &transcript {
         let repo = repo_arg(args);
         let mut ep = transcript_episode(
@@ -4458,7 +4452,7 @@ When the user's requests are listed under \"Requests\", also say how each went, 
 /// sessions `all` ([`after`]), and keeps the verdicts on it. A session that ended with no transcript is judged on
 /// the conversation it last kept, where its row lost the pointer to it (kept now as its transcript, signed
 /// `signed`), else on a partial record of what it left, and only when something after it shows how it went. A
-/// judge that fails leaves the session unscored, saying why.
+/// judge that fails leaves the session unscored, saying why, and a later sweep asks again ([`judge_failed`]).
 pub async fn judge(
     store: &Store,
     scope: &Scope,
@@ -4551,7 +4545,7 @@ pub async fn judge(
         // What it left shows what was asked but not what the agent did: with nothing after it either, there is
         // nothing to read for how it went, and no model is asked.
         None if after.is_empty() => {
-            json!({"unscored": "no transcript, and nothing after the session shows how it went"})
+            json!({"unscored": NOTHING_TO_READ})
         }
         _ => {
             let notes = if notes.is_empty() {
@@ -4607,9 +4601,9 @@ pub async fn judge(
                         }
                         out
                     }
-                    None => json!({"unscored": "the judge's reply has no JSON"}),
+                    None => judge_failed(s, "the judge's reply has no JSON".into()),
                 },
-                Err(e) => json!({"unscored": head(&format!("{e:#}"), 300)}),
+                Err(e) => judge_failed(s, head(&format!("{e:#}"), 300)),
             }
         }
     };
@@ -4810,9 +4804,9 @@ fn next_within() -> i64 {
 fn last_step(l: &Logged) -> i64 {
     let s = l.session.as_ref().expect("a session");
     let end = s.ended_at.unwrap_or(l.updated_at);
-    match s.ended_by.as_deref() {
-        Some("idle") => (end - idle().as_micros() as i64).max(l.asked_at),
-        _ => end,
+    match s.ended() {
+        Some(Ended::Idle) => (end - idle().as_micros() as i64).max(l.asked_at),
+        Some(Ended::Agent | Ended::Discarded | Ended::Empty) | None => end,
     }
 }
 
@@ -4973,9 +4967,9 @@ fn partial_record(l: &Logged) -> String {
         ));
     }
     if let Some(e) = s.ended_at {
-        let how = match s.ended_by.as_deref() {
-            Some("idle") => "ended idle",
-            _ => "was ended by its agent",
+        let how = match s.ended() {
+            Some(Ended::Idle) => "ended idle",
+            Some(Ended::Agent | Ended::Discarded | Ended::Empty) | None => "was ended by its agent",
         };
         out.push_str(&format!(
             "\nIt {how}, its last step {} after it opened.\n",
@@ -5186,14 +5180,72 @@ pub struct Swept {
 
 /// Sessions a sweep tries to grade at most ([`grade_tasks`]): a scope's backlog is worked through a sweep at a time.
 const MAX_GRADED: usize = 50;
-/// Sessions a sweep judges again at most of those an earlier judge left unscored for having no transcript
-/// ([`unjudged_before`]), so a scope's backlog of them is worked through a sweep at a time.
+/// Sessions a sweep judges again at most of those an earlier judge left unscored ([`judge_again`]), so a scope's
+/// backlog of them is worked through a sweep at a time, and a judge model that is down costs a sweep at most that
+/// many calls.
 const MAX_REJUDGED: usize = 50;
 
-/// Whether verdicts `v` are those a judge before partial records left on a session that ended with no transcript,
-/// asking no model: it is judged once more, on the conversation it last kept or what it left ([`judge`]).
-fn unjudged_before(v: &str) -> bool {
-    serde_json::from_str::<Value>(v).is_ok_and(|v| v == json!({"unscored": "no transcript"}))
+/// Why the judge left a session unscored when it ended with no transcript and nothing after it shows how it went: no
+/// model was asked, and none will be.
+const NOTHING_TO_READ: &str = "no transcript, and nothing after the session shows how it went";
+
+/// How many times the judge is asked about a session before its failing to answer stands ([`judge_failed`]).
+const JUDGE_TRIES: u64 = 5;
+
+/// How long after a judge that failed the sweep asks again: `AMPUP_MEMORY_SESSION_JUDGE_RETRY_SECS`, default an
+/// hour, doubled after each further failure, so [`JUDGE_TRIES`] span most of a day: an outage of the judge model
+/// is waited out rather than costing every session its verdict.
+fn judge_retry(tries: u64) -> Duration {
+    let first = std::env::var("AMPUP_MEMORY_SESSION_JUDGE_RETRY_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(3_600u64);
+    Duration::from_secs(first.saturating_mul(1 << tries.saturating_sub(1).min(16)))
+}
+
+/// The verdicts of session `s`'s judge that failed (its model call failed, or its reply held no verdict), saying
+/// why: unscored, with how many times the judge has now failed it and when, so a later sweep asks again
+/// ([`judge_again`]). Kept rather than left unjudged: a session with no verdicts is judged at every sweep, with no
+/// count to stop one the model always fails on.
+fn judge_failed(s: &SessionPart, why: String) -> Value {
+    let before = s
+        .verdicts
+        .as_deref()
+        .and_then(|v| serde_json::from_str::<Value>(v).ok())
+        .and_then(|v| failed_tries(&v))
+        .unwrap_or(0);
+    json!({"unscored": why, "tries": before + 1, "tried_at": now_micros()})
+}
+
+/// How many times the judge failed the session verdicts `v` are of; None when they aren't a failed judge's (judged,
+/// or unscored for a reason no model call changes). Those an engine kept before failures were counted say only why:
+/// their reason is the failure's own text, which is one failure.
+fn failed_tries(v: &Value) -> Option<u64> {
+    let why = v.get("unscored")?.as_str()?;
+    match v.get("tries").and_then(Value::as_u64) {
+        Some(n) => Some(n),
+        None => (why != NOTHING_TO_READ && why != "no transcript").then_some(1),
+    }
+}
+
+/// Whether the sweep judges session verdicts `v` again: those a judge before partial records left on a session
+/// that ended with no transcript, asking no model, once more on the conversation it last kept or what it left
+/// ([`judge`]); and those of a judge that failed, once [`judge_retry`] has passed since, until it has failed
+/// [`JUDGE_TRIES`] times.
+fn judge_again(v: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(v) else {
+        return false;
+    };
+    if v == json!({"unscored": "no transcript"}) {
+        return true;
+    }
+    match failed_tries(&v) {
+        Some(n) if n < JUDGE_TRIES => {
+            let at = v["tried_at"].as_i64().unwrap_or(0);
+            now_micros().saturating_sub(at) >= judge_retry(n).as_micros() as i64
+        }
+        _ => false,
+    }
 }
 
 /// Ends the scope's sessions idle for longer than `idle`, signing each transcript with `signed(asker)`, then
@@ -5326,7 +5378,7 @@ pub async fn sweep(
             continue;
         }
         // A judged session of a person's, where advice learns, is graded request by request once.
-        let again = s.verdicts.as_deref().is_some_and(unjudged_before);
+        let again = s.verdicts.as_deref().is_some_and(judge_again);
         if let Some(v) = s.verdicts.as_ref().filter(|_| !again) {
             let ungraded = || {
                 serde_json::from_str::<Value>(v)
@@ -5365,7 +5417,20 @@ pub async fn sweep(
             let who = Principal::from_parts(l.asker.clone(), vec![]);
             let (id, signed) = (l.answer_id.clone(), signed(&l.asker));
             match judge(store, scope, &who, cx, l, &sessions, &signed).await {
-                Ok(_) => done.judged += 1,
+                Ok(f) => match f.session.as_ref().and_then(|s| {
+                    let v = serde_json::from_str::<Value>(s.verdicts.as_deref()?).ok()?;
+                    failed_tries(&v).map(|n| (n, v["unscored"].as_str().unwrap_or("").to_string()))
+                }) {
+                    Some((n, why)) => eprintln!(
+                        "sessions {scope}: judging {id} failed ({n} of {JUDGE_TRIES} tries{}): {why}",
+                        if n < JUDGE_TRIES {
+                            ", asked again later"
+                        } else {
+                            ", left unscored"
+                        }
+                    ),
+                    None => done.judged += 1,
+                },
                 Err(e) => eprintln!("sessions {scope}: judging {id}: {e:#}"),
             }
         }
@@ -5539,6 +5604,11 @@ pub async fn outcomes(store: &Store, scope: &Scope) -> Result<Outcomes> {
         let Some(s) = l.session.as_ref() else {
             continue;
         };
+        // A session ended with nothing asked in it (by its agent, the idle sweep or an admin's clear) isn't shown:
+        // it counts nowhere, not even as started.
+        if s.ended() == Some(Ended::Empty) {
+            continue;
+        }
         o.started += 1;
         *o.by_harness
             .entry(s.harness.clone().unwrap_or_default())
@@ -5546,10 +5616,14 @@ pub async fn outcomes(store: &Store, scope: &Scope) -> Result<Outcomes> {
         if s.arm == HOLDOUT {
             o.holdout += 1;
         }
-        match (s.ended_at, s.ended_by.as_deref()) {
+        match (s.ended_at, s.ended()) {
             (None, _) => o.open += 1,
-            (Some(_), Some("idle")) => o.ended_idle += 1,
-            (Some(_), _) => o.ended_by_agent += 1,
+            (Some(_), Some(Ended::Idle)) => o.ended_idle += 1,
+            // Neither its agent's end nor the server's to count: a run that kept no transcript isn't one of the
+            // day's sessions ([`discarded`]). Counted as started only. (An empty one never gets here.)
+            (Some(_), Some(Ended::Discarded | Ended::Empty)) => {}
+            // An end its row doesn't name (from before ends were recorded) was its agent's, as it always counted.
+            (Some(_), Some(Ended::Agent) | None) => o.ended_by_agent += 1,
         }
         let v = s
             .verdicts
