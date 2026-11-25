@@ -527,7 +527,12 @@ pub async fn start(
     }
     crate::phases::mark("daily cap");
     let since = now_micros() - 86_400_000_000;
-    let all = crate::qa_log::list(store, scope, None).await?;
+    // Only the named id's entry and this person's sessions are read ([`crate::qa_log::list_where`]).
+    let all = crate::qa_log::list_where(store, scope, None, |l| {
+        named == Some(l.answer_id.as_str())
+            || (l.kind.as_deref() == Some(KIND) && l.asker == who.user())
+    })
+    .await?;
     // A named id is new: one the log has (anyone's, of any kind) is never taken over.
     if let Some(n) = named
         && all.iter().any(|l| l.answer_id == n)
@@ -700,7 +705,13 @@ pub async fn open_named(
     harness: Option<&str>,
     backfill: bool,
 ) -> Result<String> {
-    let sessions = list(store, scope).await?;
+    let own = {
+        use sha2::Digest as _;
+        let h = sha2::Sha256::digest(crate::people::directory::user_id(who.user()).as_bytes());
+        let hash: String = h[..6].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{id}.{hash}")
+    };
+    let sessions = list_where(store, scope, |l| l.answer_id == id || l.answer_id == own).await?;
     if sessions.iter().any(|l| l.answer_id == id) {
         return Ok(id.to_string());
     }
@@ -711,12 +722,6 @@ pub async fn open_named(
     if !named {
         return Err(refuse(format!("no session {id} that you started")));
     }
-    let own = {
-        use sha2::Digest as _;
-        let h = sha2::Sha256::digest(crate::people::directory::user_id(who.user()).as_bytes());
-        let hash: String = h[..6].iter().map(|b| format!("{b:02x}")).collect();
-        format!("{id}.{hash}")
-    };
     if sessions.iter().any(|l| l.answer_id == own) {
         return Ok(own);
     }
@@ -1286,14 +1291,24 @@ fn ended_final(l: &Logged) -> bool {
 /// The scope's sessions as they stand: the log's, with the rows held for the next flush over them (an end its
 /// agent made is final, as in the log).
 pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
+    list_where(store, scope, |_| true).await
+}
+
+/// [`list`], only the sessions `keep` keeps, which reads fields every row of a session shares (its id, asker,
+/// kind): only those are copied ([`crate::qa_log::list_where`]).
+pub async fn list_where(
+    store: &Store,
+    scope: &Scope,
+    keep: impl Fn(&Logged) -> bool,
+) -> Result<Vec<Logged>> {
     let settling = SETTLING.read().await;
-    let mut all = crate::qa_log::list(store, scope, None).await?;
+    let mut all = crate::qa_log::list_where(store, scope, None, &keep).await?;
     let (server, ns) = (store.server_id(), scope.namespace());
     let held: Vec<Logged> = BUFFER
         .lock()
         .unwrap()
         .iter()
-        .filter(|((s, n, _), _)| *s == server && *n == ns)
+        .filter(|((s, n, _), h)| *s == server && *n == ns && keep(&h.l))
         .map(|(_, h)| h.l.clone())
         .collect();
     drop(settling);
@@ -1330,10 +1345,12 @@ pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
 
 /// Session `id`, as it stands, if `who` started it.
 pub async fn find(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Result<Logged> {
-    list(store, scope)
+    let mine =
+        |l: &Logged| l.answer_id == id && l.asker == who.user() && l.kind.as_deref() == Some(KIND);
+    list_where(store, scope, mine)
         .await?
         .into_iter()
-        .find(|l| l.answer_id == id && l.asker == who.user() && l.kind.as_deref() == Some(KIND))
+        .find(mine)
         .ok_or_else(|| refuse(format!("no session {id} that you started")))
 }
 

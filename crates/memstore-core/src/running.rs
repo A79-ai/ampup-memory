@@ -8,7 +8,28 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
-static NOW: LazyLock<Mutex<HashMap<u64, (String, Instant)>>> = LazyLock::new(Default::default);
+/// A running thing: what it is, the last phase it reached ([`at`]), and since when.
+type Entry = (String, &'static str, Instant);
+static NOW: LazyLock<Mutex<HashMap<u64, Entry>>> = LazyLock::new(Default::default);
+
+tokio::task_local! {
+    /// The running thing a task's [`crate::phases::mark`]s belong to ([`within`]).
+    static CURRENT: u64;
+}
+
+/// Runs `f` as `r`'s: the phases it marks show beside `r` in the list.
+pub async fn within<F: std::future::Future>(r: &Running, f: F) -> F::Output {
+    CURRENT.scope(r.0, f).await
+}
+
+/// Notes that the running thing this task works for (if any) reached `phase`.
+pub fn at(phase: &'static str) {
+    let _ = CURRENT.try_with(|id| {
+        if let Some(e) = NOW.lock().unwrap().get_mut(id) {
+            e.1 = phase;
+        }
+    });
+}
 
 /// Held while `what` runs; it leaves the list when dropped.
 pub struct Running(u64);
@@ -18,7 +39,7 @@ pub fn running(what: impl Into<String>) -> Running {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     NOW.lock()
         .unwrap()
-        .insert(id, (label(what.into()), Instant::now()));
+        .insert(id, (label(what.into()), "", Instant::now()));
     Running(id)
 }
 
@@ -39,7 +60,7 @@ impl Running {
     /// Says it has moved on to `what`, timed from now.
     pub fn step(&self, what: impl Into<String>) {
         if let Some(e) = NOW.lock().unwrap().get_mut(&self.0) {
-            *e = (label(what.into()), Instant::now());
+            *e = (label(what.into()), "", Instant::now());
         }
     }
 }
@@ -56,7 +77,10 @@ fn now(most: usize) -> String {
         .lock()
         .unwrap()
         .values()
-        .map(|(w, at)| (w.clone(), at.elapsed()))
+        .map(|(w, phase, at)| match *phase {
+            "" => (w.clone(), at.elapsed()),
+            p => (format!("{w} at {p}"), at.elapsed()),
+        })
         .collect();
     all.sort_by_key(|e| std::cmp::Reverse(e.1));
     let n = all.len();

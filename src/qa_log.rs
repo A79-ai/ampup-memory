@@ -964,13 +964,25 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
 /// (committed, not retracted, not erased or forgotten) is applied to them on every call, from main's visibility
 /// as it is now. Never cached by time.
 pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Vec<Logged>> {
+    list_where(store, scope, goal, |_| true).await
+}
+
+/// [`list`], only the entries `keep` keeps: each answer's newest row is chosen as `list` chooses it, then kept or
+/// not, and only those kept are copied. A caller after one session or one person's reads only theirs: a listing
+/// copies every entry of the log, which in a large org is a GB, and a session's end read it three times.
+pub async fn list_where(
+    store: &Store,
+    scope: &Scope,
+    goal: Option<&str>,
+    keep: impl Fn(&Logged) -> bool,
+) -> Result<Vec<Logged>> {
     // Main's last state may serve while the next is built: what was recorded since comes with it, so an entry
     // logged a moment ago is listed, and nothing taken away is.
     let view = store.lagging_view(scope, MAIN).await?;
     crate::phases::mark("qa_log view");
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
     let decoded = decoded(scope, rows);
-    let out = newest(&view, &decoded, goal);
+    let out = newest(&view, &decoded, goal, keep);
     crate::phases::mark("qa_log newest");
     Ok(out)
 }
@@ -1144,7 +1156,12 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
 }
 
 /// The answers `vis` lets be read, each as its newest row; only `goal`'s with one; newest first.
-fn newest(view: &View, chunks: &[Arc<Vec<Row>>], goal: Option<&str>) -> Vec<Logged> {
+fn newest(
+    view: &View,
+    chunks: &[Arc<Vec<Row>>],
+    goal: Option<&str>,
+    keep: impl Fn(&Logged) -> bool,
+) -> Vec<Logged> {
     let rows: Vec<&Row> = chunks.iter().flat_map(|c| c.iter()).collect();
     // Each answer's newest row, except that a session its agent ended is final: no row without that end (a
     // conversation kept, or the sweep's idle end, from a read taken before the end landed) supersedes it.
@@ -1184,7 +1201,7 @@ fn newest(view: &View, chunks: &[Arc<Vec<Row>>], goal: Option<&str>) -> Vec<Logg
     let mut out: Vec<Logged> = newest
         .into_values()
         .map(|(_, i)| &rows[i].logged)
-        .filter(|l| goal.is_none_or(|g| l.goal.as_deref() == Some(g)))
+        .filter(|l| goal.is_none_or(|g| l.goal.as_deref() == Some(g)) && keep(l))
         .map(|l| {
             let mut l = l.clone();
             if let (Some(s), Some(p)) = (l.session.as_mut(), prs_of.remove(l.answer_id.as_str())) {

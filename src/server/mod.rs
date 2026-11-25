@@ -2276,70 +2276,78 @@ async fn listen(
                             None => Err(req),
                         };
                         // Boxed: the request's future is large, and held in the timer's it would be on the stack.
-                        let (r, phases) = crate::phases::timed(Box::pin(async {
-                            match req {
-                                Ok(r) => Ok(r),
-                                // An approval link from a join-request mail (`join`): the page that asks,
-                                // and the POST that approves. The sealed token is the credential (an admin's
-                                // mail client has no bearer token). Dispatched here, not in `handle`, whose
-                                // frame is at the size a debug build's test thread can take.
-                                Err(req)
-                                    if !internal
-                                        && req.uri().path() == join::APPROVE_PATH
-                                        && (!state.loopback_only
-                                            || addressed_to_this_machine(req.headers())) =>
-                                {
-                                    let query = req.uri().query().unwrap_or_default().to_string();
-                                    Ok(join::route(state.clone(), req, query).await)
-                                }
-                                // The weekly digest's unsubscribe link (`unsubscribe`): its sealed token is the
-                                // credential, as an approval link's is.
-                                Err(req)
-                                    if !internal
-                                        && req.uri().path() == crate::digest::UNSUBSCRIBE_PATH
-                                        && (!state.loopback_only
-                                            || addressed_to_this_machine(req.headers())) =>
-                                {
-                                    let query = req.uri().query().unwrap_or_default().to_string();
-                                    Ok(unsubscribe::route(state.clone(), req, query).await)
-                                }
-                                // The Studio (`studio`), on `serve --local` only: the files of a web page, which
-                                // call the routes `handle` answers.
-                                Err(req)
-                                    if !internal
-                                        && state.loopback_only
-                                        && studio::is_studio(req.uri().path())
-                                        && addressed_to_this_machine(req.headers()) =>
-                                {
-                                    Ok(studio::route(req.method(), req.uri().path()))
-                                }
-                                Err(req) => {
-                                    // Its reads of a scope wait for one state of it at most
-                                    // (`one_state_per_request`).
-                                    let (r, limit) = crate::limits::watching(crate::loads::by(
-                                        "request",
-                                        crate::one_state_per_request(handle(
-                                            state.clone(),
-                                            req,
-                                            internal,
-                                        )),
-                                    ))
-                                    .await;
-                                    // A write or a model call an org's limits refused, which the handler
-                                    // answered as a failure: answered as the refusal it is.
-                                    match (r, limit) {
-                                        (Ok(r), Some(l)) if r.status().is_server_error() => {
-                                            Ok(Response::builder()
-                                                .status(limit_status(&l))
-                                                .header("content-type", "application/json")
-                                                .body(Full::new(Bytes::from(l.body().to_string())))
-                                                .unwrap())
+                        let (r, phases) = crate::phases::timed(Box::pin(crate::running::within(
+                            &_running,
+                            Box::pin(async {
+                                match req {
+                                    Ok(r) => Ok(r),
+                                    // An approval link from a join-request mail (`join`): the page that asks,
+                                    // and the POST that approves. The sealed token is the credential (an admin's
+                                    // mail client has no bearer token). Dispatched here, not in `handle`, whose
+                                    // frame is at the size a debug build's test thread can take.
+                                    Err(req)
+                                        if !internal
+                                            && req.uri().path() == join::APPROVE_PATH
+                                            && (!state.loopback_only
+                                                || addressed_to_this_machine(req.headers())) =>
+                                    {
+                                        let query =
+                                            req.uri().query().unwrap_or_default().to_string();
+                                        Ok(join::route(state.clone(), req, query).await)
+                                    }
+                                    // The weekly digest's unsubscribe link (`unsubscribe`): its sealed token is the
+                                    // credential, as an approval link's is.
+                                    Err(req)
+                                        if !internal
+                                            && req.uri().path()
+                                                == crate::digest::UNSUBSCRIBE_PATH
+                                            && (!state.loopback_only
+                                                || addressed_to_this_machine(req.headers())) =>
+                                    {
+                                        let query =
+                                            req.uri().query().unwrap_or_default().to_string();
+                                        Ok(unsubscribe::route(state.clone(), req, query).await)
+                                    }
+                                    // The Studio (`studio`), on `serve --local` only: the files of a web page, which
+                                    // call the routes `handle` answers.
+                                    Err(req)
+                                        if !internal
+                                            && state.loopback_only
+                                            && studio::is_studio(req.uri().path())
+                                            && addressed_to_this_machine(req.headers()) =>
+                                    {
+                                        Ok(studio::route(req.method(), req.uri().path()))
+                                    }
+                                    Err(req) => {
+                                        // Its reads of a scope wait for one state of it at most
+                                        // (`one_state_per_request`).
+                                        let (r, limit) = crate::limits::watching(crate::loads::by(
+                                            "request",
+                                            crate::one_state_per_request(handle(
+                                                state.clone(),
+                                                req,
+                                                internal,
+                                            )),
+                                        ))
+                                        .await;
+                                        // A write or a model call an org's limits refused, which the handler
+                                        // answered as a failure: answered as the refusal it is.
+                                        match (r, limit) {
+                                            (Ok(r), Some(l)) if r.status().is_server_error() => {
+                                                Ok(Response::builder()
+                                                    .status(limit_status(&l))
+                                                    .header("content-type", "application/json")
+                                                    .body(Full::new(Bytes::from(
+                                                        l.body().to_string(),
+                                                    )))
+                                                    .unwrap())
+                                            }
+                                            (r, _) => r,
                                         }
-                                        (r, _) => r,
                                     }
                                 }
-                            }
-                        }))
+                            }),
+                        )))
                         .await;
                         let took = started.elapsed();
                         state
