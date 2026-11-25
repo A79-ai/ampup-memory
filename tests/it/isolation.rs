@@ -4308,6 +4308,20 @@ async fn an_approved_value_reaches_only_its_readers() {
         .await
         .unwrap();
     let p = call(&alice, json!({"op":"propose_branch","branch":"draft"})).await;
+    // Who may see a proposal is read from main's state and the rows its branch wrote, not from a build of the branch:
+    // Carol, who may read the note, is shown it; Dave, who may not, never is, and the branch's state says the same
+    // (checked beside it in debug builds).
+    for (token, shown) in [(&carol, true), (&dave, false)] {
+        let listed = call(token, json!({"op":"list_proposals"})).await;
+        let ids: Vec<&Value> = listed["proposals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| &p["id"])
+            .collect();
+        assert_eq!(ids.contains(&&p["proposal"]["id"]), shown, "{listed}");
+    }
+    assert_eq!(memstore::metrics::PROPOSAL_READ_DIVERGENCE.get(), 0);
     let r = call(&carol, json!({"op":"review_proposal","proposal":p["proposal"]["id"],"digest":p["proposal"]["digest"],"decision":"approve","expires_days":30})).await;
     assert_eq!(r["status"], "published", "{r}");
     // No one owns it now, so a later call goes straight to main (an owned thing's would wait for its owner), and

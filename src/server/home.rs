@@ -22,9 +22,10 @@
 //! - `branches`: the memory's branches with their skills (`branches`), a branch whose state isn't built with none
 //!   known; `schema`: how many types it declares.
 //!
-//! Home builds no branch's visibility state: each is a build of the whole memory, seconds on a large one. The
-//! proposals are listed once every proposal's branch has its state, built meanwhile in the background one at a
-//! time, and wait no longer than the other parts asked for.
+//! Home builds no branch's visibility state: each is a build of the whole memory, seconds on a large one. Which
+//! proposals a reader may see is read from main's state ([`crate::Store::proposal_branches_built`]), so they are
+//! listed at once. The few main's state can't tell wait for their branch's state, built meanwhile in the background
+//! one at a time, and no longer than the other parts asked for.
 //!
 //! The parts that read every fact or record are kept per reader by memory state ([`crate::kept_answers`]): the root
 //! counts, the review lists and the lessons are kept by their own ops; the week's facts, the advice served and the
@@ -94,7 +95,7 @@ const FIRST: Duration = Duration::from_secs(1);
 /// usual 30 s for a request.
 const AGAIN: Duration = Duration::from_secs(15);
 /// How often a wait for the root's counts looks again (they are counted in the background, by [`crate::browse`]),
-/// and a wait for the proposals' branches to be built.
+/// and a wait for the branches of the proposals main's state can't tell to be built.
 const COUNTS_EVERY: Duration = Duration::from_millis(250);
 /// How long the proposals are waited for once every other part asked for has answered.
 const BESIDE: Duration = Duration::from_millis(300);
@@ -112,9 +113,9 @@ const RENEW: Duration = Duration::from_secs(120);
 /// [`run_every`] and fewer than ten of them watched, each is worked out again within
 /// [`crate::kept_answers::STALE`], and an ask with none kept young enough works out its own parts.
 const PER_RUN: usize = 1;
-/// How long an answer worked out ahead waits for its parts (the proposals, for their branches' states): one not
-/// [`settled`] by then is worked out again at the next run, so a memory whose branches are still being built doesn't
-/// hold the server's turn ([`AT_ONCE`]).
+/// How long an answer worked out ahead waits for its parts (the proposals main's state can't tell, for their
+/// branches' states): one not [`settled`] by then is worked out again at the next run, so a memory whose branches
+/// are still being built doesn't hold the server's turn ([`AT_ONCE`]).
 const AHEAD_WAIT: Duration = Duration::from_secs(5);
 /// How many memories' answers are worked out at once, across the server.
 const AT_ONCE: usize = 1;
@@ -419,8 +420,8 @@ async fn answer(
         }
         Some(v)
     };
-    // Listed once every proposal's branch has its state built (a list reads each one's), built meanwhile in the
-    // background one after another: never on this request, side by side.
+    // Listed once no proposal needs its branch's state built: read from main's, or built already (those main's state
+    // can't tell are built meanwhile in the background, one after another: never on this request, side by side).
     let proposals = async {
         let p = loop {
             let p = admin(json!({"op": "list_proposals", "built": true})).await?;
@@ -456,8 +457,9 @@ async fn answer(
         d["result"]["decisions"] = json!([]);
         Some(d["result"].take())
     };
-    // The proposals wait for their branches' states to be built, which may take long after a restart: they hold no
-    // other part back, and are named pending once the rest has answered, unless they are all that was asked for.
+    // The proposals main's state can't tell wait for their branches' states to be built, which may take long after a
+    // restart: they hold no other part back, and are named pending once the rest has answered, unless they are all
+    // that was asked for.
     let (rest_done, mut rest_heard) = tokio::sync::watch::channel(false);
     let alone = wanted == ["proposals"] || beside.is_none();
     let rest = async {
