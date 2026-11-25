@@ -1288,6 +1288,21 @@ fn ended_final(l: &Logged) -> bool {
     })
 }
 
+/// This server's session rows of `scope` held for the next flush ([`BUFFER`]), as a mark that moves whenever one is
+/// held anew or leaves for the log: how many, and the newest one's version. What [`list`] reads over the log, without
+/// reading the log.
+pub fn held_mark(store: &Store, scope: &Scope) -> (usize, u64) {
+    let (server, ns) = (store.server_id(), scope.namespace());
+    let buffer = BUFFER.lock().unwrap();
+    let mut mark = (0, 0);
+    for ((s, n, _), h) in buffer.iter() {
+        if *s == server && *n == ns {
+            mark = (mark.0 + 1, mark.1.max(h.version));
+        }
+    }
+    mark
+}
+
 /// The scope's sessions as they stand: the log's, with the rows held for the next flush over them (an end its
 /// agent made is final, as in the log).
 pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
