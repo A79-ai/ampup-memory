@@ -1795,6 +1795,103 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             "{who} lost Bob's passage: {body}"
         );
     }
+    // A sentence goes before any fact is drawn from it: Carol finds it with `matching`, Bob may not forget it from
+    // her note, she forgets it by the note's id and the sentence, and what extraction draws from the note afterwards
+    // serves no one the sentence: not a fact quoting it, not the note's own fact, not a passage of the note. The
+    // note's other sentence stays.
+    let gone = "The xqvault xqpager holder is Dana Kim (pager @dkim).";
+    let vault = remember(
+        s,
+        "?org=acme",
+        &carol,
+        &format!("xqvault runs on cluster xqgreen3. {gone}"),
+    )
+    .await;
+    // The same words in another record of hers (a recap of the conversation).
+    let recap = remember(s, "?org=acme", &carol, &format!("Recap: {gone}")).await;
+    let body = tool("forget_memory", json!({"matching": "xqvault xqpager"})).await;
+    assert!(
+        body.contains(&vault) && body.contains("Dana Kim (pager @dkim)."),
+        "the matching answer doesn't list the sentence: {body}"
+    );
+    let body = as_bob(
+        "forget_memory",
+        json!({"episode_id": vault, "sentence": gone}),
+    )
+    .await;
+    assert!(
+        body.contains("no episode") && !body.contains("forgot"),
+        "Bob forgot a sentence of Carol's note: {body}"
+    );
+    let body = tool(
+        "forget_memory",
+        json!({"episode_id": vault, "sentence": "xqvault"}),
+    )
+    .await;
+    assert!(
+        !body.contains("forgot"),
+        "a single word was forgotten as a sentence: {body}"
+    );
+    let body = tool(
+        "forget_memory",
+        json!({"episode_id": vault, "sentence": gone}),
+    )
+    .await;
+    assert!(body.contains("forgot") && body.contains(&vault), "{body}");
+    let drawn = [
+        quoted("xqdana", &vault, gone),
+        quoted("xqgreen3", &vault, "xqvault runs on cluster xqgreen3"),
+    ];
+    store.commit(&acme, "extractor", &[], &drawn).await.unwrap();
+    index(&store, std::slice::from_ref(&acme)).await;
+    let vault_passages =
+        json!({"data": [[0, {"find": "passages", "text": "xqvault xqpager dana", "limit": 100}]]});
+    let t = Instant::now();
+    loop {
+        let found = values_served(s, "?org=acme", &carol, "xqvault xqpager dana cluster").await;
+        if found.iter().any(|f| f == "xqgreen3") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "what the note holds besides is not found: {found:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    for who in [&carol, &bob, &alice] {
+        let found = values_served(s, "?org=acme", who, "xqvault xqpager dana cluster").await;
+        assert!(
+            !found
+                .iter()
+                .any(|f| f == "xqdana" || f.contains("Dana Kim")),
+            "{who} is served the sentence Carol forgot before it was drawn on: {found:?}"
+        );
+        assert!(
+            found.iter().any(|f| f == "xqgreen3"),
+            "{who} lost xqgreen3: {found:?}"
+        );
+        let (status, body) = post(&format!("{s}/query?org=acme"), who, &vault_passages).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            !body.contains(&vault[..16]),
+            "{who} is served a passage holding the sentence Carol forgot: {body}"
+        );
+        assert!(
+            !body.contains(&recap[..16]),
+            "{who} is served Carol's recap holding the sentence she forgot: {body}"
+        );
+    }
+    // Forgetting the whole note it was forgotten from leaves the sentence forgotten in her other records.
+    let body = tool("forget_memory", json!({"episode_id": vault})).await;
+    assert!(body.contains(&format!("forgot episode {vault}")), "{body}");
+    for who in [&carol, &bob] {
+        let (status, body) = post(&format!("{s}/query?org=acme"), who, &vault_passages).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            !body.contains(&recap[..16]),
+            "{who} is served Carol's recap once the note it was forgotten from went: {body}"
+        );
+    }
     let forgot = dir.path().join("export-forgot");
     let (ok, out, err) = memstore(
         &home,
@@ -1969,14 +2066,15 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         );
     }
     let done: Value = serde_json::from_str(&body).unwrap();
-    // Her six notes with the records of what she was served before the last two, both parts of her advice trace,
+    // Her eight notes with the records of what she was served before the last four, both parts of her advice trace,
     // her session transcript's three versions of two parts (the two she forgot too) and her session's conversation
     // so far.
-    assert_eq!(done["forgotten"]["acme"]["episodes"], 14, "{body}");
-    // Her facts: seven extracted (the one she forgot and one Bob's words support too among them), and her six
-    // notes' own (each note is a fact citing it alone). The sentence she forgot goes with them.
-    assert_eq!(done["forgotten"]["acme"]["facts"], 13, "{body}");
-    assert_eq!(done["forgotten"]["acme"]["quotes"], 1, "{body}");
+    assert_eq!(done["forgotten"]["acme"]["episodes"], 18, "{body}");
+    // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), and her eight
+    // notes' own (each note is a fact citing it alone). The sentences she forgot go with them: the fact's, and the
+    // one she forgot before any fact was drawn from it.
+    assert_eq!(done["forgotten"]["acme"]["facts"], 17, "{body}");
+    assert_eq!(done["forgotten"]["acme"]["quotes"], 2, "{body}");
     // Her ownership, her decision and the proposal built on her note are in no file; the entity is unowned, the
     // inbox doesn't list the proposal, and a change to the entity publishes without review.
     for t in [

@@ -12769,6 +12769,37 @@ pub const MERGE_SOURCE: &str = "merge:";
 /// The ledger actor of a forget ([`Store::forget_fact`]): `forget:` and who forgot.
 pub const FORGET_ACTOR: &str = "forget:";
 
+/// What a sentence its sayer forgot before any fact was drawn from it is recorded under, in place of a fact's id
+/// ([`sentence_key`]): `sentence:<hash>:<sayer>`. It names no fact, so it hides none by id; its quote hides what
+/// holds the sentence, as a forgotten fact's does. It is the sayer's, not one episode's: it outlives the episode it
+/// was forgotten from (their other records of the same words stay hidden) and goes when the sayer is forgotten
+/// (`offboard`).
+pub const FORGOTTEN_SENTENCE: &str = "sentence:";
+
+/// The key `user`'s forgetting of `sentence` is recorded under ([`FORGOTTEN_SENTENCE`]).
+pub fn sentence_key(user: &str, sentence: &str) -> String {
+    use sha2::Digest as _;
+    let h = sha2::Sha256::digest(forgettable(sentence).as_bytes());
+    let hash: String = h[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{FORGOTTEN_SENTENCE}{hash}:{}",
+        auth::acl::norm_id(user.trim())
+    )
+}
+
+/// Who forgot the sentence a [`sentence_key`] records, as the ACL names them, if `key` is one.
+pub fn sentence_sayer(key: &str) -> Option<&str> {
+    key.strip_prefix(FORGOTTEN_SENTENCE)?
+        .split_once(':')
+        .map(|(_, u)| u)
+}
+
+/// Whether `sentence` is long enough to forget on its own and is in `text`, as forgotten sentences are matched.
+pub fn holds_sentence(text: &str, sentence: &str) -> bool {
+    let s = forgettable(sentence);
+    s.len() >= MIN_FORGOTTEN && forgettable(text).contains(&s)
+}
+
 /// Shortest forgotten sentence matched against other text, in characters (as [`forgettable`] gives it): a shorter
 /// one would hide text that merely shares a phrase.
 const MIN_FORGOTTEN: usize = 12;

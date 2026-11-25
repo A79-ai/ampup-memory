@@ -13737,12 +13737,14 @@ async fn mcp(
                         Given `matching` (words of it) instead, it forgets nothing: it lists your notes that hold \
                         them, with their ids, and the facts drawn from them that hold the words. When only part of a \
                         note should go, forget that fact by its `fact_id`: search serves no one it, or the sentence it \
-                        came from in what you wrote, and the rest of the note stays. Forget a whole note only \
-                        when the user wants all of it gone, confirmed first.",
+                        came from in what you wrote, and the rest of the note stays. With no such fact yet, forget \
+                        the sentence itself: its `episode_id` and the `sentence`, as the `matching` answer lists it. \
+                        Forget a whole note only when the user wants all of it gone, confirmed first.",
                     "inputSchema": {"type": "object", "properties": {
                         "episode_id": {"type": "string"},
                         "fact_id": {"type": "string", "description": "One fact of yours to forget, from a `matching` answer or search_memory"},
                         "matching": {"type": "string", "description": "Words of the note, when you don't have its id"},
+                        "sentence": {"type": "string", "description": "With episode_id: the one sentence of that note to forget, as it is written there (from a `matching` answer)"},
                     }},
                 }));
                 tools.as_array_mut().unwrap().push(json!({
@@ -14207,7 +14209,13 @@ async fn mcp(
                     let fact = args["fact_id"].as_str().filter(|f| eid.is_empty() && !f.trim().is_empty());
                     let matching =
                         args["matching"].as_str().filter(|m| eid.is_empty() && !m.trim().is_empty());
+                    // One sentence of a note of theirs, from it and from what quotes it, before any fact holds it.
+                    let sentence = args["sentence"].as_str().filter(|t| !eid.is_empty() && !t.trim().is_empty());
                     match (fact, matching) {
+                        _ if sentence.is_some() => {
+                            Box::pin(forget_sentence(&store, scope, who, eid.trim(), sentence.unwrap_or_default()))
+                                .await
+                        }
                         (Some(f), _) => Box::pin(forget_fact(&store, scope, who, f.trim())).await,
                         // Words, not an id: the caller's own notes that hold them, forgetting nothing yet.
                         (None, Some(m)) => Box::pin(forget_matching(session, &store, scope, who, m)).await,
@@ -18304,6 +18312,34 @@ async fn forget_matching(
                 .collect::<Vec<_>>()
                 .join("\n")
         ));
+        // Each note's sentences that hold one of the words: one of them can go on its own, before any fact is
+        // drawn from it.
+        let bodies = store
+            .episode_bodies(scope, found.iter().map(|(id, _)| id.clone()).collect())
+            .await?;
+        let mut lines = vec![];
+        for (id, _) in &found {
+            let Some(text) = bodies
+                .get(id)
+                .map(|b| String::from_utf8_lossy(b).to_string())
+            else {
+                continue;
+            };
+            for s in sentences(&text) {
+                let held = crate::search::terms(s);
+                if words.iter().any(|w| held.contains(w)) && crate::holds_sentence(&text, s) {
+                    lines.push(format!("- episode_id {id}, sentence {s:?}"));
+                }
+            }
+        }
+        if !lines.is_empty() {
+            out.push_str(&format!(
+                "Their sentences holding those words:\n{}\nWhen only that sentence should go, forget it with \
+                 forget_memory, its episode_id and the sentence as listed: no one reads it any more, nor a fact \
+                 drawn from it, and the rest of the note stays. ",
+                lines.into_iter().take(20).collect::<Vec<_>>().join("\n")
+            ));
+        }
     }
     if !parts.is_empty() {
         out.push_str(&format!(
@@ -18317,6 +18353,73 @@ async fn forget_matching(
         "Forget a whole note by its episode_id only when the user wants all of it gone; confirm with them first.",
     );
     Ok(out)
+}
+
+/// `text`'s sentences, as a note is written: split after `.`, `!` or `?` followed by a space, and at line breaks.
+fn sentences(text: &str) -> Vec<&str> {
+    let mut out = vec![];
+    for line in text.lines() {
+        let mut start = 0;
+        let b = line.as_bytes();
+        for i in 0..b.len() {
+            if matches!(b[i], b'.' | b'!' | b'?') && b.get(i + 1).is_none_or(|c| *c == b' ') {
+                out.push(line[start..=i].trim());
+                start = i + 1;
+            }
+        }
+        out.push(line[start..].trim());
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// `forget_memory` with an `episode_id` and a `sentence`: forget one sentence of what the caller wrote (a note, a
+/// session's record), before or after facts are drawn from it. Search serves no passage holding it in what they
+/// wrote, and no fact quoting it or stating it drawn only from their words, now or extracted later
+/// ([`Store::forget_fact`], under [`crate::sentence_key`]); the rest of the note stays. The same answer for an
+/// episode that isn't theirs as for one that doesn't exist.
+async fn forget_sentence(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    episode_id: &str,
+    sentence: &str,
+) -> Result<String> {
+    let missing = || {
+        ToolError(format!(
+            "no episode {episode_id} of what you wrote in {scope}"
+        ))
+    };
+    let vis = store.visibility(scope, MAIN).await?;
+    let me = crate::origin::sayer_id(&format!("{REMEMBER_SOURCE}:{}", who.user()));
+    if vis.episode_sayer(episode_id) != Some(me) || !vis.can_see_episode(episode_id, who) {
+        return Err(missing().into());
+    }
+    let bodies = store
+        .episode_bodies(scope, vec![episode_id.to_string()])
+        .await?;
+    let Some(text) = bodies
+        .get(episode_id)
+        .map(|b| String::from_utf8_lossy(b).to_string())
+    else {
+        return Err(missing().into());
+    };
+    let sentence = sentence.trim();
+    if !crate::holds_sentence(&text, sentence) {
+        return Err(ToolError(format!(
+            "episode {episode_id} doesn't hold {sentence:?} as written (a sentence of at least a few words, \
+             copied from it): forget_memory with `matching` lists its sentences"
+        ))
+        .into());
+    }
+    let key = crate::sentence_key(who.user(), sentence);
+    store
+        .forget_fact(scope, who.user(), &key, Some(sentence))
+        .await?;
+    Ok(format!(
+        "forgot {sentence:?} from episode {episode_id}: search serves no one it, or a fact stating it drawn from \
+         what you wrote, any more; the rest of the note stays"
+    ))
 }
 
 /// `forget_memory` with a `fact_id`: forget one fact drawn only from the caller's own words (a note, a session's

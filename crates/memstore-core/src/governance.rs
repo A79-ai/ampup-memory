@@ -1512,7 +1512,10 @@ impl Store {
                             // A closure from an episode one person alone reads ends the fact for them alone.
                             let private_end = table == CLOSURES
                                 && value("episode_id").is_some_and(|e| private.contains(&e));
-                            if let Some(fid) = value("fact_id")
+                            // A sentence its sayer forgot before any fact held it names no fact
+                            // (`crate::sentence_key`): no owner's but theirs.
+                            if let Some(fid) =
+                                value("fact_id").filter(|f| crate::sentence_sayer(f).is_none())
                                 && !private_end
                             {
                                 let versions = facts
