@@ -36,6 +36,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use tokio::sync::watch;
 
+/// `work`, run on a task of its own, with the asker's reads of main served as theirs are past quotes, closures and
+/// decisions ([`crate::lagging_past_endings`], Studio's Home), so the work doesn't wait for the build they skipped.
+fn past_endings<F: Future>(
+    work: F,
+) -> tokio::task::futures::TaskLocalFuture<std::cell::Cell<bool>, F> {
+    crate::lagging_past_endings(crate::lags_past_endings(), work)
+}
+
 /// How old a kept answer may be and still be answered while the memory moved on (it never is past a loss).
 pub const STALE: Duration = Duration::from_secs(600);
 
@@ -267,7 +275,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                 if lag && e.at.lost_nothing(&at) && e.made.elapsed() < STALE {
                     if !e.refreshing {
                         e.refreshing = true;
-                        let (job, ns) = (work(), ns.to_string());
+                        let (job, ns) = (past_endings(work()), ns.to_string());
                         tokio::spawn(async move {
                             match job.await {
                                 Ok(answer) => self.keep(&ns, key, at, generation, Arc::new(answer)),
@@ -321,7 +329,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                             done: rx.clone(),
                         },
                     );
-                    let (job, ns) = (work(), ns.to_string());
+                    let (job, ns) = (past_endings(work()), ns.to_string());
                     tokio::spawn(async move {
                         let got = job.await.map(Arc::new);
                         if let Ok(answer) = &got {

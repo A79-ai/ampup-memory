@@ -234,6 +234,7 @@ pub(super) async fn at_once(
     crate::phases::mark("home");
     let wanted = wanted_of(req);
     let key = ahead_key(store, scope, reader, via, superuser).await;
+    crate::phases::mark("home key");
     watch(state, scope, reader, via, superuser, &key);
     let out = tokio::time::timeout(first_left(), kept(store, scope, &key, &wanted))
         .await
@@ -279,10 +280,12 @@ async fn checked_now(
     scope: &Scope,
 ) -> Result<std::result::Result<crate::kept_answers::At, &'static str>> {
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
+    crate::phases::mark("home mark");
     let vis = match store.main_lost_nothing(scope).await? {
         Ok(vis) => vis,
         Err(why) => return Ok(Err(why)),
     };
+    crate::phases::mark("home state");
     let log = crate::kept_answers::Log::read(store, scope).await?;
     Ok(Ok(crate::kept_answers::At::with_log(mark, &vis, log)))
 }
@@ -392,15 +395,19 @@ pub(super) async fn run(
         false => first_left(),
     };
     let until = tokio::time::Instant::now() + wait;
-    let out = answer(
-        state,
-        store,
-        session,
-        reader,
-        (via, superuser),
-        &wanted,
-        until,
-        Some(BESIDE),
+    // Its parts' own reads of main too, and the work they start ([`crate::kept_answers`]).
+    let out = crate::lagging_past_endings(
+        true,
+        answer(
+            state,
+            store,
+            session,
+            reader,
+            (via, superuser),
+            &wanted,
+            until,
+            Some(BESIDE),
+        ),
     )
     .await?;
     // On main: a whole answer is the reader's kept answer, for their next ask; one with parts still pending has
@@ -756,7 +763,9 @@ async fn state_now(
     scope: &Scope,
 ) -> Result<(crate::kept_answers::At, crate::kept_answers::At, Session)> {
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
-    let session = store.pin_lagging(scope, crate::MAIN).await?;
+    // Past a quote, closure or decision written since (they take nothing away a reader may read): on a busy memory
+    // one lands every minute or so, and a build for it kept the ask waiting seconds.
+    let session = crate::lagging_past_endings(true, store.pin_lagging(scope, crate::MAIN)).await?;
     let log = crate::kept_answers::Log::read(store, scope).await?;
     Ok((
         crate::kept_answers::At::with_log(mark.clone(), session.vis(), log),
@@ -978,7 +987,7 @@ async fn work_on(
                 every_session: w.every_session,
             };
             let until = tokio::time::Instant::now() + wait;
-            answer(
+            let parts = answer(
                 &w.state,
                 &store,
                 &session,
@@ -987,8 +996,8 @@ async fn work_on(
                 &PARTS,
                 until,
                 None,
-            )
-            .await
+            );
+            crate::lagging_past_endings(true, parts).await
         })
         .await?;
     Ok(Worked {

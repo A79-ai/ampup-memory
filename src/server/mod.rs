@@ -133,6 +133,9 @@ struct State {
     directory_only: bool,
     /// Scopes callers have selected, kept indexed alongside `scope`.
     served: std::sync::Mutex<std::collections::BTreeSet<Scope>>,
+    /// One check of a scope's tables at a time ([`State::serve`]): the requests that select a scope this server
+    /// doesn't serve yet wait for the one check, not a dozen catalog loads each.
+    serving: std::sync::Mutex<HashMap<Scope, Arc<tokio::sync::Mutex<()>>>>,
     /// When each scope was last selected by a request (or loaded by the start's warm-up), so [`keep_warm`] keeps
     /// loaded only the scopes someone reads: a new server's first caller finds them as warm as the last one found
     /// the old server's, and a scope nobody has read for [`keep_warm_idle`] is left to its next reader.
@@ -214,6 +217,31 @@ impl State {
             .lock()
             .unwrap()
             .insert(scope.clone(), Instant::now());
+    }
+
+    /// Serve `scope` from now on: its tables checked (made where missing, [`Store::ensure_scope`]) once, by the
+    /// first request that selects it or by the start's warm-up. The requests arriving meanwhile (Studio's Home asks
+    /// for its parts all at once) wait for that one check rather than each making its own, and a check that fails
+    /// is made again by the next.
+    async fn serve(&self, store: &Store, scope: &Scope) -> Result<()> {
+        if self.served.lock().unwrap().contains(scope) {
+            return Ok(());
+        }
+        let gate = self
+            .serving
+            .lock()
+            .unwrap()
+            .entry(scope.clone())
+            .or_default()
+            .clone();
+        let _one = gate.lock().await;
+        if self.served.lock().unwrap().contains(scope) {
+            return Ok(());
+        }
+        store.ensure_scope(scope).await?;
+        self.served.lock().unwrap().insert(scope.clone());
+        self.serving.lock().unwrap().remove(scope);
+        Ok(())
     }
 
     /// The store background work writes through: fenced by the writer lease, so a commit is refused once
@@ -675,6 +703,7 @@ pub async fn serve_with(
         directory_only: options.directory_only
             || std::env::var("AMPUP_MEMORY_DIRECTORY").is_ok_and(|v| v == "required"),
         served: Default::default(),
+        serving: Default::default(),
         read_at: Default::default(),
         installations_listed_at: Default::default(),
         shown_at: Default::default(),
@@ -2367,11 +2396,12 @@ async fn listen(
                                         // (`one_state_per_request`).
                                         let (r, limit) = crate::limits::watching(crate::loads::by(
                                             "request",
-                                            crate::one_state_per_request(handle(
-                                                state.clone(),
-                                                req,
-                                                internal,
-                                            )),
+                                            crate::one_state_per_request(
+                                                crate::lagging_past_endings(
+                                                    false,
+                                                    Box::pin(handle(state.clone(), req, internal)),
+                                                ),
+                                            ),
                                         ))
                                         .await;
                                         // A write or a model call an org's limits refused, which the handler
@@ -4782,6 +4812,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             ),
         }
         warm_advice(&store, &st.scope).await;
+        warm_home(&st, &store, &st.scope, false).await;
     }
     if st.fixed() && !st.workspaces {
         return;
@@ -4813,6 +4844,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     use futures::StreamExt;
     let store = &store;
     let read_at = &st.read_at;
+    let state = &*st;
     // Only a scope that holds memory written lately: warming never makes tables, and an idle org's indexes would
     // hold memory no one reads (its first read loads them). Which those are, from the ledger every server reads
     // anyway, not a catalog call per org and team in the directory (a deploy restarting every server made those
@@ -4842,6 +4874,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
                     );
                     warm_advice(store, &scope).await;
                     warm_qa_log(store, &scope).await;
+                    warm_home(state, store, &scope, true).await;
                     // An org's episodes, as `show` counts them for a plan's page.
                     if matches!(scope, Scope::NamedOrg(_))
                         && let Some(org) = scope.org_name()
@@ -5038,6 +5071,52 @@ async fn warm_advice(store: &Store, scope: &Scope) {
         ),
         Ok(_) => {}
         Err(e) => eprintln!("warming {scope}'s advice lines failed (routing embeds them): {e:#}"),
+    }
+}
+
+/// Loads what Studio's Home reads of `scope` beyond what a search reads, so a server's first Home after it starts
+/// reads none of it from storage: every row of the facts table (the root's counts, the dream's decisions and the
+/// proposals main moved past each read it whole: its first read took 9.6 s on one deployment, with three of Home's
+/// parts waiting for it), the aggregates (read with the proposals) and the bodies of the dream's records. With
+/// `selected`, the scope's tables are also checked as the first request selecting it would check them
+/// ([`State::serve`]). Logged when it took a while or failed; what fails is left to the reads, as before.
+async fn warm_home(st: &State, store: &Store, scope: &Scope, selected: bool) {
+    let t = Instant::now();
+    if selected && let Err(e) = st.serve(store, scope).await {
+        eprintln!(
+            "warm-up: {scope}'s tables not checked (its first request checks them): {}",
+            writer::redacted(&e)
+        );
+    }
+    let ns = scope.namespace();
+    let (facts, aggregates) = tokio::join!(
+        store.rows(&ns, crate::FACTS),
+        store.side_rows(&ns, crate::AGGREGATES)
+    );
+    let facts = match facts {
+        Ok(f) => f.rows.iter().map(|b| b.num_rows()).sum::<usize>(),
+        Err(e) => {
+            eprintln!("warm-up: {scope}'s facts not read (Home's first read reads them): {e:#}");
+            0
+        }
+    };
+    if let Err(e) = aggregates {
+        eprintln!("warm-up: {scope}'s aggregates not read (their first reader reads them): {e:#}");
+    }
+    // Loaded for the first reader to read only what was appended since, never served to it as they are.
+    store.held_for_reuse(&ns, crate::FACTS);
+    store.held_for_reuse(&ns, crate::AGGREGATES);
+    let records = dream_review::warm(store, scope).await.unwrap_or_else(|e| {
+        eprintln!(
+            "warm-up: {scope}'s dream records not read (Home's first read reads them): {e:#}"
+        );
+        0
+    });
+    if t.elapsed() > Duration::from_millis(500) {
+        eprintln!(
+            "warmed {scope}'s Home in {} ms ({facts} fact rows, {records} dream records)",
+            t.elapsed().as_millis()
+        );
     }
 }
 
@@ -5655,10 +5734,7 @@ async fn operator_ingest_scope(
         Some(t) => return Err(bad(format!("no team {t} in org {org}"))),
     }
     .map_err(|e| bad(format!("{e:#}")))?;
-    if !state.served.lock().unwrap().contains(&scope) {
-        store.ensure_scope(&scope).await?;
-        state.served.lock().unwrap().insert(scope.clone());
-    }
+    state.serve(&store, &scope).await?;
     state.read(&scope);
     Ok(scope)
 }
@@ -7847,6 +7923,18 @@ async fn handle(
     {
         return Ok(r);
     }
+    // A read of main that only reads (Studio's browse ops, Home among them, and advice: `/advice` and MCP's or the
+    // hook's `get_advice`) is served main's last state past a quote, closure or decision written since, from its pin
+    // to its answer ([`crate::lagging_past_endings`]): none takes away what a reader may read, and on a busy memory
+    // one lands every minute or so, each a build the read would wait seconds for. A session's start, which writes,
+    // and every write, forget and read of what was just written are served as before.
+    let advice_call = !internal
+        && path == "/mcp"
+        && tool_call(&body).is_some_and(|(p, _)| p == audit::mcp_path("get_advice"));
+    if view.is_main() && (browse || advice_route || advice_call) {
+        crate::lag_past_endings_here();
+        crate::phases::mark("reads past endings");
+    }
     // Studio's Home on main, answered at once from the asker's kept answer where memory lost nothing since it was
     // worked out ([`home::at_once`]), before anything is pinned: a pin may wait seconds for a build of main. Only a
     // caller who may read, as the read routes below check; else, or with none kept, it goes on as any read.
@@ -7880,7 +7968,8 @@ async fn handle(
     // Home on main answers from what was worked out ahead: its pin, only checked against that, doesn't wait for a
     // build or a table read for this server's own writes, as it doesn't for another's ([`crate::behind_own_writes`]).
     // It pins again (as here, without that) when it works its parts out itself.
-    let pinning = crate::behind_own_writes(view.is_main() && home::asked(&path, &body), pinning);
+    let home_on_main = view.is_main() && home::asked(&path, &body);
+    let pinning = crate::behind_own_writes(home_on_main, pinning);
     // A session's start from a caller not counted at the cap here: their entries are counted beside the pin, and one
     // at the cap is refused as soon as that count says so, without waiting for the pin (a new server's first count
     // of them, or another server's writes since). The start counts them first thing anyway, so it waits for the
@@ -9122,11 +9211,8 @@ async fn mine_scope(state: &State, who: &Principal, via: &SignIn) -> Result<Scop
         );
     }
     let scope = Scope::User(mine_id(who.user()));
-    if !state.served.lock().unwrap().contains(&scope) {
-        let store = state.store.read().unwrap().clone();
-        store.ensure_scope(&scope).await?;
-        state.served.lock().unwrap().insert(scope.clone());
-    }
+    let store = state.store.read().unwrap().clone();
+    state.serve(&store, &scope).await?;
     state.read(&scope);
     Ok(scope)
 }
@@ -9639,10 +9725,8 @@ async fn select_scope(
         );
     }
     // Another cell's scope is never opened here: `handle` sends its request to that cell (`cell::forward_read`).
-    let new = !state.served.lock().unwrap().contains(&scope);
-    if new && cell::mine(&scope) {
-        store.ensure_scope(&scope).await?;
-        state.served.lock().unwrap().insert(scope.clone());
+    if cell::mine(&scope) {
+        state.serve(&store, &scope).await?;
     }
     state.read(&scope);
     Ok(scope)
@@ -9904,10 +9988,7 @@ async fn served_workspace(
             Scope::team(ws, t)?
         }
     };
-    if !state.served.lock().unwrap().contains(&scope) {
-        store.ensure_scope(&scope).await?;
-        state.served.lock().unwrap().insert(scope.clone());
-    }
+    state.serve(store, &scope).await?;
     state.read(&scope);
     Ok(scope)
 }

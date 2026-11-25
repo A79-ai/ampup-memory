@@ -279,6 +279,70 @@ fn rows_wanted(
     (mask.true_count() > 0).then_some(mask)
 }
 
+/// The team's shares: a note enough people said, and a fact enough people's own memories showed.
+fn is_share(source: &str) -> bool {
+    source
+        .strip_prefix(crate::REMEMBER_SOURCE)
+        .and_then(|s| s.strip_prefix(':'))
+        == Some(crate::origin::SHARED)
+        || crate::facts_share::is_source(source)
+}
+
+/// Whether an episode is a dream's record of a decision: an ending, a link or a name.
+fn decided(e: &Episode) -> bool {
+    e.document
+        .as_deref()
+        .is_some_and(|d| d.starts_with(ENDS) || d.starts_with(DREAM_SAME) || d.starts_with(ALIASES))
+        && e.source.starts_with(dream::SOURCE)
+        && e.source != REVIEW_SOURCE
+}
+
+/// Of a scope's current episodes, the decisions' records (the newest [`MAX_READ`], each document's newest
+/// version), the newest review of each decision (by what it reviewed: when, and its episode), and the episodes
+/// whose bodies a list reads ([`record_bodies`]: every record's but a share's, and every review's). Whoever reads.
+#[allow(clippy::type_complexity)]
+fn records_of(
+    eps: &HashMap<String, Episode>,
+) -> (Vec<&Episode>, HashMap<String, (i64, String)>, Vec<String>) {
+    let mut records: Vec<&Episode> = eps
+        .values()
+        .filter(|e| decided(e) || is_share(&e.source))
+        .collect();
+    records.sort_by_key(|e| std::cmp::Reverse(e.recorded_at.unwrap_or_default()));
+    records.truncate(MAX_READ);
+    // Each document's newest version: an older one was released (what it rested on went) before this was decided.
+    let mut seen: HashSet<&str> = HashSet::new();
+    records.retain(|e| e.document.as_deref().is_none_or(|d| seen.insert(d)));
+    let mut reviews: HashMap<String, (i64, String)> = HashMap::new();
+    for e in eps.values().filter(|e| e.source == REVIEW_SOURCE) {
+        if let Some(k) = e.document.as_deref().and_then(|d| d.strip_prefix(REVIEWED)) {
+            let at = e.recorded_at.unwrap_or_default();
+            let r = reviews
+                .entry(k.to_string())
+                .or_insert((at, e.episode_id.clone()));
+            if at > r.0 {
+                *r = (at, e.episode_id.clone());
+            }
+        }
+    }
+    let mut want: Vec<String> = records
+        .iter()
+        .filter(|e| !is_share(&e.source))
+        .map(|e| e.episode_id.clone())
+        .collect();
+    want.extend(reviews.values().map(|(_, id)| id.clone()));
+    (records, reviews, want)
+}
+
+/// Read what the first list of `scope`'s decisions would read from storage whoever asks (Studio's Home asks for one
+/// at every open): the bodies of the dream's records and of the reviews of them, each a read of its own. How many.
+pub(super) async fn warm(store: &Store, scope: &Scope) -> Result<usize> {
+    let vis = store.lagging_visibility(scope, MAIN).await?;
+    let eps = store.current_episodes_seen(scope, &vis).await?;
+    let (_, _, want) = records_of(&eps);
+    Ok(record_bodies(store, scope, &want).await?.len())
+}
+
 /// What one read of the decisions found, with the state it read them in.
 struct Read {
     decisions: Vec<Decision>,
@@ -308,43 +372,10 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
             (vis, eps)
         }
     };
-    let shared_source = format!("{}:{}", crate::REMEMBER_SOURCE, crate::origin::SHARED);
-    // The team's shares: a note enough people said, and a fact enough people's own memories showed.
-    let is_share = |source: &str| source == shared_source || crate::facts_share::is_source(source);
-    let decided = |e: &Episode| {
-        e.document.as_deref().is_some_and(|d| {
-            d.starts_with(ENDS) || d.starts_with(DREAM_SAME) || d.starts_with(ALIASES)
-        }) && e.source.starts_with(dream::SOURCE)
-            && e.source != REVIEW_SOURCE
-    };
-    let mut records: Vec<&Episode> = eps
-        .values()
-        .filter(|e| decided(e) || is_share(&e.source))
-        .collect();
-    records.sort_by_key(|e| std::cmp::Reverse(e.recorded_at.unwrap_or_default()));
-    records.truncate(MAX_READ);
-    // Each document's newest version: an older one was released (what it rested on went) before this was decided.
-    let mut seen: HashSet<&str> = HashSet::new();
-    records.retain(|e| e.document.as_deref().is_none_or(|d| seen.insert(d)));
-    let mut reviews: HashMap<String, (i64, String)> = HashMap::new();
-    for e in eps.values().filter(|e| e.source == REVIEW_SOURCE) {
-        if let Some(k) = e.document.as_deref().and_then(|d| d.strip_prefix(REVIEWED)) {
-            let at = e.recorded_at.unwrap_or_default();
-            let r = reviews
-                .entry(k.to_string())
-                .or_insert((at, e.episode_id.clone()));
-            if at > r.0 {
-                *r = (at, e.episode_id.clone());
-            }
-        }
-    }
-    let mut want: Vec<String> = records
-        .iter()
-        .filter(|e| !is_share(&e.source))
-        .map(|e| e.episode_id.clone())
-        .collect();
-    want.extend(reviews.values().map(|(_, id)| id.clone()));
+    crate::phases::mark("dream episodes");
+    let (records, reviews, want) = records_of(&eps);
     let bodies = record_bodies(store, scope, &want).await?;
+    crate::phases::mark("dream bodies");
     let json_of = |id: &str| -> Value {
         bodies
             .get(id)
@@ -381,6 +412,7 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
             }
         }
     }
+    crate::phases::mark("dream facts");
     // A fact the caller may read: committed, not retracted, and every episode it comes from theirs to read (a
     // dream's record aside: it is the decision, not its evidence).
     let readable = |c: &str, f: &Fact| {

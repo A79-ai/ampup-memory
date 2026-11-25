@@ -1179,6 +1179,35 @@ tokio::task_local! {
     /// Set ([`behind_own_writes`]) while reads may be served as far behind this server's own writes as behind
     /// another's.
     static BEHIND_OWN_WRITES: bool;
+    /// Set ([`lagging_past_endings`]) while reads that may lag are served main's last state past a quote, closure or
+    /// decision written since. Set from inside, too, once a request is known to be a read ([`lag_past_endings_here`]).
+    static PAST_ENDINGS: std::cell::Cell<bool>;
+}
+
+/// `fut`, whose reads of main that may lag ([`Store::pin_lagging`], [`Store::lagging_visibility`]) are served, when
+/// `yes`, main's last state though a quote, closure or decision was written or committed since ([`ENDINGS`]), as
+/// [`Store::main_lost_nothing`] checks a kept answer: none takes away what a reader may read, so the state shows
+/// what they could read just before. Everything else that refuses a lagging state still does: a forget, a delete, a
+/// retraction, a narrowed ACL, retention, a schema, a merge it can't place, a rewritten table, aged-out memory, an own
+/// write (unless also [`behind_own_writes`]) and [`VIS_LAG_LIMIT`]. For Studio's Home, a summary that may lag such
+/// writes by the time the next state is built in the background (scheduled as any lagging read schedules it), where
+/// the build would otherwise keep it waiting seconds on a busy memory.
+pub fn lagging_past_endings<F: std::future::Future>(
+    yes: bool,
+    fut: F,
+) -> tokio::task::futures::TaskLocalFuture<std::cell::Cell<bool>, F> {
+    PAST_ENDINGS.scope(std::cell::Cell::new(yes), fut)
+}
+
+/// Whether this task's lagging reads are served past quotes, closures and decisions ([`lagging_past_endings`]).
+pub fn lags_past_endings() -> bool {
+    PAST_ENDINGS.try_with(std::cell::Cell::get).unwrap_or(false)
+}
+
+/// The rest of the [`lagging_past_endings`] future this is called in (a request, once what it asks for is known to
+/// only read) is served main's last state past quotes, closures and decisions written since. Outside one, nothing.
+pub fn lag_past_endings_here() {
+    let _ = PAST_ENDINGS.try_with(|b| b.set(true));
 }
 
 /// `fut`, whose reads are served, when `yes`, as far behind this server's own writes as they may be behind another
@@ -1293,6 +1322,11 @@ const SIDE_COMMITTED: [&str; 6] = [
     "a retention committed",
     "a decision committed",
 ];
+
+/// The side tables (by their place in a [`VisStamp`]) whose rows take away nothing a reader may read: quotes,
+/// closures and decisions. A closure ends a fact's validity, a decision picks which approved value a read serves,
+/// a quote adds a source's words (a forget's quote aside: its commit is told by its actor, [`FORGET_ACTOR`]).
+const ENDINGS: [usize; 3] = [2, 4, 7];
 
 /// A batch's identity: its first column, shared by every read of the same data file.
 fn batch_id(b: &RecordBatch) -> usize {
@@ -1519,8 +1553,34 @@ impl Vis {
         built_from: &[Arc<Vec<RecordBatch>>; 8],
         now: &[Arc<Vec<RecordBatch>>; 8],
     ) -> std::result::Result<Added, &'static str> {
-        if let Some(i) = (2..8).find(|&i| !Arc::ptr_eq(&built_from[i], &now[i])) {
+        self.only_added_past(ns, built_from, now, false)
+    }
+
+    /// [`Vis::only_added`]; with `endings`, a quote, closure or decision written or committed since doesn't count
+    /// ([`ENDINGS`]), but a forget committed since does: a forget records the sentence forgotten as a quote, which
+    /// hides every fact quoting it ([`Vis::quotes_forgotten`]). For a read served this state as of before them
+    /// ([`lagging_past_endings`]): it shows what a reader could read before they landed, never what was taken away.
+    fn only_added_past(
+        &self,
+        ns: &str,
+        built_from: &[Arc<Vec<RecordBatch>>; 8],
+        now: &[Arc<Vec<RecordBatch>>; 8],
+        endings: bool,
+    ) -> std::result::Result<Added, &'static str> {
+        let counted = |i: &usize| !(endings && ENDINGS.contains(i));
+        if let Some(i) = (2..8)
+            .filter(counted)
+            .find(|&i| !Arc::ptr_eq(&built_from[i], &now[i]))
+        {
             return Err(SIDE_WRITTEN[i - 2]);
+        }
+        // Those let through only grew: one rewritten (rows taken out of it) is a removal like any other.
+        if endings
+            && ENDINGS
+                .iter()
+                .any(|&i| added_batches(&built_from[i], &now[i]).is_none())
+        {
+            return Err("a quote, closure or decision table rewritten");
         }
         let Some(ledger) = added_batches(&built_from[0], &now[0]) else {
             return Err("the ledger rewritten");
@@ -1534,10 +1594,14 @@ impl Vis {
         for b in &ledger {
             let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
             let (scope, id, branch) = (text("scope"), text("commit_id"), text("branch"));
+            let actor = text("actor");
             let parents = b.column_by_name("parents").map(|c| c.as_string::<i32>());
             for i in 0..b.num_rows() {
                 if scope.value(i) != ns || branch.value(i) != MAIN {
                     continue;
+                }
+                if endings && actor.value(i).starts_with(FORGET_ACTOR) {
+                    return Err("a forget committed");
                 }
                 commits.insert(id.value(i));
                 if let Some(p) = parents.filter(|p| !p.is_null(i)) {
@@ -1753,7 +1817,10 @@ impl Vis {
             }
         }
         // A side row written before its commit takes effect with it.
-        for (t, why) in now[2..].iter().zip(SIDE_COMMITTED) {
+        for (i, (t, why)) in now[2..].iter().zip(SIDE_COMMITTED).enumerate() {
+            if !counted(&(i + 2)) {
+                continue;
+            }
             for b in t.iter() {
                 let Some(c) = b.column_by_name("commit_id") else {
                     continue;
@@ -4396,6 +4463,22 @@ impl Store {
         if let Some(e) = self.cache.entries.lock().unwrap().get_mut(&key) {
             e.fetched = None;
             e.generation = generation;
+        }
+    }
+
+    /// The rows of `ns.name` held here, kept only for the next read to start from: it loads the table again (reading
+    /// only the files appended since, as any reload does) rather than being served them. For a load made ahead of
+    /// any reader (a warm-up), so what is written meanwhile through another server is read as it would have been
+    /// had nothing been loaded, not up to the staleness limit late.
+    pub fn held_for_reuse(&self, ns: &str, name: &str) {
+        if let Some(e) = self
+            .cache
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&format!("{ns}.{name}"))
+        {
+            e.fetched = None;
         }
     }
 
@@ -7277,10 +7360,11 @@ impl Store {
     /// here. Read behind this server's own writes ([`behind_own_writes`]), as a kept answer's check reads: an own
     /// removal moves [`losses`] when it ends, which the caller compares too.
     ///
-    /// As [`Vis::only_added`] decides, but a closure, a quote or a decision written since doesn't count: none takes
-    /// away what a reader may read (a closure ends a fact's validity, a decision picks which approved value a read
-    /// serves, a quote adds a source's words; a build after one finds no loss, [`Vis::lost_since`]), and on a busy
-    /// memory one lands every minute or so, each costing a lagging read a build. With the visibility oracle on
+    /// As [`Vis::only_added`] decides, but a closure, a quote or a decision written or committed since doesn't count
+    /// ([`ENDINGS`]): none takes away what a reader may read (a closure ends a fact's validity, a decision picks which
+    /// approved value a read serves, a quote adds a source's words; a build after one finds no loss,
+    /// [`Vis::lost_since`]), and on a busy memory one lands every minute or so, each costing a lagging read a build.
+    /// A forget's quote does hide facts: a forget committed since counts. With the visibility oracle on
     /// (debug builds), a fresh build checks it took nothing away that the state holds.
     pub async fn main_lost_nothing(
         &self,
@@ -7314,14 +7398,12 @@ impl Store {
         {
             return Ok(Ok(last));
         }
-        // Quotes, closures and decisions: as the state was built from them.
-        let mut now = stamp.clone();
-        for i in [2, 4, 7] {
-            now[i] = built_from[i].clone();
-        }
-        let (of, on) = (last.clone(), ns.clone());
-        let added = match tokio::task::spawn_blocking(move || of.only_added(&on, &built_from, &now))
-            .await?
+        // Quotes, closures and decisions written or committed since don't count; a forget does.
+        let (of, on, now) = (last.clone(), ns.clone(), stamp.clone());
+        let added = match tokio::task::spawn_blocking(move || {
+            of.only_added_past(&on, &built_from, &now, true)
+        })
+        .await?
         {
             Ok(added) if added.fresh_until.is_none_or(|t| now_micros() < t) => added,
             Ok(_) => return Ok(Err("main's state aged out")),
@@ -8680,22 +8762,44 @@ impl Store {
                     && added.fresh_until.is_none_or(|t| now_micros() < t)
             });
             let found = match checked {
-                Some((_, _, added)) => Ok(added),
+                Some((_, _, added)) => Ok((added, false)),
                 None => {
-                    let (last, ns, built_from, stamp) =
+                    let (of, on, from, now) =
                         (last.clone(), ns.clone(), built_from.clone(), stamp.clone());
-                    tokio::task::spawn_blocking(move || last.only_added(&ns, &built_from, &stamp))
+                    tokio::task::spawn_blocking(move || of.only_added(&on, &from, &now))
                         .await?
-                        .map(Arc::new)
+                        .map(|a| (Arc::new(a), false))
                 }
             };
+            // Past a quote, closure or decision, for a read that may be served so ([`lagging_past_endings`]). Never
+            // kept as `checked`: that answers every lagging read of these tables, and others are served no such state.
+            let found = match found {
+                Err(why)
+                    if lags_past_endings()
+                        && ENDINGS.iter().any(|&i| {
+                            why == SIDE_WRITTEN[i - 2] || why == SIDE_COMMITTED[i - 2]
+                        }) =>
+                {
+                    let (of, on, from, now) =
+                        (last.clone(), ns.clone(), built_from.clone(), stamp.clone());
+                    tokio::task::spawn_blocking(move || of.only_added_past(&on, &from, &now, true))
+                        .await?
+                        .map(|a| (Arc::new(a), true))
+                }
+                found => found,
+            };
             match found {
-                Ok(added) => {
+                Ok((added, past)) => {
                     {
                         let mut all = self.vis_refresh.lock().unwrap();
                         let r = all.entry(key.clone()).or_default();
-                        r.checked = Some((stamp.clone(), last.clone(), added.clone()));
+                        if !past {
+                            r.checked = Some((stamp.clone(), last.clone(), added.clone()));
+                        }
                         r.lagged += 1;
+                    }
+                    if past {
+                        crate::phases::mark("main served past endings");
                     }
                     self.refresh_vis_later(scope, branch, key.clone(), last.built_at + every);
                     metrics::VIS_READS.with_label_values(&["lagged"]).inc();
