@@ -1568,6 +1568,16 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
     {
         return rate_typed(&input, harness, reward, &why).await;
     }
+    // The agent opening a session itself (its server's instructions say to, and the hook's session line hadn't
+    // reached it yet): the call names this conversation, so the server hands back the session the hooks opened
+    // for it, or the one the hooks open next joins it. One conversation is one session.
+    if event == "pre-tool"
+        && !detached
+        && let Some(out) = own_start_in_thread(&input, harness)
+    {
+        println!("{out}");
+        return Ok(());
+    }
     // Said to the person, once a session, after a turn of real work: how to rate it.
     if event == "stop"
         && !detached
@@ -2915,6 +2925,38 @@ fn hook_event(harness: Harness, event: &str) -> &'static str {
         "post-tool" => "PostToolUse",
         _ => harness.event(false),
     }
+}
+
+/// For Claude Code's PreToolUse of AmpUp Memory's own `start_session` (an MCP tool of its server) that names no
+/// conversation: the same call naming this one (`thread`, as the hooks' own start does), so the server answers with
+/// the session already open for it rather than a second one.
+fn own_start_in_thread(input: &Value, harness: Harness) -> Option<String> {
+    if harness != Harness::ClaudeCode {
+        return None;
+    }
+    let tool = field(input, &["tool_name", "toolName"])?;
+    let server = tool
+        .strip_prefix("mcp__")?
+        .strip_suffix("__start_session")?;
+    // Only the names AmpUp Memory's server is installed under: the plugin's, and the entry `setup` writes (new and
+    // old). Another server's tool is left as it is.
+    let ours = server == format!("plugin_{0}_{0}", crate::naming::MCP_SERVER)
+        || server == crate::naming::MCP_SERVER
+        || crate::naming::OLD_MCP_SERVERS.contains(&server);
+    if !ours {
+        return None;
+    }
+    let session = session_of(input);
+    let mut args = input["tool_input"].clone();
+    if session.is_empty() || !args.is_object() || args.get("thread").is_some_and(|t| !t.is_null()) {
+        return None;
+    }
+    args["thread"] = json!(session);
+    // The input changes, the permission doesn't: the person's own rules still decide whether it runs.
+    Some(
+        json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": args}})
+            .to_string(),
+    )
 }
 
 /// Whether hook `event` has anything to ask the memory: a session's start and a prompt do; a tool call only in a

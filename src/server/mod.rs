@@ -15638,6 +15638,12 @@ async fn open_session(
         }
         false => args,
     };
+    // A start naming a conversation the caller has a session open for (the agent's own start, where the hooks
+    // opened one before their line reached it, or the hooks' start after the agent's) is that session: one
+    // conversation is one session, recorded and read for facts once. Its advice is the next get_advice's.
+    if let Some(l) = crate::sessions::open_in_thread(store, session.scope(), who, args).await? {
+        return Ok((l, std::sync::Arc::new(crate::sessions::Served::None)));
+    }
     // Its row is written once the advice is found, in the background (`crate::sessions::opened`).
     let l = crate::sessions::start(store, session.scope(), who, &acl, args, None, false).await?;
     crate::phases::mark("session opened");

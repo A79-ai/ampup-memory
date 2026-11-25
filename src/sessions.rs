@@ -1830,6 +1830,40 @@ pub async fn list_where(
     Ok(all)
 }
 
+/// The session `who` has open for the conversation `args` names (`thread`, the harness's own id for it), started in
+/// the last day and neither ended nor discarded: the newest, if any. A thread is its caller's own: only `who`'s
+/// sessions are looked at.
+pub async fn open_in_thread(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+) -> Result<Option<Logged>> {
+    let Some(thread) = text(args, "thread").map(|t| head(t, MAX_THREAD)) else {
+        return Ok(None);
+    };
+    let since = now_micros() - 86_400_000_000;
+    let ours = |l: &Logged| {
+        l.kind.as_deref() == Some(KIND)
+            && l.asker == who.user()
+            && l.asked_at >= since
+            && l.session
+                .as_ref()
+                .is_some_and(|s| s.thread.as_deref() == Some(thread.as_str()))
+    };
+    let open = list_where(store, scope, ours)
+        .await?
+        .into_iter()
+        .filter(|l| {
+            ours(l)
+                && !discarded(l)
+                && !backfilled(l)
+                && l.session.as_ref().is_some_and(|s| s.ended_at.is_none())
+        })
+        .max_by_key(|l| l.asked_at);
+    Ok(open)
+}
+
 /// Session `id`, as it stands, if `who` started it.
 pub async fn find(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Result<Logged> {
     let mine =
