@@ -314,10 +314,10 @@ ampup-memory compile org --sources kb: --local ./store                    # a la
 - **Grounded.** Sources go in under handles (`SRC1`, …); a skill that cites none is dropped, and a graph that
   fails validation isn't written.
 - **Audiences.** Sources with different audiences never share a batch. A source's audience is its ACL less the
-  entries another of its entries already covers: beside `group:<org>.all` (what the org shares with all of it), a
-  `user:` entry of an org member (someone the directory holds, or an address at a domain the org admits) adds no reader, so an email shared with the org and
-  its owner compiles with the org's other sources. A `user:` entry for anyone else (an outside address) stays, and
-  so do other groups. A skill is readable by exactly that audience, which every one of its sources' ACLs allows.
+  entries another of its entries already covers: beside `group:<org>.all` (what the org shares with all of it), no
+  other entry adds a reader, since everyone who reads the org holds it. So an email shared with the org and its
+  owner, or with the org and someone who has since left, compiles with the org's other sources. Without it, a
+  `user:` entry and every other group stay. A skill is readable by exactly that audience, which every one of its sources' ACLs allows.
 - `compile_kind: errors` tells the compiler its sources are error reports, so each skill's *When* names the
   exception and message.
 - `compile_kind: changes` tells it its sources are records of single changes (pull requests, tickets, commits): a

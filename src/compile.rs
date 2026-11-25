@@ -50,9 +50,9 @@
 //!
 //! **Audiences.** Sources whose audiences differ never share a batch. A source's audience is its ACL less the
 //! entries another of its entries already covers ([`effective_acl`]): beside the entry an org shares a record with
-//! all of it by, a `user:` entry of a member the directory holds there adds no reader, so an email shared with the
-//! org and its owner compiles with what is shared with the org alone, while one shared only with a person, or with
-//! someone outside the org, stays in its own audience. A skill, its graph and its index are readable by exactly
+//! all of it by, no other entry adds a reader (everyone the directory admits there holds that entry), so an email
+//! shared with the org and its owner, or with the org and someone who has since left it, compiles with what is shared
+//! with the org alone, while one shared only with a person, or only with a team, stays in its own audience. A skill, its graph and its index are readable by exactly
 //! that audience, a subset of each of its sources' ACLs, so a skill never shows a reader what a source they can't
 //! read said. A skill whose audience isn't everyone carries its audience in its slug (`<slug>~<hash>`), so two
 //! audiences' skills for one situation stay apart. A skill many sources are folded into is no exception: every
@@ -133,56 +133,31 @@ pub struct Options {
     /// What the sources are (`compile_kind`), where the prompt says so. Part of the compiler's id, as the
     /// prompt is.
     pub kind: Option<Kind>,
-    /// What the scope's org shares with all of it and who the directory holds as its members ([`OrgWide`]), so a
-    /// source shared with the org and one of its members compiles with what is shared with the org alone
-    /// ([`effective_acl`]). [`plan`] sets it; not part of the compiler's id.
+    /// What the scope's org shares with all of it ([`OrgWide`]), so a source shared with the org and anyone else
+    /// compiles with what is shared with the org alone ([`effective_acl`]). [`plan`] sets it; not part of the
+    /// compiler's id.
     pub org_wide: Option<OrgWide>,
 }
 
-/// The entry a scope's org shares a record with all of it by (`group:<org>.all`, [`crate::auth::acl::org_wide`]), the
-/// members the directory itself holds there (by [`crate::people::directory::user_id`]) and the email domains it
-/// admits: each such person reads the org's memory only as one the directory admitted, holding that entry, so a
-/// `user:` entry of theirs beside it adds no reader.
+/// The entry a scope's org shares a record with all of it by (`group:<org>.all`, [`crate::auth::acl::org_wide`]),
+/// where everyone who reads the scope was admitted by the directory and so holds it: its members, people at a domain
+/// it admits and its own keys alike. Anyone else reads nothing there, whatever an ACL names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OrgWide {
     pub entry: String,
-    pub members: BTreeSet<String>,
-    pub domains: BTreeSet<String>,
 }
 
 impl OrgWide {
-    /// Whether the `user:` entry for `user` is a member's: one the directory holds, or an address at a domain the
-    /// org admits.
-    fn covers(&self, user: &str) -> bool {
-        let user = crate::people::directory::user_id(user);
-        self.members.contains(&user)
-            || user
-                .rsplit_once('@')
-                .is_some_and(|(name, domain)| !name.is_empty() && self.domains.contains(domain))
-    }
-}
-
-impl OrgWide {
-    /// `scope`'s org-wide entry and members, where every reader here was admitted by the directory and so holds
-    /// the entry ([`crate::extract::readers_hold_org_wide`]); none for a user's scope, without a directory, or on a
-    /// server whose callers may read a scope without the directory (they hold only the groups they bring).
+    /// `scope`'s org-wide entry, where every reader here was admitted by the directory and so holds it
+    /// ([`crate::extract::readers_hold_org_wide`]); none for a user's scope, an org the directory doesn't hold, or on
+    /// a server whose callers may read a scope without the directory (they hold only the groups they bring).
     pub fn of(dir: Option<&crate::people::directory::Directory>, scope: &Scope) -> Option<OrgWide> {
         let (dir, org) = (dir?, scope.org_name()?);
-        if !crate::extract::readers_hold_org_wide() {
+        if !crate::extract::readers_hold_org_wide() || !dir.orgs.contains_key(org) {
             return None;
         }
-        let o = dir.orgs.get(org)?;
-        let members = o
-            .members
-            .keys()
-            .filter(|u| dir.holds_member(u, org, None))
-            .cloned()
-            .collect();
-        let domains = o.domains.keys().map(|d| d.to_ascii_lowercase()).collect();
         Some(OrgWide {
             entry: format!("group:{}", crate::auth::acl::org_wide(org)),
-            members,
-            domains,
         })
     }
 }
@@ -191,12 +166,12 @@ impl OrgWide {
 /// covers, so sources whose readers are the same share batches and skills. ACL entries are any-of
 /// (`Principal::can_see`), so dropping an entry never adds a reader; only these are dropped:
 /// - every other entry, beside `*` (everyone);
-/// - a `user:` entry beside the org-wide entry, for a member of the scope's org ([`OrgWide`]: one the directory holds,
-///   or an address at a domain it admits): they read the org's memory holding the org-wide entry, so they read as
-///   many sources and skills as before.
+/// - every other entry, beside the org-wide entry ([`OrgWide`]): everyone who reads the scope holds it, so a member's
+///   `user:` entry, a team's group, or the entry of someone the directory no longer admits (a person who left the
+///   org) adds no reader, and a skill compiled for the org alone is readable by exactly the same people.
 ///
-/// A `user:` entry of anyone else (an outside address the directory neither holds nor admits) stays, and so does
-/// every other `group:` and `role:` entry: whether one holds another isn't known here.
+/// Without the org-wide entry nothing else is dropped: a `user:` entry, a team's or a channel's group, and a
+/// `role:` entry each stay, as whether one holds another isn't known here.
 pub fn effective_acl(acl: &[String], org_wide: Option<&OrgWide>) -> Vec<String> {
     let mut out = acl.to_vec();
     out.sort();
@@ -207,7 +182,7 @@ pub fn effective_acl(acl: &[String], org_wide: Option<&OrgWide>) -> Vec<String> 
     if let Some(w) = org_wide
         && out.contains(&w.entry)
     {
-        out.retain(|a| a.strip_prefix("user:").is_none_or(|u| !w.covers(u)));
+        return vec![w.entry.clone()];
     }
     out
 }
