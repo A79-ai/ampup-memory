@@ -419,8 +419,8 @@ export function AddToMemory({ sel, onOpen, onAdded, title = "Add to memory" }: A
             <strong>Drop files here</strong> or click to choose
           </span>
           <span className="muted learn-types">
-            Text, Markdown, CSV, JSON or YAML, up to {MAX_BYTES / 1024} KB each, or an audio or
-            video recording to transcribe
+            Text, Markdown, CSV, JSON or YAML up to {MAX_BYTES / 1024} KB each, PDF or Word up to{" "}
+            {MAX_DOCUMENT_BYTES / (1024 * 1024)} MB, or an audio or video recording to transcribe
           </span>
           <input
             ref={picker}
