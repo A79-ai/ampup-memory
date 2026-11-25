@@ -1015,12 +1015,25 @@ pub async fn serve_with(
             state.background("digest", async move {
                 let mut walk = ScopeWalk::default();
                 let mut done = std::collections::BTreeSet::new();
+                // The last week whose leftover sends this server gave up, once its day of sending was over.
+                let mut closed = None;
                 loop {
                     tokio::time::sleep(every).await;
                     if !st.writer.holds() {
                         continue;
                     }
-                    let Some(week) = crate::digest::due(crate::now_micros()) else {
+                    let now = crate::now_micros();
+                    let Some(week) = crate::digest::due(now) else {
+                        // Outside the day of sending: what is left unsent of the weeks before is given up, once
+                        // after each such day (and once when this server starts outside one).
+                        let last = crate::digest::last_closed(now);
+                        if closed != Some(last) {
+                            let store = st.writing_store();
+                            match digest_give_up(&st, &store, &mut walk, now).await {
+                                Ok(()) => closed = Some(last),
+                                Err(e) => eprintln!("digest {}: {e:#}", last.label()),
+                            }
+                        }
                         continue;
                     };
                     let store = st.writing_store();
@@ -1675,12 +1688,25 @@ pub async fn serve_with(
             let mut scopes: Vec<Scope> = vec![];
             // From the ledger's start: a request queued while no server held the lease is applied by the next one.
             let mut since = 0;
+            // Whether this server, since it last took the lease, has gone over the learns left saying they are under
+            // way (`crate::advice_loop::clear_interrupted`).
+            let mut swept = false;
+            let mut sweep_walk = ScopeWalk::default();
             loop {
                 tokio::time::sleep(every).await;
                 if !st.writer.holds() {
+                    swept = false;
                     continue;
                 }
                 let store = st.writing_store();
+                // Once each time this server takes the lease (its last holder may have stopped mid-learn), and for
+                // any learn here whose end wasn't written.
+                if !swept || !crate::advice_loop::unsaid().is_empty() {
+                    let all = !swept;
+                    if clear_interrupted_learns(&st, &store, &mut sweep_walk, all).await && all {
+                        swept = true;
+                    }
+                }
                 let (asked, newest) =
                     match crate::advice_requests::queued_since(&store, since).await {
                         Ok(q) => q,
@@ -5447,6 +5473,51 @@ async fn digest_preview(
     )
     .await?;
     Ok(p.json())
+}
+
+/// Gives up the sends left unsent past their retries in every org this server serves (or its own scope, on a server
+/// that identifies no one), where they are kept: each org's own scope ([`crate::digest::give_up_overdue`]).
+async fn digest_give_up(
+    state: &Arc<State>,
+    store: &Store,
+    walk: &mut ScopeWalk,
+    now: i64,
+) -> Result<()> {
+    let mut homes = vec![];
+    if state.fixed() {
+        homes.push(state.scope.clone());
+    } else {
+        // The orgs a round sends for (`digest_round`): those the directory holds, whatever their setting now.
+        let dir = crate::people::directory::Directory::load(store).await?;
+        let mut orgs: std::collections::BTreeSet<String> = Default::default();
+        for s in walk.next(state, store).await {
+            if let Some(o) = s.org_name().filter(|o| dir.orgs.contains_key(*o)) {
+                orgs.insert(o.to_string());
+            }
+        }
+        for o in orgs {
+            homes.push(Scope::org(&o)?);
+        }
+    }
+    let mut failed = 0;
+    for home in homes {
+        if !state.writer.holds() {
+            anyhow::bail!("the writer lease moved: the next holder gives up the rest");
+        }
+        match crate::digest::give_up_overdue(store, &home, now).await {
+            Ok(0) => {}
+            Ok(n) => eprintln!("digest {home}: {n} sends past their retries given up"),
+            Err(e) => {
+                eprintln!("digest {home}: sends past their retries not given up: {e:#}");
+                failed += 1;
+            }
+        }
+    }
+    anyhow::ensure!(
+        failed == 0,
+        "{failed} orgs' sends weren't gone over: tried again"
+    );
+    Ok(())
 }
 
 /// One round of the weekly digest of `week`: every org this server serves (or its own scope, on a server that
@@ -11001,7 +11072,9 @@ async fn directory_change(
                 .map_err(|e| Refused(format!("{e:#}")))?,
             None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
         };
-        let mut v = crate::advice_loop::status(&store, &scope).await?;
+        // The server doing the background writing for the scope's cell, which learns there.
+        let writer = state.writer.holds() && cell::mine(&scope);
+        let mut v = crate::advice_loop::status(&store, &scope, writer).await?;
         v["org"] = json!(org);
         v["scope"] = json!(scope.to_string());
         return Ok(v);
@@ -15616,17 +15689,81 @@ async fn open_session(
 
 /// What an admin is told of an advice op queued for the writer ([`crate::advice_requests`]).
 const QUEUED_FOR_WRITER: &str = "queued for the server doing the background writing, which applies it within a minute \
-(see the server's log, or the advice trail)";
+(see the server's log, or the advice trail); one it can't apply is listed under failed_requests by \
+{\"op\": \"advice_status\"}, with why";
 
 /// What an admin is told of a learn queued for the writer: where to follow it.
 const LEARN_QUEUED_FOR_WRITER: &str = "queued for the server doing the background writing, which starts it within a \
 minute and learns from every rewarded run not sorted yet; follow it with {\"op\": \"advice_status\"} (runs sorted \
-and waiting, the learn under way, what the last one did and skipped)";
+and waiting, the learn under way, what the last one did and skipped, and failed_requests: a request it gave up on, \
+with why)";
+
+/// Says over every learn left saying it is under way that no learn here holds (`crate::advice_loop::clear_interrupted`):
+/// in every scope whose learning status was ever written (`all`), or only those whose learn here ended without its end
+/// being written. Whether every one was gone over.
+async fn clear_interrupted_learns(
+    st: &State,
+    store: &Store,
+    walk: &mut ScopeWalk,
+    all: bool,
+) -> bool {
+    let mut namespaces: std::collections::BTreeSet<String> = crate::advice_loop::unsaid()
+        .iter()
+        .map(Scope::namespace)
+        .collect();
+    if all {
+        match crate::advice_loop::status_namespaces(store).await {
+            Ok(n) => namespaces.extend(n),
+            Err(e) => {
+                eprintln!(
+                    "advice: learns left under way not gone over: the ledger couldn't be read: {e:#}"
+                );
+                return false;
+            }
+        }
+    }
+    if namespaces.is_empty() {
+        return true;
+    }
+    let mut complete = true;
+    for scope in walk
+        .next(st, store)
+        .await
+        .iter()
+        .filter(|s| namespaces.contains(&s.namespace()))
+    {
+        if !cell::mine(scope) {
+            continue;
+        }
+        if !st.writer.holds() {
+            return false;
+        }
+        let _org = LogOrg::of(scope);
+        if let Err(e) = crate::advice_loop::clear_interrupted(store, scope).await {
+            eprintln!("advice {scope}: a learn left under way not gone over: {e:#}");
+            complete = false;
+        }
+    }
+    complete
+}
+
+/// Queued advice requests that failed for a reason that may pass (the model or the store down), by id: how many times,
+/// and when they are tried next ([`apply_advice_requests`]).
+static RETRYING: std::sync::LazyLock<std::sync::Mutex<HashMap<String, (u32, std::time::Instant)>>> =
+    std::sync::LazyLock::new(Default::default);
+/// How many times a queued request that fails for a reason that may pass is tried before it is given up on.
+const REQUEST_TRIES: u32 = 6;
 
 /// Applies the advice requests queued in `scope` for this server, the writer ([`crate::advice_requests`]), under the
-/// scope's learn claim its caller holds; whether every one was dealt with (applied, or failed and said so). Ones it
-/// stopped writing during are left for the next holder of the lease.
+/// scope's learn claim its caller holds, oldest first; whether every one was dealt with (applied, or given up on and
+/// said so). One refused (the model refused it, or it can't be applied: a note that isn't there) is given up on at
+/// once. One that failed otherwise (the model or the store down) stays queued, it and those after it, and is tried
+/// again in a later round, after [`crate::advice_requests::every`] and twice as long each time, [`REQUEST_TRIES`]
+/// times in all (counted in this process: a new lease holder starts again); then it is given up on. A request given
+/// up on is said in the scope's status, where `advice_status` shows its id and why ([`crate::advice_loop::
+/// request_failed`]). Ones it stopped writing during are left for the next holder of the lease.
 async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool {
+    use crate::extract::Refused;
     let pending = match crate::advice_requests::pending(store, scope).await {
         Ok(p) => p,
         Err(e) => {
@@ -15640,6 +15777,15 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
             complete = false;
             break;
         }
+        // Waiting to be tried again: it, and those queued after it, which go in order.
+        let tries = match RETRYING.lock().unwrap().get(&id) {
+            Some((_, next)) if std::time::Instant::now() < *next => {
+                complete = false;
+                break;
+            }
+            Some((tries, _)) => *tries,
+            None => 0,
+        };
         let outcome = match r.op.as_str() {
             "hold" => crate::advice::hold(store, scope, &r.acl, &r.keys, r.hold)
                 .await
@@ -15679,10 +15825,10 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
                     .await
                     .map(|l| format!("learned: {}", json!(l)))
                 }
-                Ok(None) => Err(anyhow::anyhow!(
-                    "this server has no model to learn advice with"
-                )),
-                Err(e) => Err(e),
+                Ok(None) => {
+                    Err(Refused("this server has no model to learn advice with".into()).into())
+                }
+                Err(e) => Err(Refused(format!("{e:#}")).into()),
             },
             "write" => match &r.note {
                 Some(note) => {
@@ -15691,9 +15837,9 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
                         .await
                         .map(|w| format!("{} {}", w.action, w.key))
                 }
-                None => Err(anyhow::anyhow!("a write request holds no note")),
+                None => Err(Refused("a write request holds no note".into()).into()),
             },
-            other => Err(anyhow::anyhow!("no advice op {other:?}")),
+            other => Err(Refused(format!("no advice op {other:?}")).into()),
         };
         // The lease lost meanwhile: what it did wasn't committed; the next holder applies it.
         if !st.writer.holds() {
@@ -15705,11 +15851,32 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
                 "advice request {id} of {} in {scope} ({}): {said}",
                 r.by, r.op
             ),
-            Err(e) => eprintln!(
-                "advice request {id} of {} in {scope} ({}) failed: {e:#}",
-                r.by, r.op
-            ),
+            // It may pass: tried again later, it and those after it waiting.
+            Err(e) if e.downcast_ref::<Refused>().is_none() && tries + 1 < REQUEST_TRIES => {
+                let wait = crate::advice_requests::every() * 2u32.pow(tries);
+                RETRYING
+                    .lock()
+                    .unwrap()
+                    .insert(id.clone(), (tries + 1, std::time::Instant::now() + wait));
+                eprintln!(
+                    "advice request {id} of {} in {scope} ({}) failed, tried again in {}s ({} of {REQUEST_TRIES}): {e:#}",
+                    r.by,
+                    r.op,
+                    wait.as_secs(),
+                    tries + 1
+                );
+                complete = false;
+                break;
+            }
+            Err(e) => {
+                eprintln!(
+                    "advice request {id} of {} in {scope} ({}) failed, given up: {e:#}",
+                    r.by, r.op
+                );
+                crate::advice_loop::request_failed(store, scope, &id, &r.op, r.at, &e).await;
+            }
         }
+        RETRYING.lock().unwrap().remove(&id);
         done.push(id);
     }
     match crate::advice_requests::applied(store, scope, &done).await {

@@ -67,7 +67,8 @@ type Sent = { name: string; upload_id: string };
 /** How a recording sent in parts stands (`/learn/status` `uploads`). */
 type Upload = {
   upload_id: string;
-  status: "transcribing" | "added" | "refused" | "unknown";
+  /** `uploading`: its last part hasn't arrived yet; shown as transcribing, and asked about again. */
+  status: "uploading" | "transcribing" | "added" | "refused" | "unknown";
   episode_id?: string;
   new?: boolean;
   reason?: string;
@@ -149,7 +150,7 @@ export function useReceipt(sel: Selection, added: Added | null) {
       ];
       const uploadIds = sent
         .map((t) => t.upload_id)
-        .filter((id) => (ups.get(id)?.status ?? "transcribing") === "transcribing");
+        .filter((id) => ["uploading", "transcribing"].includes(ups.get(id)?.status ?? "transcribing"));
       call<Status>(sel, "learn", {
         op: "status",
         ...(episodeIds.length ? { episode_ids: episodeIds } : {}),

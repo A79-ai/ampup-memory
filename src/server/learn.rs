@@ -591,7 +591,9 @@ pub(super) async fn status(
     let scope = session.scope().clone();
     // Recordings sent in parts, as their transcription stands (an episode id once filed).
     let uploads = super::upload::states(store, &scope, &author_of(who), &upload_ids).await?;
-    let uploads_done = uploads.iter().all(|u| u["status"] != "transcribing");
+    let uploads_done = uploads
+        .iter()
+        .all(|u| u["status"] != "transcribing" && u["status"] != "uploading");
     if ids.is_empty() {
         return Ok(json!({"done": uploads_done, "items": [], "uploads": uploads}));
     }
