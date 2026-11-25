@@ -22,6 +22,7 @@ import { Learned } from "../studio/Learned";
 import { Trace } from "../studio/Trace";
 import { NAVIGATE, optionsOf, setOptions, subscribe, viewOf } from "./hashOptions";
 import { given, probe, setTransport, type Resolved, type Transport } from "../transport";
+import { CanWrite } from "./writes";
 import "../base.css";
 import "./memory.css";
 import "../theme.css";
@@ -466,6 +467,23 @@ export interface StudioNavigation {
   groups: StudioNavGroup[];
 }
 
+/** The pages' outer box, telling every page below whether the reader may change the memory (`CanWrite`). */
+function Frame({
+  root,
+  write,
+  children,
+}: {
+  root: React.HTMLAttributes<HTMLDivElement> & Record<string, unknown>;
+  write: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <CanWrite.Provider value={write}>
+      <div {...root}>{children}</div>
+    </CanWrite.Provider>
+  );
+}
+
 /**
  * An org's memory, laid out like OpenViking Studio. A sidebar of sections (Home, then the memory, its review, what
  * it answered, its impact and what builds it, as the transport and the host allow) beside the one picked. The
@@ -500,6 +518,8 @@ export function MemoryStudio({
   }, [transport, org]);
   const can: Resolved = caps?.of === transport && caps.org === org ? caps.caps : given(transport);
   const admin = (isAdmin ?? true) && can.admin;
+  // Adding to the memory: where the transport can, and not for a viewer, who only reads.
+  const learns = transport.capabilities.learn === true && can.write;
   const root = {
     className: "memory-studio",
     "data-studio-theme": theme,
@@ -522,7 +542,7 @@ export function MemoryStudio({
         (canBrowse || !i.reads) &&
         (i.id !== "goals" || goals) &&
         (i.id !== "handover" || handover) &&
-        (i.id !== "import" || transport.capabilities.learn === true) &&
+        (i.id !== "import" || learns) &&
         (!ADMIN.includes(i.id) || admin) &&
         (!NEEDS[i.id] || can[NEEDS[i.id]!]),
     ),
@@ -802,17 +822,17 @@ export function MemoryStudio({
 
   if (section === "handover") {
     return (
-      <div {...root}>
+      <Frame root={root} write={can.write}>
         {nav}
         <section className="studio-goals">{handover}</section>
-      </div>
+      </Frame>
     );
   }
 
   // Owner review and the graph: any member's, read as them (memstore decides who may decide).
   if (section === "review" || section === "graph") {
     return (
-      <div {...root}>
+      <Frame root={root} write={can.write}>
         {nav}
         <section className="memory studio-goals rv-shell">
           {section === "review" ? (
@@ -838,7 +858,7 @@ export function MemoryStudio({
             </>
           )}
         </section>
-      </div>
+      </Frame>
     );
   }
 
@@ -867,7 +887,7 @@ export function MemoryStudio({
       setOptions({ ...scope, ...keep });
     };
     return (
-      <div {...root}>
+      <Frame root={root} write={can.write}>
         {nav}
         <section className="studio-goals">
           {focus?.kind === "conversation" ? (
@@ -942,16 +962,16 @@ export function MemoryStudio({
             <Branches sel={sel} branches={branchList} />
           )}
         </section>
-      </div>
+      </Frame>
     );
   }
 
   if (section === "goals") {
     return (
-      <div {...root}>
+      <Frame root={root} write={can.write}>
         {nav}
         <section className="panel studio-goals">{goals}</section>
-      </div>
+      </Frame>
     );
   }
 
@@ -1126,16 +1146,16 @@ export function MemoryStudio({
                 }}
                 connect={connect}
                 onSummary={onSummary}
-                // The "Add to memory" control, where the transport can learn. The dream's summary is Home's own
-                // read (an admin's).
-                addToMemory={transport.capabilities.learn ? <AddToMemoryDialog sel={sel} /> : undefined}
+                // The "Add to memory" control, where the transport can learn and the reader may write. The dream's
+                // summary is Home's own read (an admin's).
+                addToMemory={learns ? <AddToMemoryDialog sel={sel} /> : undefined}
               />
             ) : section === "ask" ? (
               <Agent
                 sel={sel}
                 onFocus={go}
                 connect={connect}
-                addToMemory={transport.capabilities.learn ? <AddToMemoryDialog sel={sel} /> : undefined}
+                addToMemory={learns ? <AddToMemoryDialog sel={sel} /> : undefined}
               />
             ) : section === "search" ? (
               <>
@@ -1260,10 +1280,10 @@ export function MemoryStudio({
   }
 
   return (
-    <div {...root}>
+    <Frame root={root} write={can.write}>
       {nav}
       <div className="memory">{body}</div>
-    </div>
+    </Frame>
   );
 }
 

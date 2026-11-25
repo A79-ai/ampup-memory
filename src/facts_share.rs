@@ -225,11 +225,16 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
     let members: Vec<String> = org
         .map(|o| o.members.keys().cloned().collect())
         .unwrap_or_default();
-    // Who counts: a member now, not disabled, not set apart from the team's learning, not a service key.
+    // Who counts: a member now (never a viewer), not disabled, not set apart from the team's learning, not a service key.
     let eligible = |id: &str| {
         let u = crate::people::directory::user_id(id);
         !u.starts_with("key:")
-            && org.is_some_and(|org| org.members.contains_key(&u) && !org.removed(&u))
+            && org.is_some_and(|org| {
+                org.members
+                    .get(&u)
+                    .is_some_and(|r| *r != crate::people::directory::Role::Viewer)
+                    && !org.removed(&u)
+            })
             && dir.disabled.get(&u) != Some(&true)
             && !excluded.contains(&crate::auth::acl::norm_id(id))
     };

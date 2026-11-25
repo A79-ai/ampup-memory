@@ -170,7 +170,7 @@ pub struct InviteArgs {
     team: Option<String>,
     #[arg(long)]
     org: Option<String>,
-    /// admin or member
+    /// admin, member or viewer (reads only)
     #[arg(long, default_value = "member")]
     role: String,
 }

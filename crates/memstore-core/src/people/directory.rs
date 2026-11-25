@@ -517,6 +517,10 @@ pub enum Role {
     Admin,
     #[default]
     Member,
+    /// Reads the org's memory and writes nothing: no memory, runs, votes, sessions or logged answers, and only reader
+    /// personal keys ([`Directory::reads_only`]). Not counted among the people an org learns from (shared facts, a
+    /// team note's holdout).
+    Viewer,
 }
 
 impl Role {
@@ -524,6 +528,16 @@ impl Role {
         match self {
             Role::Admin => "admin",
             Role::Member => "member",
+            Role::Viewer => "viewer",
+        }
+    }
+
+    /// How much it holds: an invite raises a role to this, never lowers it.
+    fn rank(self) -> u8 {
+        match self {
+            Role::Viewer => 0,
+            Role::Member => 1,
+            Role::Admin => 2,
         }
     }
 
@@ -531,7 +545,8 @@ impl Role {
         match s {
             "admin" => Ok(Role::Admin),
             "member" => Ok(Role::Member),
-            _ => anyhow::bail!("role is admin or member, got {s:?}"),
+            "viewer" => Ok(Role::Viewer),
+            _ => anyhow::bail!("role is admin, member or viewer, got {s:?}"),
         }
     }
 }
@@ -1067,18 +1082,22 @@ pub struct SignIn {
     pub platform: Option<String>,
     /// The tenant a platform key's request named (`x-memstore-tenant`): its rate-limit bucket's.
     pub tenant: Option<String>,
+    /// A viewer of the scope this request reads ([`Directory::reads_only`]): they only read, as a reader key does.
+    /// Only the server sets it, once the scope is known.
+    pub read_only: bool,
 }
 
 impl SignIn {
-    /// Whether this caller may write memory: anyone but a reader, directory or recorder key (a recorder
-    /// writes as the member it acts for, never as itself).
+    /// Whether this caller may write memory: anyone but a viewer, or a reader, directory or recorder key (a
+    /// recorder writes as the member it acts for, never as itself).
     pub fn may_write(&self) -> bool {
-        self.key.as_ref().is_none_or(|k| {
-            !matches!(
-                k.role,
-                KeyRole::Reader | KeyRole::Directory | KeyRole::Recorder
-            )
-        })
+        !self.read_only
+            && self.key.as_ref().is_none_or(|k| {
+                !matches!(
+                    k.role,
+                    KeyRole::Reader | KeyRole::Directory | KeyRole::Recorder
+                )
+            })
     }
 
     /// Whether this caller may read memory: anyone but an ingest, directory or recorder key.
@@ -1103,13 +1122,14 @@ impl SignIn {
 
     /// Whether requests are a person's own: signed in as themselves, or with their personal key. Their runs,
     /// sessions and votes are theirs; a service key has none.
-    /// A reader personal key reads only: it records nothing, not even runs or votes.
+    /// A reader personal key reads only: it records nothing, not even runs or votes. Nor does a viewer.
     pub fn is_person(&self) -> bool {
-        self.person
-            || self
-                .key
-                .as_ref()
-                .is_some_and(|k| k.owner.is_some() && k.role == KeyRole::Writer)
+        !self.read_only
+            && (self.person
+                || self
+                    .key
+                    .as_ref()
+                    .is_some_and(|k| k.owner.is_some() && k.role == KeyRole::Writer))
     }
 }
 
@@ -2630,8 +2650,8 @@ impl Directory {
             }
             // A personal key holds what its member holds through the directory (never what a domain or a
             // provider's group would give them: the key proves nothing about those), as a member, never an
-            // admin, and nothing once they are out, or once the org requires a sign-in the one that made the
-            // key wasn't (`require_sso`, `require_mfa`).
+            // admin (a viewer's, as a viewer), and nothing once they are out, or once the org requires a sign-in
+            // the one that made the key wasn't (`require_sso`, `require_mfa`).
             if let Some(u) = &held.owner {
                 if !self.holds_member(u, &k.org, None) || !Self::key_meets(org, held) {
                     return out;
@@ -2642,13 +2662,11 @@ impl Directory {
                     .filter(|(_, m)| m.contains(u))
                     .map(|(t, _)| t.clone())
                     .collect();
-                out.insert(
-                    k.org.clone(),
-                    Access {
-                        role: Role::Member,
-                        teams,
-                    },
-                );
+                let role = match org.members.get(u) {
+                    Some(Role::Viewer) => Role::Viewer,
+                    _ => Role::Member,
+                };
+                out.insert(k.org.clone(), Access { role, teams });
                 return out;
             }
             let teams = match &k.team {
@@ -3289,6 +3307,16 @@ impl Directory {
 
     pub fn is_admin(&self, user: &str, via: &SignIn, org: &str) -> bool {
         self.access(user, via).get(org).map(|a| a.role) == Some(Role::Admin)
+    }
+
+    /// Whether `user` only reads `scope` ([`SignIn::read_only`]): its org holds them as a viewer. Their own scope
+    /// (`scope=mine`, no org's) too, when every org that holds them holds them as a viewer.
+    pub fn reads_only(&self, user: &str, via: &SignIn, scope: &crate::Scope) -> bool {
+        let access = self.access(user, via);
+        match scope.org_name() {
+            Some(org) => access.get(org).is_some_and(|a| a.role == Role::Viewer),
+            None => !access.is_empty() && access.values().all(|a| a.role == Role::Viewer),
+        }
     }
 
     /// The orgs `user` belongs to, with their role and teams there.
@@ -4661,11 +4689,12 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                 for t in &m.teams {
                     has_team(t)?;
                 }
-                // An invite never demotes: an admin invited again as a member stays an admin.
+                // An invite never demotes: an admin invited again as a member stays an admin, a member invited
+                // again as a viewer stays a member.
                 match org.members.get(&u) {
                     None => out.push(ev("member.add").user(&u).role(m.role)),
-                    Some(Role::Member) if m.role == Role::Admin => {
-                        out.push(ev("member.add").user(&u).role(Role::Admin))
+                    Some(r) if m.role.rank() > r.rank() => {
+                        out.push(ev("member.add").user(&u).role(m.role))
                     }
                     _ => {}
                 }
@@ -5035,6 +5064,13 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                         invalid!(
                             "a personal key reads (reader) or reads and writes (writer) as its member, not {}",
                             role.as_str()
+                        );
+                    }
+                    if *role != KeyRole::Reader
+                        && org.members.get(&user_id(me)) == Some(&Role::Viewer)
+                    {
+                        refuse!(
+                            "{me} is a viewer of org {org_name}: their personal key only reads (--role reader)"
                         );
                     }
                     if team.is_some() {

@@ -106,7 +106,11 @@ async fn several_people(store: &Store, scope: &Scope) -> bool {
     d.dir.orgs.get(org).is_some_and(|o| {
         o.members
             .keys()
-            .filter(|u| d.dir.holds_member(u, org, None))
+            // A viewer records no runs, so no team note is learned from them.
+            .filter(|u| {
+                d.dir.holds_member(u, org, None)
+                    && o.members.get(*u) != Some(&crate::people::directory::Role::Viewer)
+            })
             .take(2)
             .count()
             > 1

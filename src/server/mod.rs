@@ -2870,6 +2870,8 @@ async fn request_principal(
                 local_admin: None,
                 platform: c.platform.clone(),
                 tenant: None,
+                // Set once the scope is known.
+                read_only: false,
             };
             // A platform key is its platform, holding none of its row's groups: in a tenant it reads as the tenant or
             // its member does (`tenants::enter`), never as anything the keys file says.
@@ -7341,6 +7343,40 @@ async fn handle(
         // A platform's member on the session, advice and runs routes is acted for as a recorder key acts for one.
         (_, w) => (w, via, tenant_acting),
     };
+    // A viewer of this scope's org (or someone who is only ever a viewer, on their own scope) only reads: as a
+    // reader key, they write no memory and record no runs, votes or sessions. Their personal key too; a service
+    // key has a role of its own. Unsure (the directory unreadable), they only read.
+    let mut via = via;
+    if let Some(w) = &who
+        && !state.fixed()
+        && via.key.as_ref().is_none_or(|k| k.owner.is_some())
+        && (matches!(scope, Scope::User(_))
+            || through_directory(&state, &via, sel_org.as_deref(), sel_team.as_deref()))
+    {
+        let store = state.store.read().unwrap().clone();
+        match store.directory_behind().await {
+            Ok(f) => via.read_only = f.dir.reads_only(w.user(), &via, &scope),
+            // The catalog throttled or failed: a moment to wait, as for the scope itself, never a refusal.
+            Err(e) if upstream_failure(&e) => {
+                eprintln!("{path} for {}: directory unavailable: {e:#}", w.user());
+                let mut r = reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": "memory is briefly unavailable: try again"}),
+                );
+                r.headers_mut()
+                    .insert(hyper::header::RETRY_AFTER, "5".parse().unwrap());
+                return Ok(r);
+            }
+            // Unsure whether they may write: they only read.
+            Err(e) => {
+                eprintln!(
+                    "{path} for {}: directory unread, reads only: {e:#}",
+                    w.user()
+                );
+                via.read_only = true;
+            }
+        }
+    }
     if doctor {
         let Some(who) = who else {
             return Ok(reply(StatusCode::NOT_FOUND, json!({"error": "not here"})));
@@ -7583,7 +7619,7 @@ async fn handle(
             let why = if via.may_write() {
                 format!("{scope} isn't written here: its memory comes from ingest")
             } else {
-                format!("{} only reads: it is a reader key", who.user())
+                reads_only_why(&who, &via, None)
             };
             eprintln!("refused {path} for {}: {why} (app {app})", who.user());
             return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
@@ -8070,6 +8106,13 @@ async fn handle(
                 json!({"error": format!("runs on {scope} aren't recorded here: record them where its memory is read and written, on main")}),
             ));
         }
+        // A viewer records and grades nothing: not even a run of theirs from before they were one.
+        if via.read_only {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": reads_only_why(&who, &via, None)}),
+            ));
+        }
         let store = state.store.read().unwrap().clone();
         let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         // Graded runs imported as the org's (`{import: "<label>", runs: [...]}`), by its admin.
@@ -8354,7 +8397,7 @@ async fn handle(
         if (path == "/sessions/end" || path == "/sessions/prs") && !via.may_write() {
             return Ok(reply(
                 StatusCode::FORBIDDEN,
-                json!({"error": format!("{} only reads: it is a reader key", who.user())}),
+                json!({"error": reads_only_why(&who, &via, None)}),
             ));
         }
         let store = state.store.read().unwrap().clone();
@@ -8411,6 +8454,13 @@ async fn handle(
     }
     if feedback_route {
         let who = who.expect("public port");
+        // A viewer votes on nothing.
+        if via.read_only {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": reads_only_why(&who, &via, None)}),
+            ));
+        }
         let writes = writes_for(
             &state,
             &via,
@@ -8470,6 +8520,14 @@ async fn handle(
             sel_org.as_deref(),
             sel_team.as_deref(),
         );
+        // A viewer's answers aren't logged: the log is the org's record of how its memory is used, and a viewer
+        // adds nothing to it.
+        if via.read_only {
+            return Ok(reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": reads_only_why(&who, &via, None)}),
+            ));
+        }
         if !via.may_read() || writes != Writes::Scope || !view.is_main() {
             return Ok(reply(
                 StatusCode::FORBIDDEN,
@@ -13654,6 +13712,9 @@ async fn mcp(
     let session: &Session = reads;
     let scope = session.scope();
     let (may_read, may_write) = (via.may_read(), via.may_write());
+    // Whether this caller keeps sessions here: where the memory is written, and only by one who may write (a viewer
+    // or a reader key opens none), so their tools and instructions never send them to start_session.
+    let sessions = writes == Writes::Scope && may_write;
     let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let id = req.get("id").cloned()?; // no id: a notification
     let ok = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -13674,9 +13735,9 @@ async fn mcp(
             // What memory is for, with no call order, where the scope asks (`purpose`).
             let purpose = purpose::asks(&store, scope).await;
             let mut instructions = if listed == Listed::Default && purpose {
-                purpose::reading(offers_advice(&listed), writes == Writes::Scope)
+                purpose::reading(offers_advice(&listed), sessions)
             } else if listed == Listed::Default {
-                loop_instructions(offers_advice(&listed), writes == Writes::Scope)
+                loop_instructions(offers_advice(&listed), sessions)
             } else {
                 "Memory: facts extracted from the organization's conversations, documents \
                 and systems, each citing its source episodes. query_memory filters typed entities (its \
@@ -13685,7 +13746,7 @@ async fn mcp(
                 .to_string()
             };
             // Where sessions are kept, the lifecycle comes first: a client may read only the instructions' start.
-            if writes == Writes::Scope {
+            if sessions {
                 let shared_at = crate::keep::people_in(&store, scope).await;
                 instructions = format!(
                     "{}\n\n{instructions}",
@@ -13764,11 +13825,14 @@ async fn mcp(
                         .unwrap()
                         .push(list_briefs_tool(&a.subject));
                 }
-                // Logging answers, where this memory is written (any reader may log).
-                if writes == Writes::Scope {
+                // Logging answers, where this memory is written (any reader may log, but a viewer, who records
+                // nothing: no answers, votes or runs).
+                if writes == Writes::Scope && !via.read_only {
                     tools.as_array_mut().unwrap().push(log_answer_tool());
                     tools.as_array_mut().unwrap().push(feedback_tool());
                     tools.as_array_mut().unwrap().extend(runs_tools());
+                }
+                if sessions {
                     tools.as_array_mut().unwrap().extend(session_tools());
                 }
             }
@@ -13835,7 +13899,8 @@ async fn mcp(
                 purpose::describe(tools, scope, writes == Writes::Scope, shared_at);
             }
             // Where the org gives each session a branch, the session's writes and reads name it.
-            if let Some(org) = scope.org_name()
+            if sessions
+                && let Some(org) = scope.org_name()
                 && store
                     .directory()
                     .await
@@ -13967,7 +14032,9 @@ async fn mcp(
                         Some("json") => true,
                         Some(f) => {
                             return ok(text(
-                                format!("format is \"text\" (the default) or \"json\", not \"{f}\""),
+                                format!(
+                                    "format is \"text\" (the default) or \"json\", not \"{f}\""
+                                ),
                                 true,
                             ));
                         }
@@ -13977,7 +14044,8 @@ async fn mcp(
                         false => args["k"]
                             .as_u64()
                             .unwrap_or(cards::DEFAULT_K as u64)
-                            .clamp(1, cards::MAX_RESULTS as u64) as usize,
+                            .clamp(1, cards::MAX_RESULTS as u64)
+                            as usize,
                     };
                     let query = args["query"].as_str().unwrap_or_default();
                     let page = match (&args["cursor"], &args["offset"]) {
@@ -14042,7 +14110,9 @@ async fn mcp(
                         Some("newest") => cards::Order::Newest,
                         Some(o) => {
                             return ok(text(
-                                format!("order is \"relevance\" (the default) or \"newest\", not \"{o}\""),
+                                format!(
+                                    "order is \"relevance\" (the default) or \"newest\", not \"{o}\""
+                                ),
                                 true,
                             ));
                         }
@@ -14070,84 +14140,89 @@ async fn mcp(
                         crate::phases::mark("cards search");
                         cards
                     } else {
-                    // The first page's source text is searched while the facts are.
-                    let first = matches!(page, Value::Null);
-                    // And what arrived in the window, from the episodes' rows: a dated search's first page says so.
-                    let arrived = async {
-                        match first && dated {
-                            true => {
-                                let a = crate::arrivals::Ask {
-                                    from: when.0,
-                                    to: when.1,
-                                    kinds: &[],
-                                    types: &kinds,
-                                    list: ARRIVALS_LISTED,
-                                    ..Default::default()
-                                };
-                                Some(reads.arrivals(&store, who, &a).await)
-                            }
-                            false => None,
-                        }
-                    };
-                    let (searched, pool, arrived) = tokio::join!(
-                        facts(
-                            reads,
-                            &store,
-                            who,
-                            query,
-                            k,
-                            valid_at,
-                            rank_at,
-                            0,
-                            &page,
-                            explain,
-                            &tags,
-                            only.as_ref(),
-                        ),
-                        async {
-                            match first {
-                                true => Some(passage_pool(reads, &store, who, query, when).await),
+                        // The first page's source text is searched while the facts are.
+                        let first = matches!(page, Value::Null);
+                        // And what arrived in the window, from the episodes' rows: a dated search's first page says so.
+                        let arrived = async {
+                            match first && dated {
+                                true => {
+                                    let a = crate::arrivals::Ask {
+                                        from: when.0,
+                                        to: when.1,
+                                        kinds: &[],
+                                        types: &kinds,
+                                        list: ARRIVALS_LISTED,
+                                        ..Default::default()
+                                    };
+                                    Some(reads.arrivals(&store, who, &a).await)
+                                }
                                 false => None,
                             }
-                        },
-                        arrived
-                    );
-                    // Not counted, the search still answers.
-                    let arrived = match arrived.transpose() {
-                        Ok(a) => a.map(|(a, from)| arrived_json(reads, &a, &from, when)),
-                        Err(e) => {
-                            eprintln!("search_memory: arrivals: {}", writer::redacted(&e));
-                            None
-                        }
-                    };
-                    match searched {
-                        Ok((hits, next, gone, missed)) => {
-                            let contradicted = gone.len();
-                            // A name the search asks about that nothing in memory mentions: say so, so the
-                            // reader stops looking rather than reading the nearest matches as an answer.
-                            // And the source text that matches from episodes no hit cites: what was said that
-                            // no fact was extracted from (a Slack thread off the goal, a remembered note).
-                            let found = match pool {
-                                Some(pool) => match (
-                                    unmentioned(reads, &store, who, query, &hits).await,
-                                    pool,
-                                ) {
-                                    (Ok(m), Ok(p)) => {
-                                        // A left-out claim's episodes count as cited: their text is left out too.
-                                        let left: Vec<Value> = gone
-                                            .iter()
-                                            .map(|(_, e)| json!({"source_episodes": e}))
-                                            .collect();
-                                        let cited: Vec<Value> =
-                                            hits.iter().cloned().chain(left).collect();
-                                        Ok((m, uncited_passages(reads, query, p, &cited, &kinds)))
+                        };
+                        let (searched, pool, arrived) = tokio::join!(
+                            facts(
+                                reads,
+                                &store,
+                                who,
+                                query,
+                                k,
+                                valid_at,
+                                rank_at,
+                                0,
+                                &page,
+                                explain,
+                                &tags,
+                                only.as_ref(),
+                            ),
+                            async {
+                                match first {
+                                    true => {
+                                        Some(passage_pool(reads, &store, who, query, when).await)
                                     }
-                                    (Err(e), _) | (_, Err(e)) => Err(e),
-                                },
-                                None => Ok((vec![], vec![])),
-                            };
-                            crate::phases::mark("unmentioned + uncited");
-                            found.map(|(missing, passages)| {
+                                    false => None,
+                                }
+                            },
+                            arrived
+                        );
+                        // Not counted, the search still answers.
+                        let arrived = match arrived.transpose() {
+                            Ok(a) => a.map(|(a, from)| arrived_json(reads, &a, &from, when)),
+                            Err(e) => {
+                                eprintln!("search_memory: arrivals: {}", writer::redacted(&e));
+                                None
+                            }
+                        };
+                        match searched {
+                            Ok((hits, next, gone, missed)) => {
+                                let contradicted = gone.len();
+                                // A name the search asks about that nothing in memory mentions: say so, so the
+                                // reader stops looking rather than reading the nearest matches as an answer.
+                                // And the source text that matches from episodes no hit cites: what was said that
+                                // no fact was extracted from (a Slack thread off the goal, a remembered note).
+                                let found = match pool {
+                                    Some(pool) => match (
+                                        unmentioned(reads, &store, who, query, &hits).await,
+                                        pool,
+                                    ) {
+                                        (Ok(m), Ok(p)) => {
+                                            // A left-out claim's episodes count as cited: their text is left out too.
+                                            let left: Vec<Value> = gone
+                                                .iter()
+                                                .map(|(_, e)| json!({"source_episodes": e}))
+                                                .collect();
+                                            let cited: Vec<Value> =
+                                                hits.iter().cloned().chain(left).collect();
+                                            Ok((
+                                                m,
+                                                uncited_passages(reads, query, p, &cited, &kinds),
+                                            ))
+                                        }
+                                        (Err(e), _) | (_, Err(e)) => Err(e),
+                                    },
+                                    None => Ok((vec![], vec![])),
+                                };
+                                crate::phases::mark("unmentioned + uncited");
+                                found.map(|(missing, passages)| {
                             let plain = missing.is_empty()
                                 && passages.is_empty()
                                 && arrived.is_none()
@@ -14190,15 +14265,13 @@ async fn mcp(
                             };
                             serde_json::to_string_pretty(&v).unwrap_or_default()
                             })
+                            }
+                            Err(e) => Err(e),
                         }
-                        Err(e) => Err(e),
-                    }
                     }
                 }
                 "get_episode" => match args["document"].as_str().filter(|d| !d.is_empty()) {
-                    Some(key) => {
-                        document_text(reads, &store, who, key, args).await
-                    }
+                    Some(key) => document_text(reads, &store, who, key, args).await,
                     None => episode_page::get(reads, &store, who, args).await,
                 },
                 "query_memory" => run_query(session, &store, who, &args["query"]).await,
@@ -14224,26 +14297,22 @@ async fn mcp(
                     }
                     run_query(session, &store, who, &ir).await
                 }
-                "remember_memory" if !may_write => Err(ToolError(format!(
-                    "{} only reads: it is a reader key (a writer or ingest key may write to {scope})",
-                    who.user()
-                ))
-                .into()),
+                "remember_memory" if !may_write => {
+                    Err(ToolError(reads_only_why(who, via, Some(scope))).into())
+                }
                 "remember_memory" if writes == Writes::Inbox => remember(state, who, args).await,
-                "remember_memory" if writes == Writes::Scope => match remember_for(state, who, args) {
-                    Err(e) => Err(e),
-                    Ok(args) => remember_here(state, &store, scope, who, &args).await,
-                },
-                "forget_memory" if !may_write => Err(ToolError(format!(
-                    "{} only reads: it is a reader key",
-                    who.user()
-                ))
-                .into()),
-                "close_memory" if !may_write => Err(ToolError(format!(
-                    "{} only reads: it is a reader key",
-                    who.user()
-                ))
-                .into()),
+                "remember_memory" if writes == Writes::Scope => {
+                    match remember_for(state, who, args) {
+                        Err(e) => Err(e),
+                        Ok(args) => remember_here(state, &store, scope, who, &args).await,
+                    }
+                }
+                "forget_memory" if !may_write => {
+                    Err(ToolError(reads_only_why(who, via, None)).into())
+                }
+                "close_memory" if !may_write => {
+                    Err(ToolError(reads_only_why(who, via, None)).into())
+                }
                 "close_memory" if writes == Writes::Scope => close(state, &store, scope, who, args)
                     .await
                     .map(|(fact, ep)| format!("ended fact {fact}; the reason is episode {ep}")),
@@ -14251,24 +14320,41 @@ async fn mcp(
                     let eid = args["episode_id"].as_str().unwrap_or_default();
                     // One fact, not a note: ended as close_memory ends one (history kept), which the default tools
                     // don't list, so an agent asked to forget one part of a note has a way to.
-                    let fact = args["fact_id"].as_str().filter(|f| eid.is_empty() && !f.trim().is_empty());
-                    let matching =
-                        args["matching"].as_str().filter(|m| eid.is_empty() && !m.trim().is_empty());
+                    let fact = args["fact_id"]
+                        .as_str()
+                        .filter(|f| eid.is_empty() && !f.trim().is_empty());
+                    let matching = args["matching"]
+                        .as_str()
+                        .filter(|m| eid.is_empty() && !m.trim().is_empty());
                     // One sentence of a note of theirs, from it and from what quotes it, before any fact holds it.
-                    let sentence = args["sentence"].as_str().filter(|t| !eid.is_empty() && !t.trim().is_empty());
+                    let sentence = args["sentence"]
+                        .as_str()
+                        .filter(|t| !eid.is_empty() && !t.trim().is_empty());
                     match (fact, matching) {
                         _ if sentence.is_some() => {
-                            Box::pin(forget_sentence(&store, scope, who, eid.trim(), sentence.unwrap_or_default()))
-                                .await
+                            Box::pin(forget_sentence(
+                                &store,
+                                scope,
+                                who,
+                                eid.trim(),
+                                sentence.unwrap_or_default(),
+                            ))
+                            .await
                         }
                         (Some(f), _) => Box::pin(forget_fact(&store, scope, who, f.trim())).await,
                         // Words, not an id: the caller's own notes that hold them, forgetting nothing yet.
-                        (None, Some(m)) => Box::pin(forget_matching(session, &store, scope, who, m)).await,
+                        (None, Some(m)) => {
+                            Box::pin(forget_matching(session, &store, scope, who, m)).await
+                        }
                         (None, None) => forget(state, &store, scope, who, eid).await,
                     }
                 }
                 "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
                 "skills" => skills_text(session, &store, who, args).await,
+                // A viewer records and grades nothing: not even a run of theirs from before they were one.
+                "record_run" | "reward_run" if via.read_only => {
+                    Err(ToolError(reads_only_why(who, via, None)).into())
+                }
                 "record_run" if writes == Writes::Scope => {
                     record_run(state, &store, scope, who, via, args)
                         .await
@@ -14286,14 +14372,24 @@ async fn mcp(
                         .map(|id| format!("reward recorded on run {id}"))
                         .map_err(runs_error)
                 }
-                "feedback_memory" if writes == Writes::Scope => {
-                    crate::feedback::give(&store, scope, who, via.is_person() || state.fixed(), args)
-                        .await
-                        .map(|id| format!("feedback on fact {id} recorded"))
-                        .map_err(|e| match e.downcast_ref::<crate::feedback::Refused>() {
-                            Some(r) => ToolError(r.to_string()).into(),
-                            None => e,
-                        })
+                "feedback_memory" if via.read_only => {
+                    Err(ToolError(reads_only_why(who, via, None)).into())
+                }
+                "feedback_memory" if writes == Writes::Scope => crate::feedback::give(
+                    &store,
+                    scope,
+                    who,
+                    via.is_person() || state.fixed(),
+                    args,
+                )
+                .await
+                .map(|id| format!("feedback on fact {id} recorded"))
+                .map_err(|e| match e.downcast_ref::<crate::feedback::Refused>() {
+                    Some(r) => ToolError(r.to_string()).into(),
+                    None => e,
+                }),
+                "log_answer" if via.read_only => {
+                    Err(ToolError(reads_only_why(who, via, None)).into())
                 }
                 "log_answer" if writes == Writes::Scope => {
                     crate::qa_log::log(&store, scope, who, args)
@@ -14307,7 +14403,10 @@ async fn mcp(
                 "start_session" if writes == Writes::Scope => {
                     // What the user and their team asked to be remembered is handed back with it, picked while the
                     // session opens (its advice routes meanwhile), so the start waits for the slower of the two.
-                    let context = args["context"].as_str().map(str::trim).filter(|c| !c.is_empty());
+                    let context = args["context"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty());
                     let agent = args["max_chars"].is_null();
                     // A start refused (at the day's most, say) answers at once: the notes are not waited for.
                     let started = tokio::try_join!(
@@ -14336,7 +14435,10 @@ async fn mcp(
                                 None if agent && purpose::asks(&store, scope).await => {
                                     (crate::keep::newest(remembered), None)
                                 }
-                                None => (Default::default(), Some((remembered.0.len(), remembered.1.len()))),
+                                None => (
+                                    Default::default(),
+                                    Some((remembered.0.len(), remembered.1.len())),
+                                ),
                             };
                             Ok::<_, anyhow::Error>(notes)
                         }),
@@ -14346,7 +14448,14 @@ async fn mcp(
                             // What the person opened with, in their words: the preferences in it are kept.
                             if args["keep"].as_bool() != Some(false) {
                                 let said = args["context"].as_str().unwrap_or_default();
-                                crate::sessions::keep_later(&store, scope, &l, &provenance(who, ""), said, false);
+                                crate::sessions::keep_later(
+                                    &store,
+                                    scope,
+                                    &l,
+                                    &provenance(who, ""),
+                                    said,
+                                    false,
+                                );
                             }
                             crate::sessions::notes_at_start(
                                 scope,
@@ -14354,10 +14463,23 @@ async fn mcp(
                                 &l.answer_id,
                                 later.is_some_and(|(m, t)| m + t > 0),
                             );
-                            note_recalled(&store, session, who, &l.answer_id, "start", &remembered.0);
-                            let out =
-                                session_started(&l, &served, session.vis().episode_type_counts(who));
-                            (l.answer_id.clone(), crate::keep::with_remembered(out, remembered, later))
+                            note_recalled(
+                                &store,
+                                session,
+                                who,
+                                &l.answer_id,
+                                "start",
+                                &remembered.0,
+                            );
+                            let out = session_started(
+                                &l,
+                                &served,
+                                session.vis().episode_type_counts(who),
+                            );
+                            (
+                                l.answer_id.clone(),
+                                crate::keep::with_remembered(out, remembered, later),
+                            )
                         })
                         .map_err(runs_error);
                     // What the person did lately, after the start: the log is read (cached) once the session is in it.
@@ -14369,11 +14491,9 @@ async fn mcp(
                         Err(e) => Err(e),
                     }
                 }
-                "end_session" if !may_write => Err(ToolError(format!(
-                    "{} only reads: it is a reader key",
-                    who.user()
-                ))
-                .into()),
+                "end_session" if !may_write => {
+                    Err(ToolError(reads_only_why(who, via, None)).into())
+                }
                 "end_session" if writes == Writes::Scope => {
                     end_session(state, &store, scope, who, via, args)
                         .await
@@ -14381,8 +14501,10 @@ async fn mcp(
                         .map_err(runs_error)
                 }
                 "get_advice" => {
-                    Box::pin(get_advice_tool(state, session, &store, scope, who, via, writes, args, hook))
-                        .await
+                    Box::pin(get_advice_tool(
+                        state, session, &store, scope, who, via, writes, args, hook,
+                    ))
+                    .await
                 }
                 "list_briefs" => list_briefs(session, &store, who, args)
                     .await
@@ -14399,7 +14521,9 @@ async fn mcp(
                         // What the refresh wrote: the session was pinned before it (if it can't be pinned
                         // again, the brief is served as of before).
                         let fresh = match &refreshed {
-                            Some(_) if session.on_main_now() => store.pin(session.scope(), MAIN).await.ok(),
+                            Some(_) if session.on_main_now() => {
+                                store.pin(session.scope(), MAIN).await.ok()
+                            }
                             _ => None,
                         };
                         crate::brief::brief(fresh.as_ref().unwrap_or(session), &store, who, subject)
@@ -15616,6 +15740,9 @@ fn session_tools() -> Vec<Value> {
 /// The ACL a caller's own record (a run's trace, a session's transcript) is kept to: theirs alone (a server
 /// that identifies no one has one caller, so its groups there, never `*`).
 fn own_acl(state: &State, who: &Principal, via: &SignIn, what: &str) -> Result<Vec<String>> {
+    if via.read_only {
+        return Err(crate::runs::Refused(reads_only_why(who, via, None)).into());
+    }
     if !(via.is_person() || state.fixed()) {
         return Err(crate::runs::Refused(format!(
             "a {what} is a person's: {} is a key",
@@ -15675,9 +15802,7 @@ async fn open_session(
 )> {
     // A session's steps are writes (a log row, the conversation's episode): never a reader key's.
     if !via.may_write() {
-        return Err(
-            crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
-        );
+        return Err(crate::runs::Refused(reads_only_why(who, via, None)).into());
     }
     let acl = own_acl(state, who, via, "session")?;
     // A recorder key's session for a member is marked so ([`crate::sessions::RECORDED`]).
@@ -16020,9 +16145,7 @@ async fn session_advice(
 ) -> Result<std::sync::Arc<crate::sessions::Served>> {
     use crate::sessions::Served;
     if !via.may_write() {
-        return Err(
-            crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
-        );
+        return Err(crate::runs::Refused(reads_only_why(who, via, None)).into());
     }
     let mut l = crate::sessions::active(store, session.scope(), who, id).await?;
     recorder_writes(via, &l)?;
@@ -16192,9 +16315,7 @@ async fn session_moment(
     step: Option<&str>,
 ) -> Result<Option<String>> {
     if !via.may_write() {
-        return Err(
-            crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
-        );
+        return Err(crate::runs::Refused(reads_only_why(who, via, None)).into());
     }
     let l = Box::pin(crate::sessions::active(store, session.scope(), who, id)).await?;
     crate::phases::mark("session active");
@@ -17069,9 +17190,7 @@ async fn session_fire(
     keep: bool,
 ) -> Result<crate::sessions::Fired> {
     if !via.may_write() {
-        return Err(
-            crate::runs::Refused(format!("{} only reads: it is a reader key", who.user())).into(),
-        );
+        return Err(crate::runs::Refused(reads_only_why(who, via, None)).into());
     }
     // The session first: a stranger to it is told no more than that, whatever the server runs.
     let mut l = crate::sessions::active(store, session.scope(), who, id).await?;
@@ -17422,6 +17541,7 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
         Some(r)
             if r.0.contains("is a key")
                 || r.0.contains("is a reader key")
+                || r.0.contains("a viewer of")
                 || r.0.contains("can't be named") =>
         {
             reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()}))
@@ -18885,6 +19005,19 @@ async fn commit_note(
         );
     }
     Ok((id, readers))
+}
+
+/// Why `who` may not write here: a viewer of the org they read ([`SignIn::read_only`]), or a reader key (which a
+/// writer or ingest key of `scope` could stand in for).
+fn reads_only_why(who: &Principal, via: &SignIn, scope: Option<&Scope>) -> String {
+    match (via.read_only, scope) {
+        (true, _) => format!("{} only reads: they are a viewer of this org", who.user()),
+        (false, Some(s)) => format!(
+            "{} only reads: it is a reader key (a writer or ingest key may write to {s})",
+            who.user()
+        ),
+        (false, None) => format!("{} only reads: it is a reader key", who.user()),
+    }
 }
 
 /// Where `remember_memory` and `/remember` write for this caller. An org's or team's memory the directory gave

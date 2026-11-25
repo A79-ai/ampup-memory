@@ -37,6 +37,8 @@ import {
 import { closedValues, ValueField } from "./schema";
 import type { Focus, OrgType, Selection } from "./types";
 import { CopyId, EmptyState, ErrorState, Icon, Skeleton } from "./ui";
+import { useCanWrite } from "./writes";
+import { READS_ONLY } from "../transport";
 import "./review.css";
 
 const errorOf = (e: unknown) =>
@@ -1333,6 +1335,7 @@ function ConflictCard({
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [done, setDone] = useState<Resolution | null>(null);
+  const writes = useCanWrite();
   const ids: [string, string] = [c.facts[0].fact_id, c.facts[1].fact_id];
 
   const resolve = (how: { keep: string } | { value: string }) => {
@@ -1349,7 +1352,8 @@ function ConflictCard({
       },
     );
   };
-  const live = c.can_resolve && !done;
+  // A viewer resolves nothing, not even a conflict on an entity they own.
+  const live = c.can_resolve && !done && writes;
   return (
     <div className={`card rv-conflict ${done ? "rv-resolved" : ""}`}>
       <div className="rv-change-head rv-conflict-head">
@@ -1434,6 +1438,8 @@ function ConflictCard({
             </button>
           )}
         </div>
+      ) : c.can_resolve && !writes ? (
+        <p className="muted rv-small rv-resolve">{READS_ONLY}: you read this conflict, and resolve none.</p>
       ) : (
         <p className="muted rv-small rv-resolve">
           {c.owner ? `Only ${c.owner === me ? "you" : c.owner}` : "Only an org admin"}
@@ -1927,6 +1933,8 @@ function TransferButton({
   const [open, setOpen] = useState(false);
   const [to, setTo] = useState("");
   const [busy, setBusy] = useState(false);
+  const writes = useCanWrite();
+  if (!writes) return null;
   if (!open)
     return (
       <button className="link rv-small" onClick={() => setOpen(true)}>
@@ -2042,6 +2050,7 @@ function ProposalPane({
   const [rejecting, setRejecting] = useState(false);
   const [note, setNote] = useState("");
   const [err, setErr] = useState<string | null>(null);
+  const writes = useCanWrite();
 
   if (r.error && !v) return <ErrorState message={r.error} onRetry={r.reload} />;
   if (!v) return <Skeleton rows={6} />;
@@ -2056,7 +2065,9 @@ function ProposalPane({
   const last = required && !mine && waiting.length === 1;
   // An org admin who isn't an owner may decide too: their approval publishes for every owner.
   const asAdmin = admin && !required;
-  const canDecide = (required || asAdmin) && v.status === "pending_review" && !mine;
+  const mayDecide = (required || asAdmin) && v.status === "pending_review" && !mine;
+  // A viewer decides nothing, not even on an entity they own.
+  const canDecide = mayDecide && writes;
   const decisions = v.decisions ?? [];
   const rejection = decisions.find((d) => !d.approve);
   const byAdmin = decisions.find((d) => d.approve && d.admin);
@@ -2134,7 +2145,8 @@ function ProposalPane({
               </span>
               <button
                 className="btn"
-                disabled={busy !== null}
+                disabled={busy !== null || !writes}
+                title={writes ? undefined : READS_ONLY}
                 onClick={() => {
                   setBusy("repropose");
                   review.repropose(sel, p.branch).then(
@@ -2322,6 +2334,8 @@ function ProposalPane({
                   </form>
                 )}
               </div>
+            ) : mayDecide ? (
+              <p className="rv-small muted">{READS_ONLY}: you read this review, and decide none.</p>
             ) : required && mine && v.status === "pending_review" ? (
               <p className="rv-small muted">
                 You approved. Waiting on {waiting.map((o) => o).join(", ")}.

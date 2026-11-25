@@ -31,6 +31,18 @@ pub(super) async fn handle(
     )?;
     let reader = as_member(who, org);
     let admin = dir.is_admin(who.user(), via, org);
+    // A viewer reads the review lists and the graph, and changes nothing: no owner, proposal, decision or fact.
+    let reads = matches!(
+        field("op"),
+        "entity_owners" | "list_proposals" | "entity_graph" | "get_proposal" | "list_conflicts"
+    );
+    if !reads && dir.reads_only(who.user(), via, &scope) {
+        return Err(crate::people::directory::Refused(format!(
+            "{} only reads: they are a viewer of org {org}",
+            who.user()
+        ))
+        .into());
+    }
     let result = match field("op") {
         "add_fact" | "check_conflicts" | "list_conflicts" | "resolve_conflict" => {
             Ok(super::conflict_ops::handle(store, &reader, admin, &scope, req).await?)
