@@ -584,6 +584,37 @@
     font-size: var(--t-base);
     line-height: 1.65;
   }
+  /* A citation in an answer: a small pill per subject, opening it. */
+  .pg-cite {
+    display: inline-flex;
+    align-items: center;
+    max-width: 22ch;
+    margin: 0 2px;
+    padding: 0 7px;
+    height: 18px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--ink-2);
+    font: 500 11px / 1 var(--font);
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    vertical-align: 1px;
+    cursor: pointer;
+  }
+  .pg-cite.mono {
+    font-family: var(--mono);
+  }
+  button.pg-cite:hover {
+    border-color: var(--line-strong);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .pg-cite-unknown {
+    cursor: default;
+    color: var(--muted);
+  }
   .pg-stopped {
     color: var(--warn);
     font-size: var(--t-xs);

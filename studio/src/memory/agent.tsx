@@ -6,7 +6,7 @@ import { advice, Marked, SESSION, tool } from "./ask";
 import { entityName, humanize, short, when } from "./format";
 import { EntityLink } from "./layouts";
 import { Markdown } from "./markdown";
-import { readSearch, type Found } from "./searchText";
+import { citeIndex, citeParts, readSearch, type Cited, type Found } from "./searchText";
 import { adviceStarters, type AdviceEntry, type Starter } from "./starters";
 import type { Fact, Focus, Listing, Selection } from "./types";
 import { ErrorState, Icon, Skeleton } from "./ui";
@@ -1056,6 +1056,9 @@ function Answer({
     );
   const { run } = result;
   const ran = run.steps.filter((s) => s.ran).length;
+  const cited = citeIndex(
+    run.steps.filter((s) => s.ran && !s.error && s.tool === "search_memory").map((s) => s.text),
+  );
   return (
     <div className="pg-answer">
       {run.steps.length > 0 && (
@@ -1069,7 +1072,14 @@ function Answer({
         <div className="pg-stopped">{STOPPED[run.stopped] ?? run.stopped}</div>
       )}
       <div className="pg-md">
-        {run.answer ? <Markdown text={run.answer} /> : <span className="pg-muted">No answer.</span>}
+        {run.answer ? (
+          <Markdown
+            text={run.answer}
+            cite={(inside) => <Citation parts={citeParts(inside).map(cited)} onFocus={onFocus} />}
+          />
+        ) : (
+          <span className="pg-muted">No answer.</span>
+        )}
       </div>
       <div className="pg-meta">
         <span>{modelName(run.model || arm.model)}</span>
@@ -1091,6 +1101,51 @@ function Answer({
       {run.answer && <RememberThis sel={sel} question={question} answer={run.answer} />}
       <WhyAnswer run={run} sel={sel} />
     </div>
+  );
+}
+
+/**
+ * An answer's citation (`[e6 @347, e2 @876]`), one pill per subject it cites: the subject's name, opening it; an
+ * episode the search listed where no subject carries the marker; the marker as written where neither is known.
+ */
+function Citation({ parts, onFocus }: { parts: Cited[]; onFocus: (f: Focus) => void }) {
+  const shown = parts.filter(
+    (p, i) => !p.entity || parts.findIndex((q) => q.entity === p.entity) === i,
+  );
+  return (
+    <>
+      {shown.map((p) =>
+        p.entity ? (
+          <button
+            key={p.marker}
+            type="button"
+            className="pg-cite"
+            title={`${p.entity} · cited as ${p.marker}`}
+            onClick={() => onFocus({ kind: "entity", path: entityPath(p.entity!) })}
+          >
+            {entityName(p.entity).name}
+          </button>
+        ) : p.episode ? (
+          <button
+            key={p.marker}
+            type="button"
+            className="pg-cite mono"
+            title={`Episode ${p.episode} · cited as ${p.marker}`}
+            onClick={() => onFocus({ kind: "episode", id: p.episode! })}
+          >
+            {short(p.episode)}
+          </button>
+        ) : (
+          <span
+            key={p.marker}
+            className="pg-cite pg-cite-unknown mono"
+            title="Not in a search it made"
+          >
+            {p.marker}
+          </span>
+        ),
+      )}
+    </>
   );
 }
 
