@@ -3588,7 +3588,9 @@ pub async fn search(
 /// (the visibility state), the embedding model, and the fact and passage indexes with their index files: one
 /// query of each, for row ids only, so no row is read for anyone.
 pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
+    let running = crate::running::running(format!("warm {scope}: main's state"));
     store.pin(scope, crate::MAIN).await?;
+    running.step(format!("warm {scope}: fact index and tail"));
     let query = "warm up";
     // Without the embedding model (not fetched, and offline), the rest still warms: searches rank by keyword.
     // A remote embedding is the scope's org's to count.
@@ -3625,6 +3627,7 @@ pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
             rows::ids(scan).await?;
         }
     }
+    running.step(format!("warm {scope}: passages"));
     passages::warm(store, scope, query, q.as_ref()).await?;
     // The parts' rows, held in memory in the background once the index files the first searches need are in, so
     // reading them doesn't hold those up.

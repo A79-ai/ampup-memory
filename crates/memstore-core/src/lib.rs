@@ -36,6 +36,7 @@ pub mod platform;
 pub mod query;
 pub mod retention;
 pub mod retry;
+pub mod running;
 pub mod search;
 pub mod usage;
 pub mod workspace;
@@ -8715,8 +8716,9 @@ impl Store {
             decisions,
         );
         let key = key.clone();
+        let running = running::running(format!("visibility build {} {}", key.0, key.1));
         let build = async move {
-            let _building = (held, building, side);
+            let _building = (held, building, side, running);
             let pinned = pinned.as_ref().map(|(p, h)| (p.as_str(), h.as_slice()));
             store
                 .view_built(&branch, pinned, key, tables, stamp, read_at)

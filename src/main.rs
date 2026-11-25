@@ -1321,6 +1321,14 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 /// jemalloc's counters for the memory log: what is allocated, what its pages hold resident, and the
 /// difference, the freed memory it hasn't returned yet.
+/// jemalloc's bytes allocated now, for the memory log's jumps.
+#[cfg(not(feature = "dylib"))]
+fn jemalloc_allocated() -> Option<usize> {
+    use tikv_jemalloc_ctl::{epoch, stats};
+    epoch::advance().ok()?;
+    stats::allocated::read().ok()
+}
+
 #[cfg(not(feature = "dylib"))]
 fn jemalloc_stats() -> String {
     use tikv_jemalloc_ctl::{epoch, stats};
@@ -1361,6 +1369,8 @@ fn main() -> Result<()> {
     }
     #[cfg(not(feature = "dylib"))]
     let _ = memstore::metrics::ALLOCATOR_STATS.set(jemalloc_stats);
+    #[cfg(not(feature = "dylib"))]
+    let _ = memstore::metrics::ALLOCATED.set(jemalloc_allocated);
     let cli = Cli::parse();
     if let Some(c) = &cli.context {
         memstore::people::client::override_context(c);

@@ -1907,6 +1907,17 @@ pub async fn serve_with(
         gib(index_metadata),
         gib(search::flat_budget()),
     );
+    // A jump in the memory allocated of `AMPUP_MEMORY_JUMP_MB` (default 1024) or more, with what ran then
+    // (`crate::running`); 0 turns it off.
+    let jump_mb = std::env::var("AMPUP_MEMORY_JUMP_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(1024);
+    if jump_mb > 0
+        && let Some(allocated) = crate::metrics::ALLOCATED.get().copied()
+    {
+        tokio::spawn(crate::running::watch_jumps(allocated, jump_mb << 20));
+    }
     if memory_every > 0 {
         let st = state.clone();
         tokio::spawn(async move {
@@ -2244,6 +2255,7 @@ async fn listen(
                     // `/mcp/hook` apart from `/mcp`, and each console page's route apart from `other`.
                     let route = audit::metric_route(req.uri().path());
                     let started = Instant::now();
+                    let _running = crate::running::running(format!("request {route}"));
                     // Its lines name the org it selected, then the one its scope is in (`log_org`).
                     // An alias is taken as the org it names, from here on ([`named_org`]).
                     let selected = named_org(&state, &mut req).await;
@@ -4909,8 +4921,10 @@ async fn keep_warm(st: Arc<State>) {
         }
         for scope in scopes {
             let t = Instant::now();
+            let running = crate::running::running(format!("keep-warm {scope}: search"));
             let touched = async {
                 search::warm(&store, &scope).await?;
+                running.step(format!("keep-warm {scope}: qa_log"));
                 crate::qa_log::warm(&store, &scope).await
             };
             match Store::refreshing_after(fresh_enough, touched).await {
@@ -13497,6 +13511,7 @@ async fn mcp(
         "tools/call" => {
             crate::phases::mark("call");
             let name = req["params"]["name"].as_str().unwrap_or_default();
+            let _running = crate::running::running(format!("tool {name}"));
             // The advice and session tools carry what a person typed: masked before anything reads it.
             let said = matches!(name, "get_advice" | "start_session" | "end_session").then(|| {
                 let mut a = said_redacted(req["params"]["arguments"].clone());
