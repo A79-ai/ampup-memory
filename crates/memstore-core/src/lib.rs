@@ -10143,6 +10143,41 @@ impl Store {
         targets: &[AclTarget],
         acl: &[String],
     ) -> Result<usize> {
+        // Counted once the revoke below ends too, as it was when both ran under one guard.
+        let _losing = Losing::of(scope.namespace());
+        let (changed, held) = self.change_acl_or_hold(scope, actor, targets, acl).await?;
+        if !held.is_empty() {
+            self.revoke_held(scope, actor, &held).await?;
+            eprintln!(
+                "ACL change in {scope} by {actor}: {changed} episodes changed, {} wait for their facts' owners: {}",
+                held.len(),
+                held.iter()
+                    .map(|e| e.episode_id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            return Err(
+                anyhow::Error::new(governance::OwnerApprovalRequired).context(format!(
+                    "{} episodes changed, {} left as they were",
+                    changed,
+                    held.len()
+                )),
+            );
+        }
+        Ok(changed)
+    }
+
+    /// [`Store::change_acl_all`], short of taking anything away from the episodes that wait for their facts'
+    /// owners: those are left exactly as they were and returned (under the new ACL, as [`Store::revoke_held`] takes
+    /// them), with how many changed. Only for a caller that knows no one reads them now (a record under an entry no
+    /// reader holds), so that there is no reader to take them from; any other caller revokes what it narrows.
+    pub async fn change_acl_or_hold(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        targets: &[AclTarget],
+        acl: &[String],
+    ) -> Result<(usize, Vec<Episode>)> {
         let _losing = Losing::of(scope.namespace());
         // What this store wrote lately and this change may take away is no longer held as written here
         // ([`SentHere`]): the episodes it names, or, naming a source, all of the scope's.
@@ -10252,25 +10287,7 @@ impl Store {
                 Err(e) => return Err(e),
             }
         }
-        if !held.is_empty() {
-            self.revoke_held(scope, actor, &held).await?;
-            eprintln!(
-                "ACL change in {scope} by {actor}: {changed} episodes changed, {} wait for their facts' owners: {}",
-                held.len(),
-                held.iter()
-                    .map(|e| e.episode_id.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            return Err(
-                anyhow::Error::new(governance::OwnerApprovalRequired).context(format!(
-                    "{} episodes changed, {} left as they were",
-                    changed,
-                    held.len()
-                )),
-            );
-        }
-        Ok(changed)
+        Ok((changed, held))
     }
 
     /// The source deleted some records (a Slack message, a channel, a CRM record): retract what `target`

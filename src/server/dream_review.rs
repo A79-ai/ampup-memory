@@ -772,7 +772,8 @@ async fn review(
     if id.is_empty() {
         return Err(Invalid("id names the decision".into()).into());
     }
-    let all = decisions(store, scope, reader, true).await?.decisions;
+    let read = decisions(store, scope, reader, true).await?;
+    let all = read.decisions;
     let Some(d) = all.iter().find(|d| d.id == id && d.readable) else {
         return Err(Refused(format!(
             "no decision {id:?} in {scope} whose facts you may read"
@@ -835,10 +836,32 @@ async fn review(
             .commit_derived(scope, who.user(), &[mark], &[], &[], &[])
             .await
     };
+    // A record no one reads (waiting, or taken back) that its audience may read only once the owners of what it
+    // rests on approve stays as it is: taking it from no one would leave it under `FORGOTTEN` alone with no review
+    // to say why, which reads as `released`.
+    let unread = read.eps.get(&d.id).is_some_and(|e| {
+        !e.acl.is_empty() && e.acl.iter().all(|a| a == WAITING_ACL || a == FORGOTTEN)
+    });
     let changed = async {
-        store
-            .change_acl_all(scope, who.user(), &[AclTarget::Episode(d.id.clone())], &acl)
-            .await
+        let targets = [AclTarget::Episode(d.id.clone())];
+        if !unread {
+            return store
+                .change_acl_all(scope, who.user(), &targets, &acl)
+                .await
+                .map(drop);
+        }
+        let (_, held) = store
+            .change_acl_or_hold(scope, who.user(), &targets, &acl)
+            .await?;
+        match held.is_empty() {
+            true => Ok(()),
+            false => Err(
+                anyhow::Error::new(crate::governance::OwnerApprovalRequired).context(format!(
+                    "the owners of what it rests on must approve its audience reading it: it is still {}",
+                    d.status
+                )),
+            ),
+        }
     };
     if action == Action::Apply {
         changed.await?;
