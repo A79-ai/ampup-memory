@@ -1231,6 +1231,9 @@ pub(crate) fn typed_in(text: &str, turns: bool) -> Vec<crate::keep::Typed> {
         .collect()
 }
 
+/// The background readings [`keep_later`] runs at once: each reads its scope's kept notes whole.
+static KEEPING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 /// Keeps, in the background, the preferences the person shows in what they typed into session `l` (`text`, read as
 /// [`typed_in`] reads it), signed `signed` ([`crate::keep::from_user`]): each message once ([`KEEP_READ`]). Never
 /// from a recorder key's session (the key's account of their work isn't their words) or a program's, and never
@@ -1268,6 +1271,11 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
     let (store, scope, l, signed) = (store.clone(), scope.clone(), l.clone(), signed.to_string());
     let org = scope.org_name().map(str::to_string);
     tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+        // One reading at a time per process: each reads the scope's kept notes whole (staging's backfill of
+        // thousands of sessions started one per session, and their reads held ~0.4 GB more every 10 minutes).
+        let Ok(_turn) = KEEPING.acquire().await else {
+            return;
+        };
         let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
         let said: Vec<_> = typed.iter().map(|t| words_of(&t.said)).collect();
         if let Err(e) =
