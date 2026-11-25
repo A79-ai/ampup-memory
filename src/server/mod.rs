@@ -7188,7 +7188,9 @@ async fn handle(
         // - `activity`: whether the org shows its people's activity, without which `activity` and `advice_trail`
         //   are refused to its admins too;
         // - `review`: owner review and the entity graph (`entity_owners`, proposals, conflicts): whoever reads the org;
-        // - `lessons`: what the memory learned (`/lessons`): whoever reads the org.
+        // - `lessons`: what the memory learned (`/lessons`): whoever reads the org;
+        // - `advice_everyone`: every person's own advice at once (`advice_usage` with `"person": "*"`): the
+        //   platform's operator, or a super admin, signed in as themselves, who read all of the org's memory.
         // `/admin` itself is refused to every key (a directory key manages its org's members only), to a provisioner
         // and on a server that identifies no one.
         let org = scope.as_ref().ok().and_then(|s| s.org_name());
@@ -7198,6 +7200,7 @@ async fn handle(
                     && via.provisioner.is_none()
                     && via.key.is_none();
                 let orgs = memberships.as_object().into_iter().flat_map(|m| m.keys());
+                let reads_all = manages && (operator_reads(&via) || super_admin_reads(&via));
                 orgs.map(|o| {
                     let member = d.resolve(who.user(), &via, Some(o), None).is_ok();
                     let can = json!({
@@ -7205,6 +7208,7 @@ async fn handle(
                         "activity": d.shows_activity(o),
                         "review": manages && member,
                         "lessons": reads && member,
+                        "advice_everyone": reads_all && reads,
                     });
                     (o.clone(), can)
                 })

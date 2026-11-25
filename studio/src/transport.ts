@@ -206,6 +206,11 @@ const PROBES: Record<"admin" | "review" | "lessons", [Area, Record<string, unkno
 /** Each capability resolved to yes or no (a probed one once its probe answers; until then, no). */
 export type Resolved = {
   admin: boolean;
+  /**
+   * Reads every person's own advice at once (`advice_usage` with `person: "*"`): the platform's operator, signed in as
+   * themselves, for support. Only `/me` says it (`advice_everyone`); no probe asks.
+   */
+  everyone: boolean;
   review: boolean;
   agent: boolean;
   lessons: boolean;
@@ -224,7 +229,13 @@ interface MeCapabilities {
   memberships?: Record<string, { role?: string } | null>;
   capabilities?: Record<
     string,
-    { admin?: boolean; activity?: boolean; review?: boolean; lessons?: boolean }
+    {
+      admin?: boolean;
+      activity?: boolean;
+      review?: boolean;
+      lessons?: boolean;
+      advice_everyone?: boolean;
+    }
   >;
 }
 
@@ -238,7 +249,9 @@ interface MeCapabilities {
 async function told(
   t: Transport,
   sel: Selection,
-): Promise<{ can?: Record<keyof typeof PROBES, boolean>; write: boolean } | undefined> {
+): Promise<
+  { can?: Record<keyof typeof PROBES, boolean>; write: boolean; everyone: boolean } | undefined
+> {
   let me: MeCapabilities;
   try {
     me = await t.call<MeCapabilities>(sel, "me");
@@ -249,8 +262,9 @@ async function told(
     all && typeof all === "object" ? (all[sel.org] ?? (me.org ? all[me.org] : undefined)) : undefined;
   const write = inOrg(me?.memberships)?.role !== "viewer";
   const c = inOrg(me?.capabilities);
-  if (!me?.capabilities || typeof me.capabilities !== "object") return { write };
+  if (!me?.capabilities || typeof me.capabilities !== "object") return { write, everyone: false };
   return {
+    everyone: c?.advice_everyone === true,
     can: {
       admin: c?.admin === true && c.activity !== false,
       review: c?.review === true,
@@ -283,6 +297,7 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
   const [admin, review, lessons] = await Promise.all([one("admin"), one("review"), one("lessons")]);
   return {
     admin,
+    everyone: said?.everyone ?? false,
     review,
     agent: caps.agent ?? false,
     lessons,
@@ -297,6 +312,7 @@ export function given(t: Transport): Resolved {
   const c = t.capabilities;
   return {
     admin: c.admin === true,
+    everyone: false,
     review: c.review === true,
     agent: c.agent === true,
     lessons: c.lessons === true,

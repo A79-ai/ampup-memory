@@ -6,7 +6,7 @@ import { when } from "../memory/format";
 import { useOption } from "../memory/hashOptions";
 import { Markdown } from "../memory/markdown";
 import { LessonsFor } from "./Learned";
-import { RangeSeg, scopeText, useAdviceScope } from "./adviceScope";
+import { EVERYONE, RangeSeg, WhoseSeg, scopeText, useAdviceScope } from "./adviceScope";
 import type { Selection } from "../memory/types";
 
 // Studio's Advice page: each team note agents were given, how often and to how many people, how those sessions
@@ -16,6 +16,7 @@ import type { Selection } from "../memory/types";
 // (`/admin {op: "ratify_advice"}`), and find the evidence and lookup tables under "Details". The note picked
 // is in the link (`#/advice?note=<key>`); where a note was learned from, run by run, is on the Advice tab (Learned.tsx).
 // Every total here is counted as Learned counts it (adviceScope.tsx): the window and whose own notes, in the link.
+// The platform's operator may count every person's own notes at once (`person=*`), each named by whose it is.
 
 interface Session {
   id: string;
@@ -69,7 +70,15 @@ interface Usage {
   since?: number;
   /** Whose own notes stand in for the reader's (an engine that takes `person` echoes it). */
   person?: string | null;
+  /** Every person's own notes are counted (`person: "*"`, the operator's view), each with its `owner`. */
+  everyone?: boolean;
 }
+
+/**
+ * A note's id on this page (the link's `note`, the list's key): its key, and for a person's own, whose it is too, as
+ * two people's own notes for the same kind of task share a key.
+ */
+const noteId = (a: Advice) => (a.mine && a.owner ? `${a.key}@${a.owner}` : a.key);
 
 /** Waiting for an admin: used, and neither ratified nor held back. */
 const waiting = (a: Advice) => !a.mine && a.used > 0 && !a.ratified && !a.held;
@@ -136,12 +145,15 @@ function Outcome({ s }: { s: Session }) {
 export function AdvicePage({
   sel,
   admin,
+  everyone = false,
   onTrace,
   onLearned,
   diagnostics,
 }: {
   sel: Selection;
   admin: boolean;
+  /** The platform's operator: may count every person's own notes at once (`person=*`). */
+  everyone?: boolean;
   /** Opens a session's transcript. */
   onTrace: (id: string) => void;
   /** Opens a lesson on the Advice tab (every lesson, by whose): `key`, or `key@owner` for a person's own. */
@@ -150,7 +162,7 @@ export function AdvicePage({
   diagnostics?: React.ReactNode;
 }) {
   // In the link, so Home's "this week" opens it at 7 days, and Learned beside it counts the same window and notes.
-  const { range, setRange, days, person } = useAdviceScope(admin);
+  const { range, setRange, days, person, setPerson } = useAdviceScope(admin, everyone);
   const [n, setN] = useState(0);
   const [got, setGot] = useState<{ key: string; data?: Usage; error?: unknown } | null>(null);
   const key = JSON.stringify([sel.org, sel.team, sel.branch, days, person, n]);
@@ -196,7 +208,10 @@ export function AdvicePage({
     );
   }, [all, filter, query]);
   // The note the link names, opened on a page of its own; none: the list.
-  const chosen = picked ? all.find((a) => a.key === picked) : undefined;
+  // By its id, or by its key alone for a link from before owners were in it.
+  const chosen = picked
+    ? (all.find((a) => noteId(a) === picked) ?? all.find((a) => a.key === picked))
+    : undefined;
   const totals = all.reduce(
     (t, a) => ({
       used: t.used + a.used,
@@ -219,12 +234,19 @@ export function AdvicePage({
           What agents were given, how often, and how it went
           {data && !data.every ? " · the sessions listed are yours" : ""}
         </span>
+        {everyone && (!person || person === EVERYONE) && (
+          <WhoseSeg person={person} setPerson={setPerson} />
+        )}
         <RangeSeg range={range} setRange={setRange} />
       </header>
       {data && (
         <p className="ap-scope ap-muted ap-small">
-          {/* The window the server applied (`since`), and whose notes it read (`person`, echoed). */}
-          {scopeText(data.person ?? "", data.since ? days : null, "sessions")}
+          {/* The window the server applied (`since`), and whose notes it read (`person`, echoed; `everyone`). */}
+          {scopeText(
+            data.everyone ? EVERYONE : data.person === EVERYONE ? "" : (data.person ?? ""),
+            data.since ? days : null,
+            "sessions",
+          )}
         </p>
       )}
 
@@ -335,10 +357,10 @@ export function AdvicePage({
             )}
             {list.map((a) => (
               <button
-                key={a.key}
+                key={noteId(a)}
                 className="ap-item"
                 onClick={() => {
-                  setPicked(a.key);
+                  setPicked(noteId(a));
                   setTab("advice");
                   setWent("all");
                 }}
@@ -423,7 +445,7 @@ function Detail({
   const [retry, setRetry] = useState(0);
   const [read, setRead] = useState<{ key: string; sessions?: Session[]; error?: unknown } | null>(null);
   const listed = a.sessions;
-  const readKey = JSON.stringify([sel.org, sel.team, sel.branch, days, person, a.key, reread, retry, !listed]);
+  const readKey = JSON.stringify([sel.org, sel.team, sel.branch, days, person, noteId(a), reread, retry, !listed]);
   useEffect(() => {
     if (listed) return;
     let live = true;
@@ -433,7 +455,13 @@ function Detail({
     ).then(
       (u) =>
         live &&
-        setRead({ key: readKey, sessions: u.advice.find((x) => x.key === a.key)?.sessions ?? [] }),
+        setRead({
+          key: readKey,
+          // Everyone's own notes may share its key: the one whose owner it is.
+          sessions:
+            u.advice.find((x) => x.key === a.key && (person !== EVERYONE || x.owner === a.owner))
+              ?.sessions ?? [],
+        }),
       (error: unknown) => live && setRead({ key: readKey, error }),
     );
     return () => {

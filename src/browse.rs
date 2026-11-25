@@ -124,8 +124,16 @@ pub async fn run(
                 ),
             };
             // One person's own notes instead of the reader's: an admin's view of someone (as `/lessons` reads
-            // them), or the reader naming themselves.
+            // them), or the reader naming themselves. Every person's own notes at once (`"person": "*"`) are the
+            // platform operator's view, for support: only a reader of all of the org's memory, whose own sign-in
+            // already reads what people keep to themselves, never an org's admin or the operator's admin key.
             let person = match req["person"].as_str().filter(|p| !p.is_empty()) {
+                Some(crate::advice::EVERYONE) if !who.reads_all() => {
+                    return Err(bad(
+                        "only the platform's operator reads every person's own advice",
+                    ));
+                }
+                Some(crate::advice::EVERYONE) => Some(crate::advice::EVERYONE.to_string()),
                 Some(p)
                     if !reader.every_session
                         && crate::auth::acl::norm_id(p)

@@ -2268,6 +2268,10 @@ fn session_outcome(l: &crate::qa_log::Logged) -> (Option<bool>, Option<&'static 
     }
 }
 
+/// What `/browse {op: "advice_usage"}` takes as `person` for every person's own notes at once ([`usage`]): only the
+/// platform's operator asks for it, as its support (the server checks).
+pub const EVERYONE: &str = "*";
+
 /// The advice as the advice page reads it (`/browse {op: "advice_usage"}`): each team note `who` may read and each of
 /// `who`'s own (`mine: true`, its key `mine:`-tagged, used in their sessions only: served, or handed its preferences
 /// at a session's start, `recalled`), how many people's sessions since `since` (µs) it was used in across the scope, how many of them went well or wrong
@@ -2276,7 +2280,9 @@ fn session_outcome(l: &crate::qa_log::Logged) -> (Option<bool>, Option<&'static 
 /// else only `who`'s own. The sessions themselves only with `note`, the key of the one note listed then (none: no
 /// note by that key that `who` may read): every note's would make the list megabytes. With `person`, that person's
 /// own notes stand in for `who`'s (an admin's view of someone, as `/lessons` reads them; the caller checks `every`),
-/// each with its `owner`. Counts are the scope's for everyone; no one else's session, question or name is in them. Programs'
+/// each with its `owner`; with [`EVERYONE`], every person's own notes the scope holds do, each with its `owner` (the
+/// operator's view, for support; the caller checks that too), and a `note` names each person's own note by that key.
+/// Counts are the scope's for everyone; no one else's session, question or name is in them. Programs'
 /// sessions ([`crate::sessions::automated`]) are left out.
 pub async fn usage(
     store: &Store,
@@ -2292,24 +2298,30 @@ pub async fn usage(
     let bar = crate::sessions::evidence_bar(store, scope).await?;
     let tallies = crate::sessions::evidence(store, scope).await?;
     let log = crate::qa_log::list(store, scope, None).await?;
-    let owner = person.unwrap_or(who.user());
-    let me = crate::auth::acl::norm_id(owner);
+    let everyone = person == Some(EVERYONE);
+    // Whose own notes are read beside the team's, each as its `owner` is said: the reader's, the person's named, or
+    // every person's whose own space the scope holds ([`own_spaces`]).
+    let owners: Vec<String> = match person {
+        _ if everyone => own_spaces(&session, who),
+        Some(p) => vec![p.to_string()],
+        None => vec![who.user().to_string()],
+    };
+    let reader = crate::auth::acl::norm_id(who.user());
     let mut out = vec![];
-    // The team's notes, then the reader's own (`mine:`): written for them alone and served to them at once, so
+    // The team's notes, then each owner's own (`mine:`): written for them alone and served to them at once, so
     // never ratified, and used where a session was served one or was handed its preferences ([`recalled`]).
     // Someone else's own notes are written for them alone: read as them (as `/lessons` reads them for an admin).
-    let as_owner = crate::Principal::from_parts(me.clone(), vec![]);
-    for space in [Space::team(), Space::mine(owner)] {
-        let mine = space.owner.is_some();
+    let spaces = std::iter::once((Space::team(), None))
+        .chain(owners.iter().map(|o| (Space::mine(o), Some(o.as_str()))));
+    for (space, owner) in spaces {
+        let mine = owner.is_some();
         // One note is in the space its key is tagged for.
         if note.is_some_and(|n| n.starts_with(MINE_KEY) != mine) {
             continue;
         }
-        let reading = if mine && me != crate::auth::acl::norm_id(who.user()) {
-            &as_owner
-        } else {
-            who
-        };
+        let me = owner.map(crate::auth::acl::norm_id).unwrap_or_default();
+        let as_owner = crate::Principal::from_parts(me.clone(), vec![]);
+        let reading = if mine && me != reader { &as_owner } else { who };
         let Some(m) = read_map(&session, store, reading, &space).await? else {
             continue;
         };
@@ -2401,9 +2413,9 @@ pub async fn usage(
                 if note.is_some() {
                     v["sessions"] = json!(sessions);
                 }
-                if mine {
+                if let Some(o) = owner {
                     v["mine"] = json!(true);
-                    v["owner"] = json!(owner);
+                    v["owner"] = json!(o);
                 }
                 if m.held.contains(&bare) {
                     v["held"] = json!(true);
@@ -2415,13 +2427,46 @@ pub async fn usage(
             }
         }
     }
+    // Two people's own notes may share a key (`mine:<situation>`): their owners tell them apart.
     out.sort_by(|a, b| {
         b["used"]
             .as_u64()
             .cmp(&a["used"].as_u64())
             .then_with(|| a["key"].as_str().cmp(&b["key"].as_str()))
+            .then_with(|| a["owner"].as_str().cmp(&b["owner"].as_str()))
     });
-    Ok(json!({"advice": out, "every": every, "since": since, "person": person}))
+    let mut v = json!({"advice": out, "every": every, "since": since, "person": person});
+    if everyone {
+        v["everyone"] = json!(true);
+    }
+    Ok(v)
+}
+
+/// Every person whose own advice space (`advice-mine/<hash>/`, [`Space::mine`]) `session` holds a map in that `who`
+/// may read, each by the id its map is written for (its `user:<id>` audience): the people [`EVERYONE`] reads, read
+/// from the memory state alone, without reading a document. Someone who left took their space with them.
+fn own_spaces(session: &Session, who: &Principal) -> Vec<String> {
+    let vis = session.vis();
+    let mut owners = BTreeSet::new();
+    for key in session.documents(who, MINE, None) {
+        if !key.ends_with("/map") {
+            continue;
+        }
+        let Some((_, id)) = vis.version_at(&key, who, None) else {
+            continue;
+        };
+        // The audience names the owner; their space's map is this one (its prefix is a hash of their id).
+        for entry in vis.acls.get(id).into_iter().flatten() {
+            if let Some(user) = entry.strip_prefix("user:")
+                && let space = Space::mine(user)
+                && space.map() == key
+                && let Some(owner) = space.owner
+            {
+                owners.insert(owner);
+            }
+        }
+    }
+    owners.into_iter().collect()
 }
 
 /// How many advice notes are read from the object store at once: one at a time, a map of a few hundred notes

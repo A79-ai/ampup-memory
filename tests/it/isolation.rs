@@ -3363,6 +3363,65 @@ async fn asking_to_join_grants_nothing_until_an_admin_approves() {
             "the admin key read bob's profile or own advice on {path}: {text}"
         );
     }
+    // Every person's own advice at once (`advice_usage` with `"person": "*"`) is the operator's support view: its own
+    // sign-in reads bob's own note, with him as its owner. Acme's admin, bob himself and the admin key are refused it,
+    // and read none of his note from the refusal.
+    let everyone = json!({"op": "advice_usage", "person": "*"});
+    for (who, bearer) in [
+        ("acme's admin", ann_in_acme.as_str()),
+        ("bob", bob_google.as_str()),
+        ("the admin key", ADMIN_KEY),
+    ] {
+        let (status, text) = post(&format!("{s}/browse?org=acme"), bearer, &everyone).await;
+        assert!(
+            status == 400 && !bob_tags.iter().any(|t| text.contains(t)),
+            "{who} read everyone's own advice in acme: {status} {text}"
+        );
+    }
+    let t = Instant::now();
+    loop {
+        let (status, text) = post(&format!("{s}/browse?org=acme"), &operator, &everyone).await;
+        assert_eq!(
+            status, 200,
+            "the operator's view of everyone's advice: {text}"
+        );
+        let v: Value = serde_json::from_str(&text).unwrap();
+        let bobs = v["advice"].as_array().unwrap().iter().any(|a| {
+            a["owner"] == "bob@acme.com"
+                && a["mine"] == true
+                && a["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("xopsminebob"))
+        });
+        if bobs {
+            assert_eq!(v["everyone"], true, "{text}");
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(15),
+            "the operator never read bob's own advice in everyone's: {text}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // One note of everyone's, with its sessions: bob's, under the key his own note has.
+    let (status, text) = post(
+        &format!("{s}/browse?org=acme"),
+        &operator,
+        &json!({"op": "advice_usage", "person": "*", "note": "mine:team/ship"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        v["advice"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["owner"] == "bob@acme.com"
+                && a["key"] == "mine:team/ship"
+                && a["sessions"].is_array()),
+        "the operator's read of bob's own note: {text}"
+    );
     let (status, body) = post(
         &format!("{s}/remember?org=acme"),
         ADMIN_KEY,

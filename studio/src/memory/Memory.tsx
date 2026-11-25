@@ -867,6 +867,7 @@ export function MemoryStudio({
                 <AdvicePage
                   sel={sel}
                   admin={admin}
+                  everyone={can.everyone}
                   onTrace={(id) => go({ kind: "conversation", id })}
                   onLearned={(lesson) => inAdvice({ kind: "learned", lesson })}
                 />
