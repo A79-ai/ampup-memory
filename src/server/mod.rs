@@ -13635,10 +13635,13 @@ async fn mcp(
                         answered with: no one reads it or the facts drawn from it any more. Only its author may. \
                         Given `matching` (words of it) instead, it forgets nothing: it lists your notes that hold \
                         them, with their ids, and the facts drawn from them that hold the words. When only part of a \
-                        note should go (one thing in it stopped being true), end that fact with close_memory and keep \
-                        the note; forget a whole note only when the user wants all of it gone, confirmed first.",
+                        note should go (one thing in it stopped being true), forget that fact by its `fact_id` with \
+                        the user's words as `reason`: it ends, history kept, and the rest of the note stays. Forget a \
+                        whole note only when the user wants all of it gone, confirmed first.",
                     "inputSchema": {"type": "object", "properties": {
                         "episode_id": {"type": "string"},
+                        "fact_id": {"type": "string", "description": "One fact to end, from a `matching` answer or search_memory"},
+                        "reason": {"type": "string", "description": "With fact_id: why, in the user's words"},
                         "matching": {"type": "string", "description": "Words of the note, when you don't have its id"},
                     }},
                 }));
@@ -14097,10 +14100,28 @@ async fn mcp(
                     .map(|(fact, ep)| format!("ended fact {fact}; the reason is episode {ep}")),
                 "forget_memory" if writes == Writes::Scope => {
                     let eid = args["episode_id"].as_str().unwrap_or_default();
-                    match args["matching"].as_str().filter(|m| eid.is_empty() && !m.trim().is_empty()) {
+                    // One fact, not a note: ended as close_memory ends one (history kept), which the default tools
+                    // don't list, so an agent asked to forget one part of a note has a way to.
+                    let fact = args["fact_id"].as_str().filter(|f| eid.is_empty() && !f.trim().is_empty());
+                    let matching =
+                        args["matching"].as_str().filter(|m| eid.is_empty() && !m.trim().is_empty());
+                    match (fact, matching) {
+                        (Some(f), _) => {
+                            let reason = args["reason"]
+                                .as_str()
+                                .filter(|r| !r.trim().is_empty())
+                                .unwrap_or("the user asked to forget it");
+                            let mut a = json!({"fact_id": f, "reason": reason});
+                            if let Some(acl) = args.get("acl") {
+                                a["acl"] = acl.clone();
+                            }
+                            Box::pin(close(state, &store, scope, who, &a))
+                                .await
+                                .map(|(fact, ep)| format!("ended fact {fact}; the reason is episode {ep}"))
+                        }
                         // Words, not an id: the caller's own notes that hold them, forgetting nothing yet.
-                        Some(m) => Box::pin(forget_matching(session, &store, scope, who, m)).await,
-                        None => forget(state, &store, scope, who, eid).await,
+                        (None, Some(m)) => Box::pin(forget_matching(session, &store, scope, who, m)).await,
+                        (None, None) => forget(state, &store, scope, who, eid).await,
                     }
                 }
                 "ask_memory" if answer_model().is_some() => ask(session, &store, who, args).await,
@@ -18076,8 +18097,8 @@ async fn forget_matching(
     if !parts.is_empty() {
         out.push_str(&format!(
             "What was drawn from what you remembered that holds those words:\n{}\nWhen only that part stopped \
-             being true or should no longer be used, end those facts with close_memory, the user's words as the \
-             reason: the rest of each note stays. ",
+             being true or should no longer be used, forget each with forget_memory by its fact_id, the user's \
+             words as the reason: it ends, and the rest of each note stays. ",
             parts.join("\n")
         ));
     }
