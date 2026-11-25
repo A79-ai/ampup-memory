@@ -205,6 +205,9 @@ pub struct Client {
     team: Option<String>,
     /// `AMPUP_MEMORY_SCOPE` (`mine`: the caller's own memory), sent as `?scope=`.
     scope: Option<String>,
+    /// `AMPUP_MEMORY_HOOKS` (`sessions`: this client's hooks open and close each session), sent as
+    /// `x-memstore-hooks`. A plugin's MCP entry sets it, so its agent isn't told to open or close sessions itself.
+    hooks: Option<String>,
     /// Where `url` came from, for `status`: AMPUP_MEMORY_URL, or which context in which config directory.
     from: String,
     /// Nothing named a server (no AMPUP_MEMORY_URL, no CLI context): `url` is the local server's default.
@@ -278,6 +281,7 @@ impl Client {
             org,
             team,
             scope: var("AMPUP_MEMORY_SCOPE"),
+            hooks: var("AMPUP_MEMORY_HOOKS"),
             from,
             by_default,
             http: std::sync::OnceLock::new(),
@@ -386,6 +390,9 @@ impl Client {
         }
         if let Some(t) = &self.team {
             req = req.header("x-memstore-team", t);
+        }
+        if let Some(h) = &self.hooks {
+            req = req.header("x-memstore-hooks", h);
         }
         let res = req.send().await.map_err(|e| {
             Unreached(
@@ -594,6 +601,7 @@ impl Client {
             org,
             team: field("team"),
             scope: field("scope"),
+            hooks: None,
             from: "the outbox".into(),
             by_default: false,
             http: std::sync::OnceLock::new(),

@@ -7897,7 +7897,7 @@ async fn handle(
             &reads,
             &who,
             (writes, &via),
-            (view.as_of.as_deref(), view.browser),
+            (view.as_of.as_deref(), view.browser, view.hooked),
             (acting.is_some(), &app, hook),
             &body,
         )
@@ -9092,6 +9092,10 @@ struct View {
     /// `x-memstore-surface` or `?surface=` is `browser`: `/mcp` also lists `list_facts` and `list_advice`, for
     /// the memory browser page. No other caller is offered them.
     browser: bool,
+    /// `x-memstore-hooks` or `?hooks=` is `sessions`: the client's hooks open and close each conversation's
+    /// session (the Claude Code and Cursor plugins), so its agent isn't offered start_session or end_session nor
+    /// told to call them. An agent that closed its own session spent its last turn on it, and its answer was lost.
+    hooked: bool,
 }
 
 impl View {
@@ -9116,6 +9120,7 @@ impl View {
             at: pick("x-memstore-at", "at"),
             as_of: pick("x-memstore-as-of", "as_of"),
             browser: pick("x-memstore-surface", "surface").as_deref() == Some("browser"),
+            hooked: pick("x-memstore-hooks", "hooks").as_deref() == Some("sessions"),
         }
     }
 
@@ -13596,7 +13601,7 @@ async fn mcp(
     reads: &Reads,
     who: &Principal,
     (writes, via): (Writes, &SignIn),
-    (as_of, browser): (Option<&str>, bool),
+    (as_of, browser, hooked): (Option<&str>, bool, bool),
     (acting, app, hook): (bool, &str, bool),
     body: &[u8],
 ) -> Option<Value> {
@@ -13639,7 +13644,9 @@ async fn mcp(
                 let shared_at = crate::keep::people_in(&store, scope).await;
                 instructions = format!(
                     "{}\n\n{instructions}",
-                    if purpose {
+                    if hooked {
+                        hooked_instructions(offers_advice(&listed), shared_at)
+                    } else if purpose {
                         purpose::lifecycle(offers_advice(&listed), shared_at)
                     } else {
                         lifecycle_instructions(offers_advice(&listed), shared_at)
@@ -13761,6 +13768,7 @@ async fn mcp(
                 let name = t["name"].as_str().unwrap_or_default();
                 (listed.offers(name) || (browser && name == "query_memory"))
                     && (!acting || ACTING_TOOLS.contains(&name))
+                    && !(hooked && matches!(name, "start_session" | "end_session"))
             });
             // The memory browser page's connector (`?surface=browser`) lists its two read tools, so a page can
             // name them; the agents' connector never does.
@@ -15473,6 +15481,28 @@ fn lifecycle_instructions(advised: bool, shared_at: usize) -> String {
             "When a new task starts, call get_advice with the session_id and the task, once you've oriented and \
              before substantive work; call it again whenever it would help: moment next when a step is finished and \
              you move to the next, fork, stuck (you need help) or done. "
+        } else {
+            ""
+        },
+        shared_at
+    )
+}
+
+/// [`lifecycle_instructions`] for a client whose hooks open and close the session ([`View::hooked`]): the agent
+/// only uses the session the hooks opened.
+fn hooked_instructions(advised: bool, shared_at: usize) -> String {
+    format!(
+        "AmpUp Memory's hooks open this conversation's session and close it when the conversation ends; there is \
+         nothing for you to open or close, and your last message is always your answer to the user.{}\n\nIn \
+         any turn where the user states a preference, corrects you, or settles a decision or a procedure, call \
+         remember_memory in that turn, before you answer, without being asked. It is theirs alone, a decision \
+         too: AmpUp Memory shares it with the team once at least {} people have said the same. Never remember \
+         small talk, secrets or raw tool output.",
+        if advised {
+            " When a new task starts, call get_advice with the task and the session_id the hooks gave you (the \
+             `AmpUp Memory session:` line in your context), once you've oriented and before substantive work; \
+             call it again whenever it would help: moment next when a step is finished and you move to the next, \
+             fork, stuck (you need help) or done."
         } else {
             ""
         },
