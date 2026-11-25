@@ -213,12 +213,18 @@ pub fn parse_sources(list: &str) -> Vec<String> {
 }
 
 /// Whether an episode is one of the compile sources: its source has one of the prefixes (any, with `*`).
-/// Documents (skills, notes, other kept-in-versions writes) are never sources.
+/// Documents (skills, notes, other kept-in-versions writes) are never sources, but for a file a person added in
+/// Studio (`/learn`, [`crate::extract::ADDED`]`<who>/file/<name>`): that one is named by its document key, so
+/// `starter/added/` compiles every file added there (its source, `mcp:remember_memory:<who>:...`, is every note's).
 fn selects(sources: &[String], source: &str, document: Option<&str>) -> bool {
-    document.is_none()
-        && sources
-            .iter()
-            .any(|p| p == "*" || source.starts_with(p.as_str()))
+    let name = match document {
+        None => source,
+        Some(d) if d.starts_with(crate::extract::ADDED) && d.contains("/file/") => d,
+        Some(_) => return false,
+    };
+    sources
+        .iter()
+        .any(|p| p == "*" || name.starts_with(p.as_str()))
 }
 
 /// Sources per model call, and their text in all: `AMPUP_MEMORY_COMPILE_BATCH` (default 12; a scope's `compile_batch`
