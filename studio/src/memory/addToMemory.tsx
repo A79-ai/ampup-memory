@@ -51,6 +51,7 @@ const TRANSCRIBE_FOR_MS = 35 * 60_000;
 export type LearnItem =
   | { kind: "file"; name: string; base64: string }
   | { kind: "paste"; name?: string; text: string }
+  | { kind: "url"; url: string }
   | { kind: "answer"; question: string; answer: string }
   | { kind: "part"; name: string; size: number; n: number; base64: string; upload_id?: string };
 
@@ -321,7 +322,10 @@ type AddToMemoryDialogProps = AddToMemoryProps & {
 export function AddToMemory({ sel, onOpen, onAdded, title = "Add to memory" }: AddToMemoryProps) {
   const [files, setFiles] = useState<File[]>([]);
   const [text, setText] = useState("");
-  const [whose, setWhose] = useState<"me" | "team">("me");
+  // Everyone's by default: an import is usually for the team; "Just me" keeps it to the person.
+  const [whose, setWhose] = useState<"me" | "team">("team");
+  const [urls, setUrls] = useState<string[]>([]);
+  const [url, setUrl] = useState("");
   const [over, setOver] = useState(false);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<string>();
@@ -360,12 +364,18 @@ export function AddToMemory({ sel, onOpen, onAdded, title = "Add to memory" }: A
       }
       setProgress(undefined);
       if (text.trim()) items.push({ kind: "paste", text });
+      // A URL typed but not staged with Add counts too.
+      const pages = [...urls, ...(url.trim() && !urls.includes(url.trim()) ? [url.trim()] : [])];
+      for (const u of pages) items.push({ kind: "url", url: u });
+      if (pages.length) setProgress(pages.length > 1 ? `Fetching ${pages.length} pages…` : "Fetching the page…");
       const answer: Added = items.length
         ? await learn(sel, items, whose)
         : { added: [], refused: [], scope: "", readers: "", extraction: "on" };
       setAdded({ ...answer, transcribing, refused: [...answer.refused, ...refusedHere] });
       setFiles([]);
       setText("");
+      setUrls([]);
+      setUrl("");
       onAdded?.();
     } catch (e) {
       setError(errorText(e));
@@ -375,7 +385,13 @@ export function AddToMemory({ sel, onOpen, onAdded, title = "Add to memory" }: A
     }
   };
 
-  const empty = !files.length && !text.trim();
+  const empty = !files.length && !text.trim() && !urls.length && !url.trim();
+  const stage = () => {
+    const u = url.trim();
+    if (!u) return;
+    setUrls((us) => (us.includes(u) ? us : [...us, u]));
+    setUrl("");
+  };
   return (
     <div className="learn">
       <section className="card card-pad learn-card" aria-label={title}>
@@ -457,6 +473,49 @@ export function AddToMemory({ sel, onOpen, onAdded, title = "Add to memory" }: A
             ))}
           </ul>
         )}
+        <div className="learn-web">
+          <label className="muted learn-web-label" htmlFor="learn-url">
+            Add from the web <span className="learn-web-note">(public https pages)</span>
+          </label>
+          <div className="learn-web-row">
+            <input
+              id="learn-url"
+              className="args learn-url"
+              type="url"
+              inputMode="url"
+              placeholder="https://example.com/runbook"
+              value={url}
+              onChange={(e) => setUrl(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  stage();
+                }
+              }}
+            />
+            <button type="button" className="btn" disabled={!url.trim()} onClick={stage}>
+              <Icon name="plus" size={12} /> Add
+            </button>
+          </div>
+          {urls.length > 0 && (
+            <ul className="learn-files">
+              {urls.map((u) => (
+                <li key={u} className="chip">
+                  <Icon name="search" size={12} />
+                  <span className="learn-url-chip">{u}</span>
+                  <button
+                    type="button"
+                    className="learn-x"
+                    aria-label={`Remove ${u}`}
+                    onClick={() => setUrls((us) => us.filter((x) => x !== u))}
+                  >
+                    <Icon name="close" size={11} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
         <textarea
           className="args learn-paste"
           rows={4}

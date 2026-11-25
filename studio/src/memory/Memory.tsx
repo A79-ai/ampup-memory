@@ -14,6 +14,7 @@ import { ReviewSection } from "./review";
 import { GraphSection } from "./graph";
 import { Home, type HomeSummary } from "./home";
 import { AddToMemory, AddToMemoryDialog } from "./addToMemory";
+import { ImportActivity } from "./importActivity";
 import { Advice, AdviceServing, Branches, NotAnswered, Owners, People } from "../studio/Admin";
 import { AdvicePage } from "../studio/AdvicePage";
 import { PersonPicker, SCOPE_OPTIONS } from "../studio/adviceScope";
@@ -547,6 +548,8 @@ export function MemoryStudio({
   }, [org, search]);
   const [who, setWho] = useState<{ key: string; me?: Me; error?: ApiError | Error } | null>(null);
   const [query, setQuery] = useState("");
+  // Bumped when Import adds something, so its Processing panel reads again at once.
+  const [imported, setImported] = useState(0);
   // The memory's branches with their skills (null: a memstore that can't name them).
   const [branches, setBranches] = useState<{
     key: string;
@@ -1088,7 +1091,9 @@ export function MemoryStudio({
         {banners}
         <section className="pane">
           {/* The playground fills the pane: its conversation scrolls inside, under a composer that stays. */}
-          <div className={`pane-inner ${section === "ask" ? "pane-fill" : ""}`}>
+          <div
+            className={`pane-inner ${section === "ask" ? "pane-fill" : section === "import" ? "pane-hold" : ""}`}
+          >
             {section === "import" ? (
               <div className="import-page">
                 <h2>Import</h2>
@@ -1096,7 +1101,16 @@ export function MemoryStudio({
                   What a document says is learned as facts, and the procedures it describes are compiled into skills
                   where this memory compiles them.
                 </p>
-                <AddToMemory key={selKey} sel={sel} onOpen={go} title="Add files or text" />
+                <div className="import-grid">
+                  <AddToMemory
+                    key={selKey}
+                    sel={sel}
+                    onOpen={go}
+                    onAdded={() => setImported((n) => n + 1)}
+                    title="Add files, pages or text"
+                  />
+                  <ImportActivity sel={sel} bump={imported} onOpen={go} />
+                </div>
               </div>
             ) : section === "home" ? (
               <Home
