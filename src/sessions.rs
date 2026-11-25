@@ -28,6 +28,8 @@
 
 use crate::qa_log::StoreQaLog as _;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -1231,8 +1233,40 @@ pub(crate) fn typed_in(text: &str, turns: bool) -> Vec<crate::keep::Typed> {
         .collect()
 }
 
-/// The background readings [`keep_later`] runs at once: each reads its scope's kept notes whole.
-static KEEPING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+/// Each scope's turn at [`keep_later`]'s background reading, which reads the scope's kept notes whole: one reading
+/// at a time per scope, so one org's burst (a backfill of thousands of sessions) neither holds every reading in
+/// memory at once nor waits another org's turn. With how many wait for it.
+static KEEPING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, KeepTurn>>> =
+    std::sync::LazyLock::new(Default::default);
+/// A scope's turn at the reading, and how many wait for it.
+type KeepTurn = (Arc<tokio::sync::Semaphore>, Arc<AtomicUsize>);
+/// Most readings waiting for one scope's turn: past it, a session's messages stay unread, for a later call to read.
+const KEEP_WAITING: usize = 64;
+/// Readings at once across every scope in this process, however many scopes have one: each holds its scope's kept
+/// notes.
+static KEEPING_AT_ONCE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// Readings waiting in this process, across scopes: past [`KEEP_WAITING_ALL`] a session's messages stay unread.
+static KEEP_WAITING_NOW: AtomicUsize = AtomicUsize::new(0);
+const KEEP_WAITING_ALL: usize = 256;
+/// Longest one reading holds its scope's turn (it asks a model).
+const KEEP_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// `scope`'s turn and its count of waiters, made when first asked; scopes nobody waits on are dropped past 1,000.
+fn keep_turn(scope: &Scope) -> KeepTurn {
+    let mut all = KEEPING.lock().unwrap();
+    if all.len() >= 1000 {
+        all.retain(|_, (sem, waiting)| {
+            Arc::strong_count(sem) > 1 || waiting.load(Ordering::SeqCst) > 0
+        });
+    }
+    let (sem, waiting) = all.entry(scope.namespace()).or_insert_with(|| {
+        (
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            Arc::new(AtomicUsize::new(0)),
+        )
+    });
+    (sem.clone(), waiting.clone())
+}
 
 /// Keeps, in the background, the preferences the person shows in what they typed into session `l` (`text`, read as
 /// [`typed_in`] reads it), signed `signed` ([`crate::keep::from_user`]): each message once ([`KEEP_READ`]). Never
@@ -1268,25 +1302,54 @@ pub fn keep_later(store: &Store, scope: &Scope, l: &Logged, signed: &str, text: 
     if typed.is_empty() {
         return;
     }
+    let said: Vec<_> = typed.iter().map(|t| words_of(&t.said)).collect();
+    // Messages not read after all stay unread, so a later call reads them.
+    let unread = move |id: &str| {
+        if let Some(seen) = KEEP_READ.lock().unwrap().get_mut(id) {
+            seen.retain(|s| !said.iter().any(|w| same_message(s, w)));
+        }
+    };
+    // Staging's backfill of thousands of sessions started a reading per session at once, each holding the scope's
+    // kept notes (~0.4 GB more every 10 minutes): they take turns per scope, and past a queue they wait for later.
+    let (turn, waiting) = keep_turn(scope);
+    let all = KEEP_WAITING_NOW.fetch_add(1, Ordering::SeqCst);
+    if waiting.fetch_add(1, Ordering::SeqCst) >= KEEP_WAITING || all >= KEEP_WAITING_ALL {
+        waiting.fetch_sub(1, Ordering::SeqCst);
+        KEEP_WAITING_NOW.fetch_sub(1, Ordering::SeqCst);
+        unread(&l.answer_id);
+        return;
+    }
     let (store, scope, l, signed) = (store.clone(), scope.clone(), l.clone(), signed.to_string());
     let org = scope.org_name().map(str::to_string);
     tokio::spawn(crate::log_org::with(org.as_deref(), async move {
-        // One reading at a time per process: each reads the scope's kept notes whole (staging's backfill of
-        // thousands of sessions started one per session, and their reads held ~0.4 GB more every 10 minutes).
-        let Ok(_turn) = KEEPING.acquire().await else {
+        // The scope's turn first (one org's burst waits on itself), then one of the process's few.
+        let held = turn.acquire_owned().await;
+        let at_once = match &held {
+            Ok(_) => KEEPING_AT_ONCE.acquire().await.ok(),
+            Err(_) => None,
+        };
+        waiting.fetch_sub(1, Ordering::SeqCst);
+        KEEP_WAITING_NOW.fetch_sub(1, Ordering::SeqCst);
+        let (Ok(_turn), Some(_at_once)) = (held, at_once) else {
             return;
         };
         let theirs = |dir: &Directory| still_theirs(dir, &scope, &l);
-        let said: Vec<_> = typed.iter().map(|t| words_of(&t.said)).collect();
-        if let Err(e) =
-            crate::keep::from_user(&store, &scope, &l.asker, &signed, typed, theirs).await
-        {
-            eprintln!("keep: {scope}: {e:#}");
-            // Refused by the org's limits: unread still, so a later call reads them.
-            if crate::limits::LimitReached::of(&e).is_some()
-                && let Some(seen) = KEEP_READ.lock().unwrap().get_mut(&l.answer_id)
-            {
-                seen.retain(|s| !said.iter().any(|w| same_message(s, w)));
+        let reading = crate::keep::from_user(&store, &scope, &l.asker, &signed, typed, theirs);
+        match tokio::time::timeout(KEEP_TIMEOUT, reading).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                eprintln!("keep: {scope}: {e:#}");
+                // Refused by the org's limits: unread still, so a later call reads them.
+                if crate::limits::LimitReached::of(&e).is_some() {
+                    unread(&l.answer_id);
+                }
+            }
+            Err(_) => {
+                eprintln!(
+                    "keep: {scope}: no answer in {} s, left unread",
+                    KEEP_TIMEOUT.as_secs()
+                );
+                unread(&l.answer_id);
             }
         }
     }));
