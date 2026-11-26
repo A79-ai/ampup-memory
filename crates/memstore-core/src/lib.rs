@@ -6857,13 +6857,38 @@ impl Store {
             e.2.extend(p.extractions.iter().map(|x| (id.as_str(), x)));
             e.3.extend(p.closures.iter().map(|x| (id.as_str(), x)));
         }
-        futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs, cs))| async move {
-            tokio::try_join!(
-                self.write_episodes(ns, eps),
-                self.write_facts(ns, fs),
-                self.write_extractions(ns, xs),
-                self.write_closure_rows(ns, cs)
-            )
+        // Each scope's appends say whether its commits here only add ([`Store::adds_only_tag`]).
+        let mut tags: HashMap<String, String> = HashMap::new();
+        if adds_only_checked() {
+            let mut of_ns: BTreeMap<String, Vec<(&PendingCommit, &str)>> = BTreeMap::new();
+            for (p, id) in batch.iter().zip(ids) {
+                of_ns
+                    .entry(p.scope.namespace())
+                    .or_default()
+                    .push((p, id.as_str()));
+            }
+            for (ns, commits) in &of_ns {
+                if let Some(tag) = self.adds_only_tag(ns, commits).await {
+                    tags.insert(ns.clone(), tag);
+                }
+            }
+        }
+        futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs, cs))| {
+            let tag = tags.get(ns).cloned();
+            async move {
+                let writes = async {
+                    tokio::try_join!(
+                        self.write_episodes(ns, eps),
+                        self.write_facts(ns, fs),
+                        self.write_extractions(ns, xs),
+                        self.write_closure_rows(ns, cs)
+                    )
+                };
+                match tag {
+                    Some(tag) => adds_only(ns, &[EPISODES, FACTS, EXTRACTIONS], tag, writes).await,
+                    None => writes.await,
+                }
+            }
         }))
         .await?;
         let entries: Vec<(&str, String, &str, &str, &Scope)> = batch
@@ -6880,6 +6905,73 @@ impl Store {
             })
             .collect();
         self.append_ledger_rows(&entries).await
+    }
+
+    /// [`ADDS_ONLY_PROP`]'s value for this batch's `commits` (with their ids, in the batch's order) to namespace
+    /// `ns`, when every one only adds to what main's readers may read; none otherwise, and their appends carry none.
+    /// Each must be on main, end no fact (no closure), and write only:
+    /// - episodes new to the scope: no row of the episodes table has its id, read after main's heads (so every
+    ///   commit those heads hold is in it), and none twice here. An id written again is a forget, a narrowed ACL or
+    ///   a change of what it says; a row of a commit not yet landed counts too. Not a version of a document (a new
+    ///   version hides the old one from who reads it), nor one of the engine's own records (a dream's decision or a
+    ///   review, a conflict's record: each changes what others show);
+    /// - the note facts of those episodes (`note:<episode>`): a fact extraction writes may be an old fact written
+    ///   again under its id, or a newer value of a one-valued predicate, hiding the older;
+    /// - the extraction records of those episodes (one of an episode read before may stand for facts retired).
+    ///
+    /// The value names main's heads as read: a reader takes the commits for additions only when the first one's
+    /// ledger row names them as its parents. An error reading either refuses.
+    async fn adds_only_tag(&self, ns: &str, commits: &[(&PendingCommit, &str)]) -> Option<String> {
+        let mut ids: HashSet<&str> = HashSet::new();
+        for (p, _) in commits {
+            if p.branch != MAIN || !p.closures.is_empty() {
+                return None;
+            }
+            let own: HashSet<&str> = p.episodes.iter().map(|e| e.episode_id.as_str()).collect();
+            for e in &p.episodes {
+                if e.document.is_some()
+                    || episode_types::engine_source(&e.source)
+                    || !ids.insert(e.episode_id.as_str())
+                {
+                    return None;
+                }
+            }
+            // A note's own fact ([`is_note_fact`]: its id, entity, predicate and one source all the note's), of one
+            // of these episodes: never a fact under a note's id about some other thing, whose value may hide another.
+            let notes = p.facts.iter().all(|f| {
+                is_note_fact(f) && f.source_episodes.iter().all(|e| own.contains(e.as_str()))
+            });
+            if !notes
+                || !p
+                    .extractions
+                    .iter()
+                    .all(|x| own.contains(x.episode_id.as_str()))
+            {
+                return None;
+            }
+        }
+        // No episode: nothing either written to the tables marked, or only a fact or a record of none.
+        if ids.is_empty() {
+            return None;
+        }
+        let order: Vec<&str> = commits.iter().map(|(_, id)| *id).collect();
+        let ledger = self.ledger_now().await.ok()?;
+        let mut heads = self.ledger_of(&ledger.rows, ns).heads(MAIN);
+        heads.sort();
+        let episodes = {
+            let loading = self.cache.loading(&format!("{ns}.{EPISODES}"));
+            let _turn = loading.lock().await;
+            refresh(&*self.catalog(), &self.cache, ns, EPISODES)
+                .await
+                .ok()?
+        };
+        for b in episodes.rows.iter() {
+            let col = b.column_by_name("episode_id")?.as_string::<i32>();
+            if (0..b.num_rows()).any(|i| !col.is_null(i) && ids.contains(col.value(i))) {
+                return None;
+            }
+        }
+        Some(adds_only_value(Some(&heads), &order))
     }
 
     /// Append several commits' ledger rows in one compare-and-set. Within the batch, each
@@ -13314,6 +13406,10 @@ pub async fn appended(
     // Every snapshot this append makes carries its id: a commit whose answer was lost is found by it, in any snapshot
     // the table still has (not only the current one: a rewrite may have replaced it since).
     let append_id = uuid::Uuid::new_v4().to_string();
+    let mut props = HashMap::from([(APPEND_ID_PROP.to_string(), append_id.clone())]);
+    if let Some(v) = adds_only_for(table) {
+        props.insert(ADDS_ONLY_PROP.to_string(), v);
+    }
     let mut table = table.clone();
     for attempt in 0u32.. {
         // A manifest path of this try's own: refused for sure, it is deleted (its column bounds hold our values).
@@ -13324,10 +13420,7 @@ pub async fn appended(
             .fast_append()
             .with_check_duplicate(false)
             .set_commit_uuid(commit_uuid)
-            .set_snapshot_properties(HashMap::from([(
-                APPEND_ID_PROP.to_string(),
-                append_id.clone(),
-            )]))
+            .set_snapshot_properties(props.clone())
             .add_data_files(files.clone())
             .apply(tx)?;
         let result = match on_conflict {
@@ -13435,6 +13528,71 @@ impl iceberg::writer::file_writer::location_generator::LocationGenerator for Dat
 
 /// The snapshot summary property naming the append that made it ([`append`]).
 const APPEND_ID_PROP: &str = "memstore.append-id";
+
+/// The snapshot summary property an append carries when the commit it writes for only adds to what readers of its
+/// scope may read ([`adds_only`]): nothing it writes hides, narrows or ends anything already readable. A snapshot
+/// without it may have taken something away. Its value ([`adds_only_value`]) names the commits and, for a commit
+/// that adds episodes, main's heads it was checked against: the commit adds only if its ledger row's parents are
+/// those heads (nothing else landed on main between the check and the commit).
+pub const ADDS_ONLY_PROP: &str = "memstore.adds-only";
+
+tokio::task_local! {
+    /// Set ([`adds_only`]) while a commit that only adds is written: the namespace, the tables it covers, the value.
+    static ADDS_ONLY: (String, &'static [&'static str], String);
+}
+
+/// `fut`, whose appends ([`append`], [`appended`]) to tables `tables` of namespace `ns` carry [`ADDS_ONLY_PROP`]
+/// with `value` ([`adds_only_value`]). Only for a write its caller knows takes nothing away: any other append
+/// carries none, and a reader then takes the table for one that may have lost something.
+pub async fn adds_only<F: std::future::Future>(
+    ns: &str,
+    tables: &'static [&'static str],
+    value: String,
+    fut: F,
+) -> F::Output {
+    ADDS_ONLY.scope((ns.to_string(), tables, value), fut).await
+}
+
+/// [`ADDS_ONLY_PROP`]'s value: the rule's version ([`ADDS_ONLY_RULE`]), main's `heads` (sorted) the commits were checked against (none for an
+/// answer-log commit: where it lands among main's commits doesn't change what it adds), and the commits, in the
+/// order their ledger rows chain.
+pub fn adds_only_value(heads: Option<&[String]>, commits: &[&str]) -> String {
+    serde_json::json!({"v": ADDS_ONLY_RULE, "heads": heads, "commits": commits}).to_string()
+}
+
+/// The version of the rule that decides what is marked as only adding ([`Store::adds_only_tag`], and the answer
+/// log's `write_qa_rows_as` in the server crate), written in every mark ([`adds_only_value`]). A reader trusts only
+/// marks of this version, so a mark another build wrote under another rule is no mark. **Raise it whenever the rule
+/// changes**: above all when it marks more (a widened rule's marks read by a build of the narrower one would vouch
+/// for what that build doesn't take as only adding). 1: the first rule; 2: answer-log rows only where each starts
+/// its entry, note facts checked whole ([`is_note_fact`]).
+pub const ADDS_ONLY_RULE: u32 = 2;
+
+/// [`ADDS_ONLY_PROP`]'s value for an append to `table`, when one is set for it ([`adds_only`]).
+fn adds_only_for(table: &Table) -> Option<String> {
+    let ident = table.identifier();
+    ADDS_ONLY
+        .try_with(|(ns, tables, value)| {
+            (ident.namespace().as_ref() == &vec![ns.clone()] && tables.contains(&ident.name()))
+                .then(|| value.clone())
+        })
+        .ok()
+        .flatten()
+}
+
+/// Whether commits are checked for [`ADDS_ONLY_PROP`] ([`Store::adds_only_tag`]): only where answers are shared
+/// (`AMPUP_MEMORY_SHARED_ANSWERS` set to `memory` or `object`), as the check reads main's heads and the episodes
+/// table on each commit.
+fn adds_only_checked() -> bool {
+    matches!(
+        std::env::var("AMPUP_MEMORY_SHARED_ANSWERS")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "memory" | "object"
+    )
+}
 
 /// Whether a snapshot `table` still has carries `key` = `id` in its summary.
 pub(crate) fn tagged(table: &Table, key: &str, id: &str) -> bool {

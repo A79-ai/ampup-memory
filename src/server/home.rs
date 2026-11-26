@@ -1168,11 +1168,6 @@ impl Shared {
             }
             let after = classes_of(&store, scope, &shared.who, &shared.standing).await;
             let ns = scope.namespace();
-            // Each part's answer holds while only the answer log commits ([`crate::shared_answers::without_answers`]).
-            let without_answers =
-                crate::shared_answers::without_answers(&store, scope, &shared.ids)
-                    .await
-                    .ok();
             for (part, v) in worked {
                 let class = shared.classes.get(part);
                 if class.is_none_or(|c| after.get(part) != Some(c) || !class_covers(part, c, &v)) {
@@ -1197,7 +1192,6 @@ impl Shared {
                     class,
                     shared.hour,
                     &shared.ids,
-                    without_answers.clone(),
                     v,
                 );
                 let Ok(bytes) = last.and_then(|l| l.to_bytes()) else {
