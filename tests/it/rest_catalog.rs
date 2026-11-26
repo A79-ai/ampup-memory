@@ -145,7 +145,8 @@ impl Rest {
             .to_string()
     }
 
-    /// Every object under `prefixes` (bucket keys) whose bytes hold `tag`.
+    /// Every object under `prefixes` (bucket keys) whose bytes hold `tag` (a data file's rows uncompressed:
+    /// [`crate::readable`]).
     async fn objects_with(&self, prefixes: &[String], tag: &str) -> Vec<String> {
         let op = self.s3();
         let mut out = vec![];
@@ -159,7 +160,7 @@ impl Rest {
                 if e.metadata().is_dir() {
                     continue;
                 }
-                let bytes = op.read(e.path()).await.unwrap().to_vec();
+                let bytes = crate::readable(op.read(e.path()).await.unwrap().to_vec(), e.path());
                 if bytes.windows(tag.len()).any(|w| w == tag.as_bytes()) {
                     out.push(e.path().to_string());
                 }

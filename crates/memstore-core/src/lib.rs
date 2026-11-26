@@ -12157,6 +12157,25 @@ pub(crate) fn tagged(table: &Table, key: &str, id: &str) -> bool {
     })
 }
 
+/// Rows per Parquet row group of a data file we write.
+const ROW_GROUP_ROWS: usize = 128 * 1024;
+
+/// How every data file is written. parquet-rs defaults to no compression and row groups of a million rows: a
+/// compacted facts table was one 173 MB file, every column stored raw, all 546k rows in one row group, and a cold
+/// load fetched all 173 MB. zstd at level 3 (the same file is 38 MB) and row groups of 128k rows (the writer
+/// buffers one row group at a time, so a compaction no longer holds the whole encoded file in memory as well);
+/// page statistics and the page index stay as the defaults write them. Files written before stay readable as they
+/// are: the codec and the row groups are in each file's own footer.
+fn data_file_properties() -> parquet::file::properties::WriterProperties {
+    use parquet::basic::{Compression, ZstdLevel};
+    parquet::file::properties::WriterProperties::builder()
+        .set_compression(Compression::ZSTD(
+            ZstdLevel::try_new(3).expect("3 is a valid zstd level"),
+        ))
+        .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
+        .build()
+}
+
 /// Write `columns` as new data files of `table` (matched to its current schema by name, as [`append`]
 /// takes them), without committing them.
 pub(crate) async fn write_data_files(
@@ -12191,7 +12210,7 @@ pub(crate) async fn write_data_files(
     with_retries(|| async {
         let rolling = RollingFileWriterBuilder::new_with_default_file_size(
             ParquetWriterBuilder::new(
-                Default::default(),
+                data_file_properties(),
                 table.metadata().current_schema().clone(),
             ),
             table.file_io().clone(),

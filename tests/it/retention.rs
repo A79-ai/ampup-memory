@@ -262,7 +262,7 @@ async fn until(
     }
 }
 
-/// Every file under `root` whose bytes hold `tag`.
+/// Every file under `root` whose bytes hold `tag` (a data file's rows uncompressed: [`crate::stored_bytes`]).
 fn files_with(root: &Path, tag: &str) -> Vec<PathBuf> {
     let mut out = vec![];
     let mut stack = vec![root.to_path_buf()];
@@ -274,7 +274,7 @@ fn files_with(root: &Path, tag: &str) -> Vec<PathBuf> {
             let p = e.path();
             if p.is_dir() {
                 stack.push(p);
-            } else if let Ok(bytes) = std::fs::read(&p)
+            } else if let Some(bytes) = crate::stored_bytes(&p)
                 && bytes.windows(tag.len()).any(|w| w == tag.as_bytes())
             {
                 out.push(p);

@@ -110,7 +110,8 @@ async fn post(url: &str, bearer: &str, headers: &[(&str, &str)], body: &Value) -
     (r.status().as_u16(), r.json().await.unwrap_or_default())
 }
 
-/// Every file under `root` whose path doesn't hold `besides` and whose bytes hold `tag`.
+/// Every file under `root` whose path doesn't hold `besides` and whose bytes hold `tag` (a data file's rows
+/// uncompressed: [`crate::stored_bytes`]).
 fn files_with(root: &Path, besides: &str, tag: &str) -> Vec<PathBuf> {
     let mut out = vec![];
     let mut stack = vec![root.to_path_buf()];
@@ -123,7 +124,7 @@ fn files_with(root: &Path, besides: &str, tag: &str) -> Vec<PathBuf> {
             if p.is_dir() {
                 stack.push(p);
             } else if !p.to_string_lossy().contains(besides)
-                && let Ok(bytes) = std::fs::read(&p)
+                && let Some(bytes) = crate::stored_bytes(&p)
                 && bytes.windows(tag.len()).any(|w| w == tag.as_bytes())
             {
                 out.push(p);
