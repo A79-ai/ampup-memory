@@ -9811,11 +9811,13 @@ async fn select_scope(
         .directory_age()
         .is_none_or(|a| a >= store.max_staleness());
     let mut dir = crate::people::directory::Directory::behind(&store).await?;
-    let scope = match dir.resolve(who.user(), via, org, team) {
+    // A team the caller's org reads (its `reads` setting) opens to them too, read only (`reads_only`, below in
+    // `handle`): what they find of it through the org is theirs to open where it lives.
+    let scope = match dir.resolve_reading(who.user(), via, org, team) {
         Ok(s) => s,
         Err(_) if lagging => {
             dir = crate::people::directory::Directory::load(&store).await?;
-            dir.resolve(who.user(), via, org, team)?
+            dir.resolve_reading(who.user(), via, org, team)?
         }
         Err(e) => return Err(e),
     };

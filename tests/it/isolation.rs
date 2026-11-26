@@ -388,6 +388,24 @@ fn entitled(kind: &Kind, org: Option<&str>, team: Option<&str>) -> Result<Scope,
     }
 }
 
+/// What a person of acme's not in a1 opens while acme reads a1 (`Settings::reads`) where [`entitled`] refuses
+/// them: a1, read only. Nothing for anyone else (a key reads the scope it is for; another org's people, nothing).
+fn through_reads(kind: &Kind, org: Option<&str>, team: Option<&str>) -> Option<Scope> {
+    let org = org.map(|o| if o == ACME_ALIAS { "acme" } else { o });
+    match kind {
+        Kind::Person(orgs) => {
+            let org = match org {
+                Some(o) => o,
+                None if orgs.len() == 1 => orgs[0].0,
+                None => return None,
+            };
+            (org == "acme" && team == Some("a1") && orgs.iter().any(|(o, _)| *o == "acme"))
+                .then(|| Scope::team("acme", "a1").unwrap())
+        }
+        _ => None,
+    }
+}
+
 /// Every tag in the store, by the scope (or org profile) it belongs to.
 struct Tags {
     /// Memory tags per scope: in facts and episodes, or episodes only (written by `remember_memory`).
@@ -2224,7 +2242,8 @@ async fn cross_scope_reads(
                 true => String::new(),
                 false => format!("?{}", q.join("&")),
             };
-            let scope = entitled(&c.kind, org, team).ok();
+            // A person of acme's not in a1 opens a1 too while acme reads it, read only (`resolve_reading`).
+            let scope = entitled(&c.kind, org, team).ok().or_else(|| through_reads(&c.kind, org, team));
             // As in the first sweep: a person in several orgs or none, naming none, gets the lobby.
             let lobby = scope.is_none()
                 && org.is_none()
@@ -2412,8 +2431,59 @@ async fn cross_scope_reads(
         .into_iter()
         .sum::<usize>();
 
-    // Unset, acme reads itself alone again.
+    // Opened through acme's reads, a1 only reads: bob, signed in, reads its memory there and writes none, and a key
+    // of acme's (which reads the scope it is for) doesn't open it at all.
+    let bob = person("bob@acme.com");
+    let (status, body) = post(
+        &format!("{s}/search?org=acme&team=a1"),
+        &bob,
+        &json!({"calls": [["owner", 50]]}),
+    )
+    .await;
+    assert_eq!(status, 200, "bob reading a1 through acme's reads: {body}");
+    assert!(body.contains("xteamalpha1"), "bob reading a1: {body}");
+    for (path, write) in [
+        (
+            "/remember",
+            json!({"source": "note", "body": "xbobwrote into a1"}),
+        ),
+        (
+            "/facts",
+            json!({"facts": [{"entity": "deal:x", "predicate": "owner", "value": "x", "quote": "xbobwrote into a1 here", "source_episodes": ["e"]}]}),
+        ),
+    ] {
+        let (status, body) = post(&format!("{s}{path}?org=acme&team=a1"), &bob, &write).await;
+        assert_eq!(status, 403, "bob wrote into a1 through {path}: {body}");
+        checked += 1;
+    }
+    let (status, body) = post(
+        &format!("{s}/search?org=acme&team=a1"),
+        a_reader,
+        &json!({"calls": [["owner", 50]]}),
+    )
+    .await;
+    assert_eq!(status, 403, "acme's reader key opened a1: {body}");
+    checked += 2;
+
+    // Unset, acme reads itself alone again, and a1 is its members' alone.
     admin(s, set(json!({"reads": []}))).await;
+    let t = Instant::now();
+    loop {
+        let (status, body) = post(
+            &format!("{s}/search?org=acme&team=a1"),
+            &bob,
+            &json!({"calls": [["owner", 50]]}),
+        )
+        .await;
+        if status == 403 {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "bob still reads a1 once acme no longer does: {status} {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     let (_, body) = post(
         &format!("{s}/search"),
         a_reader,

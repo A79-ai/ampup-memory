@@ -3400,13 +3400,51 @@ impl Directory {
         self.access(user, via).get(org).map(|a| a.role) == Some(Role::Admin)
     }
 
-    /// Whether `user` only reads `scope` ([`SignIn::read_only`]): its org holds them as a viewer. Their own scope
+    /// Whether `user` only reads `scope` ([`SignIn::read_only`]): its org holds them as a viewer, or it is a team
+    /// they are not in, opened because their org's memory reads it ([`Directory::resolve_reading`]). Their own scope
     /// (`scope=mine`, no org's) too, when every org that holds them holds them as a viewer.
     pub fn reads_only(&self, user: &str, via: &SignIn, scope: &crate::Scope) -> bool {
         let access = self.access(user, via);
-        match scope.org_name() {
-            Some(org) => access.get(org).is_some_and(|a| a.role == Role::Viewer),
-            None => !access.is_empty() && access.values().all(|a| a.role == Role::Viewer),
+        match (scope, scope.org_name()) {
+            (crate::Scope::Team(id), Some(org)) => {
+                let team = id.split_once('/').map_or(id.as_str(), |(_, t)| t);
+                access
+                    .get(org)
+                    .is_some_and(|a| a.role == Role::Viewer || !a.teams.contains(team))
+            }
+            (_, Some(org)) => access.get(org).is_some_and(|a| a.role == Role::Viewer),
+            (_, None) => !access.is_empty() && access.values().all(|a| a.role == Role::Viewer),
+        }
+    }
+
+    /// The memory a read route gives `user` for a selection: [`Directory::resolve`]'s, and also a team they are not
+    /// in where their org's memory reads that team ([`Directory::reads`], the operator's setting): what they already
+    /// find of it through the org they may open as the team's own page, read only ([`Directory::reads_only`]). Only
+    /// for a person signed in: a key (an org's, or a server's file key, the operator's included) reads the scope it
+    /// is for, and a team's memory stays its own otherwise.
+    pub fn resolve_reading(
+        &self,
+        user: &str,
+        via: &SignIn,
+        org: Option<&str>,
+        team: Option<&str>,
+    ) -> Result<Scope> {
+        let refused = match self.resolve(user, via, org, team) {
+            Ok(s) => return Ok(s),
+            Err(e) => e,
+        };
+        let Some(t) = team.filter(|_| via.person && via.key.is_none()) else {
+            return Err(refused);
+        };
+        let Ok(org_scope) = self.resolve(user, via, org, None) else {
+            return Err(refused);
+        };
+        let Some(name) = org_scope.org_name() else {
+            return Err(refused);
+        };
+        match Scope::team(name, t) {
+            Ok(s) if self.reads(&org_scope).contains(&s) => Ok(s),
+            _ => Err(refused),
         }
     }
 
