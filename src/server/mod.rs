@@ -9298,7 +9298,10 @@ async fn handle(
         _ => Reads::alone(session),
     };
     let _turn = match (path.as_str(), &who) {
-        ("/search", Some(w)) => Some(state.limiter.search(&search_lane(&state, w, &via)).await),
+        ("/search", Some(w)) => {
+            embed_ahead(&body);
+            Some(state.limiter.search(&search_lane(&state, w, &via)).await)
+        }
         _ => None,
     };
     Ok(
@@ -9861,26 +9864,22 @@ async fn skill_review_op(
             },
         }
     };
-    let summary = |s: &rs::Skill, g: &rs::Graded, p: &Option<Value>| {
-        let mut v = json!(s);
-        v["graded"] = json!(g);
-        v["feedback"] = g.feedback.to_json();
-        v["proposal"] = json!(p.as_ref().map(|p| json!({
-            "verdict": p["verdict"], "summary": p["summary"], "stale": p["stale"], "proposed_at": p["proposed_at"],
-        })));
-        v
+    // The scope's sessions, for a skill's own page and its review: a list is kept (`rs::list`), and reads them
+    // only when it is worked out.
+    let sessions = || async {
+        let t = std::time::Instant::now();
+        let all = rs::sessions(store, scope).await?;
+        crate::phases::mark("skills sessions");
+        if t.elapsed() > std::time::Duration::from_secs(2) {
+            eprintln!(
+                "skills: reading {}'s {} sessions took {} ms",
+                scope,
+                all.len(),
+                t.elapsed().as_millis()
+            );
+        }
+        anyhow::Ok(all)
     };
-    let t = std::time::Instant::now();
-    let all = rs::sessions(store, scope).await?;
-    crate::phases::mark("skills sessions");
-    if t.elapsed() > std::time::Duration::from_secs(2) {
-        eprintln!(
-            "skills: reading {}'s {} sessions took {} ms",
-            scope,
-            all.len(),
-            t.elapsed().as_millis()
-        );
-    }
     match args["op"].as_str().unwrap_or("list") {
         "list" => {
             let origin = match args["origin"].as_str() {
@@ -9888,43 +9887,17 @@ async fn skill_review_op(
                 Some("compiled") => Some(rs::Origin::Compiled),
                 _ => None,
             };
-            let t = std::time::Instant::now();
             // Only those with a proposal (`proposed`): the Studio's count of revisions proposed, and their list.
             let proposed_only = args["proposed"].as_bool().unwrap_or(false);
-            let skills = rs::listed(session, store, who, origin, proposed_only).await?;
-            crate::phases::mark("skills read");
-            let read = t.elapsed();
-            let graded = rs::grade_many(store, scope, who, &skills, &all).await?;
-            crate::phases::mark("skills graded");
-            let tallied = t.elapsed();
-            let proposals = rs::proposals(session, store, &skills).await?;
-            crate::phases::mark("skills proposals");
-            eprintln!(
-                "skills list in {scope} ({}{}): {} skills ({} sessions), read {} ms, graded {} ms, proposals {} ms",
-                args["origin"]
-                    .as_str()
-                    .filter(|_| origin.is_some())
-                    .unwrap_or("all"),
-                if proposed_only { ", proposed" } else { "" },
-                skills.len(),
-                all.len(),
-                read.as_millis(),
-                (tallied - read).as_millis(),
-                (t.elapsed() - tallied).as_millis()
-            );
-            let out: Vec<Value> = skills
-                .iter()
-                .zip(&graded)
-                .zip(&proposals)
-                .map(|((s, (g, _)), p)| summary(s, g, p))
-                .collect();
-            Ok(json!({"skills": out, "may_review": may_review}))
+            let out = rs::list(store, session, who, origin, proposed_only).await?;
+            Ok(json!({"skills": *out, "may_review": may_review}))
         }
         "get" => {
             let s = one().await?;
+            let all = sessions().await?;
             let (g, _) = rs::grade(store, scope, who, &s, &all).await?;
             let p = rs::proposal(session, store, &s).await?;
-            let mut v = summary(&s, &g, &p);
+            let mut v = rs::summary(&s, &g, &p);
             v["body"] = json!(s.body);
             v["proposal"] = p.unwrap_or(Value::Null);
             v["may_review"] = json!(may_review);
@@ -9938,7 +9911,11 @@ async fn skill_review_op(
             let Some(cx) = crate::extract::Extractor::advice_from_env()? else {
                 return Err(bad("no learning model is set here (AMPUP_MEMORY_ADVICE)"));
             };
+            let all = sessions().await?;
             let mut p = rs::review(store, scope, who, &cx, &s, &all, learns).await?;
+            // The scope's kept answers (its Skills lists among them) are worked out again on their next read, so
+            // the proposal shows there at once.
+            crate::kept_answers::changed(&scope.namespace());
             // What it rests on is the engine's to check, as `get` serves it.
             p.as_object_mut().map(|o| o.remove("rests_on"));
             Ok(json!({"proposal": p}))
@@ -13304,6 +13281,29 @@ async fn count_key_use(state: &State, via: &SignIn, org: &str) {
 /// nothing matches well, [`weak_match`]); `/episode`
 /// takes (episode_id, around?, max_chars?) and returns an excerpt of the episode's text centred on
 /// `around` (a fact's quote), or null when the episode doesn't exist or isn't visible.
+/// A `/search` request's queries start embedding while it waits for its turn ([`crate::search::embed_ahead`]): those
+/// of its first few rows, as a Studio search or an agent's sends one or a few.
+fn embed_ahead(body: &[u8]) {
+    let Ok(req) = serde_json::from_slice::<Value>(body) else {
+        return;
+    };
+    let (rows, arg) = match (req["data"].as_array(), req["calls"].as_array()) {
+        (Some(rows), _) => (rows, 1),
+        (None, Some(calls)) => (calls, 0),
+        _ => return,
+    };
+    for q in rows
+        .iter()
+        .take(EMBED_AHEAD_ROWS)
+        .filter_map(|r| r[arg].as_str())
+    {
+        crate::search::embed_ahead(q);
+    }
+}
+
+/// The rows of a `/search` request whose queries [`embed_ahead`] starts embedding.
+const EMBED_AHEAD_ROWS: usize = 4;
+
 async fn search_rows(
     state: &State,
     reads: &Reads,
@@ -14566,6 +14566,9 @@ async fn mcp(
             );
             let result = match name {
                 "search_memory" => {
+                    if let Some(q) = args["query"].as_str() {
+                        crate::search::embed_ahead(q);
+                    }
                     let _turn = state.limiter.search(&search_lane(state, who, via)).await;
                     crate::phases::mark("search turn");
                     let json_format = match args["format"].as_str() {

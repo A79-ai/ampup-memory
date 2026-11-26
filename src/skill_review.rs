@@ -613,6 +613,135 @@ impl<'a> Uses<'a> {
     }
 }
 
+/// What a skill's row in a list shows ([`list`]): what names it and where it is from, how many sessions used it and
+/// how they went, its votes and its newest proposal's verdict. Its description, version, the rest of its grades and
+/// the proposal's summary are on its page ([`summary`]): a large library's list is a few hundred bytes a skill.
+pub fn row(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
+    json!({
+        "key": s.key, "origin": s.origin, "name": s.name, "title": s.title, "repo": s.repo, "path": s.path,
+        "graded": {"uses": g.uses, "succeeded": g.succeeded, "failed": g.failed, "last_used": g.last_used},
+        "feedback": g.feedback.to_json(),
+        "proposal": p.as_ref().map(|p| json!({"verdict": p["verdict"], "stale": p["stale"]})),
+    })
+}
+
+/// What a skill shows on its page: the skill (no body), how the sessions that used it went, its votes, and its
+/// newest proposal's verdict and summary.
+pub fn summary(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
+    let mut v = json!(s);
+    v["graded"] = json!(g);
+    v["feedback"] = g.feedback.to_json();
+    v["proposal"] = json!(p.as_ref().map(|p| json!({
+        "verdict": p["verdict"], "summary": p["summary"], "stale": p["stale"], "proposed_at": p["proposed_at"],
+    })));
+    v
+}
+
+/// The Skills lists, kept by memory state ([`crate::kept_answers`]): a Studio page's read, answered from its kept
+/// answer however old while memory lost nothing since ([`crate::kept_answers::Kept::however_old`]), as the
+/// Explorer's skills listing is.
+static LISTS: std::sync::LazyLock<crate::kept_answers::Kept<Vec<Value>>> =
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200).however_old());
+
+/// The skills `who` reads of `origin` (none: both; `proposed_only`: only those with a proposal), each as [`row`]
+/// has it, kept by memory state ([`crate::kept_answers`]) for main as it is now: working one out reads every session
+/// of the scope. Kept by the reader (who, and every group they read as), what they asked for, main's state, the
+/// sessions log (and the sessions held here for its next flush) and the votes: a session, a vote, a skill or a
+/// proposal written since is a newer state, answered as main moving on is (the last answer while the next is worked
+/// out in the background), and anything forgotten, retracted, erased or narrowed since (here, or a session row or a
+/// vote another server took away) is a loss, never answered from what was kept before it. A read of a branch or of a
+/// past state works its list out itself.
+pub async fn list(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    origin: Option<Origin>,
+    proposed_only: bool,
+) -> Result<std::sync::Arc<Vec<Value>>> {
+    let scope = session.scope();
+    let at = match session.on_main_now() {
+        true => {
+            let mark = crate::kept_answers::Mark::read(store, scope).await?;
+            let now = store.lagging_visibility(scope, crate::MAIN).await?;
+            match std::ptr::eq(session.vis(), &*now) {
+                true => {
+                    let log = crate::kept_answers::Log::read(store, scope).await?;
+                    let mut at = crate::kept_answers::At::with_log(mark, &now, log);
+                    let (held, newest) = crate::sessions::held_mark(store, scope);
+                    at.heads.push(format!("held sessions {held} {newest}"));
+                    // The votes, as the log is: one taken away since (a person forgotten on another server) is a
+                    // loss, never answered from before.
+                    let votes =
+                        crate::kept_answers::Log::read_table(store, scope, crate::FEEDBACK).await?;
+                    Some(at.reading(votes))
+                }
+                false => None,
+            }
+        }
+        false => None,
+    };
+    crate::phases::mark("skills state");
+    let Some(at) = at else {
+        return Ok(std::sync::Arc::new(
+            list_now(store, session, who, origin, proposed_only).await?,
+        ));
+    };
+    let key = format!(
+        "{}\n{origin:?}\n{proposed_only}",
+        crate::kept_answers::reader_key(who)
+    );
+    let (store2, session2, who2) = (store.clone(), session.clone(), who.clone());
+    LISTS
+        .get(&scope.namespace(), &key, at, true, move || async move {
+            list_now(&store2, &session2, &who2, origin, proposed_only).await
+        })
+        .await
+}
+
+/// [`list`], worked out now.
+async fn list_now(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    origin: Option<Origin>,
+    proposed_only: bool,
+) -> Result<Vec<Value>> {
+    let scope = session.scope();
+    let t = std::time::Instant::now();
+    let all = sessions(store, scope).await?;
+    crate::phases::mark("skills sessions");
+    let read_sessions = t.elapsed();
+    let skills = listed(session, store, who, origin, proposed_only).await?;
+    crate::phases::mark("skills read");
+    let read = t.elapsed();
+    let graded = grade_many(store, scope, who, &skills, &all).await?;
+    crate::phases::mark("skills graded");
+    let tallied = t.elapsed();
+    let proposals = proposals(session, store, &skills).await?;
+    crate::phases::mark("skills proposals");
+    eprintln!(
+        "skills list in {scope} ({}{}): {} skills ({} sessions), sessions {} ms, read {} ms, graded {} ms, proposals {} ms",
+        match origin {
+            Some(Origin::Repo) => "repo",
+            Some(Origin::Compiled) => "compiled",
+            None => "all",
+        },
+        if proposed_only { ", proposed" } else { "" },
+        skills.len(),
+        all.len(),
+        read_sessions.as_millis(),
+        (read - read_sessions).as_millis(),
+        (tallied - read).as_millis(),
+        (t.elapsed() - tallied).as_millis()
+    );
+    Ok(skills
+        .iter()
+        .zip(&graded)
+        .zip(&proposals)
+        .map(|((s, (g, _)), p)| row(s, g, p))
+        .collect())
+}
+
 /// The proposal key of the skill kept under `key`, as [`proposal_key`] has it.
 fn proposal_key_of(key: &str) -> Option<String> {
     if let Some(rest) = key.strip_prefix(PREFIX) {

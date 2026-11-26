@@ -210,7 +210,8 @@ pub async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
 }
 
 /// Embeddings of recent search texts, so the next page of a search, or the same question asked again,
-/// doesn't embed it again. Cleared when it passes QUERY_CACHE_MAX texts.
+/// doesn't embed it again. Keyed by the text as [`query_key`] spells it; one embedder (provider and model) serves a
+/// process, so the text alone names a vector. Cleared when it passes QUERY_CACHE_MAX texts.
 static QUERY_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<f32>>>> =
     std::sync::LazyLock::new(Default::default);
 const QUERY_CACHE_MAX: usize = 1024;
@@ -223,8 +224,16 @@ static EMBEDDING: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Result<Vec<f32>, (String, bool)>>>>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// A search text as the query cache knows it: trimmed, its runs of white space one space. Texts that differ only
+/// there embed alike, so one asked again with another spacing (a pasted line, a trailing newline) is found.
+fn query_key(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// The unit-length embedding of one text (a search's), from the cache of recent ones when it is there.
 pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
+    let key = query_key(text);
+    let text = key.as_str();
     if let Some(v) = QUERY_CACHE.lock().unwrap().get(text) {
         return Ok(v.clone());
     }
@@ -236,6 +245,18 @@ pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
         .clone();
     let v = cell
         .get_or_init(|| async {
+            // `AMPUP_MEMORY_EMBED_DELAY_MS`: a wait before each embedding of a query, so a measurement with the
+            // local embedder waits about as long as a remote one does (0.3-1 s), and what a search reads meanwhile
+            // overlaps it as it would. A query found in the cache waits none, as it calls no API.
+            static DELAY: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+                std::env::var("AMPUP_MEMORY_EMBED_DELAY_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            });
+            if *DELAY > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(*DELAY)).await;
+            }
             let v = embed(vec![text.to_string()])
                 .await
                 .map_err(|e| (format!("{e:#}"), e.is::<embed::Unavailable>()))?
@@ -292,23 +313,12 @@ pub fn keyword_only(e: &anyhow::Error) {
 /// another, and each would wait out the embedder again): they use a cached query's vector, or rank by keyword
 /// alone. A query the API refuses fails alone.
 pub async fn embed_query(text: &str) -> Option<Vec<f32>> {
-    // `AMPUP_MEMORY_EMBED_DELAY_MS`: a wait before each query's embedding, so a measurement with the local embedder
-    // waits about as long as a remote one does (0.3-1 s), and what a search reads meanwhile overlaps it as it would.
-    static DELAY: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-        std::env::var("AMPUP_MEMORY_EMBED_DELAY_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    });
-    if *DELAY > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(*DELAY)).await;
-    }
     if QUERY_EMBED_FAILED
         .lock()
         .unwrap()
         .is_some_and(|t| t.elapsed() < QUERY_EMBED_REST)
     {
-        return QUERY_CACHE.lock().unwrap().get(text).cloned();
+        return QUERY_CACHE.lock().unwrap().get(&query_key(text)).cloned();
     }
     let per_try = query_embed_try();
     let unavailable = || *QUERY_EMBED_FAILED.lock().unwrap() = Some(std::time::Instant::now());
@@ -336,6 +346,22 @@ pub async fn embed_query(text: &str) -> Option<Vec<f32>> {
         keyword_only(&e)
     })
     .ok()
+}
+
+/// Starts embedding a search's query (as the fact and passage searches will: without a leading request date) on a
+/// task of its own, for the org this one works for, while the search waits for its turn (the server's search
+/// turns): an API's embedding takes none of the cores a turn guards, and took 0.3-1 s of a search that waited for
+/// a turn 1-5 s. The search then finds it in the query cache, or joins it under way ([`embed_text`]). Nothing is
+/// started for a query the cache holds.
+pub fn embed_ahead(query: &str) {
+    let (_, query) = when::request_date(query);
+    let key = query_key(query);
+    if key.is_empty() || QUERY_CACHE.lock().unwrap().contains_key(&key) {
+        return;
+    }
+    crate::log_org::spawn(async move {
+        embed_query(&key).await;
+    });
 }
 
 /// How many fact searches ranked without a vector they would have had given longer (their query's, or the unindexed
@@ -4888,17 +4914,31 @@ async fn ranked(
     // a group isn't shown again, and a group is one of the `k`. Each group takes at most `rank.group` other
     // hits, so the `k`-th group's hit is among the first (group + 1) * k: their entities are every group's,
     // and a group is the same at every `k` that shows it.
-    let mut entities: Vec<Lit> = vec![];
-    let mut seen: HashSet<&str> = HashSet::new();
-    for h in kept.iter().take((rank.group + 1) * k + 10) {
-        let e = Lit::Str(h.fact.entity.clone());
-        if seen.insert(&h.fact.entity) {
-            entities.push(e);
-        }
-    }
+    //
+    // A group needs only its own entity's facts, so the facts of an entity are read when a hit about it is first
+    // to lead a group, with those of the next hits' entities (`GROUP_READ_AHEAD`): a search reads the facts of
+    // about as many entities as it shows groups, not of every entity among the first (group + 1) * k hits, and its
+    // groups are the same.
+    let groupable: HashSet<String> = kept
+        .iter()
+        .take((rank.group + 1) * k + 10)
+        .map(|h| h.fact.entity.clone())
+        .collect();
     let mut about: HashMap<String, Vec<Fact>> = HashMap::new();
-    if !entities.is_empty() {
-        for (commit, f) in scan(store, scope, &Filter::In(Col::Entity, entities), false).await? {
+    let mut read: HashSet<String> = HashSet::new();
+    let mut grouping = Grouping::default();
+    let read_about = async |entities: Vec<String>,
+                            about: &mut HashMap<String, Vec<Fact>>,
+                            grouping: &mut Grouping|
+           -> Result<()> {
+        let t = std::time::Instant::now();
+        grouping.reads += 1;
+        grouping.entities += entities.len();
+        let lits = entities.into_iter().map(Lit::Str).collect();
+        let rows = scan(store, scope, &Filter::In(Col::Entity, lits), false).await?;
+        grouping.scan_ms += t.elapsed().as_secs_f64() * 1000.0;
+        grouping.rows += rows.len();
+        for (commit, f) in rows {
             let key = (f.entity.clone(), f.predicate.clone());
             if crate::dream_name(&f)
                 || !vis.allows(&commit, &f, who, valid_at)
@@ -4912,8 +4952,9 @@ async fn ranked(
                 .or_default()
                 .push(vis.annotate(f, who));
         }
-    }
-    slow.mark("grouped");
+        grouping.ms += t.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    };
     let rank_of: HashMap<String, usize> = kept
         .iter()
         .enumerate()
@@ -4932,6 +4973,24 @@ async fn ranked(
     while let Some((mut h, linked, own)) = queue.pop_front() {
         if groups.len() >= k {
             break;
+        }
+        if !shown.contains(&h.fact.fact_id)
+            && groupable.contains(&h.fact.entity)
+            && !read.contains(&h.fact.entity)
+        {
+            let ahead = k - groups.len() + GROUP_READ_AHEAD;
+            let mut next: Vec<String> = vec![];
+            for e in
+                std::iter::once(&h.fact.entity).chain(queue.iter().map(|(q, _, _)| &q.fact.entity))
+            {
+                if next.len() >= ahead {
+                    break;
+                }
+                if groupable.contains(e) && read.insert(e.clone()) {
+                    next.push(e.clone());
+                }
+            }
+            read_about(next, &mut about, &mut grouping).await?;
         }
         if !shown.insert(h.fact.fact_id.clone()) {
             // Shown already, in a better hit's group: what a dream's link folded into it would go unseen with it, so
@@ -4999,9 +5058,31 @@ async fn ranked(
         h.group = group;
         groups.push(h);
     }
+    slow.mark("grouped");
+    if let Ok(mut l) = slow.lists.lock() {
+        l.push(format!(
+            "groups {} entities in {} reads, {} rows, {:.0} ms ({:.0} ms reading them)",
+            grouping.entities, grouping.reads, grouping.rows, grouping.ms, grouping.scan_ms
+        ));
+    }
     missed.extend(misses_of(scored, &groups, cut));
     Ok((groups, saturated, missed))
 }
+
+/// What reading the facts for a search's groups took: how many entities' facts, in how many reads, how many rows.
+#[derive(Default)]
+struct Grouping {
+    entities: usize,
+    reads: usize,
+    rows: usize,
+    ms: f64,
+    scan_ms: f64,
+}
+
+/// Besides the entity of the hit about to lead a group, the facts of this many more of the next hits' entities are
+/// read with it (beyond one per group still to show), so a hit shown already in a group, or a second hit about one
+/// entity, rarely needs a read of its own.
+const GROUP_READ_AHEAD: usize = 10;
 
 /// The scored candidates (in rank order) that `shown` doesn't hold as a hit or in a hit's group, each with why: as
 /// `cut` says, else it ranked below. A dream's names of a thing are never one (they are never hits).

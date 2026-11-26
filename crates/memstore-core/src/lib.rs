@@ -734,6 +734,230 @@ struct LedgerRow {
 /// everything reachable from its heads, as in git.
 pub struct Ledger {
     rows: Vec<LedgerRow>,
+    /// Its commit graph by number ([`Ledger::graph`]), worked out on first use.
+    graph: std::sync::OnceLock<Arc<LedgerGraph>>,
+    /// The graph of the ledger this one was appended to, and how many of this one's rows it numbers
+    /// ([`Store::ledger_held`]): its graph is that one with the rows appended since, not all of them numbered again.
+    base: Mutex<Option<(Arc<LedgerGraph>, usize)>>,
+}
+
+/// A ledger's commit graph with each commit numbered ([`Ledger::graph`]): a walk of a branch's history over it copies
+/// and hashes no commit id, and each branch's heads are worked out once, not on every ask. A list of proposals walks
+/// main's history once per proposal (what it reaches, what it reached when proposed): on a busy memory that is
+/// hundreds of thousands of commits each, every time the list is worked out.
+#[derive(Clone)]
+pub(crate) struct LedgerGraph {
+    /// Each commit the ledger names (a row's, or only a row's parent), numbered.
+    num: HashMap<Arc<str>, u32>,
+    names: Vec<Arc<str>>,
+    /// Each commit's parents, as its last row names them (as [`Ledger::reachable`] reads them): none for a commit
+    /// only named as a parent.
+    parents: Vec<Vec<u32>>,
+    /// Each branch's heads, as [`Ledger::heads`] has them.
+    heads: HashMap<String, Vec<String>>,
+    /// What each branch's rows name as parents: a row on it whose commit none of them names is a head.
+    named: HashMap<String, HashSet<u32>>,
+}
+
+/// What a walk of a [`LedgerGraph`] reached ([`Ledger::reach`]): [`Ledger::reachable`] as numbers, with the commits it
+/// set out from that the ledger doesn't name.
+pub(crate) struct Reach {
+    bits: Vec<u64>,
+    unnamed: HashSet<String>,
+}
+
+impl LedgerGraph {
+    fn of(rows: &[LedgerRow]) -> Self {
+        let mut g = LedgerGraph {
+            num: HashMap::with_capacity(rows.len()),
+            names: Vec::with_capacity(rows.len()),
+            parents: Vec::with_capacity(rows.len()),
+            heads: HashMap::new(),
+            named: HashMap::new(),
+        };
+        g.extend(rows);
+        g
+    }
+
+    /// Adds `rows`, appended after the rows it numbers: numbered as a graph of all of them is, commits in the order
+    /// their rows first name them.
+    fn extend(&mut self, rows: &[LedgerRow]) {
+        let mut row_num = Vec::with_capacity(rows.len());
+        for r in rows {
+            let n = self.intern(&r.commit_id);
+            let ps: Vec<u32> = r.parents.iter().map(|p| self.intern(p)).collect();
+            match self.named.get_mut(r.branch.as_str()) {
+                Some(named) => named.extend(ps.iter().copied()),
+                None => {
+                    self.named
+                        .insert(r.branch.clone(), ps.iter().copied().collect());
+                }
+            }
+            self.parents[n as usize] = ps;
+            row_num.push(n);
+        }
+        // A branch's heads: those it had that the new rows don't name, then the new rows none names.
+        let LedgerGraph {
+            num, heads, named, ..
+        } = self;
+        for b in rows
+            .iter()
+            .map(|r| r.branch.as_str())
+            .collect::<HashSet<_>>()
+        {
+            if let Some(h) = heads.get_mut(b) {
+                h.retain(|id| !named[b].contains(&num[id.as_str()]));
+            }
+        }
+        for (r, n) in rows.iter().zip(row_num) {
+            if !heads.contains_key(r.branch.as_str()) {
+                heads.insert(r.branch.clone(), vec![]);
+            }
+            if !named[r.branch.as_str()].contains(&n) {
+                heads
+                    .get_mut(r.branch.as_str())
+                    .expect("inserted")
+                    .push(r.commit_id.clone());
+            }
+        }
+    }
+
+    fn intern(&mut self, id: &str) -> u32 {
+        if let Some(n) = self.num.get(id) {
+            return *n;
+        }
+        let n = self.names.len() as u32;
+        let id: Arc<str> = Arc::from(id);
+        self.num.insert(id.clone(), n);
+        self.names.push(id);
+        self.parents.push(vec![]);
+        n
+    }
+
+    /// The commit's number, if the ledger names it.
+    pub(crate) fn number(&self, id: &str) -> Option<u32> {
+        self.num.get(id).copied()
+    }
+
+    /// The numbered commits among `ids`, as a [`Reach`] (the rest kept by id): one lookup each, for a set asked
+    /// about many times over.
+    pub(crate) fn of_ids<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> Reach {
+        let mut out = Reach::empty(self.names.len());
+        for id in ids {
+            match self.number(id) {
+                Some(n) => {
+                    out.insert(n);
+                }
+                None => {
+                    out.unnamed.insert(id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn reach(&self, from: &[String]) -> Reach {
+        let mut out = Reach::empty(self.names.len());
+        let mut stack = vec![];
+        for id in from {
+            match self.number(id) {
+                Some(n) => stack.push(n),
+                None => {
+                    out.unnamed.insert(id.clone());
+                }
+            }
+        }
+        while let Some(n) = stack.pop() {
+            // Merges make diamonds: a commit is walked past once.
+            if !out.insert(n) {
+                continue;
+            }
+            stack.extend(
+                self.parents[n as usize]
+                    .iter()
+                    .copied()
+                    .filter(|p| !out.has(*p)),
+            );
+        }
+        out
+    }
+}
+
+impl Reach {
+    fn empty(names: usize) -> Self {
+        Reach {
+            bits: vec![0; names.div_ceil(64)],
+            unnamed: HashSet::new(),
+        }
+    }
+
+    /// Whether commit number `n` was reached.
+    pub(crate) fn has(&self, n: u32) -> bool {
+        self.bits[(n / 64) as usize] & (1 << (n % 64)) != 0
+    }
+
+    fn insert(&mut self, n: u32) -> bool {
+        let (word, bit) = ((n / 64) as usize, 1u64 << (n % 64));
+        let new = self.bits[word] & bit == 0;
+        self.bits[word] |= bit;
+        new
+    }
+
+    /// Whether `id` was reached, in `graph` (the one walked).
+    pub(crate) fn contains(&self, graph: &LedgerGraph, id: &str) -> bool {
+        match graph.number(id) {
+            Some(n) => self.has(n),
+            None => self.unnamed.contains(id),
+        }
+    }
+
+    /// The commits reached and not in `other` (of the same graph).
+    pub(crate) fn without<'a>(
+        &'a self,
+        graph: &'a LedgerGraph,
+        other: &'a Reach,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        self.bits
+            .iter()
+            .zip(&other.bits)
+            .enumerate()
+            .flat_map(|(w, (a, b))| {
+                let mut left = a & !b;
+                std::iter::from_fn(move || {
+                    (left != 0).then(|| {
+                        let bit = left.trailing_zeros();
+                        left &= left - 1;
+                        w as u32 * 64 + bit
+                    })
+                })
+            })
+            .map(|n| &*graph.names[n as usize])
+            .chain(
+                self.unnamed
+                    .iter()
+                    .filter(|id| !other.unnamed.contains(*id))
+                    .map(String::as_str),
+            )
+    }
+
+    /// Every commit reached.
+    pub(crate) fn ids<'a>(&'a self, graph: &'a LedgerGraph) -> impl Iterator<Item = &'a str> + 'a {
+        self.bits
+            .iter()
+            .enumerate()
+            .flat_map(|(w, a)| {
+                let mut left = *a;
+                std::iter::from_fn(move || {
+                    (left != 0).then(|| {
+                        let bit = left.trailing_zeros();
+                        left &= left - 1;
+                        w as u32 * 64 + bit
+                    })
+                })
+            })
+            .map(|n| &*graph.names[n as usize])
+            .chain(self.unnamed.iter().map(String::as_str))
+    }
 }
 
 impl Ledger {
@@ -742,6 +966,22 @@ impl Ledger {
     // ponytail: forks stay forked until the next commit names every head as a parent; a
     // strictly linear ledger needs a conditional append (M7 check=concurrent-commits).
     pub fn heads(&self, branch: &str) -> Vec<String> {
+        if let Some(g) = self.graph.get() {
+            let heads = g.heads.get(branch).cloned().unwrap_or_default();
+            if governance::governance_oracle() {
+                assert_eq!(
+                    heads,
+                    self.heads_scanned(branch),
+                    "governance oracle: heads of {branch}"
+                );
+            }
+            return heads;
+        }
+        self.heads_scanned(branch)
+    }
+
+    /// [`Ledger::heads`], from a pass over every row.
+    fn heads_scanned(&self, branch: &str) -> Vec<String> {
         let on_branch = || self.rows.iter().filter(|r| r.branch == branch);
         let named: HashSet<&str> = on_branch()
             .flat_map(|r| r.parents.iter().map(String::as_str))
@@ -752,7 +992,7 @@ impl Ledger {
             .collect()
     }
 
-    fn reachable(&self, from: &[String]) -> HashSet<String> {
+    pub(crate) fn reachable(&self, from: &[String]) -> HashSet<String> {
         let parents: HashMap<&str, &[String]> = self
             .rows
             .iter()
@@ -770,6 +1010,32 @@ impl Ledger {
             }
         }
         seen
+    }
+
+    /// The commit graph by number, worked out on first use and kept with the ledger: once it is, each branch's heads
+    /// are read from it.
+    pub(crate) fn graph(&self) -> &LedgerGraph {
+        self.graph.get_or_init(|| {
+            let Some((base, from)) = self.base.lock().unwrap().take() else {
+                return Arc::new(LedgerGraph::of(&self.rows));
+            };
+            // The ledger it was appended to is let go of by now, as a rule: its graph is taken, not copied.
+            let mut g = Arc::try_unwrap(base).unwrap_or_else(|g| (*g).clone());
+            g.extend(&self.rows[from..]);
+            if governance::governance_oracle() {
+                let full = LedgerGraph::of(&self.rows);
+                assert!(
+                    g.names == full.names && g.parents == full.parents && g.heads == full.heads,
+                    "governance oracle: the commit graph carried across appends differs from one worked out anew"
+                );
+            }
+            Arc::new(g)
+        })
+    }
+
+    /// [`Ledger::reachable`] as a walk of [`Ledger::graph`].
+    pub(crate) fn reach(&self, from: &[String]) -> Reach {
+        self.graph().reach(from)
     }
 
     /// Every branch with a commit.
@@ -1639,6 +1905,12 @@ pub fn on_loss(f: fn(&str, bool)) {
 /// `ns` lost something: and so did every namespace under it (`<ns>__…`, an org's teams), when `under`.
 fn lost(ns: &str, under: bool) {
     count_loss(ns, under, true)
+}
+
+/// Scope namespace `ns` lost something this process made go that no removal here counts ([`LOSSES`]): rows held
+/// for the answer log and dropped rather than written (their asker disabled or removed since).
+pub fn count_lost(ns: &str) {
+    lost(ns, false)
 }
 
 /// [`lost`], telling [`on_loss`] only when `tell`.
@@ -6851,13 +7123,38 @@ impl Store {
             e.2.extend(p.extractions.iter().map(|x| (id.as_str(), x)));
             e.3.extend(p.closures.iter().map(|x| (id.as_str(), x)));
         }
-        futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs, cs))| async move {
-            tokio::try_join!(
-                self.write_episodes(ns, eps),
-                self.write_facts(ns, fs),
-                self.write_extractions(ns, xs),
-                self.write_closure_rows(ns, cs)
-            )
+        // Each scope's appends say whether its commits here only add ([`Store::adds_only_tag`]).
+        let mut tags: HashMap<String, String> = HashMap::new();
+        if adds_only_checked() {
+            let mut of_ns: BTreeMap<String, Vec<(&PendingCommit, &str)>> = BTreeMap::new();
+            for (p, id) in batch.iter().zip(ids) {
+                of_ns
+                    .entry(p.scope.namespace())
+                    .or_default()
+                    .push((p, id.as_str()));
+            }
+            for (ns, commits) in &of_ns {
+                if let Some(tag) = self.adds_only_tag(ns, commits).await {
+                    tags.insert(ns.clone(), tag);
+                }
+            }
+        }
+        futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs, cs))| {
+            let tag = tags.get(ns).cloned();
+            async move {
+                let writes = async {
+                    tokio::try_join!(
+                        self.write_episodes(ns, eps),
+                        self.write_facts(ns, fs),
+                        self.write_extractions(ns, xs),
+                        self.write_closure_rows(ns, cs)
+                    )
+                };
+                match tag {
+                    Some(tag) => adds_only(ns, &[EPISODES, FACTS, EXTRACTIONS], tag, writes).await,
+                    None => writes.await,
+                }
+            }
         }))
         .await?;
         let entries: Vec<(&str, String, &str, &str, &Scope)> = batch
@@ -6874,6 +7171,73 @@ impl Store {
             })
             .collect();
         self.append_ledger_rows(&entries).await
+    }
+
+    /// [`ADDS_ONLY_PROP`]'s value for this batch's `commits` (with their ids, in the batch's order) to namespace
+    /// `ns`, when every one only adds to what main's readers may read; none otherwise, and their appends carry none.
+    /// Each must be on main, end no fact (no closure), and write only:
+    /// - episodes new to the scope: no row of the episodes table has its id, read after main's heads (so every
+    ///   commit those heads hold is in it), and none twice here. An id written again is a forget, a narrowed ACL or
+    ///   a change of what it says; a row of a commit not yet landed counts too. Not a version of a document (a new
+    ///   version hides the old one from who reads it), nor one of the engine's own records (a dream's decision or a
+    ///   review, a conflict's record: each changes what others show);
+    /// - the note facts of those episodes (`note:<episode>`): a fact extraction writes may be an old fact written
+    ///   again under its id, or a newer value of a one-valued predicate, hiding the older;
+    /// - the extraction records of those episodes (one of an episode read before may stand for facts retired).
+    ///
+    /// The value names main's heads as read: a reader takes the commits for additions only when the first one's
+    /// ledger row names them as its parents. An error reading either refuses.
+    async fn adds_only_tag(&self, ns: &str, commits: &[(&PendingCommit, &str)]) -> Option<String> {
+        let mut ids: HashSet<&str> = HashSet::new();
+        for (p, _) in commits {
+            if p.branch != MAIN || !p.closures.is_empty() {
+                return None;
+            }
+            let own: HashSet<&str> = p.episodes.iter().map(|e| e.episode_id.as_str()).collect();
+            for e in &p.episodes {
+                if e.document.is_some()
+                    || episode_types::engine_source(&e.source)
+                    || !ids.insert(e.episode_id.as_str())
+                {
+                    return None;
+                }
+            }
+            // A note's own fact ([`is_note_fact`]: its id, entity, predicate and one source all the note's), of one
+            // of these episodes: never a fact under a note's id about some other thing, whose value may hide another.
+            let notes = p.facts.iter().all(|f| {
+                is_note_fact(f) && f.source_episodes.iter().all(|e| own.contains(e.as_str()))
+            });
+            if !notes
+                || !p
+                    .extractions
+                    .iter()
+                    .all(|x| own.contains(x.episode_id.as_str()))
+            {
+                return None;
+            }
+        }
+        // No episode: nothing either written to the tables marked, or only a fact or a record of none.
+        if ids.is_empty() {
+            return None;
+        }
+        let order: Vec<&str> = commits.iter().map(|(_, id)| *id).collect();
+        let ledger = self.ledger_now().await.ok()?;
+        let mut heads = self.ledger_of(&ledger.rows, ns).heads(MAIN);
+        heads.sort();
+        let episodes = {
+            let loading = self.cache.loading(&format!("{ns}.{EPISODES}"));
+            let _turn = loading.lock().await;
+            refresh(&*self.catalog(), &self.cache, ns, EPISODES)
+                .await
+                .ok()?
+        };
+        for b in episodes.rows.iter() {
+            let col = b.column_by_name("episode_id")?.as_string::<i32>();
+            if (0..b.num_rows()).any(|i| !col.is_null(i) && ids.contains(col.value(i))) {
+                return None;
+            }
+        }
+        Some(adds_only_value(Some(&heads), &order))
     }
 
     /// Append several commits' ledger rows in one compare-and-set. Within the batch, each
@@ -6937,6 +7301,8 @@ impl Store {
                     self.authorize_publication(scope, id, &ps, ledger).await?;
                 }
                 // Later rows in this atomic batch are checked against its earlier rows too.
+                ledger.graph.take();
+                ledger.base.get_mut().unwrap().take();
                 ledger.rows.push(LedgerRow {
                     commit_id: id.to_string(),
                     branch: branch.to_string(),
@@ -12206,7 +12572,14 @@ impl Store {
                 });
                 let mut all = l.rows.clone();
                 all.extend(added);
-                (Ledger { rows: all }, visible)
+                let ledger = Ledger::of(all);
+                // Its commit graph, once asked for, is the one before with the new rows: numbering every commit again
+                // each time main moves is most of a list of proposals worked out after it did.
+                *ledger.base.lock().unwrap() = match l.graph.get() {
+                    Some(g) => Some((g.clone(), l.rows.len())),
+                    None => l.base.lock().unwrap().clone(),
+                };
+                (ledger, visible)
             }
             _ => (self.ledger_of(&snap.rows, &ns), None),
         };
@@ -12336,7 +12709,15 @@ impl Ledger {
                 }
             }
         }
-        Ledger { rows }
+        Ledger::of(rows)
+    }
+
+    fn of(rows: Vec<LedgerRow>) -> Ledger {
+        Ledger {
+            rows,
+            graph: Default::default(),
+            base: Default::default(),
+        }
     }
 }
 
@@ -13308,6 +13689,10 @@ pub async fn appended(
     // Every snapshot this append makes carries its id: a commit whose answer was lost is found by it, in any snapshot
     // the table still has (not only the current one: a rewrite may have replaced it since).
     let append_id = uuid::Uuid::new_v4().to_string();
+    let mut props = HashMap::from([(APPEND_ID_PROP.to_string(), append_id.clone())]);
+    if let Some(v) = adds_only_for(table) {
+        props.insert(ADDS_ONLY_PROP.to_string(), v);
+    }
     let mut table = table.clone();
     for attempt in 0u32.. {
         // A manifest path of this try's own: refused for sure, it is deleted (its column bounds hold our values).
@@ -13318,10 +13703,7 @@ pub async fn appended(
             .fast_append()
             .with_check_duplicate(false)
             .set_commit_uuid(commit_uuid)
-            .set_snapshot_properties(HashMap::from([(
-                APPEND_ID_PROP.to_string(),
-                append_id.clone(),
-            )]))
+            .set_snapshot_properties(props.clone())
             .add_data_files(files.clone())
             .apply(tx)?;
         let result = match on_conflict {
@@ -13429,6 +13811,71 @@ impl iceberg::writer::file_writer::location_generator::LocationGenerator for Dat
 
 /// The snapshot summary property naming the append that made it ([`append`]).
 const APPEND_ID_PROP: &str = "memstore.append-id";
+
+/// The snapshot summary property an append carries when the commit it writes for only adds to what readers of its
+/// scope may read ([`adds_only`]): nothing it writes hides, narrows or ends anything already readable. A snapshot
+/// without it may have taken something away. Its value ([`adds_only_value`]) names the commits and, for a commit
+/// that adds episodes, main's heads it was checked against: the commit adds only if its ledger row's parents are
+/// those heads (nothing else landed on main between the check and the commit).
+pub const ADDS_ONLY_PROP: &str = "memstore.adds-only";
+
+tokio::task_local! {
+    /// Set ([`adds_only`]) while a commit that only adds is written: the namespace, the tables it covers, the value.
+    static ADDS_ONLY: (String, &'static [&'static str], String);
+}
+
+/// `fut`, whose appends ([`append`], [`appended`]) to tables `tables` of namespace `ns` carry [`ADDS_ONLY_PROP`]
+/// with `value` ([`adds_only_value`]). Only for a write its caller knows takes nothing away: any other append
+/// carries none, and a reader then takes the table for one that may have lost something.
+pub async fn adds_only<F: std::future::Future>(
+    ns: &str,
+    tables: &'static [&'static str],
+    value: String,
+    fut: F,
+) -> F::Output {
+    ADDS_ONLY.scope((ns.to_string(), tables, value), fut).await
+}
+
+/// [`ADDS_ONLY_PROP`]'s value: the rule's version ([`ADDS_ONLY_RULE`]), main's `heads` (sorted) the commits were checked against (none for an
+/// answer-log commit: where it lands among main's commits doesn't change what it adds), and the commits, in the
+/// order their ledger rows chain.
+pub fn adds_only_value(heads: Option<&[String]>, commits: &[&str]) -> String {
+    serde_json::json!({"v": ADDS_ONLY_RULE, "heads": heads, "commits": commits}).to_string()
+}
+
+/// The version of the rule that decides what is marked as only adding ([`Store::adds_only_tag`], and the answer
+/// log's `write_qa_rows_as` in the server crate), written in every mark ([`adds_only_value`]). A reader trusts only
+/// marks of this version, so a mark another build wrote under another rule is no mark. **Raise it whenever the rule
+/// changes**: above all when it marks more (a widened rule's marks read by a build of the narrower one would vouch
+/// for what that build doesn't take as only adding). 1: the first rule; 2: answer-log rows only where each starts
+/// its entry, note facts checked whole ([`is_note_fact`]).
+pub const ADDS_ONLY_RULE: u32 = 2;
+
+/// [`ADDS_ONLY_PROP`]'s value for an append to `table`, when one is set for it ([`adds_only`]).
+fn adds_only_for(table: &Table) -> Option<String> {
+    let ident = table.identifier();
+    ADDS_ONLY
+        .try_with(|(ns, tables, value)| {
+            (ident.namespace().as_ref() == &vec![ns.clone()] && tables.contains(&ident.name()))
+                .then(|| value.clone())
+        })
+        .ok()
+        .flatten()
+}
+
+/// Whether commits are checked for [`ADDS_ONLY_PROP`] ([`Store::adds_only_tag`]): only where answers are shared
+/// (`AMPUP_MEMORY_SHARED_ANSWERS` set to `memory` or `object`), as the check reads main's heads and the episodes
+/// table on each commit.
+fn adds_only_checked() -> bool {
+    matches!(
+        std::env::var("AMPUP_MEMORY_SHARED_ANSWERS")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "memory" | "object"
+    )
+}
 
 /// Whether a snapshot `table` still has carries `key` = `id` in its summary.
 pub(crate) fn tagged(table: &Table, key: &str, id: &str) -> bool {
