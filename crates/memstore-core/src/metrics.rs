@@ -552,6 +552,32 @@ pub static PROPOSAL_READ_DIVERGENCE: std::sync::LazyLock<IntCounter> = std::sync
     },
 );
 
+/// Seconds working out what main sees in a scope's held ledger for a fold of its governance table, by how: `full` (a
+/// walk of main's whole graph) or `incremental` (what main saw in the last ledger, with the rows appended since).
+pub static MAIN_VISIBLE_SECONDS: std::sync::LazyLock<prometheus::HistogramVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::HistogramVec::new(
+            HistogramOpts::new(
+                "memstore_main_visible_seconds",
+                "Seconds working out what main sees in a held ledger for a governance fold, by how: full (a walk of main's graph) or incremental (the last ledger's, with the rows appended since)",
+            )
+            .buckets(vec![0.0001, 0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0]),
+            &["how"],
+        )
+        .unwrap()
+    });
+
+/// What main sees in a held ledger, carried from the last one, that a full walk showed differ
+/// (`AMPUP_MEMORY_OWNERS_ORACLE`): never more than 0.
+pub static MAIN_VISIBLE_ORACLE_DIVERGENCE: std::sync::LazyLock<IntCounter> =
+    std::sync::LazyLock::new(|| {
+        IntCounter::new(
+            "memstore_main_visible_oracle_divergence_total",
+            "Held ledgers whose main commits, carried from the last ledger, differed from a full walk (checked when AMPUP_MEMORY_OWNERS_ORACLE is on)",
+        )
+        .unwrap()
+    });
+
 /// Bytes of decoded table rows the store's cache holds, the system tables aside: what `AMPUP_MEMORY_CACHE_BYTES`
 /// caps. Set after each cold load of a table.
 pub static CACHE_BYTES: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {

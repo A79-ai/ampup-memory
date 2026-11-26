@@ -751,6 +751,31 @@ impl Ledger {
         self.reachable(&self.heads(branch))
     }
 
+    /// `seen`, what main saw in a ledger, made what main sees once `added` rows are appended to it. False when a row
+    /// isn't a plain commit on what main saw (a merge bringing in another branch's commits, a row for a commit main
+    /// already reached, two rows for one commit): only a full walk tells what main sees then.
+    fn extend_main_visible(seen: &mut HashSet<String>, added: &[LedgerRow]) -> bool {
+        let ids: HashSet<&str> = added.iter().map(|r| r.commit_id.as_str()).collect();
+        if ids.len() < added.len() {
+            return false;
+        }
+        // A table's new files come in no set order; a commit is recorded after its parents.
+        let mut added: Vec<&LedgerRow> = added.iter().collect();
+        added.sort_by_key(|r| r.recorded_at);
+        for r in added {
+            if seen.contains(&r.commit_id) {
+                return false;
+            }
+            if r.branch == MAIN {
+                if !r.parents.iter().all(|p| seen.contains(p)) {
+                    return false;
+                }
+                seen.insert(r.commit_id.clone());
+            }
+        }
+        true
+    }
+
     /// Each commit's ledger time: past its parents', so a commit is always later than what it was made on.
     fn times(&self) -> HashMap<&str, i64> {
         self.rows
@@ -847,6 +872,8 @@ struct Cache {
 struct HeldLedger {
     rows: Arc<Vec<RecordBatch>>,
     ledger: Arc<Ledger>,
+    /// What main sees in it ([`Ledger::visible`]), once a fold asked ([`Store::main_visible_held`]).
+    visible: Option<Arc<HashSet<String>>>,
     /// The owners folded from it and one snapshot of the governance table (held, as `rows`).
     owners: Option<HeldOwners>,
 }
@@ -1313,6 +1340,38 @@ fn vis_oracle() -> bool {
             },
         );
     *ON
+}
+
+/// Whether what main sees in a held ledger, carried from the last one ([`Store::ledger_held`]), is checked against a
+/// full walk of the ledger, and the walk's served if they differ (`AMPUP_MEMORY_OWNERS_ORACLE`: `1` on, `0` off; on by
+/// default in debug builds, so every test that reads owners after a commit checks it, and off in release builds).
+fn owners_oracle() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(
+            || match std::env::var("AMPUP_MEMORY_OWNERS_ORACLE").as_deref() {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => cfg!(debug_assertions),
+            },
+        );
+    *ON
+}
+
+/// `carried`, what main sees in `ledger` as carried from the last one, checked against a full walk: the walk's, and a
+/// line and a count, if they differ.
+fn checked_main_visible(ledger: &Ledger, ns: &str, carried: HashSet<String>) -> HashSet<String> {
+    let walked = ledger.visible(MAIN);
+    if walked == carried {
+        return carried;
+    }
+    metrics::MAIN_VISIBLE_ORACLE_DIVERGENCE.inc();
+    eprintln!(
+        "owners oracle: what main sees in {ns}, carried from the last ledger, differs from a full walk ({} commits \
+         carried only, {} walked only); serving the walk",
+        carried.difference(&walked).count(),
+        walked.difference(&carried).count()
+    );
+    walked
 }
 
 /// Whether two ACLs name the same readers: as sets, so a repeat in one never stands in for a reader missing from it.
@@ -7720,6 +7779,7 @@ impl Store {
     /// exists before writing to it.
     pub async fn branch_heads_held(&self, scope: &Scope) -> Result<BTreeMap<String, Vec<String>>> {
         let ledger = self.ledger_held(scope).await?;
+        crate::phases::mark("branches ledger");
         let branches: BTreeSet<&str> = ledger.rows.iter().map(|r| r.branch.as_str()).collect();
         Ok(branches
             .into_iter()
@@ -11426,17 +11486,19 @@ impl Store {
         let turn = self.cache.loading(&format!("ledger of {ns}"));
         let _turn = turn.lock().await;
         let before = {
-            let ledgers = self.cache.ledgers.lock().unwrap();
+            let mut ledgers = self.cache.ledgers.lock().unwrap();
             if let Some(l) = held(&ledgers) {
                 return Ok(l);
             }
-            ledgers.get(&ns).map(|h| (h.rows.clone(), h.ledger.clone()))
+            ledgers
+                .get_mut(&ns)
+                .map(|h| (h.rows.clone(), h.ledger.clone(), h.visible.take()))
         };
         let batch_id = |b: &RecordBatch| Arc::as_ptr(b.column(0)) as *const u8 as usize;
         let now: HashSet<usize> = snap.rows.iter().map(batch_id).collect();
-        let ledger = match before {
+        let (ledger, visible) = match before {
             // Only appended to: the rows read before, and those of the new batches.
-            Some((rows, l)) if rows.iter().all(|b| now.contains(&batch_id(b))) => {
+            Some((rows, l, seen)) if rows.iter().all(|b| now.contains(&batch_id(b))) => {
                 let had: HashSet<usize> = rows.iter().map(batch_id).collect();
                 let added: Vec<RecordBatch> = snap
                     .rows
@@ -11444,22 +11506,72 @@ impl Store {
                     .filter(|b| !had.contains(&batch_id(b)))
                     .cloned()
                     .collect();
+                let added = Ledger::from_batches(&added, &ns).rows;
+                // What main saw, with what it sees of the new rows: a walk of the new rows, not of main's whole graph.
+                let visible = seen.and_then(|seen| {
+                    let started = Instant::now();
+                    let mut seen = Arc::try_unwrap(seen).unwrap_or_else(|s| (*s).clone());
+                    Ledger::extend_main_visible(&mut seen, &added).then(|| {
+                        metrics::MAIN_VISIBLE_SECONDS
+                            .with_label_values(&["incremental"])
+                            .observe(started.elapsed().as_secs_f64());
+                        seen
+                    })
+                });
                 let mut all = l.rows.clone();
-                all.extend(Ledger::from_batches(&added, &ns).rows);
-                Ledger { rows: all }
+                all.extend(added);
+                (Ledger { rows: all }, visible)
             }
-            _ => Ledger::from_batches(&snap.rows, &ns),
+            _ => (Ledger::from_batches(&snap.rows, &ns), None),
         };
+        let visible = visible.map(|seen| match owners_oracle() {
+            true => Arc::new(checked_main_visible(&ledger, &ns, seen)),
+            false => Arc::new(seen),
+        });
         let ledger = Arc::new(ledger);
         self.cache.ledgers.lock().unwrap().insert(
             ns,
             HeldLedger {
                 rows: snap.rows.clone(),
                 ledger: ledger.clone(),
+                visible,
                 owners: None,
             },
         );
         Ok(ledger)
+    }
+
+    /// What main sees in `ledger`, one this store holds ([`Store::ledger_held`]), for a fold of the governance table
+    /// over it: kept with it, and carried to the next ledger read from it and the rows appended since. Walking main's
+    /// whole graph again at every commit (165k commits on a busy deployment) was nearly all of each owners fold.
+    pub(crate) fn main_visible_held(&self, ns: &str, ledger: &Arc<Ledger>) -> Arc<HashSet<String>> {
+        let kept = self
+            .cache
+            .ledgers
+            .lock()
+            .unwrap()
+            .get(ns)
+            .filter(|h| Arc::ptr_eq(&h.ledger, ledger))
+            .and_then(|h| h.visible.clone());
+        if let Some(v) = kept {
+            return v;
+        }
+        let started = Instant::now();
+        let v = Arc::new(ledger.visible(MAIN));
+        metrics::MAIN_VISIBLE_SECONDS
+            .with_label_values(&["full"])
+            .observe(started.elapsed().as_secs_f64());
+        if let Some(h) = self
+            .cache
+            .ledgers
+            .lock()
+            .unwrap()
+            .get_mut(ns)
+            .filter(|h| Arc::ptr_eq(&h.ledger, ledger))
+        {
+            h.visible = Some(v.clone());
+        }
+        v
     }
 
     /// The owners folded from the held ledger and governance `rows`, if worked out for exactly those snapshots.

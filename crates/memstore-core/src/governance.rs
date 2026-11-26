@@ -1099,12 +1099,19 @@ impl Store {
     pub async fn entity_owners_held(&self, scope: &Scope) -> Result<Vec<Owner>> {
         let ns = scope.namespace();
         let ledger = self.ledger_held(scope).await?;
+        crate::phases::mark("owners ledger");
         let rows = self.side_rows(&ns, TABLE).await?;
         if let Some(owners) = self.owners_held(&ns, &ledger, &rows) {
             return Ok((*owners).clone());
         }
-        let owners: Arc<Vec<Owner>> =
-            Arc::new(fold(&rows, &ledger)?.owners.into_values().collect());
+        // What main sees, kept with the held ledger and carried to the next: not a walk of main's whole graph.
+        let visible = self.main_visible_held(&ns, &ledger);
+        let owners: Arc<Vec<Owner>> = Arc::new(
+            fold_seen(&rows, &ledger, &visible)?
+                .owners
+                .into_values()
+                .collect(),
+        );
         self.keep_owners(&ns, &ledger, rows, owners.clone());
         Ok((*owners).clone())
     }
@@ -2440,9 +2447,10 @@ impl Store {
         &self,
         scope: &Scope,
     ) -> Result<Vec<(String, Vec<String>)>> {
+        let ns = scope.namespace();
         let ledger = self.ledger_held(scope).await?;
-        let rows = self.side_rows(&scope.namespace(), TABLE).await?;
-        let state = fold(&rows, &ledger)?;
+        let rows = self.side_rows(&ns, TABLE).await?;
+        let state = fold_seen(&rows, &ledger, &self.main_visible_held(&ns, &ledger))?;
         let branches: BTreeSet<&str> = state
             .proposals
             .values()
@@ -3766,7 +3774,11 @@ fn cell(c: Option<&StringArray>, i: usize) -> Option<&str> {
 
 /// The governance state main's ledger holds: its events folded in ledger order.
 fn fold(rows: &[RecordBatch], ledger: &Ledger) -> Result<State> {
-    let visible = ledger.visible(MAIN);
+    fold_seen(rows, ledger, &ledger.visible(MAIN))
+}
+
+/// [`fold`], given what main sees in `ledger` (`visible`).
+fn fold_seen(rows: &[RecordBatch], ledger: &Ledger, visible: &HashSet<String>) -> Result<State> {
     let mut events = HashMap::new();
     for b in rows.iter() {
         for (id, body) in strings(b, "commit_id").into_iter().zip(strings(b, "body")) {
