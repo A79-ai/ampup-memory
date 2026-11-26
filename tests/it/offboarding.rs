@@ -391,7 +391,7 @@ async fn share_answer(scope: &Scope, tag: &str) {
     );
     let answer = Bytes::from(format!("{{\"note\":\"{tag}\"}}"));
     answers
-        .put(&key, answer.clone(), Duration::from_secs(3600))
+        .put(&key, answer.clone(), memstore::now_micros() + 3_600_000_000)
         .await
         .unwrap();
     assert_eq!(answers.get(&key).await.unwrap(), Some(answer));

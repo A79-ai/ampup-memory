@@ -1057,7 +1057,8 @@ impl Shared {
     /// Puts the parts `worked` out at `session` (main pinned after the ids were read) in the store, in the
     /// background, once shown to be at the ids' state: the ids read again the same, main's state the one a pin now
     /// would serve, built from the tables as they are now ([`Store::pin_if_built`]: not a state served while the next
-    /// is built), and nothing lost here since. For as long as that state holds ([`crate::shared_answers::ttl_for`]).
+    /// is built), and nothing lost here since. Until that state stops holding ([`crate::shared_answers::expiry_for`],
+    /// worked out once for every part).
     /// Each part only under its class worked out again now the same as before the answer, naming every state the
     /// answer read ([`class_covers`]): a class that moved while the answer was worked out isn't the answer's.
     fn put_later(&self, store: &Store, session: &Session, worked: Vec<(&'static str, Value)>) {
@@ -1075,8 +1076,8 @@ impl Shared {
                 Ok(Some(now)) if std::ptr::eq(now.vis(), session.vis()) => {}
                 _ => return,
             }
-            let ttl = crate::shared_answers::ttl_for(session.vis());
-            if !shared.holds() || ttl.is_zero() {
+            let until = crate::shared_answers::expiry_for(session.vis());
+            if !shared.holds() || until <= crate::now_micros() {
                 return;
             }
             let after = classes_of(&store, scope, &shared.who, &shared.standing).await;
@@ -1100,7 +1101,7 @@ impl Shared {
                     shared.guard.0,
                     &key,
                     bytes.into(),
-                    ttl,
+                    until,
                 );
                 if let Err(e) = put.await {
                     eprintln!("home: shared answer {part} in {scope} not put: {e:#}");

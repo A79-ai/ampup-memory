@@ -24,8 +24,8 @@
 //!   than the answer would be a leak (an answer from before a removal under the state after it). Never put an
 //!   answer under ids read after it was worked out.
 //! - **Aging out**: an episode past the scope's retention policy is gone with no table written. An answer is put
-//!   with a time to live no longer than its visibility state holds ([`ttl_for`]), and a store never answers one
-//!   past its time to live.
+//!   with an expiry no later than its visibility state holds ([`expiry_for`]), worked out once and stored as it is
+//!   (an absolute time, so a put made later doesn't push it on), and a store never answers one past its expiry.
 //! - **Deletion**: a store holds copies of what memory showed. Every removal path purges the scope's answers
 //!   ([`SharedAnswers::purge`], the prefix [`namespace_prefix`]), and every answer lives at most [`TTL`]. The
 //!   purge hangs on the one place every removal is counted ([`crate::on_loss`], told by `memstore_core`'s loss
@@ -67,8 +67,10 @@ pub const VERSION: &str = "v1";
 pub trait SharedAnswers: Send + Sync {
     /// The answer stored under `key`, unless there is none or it is past its time to live.
     async fn get(&self, key: &str) -> Result<Option<Bytes>>;
-    /// Stores `bytes` under `key` for at most `ttl` (and never past [`TTL`]).
-    async fn put(&self, key: &str, bytes: Bytes, ttl: Duration) -> Result<()>;
+    /// Stores `bytes` under `key` until `until` (µs since the epoch, [`expiry_for`]), and never past [`TTL`] from
+    /// now: an expiry already past stores nothing. The expiry is stored as given, never worked out again from the
+    /// time of the write.
+    async fn put(&self, key: &str, bytes: Bytes, until: i64) -> Result<()>;
     /// Removes every answer of scope namespace `namespace` (every key under [`namespace_prefix`]).
     async fn purge(&self, namespace: &str) -> Result<()>;
     /// Removes every answer of each scope namespace `which` holds true of: an org's and its teams' (`<ns>__…`), or
@@ -257,22 +259,22 @@ pub fn purge_on_loss(ns: &str, under: bool) {
     });
 }
 
-/// Puts `bytes` under `key` in `store` for `ttl`, an answer of scope namespace `ns` worked out from a state pinned
-/// after its loss count read `losses` ([`crate::losses`]): not at all once the count moved (a loss since, whose
-/// purge may be done already), and with the namespace purged again when it moved while the answer was put. Zero
-/// `ttl` puts nothing ([`ttl_for`]).
+/// Puts `bytes` under `key` in `store` until `until` ([`expiry_for`]), an answer of scope namespace `ns` worked out
+/// from a state pinned after its loss count read `losses` ([`crate::losses`]): not at all once the count moved (a
+/// loss since, whose purge may be done already), and with the namespace purged again when it moved while the answer
+/// was put. An expiry already past puts nothing.
 pub async fn put_unless_lost(
     store: &dyn SharedAnswers,
     ns: &str,
     losses: u64,
     key: &str,
     bytes: Bytes,
-    ttl: Duration,
+    until: i64,
 ) -> Result<()> {
-    if ttl.is_zero() || crate::losses(ns) != losses {
+    if until <= crate::now_micros() || crate::losses(ns) != losses {
         return Ok(());
     }
-    store.put(key, bytes, ttl).await?;
+    store.put(key, bytes, until).await?;
     if crate::losses(ns) != losses {
         store.purge(ns).await?;
     }
@@ -284,7 +286,8 @@ const IN_PROCESS_MAX: usize = 2_000;
 
 /// Answers kept in this process alone: what a server without a shared store has, and a stand-in for one.
 pub struct InProcess {
-    held: Mutex<HashMap<String, (Bytes, Instant)>>,
+    /// Each answer and its expiry (µs since the epoch).
+    held: Mutex<HashMap<String, (Bytes, i64)>>,
     max: usize,
 }
 
@@ -303,7 +306,7 @@ impl SharedAnswers for InProcess {
     async fn get(&self, key: &str) -> Result<Option<Bytes>> {
         let mut held = self.held.lock().unwrap();
         match held.get(key) {
-            Some((b, until)) if Instant::now() < *until => Ok(Some(b.clone())),
+            Some((b, until)) if crate::now_micros() < *until => Ok(Some(b.clone())),
             Some(_) => {
                 held.remove(key);
                 Ok(None)
@@ -312,11 +315,14 @@ impl SharedAnswers for InProcess {
         }
     }
 
-    async fn put(&self, key: &str, bytes: Bytes, ttl: Duration) -> Result<()> {
-        let until = Instant::now() + ttl.min(TTL);
+    async fn put(&self, key: &str, bytes: Bytes, until: i64) -> Result<()> {
+        let now = crate::now_micros();
+        let until = until.min(now + TTL.as_micros() as i64);
+        if until <= now {
+            return Ok(());
+        }
         let mut held = self.held.lock().unwrap();
         if held.len() >= self.max && !held.contains_key(key) {
-            let now = Instant::now();
             held.retain(|_, (_, u)| now < *u);
             if held.len() >= self.max
                 && let Some(first) = held
@@ -523,15 +529,16 @@ impl SharedAnswers for ObjectAnswers {
         }
     }
 
-    async fn put(&self, key: &str, bytes: Bytes, ttl: Duration) -> Result<()> {
-        let ttl = ttl.min(TTL);
-        if ttl.is_zero() {
-            return Ok(());
-        }
+    async fn put(&self, key: &str, bytes: Bytes, until: i64) -> Result<()> {
         let Some(op) = self.op().await? else {
             return Ok(());
         };
-        let until = crate::now_micros() + ttl.as_micros() as i64;
+        // The cap on how long an answer lives is taken at the write; the expiry given is kept as it is.
+        let now = crate::now_micros();
+        let until = until.min(now + TTL.as_micros() as i64);
+        if until <= now {
+            return Ok(());
+        }
         let r = op.write(key, object_of(until, &bytes)).await.map(|_| ());
         self.checked(r).await
     }
@@ -934,15 +941,12 @@ pub async fn class_for(
     })
 }
 
-/// How long an answer worked out from visibility state `vis` may be kept: at most [`TTL`], and never past when the
-/// next of its episodes ages out ([`crate::Vis::fresh_until`]), which writes no table to move the key. Zero: keep
-/// none.
-pub fn ttl_for(vis: &crate::Vis) -> Duration {
-    match vis.fresh_until() {
-        None => TTL,
-        Some(until) => {
-            let left = until.saturating_sub(crate::now_micros()).max(0) as u64;
-            Duration::from_micros(left).min(TTL)
-        }
-    }
+/// Until when an answer worked out from visibility state `vis` may be kept (µs since the epoch): at most [`TTL`]
+/// from now, and never past when the next of its episodes ages out ([`crate::Vis::fresh_until`]), which writes no
+/// table to move the key. Worked out once for every part of one answer and stored as it is: an expiry worked out
+/// again at each part's write would slide past the episode's ageing out by however long the earlier writes took.
+/// Not later than now: keep none.
+pub fn expiry_for(vis: &crate::Vis) -> i64 {
+    let cap = crate::now_micros() + TTL.as_micros() as i64;
+    vis.fresh_until().map_or(cap, |until| until.min(cap))
 }
