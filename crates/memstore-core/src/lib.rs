@@ -4293,6 +4293,16 @@ impl std::fmt::Display for Fenced {
 
 impl std::error::Error for Fenced {}
 
+/// What [`Store::directory_probe`] found of the directory table, against the fold this server holds.
+enum Probe {
+    /// The fold's snapshot is the table's current one: the fold, as of the probe.
+    Unchanged(Arc<directory::Folded>),
+    /// The table moved on: when the probe's read began, the snapshot of the fold it compared, and the table it read.
+    Moved(Instant, i64, Box<Table>),
+    /// Nothing to compare: the load reads the table itself.
+    Unknown,
+}
+
 /// A server's directory fold: when it was loaded, the directory table snapshot it was folded from (none:
 /// not known), and the fold.
 type HeldFold = (Instant, Option<i64>, Arc<directory::Folded>);
@@ -4308,6 +4318,9 @@ struct DirState {
     latest: std::sync::Mutex<Option<HeldFold>>,
     /// Whether a load started for [`Store::directory_behind`] is under way: one at a time.
     refreshing: std::sync::atomic::AtomicBool,
+    /// When the read of the load holding `folded` began, while one does: a caller that asked at or before then waits
+    /// for it, and one that asked after reads the table's snapshot on its own ([`Store::directory_probe`]).
+    loading: std::sync::Mutex<Option<Instant>>,
     /// The last load's transient failure, when, and how long until the catalog is read again
     /// ([`retry::cooldown`]): meanwhile a load returns it at once rather than each request spending the quota.
     failed: std::sync::Mutex<Option<(Instant, Duration, String)>>,
@@ -8191,7 +8204,14 @@ impl Store {
     }
 
     /// The directory as loaded after `since` (none: any load will do), reading the catalog if this
-    /// server's fold is older. Concurrent callers share one read.
+    /// server's fold is older.
+    ///
+    /// Concurrent callers share a load that began at or after they asked. One that asks while a load that began
+    /// before it is under way can't use that load, so rather than wait for it and then read again, it reads the
+    /// table's current snapshot from the catalog on its own ([`Store::directory_probe`]): when it is the one this
+    /// server's fold was made from, that fold is the directory as of that read. Only when the table moved does it
+    /// wait its turn, and then folds the new changes from the table it read (or finds them folded from that same
+    /// snapshot by a caller before it).
     pub async fn directory_loaded_after(
         &self,
         since: Option<Instant>,
@@ -8200,12 +8220,46 @@ impl Store {
         if let Some(f) = self.directory_fold_after(since) {
             return Ok(f);
         }
-        let mut held = self.dir.folded.lock().await;
+        let mut probed = None;
+        let mut held = match self.dir.folded.try_lock() {
+            Ok(held) => held,
+            Err(_) => {
+                let shared = self
+                    .dir
+                    .loading
+                    .lock()
+                    .unwrap()
+                    .is_some_and(|began| since.is_none_or(|s| began >= s));
+                if !shared {
+                    match self.directory_probe().await? {
+                        Probe::Unchanged(f) => return Ok(f),
+                        Probe::Moved(t0, was, table) => probed = Some((t0, was, table)),
+                        Probe::Unknown => {}
+                    }
+                }
+                self.dir.folded.lock().await
+            }
+        };
+        crate::phases::mark("directory turn");
         if let Some((at, _, f)) = &*held
             && since.is_none_or(|s| *at >= s)
         {
             return Ok(f.clone());
         }
+        // Another caller folded the snapshot this one read while it waited its turn.
+        let probed_sid = probed
+            .as_ref()
+            .and_then(|(_, _, t)| t.metadata().current_snapshot())
+            .map(|s| s.snapshot_id());
+        let held_sid = held.as_ref().and_then(|(_, sid, _)| *sid);
+        if let Some((_, Some(sid), f)) = &*held
+            && probed_sid == Some(*sid)
+        {
+            return Ok(f.clone());
+        }
+        // The table the probe read is folded only onto the fold it was compared with: one kept meanwhile (this
+        // server's own change, committed after the probe read) may be newer than it, and is read again instead.
+        let probed = probed.filter(|(_, was, _)| held_sid == Some(*was));
         if let Some((at, wait, e)) = &*self.dir.failed.lock().unwrap()
             && at.elapsed() < *wait
         {
@@ -8214,8 +8268,15 @@ impl Store {
                 *wait - at.elapsed()
             );
         }
-        let t0 = Instant::now();
-        let (table, f) = match self.fold_directory(held.as_ref()).await {
+        // Dated by when the table it folds was read: the probe's, when it read one.
+        let (t0, table) = match probed {
+            Some((t0, _, table)) => (t0, Some(*table)),
+            None => (Instant::now(), None),
+        };
+        *self.dir.loading.lock().unwrap() = Some(t0);
+        let folded = self.fold_directory(held.as_ref(), table).await;
+        *self.dir.loading.lock().unwrap() = None;
+        let (table, f) = match folded {
             Ok(v) => {
                 *self.dir.failed.lock().unwrap() = None;
                 v
@@ -8242,7 +8303,66 @@ impl Store {
         // Dated by when the read began, not when it ended: a caller asking for a load after some instant
         // never gets a fold that read the catalog before it, though it finished after.
         self.keep_directory(&mut held, (t0, sid, f.clone()));
+        crate::phases::mark("directory folded");
         Ok(f)
+    }
+
+    /// The directory table's current snapshot, read from the catalog now without waiting on another caller's load
+    /// (one catalog read, as every load starts with), against the fold this server holds. Unchanged: that fold,
+    /// dated by when this read began. Moved: the table as read, for the load to fold its new changes from.
+    /// Unknown: nothing to compare (no fold yet, or one whose snapshot isn't known, no table, or the catalog cooling
+    /// down after a refusal), and the load reads the table itself.
+    async fn directory_probe(&self) -> Result<Probe> {
+        let Some((_, Some(sid), _)) = self.dir.latest.lock().unwrap().clone() else {
+            return Ok(Probe::Unknown);
+        };
+        if self
+            .dir
+            .failed
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(at, wait, _)| at.elapsed() < *wait)
+        {
+            return Ok(Probe::Unknown);
+        }
+        let t0 = Instant::now();
+        let table = match self.directory_table().await {
+            Ok(Some(t)) => t,
+            Ok(None) => return Ok(Probe::Unknown),
+            Err(e) => {
+                if retry::is_transient(&e) {
+                    let wait = retry::cooldown(&e);
+                    *self.dir.failed.lock().unwrap() =
+                        Some((Instant::now(), wait, format!("{e:#}")));
+                }
+                return Err(e);
+            }
+        };
+        crate::phases::mark("directory probed");
+        *self.dir.failed.lock().unwrap() = None;
+        if table.metadata().current_snapshot().map(|s| s.snapshot_id()) != Some(sid) {
+            return Ok(Probe::Moved(t0, sid, Box::new(table)));
+        }
+        self.dir
+            .metrics
+            .refresh_seconds
+            .observe(t0.elapsed().as_secs_f64());
+        // The fold this server holds is the directory as of `t0`. Dated so when no load holds the turn (best
+        // effort: a caller after `t0` then takes it at once), and only forward, onto a fold of the same snapshot.
+        if let Ok(mut held) = self.dir.folded.try_lock()
+            && let Some((at, Some(was), f)) = held.clone()
+            && was == sid
+            && at < t0
+        {
+            self.keep_directory(&mut held, (t0, Some(sid), f));
+        }
+        // The fold of `sid`, whichever is held now: one kept meanwhile is of `sid` too or newer than `t0`.
+        let held = self.dir.latest.lock().unwrap().clone();
+        match held {
+            Some((at, Some(was), f)) if was == sid || at >= t0 => Ok(Probe::Unchanged(f)),
+            _ => Ok(Probe::Unknown),
+        }
     }
 
     /// Where the catalog keeps the system tables (`memory_system`): the ledger's location without its last
@@ -8278,16 +8398,18 @@ impl Store {
     /// What it starts from must account for exactly the log's changes up to its last one (the table's
     /// row count says how many there are); if not (a snapshot that doesn't match the log, a change a
     /// writer from before compare-and-set committed out of order), the whole log is replayed.
+    /// `read`: the table as a caller just read it, folded from on the first try (none: read it now).
     async fn fold_directory(
         &self,
         held: Option<&HeldFold>,
+        mut read: Option<Table>,
     ) -> Result<(Option<Table>, Arc<directory::Folded>)> {
         // A compaction on the writer lease's holder deletes the files of the snapshots it replaced as soon as its
         // swap lands, so a table loaded just before then may name files already gone: loaded again, it names the
         // compacted ones.
         let mut tries = 0u64;
         let (table, f) = loop {
-            match self.fold_directory_from(held).await {
+            match self.fold_directory_from(held, read.take()).await {
                 Err(e) if retry::is_swept(&e) && tries < 5 => {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(20 * tries)).await;
@@ -8302,9 +8424,14 @@ impl Store {
     async fn fold_directory_from(
         &self,
         held: Option<&HeldFold>,
+        read: Option<Table>,
     ) -> Result<(Option<Table>, Arc<directory::Folded>)> {
-        let Some(table) = self.directory_table().await? else {
-            return Ok((None, Arc::new(directory::Folded::empty())));
+        let table = match read {
+            Some(t) => t,
+            None => match self.directory_table().await? {
+                Some(t) => t,
+                None => return Ok((None, Arc::new(directory::Folded::empty()))),
+            },
         };
         let sid = table.metadata().current_snapshot().map(|s| s.snapshot_id());
         if let Some((_, Some(was), f)) = held
@@ -8410,7 +8537,7 @@ impl Store {
             let read_at = Instant::now();
             let (table, base) = {
                 let mut held = self.dir.folded.lock().await;
-                let (table, f) = self.fold_directory(held.as_ref()).await?;
+                let (table, f) = self.fold_directory(held.as_ref(), None).await?;
                 let table = table.context("memory_system.directory is gone")?;
                 let sid = table.metadata().current_snapshot().map(|s| s.snapshot_id());
                 self.keep_directory(&mut held, (read_at, sid, f.clone()));
