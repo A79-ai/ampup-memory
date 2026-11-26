@@ -24,8 +24,9 @@ export function readSearch(text: string): Found {
 }
 
 /**
- * A citation an answer makes (`[e6 @347]`), read: the marker, and what it points at where a search shows it: the
- * entity, the team whose memory its result is in (`in team:acme/eng` reads `eng`), and the episode.
+ * A citation an answer makes (`[e6 @347]`, or a subject by its id, `[topic:memstore_cli]`), read: the marker, and
+ * what it points at where a search shows it: the entity, the team whose memory its result is in (`in team:acme/eng`
+ * reads `eng`), and the episode.
  */
 export type Cited = { marker: string; entity?: string; team?: string; episode?: string };
 
@@ -33,12 +34,18 @@ export type Cited = { marker: string; entity?: string; team?: string; episode?: 
 export const resultTeam = (line: string): string | undefined =>
   /· in team:(?:[^/\s]+\/)?([^\s·[]+)/.exec(line)?.[1];
 
-/** The parts of one citation's brackets: `[e6 @347, e2 @876]` is two. */
+/** A subject's id as a citation names it (`topic:memstore_cli`, `deal:42`): a type, a colon, an id with no spaces. */
+export const ENTITY_ID = /^[a-z][a-z0-9_]*:[A-Za-z0-9][\w.\-/@#]*$/;
+
+/**
+ * The parts of one citation's brackets that cite something: `[e6 @347, e2 @876]` is two markers, and
+ * `[topic:memstore_cli; memstore-connectors#29 notes]` one subject (the words after it cite nothing it can open).
+ */
 export const citeParts = (inside: string): string[] =>
   inside
     .split(/[,;]\s*/)
     .map((p) => p.trim())
-    .filter((p) => /^e\d+\b/.test(p));
+    .filter((p) => /^e\d+\b/.test(p) || ENTITY_ID.test(p));
 
 /** A marker as two citations of one quote write it alike: its episode, and the place in it where it names one
  * (`@120` an offset, `t192` a turn, `m<ts>` a message, `p3` a paragraph, a record's field). */
@@ -58,6 +65,8 @@ export function citeIndex(searches: string[]): (part: string) => Cited {
   const exact = new Map<string, At>();
   const byEpisode = new Map<string, At>();
   const episodes = new Map<string, string>();
+  // Each subject a result was about, with its team: what a citation naming the subject itself opens.
+  const subjects = new Map<string, At>();
   for (const text of searches) {
     for (const [e, src] of readSearch(text).sources) episodes.set(e, src.id);
     // This search's own numbering: an episode another search numbered alike no longer answers to it.
@@ -65,7 +74,10 @@ export function citeIndex(searches: string[]): (part: string) => Cited {
     let at: At | undefined;
     for (const line of text.split("\n")) {
       const start = /^\d+\. (\S+) · /.exec(line);
-      if (start) at = { entity: start[1]!, team: resultTeam(line) };
+      if (start) {
+        at = { entity: start[1]!, team: resultTeam(line) };
+        if (!subjects.has(at.entity)) subjects.set(at.entity, at);
+      }
       else if (line.trim() && !/^\s{2,}\S/.test(line)) at = undefined;
       if (!at) continue;
       for (const m of line.matchAll(/\[(e\d+)([^\]]*)\]/g))
@@ -78,6 +90,12 @@ export function citeIndex(searches: string[]): (part: string) => Cited {
     for (const [e, a] of mine) byEpisode.set(e, a);
   }
   return (part) => {
+    // A subject named by its id: itself, in the team its result was in where a search showed it.
+    if (ENTITY_ID.test(part.trim())) {
+      const id = part.trim();
+      const team = subjects.get(id)?.team;
+      return { marker: id, entity: id, ...(team ? { team } : {}) };
+    }
     const key = markerKey(part);
     const e = key.split(" ")[0]!;
     const at = exact.get(key) ?? byEpisode.get(e);

@@ -10,15 +10,17 @@ export function Markdown({
 }: {
   text: string;
   code?: (span: string) => React.ReactNode | null;
-  /** How a citation of an episode (`[e6 @347]`) reads, given what's inside its brackets; as written without it. */
+  /** How a citation (`[e6 @347]`, `[topic:memstore_cli]`) reads, given what's inside its brackets; as written where it gives none. */
   cite?: (inside: string) => React.ReactNode | null;
 }) {
   const inline = (s: string, at: number): React.ReactNode[] =>
     s
-      .split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\[e\d+[^\]\n]*\](?!\())/)
+      .split(
+        /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\[(?:e\d+|[a-z][a-z0-9_]*:[^\s\]])[^\]\n]*\](?!\())/,
+      )
       .map((part, i) => {
         const k = `${at}-${i}`;
-        if (cite && /^\[e\d+[^\]\n]*\]$/.test(part)) {
+        if (cite && /^\[(?:e\d+|[a-z][a-z0-9_]*:[^\s\]])[^\]\n]*\]$/.test(part)) {
           const shown = cite(part.slice(1, -1));
           if (shown != null) return <span key={k}>{shown}</span>;
         }

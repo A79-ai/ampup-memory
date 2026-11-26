@@ -1106,7 +1106,11 @@ function Answer({
         {run.answer ? (
           <Markdown
             text={run.answer}
-            cite={(inside) => <Citation parts={citeParts(inside).map(cited)} onFocus={onFocus} />}
+            cite={(inside) => {
+              // A bracket that cites nothing it can open reads as written.
+              const parts = citeParts(inside);
+              return parts.length ? <Citation parts={parts.map(cited)} onFocus={onFocus} /> : null;
+            }}
           />
         ) : (
           <span className="pg-muted">No answer.</span>
@@ -1157,7 +1161,7 @@ function Citation({
             key={p.marker}
             type="button"
             className="pg-cite"
-            title={`${p.entity}${p.team ? ` · in team ${p.team}` : ""} · cited as ${p.marker}`}
+            title={`${p.entity}${p.team ? ` · in team ${p.team}` : ""}${p.marker !== p.entity ? ` · cited as ${p.marker}` : ""}`}
             onClick={() => onFocus({ kind: "entity", path: entityPath(p.entity!) }, p.team)}
           >
             {entityName(p.entity).name}
