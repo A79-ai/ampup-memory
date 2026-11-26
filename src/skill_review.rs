@@ -613,8 +613,20 @@ impl<'a> Uses<'a> {
     }
 }
 
-/// What a skill shows in a list and on its page: the skill (no body), how the sessions that used it went, its votes,
-/// and its newest proposal's verdict.
+/// What a skill's row in a list shows ([`list`]): what names it and where it is from, how many sessions used it and
+/// how they went, its votes and its newest proposal's verdict. Its description, version, the rest of its grades and
+/// the proposal's summary are on its page ([`summary`]): a large library's list is a few hundred bytes a skill.
+pub fn row(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
+    json!({
+        "key": s.key, "origin": s.origin, "name": s.name, "title": s.title, "repo": s.repo, "path": s.path,
+        "graded": {"uses": g.uses, "succeeded": g.succeeded, "failed": g.failed, "last_used": g.last_used},
+        "feedback": g.feedback.to_json(),
+        "proposal": p.as_ref().map(|p| json!({"verdict": p["verdict"], "stale": p["stale"]})),
+    })
+}
+
+/// What a skill shows on its page: the skill (no body), how the sessions that used it went, its votes, and its
+/// newest proposal's verdict and summary.
 pub fn summary(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
     let mut v = json!(s);
     v["graded"] = json!(g);
@@ -631,7 +643,7 @@ pub fn summary(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
 static LISTS: std::sync::LazyLock<crate::kept_answers::Kept<Vec<Value>>> =
     std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200).however_old());
 
-/// The skills `who` reads of `origin` (none: both; `proposed_only`: only those with a proposal), each as [`summary`]
+/// The skills `who` reads of `origin` (none: both; `proposed_only`: only those with a proposal), each as [`row`]
 /// has it, kept by memory state ([`crate::kept_answers`]) for main as it is now: working one out reads every session
 /// of the scope. Kept by the reader (who, and every group they read as), what they asked for, main's state, the
 /// sessions log (and the sessions held here for its next flush) and the votes: a session, a vote, a skill or a
@@ -726,7 +738,7 @@ async fn list_now(
         .iter()
         .zip(&graded)
         .zip(&proposals)
-        .map(|((s, (g, _)), p)| summary(s, g, p))
+        .map(|((s, (g, _)), p)| row(s, g, p))
         .collect())
 }
 
