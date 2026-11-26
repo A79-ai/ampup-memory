@@ -946,9 +946,11 @@ impl CacheEntry {
 /// What one branch may see: its committed set and the ACL of each committed episode.
 pub struct Vis {
     pub committed: HashSet<String>,
-    pub acls: HashMap<String, Vec<String>>,
+    /// Shared with the state it was made from when no episode was added ([`Vis::extended`]), as are the index,
+    /// documents, kinds, conflicts and restatements: a build that only follows the ledger copies none of them.
+    pub acls: Arc<HashMap<String, Vec<String>>>,
     /// The same ACLs as per-entry bitmaps over episode ordinals: who may read what, in one bit test.
-    index: auth::AclIndex,
+    index: Arc<auth::AclIndex>,
     /// Committed backfilled quotes by fact id (the latest one when a fact was backfilled again).
     quotes: HashMap<String, String>,
     /// The branch's schema: the latest committed one, if any.
@@ -966,15 +968,15 @@ pub struct Vis {
     approved: HashMap<String, (i64, i64)>,
     /// The facts each fact was recorded in conflict with ([`conflicts::PREFIX`]), both ways, whoever reads: a read
     /// serves one only to a reader who may read both facts ([`conflicts::marks`]).
-    conflicts: HashMap<String, Vec<String>>,
+    conflicts: Arc<HashMap<String, Vec<String>>>,
     /// Which committed episodes are versions of a document.
-    documents: Documents,
+    documents: Arc<Documents>,
     /// Each committed episode's type (`sales_call`, `slack_thread`, …), origin ([`origin::Origin::of_source`]) and
     /// who said it (a hash of [`origin::sayer`]), as its source names them.
-    kinds: HashMap<String, (&'static str, origin::Origin, u64)>,
+    kinds: Arc<HashMap<String, (&'static str, origin::Origin, u64)>>,
     /// The episodes that stated each fact again where reconcile kept no fact of theirs ([`corroboration::PREFIX`]),
     /// each with when it happened, whoever reads: a read counts one only for a reader who may read it.
-    restated: HashMap<String, Vec<(i64, String)>>,
+    restated: Arc<HashMap<String, Vec<(i64, String)>>>,
     /// Committed retracted episodes: deleted, superseded and not written since, or aged out. They are left out
     /// of `acls` and `index`, so no reader sees them.
     retracted: HashSet<String>,
@@ -2355,7 +2357,6 @@ impl Vis {
         );
         new_acls.retain(|e, _| !hidden.contains(e));
         // Documents hold every committed version, hidden or not; the last row naming one says its document.
-        let mut documents = self.documents.clone();
         let (mut versions, mut newest) = (HashMap::new(), HashMap::new());
         for r in &rows {
             if let Some(d) = &r.2 {
@@ -2369,67 +2370,23 @@ impl Vis {
                 );
             }
         }
-        for (e, (d, at)) in &versions {
-            documents.of.insert(e.to_string(), d.to_string());
-            let v = documents.versions.entry(d.to_string()).or_default();
-            v.push((*at, e.to_string()));
-            v.sort_by(|a, b| b.cmp(a));
-        }
-        // A version sent again but for its time takes the time of its newest committed row, as a build dates it
-        // ([`Documents::build`]): its rows are read again, those of the versions sent again alone.
-        let redated: HashSet<&str> = added
+        // Shared with this state unless a version was added or sent again.
+        let redated_any = added
             .rewritten
             .iter()
-            .map(String::as_str)
-            .filter(|e| documents.of.contains_key(*e))
-            .collect();
-        if !redated.is_empty() {
-            let (mut of, mut newest) = (HashMap::new(), HashMap::new());
-            for b in now[1].iter() {
-                let docs = optional_strings(b, "document");
-                if docs.iter().all(Option::is_none) {
-                    continue;
-                }
-                let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
-                let (occurred, recorded) =
-                    (timestamps(b, "occurred_at"), timestamps(b, "recorded_at"));
-                for i in 0..b.num_rows() {
-                    if let Some(d) = &docs[i]
-                        && redated.contains(id[i].as_str())
-                        && committed.contains(&commit[i])
-                    {
-                        Documents::keep(
-                            &mut of,
-                            &mut newest,
-                            &id[i],
-                            d,
-                            occurred[i].unwrap_or_default(),
-                            recorded[i].unwrap_or(i64::MIN),
-                        );
-                    }
-                }
-            }
-            for (e, (d, at)) in of {
-                if let Some(was) = documents.of.insert(e.clone(), d.clone())
-                    && let Some(v) = documents.versions.get_mut(&was)
-                {
-                    v.retain(|(_, x)| *x != e);
-                    if v.is_empty() {
-                        documents.versions.remove(&was);
-                    }
-                }
-                let v = documents.versions.entry(d).or_default();
-                v.push((at, e));
-                v.sort_by(|a, b| b.cmp(a));
-            }
-        }
+            .any(|e| self.documents.of.contains_key(e));
+        let documents = match versions.is_empty() && !redated_any {
+            true => self.documents.clone(),
+            false => Arc::new(self.documents_after(&versions, &added.rewritten, now, &committed)),
+        };
         step("documents");
         let replaced_sources: HashSet<&String> = self.superseded.values().collect();
-        let (mut kinds, mut merges, mut source_acls) = (
-            self.kinds.clone(),
-            self.merges.clone(),
-            self.source_acls.clone(),
-        );
+        // Kinds shared with this state unless an episode was added.
+        let mut kinds = match rows.iter().any(|r| new_acls.contains_key(&r.0)) {
+            true => Arc::new((*self.kinds).clone()),
+            false => self.kinds.clone(),
+        };
+        let (mut merges, mut source_acls) = (self.merges.clone(), self.source_acls.clone());
         let mut records: BTreeSet<&str> = BTreeSet::new();
         // A version written more than once counts once, as a build counts it.
         let mut counted: HashSet<&str> = HashSet::new();
@@ -2438,7 +2395,8 @@ impl Vis {
                 continue;
             };
             if let Some(t) = episode_types::name_of_source(source) {
-                kinds.insert(
+                // Not shared here: made above for this state alone.
+                Arc::make_mut(&mut kinds).insert(
                     e.clone(),
                     (
                         t,
@@ -2463,7 +2421,14 @@ impl Vis {
         // A new record of a conflict or a restatement only adds to what is recorded ([`conflicts::recorded`],
         // [`corroboration::recorded`]): its pair, and the earliest record of a restatement.
         step("kinds");
-        let (mut conflicts, mut restated) = (self.conflicts.clone(), self.restated.clone());
+        // Shared with this state unless a record was added.
+        let (mut conflicts, mut restated) = match records.is_empty() {
+            true => (self.conflicts.clone(), self.restated.clone()),
+            false => (
+                Arc::new((*self.conflicts).clone()),
+                Arc::new((*self.restated).clone()),
+            ),
+        };
         for r in records {
             let Some((key, at)) = versions.get(r) else {
                 continue;
@@ -2473,14 +2438,18 @@ impl Vis {
                 && a != b
             {
                 for (x, y) in [(a, b), (b, a)] {
-                    let to = conflicts.entry(x.to_string()).or_default();
+                    let to = Arc::make_mut(&mut conflicts)
+                        .entry(x.to_string())
+                        .or_default();
                     if !to.iter().any(|t| t == y) {
                         to.push(y.to_string());
                     }
                 }
             }
             if let Some((fact, episode)) = corroboration::named(key) {
-                let to = restated.entry(fact.to_string()).or_default();
+                let to = Arc::make_mut(&mut restated)
+                    .entry(fact.to_string())
+                    .or_default();
                 match to.iter_mut().find(|(_, e)| e == episode) {
                     Some(seen) => seen.0 = seen.0.min(at),
                     None => to.push((at, episode.to_string())),
@@ -2488,10 +2457,20 @@ impl Vis {
             }
         }
         step("conflicts");
-        let index = self.index.extended(new_acls.iter());
+        // The ACLs and their index, shared with this state unless an episode was added.
+        let index = match new_acls.is_empty() {
+            true => self.index.clone(),
+            false => Arc::new(self.index.extended(new_acls.iter())),
+        };
         step("index");
-        let mut acls = self.acls.clone();
-        acls.extend(new_acls);
+        let acls = match new_acls.is_empty() {
+            true => self.acls.clone(),
+            false => {
+                let mut acls = (*self.acls).clone();
+                acls.extend(new_acls);
+                Arc::new(acls)
+            }
+        };
         step("acls");
         let mut retracted = self.retracted.clone();
         retracted.extend(hidden);
@@ -2536,6 +2515,72 @@ impl Vis {
         };
         step("rest");
         Ok((next, steps))
+    }
+
+    /// [`Vis::extended`]'s documents: this state's, with the versions `versions` added (episode → document and time),
+    /// and those of the episodes `rewritten` (sent again) dated again from their newest committed rows in `now`.
+    fn documents_after(
+        &self,
+        versions: &HashMap<String, (String, i64)>,
+        rewritten: &HashSet<String>,
+        now: &[Arc<Vec<RecordBatch>>; 8],
+        committed: &HashSet<String>,
+    ) -> Documents {
+        let mut documents = (*self.documents).clone();
+        for (e, (d, at)) in versions {
+            documents.of.insert(e.to_string(), d.to_string());
+            let v = documents.versions.entry(d.to_string()).or_default();
+            v.push((*at, e.to_string()));
+            v.sort_by(|a, b| b.cmp(a));
+        }
+        // A version sent again but for its time takes the time of its newest committed row, as a build dates it
+        // ([`Documents::build`]): its rows are read again, those of the versions sent again alone.
+        let redated: HashSet<&str> = rewritten
+            .iter()
+            .map(String::as_str)
+            .filter(|e| documents.of.contains_key(*e))
+            .collect();
+        if !redated.is_empty() {
+            let (mut of, mut newest) = (HashMap::new(), HashMap::new());
+            for b in now[1].iter() {
+                let docs = optional_strings(b, "document");
+                if docs.iter().all(Option::is_none) {
+                    continue;
+                }
+                let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
+                let (occurred, recorded) =
+                    (timestamps(b, "occurred_at"), timestamps(b, "recorded_at"));
+                for i in 0..b.num_rows() {
+                    if let Some(d) = &docs[i]
+                        && redated.contains(id[i].as_str())
+                        && committed.contains(&commit[i])
+                    {
+                        Documents::keep(
+                            &mut of,
+                            &mut newest,
+                            &id[i],
+                            d,
+                            occurred[i].unwrap_or_default(),
+                            recorded[i].unwrap_or(i64::MIN),
+                        );
+                    }
+                }
+            }
+            for (e, (d, at)) in of {
+                if let Some(was) = documents.of.insert(e.clone(), d.clone())
+                    && let Some(v) = documents.versions.get_mut(&was)
+                {
+                    v.retain(|(_, x)| *x != e);
+                    if v.is_empty() {
+                        documents.versions.remove(&was);
+                    }
+                }
+                let v = documents.versions.entry(d).or_default();
+                v.push((at, e));
+                v.sort_by(|a, b| b.cmp(a));
+            }
+        }
+        documents
     }
 
     /// The first way this state differs from `full`, a build of the same tables: what [`Vis::extended`] promises
@@ -2974,7 +3019,7 @@ impl Vis {
     /// How many episodes of each type `who` may read.
     pub fn episode_type_counts(&self, who: &Principal) -> BTreeMap<&'static str, usize> {
         let mut n = BTreeMap::new();
-        for (e, (t, _, _)) in &self.kinds {
+        for (e, (t, _, _)) in self.kinds.iter() {
             if self.can_see_episode(e, who) {
                 *n.entry(*t).or_default() += 1;
             }
@@ -9868,18 +9913,18 @@ impl Store {
             actors.retain(|c, _| committed.contains(c));
             let mut vis = Vis {
                 committed,
-                index: auth::AclIndex::build(&acls),
-                acls,
+                index: Arc::new(auth::AclIndex::build(&acls)),
+                acls: Arc::new(acls),
                 quotes: quote_of,
                 schema,
                 schemas,
                 closures,
                 merges,
                 approved,
-                conflicts,
-                restated,
-                documents,
-                kinds,
+                conflicts: Arc::new(conflicts),
+                restated: Arc::new(restated),
+                documents: Arc::new(documents),
+                kinds: Arc::new(kinds),
                 retracted,
                 superseded,
                 revived,
