@@ -66,7 +66,8 @@ const SLOW_WORK: Duration = Duration::from_secs(1);
 /// turn among them). `why`: a read waiting on it, or a refresh while a kept answer is served.
 async fn timed_work<T>(ns: &str, why: &str, job: impl Future<Output = Result<T>>) -> Result<T> {
     let began = Instant::now();
-    let (got, timed) = crate::phases::timed(job).await;
+    // Boxed: the work is large, and a spawned task's future is built on the stack before it is moved to the heap.
+    let (got, timed) = crate::phases::timed(Box::pin(job)).await;
     let took = began.elapsed();
     if took >= SLOW_WORK {
         eprintln!(
