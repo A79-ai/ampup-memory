@@ -379,6 +379,16 @@ pub async fn listed(
                 missing.iter().map(|(_, id, _)| id.clone()).collect(),
             )
             .await?;
+        // A body the batched read left out is read again on its own, as a read of its document is: a failure fails
+        // the list rather than leaving the skill out of it (and out of every list kept from it). Only a body that is
+        // gone leaves its skill out.
+        for (_, id, _) in &missing {
+            if !bodies.contains_key(id)
+                && let Some(b) = session.episode_body(store, who, id).await?
+            {
+                bodies.insert(id.clone(), b);
+            }
+        }
         let mut kept = SUMMARIES.lock().unwrap();
         if kept.len() + missing.len() > MAX_SUMMARIES {
             kept.clear();
