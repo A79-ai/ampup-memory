@@ -11939,7 +11939,15 @@ async fn directory_change(
                     .unwrap()
                     .retain(|s| Some(s) != gone.as_ref());
                 renew_store(&state);
-                sweep_train_log(&store, Some(&org)).await;
+                // The calls that read the team's memory, by its markers: one prefix, not a sweep of the org's
+                // whole log (minutes for a busy org, each marker checked against a store just made cold).
+                if let Some(gone) = &gone {
+                    match crate::extract::train_log::purge_scope(gone).await {
+                        Ok(n) if n > 0 => eprintln!("training log: purged {n} calls of {gone}"),
+                        Ok(_) => {}
+                        Err(e) => eprintln!("training log: purging {gone}'s calls failed: {e:#}"),
+                    }
+                }
             }
             match &done {
                 Ok(v) => eprintln!("purge_team {org}/{team}: done: {v}"),
