@@ -1016,6 +1016,35 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         raw.contains("carol_cli") && !raw.contains("alice_cli") && !raw.contains("bob@acme.com"),
         "carol's directory fields: {raw}"
     );
+    // In a team with dan, carol sees dan in it (who she shares a memory with), and still no one else: not bob,
+    // nor the org's other teams.
+    for c in [
+        json!({"op": "create_team", "org": "acme", "team": "a4"}),
+        json!({"op": "add_to_team", "org": "acme", "team": "a4", "users": ["carol@acme.com", "dan@acme.com"]}),
+    ] {
+        admin(s, c).await;
+    }
+    let (_, raw) = post(
+        &format!("{s}/admin"),
+        &carol,
+        &json!({"op": "show", "org": "acme", "fields": ["members", "teams"]}),
+    )
+    .await;
+    let view: Value = serde_json::from_str(&raw).unwrap();
+    let view = if view.get("view").is_some() {
+        &view["view"]
+    } else {
+        &view
+    };
+    assert!(
+        view["teams"]["a4"].to_string().contains("dan@acme.com")
+            && view["members"].get("dan@acme.com").is_some()
+            && view["members"].get("bob@acme.com").is_none()
+            && view["members"].get("alice@acme.com").is_none()
+            && view["teams"].get("a2").is_none(),
+        "carol's view with a teammate: {raw}"
+    );
+    admin(s, json!({"op": "delete_team", "org": "acme", "team": "a4"})).await;
     let (status, raw) = post(
         &format!("{s}/admin"),
         &carol,
@@ -2009,6 +2038,54 @@ async fn cross_scope_reads(
     )
     .await;
     assert!(!body.contains("\"reads\""), "{body}");
+    // An org's admin may let a team of theirs read the org's own memory (and stop it), and nothing wider: not
+    // another team, not the org reading a team. A member and another org's admin may not.
+    let team_set = |settings: Value| json!({"op": "set_settings", "org": "acme", "team": "a1", "settings": settings});
+    for (bearer, settings, want) in [
+        (person("bob@acme.com"), json!({"reads": ["org:acme"]}), 403),
+        (
+            person("gary@globex.com"),
+            json!({"reads": ["org:acme"]}),
+            403,
+        ),
+        (alice.clone(), json!({"reads": ["team:acme/a2"]}), 403),
+        (
+            alice.clone(),
+            json!({"reads": ["org:acme", "team:acme/a2"]}),
+            403,
+        ),
+    ] {
+        let (status, body) =
+            post(&format!("{s}/admin"), &bearer, &team_set(settings.clone())).await;
+        assert_eq!(status, want, "{settings}: {body}");
+        checked += 1;
+    }
+    let (status, body) = post(
+        &format!("{s}/admin"),
+        &alice,
+        &team_set(json!({"reads": ["org:acme"]})),
+    )
+    .await;
+    assert_eq!(status, 200, "alice letting a1 read acme: {body}");
+    let a1_reads = memstore::people::directory::Directory::fresh(store)
+        .await
+        .unwrap()
+        .reads(&Scope::team("acme", "a1").unwrap());
+    assert_eq!(a1_reads, vec![Scope::org("acme").unwrap()]);
+    let (status, body) = post(
+        &format!("{s}/admin"),
+        &alice,
+        &team_set(json!({"reads": []})),
+    )
+    .await;
+    assert_eq!(status, 200, "alice unsetting a1's reads: {body}");
+    assert!(
+        memstore::people::directory::Directory::fresh(store)
+            .await
+            .unwrap()
+            .reads(&Scope::team("acme", "a1").unwrap())
+            .is_empty()
+    );
 
     // An episode both acme and a1 hold (the same id), and one source each holds a version of: each found once.
     let mut tags = Tags {

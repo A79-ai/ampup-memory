@@ -719,13 +719,30 @@ impl Org {
     }
 
     /// The org as one of its members who isn't an admin sees it (`/admin {"op": "show"}`): themselves, with
-    /// their role and teams, and the org's profile (which agents that connect are shown anyway). Not the
-    /// other members, other people's keys, the provider, the domains or who asked to join: those are its admins'.
+    /// their role and teams, the people in those teams (each with their role: who they share a memory with),
+    /// and the org's profile (which agents that connect are shown anyway). Not the org's other members, other
+    /// teams, other people's keys, the provider, the domains or who asked to join: those are its admins'.
     pub fn member_view(&self, user: &str, access: &Access) -> Value {
         let user = user_id(user);
-        let teams: BTreeMap<&String, [&String; 1]> =
-            access.teams.iter().map(|t| (t, [&user])).collect();
-        let mut v = json!({"members": {&user: access.role}, "teams": teams});
+        let teams: BTreeMap<&String, Vec<&String>> = access
+            .teams
+            .iter()
+            .map(|t| {
+                let people: Vec<&String> = match self.teams.get(t) {
+                    Some(p) if p.contains(&user) => p.iter().collect(),
+                    _ => vec![&user],
+                };
+                (t, people)
+            })
+            .collect();
+        let mut members: BTreeMap<&String, Role> = BTreeMap::new();
+        for p in teams.values().flatten() {
+            if let Some(role) = self.members.get(*p) {
+                members.insert(p, *role);
+            }
+        }
+        members.insert(&user, access.role);
+        let mut v = json!({"members": members, "teams": teams});
         if let Some(p) = &self.profile {
             v["profile"] = json!(p);
         }
@@ -4846,9 +4863,16 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                 );
             }
             // Which other scopes a scope's readers search decides who reads what: the operator's to set, and only
-            // within the org (one org, so one cell: `cell::of_org`).
+            // within the org (one org, so one cell: `cell::of_org`). One exception, the org's admins': a team of
+            // theirs may read the org's own memory, which every member of the team reads already as the org's
+            // member (its team-pinned keys and connections then read it too), or stop reading it.
             if let Some(reads) = &settings.reads {
-                if !superuser {
+                let org_scope = crate::Scope::org(org_name)?;
+                let org_only = team.is_some()
+                    && reads
+                        .iter()
+                        .all(|r| crate::Scope::parse(r).is_ok_and(|s| s == org_scope));
+                if !superuser && !org_only {
                     refuse!(
                         "{me} may not set which scopes org {org_name}'s readers also search: it decides who reads what, so only the operator (an admin key or an operator sign-in) may"
                     );
