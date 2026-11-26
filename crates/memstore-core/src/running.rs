@@ -139,3 +139,192 @@ pub async fn watch_jumps(allocated: fn() -> Option<usize>, jump: usize) {
         }
     }
 }
+
+/// When the async runtime last ran [`watch_stalls`]'s beat, in ms since [`BORN`]. A request waits for a worker while
+/// none is free, before its own timing starts, so a stall shows in no request's phases, only in every caller's wait.
+static BEAT: AtomicU64 = AtomicU64::new(0);
+static BORN: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn ms() -> u64 {
+    BORN.elapsed().as_millis() as u64
+}
+
+/// Watches the async runtime for stalls of `at_least` or longer: a task beats every 100 ms, and a thread of its own
+/// (never one of the runtime's) notices when the beats stop, because no worker was free to run it. Each stall is one
+/// line when it ends: how long, the process's CPU in it and the cgroup's throttling (CPU-bound, throttled, or
+/// waiting), what the threads were doing and what was running when it began. One more line if it goes on past 10 s.
+/// Call it from inside the runtime; it runs for the process's life.
+pub fn watch_stalls(at_least: Duration) {
+    LazyLock::force(&BORN);
+    BEAT.store(ms(), Ordering::Relaxed);
+    tokio::spawn(async {
+        loop {
+            BEAT.store(ms(), Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let at_least = at_least.as_millis() as u64;
+    let spawned = std::thread::Builder::new()
+        .name("stall-watch".into())
+        .spawn(move || {
+            // The CPU and throttling at the last tick the runtime was keeping up, and when: a stall's are counted
+            // from there, not from when it was noticed, at least `at_least` into it.
+            let mut healthy = (ms(), Usage::now());
+            // The stall under way: the last beat before it, the reading before it, and what it found.
+            let mut stall: Option<(u64, (u64, Usage), String, bool)> = None;
+            loop {
+                std::thread::sleep(Duration::from_millis(50));
+                let beat = BEAT.load(Ordering::Relaxed);
+                let lag = ms().saturating_sub(beat);
+                match &mut stall {
+                    None if lag >= at_least => {
+                        let found = format!("threads: {}; running: {}", threads(), now(12));
+                        let before = std::mem::replace(&mut healthy, (ms(), Usage::now()));
+                        stall = Some((beat, before, found, false));
+                    }
+                    None if lag < 250 => healthy = (ms(), Usage::now()),
+                    Some((from, _, found, said)) if !*said && lag >= 10_000 => {
+                        *said = true;
+                        eprintln!(
+                            "runtime stalled for {} ms so far: no async worker free ({found})",
+                            ms().saturating_sub(*from)
+                        );
+                    }
+                    Some((from, (read_at, usage), found, _)) if beat > *from => {
+                        let took = beat.saturating_sub(*from);
+                        eprintln!(
+                            "runtime stalled {took} ms: no async worker free ({}; {found})",
+                            usage.since(ms().saturating_sub(*read_at))
+                        );
+                        stall = None;
+                        healthy = (ms(), Usage::now());
+                    }
+                    _ => {}
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("runtime stalls aren't watched: {e}");
+    }
+}
+
+/// The process's CPU time and its cgroup's CFS throttling, read together.
+struct Usage {
+    cpu_us: Option<u64>,
+    throttled: Option<(u64, u64)>,
+}
+
+impl Usage {
+    fn now() -> Usage {
+        Usage {
+            cpu_us: cpu_us(),
+            throttled: throttled(),
+        }
+    }
+
+    /// What happened between this reading and now, `took` ms later.
+    fn since(&self, took: u64) -> String {
+        let later = Usage::now();
+        let mut out = vec![];
+        if let (Some(a), Some(b)) = (self.cpu_us, later.cpu_us) {
+            let used = b.saturating_sub(a) as f64 / 1e6;
+            out.push(format!(
+                "cpu {used:.1} s over {:.1} s, {:.1} cores",
+                took as f64 / 1e3,
+                used / (took.max(1) as f64 / 1e3)
+            ));
+        }
+        if let (Some((n0, us0)), Some((n1, us1))) = (self.throttled, later.throttled) {
+            out.push(format!(
+                "throttled {} ms in {} periods",
+                us1.saturating_sub(us0) / 1000,
+                n1.saturating_sub(n0)
+            ));
+        }
+        match out.is_empty() {
+            true => "cpu unknown".into(),
+            false => out.join(", "),
+        }
+    }
+}
+
+/// The CPU time this process has used, user and system, in microseconds.
+fn cpu_us() -> Option<u64> {
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: getrusage writes only the struct it is given.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) } != 0 {
+        return None;
+    }
+    let us = |t: libc::timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
+    Some(us(u.ru_utime) + us(u.ru_stime))
+}
+
+/// The cgroup's CFS throttling so far: periods throttled and microseconds throttled (cgroup v2, else v1).
+fn throttled() -> Option<(u64, u64)> {
+    for (file, time_key, ns) in [
+        ("/sys/fs/cgroup/cpu.stat", "throttled_usec", false),
+        (
+            "/sys/fs/cgroup/cpu,cpuacct/cpu.stat",
+            "throttled_time",
+            true,
+        ),
+        ("/sys/fs/cgroup/cpu/cpu.stat", "throttled_time", true),
+    ] {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let get = |k: &str| {
+            text.lines().find_map(|l| {
+                l.strip_prefix(k)?
+                    .strip_prefix(' ')?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+        };
+        if let (Some(n), Some(t)) = (get("nr_throttled"), get(time_key)) {
+            return Some((n, if ns { t / 1000 } else { t }));
+        }
+    }
+    None
+}
+
+/// The process's threads by name (digits dropped, so a pool's threads count together), each as how many are
+/// running or runnable, and how many are waiting (`S`, or `D` in the kernel), the busiest pools first. Linux only.
+fn threads() -> String {
+    let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
+        return "unknown".into();
+    };
+    let mut by: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    for e in dir.flatten() {
+        let p = e.path();
+        let (Ok(comm), Ok(stat)) = (
+            std::fs::read_to_string(p.join("comm")),
+            std::fs::read_to_string(p.join("stat")),
+        ) else {
+            continue;
+        };
+        let name: String = comm
+            .trim()
+            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '-' || c == '_')
+            .to_string();
+        let state = stat
+            .rfind(')')
+            .and_then(|i| stat[i + 1..].trim_start().chars().next());
+        let n = by.entry(name).or_default();
+        match state {
+            Some('R') => n.0 += 1,
+            Some('D') => n.2 += 1,
+            _ => n.1 += 1,
+        }
+    }
+    let mut all: Vec<_> = by.into_iter().collect();
+    all.sort_by_key(|(name, n)| (std::cmp::Reverse(n.0), name.clone()));
+    all.iter()
+        .map(|(name, (r, s, d))| match d {
+            0 => format!("{name} {r} running {s} waiting"),
+            d => format!("{name} {r} running {s} waiting {d} in io"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
