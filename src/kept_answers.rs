@@ -103,7 +103,16 @@ pub struct Mark {
 impl Mark {
     /// Read before pinning the state: a removal that ends after it moves the loss count, so what is worked out
     /// from a state pinned before the removal ended is never answered after it.
+    ///
+    /// A process's first build of main's state counts a loss (it can't tell one from none), so a mark read before it
+    /// would never match the count again: the first answer worked out on a fresh server, or once its state was let
+    /// go, would not be kept, and every read stayed cold until a background refresh ran. That build comes first,
+    /// then the mark: the answer reads the state it built, which holds whatever it counted.
     pub async fn read(store: &crate::Store, scope: &crate::Scope) -> Result<Mark> {
+        if !store.holds_visibility(scope, crate::MAIN) {
+            // A read that fails to build it fails on its own read of the state, as it would have.
+            let _ = store.lagging_visibility(scope, crate::MAIN).await;
+        }
         let losses = crate::losses(&scope.namespace());
         Ok(Mark {
             losses,
