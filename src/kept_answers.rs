@@ -58,6 +58,28 @@ fn past_endings<F: Future>(
     crate::lagging_past_endings(crate::lags_past_endings(), work)
 }
 
+/// How long an answer's work may take before [`timed_work`] says where it went.
+const SLOW_WORK: Duration = Duration::from_secs(1);
+
+/// `job`, an answer's work run in the background, with its steps timed ([`crate::phases`]): the reads that wait on it
+/// see only how long they waited, so work taking [`SLOW_WORK`] or longer logs its own steps (a wait for a listing's
+/// turn among them). `why`: a read waiting on it, or a refresh while a kept answer is served.
+async fn timed_work<T>(ns: &str, why: &str, job: impl Future<Output = Result<T>>) -> Result<T> {
+    let began = Instant::now();
+    // Boxed: the work is large, and a spawned task's future is built on the stack before it is moved to the heap.
+    let (got, timed) = crate::phases::timed(Box::pin(job)).await;
+    let took = began.elapsed();
+    if took >= SLOW_WORK {
+        eprintln!(
+            "kept answer in {ns} worked out in {} ms ({why}{}): {}",
+            took.as_millis(),
+            if got.is_err() { ", failed" } else { "" },
+            timed.marks
+        );
+    }
+    got
+}
+
 /// How old a kept answer may be and still be answered while the memory moved on, its next worked out in the
 /// background meanwhile (it never is past a loss): a review list's or a listing's ([`Kept::new`]).
 pub const STALE: Duration = Duration::from_secs(600);
@@ -421,7 +443,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                                 e.refreshing = true;
                                 let (job, ns) = (past_endings(work()), ns.to_string());
                                 tokio::spawn(async move {
-                                    match job.await {
+                                    match timed_work(&ns, "refresh", job).await {
                                         Ok(answer) => {
                                             self.keep(&ns, key, at, generation, Arc::new(answer))
                                         }
@@ -487,7 +509,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                     );
                     let (job, ns) = (past_endings(work()), ns.to_string());
                     tokio::spawn(async move {
-                        let got = job.await.map(Arc::new);
+                        let got = timed_work(&ns, "read", job).await.map(Arc::new);
                         if let Ok(answer) = &got {
                             self.keep(&ns, key.clone(), at.clone(), generation, answer.clone());
                         }

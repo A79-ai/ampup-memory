@@ -597,7 +597,8 @@ static WHOLE_LISTINGS: std::sync::LazyLock<Option<tokio::sync::Semaphore>> =
     });
 
 /// A turn at working out a listing of every fact or episode ([`WHOLE_LISTINGS`]), held while it is worked out: none
-/// with no cap. A wait for one is marked in the request's phases.
+/// with no cap. A wait for one is marked in the phases of the request, or of the background work it is
+/// ([`crate::kept_answers`] logs slow work with its phases).
 async fn whole_listing_turn() -> Option<tokio::sync::SemaphorePermit<'static>> {
     let turns = WHOLE_LISTINGS.as_ref()?;
     if let Ok(turn) = turns.try_acquire() {
@@ -624,8 +625,18 @@ async fn ls(
     // The listings that read every fact or every episode take a turn ([`WHOLE_LISTINGS`]); the root (its counts are
     // worked out in the background, [`count_root`]), one entity, the skills and the advice don't.
     let _turn = match path.first().map(String::as_str) {
-        Some("entities") if path.len() < 3 => whole_listing_turn().await,
-        Some("notes" | "sessions" | "sources") => whole_listing_turn().await,
+        Some("entities") if path.len() < 3 => {
+            crate::phases::mark("ls entities");
+            whole_listing_turn().await
+        }
+        Some(listing @ ("notes" | "sessions" | "sources")) => {
+            crate::phases::mark(match listing {
+                "notes" => "ls notes",
+                "sessions" => "ls sessions",
+                _ => "ls sources",
+            });
+            whole_listing_turn().await
+        }
         _ => None,
     };
     let page = |mut children: Vec<Value>| {
@@ -1170,8 +1181,16 @@ fn by_source(
 /// twice into one catalog commits each fact twice, under the same id.
 /// The facts `entities/` files: every one the caller may read but the notes', which `notes` lists.
 pub(crate) async fn facts(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
-    let mut facts = once_each(session.read(store, who, None).await?);
+    // As [`Session::read`], its two steps marked apart: the table's rows (kept by the store), then each decoded.
+    let rows = store
+        .rows(&session.scope().namespace(), crate::FACTS)
+        .await?;
+    crate::phases::mark("facts table read");
+    let read = session.read_rows(&rows.rows, who, None);
+    crate::phases::mark("facts decoded");
+    let mut facts = once_each(read);
     facts.retain(|f| !crate::is_note_fact(f));
+    crate::phases::mark("facts once each");
     Ok(facts)
 }
 
@@ -1635,7 +1654,10 @@ async fn titled(store: &Store, scope: &Scope, mut listed: Value) -> Result<Value
 /// Every committed episode the session sees that the caller may read, once each.
 pub(crate) async fn episodes(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Ep>> {
     let files = store.episode_files(session.scope()).await?;
-    Ok(episodes_in(&files, session, who))
+    crate::phases::mark("episode files read");
+    let eps = episodes_in(&files, session, who);
+    crate::phases::mark("episodes listed");
+    Ok(eps)
 }
 
 /// [`episodes`] of the episodes table's files as already read ([`Store::episode_files`]).
