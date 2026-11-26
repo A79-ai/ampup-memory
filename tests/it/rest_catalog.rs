@@ -1200,6 +1200,11 @@ async fn home(s: &str, sel: &str, bearer: &str) -> String {
     text
 }
 
+/// Home's count of the sources its reader reads (`counts.sources`), None while it is being counted.
+fn sources_count(home: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(home).ok()?["counts"]["sources"].as_u64()
+}
+
 /// Waits, at most `within`, until `check` holds of what `get` answers: what it last answered, and whether it did.
 async fn wait_until<T, F: std::future::Future<Output = T>>(
     within: Duration,
@@ -1242,7 +1247,9 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
     )
     .await;
     // A reader of their own for each case: a Home kept for a reader is answered past later additions until it is
-    // worked out again, so a reader who opened Home before an episode was written may not see it for a while.
+    // worked out again, so a reader who opened Home before an episode was written may not see it for a while. Each
+    // case's episode is the only one its reader reads (those before it are gone by then): Home counts 1 source
+    // while it is there, and never 1 once it is gone.
     let reader = |n: &str| {
         let (org, issuer) = (org.clone(), issuer.clone());
         let user = format!("{n}@acme.com");
@@ -1297,6 +1304,13 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
             )
             .await;
             assert!(ok, "{tag} never shown on {s}'s Home");
+            let (h, ok) = wait_until(
+                Duration::from_secs(60),
+                || home(&s, &sel, &bob),
+                |h| sources_count(h) == Some(1),
+            )
+            .await;
+            assert!(ok, "{s}'s Home never counted {tag}'s source: {h}");
             let (_, ok) = wait_until(
                 Duration::from_secs(30),
                 || rest.objects_with(&answers, &tag),
@@ -1340,6 +1354,12 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
             ok,
             "B {variant}: A still shows {tag} after B forgot it: {h}"
         );
+        // Nor counts it: not on the Home that stopped showing it, nor on any after.
+        assert_ne!(
+            sources_count(&h),
+            Some(1),
+            "B {variant}: A counts {tag}'s source after B forgot it: {h}"
+        );
         // No shared answer holds it once A's purge (B's too, when it shares) is done.
         let (left, ok) = wait_until(
             Duration::from_secs(30),
@@ -1356,8 +1376,8 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
         for s in [sc.url.as_str(), a, sc.url.as_str(), a] {
             let h = home(s, &sel, &bob).await;
             assert!(
-                !h.contains(&tag),
-                "B {variant}: {s} showed {tag} after it was forgotten: {h}"
+                !h.contains(&tag) && sources_count(&h) != Some(1),
+                "B {variant}: {s} showed or counted {tag} after it was forgotten: {h}"
             );
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1391,6 +1411,9 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
     let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
     for s in [a, sc.url.as_str(), a, sc.url.as_str()] {
         let h = home(s, &sel, &bob).await;
-        assert!(!h.contains(&tag), "{s} showed {tag} after it aged out: {h}");
+        assert!(
+            !h.contains(&tag) && sources_count(&h) != Some(1),
+            "{s} showed or counted {tag} after it aged out: {h}"
+        );
     }
 }

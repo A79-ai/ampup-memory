@@ -223,7 +223,7 @@ impl At {
 
     /// Whether memory lost nothing between `self` and `now` (the same removals, loss count, facts generation and
     /// pins): only then may an answer worked out at `self` be answered at `now` while `now`'s is worked out.
-    fn lost_nothing(&self, now: &At) -> bool {
+    pub fn lost_nothing(&self, now: &At) -> bool {
         self.removals == now.removals
             && self.mark.losses == now.mark.losses
             && self.mark.facts.1 == now.mark.facts.1

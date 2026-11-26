@@ -541,7 +541,7 @@ async fn ls(
         None => {
             // Until the caller's counts are worked out every folder shows, without a count: one that turns out
             // empty drops from a later listing.
-            let children: Vec<Value> = match root_counts(store, session, who) {
+            let children: Vec<Value> = match root_counts(store, session, who).await {
                 Some(counts) => counts
                     .iter()
                     .filter(|(name, n)| *n != 0 || matches!(*name, "entities" | "sources"))
@@ -1058,6 +1058,10 @@ struct RootCounts {
     /// its removals ([`crate::Vis::removals`]). A loss that commits nothing (an erasure or a retention policy
     /// rewrites the tables, the heads stay) is a state of its own: the counts before it are not its counts.
     state: (Vec<String>, u64),
+    /// For counts read on main as it is now, main's state with the scope's loss count and facts table read before
+    /// it was pinned ([`crate::kept_answers::At`]): counts from before a loss this server counted (an erasure, a
+    /// forget of a fact) are never answered after it, though neither the heads nor the removals moved.
+    main: Option<crate::kept_answers::At>,
     at: std::time::Instant,
     /// None until the reader's first count is done.
     counts: Option<Counts>,
@@ -1072,11 +1076,18 @@ static ROOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Str
 /// The root's counts for the caller, if they are known yet. Counting reads every fact the caller may read, which
 /// takes long in a large org, so it never runs on the request: the counts are kept by reader, and at the same
 /// ledger state they are the same. On main as it is now, counts from an earlier state answer, however old, while
-/// the new state's are counted in the background. With none kept for the caller (a first visit, a restart, or a
-/// read off main whose state moved) this answers None and counts in the background for a later read.
-fn root_counts(store: &Store, session: &Session, who: &Principal) -> Option<Counts> {
+/// the new state's are counted in the background, but only while memory lost nothing since they were counted (the
+/// same removals, loss count and facts generation: [`crate::kept_answers`]): past a loss they answer None, so a
+/// page waiting for them (Home's) shows the new state's once counted, never what was taken away. With none kept for
+/// the caller (a first visit, a restart, or a read off main whose state moved) this answers None and counts in the
+/// background for a later read.
+async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Option<Counts> {
     let state = (session.vis().heads().to_vec(), session.vis().removals);
     let now_main = session.on_main_now();
+    let main = match now_main {
+        true => main_at(store, session).await,
+        false => None,
+    };
     let key = format!(
         "{}\n{now_main}\n{}\n{}",
         session.scope().namespace(),
@@ -1086,8 +1097,14 @@ fn root_counts(store: &Store, session: &Session, who: &Principal) -> Option<Coun
     let mut kept = ROOTS.lock().unwrap();
     let (answer, refresh) = match kept.get_mut(&key) {
         Some(c) => {
-            let current = c.state == state;
-            let answer = if current || now_main {
+            // Lost since they were counted: a loss this server counted, or one main's state shows. Without a mark
+            // to compare (a read off main, or a state not main's now), the removals alone.
+            let lost = match (&c.main, &main) {
+                (Some(was), Some(now)) => !was.lost_nothing(now),
+                _ => c.state.1 != state.1,
+            };
+            let current = c.state == state && !lost;
+            let answer = if current || now_main && !lost {
                 c.counts.clone()
             } else {
                 None
@@ -1103,7 +1120,14 @@ fn root_counts(store: &Store, session: &Session, who: &Principal) -> Option<Coun
             (answer, refresh)
         }
         None => {
-            keep_root(&mut kept, key.clone(), state.clone(), None, true);
+            keep_root(
+                &mut kept,
+                key.clone(),
+                state.clone(),
+                main.clone(),
+                None,
+                true,
+            );
             (None, true)
         }
     };
@@ -1114,7 +1138,7 @@ fn root_counts(store: &Store, session: &Session, who: &Principal) -> Option<Coun
             let got = count_root(&store, &session, &who).await;
             let mut kept = ROOTS.lock().unwrap();
             match got {
-                Ok(counts) => keep_root(&mut kept, key, state, Some(counts), false),
+                Ok(counts) => keep_root(&mut kept, key, state, main, Some(counts), false),
                 Err(e) => {
                     eprintln!("root counts: {}: {e:#}", session.scope().namespace());
                     // Counts kept from before still answer; a first count that failed is tried again on the
@@ -1131,10 +1155,27 @@ fn root_counts(store: &Store, session: &Session, who: &Principal) -> Option<Coun
     answer
 }
 
+/// Main's state as `session` reads it, with the scope's loss count and facts table read before it ([`At::of`]), when
+/// `session` reads main's state as it is now: None when a read fails, or `session` pinned a state main has moved on
+/// from since (its counts then answer by its removals alone).
+///
+/// [`At::of`]: crate::kept_answers::At::of
+async fn main_at(store: &Store, session: &Session) -> Option<crate::kept_answers::At> {
+    let mark = crate::kept_answers::Mark::read(store, session.scope())
+        .await
+        .ok()?;
+    let now = store
+        .lagging_visibility(session.scope(), crate::MAIN)
+        .await
+        .ok()?;
+    std::ptr::eq(session.vis(), &*now).then(|| crate::kept_answers::At::of(mark, &now))
+}
+
 fn keep_root(
     kept: &mut std::collections::HashMap<String, RootCounts>,
     key: String,
     state: (Vec<String>, u64),
+    main: Option<crate::kept_answers::At>,
     counts: Option<Counts>,
     refreshing: bool,
 ) {
@@ -1149,6 +1190,7 @@ fn keep_root(
         key,
         RootCounts {
             state,
+            main,
             at,
             counts,
             refreshing,
