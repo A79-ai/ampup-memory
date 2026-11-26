@@ -1192,16 +1192,24 @@ fn decoded(scope: &Scope, rows: Arc<Vec<arrow_array::RecordBatch>>) -> Chunks {
         None => HashMap::new(),
     };
     let mut fresh = 0;
-    let d: Chunks = Arc::new(
-        rows.iter()
-            .map(|b| {
-                known.get(&batch_id(b)).cloned().unwrap_or_else(|| {
-                    fresh += 1;
-                    Arc::new(decode(std::slice::from_ref(b)))
+    // A decode of a large log, off the async workers ([`crate::running::cpu`]).
+    let unknown: usize = rows
+        .iter()
+        .filter(|b| !known.contains_key(&batch_id(b)))
+        .map(arrow_array::RecordBatch::num_rows)
+        .sum();
+    let d: Chunks = crate::running::cpu(unknown >= crate::running::CPU_ROWS, || {
+        Arc::new(
+            rows.iter()
+                .map(|b| {
+                    known.get(&batch_id(b)).cloned().unwrap_or_else(|| {
+                        fresh += 1;
+                        Arc::new(decode(std::slice::from_ref(b)))
+                    })
                 })
-            })
-            .collect(),
-    );
+                .collect(),
+        )
+    });
     crate::phases::mark(match fresh == rows.len() {
         true => "qa_log decoded",
         false => "qa_log appended",

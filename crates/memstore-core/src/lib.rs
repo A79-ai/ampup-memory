@@ -983,34 +983,44 @@ impl Ledger {
 
     /// [`Ledger::heads`], from a pass over every row.
     fn heads_scanned(&self, branch: &str) -> Vec<String> {
-        let on_branch = || self.rows.iter().filter(|r| r.branch == branch);
-        let named: HashSet<&str> = on_branch()
-            .flat_map(|r| r.parents.iter().map(String::as_str))
-            .collect();
-        on_branch()
-            .filter(|r| !named.contains(r.commit_id.as_str()))
-            .map(|r| r.commit_id.clone())
-            .collect()
+        // A pass over every row: off the async workers on a large ledger ([`running::cpu`]).
+        running::cpu(self.big(), || {
+            let on_branch = || self.rows.iter().filter(|r| r.branch == branch);
+            let named: HashSet<&str> = on_branch()
+                .flat_map(|r| r.parents.iter().map(String::as_str))
+                .collect();
+            on_branch()
+                .filter(|r| !named.contains(r.commit_id.as_str()))
+                .map(|r| r.commit_id.clone())
+                .collect()
+        })
+    }
+
+    /// Whether a pass over every row is long enough to keep off the async workers ([`running::cpu`]).
+    fn big(&self) -> bool {
+        self.rows.len() >= running::CPU_ROWS
     }
 
     pub(crate) fn reachable(&self, from: &[String]) -> HashSet<String> {
-        let parents: HashMap<&str, &[String]> = self
-            .rows
-            .iter()
-            .map(|r| (r.commit_id.as_str(), r.parents.as_slice()))
-            .collect();
-        let mut seen = HashSet::new();
-        let mut stack: Vec<String> = from.to_vec();
-        while let Some(c) = stack.pop() {
-            // Merges make diamonds; visiting a commit twice would make this exponential.
-            if !seen.insert(c.clone()) {
-                continue;
+        running::cpu(self.big(), || {
+            let parents: HashMap<&str, &[String]> = self
+                .rows
+                .iter()
+                .map(|r| (r.commit_id.as_str(), r.parents.as_slice()))
+                .collect();
+            let mut seen = HashSet::new();
+            let mut stack: Vec<String> = from.to_vec();
+            while let Some(c) = stack.pop() {
+                // Merges make diamonds; visiting a commit twice would make this exponential.
+                if !seen.insert(c.clone()) {
+                    continue;
+                }
+                if let Some(ps) = parents.get(c.as_str()) {
+                    stack.extend(ps.iter().filter(|p| !seen.contains(*p)).cloned());
+                }
             }
-            if let Some(ps) = parents.get(c.as_str()) {
-                stack.extend(ps.iter().filter(|p| !seen.contains(*p)).cloned());
-            }
-        }
-        seen
+            seen
+        })
     }
 
     /// The commit graph by number, worked out on first use and kept with the ledger: once it is, each branch's heads
@@ -1018,7 +1028,7 @@ impl Ledger {
     pub(crate) fn graph(&self) -> &LedgerGraph {
         self.graph.get_or_init(|| {
             let Some((base, from)) = self.base.lock().unwrap().take() else {
-                return Arc::new(LedgerGraph::of(&self.rows));
+                return Arc::new(running::cpu(self.big(), || LedgerGraph::of(&self.rows)));
             };
             // The ledger it was appended to is let go of by now, as a rule: its graph is taken, not copied.
             let mut g = Arc::try_unwrap(base).unwrap_or_else(|g| (*g).clone());
@@ -12792,6 +12802,12 @@ impl Ledger {
     }
 
     fn from_batches(batches: &[RecordBatch], ns: &str) -> Ledger {
+        let big = batches.iter().map(RecordBatch::num_rows).sum::<usize>() >= running::CPU_ROWS;
+        running::cpu(big, || Self::from_batches_here(batches, ns))
+    }
+
+    /// [`Ledger::from_batches`], on this thread.
+    fn from_batches_here(batches: &[RecordBatch], ns: &str) -> Ledger {
         let mut rows = vec![];
         for b in batches {
             let (id, branch, sc) = (

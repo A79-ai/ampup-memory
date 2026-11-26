@@ -34,6 +34,26 @@ pub fn carry<F: std::future::Future>(f: F) -> impl std::future::Future<Output = 
     }
 }
 
+/// How many rows make a synchronous pass over them long enough for [`cpu`] to hand its worker's other tasks on:
+/// a pass over 10,000 ledger rows or log rows takes milliseconds; staging's ampup ledger, hundreds of thousands of
+/// commits, took 1.0-1.3 s a pass and held an async worker that long, about once a minute.
+pub const CPU_ROWS: usize = 10_000;
+
+/// Runs `f`, a synchronous pass that may take a while of CPU (a walk of a large ledger, a decode of a large log),
+/// without holding an async worker when `big`: on a multi-threaded runtime the worker's other tasks, its timers
+/// among them, are handed to another thread while it runs ([`tokio::task::block_in_place`]), so a stall watch beat,
+/// a health probe or a read waiting behind it on that worker still runs. Otherwise (small, outside a runtime, or on
+/// a single-threaded one, as tests are) it just runs.
+pub fn cpu<T>(big: bool, f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match big
+        && Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread)
+    {
+        true => tokio::task::block_in_place(f),
+        false => f(),
+    }
+}
+
 /// Notes that the running thing this task works for (if any) reached `phase`.
 pub fn at(phase: &'static str) {
     let _ = CURRENT.try_with(|id| {
