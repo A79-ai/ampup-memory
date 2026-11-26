@@ -740,6 +740,9 @@ pub struct Ledger {
     /// The graph of the ledger this one was appended to, and how many of this one's rows it numbers
     /// ([`Store::ledger_held`]): its graph is that one with the rows appended since, not all of them numbered again.
     base: Mutex<Option<(Arc<LedgerGraph>, usize)>>,
+    /// What main sees in it ([`Ledger::main_visible`]), worked out on first use: a commit's owner check asks for it
+    /// several times (each governance fold, then the check itself), each a walk of every row.
+    main: std::sync::OnceLock<Arc<HashSet<String>>>,
 }
 
 /// A ledger's commit graph with each commit numbered ([`Ledger::graph`]): a walk of a branch's history over it copies
@@ -1056,6 +1059,13 @@ impl Ledger {
 
     fn visible(&self, branch: &str) -> HashSet<String> {
         self.reachable(&self.heads(branch))
+    }
+
+    /// [`Ledger::visible`] of main, walked once for this ledger.
+    pub(crate) fn main_visible(&self) -> Arc<HashSet<String>> {
+        self.main
+            .get_or_init(|| Arc::new(self.visible(MAIN)))
+            .clone()
     }
 
     /// `seen`, what main saw in a ledger, made what main sees once `added` rows are appended to it. False when a row
@@ -7408,6 +7418,7 @@ impl Store {
                 // Later rows in this atomic batch are checked against its earlier rows too.
                 ledger.graph.take();
                 ledger.base.get_mut().unwrap().take();
+                ledger.main.take();
                 ledger.rows.push(LedgerRow {
                     commit_id: id.to_string(),
                     branch: branch.to_string(),
@@ -12837,6 +12848,7 @@ impl Ledger {
             rows,
             graph: Default::default(),
             base: Default::default(),
+            main: Default::default(),
         }
     }
 }
