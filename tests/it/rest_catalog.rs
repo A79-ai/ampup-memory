@@ -2011,7 +2011,7 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         .unwrap_or((usize::MAX, 0));
     assert!(
         line.contains("primed the Home of 6 of 6 ") && gone <= 2 && found == gone + 6,
-        "B didn't work out Alice's, Bob's, Gina's, Hank's, Sam's and Sue's Home alone at start: {log}"
+        "B didn't work out Alice's, Bob's, Gina's, Hank's, Sam's and Sue's Home of org:{org} alone at start: {log}"
     );
     // Dan and Fay are out of the file now B started; those who still read the org are in it.
     let now: Vec<String> = store

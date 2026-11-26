@@ -4886,8 +4886,13 @@ async fn warm_needed(st: &State) -> Result<()> {
 /// idle one is loaded by its first read instead). A scope that fails to warm is logged and left to the
 /// reads, as before.
 async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
-    // Every scope's priming of its recent Home readers shares one deadline, well inside the bound on `/ready`.
-    let prime_until = home_readers::prime_deadline(Instant::now(), ready_timeout());
+    let began = Instant::now();
+    // The scopes this server is for (its served scope, and on an org's own cell that org and its teams) are warmed
+    // first, and their recent Home readers primed before `/ready`, up to its bound: their first visits after a deploy
+    // are why priming is done at all. Every other scope's priming shares one shorter deadline, and goes on in the
+    // background past it.
+    let served_until = tokio::time::Instant::from_std(began + ready_timeout());
+    let prime_until = home_readers::prime_deadline(began, ready_timeout());
     let mut wait = Duration::from_secs(1);
     loop {
         // Not held to the background read rate: the server takes no sign-ins until it has this.
@@ -4934,9 +4939,12 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             ),
         }
         warm_advice(&store, &st.scope).await;
-        warm_extractions(&store, &st.scope).await;
         warm_home(&st, &store, &st.scope, false).await;
-        home_readers::prime_readers(&st, &store, &st.scope, prime_until).await;
+        // Its readers primed as soon as its Home is, beside the rest of its warming.
+        tokio::join!(
+            home_readers::prime_readers(&st, &store, &st.scope, served_until),
+            warm_extractions(&store, &st.scope),
+        );
     }
     if st.fixed() && !st.workspaces {
         return;
@@ -4987,7 +4995,15 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     let kept_until = Instant::now()
         .checked_sub(keep_warm_idle().saturating_sub(warm_grace()))
         .unwrap_or_else(Instant::now);
-    futures::stream::iter(scopes)
+    // An org's own cell's org and its teams first, each primed before `/ready` as the served scope is.
+    let (own, others): (Vec<Scope>, Vec<Scope>) = scopes
+        .into_iter()
+        .partition(|s| s.org_name().is_some_and(own_org));
+    let deadline = |s: &Scope| match s.org_name().is_some_and(own_org) {
+        true => served_until,
+        false => prime_until,
+    };
+    futures::stream::iter(own.into_iter().chain(others))
         .for_each_concurrent(warm_concurrency(), |scope| async move {
             let t = Instant::now();
             match search::warm(store, &scope).await {
@@ -4998,10 +5014,15 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
                         crate::metrics::process_memory()
                     );
                     warm_advice(store, &scope).await;
-                    warm_qa_log(store, &scope).await;
-                    warm_extractions(store, &scope).await;
                     warm_home(state, store, &scope, true).await;
-                    home_readers::prime_readers(shared_state, store, &scope, prime_until).await;
+                    // Its readers primed as soon as its Home is, beside the rest of its warming.
+                    tokio::join!(
+                        home_readers::prime_readers(shared_state, store, &scope, deadline(&scope)),
+                        async {
+                            warm_qa_log(store, &scope).await;
+                            warm_extractions(store, &scope).await;
+                        },
+                    );
                     // An org's episodes, as `show` counts them for a plan's page.
                     if matches!(scope, Scope::NamedOrg(_))
                         && let Some(org) = scope.org_name()
@@ -5023,6 +5044,15 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             }
         })
         .await;
+}
+
+/// Whether `org` is one an org's own cell is for: mapped to this cell, which isn't the default one (which serves every
+/// org mapped nowhere).
+fn own_org(org: &str) -> bool {
+    !memstore_core::cell::is_default()
+        && memstore_core::cell::map()
+            .get(org)
+            .is_some_and(|c| c == memstore_core::cell::me())
 }
 
 /// How many scopes the start warms at once (`AMPUP_MEMORY_WARM_CONCURRENCY`, default 1): each loads every one
