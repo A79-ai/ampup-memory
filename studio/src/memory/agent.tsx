@@ -736,11 +736,19 @@ function useStarters(sel: Selection): Starter[] | undefined {
     const fill = (learned: Starter[]) =>
       [...learned, ...SUGGESTIONS.map(([, question]) => ({ question }))].slice(0, 3);
     setStarters(undefined);
-    tool(sel, "list_advice", { space: "all", limit: 200 })
-      .then((text) => {
-        const answered = JSON.parse(text || "{}") as { advice?: AdviceEntry[] };
-        if (live) setStarters(fill(adviceStarters(answered.advice ?? [])));
+    const read = (args: Record<string, unknown>) =>
+      tool(sel, "list_advice", { ...args, limit: 200 }).then(
+        (text) => (JSON.parse(text || "{}") as { advice?: AdviceEntry[] }).advice ?? [],
+      );
+    // The best backed rank first, and a note that helped once is backed best: the team's notes that helped give
+    // the same three as every note does, where they give three, without reading the reader's own notes (which have
+    // no tally) or the rest. Where they don't, every note is read.
+    read({ space: "team", min_helped: 1 })
+      .then((helped) => {
+        const best = adviceStarters(helped);
+        return best.length >= 3 ? best : read({ space: "all" }).then((all) => adviceStarters(all));
       })
+      .then((learned) => live && setStarters(fill(learned)))
       .catch(() => live && setStarters(fill([])));
     return () => {
       live = false;
