@@ -335,6 +335,61 @@ pub(crate) fn entry(l: &Logged) -> Value {
     v
 }
 
+/// Longest question a light entry ([`light`]) carries, in characters: a row shows two lines of it.
+const QUESTION_PREVIEW: usize = 400;
+
+/// An activity page's entries as a list shows them (`light: true`), each marked `light`: the question's start
+/// (`question_cut` where more was asked), what a row shows, and none of what an opened entry shows (its answer, only
+/// `has_answer`; the reward's reason; its advice lookups and PRs; the judge's reasons): `/admin {op: "activity", id}`
+/// reads that entry whole. Of the judge's verdicts it keeps the outcome and whether each note served helped.
+pub fn light(v: &mut Value) {
+    let Some(entries) = v["entries"].as_array_mut() else {
+        return;
+    };
+    for e in entries {
+        let Some(o) = e.as_object_mut() else {
+            continue;
+        };
+        for k in ["question", "goal"] {
+            if let Some(q) = o.get(k).and_then(Value::as_str)
+                && q.chars().count() > QUESTION_PREVIEW
+            {
+                let cut: String = q.chars().take(QUESTION_PREVIEW).collect();
+                o.insert(k.into(), json!(cut));
+                o.insert(format!("{k}_cut"), json!(true));
+            }
+        }
+        if o.remove("answer").is_some() {
+            o.insert("has_answer".into(), json!(true));
+        }
+        o.remove("answer_cut");
+        o.remove("reward_reason");
+        o.insert("light".into(), json!(true));
+        if let Some(s) = o.get_mut("session").and_then(Value::as_object_mut) {
+            for k in ["lookups", "prs", "fires", "served_versions"] {
+                s.remove(k);
+            }
+            if let Some(verdicts) = s.get("verdicts").filter(|v| v.is_object()) {
+                let notes: serde_json::Map<String, Value> = verdicts["notes"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(k, n)| (k.clone(), json!({"helped": n["helped"]})))
+                    .collect();
+                let kept = json!({"outcome": verdicts["outcome"], "notes": notes});
+                s.insert("verdicts".into(), kept);
+            }
+        }
+    }
+}
+
+/// `id`'s entry in `log` whole, as an activity page lists it ([`entry`]), unless it is the engine's own.
+pub fn one(log: &[Logged], id: &str) -> Option<Value> {
+    log.iter()
+        .find(|l| l.answer_id == id && !crate::qa_log::internal(l))
+        .map(entry)
+}
+
 /// The sessions of `l`'s conversation, oldest first, `l` among them: its asker's sessions with the same
 /// [`crate::qa_log::SessionPart::thread`] (a harness splits one conversation into several at a compaction, or
 /// after it went idle). Empty for an entry with no thread.

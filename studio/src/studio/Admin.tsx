@@ -425,6 +425,11 @@ interface Entry {
   /** A session or run that kept a transcript (`/admin {op: "conversation"}` reads it). */
   transcript?: boolean;
   question?: string;
+  /** A light entry's (read with `light: true`): its question and goal are their start, and its answer is left out. */
+  light?: boolean;
+  question_cut?: boolean;
+  goal_cut?: boolean;
+  has_answer?: boolean;
   answer?: string;
   answer_cut?: boolean;
   goal?: string;
@@ -463,6 +468,17 @@ const READ_AT_MOST = 500;
  * with no question and nothing to open. */
 const unasked = (e: Entry) =>
   e.kind === "session" && !e.withheld && !e.question?.trim() && !e.transcript;
+
+
+/**
+ * An opened row's entry: read whole (`activity` with its `id`) where the list sent it light, without what an opened
+ * row shows (its answer, the reward's reason, its advice lookups); else as listed.
+ */
+function useWhole(sel: Selection, e: Entry): { e?: Entry; error?: unknown; reload: () => void } {
+  const got = useAdmin<{ entries: Entry[] }>(sel, e.light ? { op: "activity", id: e.id } : null);
+  if (!e.light) return { e, reload: got.reload };
+  return { e: got.data?.entries.find((x) => x.id === e.id), error: got.error, reload: got.reload };
+}
 
 /** The entries worth a row: all but the [unasked] sessions. */
 const asked = (entries: Entry[]) => entries.filter((e) => !unasked(e));
@@ -522,6 +538,8 @@ export function People({
     sinceDays: days,
     ...(user ? { user } : {}),
     limit: 100,
+    // Each entry as its row shows it: an opened row reads the rest.
+    light: true,
   });
   const [busy, setBusy] = useState(false);
   const off = error instanceof ApiError && error.status === 403 && /activity/i.test(error.message);
@@ -729,6 +747,7 @@ export function People({
         )
       ) : (
         <Entries
+          sel={sel}
           entries={asked(data?.entries ?? [])}
           more={Boolean(data?.more)}
           onEpisode={onEpisode}
@@ -768,11 +787,13 @@ function AdviceCell({ e }: { e: Entry }) {
 }
 
 function Entries({
+  sel,
   entries,
   more,
   onEpisode,
   onTrace,
 }: {
+  sel: Selection;
   entries: Entry[];
   more: boolean;
   onEpisode: (id: string) => void;
@@ -860,49 +881,7 @@ function Entries({
                 {isOpen && (
                   <tr className="st-detail">
                     <td colSpan={7}>
-                      <div className="st-detail-in">
-                        {e.goal && (
-                          <p>
-                            <b>Goal</b> {e.goal}
-                          </p>
-                        )}
-                        {e.answer && (
-                          <p className="st-answer">
-                            {e.answer}
-                            {e.answer_cut ? "…" : ""}
-                          </p>
-                        )}
-                        {e.session?.served?.length ? (
-                          <p>
-                            <b>Advice served</b> {e.session.served.join(", ")}
-                          </p>
-                        ) : null}
-                        {e.kind === "session" && (
-                          <>
-                            <p>
-                              <b>Advice lookups</b>{" "}
-                              <span className="st-quiet">
-                                each time its agent asked, and what it came to
-                              </span>
-                            </p>
-                            <LookupList lookups={e.session?.lookups ?? []} />
-                          </>
-                        )}
-                        {e.episodes.length > 0 && (
-                          <p className="st-chips">
-                            <b>Episodes</b>
-                            {e.episodes.map((id) => (
-                              <button
-                                key={id}
-                                className="st-chip mono"
-                                onClick={() => onEpisode(id)}
-                              >
-                                {id.slice(0, 12)}
-                              </button>
-                            ))}
-                          </p>
-                        )}
-                      </div>
+                      <EntryOpened sel={sel} entry={e} onEpisode={onEpisode} />
                     </td>
                   </tr>
                 )}
@@ -912,6 +891,61 @@ function Entries({
         </tbody>
       </table>
       {more && <p className="st-quiet st-pad">Showing the newest 100.</p>}
+    </div>
+  );
+}
+
+/** An opened row of People: the entry's goal, answer, advice and episodes. */
+function EntryOpened({
+  sel,
+  entry,
+  onEpisode,
+}: {
+  sel: Selection;
+  entry: Entry;
+  onEpisode: (id: string) => void;
+}) {
+  const whole = useWhole(sel, entry);
+  if (whole.error) return <Failed error={whole.error} onRetry={whole.reload} />;
+  const e = whole.e;
+  if (!e) return <p className="st-detail-in st-quiet">Reading it…</p>;
+  return (
+    <div className="st-detail-in">
+      {e.goal && (
+        <p>
+          <b>Goal</b> {e.goal}
+        </p>
+      )}
+      {e.answer && (
+        <p className="st-answer">
+          {e.answer}
+          {e.answer_cut ? "…" : ""}
+        </p>
+      )}
+      {e.session?.served?.length ? (
+        <p>
+          <b>Advice served</b> {e.session.served.join(", ")}
+        </p>
+      ) : null}
+      {e.kind === "session" && (
+        <>
+          <p>
+            <b>Advice lookups</b>{" "}
+            <span className="st-quiet">each time its agent asked, and what it came to</span>
+          </p>
+          <LookupList lookups={e.session?.lookups ?? []} />
+        </>
+      )}
+      {e.episodes.length > 0 && (
+        <p className="st-chips">
+          <b>Episodes</b>
+          {e.episodes.map((id) => (
+            <button key={id} className="st-chip mono" onClick={() => onEpisode(id)}>
+              {id.slice(0, 12)}
+            </button>
+          ))}
+        </p>
+      )}
     </div>
   );
 }
@@ -1315,6 +1349,8 @@ export function NotAnswered({
     op: "activity",
     sinceDays: days,
     limit: READ_AT_MOST,
+    // Each entry as its row shows it: an opened row reads the rest.
+    light: true,
   });
   const [open, setOpen] = useOption("open");
   // The window's totals: `people` counts every entry in it, however few the read lists.
@@ -1460,38 +1496,12 @@ export function NotAnswered({
                       {isOpen && (
                         <tr className="st-detail">
                           <td colSpan={4}>
-                            <div className="st-detail-in">
-                              {e.answer ? (
-                                <p className="st-answer">
-                                  {e.answer}
-                                  {e.answer_cut ? "…" : ""}
-                                </p>
-                              ) : (
-                                <p className="st-quiet">No answer was logged.</p>
-                              )}
-                              {e.reward_reason && <p className="st-quiet">{e.reward_reason}</p>}
-                              {e.transcript && (
-                                <p>
-                                  <button className="st-link" onClick={() => onTrace(e.id)}>
-                                    Trace the conversation
-                                  </button>
-                                </p>
-                              )}
-                              {e.episodes.length > 0 && (
-                                <p className="st-chips">
-                                  <b>Episodes</b>
-                                  {e.episodes.map((id) => (
-                                    <button
-                                      key={id}
-                                      className="st-chip mono"
-                                      onClick={() => onEpisode(id)}
-                                    >
-                                      {id.slice(0, 12)}
-                                    </button>
-                                  ))}
-                                </p>
-                              )}
-                            </div>
+                            <GapOpened
+                              sel={sel}
+                              entry={e}
+                              onEpisode={onEpisode}
+                              onTrace={onTrace}
+                            />
                           </td>
                         </tr>
                       )}
@@ -1504,6 +1514,54 @@ export function NotAnswered({
         </div>
       )}
     </Sheet>
+  );
+}
+
+/** An opened row of Not answered: the entry's answer, why it went wrong, its trace and episodes. */
+function GapOpened({
+  sel,
+  entry,
+  onEpisode,
+  onTrace,
+}: {
+  sel: Selection;
+  entry: Entry;
+  onEpisode: (id: string) => void;
+  onTrace: (id: string) => void;
+}) {
+  const whole = useWhole(sel, entry);
+  if (whole.error) return <Failed error={whole.error} onRetry={whole.reload} />;
+  const e = whole.e;
+  if (!e) return <p className="st-detail-in st-quiet">Reading it…</p>;
+  return (
+    <div className="st-detail-in">
+      {e.answer ? (
+        <p className="st-answer">
+          {e.answer}
+          {e.answer_cut ? "…" : ""}
+        </p>
+      ) : (
+        <p className="st-quiet">No answer was logged.</p>
+      )}
+      {e.reward_reason && <p className="st-quiet">{e.reward_reason}</p>}
+      {e.transcript && (
+        <p>
+          <button className="st-link" onClick={() => onTrace(e.id)}>
+            Trace the conversation
+          </button>
+        </p>
+      )}
+      {e.episodes.length > 0 && (
+        <p className="st-chips">
+          <b>Episodes</b>
+          {e.episodes.map((id) => (
+            <button key={id} className="st-chip mono" onClick={() => onEpisode(id)}>
+              {id.slice(0, 12)}
+            </button>
+          ))}
+        </p>
+      )}
+    </div>
   );
 }
 

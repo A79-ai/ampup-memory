@@ -11099,8 +11099,18 @@ async fn directory_change(
         };
         // The activity page: kept per reader and what they asked for, by memory state and the answer log
         // (`activity_kept`).
+        if req["op"] == "activity" && req["id"].is_string() {
+            // One entry whole, as a page opens it (the page listed it light).
+            let log = crate::qa_log::list(&store, &scope, None).await?;
+            let one = crate::activity::one(&log, req["id"].as_str().unwrap_or_default());
+            return Ok(json!({"org": org, "scope": scope.to_string(),
+                             "entries": one.into_iter().collect::<Vec<_>>()}));
+        }
         if req["op"] == "activity" {
             let mut v = activity_kept(&store, &scope, who, &req).await?;
+            if req["light"] == true {
+                crate::activity::light(&mut v);
+            }
             v["org"] = json!(org);
             v["scope"] = json!(scope.to_string());
             return Ok(v);
