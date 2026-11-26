@@ -4908,6 +4908,16 @@ impl Store {
         }
     }
 
+    /// Whether this store holds rows of `ns.name` (a read or a warm-up loaded them, and the cache budget kept them),
+    /// however old: reading them then waits at most for the files appended since, never for the whole table.
+    pub fn holds(&self, ns: &str, name: &str) -> bool {
+        self.cache
+            .entries
+            .lock()
+            .unwrap()
+            .contains_key(&format!("{ns}.{name}"))
+    }
+
     /// How many own writes to `ns.name` this store has noted ([`Store::invalidate`]): read before an append and
     /// handed to [`Store::wrote`] after it.
     pub fn generation(&self, ns: &str, name: &str) -> u64 {

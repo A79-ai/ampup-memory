@@ -496,20 +496,111 @@ async fn conflicted(
 const CHUNK: usize = 500;
 
 /// The facts recorded in conflict that `who` may read and that are open, of an attribute that holds one value.
+///
+/// From the facts table's rows where this server holds them (Home's warm-up loads them and keeps them fresh): only
+/// the rows of the facts recorded in conflict are decoded, each read as [`Session::read`] reads it. Otherwise from
+/// the search index, a chunk of ids a lookup, which on object storage loads the index's id lookup first (seconds on
+/// a server that just started), and never the whole table here.
 async fn open_conflicted(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
-    // Only the facts recorded in conflict, not every fact of the scope: a chunk of ids a read, the reads at once.
+    let ns = session.scope().namespace();
+    let mut facts = match store.holds(&ns, crate::FACTS) {
+        true => from_rows(store, session, who).await?,
+        false => from_index(store, session, who).await?,
+    };
+    if conflicts_oracle() {
+        let from_index = from_index(store, session, who).await?;
+        let key = |f: &Fact| format!("{f:?}");
+        let (mut a, mut b): (Vec<String>, Vec<String>) = (
+            facts.iter().map(key).collect(),
+            from_index.iter().map(key).collect(),
+        );
+        a.sort_unstable();
+        b.sort_unstable();
+        if a != b {
+            eprintln!(
+                "conflicts oracle: {ns}: {} facts in conflict from the rows, {} from the index; the index's served",
+                a.len(),
+                b.len()
+            );
+            facts = from_index;
+        }
+    }
+    let schema = session.schema();
+    facts.retain(|f| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f));
+    Ok(facts)
+}
+
+/// Whether [`open_conflicted`] checks what it read from the facts table's rows against the search index, and serves
+/// the index's when they differ (`AMPUP_MEMORY_CONFLICTS_ORACLE`: `1` on, `0` off; on by default in debug builds).
+fn conflicts_oracle() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        match std::env::var("AMPUP_MEMORY_CONFLICTS_ORACLE").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => cfg!(debug_assertions),
+        }
+    });
+    *ON
+}
+
+/// The facts recorded in conflict, open now, that `who` may read, through the search index.
+async fn from_index(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
     let ids: Vec<String> = session.vis().conflicted().map(String::from).collect();
     let reads = ids
         .chunks(CHUNK)
         .map(|chunk| session.read_in(store, who, search::Col::FactId, chunk, Some(i64::MAX)));
-    let schema = session.schema();
-    let mut facts: Vec<Fact> = futures::future::try_join_all(reads)
+    Ok(futures::future::try_join_all(reads)
         .await?
         .into_iter()
         .flatten()
-        .collect();
-    facts.retain(|f| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f));
-    Ok(facts)
+        .collect())
+}
+
+/// The facts recorded in conflict, open now, that `who` may read, from the facts table's rows this server holds.
+async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
+    use arrow_array::{Array, cast::AsArray};
+    let ids: HashSet<String> = session.vis().conflicted().map(String::from).collect();
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let rows = store
+        .rows(&session.scope().namespace(), crate::FACTS)
+        .await?
+        .rows;
+    // Every row's id is looked at, off the request threads: a large org holds hundreds of thousands.
+    let found: Vec<(String, Fact)> = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut out = vec![];
+        for b in rows.iter() {
+            let Some(fid) = b
+                .column_by_name("fact_id")
+                .and_then(|c| c.as_string_opt::<i32>())
+            else {
+                // Stored some other way: every row is decoded, and only those in conflict kept.
+                out.extend(
+                    crate::decode_facts(b, "source_episodes")
+                        .into_iter()
+                        .filter(|(_, f)| ids.contains(&f.fact_id)),
+                );
+                continue;
+            };
+            let mask: arrow_array::BooleanArray = (0..b.num_rows())
+                .map(|i| Some(fid.is_valid(i) && ids.contains(fid.value(i))))
+                .collect();
+            if mask.true_count() == 0 {
+                continue;
+            }
+            let b = arrow_select::filter::filter_record_batch(b, &mask)?;
+            out.extend(crate::decode_facts(&b, "source_episodes"));
+        }
+        Ok(out)
+    })
+    .await??;
+    let vis = session.vis();
+    Ok(found
+        .into_iter()
+        .filter(|(commit, f)| f.valid_to.is_none() && vis.allows(commit, f, who, Some(i64::MAX)))
+        .map(|(_, f)| vis.annotate(f, who))
+        .collect())
 }
 
 /// A listed conflict: its cursor key, its sides (the first two a recorded pair) and the pairs recorded among them.
