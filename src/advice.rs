@@ -3609,7 +3609,19 @@ fn cited_because(item: &str) -> (String, Option<String>) {
     let Some(at) = lower.rfind("(because:") else {
         return (item.to_string(), None);
     };
-    let Some(len) = lower[at..].find(')') else {
+    // The annotation ends at its own closing paren: a cause may hold parentheses of its own.
+    let mut depth = 0usize;
+    let Some(len) = lower[at..].char_indices().find_map(|(i, c)| match c {
+        '(' => {
+            depth += 1;
+            None
+        }
+        ')' => {
+            depth -= 1;
+            (depth == 0).then_some(i)
+        }
+        _ => None,
+    }) else {
         return (item.to_string(), None);
     };
     let cause = item[at + "(because:".len()..at + len].trim().to_string();
