@@ -472,9 +472,10 @@ struct Read {
 }
 
 /// Each reader's [`Read`], by memory state and the scope's sessions ([`crate::kept_answers`]): a page's summary,
-/// kept for a return visit within the hour, as the Advice page's.
+/// answered at once on a return visit however long after while the next is worked out, never past a loss
+/// ([`crate::kept_answers::Kept::however_old`]), as the Advice page's.
 static KEPT: std::sync::LazyLock<crate::kept_answers::Kept<Read>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).however_old());
 
 /// [`read`], kept by memory state for main as it is now: it reads every note the reader may read of the advice maps,
 /// and every session logged (the team's tallies). Kept by the reader (who, and every group they read as: an operator

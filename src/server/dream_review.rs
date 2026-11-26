@@ -200,7 +200,7 @@ struct Listed {
 /// of the scope. Only what the memory holds: whether a pass runs here now, and the counts that depend on the time,
 /// are worked out on each list.
 static LISTED: LazyLock<crate::kept_answers::Kept<Listed>> =
-    LazyLock::new(|| crate::kept_answers::Kept::new(200));
+    LazyLock::new(|| crate::kept_answers::Kept::new(200).however_old());
 
 async fn listed(store: &Store, scope: &Scope, reader: &Principal) -> Result<Listed> {
     let started = std::time::Instant::now();
