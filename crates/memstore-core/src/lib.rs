@@ -735,13 +735,17 @@ struct LedgerRow {
 pub struct Ledger {
     rows: Vec<LedgerRow>,
     /// Its commit graph by number ([`Ledger::graph`]), worked out on first use.
-    graph: std::sync::OnceLock<LedgerGraph>,
+    graph: std::sync::OnceLock<Arc<LedgerGraph>>,
+    /// The graph of the ledger this one was appended to, and how many of this one's rows it numbers
+    /// ([`Store::ledger_held`]): its graph is that one with the rows appended since, not all of them numbered again.
+    base: Mutex<Option<(Arc<LedgerGraph>, usize)>>,
 }
 
 /// A ledger's commit graph with each commit numbered ([`Ledger::graph`]): a walk of a branch's history over it copies
 /// and hashes no commit id, and each branch's heads are worked out once, not on every ask. A list of proposals walks
 /// main's history once per proposal (what it reaches, what it reached when proposed): on a busy memory that is
 /// hundreds of thousands of commits each, every time the list is worked out.
+#[derive(Clone)]
 pub(crate) struct LedgerGraph {
     /// Each commit the ledger names (a row's, or only a row's parent), numbered.
     num: HashMap<Arc<str>, u32>,
@@ -751,6 +755,8 @@ pub(crate) struct LedgerGraph {
     parents: Vec<Vec<u32>>,
     /// Each branch's heads, as [`Ledger::heads`] has them.
     heads: HashMap<String, Vec<String>>,
+    /// What each branch's rows name as parents: a row on it whose commit none of them names is a head.
+    named: HashMap<String, HashSet<u32>>,
 }
 
 /// What a walk of a [`LedgerGraph`] reached ([`Ledger::reach`]): [`Ledger::reachable`] as numbers, with the commits it
@@ -767,27 +773,53 @@ impl LedgerGraph {
             names: Vec::with_capacity(rows.len()),
             parents: Vec::with_capacity(rows.len()),
             heads: HashMap::new(),
+            named: HashMap::new(),
         };
-        // What each branch's rows name as parents: a row on it whose commit none of them names is a head.
-        let mut named: HashMap<&str, HashSet<u32>> = HashMap::new();
+        g.extend(rows);
+        g
+    }
+
+    /// Adds `rows`, appended after the rows it numbers: numbered as a graph of all of them is, commits in the order
+    /// their rows first name them.
+    fn extend(&mut self, rows: &[LedgerRow]) {
         let mut row_num = Vec::with_capacity(rows.len());
         for r in rows {
-            let n = g.intern(&r.commit_id);
-            let ps: Vec<u32> = r.parents.iter().map(|p| g.intern(p)).collect();
-            named
-                .entry(r.branch.as_str())
-                .or_default()
-                .extend(ps.iter().copied());
-            g.parents[n as usize] = ps;
+            let n = self.intern(&r.commit_id);
+            let ps: Vec<u32> = r.parents.iter().map(|p| self.intern(p)).collect();
+            match self.named.get_mut(r.branch.as_str()) {
+                Some(named) => named.extend(ps.iter().copied()),
+                None => {
+                    self.named
+                        .insert(r.branch.clone(), ps.iter().copied().collect());
+                }
+            }
+            self.parents[n as usize] = ps;
             row_num.push(n);
         }
-        for (r, n) in rows.iter().zip(row_num) {
-            let heads = g.heads.entry(r.branch.clone()).or_default();
-            if !named[r.branch.as_str()].contains(&n) {
-                heads.push(r.commit_id.clone());
+        // A branch's heads: those it had that the new rows don't name, then the new rows none names.
+        let LedgerGraph {
+            num, heads, named, ..
+        } = self;
+        for b in rows
+            .iter()
+            .map(|r| r.branch.as_str())
+            .collect::<HashSet<_>>()
+        {
+            if let Some(h) = heads.get_mut(b) {
+                h.retain(|id| !named[b].contains(&num[id.as_str()]));
             }
         }
-        g
+        for (r, n) in rows.iter().zip(row_num) {
+            if !heads.contains_key(r.branch.as_str()) {
+                heads.insert(r.branch.clone(), vec![]);
+            }
+            if !named[r.branch.as_str()].contains(&n) {
+                heads
+                    .get_mut(r.branch.as_str())
+                    .expect("inserted")
+                    .push(r.commit_id.clone());
+            }
+        }
     }
 
     fn intern(&mut self, id: &str) -> u32 {
@@ -983,7 +1015,22 @@ impl Ledger {
     /// The commit graph by number, worked out on first use and kept with the ledger: once it is, each branch's heads
     /// are read from it.
     pub(crate) fn graph(&self) -> &LedgerGraph {
-        self.graph.get_or_init(|| LedgerGraph::of(&self.rows))
+        self.graph.get_or_init(|| {
+            let Some((base, from)) = self.base.lock().unwrap().take() else {
+                return Arc::new(LedgerGraph::of(&self.rows));
+            };
+            // The ledger it was appended to is let go of by now, as a rule: its graph is taken, not copied.
+            let mut g = Arc::try_unwrap(base).unwrap_or_else(|g| (*g).clone());
+            g.extend(&self.rows[from..]);
+            if governance::governance_oracle() {
+                let full = LedgerGraph::of(&self.rows);
+                assert!(
+                    g.names == full.names && g.parents == full.parents && g.heads == full.heads,
+                    "governance oracle: the commit graph carried across appends differs from one worked out anew"
+                );
+            }
+            Arc::new(g)
+        })
     }
 
     /// [`Ledger::reachable`] as a walk of [`Ledger::graph`].
@@ -7255,6 +7302,7 @@ impl Store {
                 }
                 // Later rows in this atomic batch are checked against its earlier rows too.
                 ledger.graph.take();
+                ledger.base.get_mut().unwrap().take();
                 ledger.rows.push(LedgerRow {
                     commit_id: id.to_string(),
                     branch: branch.to_string(),
@@ -12524,7 +12572,14 @@ impl Store {
                 });
                 let mut all = l.rows.clone();
                 all.extend(added);
-                (Ledger::of(all), visible)
+                let ledger = Ledger::of(all);
+                // Its commit graph, once asked for, is the one before with the new rows: numbering every commit again
+                // each time main moves is most of a list of proposals worked out after it did.
+                *ledger.base.lock().unwrap() = match l.graph.get() {
+                    Some(g) => Some((g.clone(), l.rows.len())),
+                    None => l.base.lock().unwrap().clone(),
+                };
+                (ledger, visible)
             }
             _ => (self.ledger_of(&snap.rows, &ns), None),
         };
@@ -12661,6 +12716,7 @@ impl Ledger {
         Ledger {
             rows,
             graph: Default::default(),
+            base: Default::default(),
         }
     }
 }
