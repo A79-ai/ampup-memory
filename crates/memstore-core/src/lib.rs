@@ -4626,6 +4626,8 @@ struct PendingCommit {
     _workspace: Option<workspace::WsReservation>,
     /// The committing store's fence ([`Store::fenced`]), checked again just before the batch is written.
     fence: Option<Fence>,
+    /// When it joined the queue: a slow batch's line says how long its commits waited for their turn.
+    queued_at: Instant,
 }
 
 #[derive(Default)]
@@ -4633,6 +4635,66 @@ struct Group {
     queue: Vec<PendingCommit>,
     leading: bool,
 }
+
+/// Where a group commit's time went ([`Store::commit_batch`]): the adds-only check, the tables' appends (all, then
+/// the slowest scope's for episodes, facts, extractions and closures), and the ledger's compare-and-set.
+#[derive(Default)]
+struct CommitTimes {
+    adds_only: Duration,
+    appends: Duration,
+    tables: [Duration; 4],
+    ledger: Duration,
+}
+
+impl CommitTimes {
+    /// A line for a batch that took [`SLOW_COMMIT`] or more, or whose commits waited that long for their turn:
+    /// what it held, how long its longest-queued commit waited, and where the time went.
+    fn say(&self, batch: &[PendingCommit], waited: Duration, took: Duration, ok: bool) {
+        if took < SLOW_COMMIT && waited < SLOW_COMMIT {
+            return;
+        }
+        let n = |f: fn(&PendingCommit) -> usize| batch.iter().map(f).sum::<usize>();
+        let ms = |d: Duration| d.as_millis();
+        let scopes: BTreeSet<String> = batch.iter().map(|p| p.scope.namespace()).collect();
+        eprintln!(
+            "group commit {} in {} ms: {} commits ({} episodes, {} facts, {} extractions, {} closures) to {} \
+             scopes, the longest queued {} ms before it; adds-only check {} ms, appends {} ms (episodes {}, \
+             facts {}, extractions {}, closures {}), ledger {} ms",
+            if ok { "landed" } else { "failed" },
+            ms(took),
+            batch.len(),
+            n(|p| p.episodes.len()),
+            n(|p| p.facts.len()),
+            n(|p| p.extractions.len()),
+            n(|p| p.closures.len()),
+            scopes.len(),
+            ms(waited),
+            ms(self.adds_only),
+            ms(self.appends),
+            ms(self.tables[0]),
+            ms(self.tables[1]),
+            ms(self.tables[2]),
+            ms(self.tables[3]),
+            ms(self.ledger),
+        );
+    }
+}
+
+/// `f`, its time kept in `slowest[i]` when longer than what is there.
+async fn timed<F: std::future::Future<Output = Result<()>>>(
+    slowest: &std::sync::Mutex<[Duration; 4]>,
+    i: usize,
+    f: F,
+) -> Result<()> {
+    let at = Instant::now();
+    let r = f.await;
+    let mut s = slowest.lock().unwrap();
+    s[i] = s[i].max(at.elapsed());
+    r
+}
+
+/// A group commit this slow, or a commit queued this long for one, is logged ([`CommitTimes::say`]).
+const SLOW_COMMIT: Duration = Duration::from_secs(2);
 
 /// The group-commit leader's hold on the queue. The leader runs in a task of its own, so a caller that
 /// goes away (an HTTP client that disconnects) cancels neither its commit nor the ones queued with it.
@@ -6579,6 +6641,7 @@ impl Store {
                 capped,
                 _workspace,
                 fence: self.fence.clone(),
+                queued_at: Instant::now(),
             });
             !std::mem::replace(&mut g.leading, true)
         };
@@ -7031,7 +7094,7 @@ impl Store {
     /// Commit whatever is queued, batch after batch, until the queue is empty.
     async fn lead_commits(&self) {
         // Listed while it leads, so a stall or a memory jump it causes names it ([`running`]).
-        let _running = running::running("group commit");
+        let running = running::running("group commit");
         let mut guard = LeaderGuard {
             group: self.group.clone(),
             armed: true,
@@ -7062,10 +7125,19 @@ impl Store {
                 .iter()
                 .map(|_| uuid::Uuid::new_v4().to_string())
                 .collect();
+            running.step(format!("group commit of {}", batch.len()));
+            let waited = batch
+                .iter()
+                .map(|p| p.queued_at.elapsed())
+                .max()
+                .unwrap_or_default();
+            let mut took = CommitTimes::default();
+            let started = Instant::now();
             let result = self
-                .commit_batch(&batch, &ids)
+                .commit_batch(&batch, &ids, &mut took)
                 .await
                 .map_err(|e| format!("{e:#}"));
+            took.say(&batch, waited, started.elapsed(), result.is_ok());
             // An owner's refusal is one commit's, not its batch's: the others (another org's write, say) are
             // committed again one at a time, and only what the owner holds is refused. Each under a new id: the
             // refused attempt's rows are in the tables under the old ones, which no ledger row names.
@@ -7076,9 +7148,13 @@ impl Store {
                     for (p, id) in batch.iter().zip(ids.iter_mut()) {
                         *id = uuid::Uuid::new_v4().to_string();
                         each.push(
-                            self.commit_batch(std::slice::from_ref(p), std::slice::from_ref(id))
-                                .await
-                                .map_err(|e| format!("{e:#}")),
+                            self.commit_batch(
+                                std::slice::from_ref(p),
+                                std::slice::from_ref(id),
+                                &mut CommitTimes::default(),
+                            )
+                            .await
+                            .map_err(|e| format!("{e:#}")),
                         );
                     }
                     each
@@ -7111,7 +7187,12 @@ impl Store {
 
     /// One batch of commits: rows grouped per scope into one append per table, then one ledger
     /// append whose rows are chained per (scope, branch).
-    async fn commit_batch(&self, batch: &[PendingCommit], ids: &[String]) -> Result<()> {
+    async fn commit_batch(
+        &self,
+        batch: &[PendingCommit],
+        ids: &[String],
+        took: &mut CommitTimes,
+    ) -> Result<()> {
         type Rows<'a> = (
             Vec<(&'a str, &'a Episode)>,
             Vec<(&'a str, &'a Fact)>,
@@ -7136,21 +7217,27 @@ impl Store {
                     .or_default()
                     .push((p, id.as_str()));
             }
+            let at = Instant::now();
             for (ns, commits) in &of_ns {
                 if let Some(tag) = self.adds_only_tag(ns, commits).await {
                     tags.insert(ns.clone(), tag);
                 }
             }
+            took.adds_only = at.elapsed();
         }
+        // Each table's append, timed: the slowest of the scopes' for each table.
+        let slowest = std::sync::Mutex::new([Duration::ZERO; 4]);
+        let at = Instant::now();
         futures::future::try_join_all(by_ns.iter().map(|(ns, (eps, fs, xs, cs))| {
             let tag = tags.get(ns).cloned();
+            let slowest = &slowest;
             async move {
                 let writes = async {
                     tokio::try_join!(
-                        self.write_episodes(ns, eps),
-                        self.write_facts(ns, fs),
-                        self.write_extractions(ns, xs),
-                        self.write_closure_rows(ns, cs)
+                        timed(slowest, 0, self.write_episodes(ns, eps)),
+                        timed(slowest, 1, self.write_facts(ns, fs)),
+                        timed(slowest, 2, self.write_extractions(ns, xs)),
+                        timed(slowest, 3, self.write_closure_rows(ns, cs))
                     )
                 };
                 match tag {
@@ -7160,6 +7247,8 @@ impl Store {
             }
         }))
         .await?;
+        took.appends = at.elapsed();
+        took.tables = *slowest.lock().unwrap();
         let entries: Vec<(&str, String, &str, &str, &Scope)> = batch
             .iter()
             .zip(ids)
@@ -7173,7 +7262,10 @@ impl Store {
                 )
             })
             .collect();
-        self.append_ledger_rows(&entries).await
+        let at = Instant::now();
+        let r = self.append_ledger_rows(&entries).await;
+        took.ledger = at.elapsed();
+        r
     }
 
     /// [`ADDS_ONLY_PROP`]'s value for this batch's `commits` (with their ids, in the batch's order) to namespace
