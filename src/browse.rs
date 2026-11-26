@@ -38,6 +38,7 @@
 //! learned, lesson by lesson, with each one's trail (`crate::lessons`, also `POST /lessons`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -596,6 +597,89 @@ static WHOLE_LISTINGS: std::sync::LazyLock<Option<tokio::sync::Semaphore>> =
         (n > 0).then(|| tokio::sync::Semaphore::new(n))
     });
 
+/// One read of every fact and of every episode a reader may see at one memory state, shared by the whole listings
+/// worked out side by side ([`Pass::join`]): Studio asks for the entities, notes, sessions and sources and the root's
+/// counts at once, and each read every episode (or every fact) again, a second or more of CPU each on a large org.
+/// Kept only while a listing that joined it is worked out: none of it outlives them.
+#[derive(Default)]
+struct Pass {
+    facts: tokio::sync::OnceCell<Arc<Vec<Fact>>>,
+    episodes: tokio::sync::OnceCell<Arc<Vec<Ep>>>,
+}
+
+/// The passes being worked out, by memory state (its visibility's address), scope and reader: each with the state
+/// it is of, so an address reused by a later state never answers for it.
+type Passes =
+    HashMap<(usize, String, String), (std::sync::Weak<crate::Vis>, std::sync::Weak<Pass>)>;
+
+static PASSES: std::sync::LazyLock<std::sync::Mutex<Passes>> =
+    std::sync::LazyLock::new(Default::default);
+
+impl Pass {
+    /// The pass of `who` at `session`'s state, joined while a listing beside it holds it, else a new one.
+    fn join(session: &Session, who: &Principal) -> Arc<Pass> {
+        let vis = session.vis_arc();
+        let key = (
+            Arc::as_ptr(vis) as usize,
+            session.scope().namespace(),
+            crate::kept_answers::reader_key(who),
+        );
+        let mut passes = PASSES.lock().unwrap();
+        passes.retain(|_, (_, pass)| pass.strong_count() > 0);
+        if let Some((of, pass)) = passes.get(&key)
+            && of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, vis))
+            && let Some(pass) = pass.upgrade()
+        {
+            return pass;
+        }
+        let pass = Arc::new(Pass::default());
+        passes.insert(key, (Arc::downgrade(vis), Arc::downgrade(&pass)));
+        pass
+    }
+
+    /// [`facts`], read once for the pass.
+    async fn facts(
+        &self,
+        store: &Store,
+        session: &Session,
+        who: &Principal,
+    ) -> Result<Arc<Vec<Fact>>> {
+        let mut read = false;
+        let got = self
+            .facts
+            .get_or_try_init(|| {
+                read = true;
+                async { facts(store, session, who).await.map(Arc::new) }
+            })
+            .await?;
+        if !read {
+            crate::phases::mark("facts from the pass");
+        }
+        Ok(got.clone())
+    }
+
+    /// [`episodes`], read once for the pass.
+    async fn episodes(
+        &self,
+        store: &Store,
+        session: &Session,
+        who: &Principal,
+    ) -> Result<Arc<Vec<Ep>>> {
+        let mut read = false;
+        let got = self
+            .episodes
+            .get_or_try_init(|| {
+                read = true;
+                async { episodes(store, session, who).await.map(Arc::new) }
+            })
+            .await?;
+        if !read {
+            crate::phases::mark("episodes from the pass");
+        }
+        Ok(got.clone())
+    }
+}
+
 /// A turn at working out a listing of every fact or episode ([`WHOLE_LISTINGS`]), held while it is worked out: none
 /// with no cap. A wait for one is marked in the phases of the request, or of the background work it is
 /// ([`crate::kept_answers`] logs slow work with its phases).
@@ -622,8 +706,19 @@ async fn ls(
     with: With,
 ) -> Result<Value> {
     let who = reader.who;
-    // The listings that read every fact or every episode take a turn ([`WHOLE_LISTINGS`]); the root (its counts are
-    // worked out in the background, [`count_root`]), one entity, the skills and the advice don't.
+    // The listings that read every fact or every episode share those reads with the others worked out beside them
+    // ([`Pass`]), joined before their turn so one waiting for it keeps the reads of those before it.
+    let whole = match path.first().map(String::as_str) {
+        Some("entities") => path.len() < 3,
+        Some("notes" | "sessions" | "sources") => true,
+        _ => false,
+    };
+    let pass = match whole {
+        true => Pass::join(session, who),
+        false => Default::default(),
+    };
+    // They take a turn too ([`WHOLE_LISTINGS`]); the root (its counts are worked out in the background,
+    // [`count_root`]), one entity, the skills and the advice don't.
     let _turn = match path.first().map(String::as_str) {
         Some("entities") if path.len() < 3 => {
             crate::phases::mark("ls entities");
@@ -666,7 +761,7 @@ async fn ls(
         Some("skills") => skills(store, session, who, path, page).await,
         // The notes: no folders, each one its fact.
         Some("notes") if path.len() == 1 => {
-            let eps = episodes(store, session, who).await?;
+            let eps = pass.episodes(store, session, who).await?;
             let children = notes(store, session, who, &eps)
                 .await?
                 .iter()
@@ -681,7 +776,7 @@ async fn ls(
             Ok(page(children))
         }
         Some("sessions") => {
-            let eps = episodes(store, session, who).await?;
+            let eps = pass.episodes(store, session, who).await?;
             let leaves = filed(&eps, who);
             let children = folder(path, &leaves)?;
             titled(store, session.scope(), page(children)).await
@@ -749,7 +844,7 @@ async fn ls(
         }
         Some("sources") => {
             let at: Vec<&str> = path[1..].iter().map(String::as_str).collect();
-            let eps = episodes(store, session, who).await?;
+            let eps = pass.episodes(store, session, who).await?;
             let under: Vec<&Ep> = eps
                 .iter()
                 .filter(|e| listed_source(&e.source) && e.segments().starts_with(&at))
@@ -817,17 +912,28 @@ async fn ls(
                       "facts": fs.iter().map(|f| fact_json(f)).collect::<Vec<_>>()}))
         }
         Some("entities") => {
-            let mut facts = facts(store, session, who).await?;
             // Named from every fact the caller may read, the narrowing aside: a name from another source is still
             // theirs to read.
-            let shown = if path.len() == 2 {
-                crate::query::schema::display_names(&facts, crate::now_micros())
-            } else {
-                Default::default()
+            let names = |facts: &[Fact]| match path.len() == 2 {
+                true => crate::query::schema::display_names(facts, crate::now_micros()),
+                false => Default::default(),
             };
-            if !narrow.is_empty() {
-                facts = narrow.keep(store, session, who, facts).await?;
-            }
+            // Narrowed, its own read (the narrowing keeps what it reads); else the pass's.
+            let (facts, shown) = match narrow.is_empty() {
+                true => {
+                    let facts = pass.facts(store, session, who).await?;
+                    let shown = names(&facts);
+                    (facts, shown)
+                }
+                false => {
+                    let facts = facts(store, session, who).await?;
+                    let shown = names(&facts);
+                    (
+                        Arc::new(narrow.keep(store, session, who, facts).await?),
+                        shown,
+                    )
+                }
+            };
             let entities = by_entity(&facts);
             match &path[1..] {
                 [] => {
@@ -836,7 +942,10 @@ async fn ls(
                         *types.entry(t).or_default() += 1;
                     }
                     let by_source = match with.sources {
-                        true => Some(by_source(&entities, &episodes(store, session, who).await?)),
+                        true => Some(by_source(
+                            &entities,
+                            &pass.episodes(store, session, who).await?,
+                        )),
                         false => None,
                     };
                     Ok(page(
@@ -1186,10 +1295,15 @@ pub(crate) async fn facts(store: &Store, session: &Session, who: &Principal) -> 
         .rows(&session.scope().namespace(), crate::FACTS)
         .await?;
     crate::phases::mark("facts table read");
-    let read = session.read_rows(&rows.rows, who, None);
-    crate::phases::mark("facts decoded");
-    let mut facts = once_each(read);
-    facts.retain(|f| !crate::is_note_fact(f));
+    // Seconds of CPU on a large org: off the async workers ([`crate::running::cpu`]).
+    let many = rows.rows.iter().map(|b| b.num_rows()).sum::<usize>() >= crate::running::CPU_ROWS;
+    let facts = crate::running::cpu(many, || {
+        let read = session.read_rows(&rows.rows, who, None);
+        crate::phases::mark("facts decoded");
+        let mut facts = once_each(read);
+        facts.retain(|f| !crate::is_note_fact(f));
+        facts
+    });
     crate::phases::mark("facts once each");
     Ok(facts)
 }
@@ -1445,16 +1559,17 @@ async fn engine_path(
 
 /// Counts the root's folders: the episodes (and from them the notes), the facts and the advice read side by side.
 async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result<Counts> {
-    // It reads every fact and every episode, as the listings do ([`WHOLE_LISTINGS`]).
+    // It reads every fact and every episode, as the listings do ([`Pass`], [`WHOLE_LISTINGS`]).
+    let pass = Pass::join(session, who);
     let _turn = whole_listing_turn().await;
     let read_eps = async {
-        let eps = episodes(store, session, who).await?;
+        let eps = pass.episodes(store, session, who).await?;
         let notes = notes(store, session, who, &eps).await?.len();
         crate::phases::mark("ls episodes+notes");
         anyhow::Ok((eps, notes))
     };
     let read_facts = async {
-        let n = by_entity(&facts(store, session, who).await?).len();
+        let n = by_entity(&pass.facts(store, session, who).await?).len();
         crate::phases::mark("ls facts");
         anyhow::Ok(n)
     };
@@ -1655,14 +1770,20 @@ async fn titled(store: &Store, scope: &Scope, mut listed: Value) -> Result<Value
 pub(crate) async fn episodes(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Ep>> {
     let files = store.episode_files(session.scope()).await?;
     crate::phases::mark("episode files read");
-    let eps = episodes_in(&files, session, who);
+    let many = files
+        .values()
+        .flat_map(|bs| bs.iter())
+        .map(|b| b.num_rows())
+        .sum::<usize>()
+        >= crate::running::CPU_ROWS;
+    let eps = crate::running::cpu(many, || episodes_in(&files, session, who));
     crate::phases::mark("episodes listed");
     Ok(eps)
 }
 
 /// [`episodes`] of the episodes table's files as already read ([`Store::episode_files`]).
 pub(crate) fn episodes_in(
-    files: &std::collections::HashMap<String, std::sync::Arc<Vec<arrow_array::RecordBatch>>>,
+    files: &std::collections::HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
     session: &Session,
     who: &Principal,
 ) -> Vec<Ep> {
