@@ -8293,6 +8293,15 @@ impl Store {
         })
     }
 
+    /// Whether this process holds a visibility state of `branch` of `scope`, however old: none before its first
+    /// build here, or after the state was let go. That build counts a loss ([`losses`]).
+    pub fn holds_visibility(&self, scope: &Scope, branch: &str) -> bool {
+        self.vis
+            .lock()
+            .unwrap()
+            .contains_key(&(scope.namespace(), branch.to_string()))
+    }
+
     /// [`Store::pin`] when it would build nothing: the branch's state already built is served only where
     /// [`Store::pin`] would serve that same state (one built from the tables as they are now, or another branch's
     /// state that a build of them gives unchanged, [`Vis::branch_unchanged`]). `None` where it would build: nothing

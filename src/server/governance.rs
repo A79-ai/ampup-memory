@@ -73,7 +73,8 @@ pub(super) async fn handle(
             // list would list them ([`Store::proposals_waiting`]), from governance as this server holds it. Null
             // while one of those needs its branch's state built (built in the background): Home asks again.
             if req["count"] == true {
-                let waiting = store.held(store.proposals_waiting(&scope, &reader)).await?;
+                let waiting = waiting_kept(store, &scope, &reader).await?;
+                let waiting = waiting.as_ref();
                 crate::phases::mark("proposals counted");
                 // The proposals page is most often opened from Home: once counted, its list is worked out meanwhile
                 // and kept for it ([`proposals_kept`]), never on this request.
@@ -168,16 +169,7 @@ async fn proposals_kept(
     scope: &Scope,
     reader: &Principal,
 ) -> Result<std::sync::Arc<Vec<crate::governance::ProposalSummary>>> {
-    let mark = crate::kept_answers::Mark::read(store, scope).await?;
-    let vis = store.lagging_visibility(scope, crate::MAIN).await?;
-    let mut at = crate::kept_answers::At::of(mark, &vis);
-    at.pinned = store
-        .proposal_branch_heads_held(scope)
-        .await?
-        .into_iter()
-        .filter(|(b, _)| b != crate::MAIN)
-        .map(|(b, heads)| format!("{b} {}", heads.join(",")))
-        .collect();
+    let at = proposals_at(store, scope).await?;
     PROPOSALS
         .get(
             &scope.namespace(),
@@ -206,6 +198,50 @@ async fn proposals_kept(
                     }
                     list
                 }
+            },
+        )
+        .await
+}
+
+/// The memory state a list or count of a scope's proposals is kept by ([`proposals_kept`]): main's state and the heads
+/// of every branch a proposal is on.
+async fn proposals_at(store: &Store, scope: &Scope) -> Result<crate::kept_answers::At> {
+    let mark = crate::kept_answers::Mark::read(store, scope).await?;
+    let vis = store.lagging_visibility(scope, crate::MAIN).await?;
+    let mut at = crate::kept_answers::At::of(mark, &vis);
+    at.pinned = store
+        .proposal_branch_heads_held(scope)
+        .await?
+        .into_iter()
+        .filter(|(b, _)| b != crate::MAIN)
+        .map(|(b, heads)| format!("{b} {}", heads.join(",")))
+        .collect();
+    Ok(at)
+}
+
+/// Each reader's count of the proposals waiting for review (Studio's Home), kept by the same memory state as their
+/// list ([`proposals_at`]): counting reads the governance tables and every waiting proposal's evidence (235-270 ms
+/// on staging), on every Home. A count not made yet (a branch's state still to build: null) is not kept.
+static WAITING: std::sync::LazyLock<crate::kept_answers::Kept<Option<crate::governance::Waiting>>> =
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new_if(500, Option::is_some));
+
+/// How many proposals wait for `reader`'s review in `scope`, and how many on them ([`Store::proposals_waiting`]),
+/// kept as their list is.
+async fn waiting_kept(
+    store: &Store,
+    scope: &Scope,
+    reader: &Principal,
+) -> Result<std::sync::Arc<Option<crate::governance::Waiting>>> {
+    let at = proposals_at(store, scope).await?;
+    WAITING
+        .get(
+            &scope.namespace(),
+            &crate::kept_answers::reader_key(reader),
+            at,
+            true,
+            || {
+                let (store, scope, reader) = (store.clone(), scope.clone(), reader.clone());
+                async move { store.held(store.proposals_waiting(&scope, &reader)).await }
             },
         )
         .await
