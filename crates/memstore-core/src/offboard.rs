@@ -2001,6 +2001,8 @@ impl Store {
                     .collect())
             })
             .await?;
+        // That they read the scope's Home lately ([`crate::recent_readers`]), and how they signed in to.
+        self.forget_recent_reader(ns, user).await?;
         // So is the feedback they gave.
         let voted = self
             .rewrite_table(ns, FEEDBACK, &mut |b| {

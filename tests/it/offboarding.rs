@@ -12,7 +12,9 @@
 //!   before the forget too (a forget wins over a pin), and from every file in the warehouse and the search index;
 //!   everyone else's memory stays; a tombstone is in acme's audit and carol no longer belongs to acme; the
 //!   feedback she gave (a vote and a served-fact check's flag in her session) and others' feedback on the facts of
-//!   her episodes leave every tally and every file, while others' feedback on the rest stays;
+//!   her episodes leave every tally and every file, while others' feedback on the rest stays; she is no longer
+//!   written down as a recent reader of acme's or a1's Home (Bob, who stays, still is), nor is anyone once acme is
+//!   deleted;
 //! - the operator clears an org's memory (`clear_org`, its name repeated) and keeps the org: its admin and
 //!   another org's are refused and an unconfirmed clear changes nothing; after it nothing of the org's memory is
 //!   read or stored, and its admin still signs in and writes to it;
@@ -526,6 +528,13 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let in_files =
         |tag: &str| -> Vec<PathBuf> { roots.iter().flat_map(|r| files_with(r, tag)).collect() };
     // The ledger's files that hold `s` (a scope's namespace: every ledger row names its scope).
+    // The files that write down who opened a scope's Home lately and name `user`.
+    let readers_with = |user: &str| -> Vec<PathBuf> {
+        files_with(&warehouse, user)
+            .into_iter()
+            .filter(|p| p.ends_with("readers/home.json"))
+            .collect()
+    };
     let ledger_with = |s: &str| -> Vec<PathBuf> {
         files_with(&warehouse, s)
             .into_iter()
@@ -2061,6 +2070,28 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     ] {
         assert!(!in_files(t).is_empty(), "{t} should be in the warehouse");
     }
+    // Carol is written down as a recent Studio reader of acme and of a1, and Bob of acme, as a server writes who
+    // opened Home lately (`memstore::recent_readers`), so a server that starts works their reads out before it is
+    // ready. The forget below takes her out of both.
+    let reader = |user: &str| memstore::recent_readers::RecentReader {
+        user: user.into(),
+        seen: memstore::now_micros(),
+        reads_as: json!({"groups": []}),
+        reads: vec![json!({"op": "ls", "path": ["sources"]})],
+    };
+    store
+        .put_recent_readers(
+            &acme,
+            vec![reader("carol@acme.com"), reader("bob@acme.com")],
+        )
+        .await
+        .unwrap();
+    store
+        .put_recent_readers(&a1, vec![reader("carol@acme.com")])
+        .await
+        .unwrap();
+    assert_eq!(readers_with("carol@acme.com").len(), 2);
+    assert_eq!(readers_with("bob@acme.com").len(), 1);
     // Acme's admin is demoted as she forgets Carol: right after the directory takes Carol out of acme, before
     // anything of hers is deleted. The forget stops there, refused, and says how to finish it: Carol is out of
     // acme, nothing of hers is deleted, and no tombstone is left. Made an admin again, Alice runs it again below,
@@ -2130,6 +2161,16 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    // She is in neither scope's readers any more; Bob still is in acme's.
+    assert_eq!(
+        readers_with("carol@acme.com"),
+        Vec::<PathBuf>::new(),
+        "she is still written down as a recent Home reader"
+    );
+    assert!(
+        !readers_with("bob@acme.com").is_empty(),
+        "the forget took Bob's reads too"
+    );
     // The answers acme's memory showed are purged with her; globex's are kept.
     assert!(memstore::shared_answers::settled(Duration::from_secs(20)).await);
     assert_eq!(
@@ -2858,6 +2899,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             in_files(t)
         );
     }
+    // Nobody is written down as a recent reader of its Home any more.
+    assert_eq!(readers_with("bob@acme.com"), Vec::<PathBuf>::new());
     // Its rows are gone from the audit and key usage tables (read with a fresh store, no cache).
     let fresh = Store::new(catalog.clone());
     assert!(

@@ -164,7 +164,7 @@ static PROPOSALS: std::sync::LazyLock<
 /// the heads of every branch a proposal is on (the only others a list reads), and only main may have moved on for a
 /// kept list to answer while the next is made: a proposal's branch's change (a draft changed, evidence forgotten
 /// there) is listed on the read that follows it.
-async fn proposals_kept(
+pub(super) async fn proposals_kept(
     store: &Store,
     scope: &Scope,
     reader: &Principal,

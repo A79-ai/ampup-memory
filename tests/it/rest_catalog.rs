@@ -15,6 +15,10 @@
 //!   one process (sharing or not), or aged out under a retention policy, is in no Home either process or a new
 //!   one answers, and in no shared answer left in the bucket.
 //!
+//! - Home worked out at start for who read it lately: a server process started after another wrote its readers
+//!   down answers each one's first Home at once, as they stand when it starts, and to them alone; one who left
+//!   reads nothing, one whose standing changed after it started gets theirs as they stand now.
+//!
 //! They need the fixture in `tests/fixtures/rest-catalog` (the Iceberg REST fixture and MinIO):
 //!
 //! ```text
@@ -1669,4 +1673,343 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
             "{s} showed or counted {tag} after it aged out: {h}"
         );
     }
+}
+
+/// A Home worked out at start for who read it lately (`memstore::recent_readers`) is answered only to its own reader.
+/// Bob (a member, who alone reads one episode), Alice (the org's admin) and Dan open Home through server A, which
+/// writes them down. Before server B starts, Alice is made a plain member and Dan leaves the org. B works out Bob's
+/// and Alice's Home before it is ready, as the directory says they stand now, and not Dan's: Bob's first Home is
+/// answered at once and holds his episode; Alice's is answered at once without his episode or an admin's part; Dan
+/// is refused. Erin, who never opened Home, gets hers worked out for her. Bob made an admin after B started is never
+/// answered what B worked out while he wasn't one. Bob's and Alice's other Studio reads (their sources listing) are
+/// made again at start as each of them, and each first listing on B holds only what its reader reads; the skills'
+/// summaries read at start list Bob's skill to him alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
+    let Some(rest) =
+        Rest::from_env("a_home_worked_out_at_start_is_answered_only_to_its_own_reader")
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let issuer = start_idp().await;
+    let catalog = rest.catalog().await;
+    let store = Store::new(catalog.clone());
+    // Readers are written down every second, and a server reads what this test commits at most 2 s late.
+    let env = [
+        ("AMPUP_MEMORY_HOME_READERS_SECS", "1"),
+        ("AMPUP_MEMORY_HARD_STALENESS_MS", "2000"),
+    ];
+    let sa = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env).await;
+    let a = sa.url.as_str();
+    let org = fresh("primed");
+    admin(
+        a,
+        json!({"op": "create_org", "org": org, "admin": "alice@acme.com"}),
+    )
+    .await;
+    admin(
+        a,
+        json!({"op": "invite", "org": org, "members": [{"user": "bob@acme.com"}, {"user": "dan@acme.com"}, {"user": "erin@acme.com"}]}),
+    )
+    .await;
+    let [alice, bob, dan, erin] = [
+        "alice@acme.com",
+        "bob@acme.com",
+        "dan@acme.com",
+        "erin@acme.com",
+    ]
+    .map(|u| id_token(&issuer, u));
+    let scope = Scope::org(&org).unwrap();
+    store.ensure_scope(&scope).await.unwrap();
+    let sel = format!("?org={org}");
+    let run = run_id();
+    let (shared, secret) = (format!("xq{run}primedall"), format!("xq{run}primedbob"));
+    let all = format!("group:{org}.all");
+    // And a skill for everyone and one for Bob alone, whose summaries B reads at start for the Skills list.
+    let skill = |name: &str, acl: &str| {
+        let mut e = Episode::new(
+            &format!("github:acme/app#skill/.claude/skills/{name}/SKILL.md"),
+            format!("---\nname: {name}\ndescription: The {name} steps.\n---\n\n# {name}\n")
+                .as_bytes(),
+            &[acl],
+        );
+        e.document = Some(format!(
+            "repo-skills/acme/app/.claude/skills/{name}/SKILL.md"
+        ));
+        e
+    };
+    let episodes = [
+        Episode::new(&format!("{shared}:note"), b"a note for everyone", &[&all]),
+        Episode::new(
+            &format!("{secret}:note"),
+            b"a note for bob alone",
+            &["user:bob@acme.com"],
+        ),
+        skill(&format!("{shared}skill"), &all),
+        skill(&format!("{secret}skill"), "user:bob@acme.com"),
+    ];
+    store.commit(&scope, "test", &episodes, &[]).await.unwrap();
+    let first_home = |s: String, bearer: String| {
+        let sel = sel.clone();
+        async move {
+            let (status, text) =
+                post(&format!("{s}/browse{sel}"), &bearer, &json!({"op": "home"})).await;
+            (
+                status,
+                serde_json::from_str::<Value>(&text).unwrap_or(Value::Null),
+            )
+        }
+    };
+    // A reads both episodes before anyone opens Home (a Home kept for a reader is answered past later additions).
+    for (bearer, tag) in [(&bob, &secret), (&alice, &shared)] {
+        let url = format!("{a}/browse{sel}");
+        let ls = json!({"op": "ls", "path": ["sources"]});
+        let (_, ok) = wait_until(
+            Duration::from_secs(30),
+            || post(&url, bearer, &ls),
+            |(_, t)| t.contains(tag.as_str()),
+        )
+        .await;
+        assert!(ok, "A never read {tag}");
+    }
+    // Each reads Home through A until it shows what they read: Bob his own episode, Alice and Dan the shared one.
+    for (who, bearer, tag) in [
+        ("bob", &bob, &secret),
+        ("alice", &alice, &shared),
+        ("dan", &dan, &shared),
+    ] {
+        let (h, ok) = wait_until(
+            Duration::from_secs(60),
+            || home(a, &sel, bearer),
+            |h| h.contains(tag.as_str()),
+        )
+        .await;
+        assert!(ok, "{who}'s Home on A never showed {tag}: {h}");
+    }
+    let (_, h) = first_home(a.to_string(), alice.clone()).await;
+    assert!(
+        !h.to_string().contains(&secret),
+        "alice's Home on A holds bob's episode: {h}"
+    );
+    assert!(
+        !h["dream"].is_null(),
+        "alice's Home on A has no admin's part: {h}"
+    );
+    // Bob opens the Skills list on A: his own, with his skill.
+    let (status, l) = post(
+        &format!("{a}/skills/review{sel}"),
+        &bob,
+        &json!({"op": "list"}),
+    )
+    .await;
+    assert!(
+        status == 200 && l.contains(&format!("{secret}skill")),
+        "bob's Skills list on A: {l}"
+    );
+    // And the folder of his source: a read that names memory, never written down.
+    let (status, l) = post(
+        &format!("{a}/browse{sel}"),
+        &bob,
+        &json!({"op": "ls", "path": ["sources", secret]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{l}");
+    // A writes them down beside the org's facts table.
+    let facts = catalog
+        .load_table(&iceberg::TableIdent::new(
+            iceberg::NamespaceIdent::new(scope.namespace()),
+            "facts".into(),
+        ))
+        .await
+        .unwrap();
+    let prefix = [rest.key_of(facts.metadata().location())];
+    for user in ["alice@acme.com", "bob@acme.com", "dan@acme.com"] {
+        let (_, ok) = wait_until(
+            Duration::from_secs(30),
+            || rest.objects_with(&prefix, user),
+            |o| o.iter().any(|k| k.ends_with("readers/home.json")),
+        )
+        .await;
+        assert!(ok, "{user} never written down as a recent Home reader");
+    }
+    // The file as A left it, all three in it.
+    let as_a_left = store.recent_readers(&scope).await.unwrap();
+    assert_eq!(as_a_left.len(), 3, "{as_a_left:?}");
+    // What they read is written in fixed shapes alone: nothing in the file names Bob's source.
+    let named: Vec<String> = rest
+        .objects_with(&prefix, &secret)
+        .await
+        .into_iter()
+        .filter(|k| k.ends_with("readers/home.json"))
+        .collect();
+    assert!(
+        named.is_empty(),
+        "the readers file names a source: {named:?}"
+    );
+    drop(sa);
+    // Before B starts: Alice is a plain member now, and Dan left.
+    // Changed through a server that works no Home out at start: B alone reads the readers as A wrote them.
+    let sb_admin = serve_env(
+        &rest,
+        &rest.uri,
+        dir.path(),
+        &issuer,
+        &[("AMPUP_MEMORY_PRIME_AT_ONCE", "0")],
+    )
+    .await;
+    admin(
+        &sb_admin.url,
+        json!({"op": "add_member", "org": org, "user": "alice@acme.com", "role": "member"}),
+    )
+    .await;
+    admin(
+        &sb_admin.url,
+        json!({"op": "remove_member", "org": org, "user": "dan@acme.com"}),
+    )
+    .await;
+    drop(sb_admin);
+    // As A left it, whatever another test's server (each warms every org in the catalog) took out since.
+    store
+        .put_recent_readers(&scope, as_a_left.clone())
+        .await
+        .unwrap();
+
+    let sb = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env).await;
+    let b = sb.url.clone();
+    let t = Instant::now();
+    while reqwest::get(format!("{b}/ready"))
+        .await
+        .map_or(true, |r| r.status() != 200)
+    {
+        assert!(t.elapsed() < Duration::from_secs(120), "B never ready");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // B worked Bob's and Alice's Home out before it was ready, and not Dan's (a positive control: without it, the
+    // checks below could pass with nothing worked out at start). Dan, still written down, is left out and taken out
+    // of the file: by B, or first by another test's server warming every org in the catalog.
+    let log = std::fs::read_to_string(&sb.log).unwrap_or_default();
+    let line = log
+        .lines()
+        .find(|l| l.contains(&format!("recent readers of org:{org} ")))
+        .unwrap_or_default();
+    assert!(
+        line.contains("primed the Home of 2 of 2 ")
+            && (line.contains("1 of 3 written down no longer read it so")
+                || line.contains("0 of 2 written down no longer read it so")),
+        "B didn't work out Alice's and Bob's Home alone at start: {log}"
+    );
+    // B made Bob's and Alice's `ls sources` and Bob's Skills list from A again, each as its own reader: each first
+    // listing on B is its reader's alone.
+    assert!(
+        line.contains("3 of their 3 other Studio reads"),
+        "B didn't list Alice's and Bob's sources at start: {line}"
+    );
+    for (who, bearer, sees_secret) in [
+        ("bob", &bob, true),
+        ("alice", &alice, false),
+        ("erin", &erin, false),
+    ] {
+        let (status, l) = post(
+            &format!("{b}/browse{sel}"),
+            bearer,
+            &json!({"op": "ls", "path": ["sources"]}),
+        )
+        .await;
+        assert_eq!(status, 200, "{l}");
+        assert!(
+            l.contains(shared.as_str()) || who == "erin",
+            "{who}'s sources on B don't list the shared note: {l}"
+        );
+        assert_eq!(
+            l.contains(secret.as_str()),
+            sees_secret,
+            "{who}'s first sources listing on B: {l}"
+        );
+    }
+    // B read both skills' summaries at start, as one reading all: each is listed only to who reads its skill.
+    assert!(
+        log.contains(&format!("read the summaries of 2 skills of org:{org} ")),
+        "B didn't read the skills' summaries at start: {log}"
+    );
+    for (who, bearer, sees_secret) in [
+        ("alice", &alice, false),
+        ("erin", &erin, false),
+        ("bob", &bob, true),
+    ] {
+        let (status, l) = post(
+            &format!("{b}/skills/review{sel}"),
+            bearer,
+            &json!({"op": "list"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{l}");
+        assert!(
+            l.contains(&format!("{shared}skill"))
+                && l.contains(&format!("{secret}skill")) == sees_secret,
+            "{who}'s Skills list on B: {l}"
+        );
+    }
+    // Bob's first Home on B is the one worked out for him, with his own episode.
+    let (status, h) = first_home(b.clone(), bob.clone()).await;
+    assert_eq!(status, 200, "{h}");
+    assert!(
+        h["kept"].is_object() && h.to_string().contains(&secret),
+        "bob's first Home on B wasn't his own, worked out at start: {h}"
+    );
+    assert!(
+        h["dream"].is_null(),
+        "bob, a member, read an admin's part: {h}"
+    );
+    // Alice's is hers as she stands now: at once, without Bob's episode and without an admin's part.
+    let (status, h) = first_home(b.clone(), alice.clone()).await;
+    assert_eq!(status, 200, "{h}");
+    assert!(
+        h["kept"].is_object(),
+        "alice's first Home on B wasn't worked out at start: {h}"
+    );
+    assert!(
+        !h.to_string().contains(&secret),
+        "alice's Home on B holds bob's episode: {h}"
+    );
+    assert!(
+        h["dream"].is_null(),
+        "alice, no longer an admin, read an admin's part on B: {h}"
+    );
+    // Erin, a member who never opened Home, had nothing worked out: hers is worked out for her, with what she reads.
+    let (status, h) = first_home(b.clone(), erin.clone()).await;
+    assert_eq!(status, 200, "{h}");
+    assert!(
+        h["kept"].is_null(),
+        "erin's first Home was one worked out for someone: {h}"
+    );
+    let (h, ok) = wait_until(
+        Duration::from_secs(60),
+        || home(&b, &sel, &erin),
+        |h| h.contains(shared.as_str()),
+    )
+    .await;
+    assert!(ok && !h.contains(&secret), "erin's Home on B: {h}");
+    // Dan, who left, reads nothing.
+    let (status, h) = first_home(b.clone(), dan.clone()).await;
+    assert!(
+        status != 200 && !h.to_string().contains(&shared),
+        "dan read Home after he left: {status} {h}"
+    );
+    // Bob made an admin now: his Home is his as an admin, never the one worked out while he was a member.
+    admin(
+        &b,
+        json!({"op": "add_member", "org": org, "user": "bob@acme.com", "role": "admin"}),
+    )
+    .await;
+    let (h, ok) = wait_until(
+        Duration::from_secs(30),
+        || first_home(b.clone(), bob.clone()),
+        |(_, h)| !h["dream"].is_null(),
+    )
+    .await;
+    assert!(
+        ok,
+        "bob, an admin now, was answered his Home as a member: {h:?}"
+    );
 }
