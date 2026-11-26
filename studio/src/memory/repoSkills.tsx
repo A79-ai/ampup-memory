@@ -416,14 +416,20 @@ function SkillPage({
                       className="btn btn-primary"
                       disabled={opening || (Boolean(p.approved) && !p.pr)}
                       onClick={approve}
-                      title="Approve this revision: a pull request changing this SKILL.md is opened on GitHub"
+                      title={
+                        p.pr?.state === "closed"
+                          ? "Its pull request was closed without merging: the reviewers rejected it. Open it again anyway?"
+                          : "Approve this revision: a pull request changing this SKILL.md is opened on GitHub"
+                      }
                     >
                       <Icon name="branch" size={13} />{" "}
                       {opening
                         ? "Approving…"
                         : p.pr?.state === "open"
                           ? "Update pull request"
-                          : "Open pull request"}
+                          : p.pr?.state === "closed"
+                            ? "Open again anyway"
+                            : "Open pull request"}
                     </button>
                   )}
                 <button
