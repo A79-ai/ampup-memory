@@ -10883,8 +10883,13 @@ async fn directory_change(
             *state.shown_at.lock().unwrap() = Some(Instant::now());
         }
         // An admin key and an operator see every org; a person sees the orgs they belong to. A read, decided by the
-        // directory requests are signed in by (`Directory::behind`): this server's own changes show at once.
-        let dir = Directory::behind(&store).await?;
+        // directory requests are signed in by (`Directory::behind`): this server's own changes show at once. With
+        // `fresh`, the directory as the catalog holds it now: a read that follows a change made through another
+        // server (the org's own cell) sees it, where the held one may trail it by a few seconds.
+        let dir = match req["fresh"] == true {
+            true => Directory::fresh(&store).await?,
+            false => Directory::behind(&store).await?,
+        };
         crate::phases::mark("directory read");
         let dir = match keys {
             true => {
