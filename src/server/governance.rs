@@ -227,7 +227,7 @@ static WAITING: std::sync::LazyLock<crate::kept_answers::Kept<Option<crate::gove
 
 /// How many proposals wait for `reader`'s review in `scope`, and how many on them ([`Store::proposals_waiting`]),
 /// kept as their list is.
-async fn waiting_kept(
+pub(super) async fn waiting_kept(
     store: &Store,
     scope: &Scope,
     reader: &Principal,

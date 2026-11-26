@@ -656,6 +656,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::VIS_ORACLE_DIVERGENCE.clone()));
     metrics.register(Box::new(crate::metrics::VIS_BUILDS.clone()));
     metrics.register(Box::new(crate::metrics::PROPOSAL_READS.clone()));
+    metrics.register(Box::new(crate::metrics::KEPT_ANSWERS_SERVED.clone()));
     metrics.register(Box::new(crate::metrics::PROPOSAL_READ_DIVERGENCE.clone()));
     metrics.register(Box::new(crate::metrics::MAIN_VISIBLE_SECONDS.clone()));
     metrics.register(Box::new(
@@ -4926,6 +4927,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             ),
         }
         warm_advice(&store, &st.scope).await;
+        warm_extractions(&store, &st.scope).await;
         warm_home(&st, &store, &st.scope, false).await;
         home_readers::prime_readers(&st, &store, &st.scope, prime_until).await;
     }
@@ -4990,6 +4992,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
                     );
                     warm_advice(store, &scope).await;
                     warm_qa_log(store, &scope).await;
+                    warm_extractions(store, &scope).await;
                     warm_home(state, store, &scope, true).await;
                     home_readers::prime_readers(shared_state, store, &scope, prime_until).await;
                     // An org's episodes, as `show` counts them for a plan's page.
@@ -5302,6 +5305,28 @@ async fn warm_qa_log(store: &Store, scope: &Scope) {
         }
         Ok(()) => {}
         Err(e) => eprintln!("warming {scope}'s QA log failed (its first read loads it): {e:#}"),
+    }
+}
+
+/// Loads `scope`'s extractions table (which episodes each extractor read), which a dated search's arrivals (which
+/// episodes in its window no extraction read yet, [`crate::arrivals`]) and the extractor's first round would otherwise
+/// load from the catalog while they wait (4 s on a fresh server).
+async fn warm_extractions(store: &Store, scope: &Scope) {
+    let t = Instant::now();
+    match store
+        .side_rows(&scope.namespace(), crate::EXTRACTIONS)
+        .await
+    {
+        Ok(_) if t.elapsed() > Duration::from_millis(500) => {
+            eprintln!(
+                "warmed {scope}'s extractions in {} ms",
+                t.elapsed().as_millis()
+            )
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("warming {scope}'s extractions failed (their first read loads them): {e:#}")
+        }
     }
 }
 

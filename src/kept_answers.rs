@@ -401,6 +401,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                 Some(e) => {
                     let age = e.made.elapsed();
                     if e.at.current(&at, age) {
+                        crate::metrics::KEPT_ANSWERS_SERVED.inc();
                         return Ok(e.answer.clone());
                     }
                     let lost = match e.at == at {
@@ -435,6 +436,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                                     }
                                 });
                             }
+                            crate::metrics::KEPT_ANSWERS_SERVED.inc();
                             return Ok(e.answer.clone());
                         }
                     }

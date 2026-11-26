@@ -2,26 +2,29 @@
 //! their Home out before it says it is ready ([`prime_readers`], from the warm-up): their first visit after a deploy
 //! is answered from it at once, as a return visit is.
 //!
-//! - **Written down.** Each Home ask on main notes its reader ([`seen`]): who they are, the groups they read as and
-//!   how they signed in, as the ask had them. Only a member's own sign-in (or a local server's one caller): a key's,
-//!   a platform's or a recorder's is never written, nor an operator's or a super admin's (who read every org, and
-//!   whose reads are no org's to record), nor anything that signs someone in. Written by this server
-//!   every [`flush_every`] at most, and a reader already written only once [`WRITTEN_FOR`] has passed: not a write
-//!   per read. A write merges with what other servers wrote, and keeps only readers who still read the scope.
+//! - **Written down.** Each Home ask on main notes its reader ([`seen`]): who they are and how they signed in, as the
+//!   ask had them ([`ReadsAs`]): not their groups, worked out again when they are read. Only a member's own sign-in (or
+//!   a local server's one caller), never a superuser's, and only when the groups the ask held are those a warm-up
+//!   would work out for them: a key's, a platform's or a recorder's is never written, nor an operator's or a super
+//!   admin's (who read every org, and whose reads are no org's to record), nor anything that signs someone in.
+//!   Written by this server every [`flush_every`] at most, and a reader already written only once [`WRITTEN_FOR`] has
+//!   passed: not a write per read. Every write ([`store_readers`]) merges with what other servers wrote, keeps only
+//!   readers who still read the scope (left, disabled or aged-out ones go), and checks the file again after it.
 //! - **Their reads.** Beside each reader, the other Studio reads they made on main that answer from a kept answer
 //!   (the listings, the advice list and page, the lessons, what each source taught), as they asked them ([`read`],
 //!   [`replayable`]), in fixed shapes alone: never a name, a key, a cursor or a path into memory.
 //! - **Primed.** At start, each scope's readers who still read it as they did (the directory still gives them the
-//!   scope, they aren't disabled) have their Home, their list of proposals and those reads worked out, as they ask
+//!   scope, they aren't disabled) have their Home, their count and list of proposals and those reads worked out, as they ask
 //!   them, [`prime_at_once`] readers at a time. A scope with readers has its skills' summaries read beside them.
 //!   Every scope's priming shares one deadline ([`prime_deadline`]): at most [`prime_budget`] after the warm-up
 //!   began, and never past half the warm-up's bound on `/ready`. Those not written down any more (they left, or are
 //!   disabled) are taken out of the file then.
 //! - **Never another's.** A Home worked out here is kept under its reader's key (who they are, every group they read
-//!   as, how they signed in, and their standing as the directory says now), as every Home worked out ahead is: only
-//!   an ask whose own key is the same is answered from it. Their other reads are made as the reader, through the
-//!   request's own code, and kept by it under that reader's key as when they ask. A reader whose sign-in, groups or standing changed since
-//!   they were written down has another key, so their ask works its answer out as if none was primed.
+//!   as now, how they signed in, and their standing as the directory says now), as every Home worked out ahead is:
+//!   only an ask whose own key is the same is answered from it. Their other reads are made as the reader, through
+//!   the request's own code, and kept by it under that reader's key as when they ask. A reader whose sign-in, groups
+//!   or standing changed since they were written down has another key, so their ask works its answer out as if none
+//!   was primed.
 
 use std::sync::{LazyLock, Mutex};
 
@@ -69,19 +72,22 @@ pub(super) fn prime_deadline(began: Instant, ready_within: Duration) -> tokio::t
     tokio::time::Instant::from_std(began + prime_budget().min(ready_within / 2))
 }
 
-/// How a reader read, as written down: what [`reader_of`] makes their principal and sign-in again from. Never a
-/// credential.
+/// How a reader read, as written down: their sign-in alone, never a credential. Not the groups they read as, nor
+/// whether they read as a superuser: [`reader_of`] works their groups out again from the closures and the org as they
+/// are when it reads them ([`principal_of`]), and no superuser is written down at all. Every field of the sign-in is
+/// kept because each is part of the key a Home is kept under (`{via:?}` in its standing), and the directory's check
+/// of what they read turns on its kind, orgs, groups, provider and email: without one, nothing primed would ever
+/// match their ask.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReadsAs {
-    /// The groups they read as (the org's own included, as their ask had it).
-    groups: Vec<String>,
-    superuser: bool,
     sign_in: SignedIn,
 }
 
 /// A person's sign-in ([`SignIn`]) without anything a key, a platform or a recorder signs in with: those aren't
 /// written down.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SignedIn {
     person: bool,
     orgs: Option<std::collections::BTreeSet<String>>,
@@ -264,20 +270,12 @@ fn replayable(req: &Value) -> Option<Value> {
     ok.then(|| req.clone())
 }
 
-/// Takes out of `scope`'s file those who no longer read it as written, as the directory says now: never by a
-/// directory read lately (one that doesn't show a reader yet would take them out), and from the file as it is now
-/// (another server may have written since it was read for priming).
+/// Takes out of `scope`'s file those who no longer read it as written ([`store_readers`], with the directory read now:
+/// never one read lately, which may not show a reader yet), from the file as it is now (another server may have
+/// written since it was read for priming).
 async fn prune(state: &Arc<State>, store: &Store, scope: &Scope) -> Result<()> {
-    let dir = crate::people::directory::Directory::fresh(store).await?;
     let now = store.recent_readers(scope).await?;
-    let kept: Vec<RecentReader> = now
-        .iter()
-        .filter(|r| reader_of(state, Some(&dir), scope, r).is_some())
-        .cloned()
-        .collect();
-    if kept.len() < now.len() {
-        store.put_recent_readers(scope, kept).await?;
-    }
+    store_readers(state, store, scope, now).await?;
     Ok(())
 }
 
@@ -314,18 +312,20 @@ fn note(
     superuser: bool,
     read: Option<Value>,
 ) {
-    // A reader of everything (an operator's or a super admin's own sign-in) isn't written down.
-    if who.reads_all() {
+    // A reader of everything (an operator's or a super admin's own sign-in), or a superuser, isn't written down.
+    if who.reads_all() || superuser {
         return;
     }
     let Some(sign_in) = SignedIn::of(via) else {
         return;
     };
-    let reads_as = ReadsAs {
-        groups: who.groups().to_vec(),
-        superuser,
-        sign_in,
-    };
+    // Nor one whose groups aren't those a warm-up would work out for them (a scope the request named itself, say):
+    // nothing primed for them could match their ask.
+    let derived = principal_of(state, who.user(), via, scope);
+    if crate::kept_answers::reader_key(&derived) != crate::kept_answers::reader_key(who) {
+        return;
+    }
+    let reads_as = ReadsAs { sign_in };
     let Ok(value) = serde_json::to_value(&reads_as) else {
         return;
     };
@@ -394,7 +394,11 @@ async fn flush(state: Arc<State>) {
         };
         for (scope, due) in due {
             match write(&state, &scope, due.iter().map(|(_, r)| r.clone()).collect()).await {
-                Ok(kept) => {
+                // The scope is gone (deleted, cleared, purged): nothing of it is held to be written again.
+                Ok(None) => {
+                    SEEN.lock().unwrap().remove(&scope.namespace());
+                }
+                Ok(Some(kept)) => {
                     let mut all = SEEN.lock().unwrap();
                     if let Some(readers) = all.get_mut(&scope.namespace()) {
                         for (id, r) in &due {
@@ -424,12 +428,12 @@ async fn flush(state: Arc<State>) {
 }
 
 /// `seen` written into `scope`'s readers as other servers left them: each reader once, as last seen, and only those
-/// who still read the scope as they did (the directory read now). What it wrote.
+/// who still read the scope as they did ([`store_readers`]). What the file holds after; none when the scope is gone.
 async fn write(
     state: &Arc<State>,
     scope: &Scope,
     seen: Vec<RecentReader>,
-) -> Result<Vec<RecentReader>> {
+) -> Result<Option<Vec<RecentReader>>> {
     let store = state.store.read().unwrap().clone();
     // As this server writes them (one written by another version is read as this one would have written it), so
     // the same reader is never written twice.
@@ -458,15 +462,63 @@ async fn write(
             None => merged.push(r),
         }
     }
-    let mut readers = merged;
-    let dir = match state.fixed() {
+    store_readers(state, &store, scope, merged).await
+}
+
+/// How many times [`store_readers`] checks a file it wrote again, at most.
+const RECHECKS: usize = 3;
+
+/// The directory as it is now (none on a server that serves one scope without it).
+async fn directory_now(
+    state: &State,
+    store: &Store,
+) -> Result<Option<crate::people::directory::Directory>> {
+    Ok(match state.fixed() {
         true => None,
-        false => Some(crate::people::directory::Directory::fresh(&store).await?),
+        false => Some(crate::people::directory::Directory::fresh(store).await?),
+    })
+}
+
+/// The one way this server writes a scope's readers: `readers`, less those who no longer read the scope so (left,
+/// disabled, or let in no more as they signed in, as the directory read now says) and those aged out
+/// ([`crate::recent_readers::bounded`]); with none left the file goes. Then the file is checked again against the
+/// directory read after the write, and written again without anyone gone meanwhile (a removal, a forget or a disable
+/// that landed between the directory's read and the write), until a check finds no one gone: a forget's own last
+/// sweep ([`crate::offboard`]) covers what a check made before its removal wrote. What the file holds after; none
+/// when the scope is gone (deleted, cleared or purged), and nothing was written.
+async fn store_readers(
+    state: &State,
+    store: &Store,
+    scope: &Scope,
+    readers: Vec<RecentReader>,
+) -> Result<Option<Vec<RecentReader>>> {
+    let still = |dir: Option<&crate::people::directory::Directory>, readers: Vec<RecentReader>| {
+        crate::recent_readers::bounded(
+            readers
+                .into_iter()
+                .filter(|r| reader_of(state, dir, scope, r).is_some())
+                .collect(),
+        )
     };
-    readers.retain(|r| reader_of(state, dir.as_ref(), scope, r).is_some());
-    let readers = crate::recent_readers::bounded(readers);
-    store.put_recent_readers(scope, readers.clone()).await?;
-    Ok(readers)
+    let dir = directory_now(state, store).await?;
+    let mut written = still(dir.as_ref(), readers);
+    if !store.put_recent_readers(scope, written.clone()).await? {
+        return Ok(None);
+    }
+    for _ in 0..RECHECKS {
+        let dir = directory_now(state, store).await?;
+        let now = store.recent_readers(scope).await?;
+        let kept = still(dir.as_ref(), now.clone());
+        if kept == now {
+            written = kept;
+            break;
+        }
+        if !store.put_recent_readers(scope, kept.clone()).await? {
+            return Ok(None);
+        }
+        written = kept;
+    }
+    Ok(Some(written))
 }
 
 /// `r` as this server writes a reader down; none when what was written doesn't read.
@@ -477,20 +529,55 @@ fn canonical(mut r: RecentReader) -> Option<RecentReader> {
     Some(r)
 }
 
-/// A reader written down as they read `scope`: their principal, sign-in and whether they are a superuser, when they
-/// still read it so (the directory `dir`, read lately, gives them it, and they aren't disabled). None otherwise, or
-/// when what was written doesn't read.
+/// Who `user`, signed in by `via`, reads `scope` as: the groups a request of theirs holds, worked out as a request
+/// works them out (the closures as this server holds them, and the org's own group where the directory gave them
+/// the scope), never as written down. A local server's one caller holds the server's groups.
+fn principal_of(state: &State, user: &str, via: &SignIn, scope: &Scope) -> Principal {
+    if via.local_admin.is_some() {
+        return Principal::from_parts(user.to_string(), state.groups.clone());
+    }
+    // As the sign-in does: closures hold only for an email the deployment trusts, never one an org's own
+    // provider vouches for.
+    let org_says_who =
+        via.key.is_none() && via.orgs.is_some() && !(via.auth0 && via.verified_email);
+    let groups = match org_says_who {
+        true => vec![],
+        false => state.closures.apply(user, vec![]),
+    };
+    let mut who = Principal::from_parts(user.to_string(), groups);
+    if !state.fixed()
+        && let Some(org) = scope.org_name()
+    {
+        let all = auth::acl::org_wide(org);
+        if !who.groups().contains(&all) {
+            who.add_groups([all]);
+        }
+    }
+    who
+}
+
+/// A reader written down as they read `scope`: their principal ([`principal_of`], their groups as they are now) and
+/// sign-in, when they still read it so (the directory `dir` gives them it, and neither it nor this server holds them
+/// disabled). None otherwise, or when what was written doesn't read. Never a superuser.
 fn reader_of(
     state: &State,
     dir: Option<&crate::people::directory::Directory>,
     scope: &Scope,
     r: &RecentReader,
-) -> Option<(Principal, SignIn, bool)> {
+) -> Option<(Principal, SignIn)> {
     let reads_as: ReadsAs = serde_json::from_value(r.reads_as.clone()).ok()?;
     let via = reads_as.sign_in.sign_in();
     let mut ids = vec![r.user.clone()];
     ids.extend(via.unverified.clone());
-    if state.closures.any_disabled(&ids) {
+    // The directory's decision where it has one (made through any server), else this server's.
+    let disabled = ids.iter().any(|id| {
+        let id = auth::acl::disabled_id(id);
+        match dir.and_then(|d| d.disabled.get(&id)) {
+            Some(d) => *d,
+            None => state.closures.any_disabled(std::slice::from_ref(&id)),
+        }
+    });
+    if disabled {
         return None;
     }
     let (org, team) = match scope {
@@ -511,8 +598,7 @@ fn reader_of(
     if !reads {
         return None;
     }
-    let who = Principal::from_parts(r.user.clone(), reads_as.groups);
-    Some((who, via, reads_as.superuser))
+    Some((principal_of(state, &r.user, &via, scope), via))
 }
 
 /// Works out the Home and the list of proposals of `scope`'s recent readers ([`crate::recent_readers`]) who still
@@ -531,7 +617,7 @@ pub(super) async fn prime_readers(
         return;
     }
     let t = Instant::now();
-    let written = match store.recent_readers(scope).await {
+    let written = match store.recent_readers_held(scope).await {
         Ok(r) if r.is_empty() => return,
         Ok(r) => r,
         Err(e) => {
@@ -541,6 +627,11 @@ pub(super) async fn prime_readers(
             return;
         }
     };
+    // The closures as the directory holds them now, which the readers' groups are worked out from.
+    if let Err(e) = sync_closures(state).await {
+        eprintln!("warm-up: the closures not read to prime {scope}'s Home readers with: {e:#}");
+        return;
+    }
     let dir = match state.fixed() {
         true => None,
         false => match crate::people::directory::Directory::behind(store).await {
@@ -554,27 +645,24 @@ pub(super) async fn prime_readers(
     // Each reader once, however many times they were written down.
     let mut once = HashSet::new();
     // With the reads they made, as a warm-up makes them again ([`replayable`]).
-    type Primed = (Principal, SignIn, bool, Vec<Value>);
+    type Primed = (Principal, SignIn, Vec<Value>);
     let readers: Vec<Primed> = written
         .iter()
         .filter_map(|r| {
-            let (who, via, su) = reader_of(state, dir.as_ref(), scope, r)?;
+            let (who, via) = reader_of(state, dir.as_ref(), scope, r)?;
             let reads = r
                 .reads
                 .iter()
                 .filter_map(replayable)
                 .take(crate::recent_readers::MAX_READS)
                 .collect();
-            Some((who, via, su, reads))
+            Some((who, via, reads))
         })
-        .filter(|(who, via, su, _)| {
-            once.insert(format!(
-                "{}\n{via:?}\n{su}",
-                crate::kept_answers::reader_key(who)
-            ))
+        .filter(|(who, via, _)| {
+            once.insert(format!("{}\n{via:?}", crate::kept_answers::reader_key(who)))
         })
         .collect();
-    let asked: usize = readers.iter().map(|r| r.3.len()).sum();
+    let asked: usize = readers.iter().map(|r| r.2.len()).sum();
     let (found, still) = (written.len(), readers.len());
     let gone = written
         .iter()
@@ -610,26 +698,27 @@ pub(super) async fn prime_readers(
         async move {
             use futures::StreamExt;
             futures::stream::iter(readers)
-                .for_each_concurrent(at_once, |(who, via, superuser, reads)| {
+                .for_each_concurrent(at_once, |(who, via, reads)| {
                     let (state, scope) = (state.clone(), scope.clone());
                     let (done, settled, reads_done) =
                         (done.clone(), settled.clone(), reads_done.clone());
                     async move {
                         let store = state.store.read().unwrap().clone();
-                        let every_session =
-                            every_session(&store, &scope, &who, &via, superuser).await;
+                        // No one written down reads as a superuser.
+                        let every_session = every_session(&store, &scope, &who, &via, false).await;
                         let reader = crate::browse::Reader {
                             who: &who,
                             every_session,
                         };
                         let primed = async {
-                            let whole =
-                                home::prime(&state, &scope, reader, &via, superuser).await?;
-                            // Their list of proposals (Review's, and the first page opened from Home), as `/admin`
-                            // lists it for them: kept by who they are and every group they read as, as there.
+                            let whole = home::prime(&state, &scope, reader, &via, false).await?;
+                            // Their count of proposals waiting for review (Home's) and their list (Review's, and the
+                            // first page opened from Home), as `/admin` counts and lists them for them: kept by who
+                            // they are and every group they read as, as there.
                             if let Some(org) = scope.org_name() {
-                                governance::proposals_kept(&store, &scope, &as_member(&who, org))
-                                    .await?;
+                                let member = as_member(&who, org);
+                                governance::waiting_kept(&store, &scope, &member).await?;
+                                governance::proposals_kept(&store, &scope, &member).await?;
                             }
                             // Their other Studio reads, as they asked them, on main as a request reads it.
                             if !reads.is_empty() {
