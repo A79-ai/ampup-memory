@@ -2110,6 +2110,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let (status, body) = admin_as(s, &alice, activity.clone()).await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("xqcarolasked"), "{body}");
+    // And as Traces lists it (`light`), kept however old while nothing was lost.
+    let listed = json!({"op": "activity", "org": "acme", "light": true, "limit": 40});
+    let (status, body) = admin_as(s, &alice, listed.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("xqcarolasked"), "{body}");
     let usage = json!({"op": "advice_usage", "days": 30});
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &usage).await;
     assert_eq!(status, 200, "{text}");
@@ -2142,6 +2147,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert!(
         !text.contains("xqcarolasked") && !text.to_lowercase().contains("carol@acme.com"),
         "her activity read right after the forget: {text}"
+    );
+    let (status, text) = admin_as(s, &alice, listed.clone()).await;
+    assert_eq!(status, 200, "{text}");
+    assert!(
+        !text.contains("xqcarolasked") && !text.to_lowercase().contains("carol@acme.com"),
+        "her activity listed (light) right after the forget: {text}"
     );
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &usage).await;
     assert_eq!(status, 200, "{text}");

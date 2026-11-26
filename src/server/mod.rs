@@ -12594,15 +12594,23 @@ fn renew_store(state: &State) {
     *state.store.write().unwrap() = fresh;
 }
 
-/// Each admin's activity page (`/admin {op: "activity"}`), by memory state and answer log.
+/// Each admin's activity page (`/admin {op: "activity"}`), by memory state and answer log: Home's week and the
+/// Advice page's serving, whose numbers lag what was added since by an hour at most.
 static ACTIVITY: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
     std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200));
+
+/// [`ACTIVITY`] as Studio's Traces and Not answered list it (`light: true`, a page at a time): answered from its kept
+/// answer however old while memory lost nothing since, the next worked out in the background
+/// ([`crate::kept_answers::Kept::however_old`]), as the sidebar's other reads are.
+static ACTIVITY_LISTED: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200).however_old());
 
 /// `/admin {op: "activity"}` in `scope` for `who`, already let read it: every person's sessions and asks in the
 /// window, kept by memory state and the scope's answer log ([`crate::kept_answers`]), as it reads the whole log. Kept
 /// by the reader (who, and every group they read as) and what they asked for (the person, the window, the page): the
 /// window ends when the answer was worked out ([`crate::kept_answers::At::windowed`]), never more than
-/// [`crate::kept_answers::SUMMARY_STALE`] before now.
+/// [`crate::kept_answers::SUMMARY_STALE`] before now; for a list's read (`light`), however long before, while memory
+/// lost nothing since ([`ACTIVITY_LISTED`]).
 async fn activity_kept(
     store: &Store,
     scope: &Scope,
@@ -12640,7 +12648,11 @@ async fn activity_kept(
         how.key(),
     );
     let (store2, scope2) = (store.clone(), scope.clone());
-    let v = ACTIVITY
+    let kept: &'static crate::kept_answers::Kept<Value> = match how.light {
+        true => &ACTIVITY_LISTED,
+        false => &ACTIVITY,
+    };
+    let v = kept
         .get(&scope.namespace(), &key, at, true, || async move {
             let (since, _) = audit_window(&json!({"since_secs": since_secs}))?;
             // Only the entries the page counts are copied out of the log (a GB in a large org): those of the window,
