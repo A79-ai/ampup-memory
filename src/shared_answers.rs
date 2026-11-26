@@ -197,22 +197,89 @@ static PURGES_DUE: LazyLock<Mutex<HashSet<(String, bool)>>> = LazyLock::new(Defa
 /// How many times a failed purge is tried again before the answers are left to their time to live ([`TTL`]).
 const PURGE_TRIES: u32 = 4;
 
+/// How long after the memory state it was worked out from was read an answer may still be put ([`put_unless_lost`]):
+/// past it, nothing is put, and a put under way is let go.
+pub const PUT_WITHIN: Duration = Duration::from_secs(30);
+
+/// How long after a loss its namespace is purged again ([`purge_on_loss`]): another server may read the state from
+/// before it for as long as its cached tables may lag (`AMPUP_MEMORY_HARD_STALENESS_MS`, as the store reads it), and
+/// put what it worked out from it within [`PUT_WITHIN`] of that read, after the first purge. Twice that: a put let go
+/// at its deadline may still land.
+pub fn purge_again_after() -> Duration {
+    let stale = std::env::var("AMPUP_MEMORY_HARD_STALENESS_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(Duration::from_secs(60), Duration::from_millis);
+    stale + 2 * PUT_WITHIN
+}
+
+/// The purges due again later ([`purge_again_after`]), by namespace and whether its teams too: when each is due,
+/// the latest loss's.
+static PURGES_LATER: LazyLock<Mutex<HashMap<(String, bool), Instant>>> =
+    LazyLock::new(Default::default);
+
 /// Told of every loss this process counts ([`crate::on_loss`]): purges the answers of namespace `ns` (and of every
 /// namespace under it, when `under`; of every namespace, when `ns` is the system's, whose ledger an erasure
 /// rewrote) from this process's store, in the background: on the runtime it is counted on, else the one the store
 /// was set on ([`RUNTIME`]). A loss counted with neither leaves its answers to their time to live, said in the log.
+/// Purged again [`purge_again_after`] later: a server that hasn't seen the loss yet may put an answer from before
+/// it after the first purge, which no check on that server can refuse.
 pub fn purge_on_loss(ns: &str, under: bool) {
-    let Some(store) = HANDLE.get().cloned().flatten() else {
-        return;
-    };
     let Some(rt) = tokio::runtime::Handle::try_current()
         .ok()
         .or_else(|| RUNTIME.get().cloned())
     else {
-        eprintln!(
-            "shared answers: {ns} lost something off any runtime: its answers are not purged, and go within {}h",
-            TTL.as_secs() / 3600
-        );
+        if HANDLE.get().cloned().flatten().is_some() {
+            eprintln!(
+                "shared answers: {ns} lost something off any runtime: its answers are not purged, and go within {}h",
+                TTL.as_secs() / 3600
+            );
+        }
+        return;
+    };
+    purge_now(&rt, ns, under);
+    purge_later(&rt, ns, under);
+}
+
+/// [`purge_on_loss`]'s second purge, [`purge_again_after`] from the latest loss of `ns`: one pending for the
+/// namespace is moved on rather than another started.
+fn purge_later(rt: &tokio::runtime::Handle, ns: &str, under: bool) {
+    if HANDLE.get().cloned().flatten().is_none() {
+        return;
+    }
+    let due = (ns.to_string(), under);
+    let at = Instant::now() + purge_again_after();
+    if PURGES_LATER
+        .lock()
+        .unwrap()
+        .insert(due.clone(), at)
+        .is_some()
+    {
+        return;
+    }
+    let rt2 = rt.clone();
+    rt.spawn(async move {
+        loop {
+            let wait = {
+                let mut later = PURGES_LATER.lock().unwrap();
+                match later.get(&due) {
+                    None => return,
+                    Some(at) if Instant::now() >= *at => {
+                        later.remove(&due);
+                        break;
+                    }
+                    Some(at) => *at,
+                }
+            };
+            tokio::time::sleep_until(wait.into()).await;
+        }
+        purge_now(&rt2, &due.0, due.1);
+    });
+}
+
+/// Purges `ns`'s answers (see [`purge_on_loss`]) now, in the background on `rt`.
+fn purge_now(rt: &tokio::runtime::Handle, ns: &str, under: bool) {
+    let Some(store) = HANDLE.get().cloned().flatten() else {
         return;
     };
     let due = (ns.to_string(), under);
@@ -259,23 +326,51 @@ pub fn purge_on_loss(ns: &str, under: bool) {
     });
 }
 
+/// The loss counts an answer of a scope is put against ([`put_unless_lost`]): its own namespace's, and the system's,
+/// where an org deleted or a person erased is counted (and every namespace's answers purged, [`purge_on_loss`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Losses {
+    scope: u64,
+    system: u64,
+}
+
+impl Losses {
+    /// Scope namespace `ns`'s counts now ([`crate::losses`]).
+    pub fn read(ns: &str) -> Losses {
+        Losses {
+            scope: crate::losses(ns),
+            system: crate::losses(crate::SYSTEM_NS),
+        }
+    }
+}
+
 /// Puts `bytes` under `key` in `store` until `until` ([`expiry_for`]), an answer of scope namespace `ns` worked out
-/// from a state pinned after its loss count read `losses` ([`crate::losses`]): not at all once the count moved (a
-/// loss since, whose purge may be done already), and with the namespace purged again when it moved while the answer
-/// was put. An expiry already past puts nothing.
+/// from a state read at `read_at` and pinned after its loss counts read `losses` ([`Losses::read`]): not at all once
+/// either count moved (a loss since, whose purge may be done already) or past [`PUT_WITHIN`] from `read_at` (the
+/// delayed purge, [`purge_again_after`], counts on it), and with the namespace purged again when a count moved while
+/// the answer was put. An expiry already past puts nothing.
 pub async fn put_unless_lost(
     store: &dyn SharedAnswers,
     ns: &str,
-    losses: u64,
+    losses: Losses,
+    read_at: Instant,
     key: &str,
     bytes: Bytes,
     until: i64,
 ) -> Result<()> {
-    if until <= crate::now_micros() || crate::losses(ns) != losses {
+    let left = PUT_WITHIN.saturating_sub(read_at.elapsed());
+    if until <= crate::now_micros() || Losses::read(ns) != losses || left.is_zero() {
         return Ok(());
     }
-    store.put(key, bytes, until).await?;
-    if crate::losses(ns) != losses {
+    tokio::time::timeout(left, store.put(key, bytes, until))
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "not put within {}s of reading its state",
+                PUT_WITHIN.as_secs()
+            )
+        })??;
+    if Losses::read(ns) != losses {
         store.purge(ns).await?;
     }
     Ok(())

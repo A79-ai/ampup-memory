@@ -946,9 +946,12 @@ struct Shared {
     hour: i64,
     who: Principal,
     standing: String,
-    /// The scope's loss count and the changes made here to its reviewed memory ([`crate::kept_answers::generation`]),
-    /// read before the ids: a part found is answered only while neither moved, as a kept answer is.
-    guard: (u64, u64),
+    /// The scope's and the system's loss counts and the changes made here to the scope's reviewed memory
+    /// ([`crate::kept_answers::generation`]), read before the ids: a part found is answered, and one worked out put,
+    /// only while none moved.
+    guard: (crate::shared_answers::Losses, u64),
+    /// When the ids were about to be read: a part is put only within [`crate::shared_answers::PUT_WITHIN`] of it.
+    read_at: std::time::Instant,
     /// Whether parts are looked for in the store before they are worked out (else they are only put there).
     read: bool,
     /// Each part's class ([`classes_of`]), worked out before the answer: a part is put only under the class worked
@@ -964,10 +967,13 @@ fn every_table() -> Vec<crate::shared_answers::Table> {
         .collect()
 }
 
-/// The scope's loss count and review changes here, as [`Shared::guard`] holds them.
-fn guard_of(scope: &Scope) -> (u64, u64) {
+/// The scope's and the system's loss counts and the scope's review changes here, as [`Shared::guard`] holds them.
+fn guard_of(scope: &Scope) -> (crate::shared_answers::Losses, u64) {
     let ns = scope.namespace();
-    (crate::losses(&ns), crate::kept_answers::generation(&ns))
+    (
+        crate::shared_answers::Losses::read(&ns),
+        crate::kept_answers::generation(&ns),
+    )
 }
 
 impl Shared {
@@ -987,6 +993,7 @@ impl Shared {
         // be refused on a server's first Home.
         let classes = classes_of(store, scope, who, standing).await;
         let guard = guard_of(scope);
+        let read_at = std::time::Instant::now();
         let hour = crate::shared_answers::hour_of(crate::now_micros());
         let ids = crate::shared_answers::Snapshots::read(store, scope, &every_table())
             .await
@@ -1000,6 +1007,7 @@ impl Shared {
             who: who.clone(),
             standing: standing.to_string(),
             guard,
+            read_at,
             read,
             classes,
         })
@@ -1099,6 +1107,7 @@ impl Shared {
                     &*shared.answers,
                     &ns,
                     shared.guard.0,
+                    shared.read_at,
                     &key,
                     bytes.into(),
                     until,
