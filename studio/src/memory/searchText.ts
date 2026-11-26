@@ -23,8 +23,15 @@ export function readSearch(text: string): Found {
   return { head: lines[0] ?? "", results, sources };
 }
 
-/** A citation an answer makes (`[e6 @347]`), read: the marker, and what it points at where a search shows it. */
-export type Cited = { marker: string; entity?: string; episode?: string };
+/**
+ * A citation an answer makes (`[e6 @347]`), read: the marker, and what it points at where a search shows it: the
+ * entity, the team whose memory its result is in (`in team:acme/eng` reads `eng`), and the episode.
+ */
+export type Cited = { marker: string; entity?: string; team?: string; episode?: string };
+
+/** The team a result's first line says it is in (`· in team:acme/eng` → `eng`), if any. */
+export const resultTeam = (line: string): string | undefined =>
+  /· in team:(?:[^/\s]+\/)?([^\s·[]+)/.exec(line)?.[1];
 
 /** The parts of one citation's brackets: `[e6 @347, e2 @876]` is two. */
 export const citeParts = (inside: string): string[] =>
@@ -47,31 +54,78 @@ const markerKey = (part: string) => {
  * episode each names where the answer lists it. A later search's numbering wins where two use the same one.
  */
 export function citeIndex(searches: string[]): (part: string) => Cited {
-  const exact = new Map<string, string>();
-  const byEpisode = new Map<string, string>();
+  type At = { entity: string; team?: string };
+  const exact = new Map<string, At>();
+  const byEpisode = new Map<string, At>();
   const episodes = new Map<string, string>();
   for (const text of searches) {
     for (const [e, src] of readSearch(text).sources) episodes.set(e, src.id);
     // This search's own numbering: an episode another search numbered alike no longer answers to it.
-    const mine = new Map<string, string>();
-    let entity: string | undefined;
+    const mine = new Map<string, At>();
+    let at: At | undefined;
     for (const line of text.split("\n")) {
       const start = /^\d+\. (\S+) · /.exec(line);
-      if (start) entity = start[1]!;
-      else if (line.trim() && !/^\s{2,}\S/.test(line)) entity = undefined;
-      if (!entity) continue;
+      if (start) at = { entity: start[1]!, team: resultTeam(line) };
+      else if (line.trim() && !/^\s{2,}\S/.test(line)) at = undefined;
+      if (!at) continue;
       for (const m of line.matchAll(/\[(e\d+)([^\]]*)\]/g))
         for (const part of citeParts(m[1]! + m[2]!)) {
-          exact.set(markerKey(part), entity);
+          exact.set(markerKey(part), at);
           const e = part.split(/\s/)[0]!;
-          if (!mine.has(e)) mine.set(e, entity);
+          if (!mine.has(e)) mine.set(e, at);
         }
     }
-    for (const [e, ent] of mine) byEpisode.set(e, ent);
+    for (const [e, a] of mine) byEpisode.set(e, a);
   }
   return (part) => {
     const key = markerKey(part);
     const e = key.split(" ")[0]!;
-    return { marker: key, entity: exact.get(key) ?? byEpisode.get(e), episode: episodes.get(e) };
+    const at = exact.get(key) ?? byEpisode.get(e);
+    return {
+      marker: key,
+      entity: at?.entity,
+      ...(at?.team ? { team: at.team } : {}),
+      episode: episodes.get(e),
+    };
   };
+}
+
+/** What a run gave the model, as `/agent/run` sends it (`context.messages`), as far as this reads it. */
+export type ContextMessage = {
+  role: string;
+  content?: string | null;
+  tool_call_id?: string;
+  tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[];
+};
+
+/**
+ * The search_memory answers a run got, whole, for `citeIndex`: from what the model was given where the run sends
+ * it, since a step's trace keeps only the start of a long answer and the model cites markers past it; else from
+ * the steps. Each tool answer goes with its call by id, else by order.
+ */
+export function searchTexts(
+  steps: { tool: string; ran: boolean; error?: unknown; text: string }[],
+  messages?: ContextMessage[],
+): string[] {
+  const fromSteps = steps
+    .filter((s) => s.ran && !s.error && s.tool === "search_memory")
+    .map((s) => s.text);
+  if (!messages?.length) return fromSteps;
+  const named = new Map<string, string>();
+  const pending: string[] = [];
+  const whole: string[] = [];
+  for (const m of messages) {
+    for (const c of m.tool_calls ?? []) {
+      const name = c.function?.name ?? "";
+      if (c.id) named.set(c.id, name);
+      pending.push(name);
+    }
+    if (m.role !== "tool") continue;
+    const byId = m.tool_call_id ? named.get(m.tool_call_id) : undefined;
+    const name = byId ?? pending[0];
+    if (byId !== undefined) pending.splice(pending.indexOf(byId), 1);
+    else pending.shift();
+    if (name === "search_memory" && m.content) whole.push(m.content);
+  }
+  return whole.length ? whole : fromSteps;
 }

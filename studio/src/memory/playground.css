@@ -418,6 +418,28 @@
     margin-left: auto;
     color: var(--muted);
   }
+  /* The namespace a question is asked in, picked in place: reads as the scope's text until hovered. */
+  .pg-scope-pick {
+    appearance: none;
+    max-width: 32ch;
+    margin: -3px 0;
+    padding: 2px 20px 2px 6px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent
+      url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 10 10'%3E%3Cpath d='M2 4l3 3 3-3' fill='none' stroke='%23888' stroke-width='1.4'/%3E%3C/svg%3E")
+      no-repeat right 5px center;
+    color: inherit;
+    font: inherit;
+    font-family: var(--mono);
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+  .pg-scope-pick:hover,
+  .pg-scope-pick:focus-visible {
+    border-color: var(--line);
+    background-color: var(--surface-2);
+  }
 
   /* The model and memory picker, and its menu. */
   .pg-menu-root {

@@ -1060,6 +1060,11 @@ export function MemoryStudio({
               <Agent
                 sel={sel}
                 onFocus={go}
+                teams={can.teams ? teams : []}
+                onScope={(team, then) => {
+                  choose({ team, branch: sel.branch });
+                  if (then) go(then);
+                }}
                 connect={connect}
                 addToMemory={learns ? <AddToMemoryDialog sel={sel} /> : undefined}
               />

@@ -5,7 +5,10 @@ export {
   citeIndex,
   citeParts,
   readSearch,
+  resultTeam,
+  searchTexts,
   type Cited,
+  type ContextMessage,
   type Found,
 } from "./memory/searchText.js";
 export {
