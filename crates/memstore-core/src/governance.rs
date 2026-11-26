@@ -751,7 +751,9 @@ impl Store {
     ) -> Result<State> {
         let rows = self.governance_rows(scope, TABLE).await?;
         let mut state = fold_seen(&rows, ledger, visible)?;
+        crate::phases::mark("governance folded");
         state.clear = self.moved_past(scope, ledger, &state, visible).await?;
+        crate::phases::mark("governance moved past");
         Ok(state)
     }
 
@@ -760,7 +762,9 @@ impl Store {
     /// whole graph for each.
     async fn governance_held(&self, scope: &Scope) -> Result<(Arc<Ledger>, State, MainNow)> {
         let ledger = self.governance_ledger(scope).await?;
+        crate::phases::mark("governance ledger");
         let visible = self.main_visible_held(&scope.namespace(), &ledger).await;
+        crate::phases::mark("governance main reach");
         let state = self.governance_state_seen(scope, &ledger, &visible).await?;
         let now = MainNow::seen(&ledger, &state, visible)?;
         Ok((ledger, state, now))
@@ -1946,6 +1950,7 @@ impl Store {
         crate::phases::mark("proposals main state");
         let (_, (_, episodes, _, _, _, retractions, retention, _), _) =
             self.vis_tables(&ns).await?;
+        crate::phases::mark("proposals main tables");
         // The caller's ledger may be behind the state's: then the one this server holds now, read once per snapshot
         // of the ledger table ([`Store::ledger_held`]), not out of the whole table again.
         let read;
@@ -1984,6 +1989,7 @@ impl Store {
                 branches.insert(&p.branch, (reach, own));
             }
         }
+        crate::phases::mark("proposals branches walked");
         // Every row of each episode cited: its commit, when it was recorded and its ACL.
         let wanted: HashSet<&str> = proposals
             .iter()
@@ -2018,6 +2024,7 @@ impl Store {
                 }
             }
         }
+        crate::phases::mark("proposals evidence rows");
         'proposals: for p in proposals {
             let Some((reach, own)) = branches.get(p.branch.as_str()) else {
                 continue;
@@ -2687,6 +2694,7 @@ impl Store {
                 stale_reason: s.stale_reason,
             });
         }
+        crate::phases::mark("proposals standing");
         out.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
