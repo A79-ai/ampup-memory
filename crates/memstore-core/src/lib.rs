@@ -477,14 +477,39 @@ pub fn note_fact(episode_id: &str, text: &str, said_at: i64, tags: Vec<String>) 
 /// Whether `f` is a note's fact ([`note_fact`]): exactly its shape, the one note it cites naming its id and entity.
 /// Nothing else may write it ([`validate_write`]): no writer's fact is listed as a note, or passes a schema as one.
 pub fn is_note_fact(f: &Fact) -> bool {
-    match f.source_episodes.as_slice() {
+    is_note_row(&f.fact_id, &f.entity, &f.predicate, &f.source_episodes)
+}
+
+/// [`is_note_fact`] of a fact's fields read in place ([`FactRow`]).
+pub fn is_note_row<S: AsRef<str>>(
+    fact_id: &str,
+    entity: &str,
+    predicate: &str,
+    sources: &[S],
+) -> bool {
+    match sources {
         [ep] => {
-            f.predicate == NOTE
-                && f.fact_id == format!("{NOTE}:{ep}")
-                && f.entity == format!("{NOTE}:{}", &ep[..ep.len().min(16)])
+            let ep = ep.as_ref();
+            predicate == NOTE
+                && fact_id == format!("{NOTE}:{ep}")
+                && entity == format!("{NOTE}:{}", &ep[..ep.len().min(16)])
         }
         _ => false,
     }
+}
+
+/// What [`Vis::allows`] and [`Vis::valid_to`] read of a fact, borrowed from where it is held (a facts batch's
+/// columns), for a read that goes through every fact without decoding each into a [`Fact`].
+pub struct FactRow<'a> {
+    pub commit: &'a str,
+    pub fact_id: &'a str,
+    pub valid_from: i64,
+    /// Its stored `valid_to`.
+    pub valid_to: Option<i64>,
+    pub source_episodes: &'a [&'a str],
+    pub value: &'a str,
+    /// Its stored quote.
+    pub quote: Option<&'a str>,
 }
 
 /// Whether `f` claims a note's shape: its predicate on a note's entity.
@@ -2936,14 +2961,25 @@ impl Vis {
     /// or its value holds one (a note's own fact holds the whole note): a copy of a forgotten fact, extracted again
     /// from another record of the same words, stays hidden like the fact. A fact others' words support too stays.
     pub fn quotes_forgotten(&self, f: &Fact) -> bool {
+        self.forgotten_in(&f.fact_id, &f.source_episodes, &f.value, f.quote.as_deref())
+    }
+
+    /// [`Vis::quotes_forgotten`] of a fact's fields.
+    fn forgotten_in<S: AsRef<str>>(
+        &self,
+        fact_id: &str,
+        sources: &[S],
+        value: &str,
+        quote: Option<&str>,
+    ) -> bool {
         if self.forgotten.is_empty() {
             return false;
         }
         // An episode of no sayer (the engine's own record, a dream's) speaks for no one: skipped. One no reader may
         // see already keeps the fact from them ([`Vis::allows`]).
         let mut by = None;
-        for e in &f.source_episodes {
-            let Some(s) = self.episode_sayer(e) else {
+        for e in sources {
+            let Some(s) = self.episode_sayer(e.as_ref()) else {
                 continue;
             };
             if by.is_some_and(|b| b != s) {
@@ -2954,11 +2990,9 @@ impl Vis {
         let Some(theirs) = by.and_then(|b| self.forgotten.get(&b)) else {
             return false;
         };
-        let value = forgettable(&f.value);
-        let quote = f
-            .quote
-            .as_deref()
-            .or_else(|| self.quotes.get(&f.fact_id).map(String::as_str))
+        let value = forgettable(value);
+        let quote = quote
+            .or_else(|| self.quotes.get(fact_id).map(String::as_str))
             .map(forgettable)
             .filter(|q| q.len() >= MIN_FORGOTTEN);
         theirs.iter().any(|q| {
@@ -3062,14 +3096,24 @@ impl Vis {
     /// When the fact stops being true for a reader who sees the episodes `sees` names: as [`Vis::valid_to`], for a
     /// reader who isn't a principal (the operator's export reads every episode it keeps).
     pub fn valid_to_where(&self, f: &Fact, sees: impl Fn(&str) -> bool) -> Option<i64> {
+        self.ends_where(&f.fact_id, f.valid_to, sees)
+    }
+
+    /// [`Vis::valid_to_where`] of a fact's id and stored `valid_to`.
+    fn ends_where(
+        &self,
+        fact_id: &str,
+        valid_to: Option<i64>,
+        sees: impl Fn(&str) -> bool,
+    ) -> Option<i64> {
         let closed = self
             .closures
-            .get(&f.fact_id)
+            .get(fact_id)
             .into_iter()
             .flatten()
             .find(|(_, episode)| sees(episode))
             .map(|(end, _)| *end);
-        match (f.valid_to, closed) {
+        match (valid_to, closed) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -3137,12 +3181,33 @@ impl Vis {
             )
     }
 
-    fn allows_parts(
+    /// [`Vis::allows`] of a fact read in place, as every reading of all facts would read it after `allows` and
+    /// [`Vis::annotate`]: None when `who` may not read it now, else when it stops being true for them
+    /// ([`Vis::valid_to`]).
+    pub fn allows_row(&self, f: &FactRow, who: &Principal) -> Option<Option<i64>> {
+        if self.retracted_facts.contains(f.fact_id)
+            || self.forgotten_in(f.fact_id, f.source_episodes, f.value, f.quote)
+        {
+            return None;
+        }
+        let ends = self.ends_where(f.fact_id, f.valid_to, |e| self.can_see_episode(e, who));
+        self.allows_parts(
+            f.commit,
+            Some(f.valid_from),
+            ends,
+            f.source_episodes,
+            who,
+            None,
+        )
+        .then_some(ends)
+    }
+
+    fn allows_parts<S: AsRef<str>>(
         &self,
         commit: &str,
         valid_from: Option<i64>,
         valid_to: Option<i64>,
-        sources: &[String],
+        sources: &[S],
         who: &Principal,
         valid_at: Option<i64>,
     ) -> bool {
@@ -3156,9 +3221,11 @@ impl Vis {
         }
         let seen = self.seen(who);
         !sources.is_empty()
-            && sources
-                .iter()
-                .all(|id| self.index.ordinal(id).is_some_and(|o| seen.contains(o)))
+            && sources.iter().all(|id| {
+                self.index
+                    .ordinal(id.as_ref())
+                    .is_some_and(|o| seen.contains(o))
+            })
     }
 }
 
@@ -3603,13 +3670,21 @@ impl Session {
         valid_at: Option<i64>,
     ) -> Result<Vec<Fact>> {
         let facts = store.rows(&self.scope.namespace(), FACTS).await?;
-        Ok(facts
-            .rows
-            .iter()
+        Ok(self.read_rows(&facts.rows, who, valid_at))
+    }
+
+    /// [`Session::read`] of the facts table's rows as already read (`rows`: [`Store::rows`] of its facts).
+    pub fn read_rows(
+        &self,
+        rows: &[RecordBatch],
+        who: &Principal,
+        valid_at: Option<i64>,
+    ) -> Vec<Fact> {
+        rows.iter()
             .flat_map(|b| decode_facts(b, "source_episodes"))
             .filter(|(commit, f)| self.vis.allows(commit, f, who, valid_at))
             .map(|(_, f)| self.vis.annotate(f, who))
-            .collect())
+            .collect()
     }
 
     /// The facts matching `filter` that the principal may see, as [`Session::read`] gives them: read

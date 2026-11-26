@@ -1483,9 +1483,19 @@ async fn titled(store: &Store, scope: &Scope, mut listed: Value) -> Result<Value
 
 /// Every committed episode the session sees that the caller may read, once each.
 pub(crate) async fn episodes(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Ep>> {
+    let files = store.episode_files(session.scope()).await?;
+    Ok(episodes_in(&files, session, who))
+}
+
+/// [`episodes`] of the episodes table's files as already read ([`Store::episode_files`]).
+pub(crate) fn episodes_in(
+    files: &std::collections::HashMap<String, std::sync::Arc<Vec<arrow_array::RecordBatch>>>,
+    session: &Session,
+    who: &Principal,
+) -> Vec<Ep> {
     let vis = session.vis();
     let mut out: BTreeMap<String, Ep> = BTreeMap::new();
-    for bs in store.episode_files(session.scope()).await?.values() {
+    for bs in files.values() {
         for b in bs.iter() {
             let (commit, id, source) = (
                 crate::strings(b, "commit_id"),
@@ -1509,7 +1519,7 @@ pub(crate) async fn episodes(store: &Store, session: &Session, who: &Principal) 
             }
         }
     }
-    Ok(out.into_values().collect())
+    out.into_values().collect()
 }
 
 /// Browsing a [`Store`]'s scopes (an inherent impl until the store moved to memstore-core).
