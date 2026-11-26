@@ -4888,7 +4888,8 @@ async fn warm_needed(st: &State) -> Result<()> {
 
 /// Load what the first reads after a start would otherwise load in a caller's request: what a sign-in needs
 /// ([`warm_needed`], tried until it loads; `needed` hears when it has), then the served scope's indexes and
-/// every scope in the directory whose memory was written in the last [`warm_days`] and not named in [`warm_skip`],
+/// every scope in the directory whose memory was written in the last [`warm_days`] (on an org's own cell, its org
+/// and teams also when someone read them in Studio lately) and not named in [`warm_skip`],
 /// [`warm_concurrency`] at a time (an
 /// idle one is loaded by its first read instead). A scope that fails to warm is logged and left to the
 /// reads, as before.
@@ -4997,7 +4998,25 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             return;
         }
     };
-    scopes.retain(|s| written.contains(&s.namespace()));
+    // An org's own cell also warms its org and teams that people read in Studio lately though nothing was written
+    // to them since (a team's page, its counts on the Overview): their first visits after a deploy are why their
+    // readers are primed. Which those are, from each one's file of recent readers, read [`warm_concurrency`] at a
+    // time: a catalog read each, only for the cell's own org and teams.
+    let written = &written;
+    let scopes: Vec<Scope> = futures::stream::iter(scopes)
+        .map(|s| async move {
+            let warm = written.contains(&s.namespace())
+                || (s.org_name().is_some_and(own_org)
+                    && store
+                        .recent_readers_held(&s)
+                        .await
+                        .is_ok_and(|r| !r.is_empty()));
+            warm.then_some(s)
+        })
+        .buffered(warm_concurrency())
+        .filter_map(futures::future::ready)
+        .collect()
+        .await;
     // Kept warm for a while after (`keep_warm`), as if read `warm_grace` before `keep_warm_idle` runs out.
     let kept_until = Instant::now()
         .checked_sub(keep_warm_idle().saturating_sub(warm_grace()))
