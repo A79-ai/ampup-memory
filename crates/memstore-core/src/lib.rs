@@ -5100,17 +5100,43 @@ impl Store {
     /// so a snapshot that copies its files shows), the decoded fact files held for the index (`tail`), and the
     /// counts of visibility states and fact plans. The largest namespaces first.
     pub fn memory_report(&self) -> String {
+        // The batches held, taken out under the locks (each a handle on its buffers), then walked without them: a walk
+        // of every buffer of a large org's tables took 2.5 s on staging, and every table read waits on the cache's
+        // lock.
+        let tables: Vec<(String, Vec<RecordBatch>)> = self
+            .cache
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, e)| {
+                let ns = key.rsplit_once('.').map_or(key.as_str(), |(n, _)| n);
+                let files = e.files.values().flat_map(|b| b.iter());
+                (
+                    ns.to_string(),
+                    files.chain(e.snap.rows.iter()).cloned().collect(),
+                )
+            })
+            .collect();
+        let tails: Vec<(String, Vec<RecordBatch>)> = self
+            .tail
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(ns, files)| {
+                (
+                    ns.clone(),
+                    files.values().flat_map(|b| b.iter()).cloned().collect(),
+                )
+            })
+            .collect();
         let mut seen = HashSet::new();
         let mut by: HashMap<String, (usize, usize)> = HashMap::new();
-        for (key, e) in self.cache.entries.lock().unwrap().iter() {
-            let ns = key.rsplit_once('.').map_or(key.as_str(), |(n, _)| n);
-            let files = e.files.values().flat_map(|b| b.iter());
-            by.entry(ns.to_string()).or_default().0 +=
-                distinct_bytes(files.chain(e.snap.rows.iter()), &mut seen);
+        for (ns, batches) in &tables {
+            by.entry(ns.clone()).or_default().0 += distinct_bytes(batches.iter(), &mut seen);
         }
-        for (ns, files) in self.tail.lock().unwrap().iter() {
-            by.entry(ns.clone()).or_default().1 +=
-                distinct_bytes(files.values().flat_map(|b| b.iter()), &mut seen);
+        for (ns, batches) in &tails {
+            by.entry(ns.clone()).or_default().1 += distinct_bytes(batches.iter(), &mut seen);
         }
         let (tables, tail): (usize, usize) =
             by.values().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));

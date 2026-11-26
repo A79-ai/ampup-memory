@@ -2083,14 +2083,21 @@ pub async fn serve_with(
         tokio::spawn(async move {
             loop {
                 let store = st.store.read().unwrap().clone();
-                eprintln!(
-                    "memory: {} | store: {} | search: {} | {} | {}",
-                    crate::metrics::process_memory(),
-                    store.memory_report(),
-                    search::memory_report(),
-                    crate::qa_log::memory_report(),
-                    crate::sessions::memory_report()
-                );
+                // A walk of every buffer held: seconds on a large org, on a thread of its own, never an async worker's.
+                let line = tokio::task::spawn_blocking(move || {
+                    format!(
+                        "memory: {} | store: {} | search: {} | {} | {}",
+                        crate::metrics::process_memory(),
+                        store.memory_report(),
+                        search::memory_report(),
+                        crate::qa_log::memory_report(),
+                        crate::sessions::memory_report()
+                    )
+                })
+                .await;
+                if let Ok(line) = line {
+                    eprintln!("{line}");
+                }
                 tokio::time::sleep(Duration::from_secs(memory_every)).await;
             }
         });
