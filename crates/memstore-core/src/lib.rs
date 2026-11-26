@@ -734,6 +734,198 @@ struct LedgerRow {
 /// everything reachable from its heads, as in git.
 pub struct Ledger {
     rows: Vec<LedgerRow>,
+    /// Its commit graph by number ([`Ledger::graph`]), worked out on first use.
+    graph: std::sync::OnceLock<LedgerGraph>,
+}
+
+/// A ledger's commit graph with each commit numbered ([`Ledger::graph`]): a walk of a branch's history over it copies
+/// and hashes no commit id, and each branch's heads are worked out once, not on every ask. A list of proposals walks
+/// main's history once per proposal (what it reaches, what it reached when proposed): on a busy memory that is
+/// hundreds of thousands of commits each, every time the list is worked out.
+pub(crate) struct LedgerGraph {
+    /// Each commit the ledger names (a row's, or only a row's parent), numbered.
+    num: HashMap<Arc<str>, u32>,
+    names: Vec<Arc<str>>,
+    /// Each commit's parents, as its last row names them (as [`Ledger::reachable`] reads them): none for a commit
+    /// only named as a parent.
+    parents: Vec<Vec<u32>>,
+    /// Each branch's heads, as [`Ledger::heads`] has them.
+    heads: HashMap<String, Vec<String>>,
+}
+
+/// What a walk of a [`LedgerGraph`] reached ([`Ledger::reach`]): [`Ledger::reachable`] as numbers, with the commits it
+/// set out from that the ledger doesn't name.
+pub(crate) struct Reach {
+    bits: Vec<u64>,
+    unnamed: HashSet<String>,
+}
+
+impl LedgerGraph {
+    fn of(rows: &[LedgerRow]) -> Self {
+        let mut g = LedgerGraph {
+            num: HashMap::with_capacity(rows.len()),
+            names: Vec::with_capacity(rows.len()),
+            parents: Vec::with_capacity(rows.len()),
+            heads: HashMap::new(),
+        };
+        // What each branch's rows name as parents: a row on it whose commit none of them names is a head.
+        let mut named: HashMap<&str, HashSet<u32>> = HashMap::new();
+        let mut row_num = Vec::with_capacity(rows.len());
+        for r in rows {
+            let n = g.intern(&r.commit_id);
+            let ps: Vec<u32> = r.parents.iter().map(|p| g.intern(p)).collect();
+            named
+                .entry(r.branch.as_str())
+                .or_default()
+                .extend(ps.iter().copied());
+            g.parents[n as usize] = ps;
+            row_num.push(n);
+        }
+        for (r, n) in rows.iter().zip(row_num) {
+            let heads = g.heads.entry(r.branch.clone()).or_default();
+            if !named[r.branch.as_str()].contains(&n) {
+                heads.push(r.commit_id.clone());
+            }
+        }
+        g
+    }
+
+    fn intern(&mut self, id: &str) -> u32 {
+        if let Some(n) = self.num.get(id) {
+            return *n;
+        }
+        let n = self.names.len() as u32;
+        let id: Arc<str> = Arc::from(id);
+        self.num.insert(id.clone(), n);
+        self.names.push(id);
+        self.parents.push(vec![]);
+        n
+    }
+
+    /// The commit's number, if the ledger names it.
+    pub(crate) fn number(&self, id: &str) -> Option<u32> {
+        self.num.get(id).copied()
+    }
+
+    /// The numbered commits among `ids`, as a [`Reach`] (the rest kept by id): one lookup each, for a set asked
+    /// about many times over.
+    pub(crate) fn of_ids<'a>(&self, ids: impl IntoIterator<Item = &'a String>) -> Reach {
+        let mut out = Reach::empty(self.names.len());
+        for id in ids {
+            match self.number(id) {
+                Some(n) => {
+                    out.insert(n);
+                }
+                None => {
+                    out.unnamed.insert(id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    fn reach(&self, from: &[String]) -> Reach {
+        let mut out = Reach::empty(self.names.len());
+        let mut stack = vec![];
+        for id in from {
+            match self.number(id) {
+                Some(n) => stack.push(n),
+                None => {
+                    out.unnamed.insert(id.clone());
+                }
+            }
+        }
+        while let Some(n) = stack.pop() {
+            // Merges make diamonds: a commit is walked past once.
+            if !out.insert(n) {
+                continue;
+            }
+            stack.extend(
+                self.parents[n as usize]
+                    .iter()
+                    .copied()
+                    .filter(|p| !out.has(*p)),
+            );
+        }
+        out
+    }
+}
+
+impl Reach {
+    fn empty(names: usize) -> Self {
+        Reach {
+            bits: vec![0; names.div_ceil(64)],
+            unnamed: HashSet::new(),
+        }
+    }
+
+    /// Whether commit number `n` was reached.
+    pub(crate) fn has(&self, n: u32) -> bool {
+        self.bits[(n / 64) as usize] & (1 << (n % 64)) != 0
+    }
+
+    fn insert(&mut self, n: u32) -> bool {
+        let (word, bit) = ((n / 64) as usize, 1u64 << (n % 64));
+        let new = self.bits[word] & bit == 0;
+        self.bits[word] |= bit;
+        new
+    }
+
+    /// Whether `id` was reached, in `graph` (the one walked).
+    pub(crate) fn contains(&self, graph: &LedgerGraph, id: &str) -> bool {
+        match graph.number(id) {
+            Some(n) => self.has(n),
+            None => self.unnamed.contains(id),
+        }
+    }
+
+    /// The commits reached and not in `other` (of the same graph).
+    pub(crate) fn without<'a>(
+        &'a self,
+        graph: &'a LedgerGraph,
+        other: &'a Reach,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        self.bits
+            .iter()
+            .zip(&other.bits)
+            .enumerate()
+            .flat_map(|(w, (a, b))| {
+                let mut left = a & !b;
+                std::iter::from_fn(move || {
+                    (left != 0).then(|| {
+                        let bit = left.trailing_zeros();
+                        left &= left - 1;
+                        w as u32 * 64 + bit
+                    })
+                })
+            })
+            .map(|n| &*graph.names[n as usize])
+            .chain(
+                self.unnamed
+                    .iter()
+                    .filter(|id| !other.unnamed.contains(*id))
+                    .map(String::as_str),
+            )
+    }
+
+    /// Every commit reached.
+    pub(crate) fn ids<'a>(&'a self, graph: &'a LedgerGraph) -> impl Iterator<Item = &'a str> + 'a {
+        self.bits
+            .iter()
+            .enumerate()
+            .flat_map(|(w, a)| {
+                let mut left = *a;
+                std::iter::from_fn(move || {
+                    (left != 0).then(|| {
+                        let bit = left.trailing_zeros();
+                        left &= left - 1;
+                        w as u32 * 64 + bit
+                    })
+                })
+            })
+            .map(|n| &*graph.names[n as usize])
+            .chain(self.unnamed.iter().map(String::as_str))
+    }
 }
 
 impl Ledger {
@@ -742,6 +934,22 @@ impl Ledger {
     // ponytail: forks stay forked until the next commit names every head as a parent; a
     // strictly linear ledger needs a conditional append (M7 check=concurrent-commits).
     pub fn heads(&self, branch: &str) -> Vec<String> {
+        if let Some(g) = self.graph.get() {
+            let heads = g.heads.get(branch).cloned().unwrap_or_default();
+            if governance::governance_oracle() {
+                assert_eq!(
+                    heads,
+                    self.heads_scanned(branch),
+                    "governance oracle: heads of {branch}"
+                );
+            }
+            return heads;
+        }
+        self.heads_scanned(branch)
+    }
+
+    /// [`Ledger::heads`], from a pass over every row.
+    fn heads_scanned(&self, branch: &str) -> Vec<String> {
         let on_branch = || self.rows.iter().filter(|r| r.branch == branch);
         let named: HashSet<&str> = on_branch()
             .flat_map(|r| r.parents.iter().map(String::as_str))
@@ -752,7 +960,7 @@ impl Ledger {
             .collect()
     }
 
-    fn reachable(&self, from: &[String]) -> HashSet<String> {
+    pub(crate) fn reachable(&self, from: &[String]) -> HashSet<String> {
         let parents: HashMap<&str, &[String]> = self
             .rows
             .iter()
@@ -770,6 +978,17 @@ impl Ledger {
             }
         }
         seen
+    }
+
+    /// The commit graph by number, worked out on first use and kept with the ledger: once it is, each branch's heads
+    /// are read from it.
+    pub(crate) fn graph(&self) -> &LedgerGraph {
+        self.graph.get_or_init(|| LedgerGraph::of(&self.rows))
+    }
+
+    /// [`Ledger::reachable`] as a walk of [`Ledger::graph`].
+    pub(crate) fn reach(&self, from: &[String]) -> Reach {
+        self.graph().reach(from)
     }
 
     /// Every branch with a commit.
@@ -7035,6 +7254,7 @@ impl Store {
                     self.authorize_publication(scope, id, &ps, ledger).await?;
                 }
                 // Later rows in this atomic batch are checked against its earlier rows too.
+                ledger.graph.take();
                 ledger.rows.push(LedgerRow {
                     commit_id: id.to_string(),
                     branch: branch.to_string(),
@@ -12304,7 +12524,7 @@ impl Store {
                 });
                 let mut all = l.rows.clone();
                 all.extend(added);
-                (Ledger { rows: all }, visible)
+                (Ledger::of(all), visible)
             }
             _ => (self.ledger_of(&snap.rows, &ns), None),
         };
@@ -12434,7 +12654,14 @@ impl Ledger {
                 }
             }
         }
-        Ledger { rows }
+        Ledger::of(rows)
+    }
+
+    fn of(rows: Vec<LedgerRow>) -> Ledger {
+        Ledger {
+            rows,
+            graph: Default::default(),
+        }
     }
 }
 
