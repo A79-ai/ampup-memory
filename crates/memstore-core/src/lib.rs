@@ -4554,6 +4554,64 @@ impl Store {
         crate::metrics::CACHE_BYTES.set(total as i64);
     }
 
+    /// A fresh store on the same catalog, sharing the directory ([`Store::sharing_directory`]), that holds what this
+    /// one holds of every scope but `scope`: its tables' rows, fact plans, decoded files and visibility states. For
+    /// after `scope`'s memory was deleted (a team purged): nothing held of it is served again, and what this store
+    /// is still loading or building of it (begun before the delete) lands here, in the store it replaces, never in
+    /// the new one. Every other scope's next state is still made from its last. Its index stays where this one's is,
+    /// chunked as this one chunks.
+    pub fn renewed_without(&self, scope: &Scope) -> Store {
+        let ns = scope.namespace();
+        let prefix = format!("{ns}.");
+        let fresh = Store::new(self.catalog())
+            .sharing_directory(self)
+            .with_index_base(self.index_base())
+            .with_chunking(self.chunking().0, self.chunking().1);
+        let other = |k: &String| !k.starts_with(&prefix);
+        fresh.cache.entries.lock().unwrap().extend(
+            self.cache
+                .entries
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| other(k))
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        // Counters that only move forward: carried as they are.
+        *fresh.cache.generations.lock().unwrap() = self.cache.generations.lock().unwrap().clone();
+        fresh.cache.used.lock().unwrap().extend(
+            self.cache
+                .used
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| **n != ns)
+                .map(|(n, at)| (n.clone(), *at)),
+        );
+        fresh.cache.clock.store(
+            self.cache.clock.load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let keep = |n: &String| *n != ns;
+        let mut plans = self.plans.lock().unwrap().clone();
+        plans.retain(|n, _| keep(n));
+        *fresh.plans.lock().unwrap() = plans;
+        *fresh.plan_generation.lock().unwrap() = self.plan_generation.lock().unwrap().clone();
+        let mut tail = self.tail.lock().unwrap().clone();
+        tail.retain(|n, _| keep(n));
+        *fresh.tail.lock().unwrap() = tail;
+        let mut vis = self.vis.lock().unwrap().clone();
+        vis.retain(|(n, _), _| keep(n));
+        *fresh.vis.lock().unwrap() = vis;
+        let mut written = self.written.lock().unwrap().clone();
+        written.retain(|n, _| keep(n));
+        *fresh.written.lock().unwrap() = written;
+        let mut none = self.no_side_table.lock().unwrap().clone();
+        none.retain(|k, _| other(k));
+        *fresh.no_side_table.lock().unwrap() = none;
+        fresh
+    }
+
     /// Forget everything cached for `ns`: its tables' rows, its visibility states (and the views on them), its
     /// fact plans and decoded files. The next read loads it again.
     fn evict(&self, ns: &str) {

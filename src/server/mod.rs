@@ -11940,7 +11940,12 @@ async fn directory_change(
                     .lock()
                     .unwrap()
                     .retain(|s| Some(s) != gone.as_ref());
-                renew_store(&state);
+                // A fresh store, as after any delete, but holding what this one held of every other scope: a store
+                // made cold cost the org a full build of its visibility and a reload of its tables at each purge.
+                match &gone {
+                    Some(gone) => renew_store_without(&state, gone),
+                    None => renew_store(&state),
+                }
                 // The calls that read the team's memory, by its markers: one prefix, not a sweep of the org's
                 // whole log (minutes for a busy org, each marker checked against a store just made cold).
                 if let Some(gone) = &gone {
@@ -12345,6 +12350,15 @@ async fn follow_train_log(store: &Store) {
             crate::extract::train_log::follow_none();
         }
     }
+}
+
+/// [`renew_store`] after only `scope`'s memory was deleted: the fresh store holds what this server held of every
+/// other scope ([`Store::renewed_without`]).
+fn renew_store_without(state: &State, scope: &Scope) {
+    // Copied and swapped under one guard: a store another delete swapped in meanwhile is never replaced by a copy
+    // of what was held before it.
+    let mut store = state.store.write().unwrap();
+    *store = Arc::new(store.renewed_without(scope));
 }
 
 /// Replace the server's store with a fresh one on the same catalog (sharing the directory): after memory
