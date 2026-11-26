@@ -231,8 +231,10 @@ pub async fn run(
             )?;
             crate::names::attach(store, session, who, page, &eps).await
         }
-        // `build: false`: the branches not built are left so, not built in the background for the next listing.
-        "branches" => branches(store, session.scope(), who, req["build"] != false).await,
+        // `build: true`: the branches not built are built in the background for the next listing. Not by default:
+        // each is a build of the whole memory, and a server keeps only a few branches' states, so a listing that
+        // built every branch built most of them for nothing, each time it was asked.
+        "branches" => branches(store, session.scope(), who, req["build"] == true).await,
         // The schema the memory is typed with on the branch read, and every version committed there (oldest
         // first): it holds no memory, only the types and what its `extract` section names.
         // `history: false`: only how many versions there are (`versions`), not each of them (a page counting them
@@ -264,8 +266,8 @@ async fn branches(store: &Store, scope: &Scope, who: &Principal, build: bool) ->
         names.push(crate::MAIN.to_string());
     }
     // Main as a request's reads pin it; another branch only as a state already built ([`Store::pin_if_built`]): a
-    // listing waits for no branch's build. A branch without one has its skills unknown (null) and is built in the
-    // background, one branch at a time, for the next listing.
+    // listing waits for no branch's build. A branch without one has its skills unknown (null), and with `build` is
+    // built in the background, one branch at a time, for the next listing.
     let pinned = futures::future::try_join_all(names.iter().map(|b| async move {
         match b == crate::MAIN {
             true => store.pin_lagging(scope, b).await.map(Some),

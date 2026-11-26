@@ -8037,13 +8037,16 @@ impl Store {
     }
 
     /// Build `branches`' states of `scope` in the background, one after another, each once however many ask: what
-    /// a listing that waits for no build ([`Store::pin_if_built`]) found unbuilt is there for the next one.
+    /// a listing that waits for no build ([`Store::pin_if_built`]) found unbuilt is there for the next one. At most
+    /// as many as the server keeps ([`MAX_SIDE_STATES`]): each is a build of the whole memory, and one more would
+    /// let go of one just built.
     pub fn build_later(&self, scope: &Scope, branches: Vec<String>) {
         let ns = scope.namespace();
         let todo: Vec<String> = {
             let mut all = self.vis_refresh.lock().unwrap();
             branches
                 .into_iter()
+                .take(MAX_SIDE_STATES)
                 .filter(|b| {
                     let r = all.entry((ns.clone(), b.clone())).or_default();
                     !std::mem::replace(&mut r.scheduled, true)
