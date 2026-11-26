@@ -625,9 +625,11 @@ pub fn summary(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
     v
 }
 
-/// The Skills lists, kept by memory state ([`crate::kept_answers`]), a page's summary ([`crate::kept_answers::Kept::summary`]).
+/// The Skills lists, kept by memory state ([`crate::kept_answers`]): a Studio page's read, answered from its kept
+/// answer however old while memory lost nothing since ([`crate::kept_answers::Kept::however_old`]), as the
+/// Explorer's skills listing is.
 static LISTS: std::sync::LazyLock<crate::kept_answers::Kept<Vec<Value>>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200).however_old());
 
 /// The skills `who` reads of `origin` (none: both; `proposed_only`: only those with a proposal), each as [`summary`]
 /// has it, kept by memory state ([`crate::kept_answers`]) for main as it is now: working one out reads every session
