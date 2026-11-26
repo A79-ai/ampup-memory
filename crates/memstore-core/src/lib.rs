@@ -7372,8 +7372,13 @@ impl Store {
         entries: &[(&str, String, &str, &str, &Scope)],
     ) -> Result<()> {
         let started = Instant::now();
+        // Where a slow append went ([`LedgerSteps`]), said once it lands or fails.
+        let mut steps = LedgerSteps::default();
         for attempt in 0u32.. {
+            steps.attempts = attempt + 1;
+            let at = Instant::now();
             let snap = self.ledger_now().await?;
+            steps.snapshot += at.elapsed();
             let mut ledgers: HashMap<&str, Ledger> = HashMap::new();
             // One owner check per scope for all of the batch's commits to main: when none of them touches what an
             // owner holds (the usual case), that one check clears them all, not one check each inside this
@@ -7397,7 +7402,10 @@ impl Store {
                 let ledger = ledgers
                     .entry(ns)
                     .or_insert_with(|| self.ledger_of(&snap.rows, ns));
-                if self.publications_untouched(scope, ids, ledger).await? {
+                let at = Instant::now();
+                let untouched = self.publications_untouched(scope, ids, ledger).await?;
+                steps.owners += at.elapsed();
+                if untouched {
                     cleared.insert(ns);
                 }
             }
@@ -7422,7 +7430,13 @@ impl Store {
                 };
                 let recorded = latest.map_or(self.now(), |t| self.now().max(t + 1));
                 if *branch == MAIN && !cleared.contains(ns.as_str()) {
-                    self.authorize_publication(scope, id, &ps, ledger).await?;
+                    let at = Instant::now();
+                    let checked = self.authorize_publication(scope, id, &ps, ledger).await;
+                    steps.owners += at.elapsed();
+                    if checked.is_err() {
+                        steps.say(started.elapsed(), "refused");
+                    }
+                    checked?;
                 }
                 // Later rows in this atomic batch are checked against its earlier rows too.
                 ledger.graph.take();
@@ -7451,12 +7465,15 @@ impl Store {
                 ("recorded_at", ts(times)),
                 ("parents", s(parents)),
             ];
-            match self
+            let at = Instant::now();
+            let appended = self
                 .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
-                .await
-            {
+                .await;
+            steps.append += at.elapsed();
+            match appended {
                 Ok(()) => {
                     note_ledger_wait(started);
+                    steps.say(started.elapsed(), "landed");
                     return Ok(());
                 }
                 // A lost race, or the ledger renamed aside by a rewrite under this commit.
@@ -7468,7 +7485,10 @@ impl Store {
                             * (attempt.min(8) as u64 + 1);
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    steps.say(started.elapsed(), "failed");
+                    return Err(e);
+                }
             }
         }
         unreachable!()
@@ -14478,6 +14498,36 @@ impl std::error::Error for Rewriting {}
 /// The longest a ledger append of this process took to land (µs: from its first read of the ledger to its commit,
 /// retries included) since [`take_ledger_wait`] last read it: how long a writer waited around a ledger compaction.
 static LEDGER_WAIT_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Where one ledger append's time went ([`Store::append_ledger_rows`]): reading the ledger's snapshot, the owner
+/// checks, the compare-and-set append, over how many attempts (a lost race tries again from the snapshot). The rest
+/// is the ledger's rows read for each scope and their heads found.
+#[derive(Default)]
+struct LedgerSteps {
+    attempts: u32,
+    snapshot: Duration,
+    owners: Duration,
+    append: Duration,
+}
+
+impl LedgerSteps {
+    /// Logs where the append's time went, when it took [`SLOW_COMMIT`] or longer.
+    fn say(&self, took: Duration, how: &str) {
+        if took < SLOW_COMMIT {
+            return;
+        }
+        let rest = took.saturating_sub(self.snapshot + self.owners + self.append);
+        eprintln!(
+            "ledger append {how} in {} ms over {} attempts: snapshot {} ms, ledger rows and heads {} ms, owner checks {} ms, append {} ms",
+            took.as_millis(),
+            self.attempts,
+            self.snapshot.as_millis(),
+            rest.as_millis(),
+            self.owners.as_millis(),
+            self.append.as_millis()
+        );
+    }
+}
 
 fn note_ledger_wait(started: Instant) {
     LEDGER_WAIT_MAX_US.fetch_max(
