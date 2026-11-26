@@ -853,6 +853,23 @@ struct Written {
     /// The [`NOTE_FORMAT`] it was written as; empty before there was one.
     #[serde(default)]
     format: String,
+    /// When the note was first written (µs), kept through rewrites; 0 for notes written before it was recorded. A
+    /// note is updated as its runs come in for its first [`edit_idle_days`], used or not ([`young`]).
+    #[serde(default, skip_serializing_if = "unrecorded")]
+    first: i64,
+}
+
+fn unrecorded(n: &i64) -> bool {
+    *n == 0
+}
+
+/// Whether a note first written at `first` (µs) is still in its first `idle_days`: updated as its runs come in
+/// whether or not anyone was served it yet. A history imported at once (a person's last weeks of sessions) is judged
+/// and learned over many rounds, while nothing is served, so without this each note stayed as its first round wrote
+/// it, from the 2 runs that first crossed the bar: a note on fixing defects learned from 2 of 11 such runs named only
+/// the app those 2 fixed, and the fit check rightly refused it for every other defect.
+fn young(first: i64, idle_days: i64, now: i64) -> bool {
+    first > 0 && now - first < idle_days * 86_400_000_000
 }
 
 /// Days a note may go unserved and unrouted before learning stops updating it (`AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS`,
@@ -5261,8 +5278,17 @@ async fn learn_space(
         }
         // A note nobody was served or routed to lately isn't updated: an edit costs a strong model's read of its
         // runs (most of what learning spends), and what it would change reaches no one. Its new runs stay new to it,
-        // so the update it gets once it is used again takes them in. `force` updates every note.
-        if map.notes.contains_key(&k) && !rewriting && !just_written && !pass.force && idle_days > 0
+        // so the update it gets once it is used again takes them in. `force` updates every note, and a note in its
+        // first days ([`young`]) is updated as its runs come in.
+        if map.notes.contains_key(&k)
+            && !rewriting
+            && !just_written
+            && !pass.force
+            && idle_days > 0
+            && !map
+                .written
+                .get(&k)
+                .is_some_and(|w| young(w.first, idle_days, crate::now_micros()))
         {
             if used.is_none() {
                 let since = crate::now_micros() - idle_days * 86_400_000_000;
@@ -5338,6 +5364,12 @@ async fn learn_space(
             context,
             shown: note_runs(rs).iter().map(|r| run_tag(&r.id)).collect(),
             format: NOTE_FORMAT.to_string(),
+            first: map
+                .written
+                .get(&k)
+                .map(|w| w.first)
+                .filter(|f| *f > 0)
+                .unwrap_or_else(crate::now_micros),
         };
         jobs.push((
             k,
