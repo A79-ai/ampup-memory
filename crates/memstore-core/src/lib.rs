@@ -871,6 +871,8 @@ struct Cache {
 /// are never reused while this is kept), with what was worked out from it since.
 struct HeldLedger {
     rows: Arc<Vec<RecordBatch>>,
+    /// The [`Store::ledger_since`] it was read with: a team purged or made again reads it again.
+    since: i64,
     ledger: Arc<Ledger>,
     /// What main sees in it ([`Ledger::visible`]), once a fold asked ([`Store::main_visible_held`]).
     visible: Option<Arc<HashSet<String>>>,
@@ -5582,10 +5584,7 @@ impl Store {
             self.side_rows(&ns, EXTRACTIONS)
         )?;
         let ledger = match since_revival && !vis.revived.is_empty() {
-            true => Some(Ledger::from_batches(
-                &self.rows(SYSTEM_NS, LEDGER).await?.rows,
-                &ns,
-            )),
+            true => Some(self.ledger_of(&self.rows(SYSTEM_NS, LEDGER).await?.rows, &ns)),
             false => None,
         };
         let times = ledger.as_ref().map(Ledger::times);
@@ -6510,7 +6509,7 @@ impl Store {
                 }
                 let ledger = ledgers
                     .entry(ns)
-                    .or_insert_with(|| Ledger::from_batches(&snap.rows, ns));
+                    .or_insert_with(|| self.ledger_of(&snap.rows, ns));
                 if self.publications_untouched(scope, ids, ledger).await? {
                     cleared.insert(ns);
                 }
@@ -6521,7 +6520,7 @@ impl Store {
             for (id, ns, branch, actor, scope) in entries {
                 let ledger = ledgers
                     .entry(ns.as_str())
-                    .or_insert_with(|| Ledger::from_batches(&snap.rows, ns));
+                    .or_insert_with(|| self.ledger_of(&snap.rows, ns));
                 let (ps, latest) = match chains.get(&(ns.as_str(), *branch)) {
                     Some((prev, t)) => (vec![prev.clone()], Some(*t)),
                     None => {
@@ -6748,7 +6747,7 @@ impl Store {
         }
         let (ledger, facts) =
             tokio::try_join!(self.rows(SYSTEM_NS, LEDGER), self.rows(&ns, FACTS))?;
-        let ledger = Ledger::from_batches(&ledger.rows, &ns);
+        let ledger = self.ledger_of(&ledger.rows, &ns);
         let base = ledger
             .base(branch)
             .with_context(|| format!("no branch {branch:?} in {}", scope.namespace()))?;
@@ -7203,7 +7202,7 @@ impl Store {
         let started = Instant::now();
         for attempt in 0u32.. {
             let snap = self.ledger_now().await?;
-            let ledger = Ledger::from_batches(&snap.rows, &ns);
+            let ledger = self.ledger_of(&snap.rows, &ns);
             let parents = parents_of(&ledger)?;
             if branch == MAIN {
                 self.authorize_publication(scope, commit_id, &parents, &ledger)
@@ -7492,7 +7491,8 @@ impl Store {
         scope: &Scope,
     ) -> Result<Vec<(String, String, Vec<String>, i64)>> {
         let snap = self.ledger_now().await?;
-        Ok(Ledger::from_batches(&snap.rows, &scope.namespace())
+        Ok(self
+            .ledger_of(&snap.rows, &scope.namespace())
             .rows
             .into_iter()
             .map(|r| (r.commit_id, r.branch, r.parents, r.recorded_at))
@@ -7771,7 +7771,9 @@ impl Store {
             return Ok(HashSet::new());
         }
         let snap = self.ledger_now().await?;
-        Ok(Ledger::from_batches(&snap.rows, &scope.namespace()).reachable(heads))
+        Ok(self
+            .ledger_of(&snap.rows, &scope.namespace())
+            .reachable(heads))
     }
 
     /// [`Store::branch_heads`] from the ledger as this server holds it (at most `AMPUP_MEMORY_MAX_STALENESS_MS`
@@ -7798,7 +7800,7 @@ impl Store {
             return Ok(BTreeMap::new());
         }
         let snap = self.ledger_now().await?;
-        let ledger = Ledger::from_batches(&snap.rows, &scope.namespace());
+        let ledger = self.ledger_of(&snap.rows, &scope.namespace());
         let branches: BTreeSet<&str> = ledger.rows.iter().map(|r| r.branch.as_str()).collect();
         Ok(branches
             .into_iter()
@@ -9315,6 +9317,7 @@ impl Store {
             Some(_) => Err("pinned, past its freshness, or ten minutes since a full build"),
             None => Err("none cached"),
         };
+        let since = self.ledger_since(&ns);
         let full = move || {
             // How long each step took, for the slow-build line.
             let mut steps: Vec<(&'static str, u128)> = Vec::new();
@@ -9337,7 +9340,7 @@ impl Store {
                 }
             }
             step("actors");
-            let ledger = Ledger::from_batches(&ledger.rows, &ns);
+            let ledger = Ledger::from_batches_since(&ledger.rows, &ns, since);
             let pinned_read = heads.is_some();
             // Approvals hold on main, read now: a branch's draft is no one's decision yet, and a pinned read (a
             // `/query` cursor's pages) ranks as when it was pinned, newest first, so a later decision never
@@ -11463,7 +11466,26 @@ impl Store {
     /// The ledger rows for one scope's namespace.
     async fn ledger(&self, scope: &Scope) -> Result<Ledger> {
         let snap = self.rows(SYSTEM_NS, LEDGER).await?;
-        Ok(Ledger::from_batches(&snap.rows, &scope.namespace()))
+        Ok(self.ledger_of(&snap.rows, &scope.namespace()))
+    }
+
+    /// [`Ledger::from_batches`] less the rows that are no longer `ns`'s ([`directory::Org::ledger_since`]): a
+    /// purged team's stay in the shared ledger until its next compaction, and are no team's, gone or made again
+    /// under the name. As of the directory this server holds ([`Store::directory_behind`]).
+    fn ledger_of(&self, batches: &[RecordBatch], ns: &str) -> Ledger {
+        Ledger::from_batches_since(batches, ns, self.ledger_since(ns))
+    }
+
+    fn ledger_since(&self, ns: &str) -> i64 {
+        let Some((org, team)) = ns
+            .strip_prefix("memory_org_")
+            .and_then(|r| r.split_once("__team_"))
+        else {
+            return 0;
+        };
+        let held = self.dir.latest.lock().unwrap().clone();
+        held.and_then(|(_, _, f)| f.dir.orgs.get(org).map(|o| o.ledger_since(team)))
+            .unwrap_or(0)
     }
 
     /// [`Store::ledger`], read once per snapshot of the ledger table as this store holds it, for the pages that read
@@ -11474,10 +11496,11 @@ impl Store {
     pub(crate) async fn ledger_held(&self, scope: &Scope) -> Result<Arc<Ledger>> {
         let ns = scope.namespace();
         let snap = self.rows(SYSTEM_NS, LEDGER).await?;
+        let since = self.ledger_since(&ns);
         let held = |ledgers: &HashMap<String, HeldLedger>| {
             ledgers
                 .get(&ns)
-                .filter(|h| Arc::ptr_eq(&h.rows, &snap.rows))
+                .filter(|h| Arc::ptr_eq(&h.rows, &snap.rows) && h.since == since)
                 .map(|h| h.ledger.clone())
         };
         if let Some(l) = held(&self.cache.ledgers.lock().unwrap()) {
@@ -11492,6 +11515,7 @@ impl Store {
             }
             ledgers
                 .get_mut(&ns)
+                .filter(|h| h.since == since)
                 .map(|h| (h.rows.clone(), h.ledger.clone(), h.visible.take()))
         };
         let batch_id = |b: &RecordBatch| Arc::as_ptr(b.column(0)) as *const u8 as usize;
@@ -11506,7 +11530,7 @@ impl Store {
                     .filter(|b| !had.contains(&batch_id(b)))
                     .cloned()
                     .collect();
-                let added = Ledger::from_batches(&added, &ns).rows;
+                let added = Ledger::from_batches_since(&added, &ns, since).rows;
                 // What main saw, with what it sees of the new rows: a walk of the new rows, not of main's whole graph.
                 let visible = seen.and_then(|seen| {
                     let started = Instant::now();
@@ -11522,7 +11546,7 @@ impl Store {
                 all.extend(added);
                 (Ledger { rows: all }, visible)
             }
-            _ => (Ledger::from_batches(&snap.rows, &ns), None),
+            _ => (self.ledger_of(&snap.rows, &ns), None),
         };
         let visible = visible.map(|seen| match owners_oracle() {
             true => Arc::new(checked_main_visible(&ledger, &ns, seen)),
@@ -11533,6 +11557,7 @@ impl Store {
             ns,
             HeldLedger {
                 rows: snap.rows.clone(),
+                since,
                 ledger: ledger.clone(),
                 visible,
                 owners: None,
@@ -11606,6 +11631,15 @@ impl Store {
 }
 
 impl Ledger {
+    /// [`Ledger::from_batches`], the rows recorded at `since` (µs) and after ([`Store::ledger_since`]).
+    fn from_batches_since(batches: &[RecordBatch], ns: &str, since: i64) -> Ledger {
+        let mut ledger = Ledger::from_batches(batches, ns);
+        if since > 0 {
+            ledger.rows.retain(|r| r.recorded_at >= since);
+        }
+        ledger
+    }
+
     fn from_batches(batches: &[RecordBatch], ns: &str) -> Ledger {
         let mut rows = vec![];
         for b in batches {

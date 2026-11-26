@@ -492,18 +492,25 @@ impl Store {
         }
     }
 
-    /// The ledger rows a compaction keeps of purged teams' (`purge_team`): those recorded since the purge, of a
-    /// team made again under the name. None when no team was purged.
+    /// The ledger rows a compaction keeps of purged teams' (`purge_team`): those of [`Org::ledger_since`] on (a
+    /// team made again under the name: from its making). Of one still gone, those recorded after the directory was
+    /// read here, so a team made again while the compaction runs keeps its first commits (a write that lagged the
+    /// purge past that goes at the next compaction). None when no team was purged.
+    ///
+    /// [`Org::ledger_since`]: crate::people::directory::Org::ledger_since
     async fn purged_teams_keep(
         &self,
     ) -> Result<Option<impl FnMut(&RecordBatch) -> Result<BooleanArray> + Send + use<>>> {
+        let read_at = crate::now_micros();
         let dir = Directory::fresh(self).await?;
         let purged: HashMap<String, i64> = dir
             .orgs
             .iter()
             .flat_map(|(org, o)| {
-                o.team_purged.iter().filter_map(move |(t, at)| {
-                    Scope::team(org, t).ok().map(|s| (s.namespace(), *at))
+                o.team_purged.keys().filter_map(move |t| {
+                    Scope::team(org, t)
+                        .ok()
+                        .map(|s| (s.namespace(), o.ledger_since(t).min(read_at)))
                 })
             })
             .collect();
@@ -519,7 +526,7 @@ impl Store {
                     Some(
                         purged
                             .get(s.as_str())
-                            .is_none_or(|purged_at| at.is_some_and(|at| at >= *purged_at)),
+                            .is_none_or(|since| at.is_some_and(|at| at >= *since)),
                     )
                 })
                 .collect())
@@ -558,7 +565,7 @@ impl Store {
             self.rows(SYSTEM_NS, LEDGER),
             self.side_rows(&ns, AGGREGATES)
         )?;
-        let ledger = Ledger::from_batches(&ledger.rows, &ns);
+        let ledger = self.ledger_of(&ledger.rows, &ns);
         let mut views: Vec<HashSet<String>> = ledger
             .branches()
             .into_iter()

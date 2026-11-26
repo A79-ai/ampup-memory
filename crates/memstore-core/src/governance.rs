@@ -911,7 +911,7 @@ impl Store {
             return self.ledger(scope).await;
         }
         let snap = self.ledger_now().await?;
-        Ok(Ledger::from_batches(&snap.rows, &scope.namespace()))
+        Ok(self.ledger_of(&snap.rows, &scope.namespace()))
     }
 
     /// Records `event` on main. With `expected`, only while main's heads are still those (an owner's change,
@@ -1875,7 +1875,7 @@ impl Store {
         let ledger = match sorted(ledger.heads(MAIN)) == vis.heads() {
             true => ledger,
             false => {
-                read = Ledger::from_batches(&ledger_rows.rows, &ns);
+                read = self.ledger_of(&ledger_rows.rows, &ns);
                 &read
             }
         };

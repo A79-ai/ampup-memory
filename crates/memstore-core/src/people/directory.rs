@@ -697,6 +697,22 @@ impl Org {
         self.created_at.max(self.cleared_at)
     }
 
+    /// From when (µs) a team's rows in the shared ledger are its own: all of them for a team never purged (0); none
+    /// while a purged team is gone (`i64::MAX`), a write that lagged its purge included; once re-created, those
+    /// from its making on. A purge leaves the rows to the ledger's next compaction, which drops the rest.
+    pub fn ledger_since(&self, team: &str) -> i64 {
+        let Some(purged) = self.team_purged.get(team) else {
+            return 0;
+        };
+        match self.teams.contains_key(team) {
+            true => self
+                .team_made_at
+                .get(team)
+                .map_or(*purged, |m| (*m).max(*purged)),
+            false => i64::MAX,
+        }
+    }
+
     /// Since when what is asked or written in `scope` (one of this org's) is still its: the org's [`Org::since`],
     /// and for a team also its making. None for a team the org no longer has: nothing written for it is kept.
     pub fn since_in(&self, scope: &crate::Scope) -> Option<i64> {

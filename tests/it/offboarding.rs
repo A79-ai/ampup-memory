@@ -29,7 +29,7 @@
 //! - on a catalog that can't rename a table, put a second table at one location, or delete a purged table's
 //!   files (as some REST catalogs can't), a forget and a delete are refused before anything changes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -2644,6 +2644,15 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "arguments": {"context": "xqheldteam deploy the t1 api"}}});
     let (status, held) = post(&format!("{s}/mcp?org=initech&team=t1"), &ike, &call).await;
     assert_eq!(status, 200, "{held}");
+    let t1 = Scope::team("initech", "t1").unwrap();
+    let old_commits: HashSet<String> = store
+        .ledger_rows(&t1)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.0)
+        .collect();
+    assert!(!old_commits.is_empty(), "t1's note committed nothing");
     for who in [&ike, &alice] {
         let (status, body) = admin_as(
             s,
@@ -2684,6 +2693,24 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     ] {
         admin(s, c).await;
     }
+    // Its ledger rows wait for the ledger's next compaction, but the t1 made again starts from none of them: no
+    // branch, head or owner of the old t1 is its.
+    memstore::people::directory::Directory::fresh(&store)
+        .await
+        .unwrap();
+    let carried: Vec<String> = store
+        .ledger_rows(&t1)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.0)
+        .filter(|c| old_commits.contains(c))
+        .collect();
+    assert_eq!(
+        carried,
+        Vec::<String>::new(),
+        "t1 made again reads the old t1's ledger"
+    );
     memstore::sessions::flush().await.unwrap();
     until(
         s,
@@ -2700,6 +2727,17 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in ["xqteamgone", "xqheldteam"] {
         assert!(in_files(t).is_empty(), "{t}: {:?}", in_files(t));
     }
+    // The new t1 remembers from here, and keeps it through the ledger's compaction below.
+    let kept = remember(s, "?org=initech&team=t1", &ike, "xqteamnew the new t1 note").await;
+    until(
+        s,
+        "?org=initech&team=t1",
+        &ike,
+        &[&kept],
+        "the new t1's note read",
+        |r| r.as_ref().is_some_and(|r| r.contains("xqteamnew")),
+    )
+    .await;
     assert!(
         reads(s, "?org=initech", &ivy, &[&again])
             .await
@@ -2836,11 +2874,23 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     }
     assert_eq!(ledger_with("memory_org_acme"), Vec::<PathBuf>::new());
     assert!(!ledger_with("memory_org_globex").is_empty());
-    // The same compaction took the purged t1's ledger rows: nothing of the old t1 is named there either.
-    assert_eq!(
-        ledger_with("memory_org_initech__team_t1"),
-        Vec::<PathBuf>::new()
+    // The same compaction took the old t1's ledger rows and kept the new t1's: its note is read still.
+    for c in &old_commits {
+        assert_eq!(ledger_with(c), Vec::<PathBuf>::new(), "the old t1's {c}");
+    }
+    assert!(
+        !ledger_with("memory_org_initech__team_t1").is_empty(),
+        "the compaction took the new t1's commits with the old t1's"
     );
+    until(
+        s,
+        "?org=initech&team=t1",
+        &ike,
+        &[&kept],
+        "the new t1 after the compaction",
+        |r| r.as_ref().is_some_and(|r| r.contains("xqteamnew")),
+    )
+    .await;
     // The name is free again, and a new acme reads nothing of the old one.
     admin(
         s,
