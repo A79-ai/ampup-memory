@@ -1322,8 +1322,45 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
     };
 
     // Forgotten (retracted) through server B, once with B sharing nothing (A finds the loss on its next build and
-    // purges) and once with B sharing too (B purges as it forgets).
-    for (variant, b_shares) in [("off", false), ("on", true)] {
+    // A positive control: with only an answer logged since its answers were put, a new server's first Home is
+    // answered from them, whole. Without it, every check below could pass with nothing ever read from the store.
+    let tag = format!("xq{run}control");
+    let bob = reader("control").await;
+    write(tag.clone(), None).await;
+    shown_and_shared(a.to_string(), tag.clone(), bob.clone()).await;
+    // Every part's answer put: A's first Home worked each out, and puts land in the background.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (status, body) = post(
+        &format!("{a}/log_answer{sel}"),
+        &bob,
+        &json!({"question": format!("what is {tag}?"), "cited": []}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
+    let h = home(&sc.url, &sel, &bob).await;
+    let shared = serde_json::from_str::<Value>(&h)
+        .ok()
+        .map(|v| v["shared"] == true);
+    assert!(
+        shared == Some(true) && h.contains(&tag),
+        "a new server's first Home wasn't the stored answers, with only an answer logged since: {h}"
+    );
+    drop(sc);
+    // Gone before the cases below, each of whose readers must read its own episode alone.
+    let (status, body) = post(
+        &format!("{a}/retract{sel}"),
+        ADMIN_KEY,
+        &json!({"source": format!("{tag}:note")}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // Forgotten (retracted) through server B, once with B sharing nothing (A finds the loss on its next build and
+    // purges) and once with B sharing too (B purges as it forgets); then hidden from its reader by a narrower ACL,
+    // through B sharing; then by a merge alone: a branch wrote the episode again under a narrower ACL before the
+    // answers were put, so the merge moves only the ledger.
+    for (variant, b_shares) in [("off", false), ("on", true), ("acl", true), ("merge", true)] {
         let b_env = [
             (
                 "AMPUP_MEMORY_SHARED_ANSWERS",
@@ -1335,13 +1372,51 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
         let tag = format!("xq{run}forget{variant}");
         let bob = reader(&format!("forget{variant}")).await;
         write(tag.clone(), None).await;
+        let branch = format!("ws{run}");
+        if variant == "merge" {
+            store.create_branch(&scope, &branch, "test").await.unwrap();
+            let narrower = Episode::new(
+                &format!("{tag}:note"),
+                format!("{tag} note").as_bytes(),
+                &["user:alice@acme.com"],
+            );
+            store
+                .commit_on(&scope, &branch, "test", &[narrower], &[])
+                .await
+                .unwrap();
+        }
         shown_and_shared(a.to_string(), tag.clone(), bob.clone()).await;
-        let (status, body) = post(
-            &format!("{}/retract{sel}", sb.url),
-            ADMIN_KEY,
-            &json!({"source": format!("{tag}:note")}),
-        )
-        .await;
+        // The answers that hold it, as they were before it was lost: put back once purged, they must not be
+        // answered.
+        let op = rest.s3();
+        let mut held = vec![];
+        for key in rest.objects_with(&answers, &tag).await {
+            let bytes = op.read(&key).await.unwrap().to_vec();
+            held.push((key, bytes));
+        }
+        assert!(!held.is_empty(), "B {variant}: no shared answer held {tag}");
+        let (status, body) = match variant {
+            "merge" => {
+                store.merge(&scope, &branch, "test").await.unwrap();
+                (200, String::new())
+            }
+            "acl" => {
+                post(
+                    &format!("{}/acl{sel}", sb.url),
+                    ADMIN_KEY,
+                    &json!({"source": format!("{tag}:note"), "acl": ["user:alice@acme.com"]}),
+                )
+                .await
+            }
+            _ => {
+                post(
+                    &format!("{}/retract{sel}", sb.url),
+                    ADMIN_KEY,
+                    &json!({"source": format!("{tag}:note")}),
+                )
+                .await
+            }
+        };
         assert_eq!(status, 200, "{body}");
         // A stops showing it within its staleness window, and then never again.
         let (h, ok) = wait_until(
@@ -1371,6 +1446,18 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
             ok,
             "B {variant}: shared answers outlived the forget of {tag}: {left:?}"
         );
+        // The answers from before the loss put back, as a put that lost its race with the purge would leave them,
+        // and an answer logged since (a commit that only adds to the answer log).
+        for (key, bytes) in &held {
+            op.write(key, bytes.clone()).await.unwrap();
+        }
+        let (status, body) = post(
+            &format!("{a}/log_answer{sel}"),
+            &bob,
+            &json!({"question": format!("what is {tag}?"), "cited": []}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
         // A new server's first Home (from the shared answers, or worked out) doesn't show it, nor A's next ones.
         let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
         for s in [sc.url.as_str(), a, sc.url.as_str(), a] {
@@ -1379,6 +1466,9 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
                 !h.contains(&tag) && sources_count(&h) != Some(1),
                 "B {variant}: {s} showed or counted {tag} after it was forgotten: {h}"
             );
+        }
+        for (key, _) in &held {
+            op.delete(key).await.unwrap();
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
         let left = rest.objects_with(&answers, &tag).await;

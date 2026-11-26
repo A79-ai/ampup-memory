@@ -6,23 +6,56 @@
 //!   one a process uses is set by `AMPUP_MEMORY_SHARED_ANSWERS` ([`handle`]): `off` (the default: none), `memory`
 //!   (this process alone, [`InProcess`]) or `object` (the object store memory is kept in; installed by the server
 //!   that has one, [`install`]).
-//! - **The key** ([`key`]): `v1/<namespace>/<part>/<class>/<state>`. `<state>` is the SHA-256 of a label of every
-//!   table the part reads ([`PART_TABLES`], [`Snapshots::read`]: its Iceberg snapshot id, or for the ledger, which
-//!   every scope commits to, the scope's own rows in it) and of the hour, so it is the same on every server at the
-//!   same memory state, different after any write to the scope, and the same after other scopes' commits
-//!   ([`scope_state_label`]). Every removal (a forget, a delete, a retraction, a
-//!   narrowed ACL, a retention policy, an erasure, an offboarding) writes or rewrites a table, so an answer worked
-//!   out before a removal is never found under the key of the state after it. `<class>` is a hash of who the answer
-//!   is for ([`class_for`]): never a name in an object's path.
+//! - **The key** ([`last_key`]): `v1/<namespace>/<part>/<class>/last`, one answer per part and class, overwritten
+//!   by each put (one per memory state piled up on a busy memory, and a server whose state had moved since the last
+//!   put never found it). `<class>` is a hash of who the answer is for ([`class_for`]): never a name in an object's
+//!   path. The answer is stored with the state it was worked out at ([`Last`]): a label of every table the part
+//!   reads ([`PART_TABLES`], [`Snapshots::read`]: its Iceberg snapshot id, or for the ledger, which every scope
+//!   commits to, the scope's own rows in it) and the hour.
+//! - **When a stored answer is answered** ([`Last::holds`]): only with proof, from the tables alone, that memory lost
+//!   nothing between its state and the state the server reading it would read now, and never past its expiry or
+//!   across an hour's turn. Fail-closed: what can't be read or told refuses, and the answer is worked out as on a
+//!   miss.
+//!   - Every table a visibility state is built from ([`VIS`]) and the scope's rows in the ledger must be as they
+//!     were. A removal there is mostly an *append*: a retraction or a withdrawal is a row added to the
+//!     retractions; a forget or a narrowed ACL writes the episode again (the same id, as its id hashes its source and
+//!     body, not its ACL), through the same append a new episode takes, and so may a plain write from a connector;
+//!     a new version of a document with a narrower ACL hides the old one under a new id; a forget of a sentence is a
+//!     quote added; a merge adds only a ledger row, and can bring a branch's rows written long before. Which
+//!     appended rows take something away is told only against the state before them ([`crate::Store::main_lost_nothing`]),
+//!     which a server that hasn't built that state doesn't have. So any write to them refuses: a stored answer is
+//!     answered only while the scope committed nothing since it but the answer log's commits. Every answer logged
+//!     (and every session's step) commits one, so a busy memory's ledger moves every few seconds; each makes only
+//!     its own answer-log rows readable, and the ledger's rows are compared with those commits left out
+//!     ([`without_answers`]).
+//!   - The directory (one table for every org) must be as stored too: a member removed, an admin demoted or an
+//!     org's setting turned off is a row written there, and which of them narrows a part's answer isn't told apart
+//!     here. It moves rarely beside commits.
+//!   - Every other table it reads (the facts, the summaries, the extraction records, the answer log) may have moved
+//!     only by appends: each snapshot from the stored one to the current one is an Iceberg `append`
+//!     ([`appended_since`]). Those take nothing away: a fact is read only once its commit is committed (a commit
+//!     moves the ledger, above), and the summaries and the records only grow between rewrites. The answer log grows
+//!     too: an admin's clear of empty sessions, or a name or grade one person gives another's entry, is a row
+//!     added, which a stored answer's activity may not show until the next is worked out; nothing a reader may no
+//!     longer read is in it (an erasure rewrites it). A rewrite (a compaction, an erasure, an offboarding) refuses,
+//!     as does a stored snapshot no longer in the table's history (`AMPUP_MEMORY_MAINTAIN_KEEP` keeps the newest 10
+//!     to 20). The process-local loss signals ([`crate::Vis::removals`], the facts generation) are none of it: each
+//!     is a counter of one process, and a first build takes a fresh one.
+//!   - Answered while moved, the answer is the last one memory lost nothing since, as a kept answer is
+//!     ([`crate::kept_answers`]): its numbers may miss what was added since, and the asker's next answer is worked out
+//!     in the background.
 //! - **Who shares an answer** ([`class_for`], [`sharing`]): one reader alone unless
 //!   `AMPUP_MEMORY_SHARED_ANSWERS_CLASSES` is on ([`classes_on`]). Then a part that reads its reader only through what
 //!   the ACLs let them read is shared by every reader who holds the same of the ACL entries the states it reads name
 //!   (and one that doesn't read its reader at all by everyone): who reads the same, gets the same answer.
 //! - **Read before** ([`Snapshots::read`]): the snapshot ids are read before the state the answer is worked out from
 //!   is pinned, as [`crate::kept_answers::Mark`] is. A table only moves forward, so the answer then holds at least
-//!   what its key names: ids older than the answer are safe (it may show a little more than its state), ids newer
-//!   than the answer would be a leak (an answer from before a removal under the state after it). Never put an
-//!   answer under ids read after it was worked out.
+//!   what its stored state names: ids older than the answer are safe (it may show a little more than its state), ids
+//!   newer than the answer would be a leak (an answer from before a removal stored as of the state after it). Never
+//!   store an answer with ids read after it was worked out.
+//! - **Puts** ([`put_due`]): a part's answer is put when its bytes changed, and otherwise at most every
+//!   [`PUT_SAME_EVERY`] (to move the state it is stored with on), so a memory that keeps changing writes one object
+//!   per part and class, overwritten.
 //! - **Aging out**: an episode past the scope's retention policy is gone with no table written. An answer is put
 //!   with an expiry no later than its visibility state holds ([`expiry_for`]), worked out once and stored as it is
 //!   (an absolute time, so a put made later doesn't push it on), and a store never answers one past its expiry.
@@ -33,7 +66,9 @@
 //!   retention policy, an erasure, a purge of a namespace, an offboarding, an org deleted, the ledger rewritten,
 //!   and every loss a build of main's state finds, aged out or made by another server): [`purge_on_loss`]. An
 //!   answer worked out before a loss and put after its purge would be kept: [`put_unless_lost`] puts only while
-//!   the scope's loss count hasn't moved since it was read, and purges again when it moved meanwhile.
+//!   the scope's loss count hasn't moved since it was read, and purges again when it moved meanwhile. A server that
+//!   hasn't read the loss yet may still put one after the purges (until its tables catch up): the loss wrote one of
+//!   [`VIS`]'s tables, so [`Last::holds`] never answers it, and the delayed purge or [`TTL`] removes it.
 //! - **The object store** ([`ObjectAnswers`]): one object per answer under `_answers/<key>` beside the catalog's
 //!   system tables (where the writer lease, uploads and reports are kept: the bucket memory is already in, or the
 //!   directory `serve --local` keeps it in), its expiry in its first line; a purge deletes the namespace's prefix,
@@ -42,11 +77,12 @@
 //! No caller reads or puts answers yet (Home's wiring does): the store a server installs ([`ObjectAnswers`]) and
 //! the purges are in place.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
+use arrow_array::RecordBatch;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -237,6 +273,8 @@ pub fn purge_on_loss(ns: &str, under: bool) {
         }
         return;
     };
+    let team = format!("{ns}__");
+    forget_puts(|n| ns == crate::SYSTEM_NS || n == ns || (under && n.starts_with(&team)));
     purge_now(&rt, ns, under);
     purge_later(&rt, ns, under);
 }
@@ -450,7 +488,7 @@ impl SharedAnswers for InProcess {
     }
 }
 
-/// The scope namespace of key `key` ([`key`]): none for one not of this version's form.
+/// The scope namespace of key `key` ([`last_key`]): none for one not of this version's form.
 fn namespace_of(key: &str) -> Option<&str> {
     key.strip_prefix(VERSION)?
         .strip_prefix('/')?
@@ -704,6 +742,11 @@ impl Table {
             In::System => crate::SYSTEM_NS.to_string(),
         }
     }
+
+    /// The table's name when `scope` is read: `<namespace>.<table>`.
+    pub fn name(&self, scope: &Scope) -> String {
+        format!("{}.{}", self.namespace(scope), self.1)
+    }
 }
 
 /// The tables every visibility state is built from ([`crate::Store::lagging_visibility`]): the ledger (which
@@ -724,6 +767,7 @@ const FACTS: Table = Table(In::Scope, crate::FACTS);
 const AGGREGATES: Table = Table(In::Scope, crate::AGGREGATES);
 const EXTRACTIONS: Table = Table(In::Scope, crate::EXTRACTIONS);
 const QA_LOG: Table = Table(In::Scope, crate::QA_LOG);
+const LEDGER: Table = Table(In::System, crate::LEDGER);
 /// One table for every org, labelled by its snapshot id as this server's fold read it: it moves with any org's
 /// membership or settings change, which is rare beside commits, and which org's rows a part's answer turns on (its
 /// admins, who shares, a superuser's standing) isn't settled per part, so it isn't narrowed to the scope's org.
@@ -804,111 +848,627 @@ pub fn part_tables(part: &str) -> Option<&'static [Table]> {
 pub struct Snapshots {
     /// By `<namespace>.<table>`: the table's label ([`Snapshots::read`]).
     ids: HashMap<String, String>,
+    /// The ledger's rows its label was worked out from, kept to label them again without the answer log's commits
+    /// ([`without_answers`]).
+    ledger: LedgerRows,
+}
+
+/// The ledger's rows as one read of it holds them ([`Snapshots`]). Never what tells two reads apart: their labels
+/// are.
+#[derive(Clone, Default)]
+struct LedgerRows(Option<Arc<Vec<RecordBatch>>>);
+
+impl PartialEq for LedgerRows {
+    fn eq(&self, _: &LedgerRows) -> bool {
+        true
+    }
+}
+
+impl Eq for LedgerRows {}
+
+impl std::fmt::Debug for LedgerRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ledger rows")
+    }
 }
 
 impl Snapshots {
     /// The labels of `tables` in `scope`, as this server's next read would read them: a table's snapshot id, as this
     /// server holds it or from the catalog's metadata where it holds none ([`Store::snapshot_id`]: no data file is
     /// read), or `-` where it doesn't exist or has none yet. The ledger, one table for every scope, is labelled by
-    /// `scope`'s own rows in it alone ([`Store::scope_ledger_label`]): its snapshot id moves with any scope's commit,
-    /// several times a minute, and a key holding it would almost never be found again. Read before the state an
-    /// answer is worked out from is pinned (see the module's doc).
+    /// `scope`'s own rows in it alone ([`ledger_label`], as the ledger is read now): its snapshot id moves with any
+    /// scope's commit, several times a minute. Read before the state an answer is worked out from is pinned (see the
+    /// module's doc).
     pub async fn read(store: &Store, scope: &Scope, tables: &[Table]) -> Result<Snapshots> {
         let mut tables = tables.to_vec();
         tables.sort();
         tables.dedup();
-        let got = futures::future::try_join_all(tables.iter().map(|t| async move {
-            let ns = t.namespace(scope);
-            let label = match *t {
-                Table(In::System, crate::LEDGER) => format!(
-                    "rows of {}: {}",
-                    scope.namespace(),
-                    store.scope_ledger_label(&scope.namespace()).await?
-                ),
-                _ => store
-                    .snapshot_id(&ns, t.1)
-                    .await?
-                    // A table with no snapshot has a marker no id can be.
-                    .map_or_else(|| "-".to_string(), |id| id.to_string()),
-            };
-            anyhow::Ok((format!("{ns}.{}", t.1), label))
+        let ledger = match tables.contains(&LEDGER) {
+            true => Some(store.rows(crate::SYSTEM_NS, crate::LEDGER).await?.rows),
+            false => None,
+        };
+        let got = futures::future::try_join_all(tables.iter().map(|t| {
+            let ledger = ledger.clone();
+            async move {
+                let ns = t.namespace(scope);
+                let label = match (*t, ledger) {
+                    (LEDGER, Some(rows)) => format!(
+                        "rows of {}: {}",
+                        scope.namespace(),
+                        ledger_label(rows, &scope.namespace()).await?
+                    ),
+                    _ => store
+                        .snapshot_id(&ns, t.1)
+                        .await?
+                        // A table with no snapshot has a marker no id can be.
+                        .map_or_else(|| "-".to_string(), |id| id.to_string()),
+                };
+                anyhow::Ok((t.name(scope), label))
+            }
         }))
         .await?;
         Ok(Snapshots {
             ids: got.into_iter().collect(),
+            ledger: LedgerRows(ledger),
         })
     }
 
-    /// The SHA-256 of what `tables` (each with its namespace in `scope`, sorted) hold, as read, after `head`. An
-    /// error when one of them was not read: never a label of fewer tables than asked.
-    fn state(&self, scope: &Scope, tables: &[Table], head: &str) -> Result<String> {
-        let mut names: Vec<String> = tables
-            .iter()
-            .map(|t| format!("{}.{}", t.namespace(scope), t.1))
-            .collect();
-        names.sort();
-        names.dedup();
-        let mut state = Sha256::new();
-        state.update(head.as_bytes());
-        for name in &names {
-            let label = self
-                .ids
-                .get(name)
-                .ok_or_else(|| anyhow!("no snapshot read for {name}"))?;
-            state.update(format!("{name}={label}\n").as_bytes());
-        }
-        Ok(crate::deployment::hex(&state.finalize()))
+    /// The label of table `t` of `scope` as read: an error when it wasn't.
+    fn label(&self, scope: &Scope, t: &Table) -> Result<&str> {
+        let name = t.name(scope);
+        self.ids
+            .get(&name)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow!("no snapshot read for {name}"))
     }
 }
 
-/// A label of what `tables` of `scope` hold, as this server's next read would read them ([`Snapshots::read`]): the
-/// same on every server at the same memory state, and another after any write to one of them, a removal included.
-/// Other scopes' commits leave it as it is (the ledger is labelled by `scope`'s own rows). Read before the state
-/// anything labelled by it is worked out from.
-pub async fn scope_state_label(store: &Store, scope: &Scope, tables: &[Table]) -> Result<String> {
-    Snapshots::read(store, scope, tables)
-        .await?
-        .state(scope, tables, "")
+/// The actor of every ledger row the answer log's commits make (`qa_log`'s `write_qa_rows`), before who logged.
+const ANSWER_LOG_ACTOR: &str = "log_answer:";
+
+/// A label of namespace `ns`'s own rows in the ledger `rows`: `<rows>:<sha256>`, the SHA-256 over each row's own
+/// SHA-256 (every column, each length-prefixed, a null marked apart from any value), sorted. Rows whose commit is in
+/// `skip` are left out when they are the answer log's ([`ANSWER_LOG_ACTOR`], on main). The same on every server for
+/// the same rows. Worked out once per ledger read for the whole ledger ([`ledger_label`]).
+fn rows_label(batches: &[RecordBatch], ns: &str, skip: &HashSet<String>) -> String {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::TimestampMicrosecondType;
+    let mut rows: Vec<[u8; 32]> = vec![];
+    for batch in batches {
+        let text = |c: &str| batch.column_by_name(c).map(|c| c.as_string::<i32>());
+        let Some(scope) = text("scope") else {
+            continue;
+        };
+        let columns = ["commit_id", "branch", "actor", "parents"].map(text);
+        let at = batch
+            .column_by_name("recorded_at")
+            .map(|c| c.as_primitive::<TimestampMicrosecondType>());
+        let value = |c: usize, i: usize| columns[c].filter(|c| !c.is_null(i)).map(|c| c.value(i));
+        for i in 0..batch.num_rows() {
+            if scope.is_null(i) || scope.value(i) != ns {
+                continue;
+            }
+            if value(0, i).is_some_and(|id| skip.contains(id))
+                && value(1, i) == Some(crate::MAIN)
+                && value(2, i).is_some_and(|a| a.starts_with(ANSWER_LOG_ACTOR))
+            {
+                continue;
+            }
+            let mut h = Sha256::new();
+            let mut field = |v: Option<&[u8]>| match v {
+                None => h.update([0u8]),
+                Some(v) => {
+                    h.update([1u8]);
+                    h.update((v.len() as u64).to_le_bytes());
+                    h.update(v);
+                }
+            };
+            for c in 0..columns.len() {
+                field(value(c, i).map(str::as_bytes));
+            }
+            let at = at
+                .filter(|a| !a.is_null(i))
+                .map(|a| a.value(i).to_le_bytes());
+            field(at.as_ref().map(|a| &a[..]));
+            rows.push(h.finalize().into());
+        }
+    }
+    rows.sort_unstable();
+    let mut h = Sha256::new();
+    for r in &rows {
+        h.update(r);
+    }
+    format!("{}:{}", rows.len(), crate::deployment::hex(&h.finalize()))
 }
 
-/// The hour `at` (µs since the epoch) falls in: the key's time, as Home's week is counted back from its start.
+/// [`rows_label`] of `ns`'s rows in the ledger `rows`, none left out: worked out once per read of the ledger.
+async fn ledger_label(rows: Arc<Vec<RecordBatch>>, ns: &str) -> Result<String> {
+    type Labels = HashMap<String, (std::sync::Weak<Vec<RecordBatch>>, String)>;
+    static LABELS: LazyLock<Mutex<Labels>> = LazyLock::new(Default::default);
+    if let Some((of, label)) = LABELS.lock().unwrap().get(ns)
+        && of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, &rows))
+    {
+        return Ok(label.clone());
+    }
+    let label = {
+        let (rows, ns) = (rows.clone(), ns.to_string());
+        tokio::task::spawn_blocking(move || rows_label(&rows, &ns, &HashSet::new())).await?
+    };
+    let mut labels = LABELS.lock().unwrap();
+    labels.retain(|_, (of, _)| of.strong_count() > 0);
+    labels.insert(ns.to_string(), (Arc::downgrade(&rows), label.clone()));
+    Ok(label)
+}
+
+/// [`rows_label`] of `scope`'s rows in the ledger `snapshots` read, without the answer log's commits: each commit
+/// some row of `scope`'s answer log holds, as this server reads that log now (after the ledger, which a commit
+/// reaches only once its rows are written). Only `qa_log`'s `write_qa_rows` writes that table, each time under a
+/// commit id of its own, and that commit makes only those rows readable: a ledger whose rows, these left out, are
+/// as they were has had no commit since but the answer log's. A log read behind the ledger leaves a commit in, and
+/// the labels differ: never the other way.
+pub async fn without_answers(
+    store: &Store,
+    scope: &Scope,
+    snapshots: &Snapshots,
+) -> Result<String> {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    let rows = snapshots
+        .ledger
+        .0
+        .clone()
+        .ok_or_else(|| anyhow!("the ledger wasn't read"))?;
+    let log = store.side_rows(&scope.namespace(), crate::QA_LOG).await?;
+    let ns = scope.namespace();
+    Ok(tokio::task::spawn_blocking(move || {
+        let mut answers = HashSet::new();
+        for b in log.iter() {
+            let Some(ids) = b.column_by_name("commit_id") else {
+                continue;
+            };
+            let ids = ids.as_string::<i32>();
+            answers.extend(
+                (0..ids.len())
+                    .filter(|i| !ids.is_null(*i))
+                    .map(|i| ids.value(i).to_string()),
+            );
+        }
+        rows_label(&rows, &ns, &answers)
+    })
+    .await?)
+}
+
+/// The settings that change what a reader may read or how Home's parts are worked out for them: who a caller is and
+/// which groups and org they hold, who reads everything, who a dream's records are for, what people share, and how
+/// answers are shared. Read into [`made_by`].
+const VISIBILITY_SETTINGS: [&str; 10] = [
+    "AMPUP_MEMORY_CALLER_IDENTITY",
+    "AMPUP_MEMORY_JWT_GROUPS_CLAIM",
+    "AMPUP_MEMORY_JWT_ORG_CLAIM",
+    "AMPUP_MEMORY_SUPER_ADMINS",
+    "AMPUP_MEMORY_DREAM_AUDIENCES",
+    "AMPUP_MEMORY_SHARE_PEOPLE",
+    "AMPUP_MEMORY_SHARE_END_ON_BASIS_LOSS",
+    "AMPUP_MEMORY_SHARED_ANSWERS_CLASSES",
+    "AMPUP_MEMORY_VIEW_FACTS",
+    "AMPUP_MEMORY_EVAL_GROUPS",
+];
+
+/// What made this process's answers: the SHA-256 of its build (`AMPUP_MEMORY_BUILD_ID`, a hash of the sources) and of
+/// each of [`VISIBILITY_SETTINGS`] as set here. A stored answer is read only by a process with the same: a deploy that
+/// changes what readers may see, or a setting that does, never serves the answers made before it.
+pub fn made_by() -> &'static str {
+    static MADE_BY: LazyLock<String> = LazyLock::new(|| {
+        let mut h = Sha256::new();
+        h.update(env!("AMPUP_MEMORY_BUILD_ID").as_bytes());
+        for name in VISIBILITY_SETTINGS {
+            h.update([0u8]);
+            h.update(name.as_bytes());
+            match std::env::var(name) {
+                Ok(v) => {
+                    h.update([1u8]);
+                    h.update(v.as_bytes());
+                }
+                Err(_) => h.update([2u8]),
+            }
+        }
+        crate::deployment::hex(&h.finalize())
+    });
+    &MADE_BY
+}
+
+/// The SHA-256 of reader class `class`, as a stored answer holds it: never the class itself.
+fn class_sum(class: &str) -> String {
+    crate::deployment::hex(&Sha256::digest(class.as_bytes()))
+}
+
+/// The hour `at` (µs since the epoch) falls in: a stored answer's, as Home's week is counted back from its start.
 pub fn hour_of(at: i64) -> i64 {
     at.div_euclid(3_600_000_000)
 }
 
-/// The key of part `part`'s answer for reader class `class` in `scope`, at the state `snapshots` names in hour
-/// `hour` ([`hour_of`]): `v1/<namespace>/<part>/<class>/<state>`, `<class>` the SHA-256 of `class` and `<state>`
-/// that of each table `tables` names (sorted, with its namespace) and its label ([`Snapshots::read`]), and the hour. An error when
-/// `snapshots` lacks one of `tables`: a key is never made without every table the part reads.
-pub fn key(
-    scope: &Scope,
-    part: &str,
-    class: &str,
-    tables: &[Table],
-    snapshots: &Snapshots,
-    hour: i64,
-) -> Result<String> {
-    if part.is_empty() || part.contains('/') {
-        return Err(anyhow!("a part's name is a word: {part:?}"));
+/// The last segment of every answer's key ([`last_key`]).
+const LAST: &str = "last";
+
+/// The key of part `part`'s last answer for reader class `class` in `scope`: `v1/<namespace>/<part>/<class>/last`,
+/// `<class>` the SHA-256 of `class`. One per part and class, overwritten by each put. An error for a part not
+/// listed in [`PART_TABLES`].
+pub fn last_key(scope: &Scope, part: &str, class: &str) -> Result<String> {
+    if part_tables(part).is_none() {
+        return Err(anyhow!("no tables listed for part {part:?}"));
     }
-    let state = snapshots.state(scope, tables, &format!("{VERSION}\n{part}\nhour={hour}\n"))?;
     Ok(format!(
-        "{}{part}/{}/{state}",
+        "{}{part}/{}/{LAST}",
         namespace_prefix(&scope.namespace()),
         crate::deployment::hex(&Sha256::digest(class.as_bytes())),
     ))
 }
 
-/// [`key`] for one of Home's parts, its tables from [`PART_TABLES`]: an error for a part not listed there.
-pub fn part_key(
-    scope: &Scope,
-    part: &str,
-    class: &str,
-    snapshots: &Snapshots,
-    hour: i64,
-) -> Result<String> {
-    let tables = part_tables(part).ok_or_else(|| anyhow!("no tables listed for part {part:?}"))?;
-    key(scope, part, class, tables, snapshots, hour)
+/// A part's last answer as stored under [`last_key`]: the answer, the hour its state was read in, and that state.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Last {
+    /// The build and the settings that made it ([`made_by`]): another build's or settings' answer is never read.
+    made_by: String,
+    /// The namespace it answers in, and the SHA-256 of its reader class: one read under another key isn't read.
+    ns: String,
+    class: String,
+    /// The part it answers: an answer is never read as another part's.
+    part: String,
+    /// The hour its state was read in ([`hour_of`]): Home's week is counted back from its start.
+    pub hour: i64,
+    /// Each table the part reads (`<namespace>.<table>`) and its label as read before the answer was worked out
+    /// ([`Snapshots::read`]).
+    state: BTreeMap<String, String>,
+    /// The ledger's label as read then, without the answer log's commits ([`without_answers`]): none when it wasn't
+    /// worked out, and then any commit since refuses it.
+    #[serde(default)]
+    ledger_without_answers: Option<String>,
+    /// The part's answer.
+    pub answer: Value,
+}
+
+/// Why a stored answer may not answer ([`Last::holds`]): what refused it, and the table that did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub why: &'static str,
+    pub table: Option<&'static str>,
+}
+
+impl Refused {
+    fn of(why: &'static str) -> Refused {
+        Refused { why, table: None }
+    }
+
+    fn at(why: &'static str, t: &Table) -> Refused {
+        Refused {
+            why,
+            table: Some(t.1),
+        }
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.table {
+            Some(t) => write!(f, "{}: {}", t, self.why),
+            None => f.write_str(self.why),
+        }
+    }
+}
+
+/// How a stored answer holds at the state a server reads now ([`Last::holds`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holds {
+    /// Every table the part reads is as it was: the answer at that state.
+    Exact,
+    /// Only rows that take nothing away were added since: the last answer memory lost nothing since, which may miss
+    /// what was added.
+    Since,
+}
+
+impl Last {
+    /// Part `part`'s answer `answer` in `scope`, worked out from a state pinned after `snapshots` were read in hour
+    /// `hour`, the ledger's label then without the answer log's commits `ledger_without_answers`
+    /// ([`without_answers`] of `snapshots`): an error for a part not listed, or one of its tables not read.
+    pub fn new(
+        scope: &Scope,
+        part: &str,
+        class: &str,
+        hour: i64,
+        snapshots: &Snapshots,
+        ledger_without_answers: Option<String>,
+        answer: Value,
+    ) -> Result<Last> {
+        let tables =
+            part_tables(part).ok_or_else(|| anyhow!("no tables listed for part {part:?}"))?;
+        let mut state = BTreeMap::new();
+        for t in tables {
+            state.insert(t.name(scope), snapshots.label(scope, t)?.to_string());
+        }
+        Ok(Last {
+            made_by: made_by().to_string(),
+            ns: scope.namespace(),
+            class: class_sum(class),
+            part: part.to_string(),
+            hour,
+            state,
+            ledger_without_answers,
+            answer,
+        })
+    }
+
+    /// As stored.
+    pub fn to_bytes(&self) -> Result<Bytes> {
+        Ok(serde_json::to_vec(self)?.into())
+    }
+
+    /// What [`Last::to_bytes`] stored; none for anything else.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Last> {
+        serde_json::from_slice(bytes).ok()
+    }
+
+    /// Whether this answer may answer part `part` of `scope` in hour `hour` at the state `now` names (read before
+    /// anything the reader is answered from is pinned): how, or why not. Fail-closed: a table not stored, not read or
+    /// whose history can't be read refuses.
+    ///
+    /// - Each of [`VIS`]'s tables (the ledger by the scope's own rows) must be as stored: a removal there is mostly
+    ///   an append (a retraction, an episode written again under a narrower ACL or forgotten, a narrower new version,
+    ///   a forget's quote, a merge), told apart from an addition only against the state before it. The ledger alone
+    ///   may have gained the answer log's commits ([`without_answers`]): each makes only its own answer-log rows
+    ///   readable, and every answer logged commits one, so a busy org's ledger moves every few seconds.
+    /// - The directory must be as stored: a member removed, an admin demoted or a setting turned off is a row written
+    ///   there.
+    /// - Each other table the part reads may have moved only by appends from the stored snapshot ([`appended_since`],
+    ///   in `histories` as the catalog has them now): a fact is read only once its commit is committed (a commit
+    ///   moves the ledger), and the answer log, the summaries and the extraction records only grow between rewrites.
+    ///
+    /// Its expiry (retention ageing writes no table) is the store's to keep: a store never answers past it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn holds(
+        &self,
+        store: &Store,
+        scope: &Scope,
+        part: &str,
+        class: &str,
+        hour: i64,
+        now: &Snapshots,
+        histories: &Histories,
+    ) -> std::result::Result<Holds, Refused> {
+        if self.made_by != made_by() {
+            return Err(Refused::of("made by another build or settings"));
+        }
+        if self.ns != scope.namespace() || self.class != class_sum(class) {
+            return Err(Refused::of("stored for another reader"));
+        }
+        if self.part != part {
+            return Err(Refused::of("stored for another part"));
+        }
+        if self.hour != hour {
+            return Err(Refused::of("from another hour"));
+        }
+        let tables = part_tables(part).ok_or(Refused::of("no tables listed"))?;
+        if self.state.len() != tables.len() {
+            return Err(Refused::of("stored for other tables"));
+        }
+        let mut moved = vec![];
+        let mut ledger_moved = false;
+        for t in tables {
+            let was = self
+                .state
+                .get(&t.name(scope))
+                .ok_or(Refused::at("not stored", t))?;
+            let is = now
+                .label(scope, t)
+                .map_err(|_| Refused::at("not read", t))?;
+            if was == is {
+                continue;
+            }
+            if *t == LEDGER {
+                ledger_moved = true;
+                continue;
+            }
+            if VIS.contains(t) || *t == DIRECTORY {
+                return Err(Refused::at("written since", t));
+            }
+            moved.push((t, was));
+        }
+        if ledger_moved {
+            let was = self
+                .ledger_without_answers
+                .as_deref()
+                .ok_or(Refused::at("written since", &LEDGER))?;
+            let is = histories
+                .without_answers(store, scope, now)
+                .await
+                .map_err(|_| Refused::at("answer log not read", &LEDGER))?;
+            if was != is {
+                return Err(Refused::at("written since", &LEDGER));
+            }
+        }
+        if moved.is_empty() && !ledger_moved {
+            return Ok(Holds::Exact);
+        }
+        let checked = futures::future::join_all(moved.into_iter().map(|(t, was)| async move {
+            let from = match was.as_str() {
+                "-" => None,
+                id => Some(
+                    id.parse::<i64>()
+                        .map_err(|_| Refused::at("stored as no snapshot", t))?,
+                ),
+            };
+            let meta = histories.of(store, scope, t).await.map_err(|e| {
+                eprintln!("shared answers: {e}");
+                Refused::at("history not read", t)
+            })?;
+            appended_since(&meta, from).map_err(|why| Refused::at(why, t))
+        }))
+        .await;
+        checked
+            .into_iter()
+            .collect::<std::result::Result<(), Refused>>()?;
+        Ok(Holds::Since)
+    }
+}
+
+/// Tables' metadata as the catalog has them now, each loaded once (for one ask's parts): their histories, for
+/// [`appended_since`].
+#[derive(Default)]
+pub struct Histories(
+    tokio::sync::Mutex<HashMap<String, Arc<History>>>,
+    tokio::sync::OnceCell<std::result::Result<String, String>>,
+);
+
+/// One table's metadata, once loaded ([`Histories`]): what loading it failed with, else.
+type History = tokio::sync::OnceCell<std::result::Result<iceberg::spec::TableMetadataRef, String>>;
+
+impl Histories {
+    /// [`without_answers`] of `now`, worked out once.
+    async fn without_answers(
+        &self,
+        store: &Store,
+        scope: &Scope,
+        now: &Snapshots,
+    ) -> std::result::Result<String, String> {
+        self.1
+            .get_or_init(|| async {
+                without_answers(store, scope, now).await.map_err(|e| {
+                    eprintln!("shared answers: the ledger without answers not read: {e:#}");
+                    format!("{e:#}")
+                })
+            })
+            .await
+            .clone()
+    }
+
+    /// Table `t` of `scope` as the catalog has it now.
+    async fn of(
+        &self,
+        store: &Store,
+        scope: &Scope,
+        t: &Table,
+    ) -> std::result::Result<iceberg::spec::TableMetadataRef, String> {
+        let name = t.name(scope);
+        let cell = self.0.lock().await.entry(name.clone()).or_default().clone();
+        cell.get_or_init(|| async {
+            let ident = iceberg::TableIdent::new(
+                iceberg::NamespaceIdent::new(t.namespace(scope)),
+                t.1.to_string(),
+            );
+            store
+                .catalog()
+                .load_table(&ident)
+                .await
+                .map(|t| t.metadata_ref())
+                .map_err(|e| format!("{name} not loaded: {e}"))
+        })
+        .await
+        .clone()
+    }
+}
+
+/// The summary property memstore's own appends carry (`memstore_core`'s `APPEND_ID_PROP`).
+const APPEND_ID_PROP: &str = "memstore.append-id";
+/// The summary property memstore's rewrites carry (`memstore_core::offboard`'s `REWRITE_ID_PROP`).
+const REWRITE_ID_PROP: &str = "memstore.rewrite-id";
+
+/// Whether every snapshot of the table `meta` describes, after snapshot `from` (none: from the table's first) up to
+/// its current one, only added rows: Err(why) when one may have taken rows away, or `from` isn't on the current
+/// snapshot's line in the history the table keeps (`AMPUP_MEMORY_MAINTAIN_KEEP`: the newest 10 to 20 snapshots).
+///
+/// The operation alone doesn't tell: iceberg-rust 0.10 has no overwrite, so memstore commits its rewrites (an
+/// erasure, an offboarding, a purge, a compaction) as a fast append too, of a snapshot that lists only what it kept.
+/// A snapshot counts as added rows only when its operation is `append`, it carries the property memstore's own
+/// appends carry and not the one its rewrites carry, and its summary counts nothing deleted. Anything else refuses,
+/// a rewrite that kept every row too (no proof of that is written yet).
+pub fn appended_since(
+    meta: &iceberg::spec::TableMetadata,
+    from: Option<i64>,
+) -> std::result::Result<(), &'static str> {
+    let mut at = meta.current_snapshot().cloned();
+    loop {
+        let Some(s) = at else {
+            // The start of the table's line: only a state before any snapshot is on it here.
+            return match from {
+                None => Ok(()),
+                Some(_) => Err("not on the table's line"),
+            };
+        };
+        if Some(s.snapshot_id()) == from {
+            return Ok(());
+        }
+        let summary = s.summary();
+        let props = &summary.additional_properties;
+        let deleted = [
+            "deleted-data-files",
+            "deleted-records",
+            "removed-delete-files",
+            "added-delete-files",
+            "added-position-delete-files",
+            "added-equality-delete-files",
+            "added-position-deletes",
+            "added-equality-deletes",
+        ]
+        .iter()
+        .any(|k| props.get(*k).is_some_and(|v| v != "0"));
+        if summary.operation != iceberg::spec::Operation::Append
+            || !props.contains_key(APPEND_ID_PROP)
+            || props.contains_key(REWRITE_ID_PROP)
+            || deleted
+        {
+            return Err("rewritten since");
+        }
+        at = match s.parent_snapshot_id() {
+            None => None,
+            Some(p) => Some(
+                meta.snapshot_by_id(p)
+                    .cloned()
+                    .ok_or("its history expired")?,
+            ),
+        };
+    }
+}
+
+/// How often a part's answer is put again when its bytes are the same as the last put here ([`put_due`]): it moves
+/// the state it is stored with on, so a server reading it finds fewer tables moved since.
+pub const PUT_SAME_EVERY: Duration = Duration::from_secs(10);
+
+/// What a put put ([`PUT`]): the SHA-256 of the answer, and when.
+type Put = ([u8; 32], Instant);
+
+/// The puts this process made lately, by key.
+static PUT: LazyLock<Mutex<HashMap<String, Put>>> = LazyLock::new(Default::default);
+
+/// The puts [`PUT`] remembers at most.
+const PUT_HELD: usize = 10_000;
+
+/// Whether `answer` (a part's answer, without its state) is put under `key` now: when it differs from what this
+/// process last put there, or that was [`PUT_SAME_EVERY`] ago. Noted as put.
+pub fn put_due(key: &str, answer: &[u8]) -> bool {
+    let sum: [u8; 32] = Sha256::digest(answer).into();
+    let mut put = PUT.lock().unwrap();
+    if let Some((was, at)) = put.get(key)
+        && *was == sum
+        && at.elapsed() < PUT_SAME_EVERY
+    {
+        return false;
+    }
+    if put.len() >= PUT_HELD && !put.contains_key(key) {
+        put.retain(|_, (_, at)| at.elapsed() < PUT_SAME_EVERY);
+        if put.len() >= PUT_HELD {
+            put.clear();
+        }
+    }
+    put.insert(key.to_string(), (sum, Instant::now()));
+    true
+}
+
+/// The puts noted of the namespaces `which` holds true of are forgotten ([`put_due`]): their answers were purged,
+/// and the next answer worked out is put whatever it is.
+fn forget_puts(which: impl Fn(&str) -> bool) {
+    PUT.lock()
+        .unwrap()
+        .retain(|k, _| namespace_of(k).is_none_or(|ns| !which(ns)));
 }
 
 /// Who an answer is for, as a string the key hashes: the reader exactly, as a kept answer's key names them
@@ -986,7 +1546,7 @@ pub fn sharing(part: &str) -> Sharing {
     }
 }
 
-/// The class of Home's part `part` for reader `who` in `scope`, as the key ([`part_key`]) takes it: with
+/// The class of Home's part `part` for reader `who` in `scope`, as the key ([`last_key`]) takes it: with
 /// [`classes_on`], who may share it ([`sharing`]); else, and for a part each reader has their own of,
 /// [`reader_class`] followed by `standing` (what else the answer turns on of the reader: how they signed in,
 /// whether they read everyone's sessions, what the directory lets them read, as Home's key has them).

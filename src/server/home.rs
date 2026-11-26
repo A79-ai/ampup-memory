@@ -71,18 +71,23 @@
 //! memory's numbers differ between two readers.
 //!
 //! Shared between servers ([`crate::shared_answers`], when `AMPUP_MEMORY_SHARED_ANSWERS` names a store): each part's
-//! answer on main is also kept under a key naming the memory state durably (the snapshot id of every table the part
-//! reads, read before the state it is worked out from is pinned, and the hour) and who it is for ([`classes_of`]), so
-//! any server at the same state answers it without reading the memory again. An ask looks for its parts there after
-//! the asker's own answer kept here ([`at_once`]: before anything is pinned, every part asked for or none; then each
-//! part on its own as it is worked out, [`answer`]), and a part worked out is put there once its work is shown to be
-//! at the key's state: no part of it answered from an earlier state ([`crate::kept_answers::sharable`]) or failed,
-//! the tables' ids the same after it as before, and main's state the one built from them
-//! ([`crate::Store::pin_if_built`]). A part found is used only while the scope lost nothing here and its reviewed
+//! last answer on main is also kept there, one per part and who it is for ([`classes_of`]), overwritten by each put,
+//! with the memory state it was worked out at named durably (the snapshot id of every table the part reads, read
+//! before the state it is worked out from is pinned, and the hour). An ask looks for its parts there after the
+//! asker's own answer kept here ([`at_once`]: before anything is pinned, every part asked for or none; then each part
+//! on its own as it is worked out, [`answer`]), and takes one only with proof from the tables that memory lost nothing
+//! since its state ([`crate::shared_answers::Last::holds`]): every table a visibility state is built from, and the
+//! scope's ledger rows, as they were (any commit to the scope since refuses), and the others it reads moved by
+//! memstore's own appends alone. One whose tables moved so is the last answer memory lost nothing since, as a kept
+//! answer served while the next is worked out: the ask that takes one has the asker's answer worked out in the
+//! background ([`refresh`]) rather than kept as this state's. A part worked out is put there once its work is shown
+//! to be at the state it is stored with: no part of it answered from an earlier state
+//! ([`crate::kept_answers::sharable`]) or failed, the tables' ids the same after it as before, and main's state the
+//! one built from them ([`crate::Store::pin_if_built`]); only when its answer changed, or to move its state on
+//! ([`crate::shared_answers::put_due`]). A part found is used only while the scope lost nothing here and its reviewed
 //! memory didn't change here since the ids were read (the loss count and the review changes, as a kept answer is
-//! checked). The background work of a reader's answer looks there only for its first answer on this server: after
-//! that it works each part out and puts it again, so a part another server put from a state just before (all it
-//! could see then) is soon replaced.
+//! checked). The background work of a reader's answer looks there only for its first answer on this server, and
+//! takes only a part stored at the state it reads: after that it works each part out and puts it again.
 
 use std::future::Future;
 
@@ -263,8 +268,14 @@ pub(super) async fn at_once(
     crate::phases::mark("home key");
     watch(state, scope, reader, via, superuser, &key);
     let shared = async {
-        let shared = Shared::read(store, scope, reader.who, &standing, true).await?;
-        shared_whole(&shared, &wanted).await
+        let shared = Shared::read(store, scope, reader.who, &standing, Read::Since).await?;
+        let out = shared_whole(&shared, &wanted).await?;
+        // Answered from an earlier state memory lost nothing since: the asker's answer at this one is worked out
+        // in the background, for their next ask.
+        if shared.since() {
+            refresh(&scope.namespace(), &key);
+        }
+        Some(out)
     };
     let out = tokio::time::timeout(
         first_left(),
@@ -446,7 +457,7 @@ pub(super) async fn run(
             // The shared store's ids are read before the pin too ([`Shared::read`]).
             let pin = async {
                 let shared =
-                    Shared::read(store, session.scope(), reader.who, &standing, true).await;
+                    Shared::read(store, session.scope(), reader.who, &standing, Read::Since).await;
                 anyhow::Ok((shared, state_now(store, session.scope()).await?))
             };
             let (found, (at, _, s)) = match first {
@@ -492,8 +503,10 @@ pub(super) async fn run(
     // On main: a whole answer is the reader's kept answer, for their next ask; one with parts still pending has
     // its whole worked out in the background, for the ask again and the next open.
     if let Some((ns, key, at, generation)) = keep {
-        let whole =
-            wanted.len() == PARTS.len() && out["pending"].as_array().is_none_or(|p| p.is_empty());
+        // One with a part from an earlier state (the shared store's last answer) isn't this state's either.
+        let whole = wanted.len() == PARTS.len()
+            && out["pending"].as_array().is_none_or(|p| p.is_empty())
+            && !shared.as_ref().is_some_and(Shared::since);
         match whole {
             true => AHEAD.put(&ns, &key, at, generation, out.clone()),
             false => refresh(&ns, &key),
@@ -820,9 +833,7 @@ async fn shared_part(
     let Some(shared) = shared else {
         return work.await;
     };
-    if shared.read
-        && let Some(v) = shared.get(name).await
-    {
+    if let Some(v) = shared.get(name).await {
         return (!v.is_null()).then_some(v);
     }
     let (got, ok) = crate::kept_answers::sharable(work).await;
@@ -932,6 +943,8 @@ fn class_covers(part: &str, class: &str, v: &Value) -> bool {
 #[derive(Clone)]
 struct Shared {
     answers: Arc<dyn crate::shared_answers::SharedAnswers>,
+    /// The store the ids were read from: a part moved since its answer was stored has its history read there.
+    store: Store,
     scope: Scope,
     ids: crate::shared_answers::Snapshots,
     hour: i64,
@@ -943,11 +956,29 @@ struct Shared {
     guard: (crate::shared_answers::Losses, u64),
     /// When the ids were about to be read: a part is put only within [`crate::shared_answers::PUT_WITHIN`] of it.
     read_at: std::time::Instant,
-    /// Whether parts are looked for in the store before they are worked out (else they are only put there).
-    read: bool,
+    /// Which answers found in the store are taken before a part is worked out ([`Read`]).
+    read: Read,
+    /// Whether a part was answered from an earlier state memory lost nothing since ([`Read::Since`]): the asker's
+    /// answer is then worked out again in the background, not kept as this state's.
+    since: Arc<std::sync::atomic::AtomicBool>,
+    /// The histories of the tables parts found moved since their answers were stored, loaded once for every part.
+    histories: Arc<crate::shared_answers::Histories>,
     /// Each part's class ([`classes_of`]), worked out before the answer: a part is put only under the class worked
     /// out again after it, when the two are the same ([`Shared::put_later`]).
     classes: std::collections::HashMap<&'static str, String>,
+}
+
+/// Which answers found in the shared store are taken before a part is worked out ([`crate::shared_answers::Holds`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Read {
+    /// None: parts are only put there.
+    No,
+    /// One at the state read now (every table it reads as it was): the background work of a reader's first answer
+    /// on this server.
+    Exact,
+    /// Also the last one memory lost nothing since: an ask, answered at once, with the asker's next answer worked
+    /// out in the background ([`refresh`]).
+    Since,
 }
 
 /// Every table any of Home's parts reads ([`crate::shared_answers::PART_TABLES`]): one read of their ids per answer.
@@ -976,7 +1007,7 @@ impl Shared {
         scope: &Scope,
         who: &Principal,
         standing: &str,
-        read: bool,
+        read: Read,
     ) -> Option<Shared> {
         let answers = crate::shared_answers::handle()?;
         // The classes first: working one out may build main's state here, and a first build counts a loss (nothing
@@ -992,6 +1023,7 @@ impl Shared {
             .ok()?;
         Some(Shared {
             answers,
+            store: store.clone(),
             scope: scope.clone(),
             ids,
             hour,
@@ -1000,14 +1032,21 @@ impl Shared {
             guard,
             read_at,
             read,
+            since: Default::default(),
+            histories: Default::default(),
             classes,
         })
+    }
+
+    /// Whether a part was answered from an earlier state memory lost nothing since ([`Read::Since`]).
+    fn since(&self) -> bool {
+        self.since.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Part `part`'s key, under its class worked out before the answer: none for a part without one.
     fn key(&self, part: &str) -> Option<String> {
         let class = self.classes.get(part)?;
-        crate::shared_answers::part_key(&self.scope, part, class, &self.ids, self.hour)
+        crate::shared_answers::last_key(&self.scope, part, class)
             .map_err(|e| eprintln!("home: no shared key for {part} in {}: {e:#}", self.scope))
             .ok()
     }
@@ -1017,10 +1056,15 @@ impl Shared {
         guard_of(&self.scope) == self.guard
     }
 
-    /// Part `part`'s answer from the store (null: the reader may not read it), when it holds one at this state and
-    /// answers within [`SHARED_GET`]. A store that fails is one that holds none.
+    /// Part `part`'s answer from the store (null: the reader may not read it), when the one it holds may answer at
+    /// the state the ids name ([`crate::shared_answers::Last::holds`], as [`Read`] lets it) and it answers within
+    /// [`SHARED_GET`]. A store that fails is one that holds none.
     async fn get(&self, part: &str) -> Option<Value> {
+        if self.read == Read::No {
+            return None;
+        }
         let key = self.key(part)?;
+        let class = self.classes.get(part)?;
         let got = tokio::time::timeout(SHARED_GET, self.answers.get(&key)).await;
         let bytes = match got {
             Ok(Ok(Some(b))) => b,
@@ -1040,7 +1084,43 @@ impl Shared {
                 return None;
             }
         };
-        let mut v = serde_json::from_slice::<Value>(&bytes).ok()?;
+        let Some(last) = crate::shared_answers::Last::from_bytes(&bytes) else {
+            crate::phases::mark("home shared refused: not an answer");
+            return None;
+        };
+        let held = tokio::time::timeout(
+            SHARED_GET,
+            last.holds(
+                &self.store,
+                &self.scope,
+                part,
+                class,
+                self.hour,
+                &self.ids,
+                &self.histories,
+            ),
+        )
+        .await;
+        let holds = match held {
+            Ok(Ok(h)) => h,
+            Ok(Err(why)) => {
+                crate::phases::mark("home shared refused");
+                crate::phases::mark(why.why);
+                if let Some(t) = why.table {
+                    crate::phases::mark(t);
+                }
+                return None;
+            }
+            Err(_) => {
+                crate::phases::mark("home shared refused: slow");
+                return None;
+            }
+        };
+        if holds == crate::shared_answers::Holds::Since && self.read != Read::Since {
+            crate::phases::mark("home shared refused: moved since");
+            return None;
+        }
+        let mut v = last.answer;
         // What the dream's list says of the process that worked it out is this one's here.
         if part == "dream" {
             super::dream_review::as_here(&self.scope, &mut v);
@@ -1049,12 +1129,19 @@ impl Shared {
             crate::phases::mark("home shared refused: lost since");
             return None;
         }
-        crate::phases::mark("home shared hit");
+        match holds {
+            crate::shared_answers::Holds::Exact => crate::phases::mark("home shared hit"),
+            crate::shared_answers::Holds::Since => {
+                self.since.store(true, std::sync::atomic::Ordering::Relaxed);
+                crate::phases::mark("home shared hit since");
+            }
+        }
         Some(v)
     }
 
-    /// Puts the parts `worked` out at `session` (main pinned after the ids were read) in the store, in the
-    /// background, once shown to be at the ids' state: the ids read again the same, main's state the one a pin now
+    /// Puts the parts `worked` out at `session` (main pinned after the ids were read) in the store, each as its last
+    /// answer with the ids it is at ([`crate::shared_answers::Last`]), in the background, once shown to be at the
+    /// ids' state: the ids read again the same, main's state the one a pin now
     /// would serve, built from the tables as they are now ([`Store::pin_if_built`]: not a state served while the next
     /// is built), and nothing lost here since. Until that state stops holding ([`crate::shared_answers::expiry_for`],
     /// worked out once for every part).
@@ -1081,6 +1168,11 @@ impl Shared {
             }
             let after = classes_of(&store, scope, &shared.who, &shared.standing).await;
             let ns = scope.namespace();
+            // Each part's answer holds while only the answer log commits ([`crate::shared_answers::without_answers`]).
+            let without_answers =
+                crate::shared_answers::without_answers(&store, scope, &shared.ids)
+                    .await
+                    .ok();
             for (part, v) in worked {
                 let class = shared.classes.get(part);
                 if class.is_none_or(|c| after.get(part) != Some(c) || !class_covers(part, c, &v)) {
@@ -1089,7 +1181,26 @@ impl Shared {
                 let Some(key) = shared.key(part) else {
                     continue;
                 };
-                let Ok(bytes) = serde_json::to_vec(&v) else {
+                // Only when its answer changed, or to move the state it is stored with on ([`put_due`]).
+                let Ok(answer) = serde_json::to_vec(&v) else {
+                    continue;
+                };
+                if !crate::shared_answers::put_due(&key, &answer) {
+                    continue;
+                }
+                let Some(class) = class else {
+                    continue;
+                };
+                let last = crate::shared_answers::Last::new(
+                    scope,
+                    part,
+                    class,
+                    shared.hour,
+                    &shared.ids,
+                    without_answers.clone(),
+                    v,
+                );
+                let Ok(bytes) = last.and_then(|l| l.to_bytes()) else {
                     continue;
                 };
                 // Not once the scope lost something since the ids were read (its purge may be done already), and
@@ -1100,7 +1211,7 @@ impl Shared {
                     shared.guard.0,
                     shared.read_at,
                     &key,
-                    bytes.into(),
+                    bytes,
                     until,
                 );
                 if let Err(e) = put.await {
@@ -1428,14 +1539,20 @@ async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<Worked>> 
 }
 
 /// The shared store's view for `w`'s next answer, read before its state is pinned: looked in for its parts only for
-/// its first answer on this server (after it, each is worked out and put again: see the module's doc).
+/// its first answer on this server, and only for those stored at the state read now (after it, each is worked out
+/// and put again: see the module's doc). Work in the background is what an ask answered from an earlier state has
+/// started, so it never takes one.
 async fn shared_of(store: &Store, w: &Watched) -> Option<Shared> {
     let reader = crate::browse::Reader {
         who: &w.who,
         every_session: w.every_session,
     };
     let standing = standing(store, &w.scope, reader, &w.via, w.superuser).await;
-    Shared::read(store, &w.scope, &w.who, &standing, w.worked.is_none()).await
+    let read = match w.worked {
+        None => Read::Exact,
+        Some(_) => Read::No,
+    };
+    Shared::read(store, &w.scope, &w.who, &standing, read).await
 }
 
 /// Works out `w`'s answer at main's state now, waiting `wait` for its parts; `again`: it is worked out once more at
