@@ -868,7 +868,7 @@ impl Store {
         for p in &open {
             let since: HashSet<&str> = match held {
                 true => {
-                    let before = reach_of(ledger, &p.base)?;
+                    let before = reach_of(ledger, &p.base);
                     numbered
                         .iter()
                         .filter(|(n, c)| match n {
@@ -2005,7 +2005,7 @@ impl Store {
             if branches.contains_key(p.branch.as_str()) || ledger.base(&p.branch).is_none() {
                 continue;
             }
-            let reach = reach_of(ledger, &ledger.heads(&p.branch))?;
+            let reach = reach_of(ledger, &ledger.heads(&p.branch));
             let own: HashSet<String> = reach
                 .without(graph, &main_reach)
                 .map(str::to_string)
@@ -4338,22 +4338,21 @@ fn proposals_shadow() -> bool {
 /// again in full, and fails if the full check finds an owner (`AMPUP_MEMORY_GOVERNANCE_ORACLE`: `1` on, `0` off;
 /// on by default in debug builds, so every test that commits to a scope with owners checks it, and off in release).
 /// [`Ledger::reach`]: with [`governance_oracle`] on, checked against a walk of the ledger's rows
-/// ([`Ledger::reachable`]), and an error where they differ.
-fn reach_of(ledger: &Ledger, from: &[String]) -> Result<Reach> {
+/// ([`Ledger::reachable`]), and a panic where they differ (as a branch's heads are checked: what a reader may see is
+/// worked out from these walks, so a difference is never let through as a logged line).
+fn reach_of(ledger: &Ledger, from: &[String]) -> Reach {
     let reach = ledger.reach(from);
     if governance_oracle() {
         let walked: HashSet<&str> = reach.ids(ledger.graph()).collect();
         let was = ledger.reachable(from);
-        if walked.len() != was.len() || !was.iter().all(|c| walked.contains(c.as_str())) {
-            eprintln!(
-                "governance oracle: the commit graph reaches {} commits from {from:?}, the ledger's rows {}",
-                walked.len(),
-                was.len()
-            );
-            anyhow::bail!("governance oracle: the commit graph's walk differs from the ledger's");
-        }
+        assert!(
+            walked.len() == was.len() && was.iter().all(|c| walked.contains(c.as_str())),
+            "governance oracle: the commit graph reaches {} commits from {from:?}, the ledger's rows {}",
+            walked.len(),
+            was.len()
+        );
     }
-    Ok(reach)
+    reach
 }
 
 pub(crate) fn governance_oracle() -> bool {
