@@ -26,7 +26,9 @@
 //! Requests: `{"op": "ls", "path": [...], "limit"?, "after"?}` lists a folder (children sorted by name,
 //! `after` the last name of the previous page) or, at `entities/<type>/<key>`, the entity's facts; at `entities`
 //! and `entities/<type>`, `"from"` (source prefixes) and `"by"` (a person, for the org's admins) narrow the
-//! entities and their counts to what was learned from those sources or that person ([`Narrow`]);
+//! entities and their counts to what was learned from those sources or that person ([`Narrow`]), and `"sources":
+//! true` at `entities` counts each type's records by source, `"facts": true` at `entities/<type>` lists each record's
+//! current facts with it ([`With`]);
 //! `{"op": "sources", "prefixes"?, "top"?}` says what each source taught the memory (`crate::learned_from`);
 //! `{"op": "entity", "path": [...]}` reads one entity as its page shows it (`crate::entity_page`);
 //! `{"op": "episode", "id": "..."}` reads one episode with the facts that cite it; `{"op": "branches"}` names
@@ -35,7 +37,7 @@
 //! the scope's schema on the branch read, with every version committed there; `{"op": "lessons", …}` what it
 //! learned, lesson by lesson, with each one's trail (`crate::lessons`, also `POST /lessons`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -196,6 +198,7 @@ pub async fn run(
                 .clamp(1, MAX_LIMIT);
             let after = req["after"].as_str();
             let narrow = Narrow::of(req, reader)?;
+            let with = With::of(req, &path)?;
             // The entities and their types, the sessions, the sources, the notes and the skills, unnarrowed: kept
             // ([`entities_kept`]).
             if narrow.is_empty()
@@ -206,9 +209,9 @@ pub async fn run(
                     _ => false,
                 }
             {
-                return entities_kept(store, session, reader, &path, limit, after).await;
+                return entities_kept(store, session, reader, &path, limit, after, with).await;
             }
-            ls(store, session, reader, &path, limit, after, &narrow).await
+            ls(store, session, reader, &path, limit, after, &narrow, with).await
         }
         // What each source taught the memory: its episodes, the facts drawn from them and the entities they are
         // about (`crate::learned_from`).
@@ -293,6 +296,54 @@ async fn branches(store: &Store, scope: &Scope, who: &Principal, build: bool) ->
         store.build_later(scope, unbuilt);
     }
     Ok(json!({"branches": out}))
+}
+
+/// What a listing of entities carries beside each child, in the one read (the Team page's ontology):
+/// - `sources: true` at `entities`: each type's records by the source they were learned from (`{"slack": 12}`), as
+///   one read of `entities` narrowed to each source (`from: "<source>:"`) would count them: a record counts under
+///   every source of the episodes its facts cite, of those episodes the caller may read.
+/// - `facts: true` at `entities/<type>`: each listed record's current facts (no `valid_to`), their predicate and value
+///   alone: what a sample of the record shows, in place of listing each record (`entities/<type>/<key>`) after.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct With {
+    sources: bool,
+    facts: bool,
+}
+
+impl With {
+    fn of(req: &Value, path: &[String]) -> Result<With> {
+        let flag = |k: &str| match &req[k] {
+            Value::Null | Value::Bool(false) => Ok(false),
+            Value::Bool(true) => Ok(true),
+            _ => Err(bad(format!("{k} is true or false"))),
+        };
+        let with = With {
+            sources: flag("sources")?,
+            facts: flag("facts")?,
+        };
+        let at = |n: usize| path.first().map(String::as_str) == Some("entities") && path.len() == n;
+        if with.sources && !at(1) {
+            return Err(bad(
+                "sources is for a listing of entities' types (path [\"entities\"])",
+            ));
+        }
+        if with.facts && !at(2) {
+            return Err(bad(
+                "facts is for a listing of one type's entities (path [\"entities\", type])",
+            ));
+        }
+        Ok(with)
+    }
+
+    /// As a kept answer's key has it.
+    fn key(self) -> &'static str {
+        match (self.sources, self.facts) {
+            (false, false) => "",
+            (true, false) => "sources",
+            (false, true) => "facts",
+            (true, true) => "sources facts",
+        }
+    }
 }
 
 /// What the Explorer's lists of entities are narrowed to (`ls` at `entities` and `entities/<type>`): the facts
@@ -447,6 +498,7 @@ async fn entities_kept(
     path: &[String],
     limit: usize,
     after: Option<&str>,
+    with: With,
 ) -> Result<Value> {
     let at = match session.on_main_now() {
         true => {
@@ -467,14 +519,19 @@ async fn entities_kept(
             limit,
             after,
             &Narrow::default(),
+            with,
         )
         .await;
     };
     let key = format!(
-        "{}\n{}\n{limit}\n{}",
+        "{}\n{}\n{limit}\n{}{}",
         crate::kept_answers::reader_key(reader.who),
         path.join("\u{1f}"),
-        after.unwrap_or_default()
+        after.unwrap_or_default(),
+        match with.key() {
+            "" => String::new(),
+            k => format!("\n{k}"),
+        }
     );
     let (store2, session2, who, every) = (
         store.clone(),
@@ -508,6 +565,7 @@ async fn entities_kept(
                     limit,
                     after.as_deref(),
                     &narrow,
+                    with,
                 )
                 .await
                 {
@@ -523,6 +581,7 @@ async fn entities_kept(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ls(
     store: &Store,
     session: &Session,
@@ -531,6 +590,7 @@ async fn ls(
     limit: usize,
     after: Option<&str>,
     narrow: &Narrow,
+    with: With,
 ) -> Result<Value> {
     let who = reader.who;
     let page = |mut children: Vec<Value>| {
@@ -729,11 +789,19 @@ async fn ls(
                     for (t, _) in entities.keys() {
                         *types.entry(t).or_default() += 1;
                     }
+                    let by_source = match with.sources {
+                        true => Some(by_source(&entities, &episodes(store, session, who).await?)),
+                        false => None,
+                    };
                     Ok(page(
                         types
                             .into_iter()
                             .map(|(t, n)| {
-                                json!({"name": t, "kind": "folder", "path": ["entities", t], "count": n})
+                                let mut c = json!({"name": t, "kind": "folder", "path": ["entities", t], "count": n});
+                                if let Some(by) = &by_source {
+                                    c["sources"] = json!(by.get(t).cloned().unwrap_or_default());
+                                }
+                                c
                             })
                             .collect(),
                     ))
@@ -759,7 +827,21 @@ async fn ls(
                     if children.is_empty() && narrow.is_empty() {
                         return Err(NotFound.into());
                     }
-                    named(store, session, who, page(children)).await
+                    let mut listed = page(children);
+                    if with.facts {
+                        for c in listed["children"].as_array_mut().into_iter().flatten() {
+                            let k = c["name"].as_str().unwrap_or_default();
+                            let held: Vec<Value> = entities
+                                .get(&(t.as_str(), k))
+                                .into_iter()
+                                .flatten()
+                                .filter(|f| f.valid_to.is_none())
+                                .map(|f| json!({"predicate": f.predicate, "value": f.value}))
+                                .collect();
+                            c["facts"] = json!(held);
+                        }
+                    }
+                    named(store, session, who, listed).await
                 }
                 _ => Err(NotFound.into()),
             }
@@ -1016,6 +1098,35 @@ fn by_entity(facts: &[Fact]) -> BTreeMap<(&str, &str), Vec<&Fact>> {
     let mut out: BTreeMap<(&str, &str), Vec<&Fact>> = BTreeMap::new();
     for f in facts {
         out.entry(split_entity(&f.entity)).or_default().push(f);
+    }
+    out
+}
+
+/// Each type's records by the source they were learned from ([`With::sources`]): a record counts once under each
+/// source (the first part of its name, `slack` of `slack:C09`) of the episodes its facts cite, of `eps`, the episodes
+/// the caller may read; an engine's own episodes name no source.
+fn by_source(
+    entities: &BTreeMap<(&str, &str), Vec<&Fact>>,
+    eps: &[Ep],
+) -> BTreeMap<String, BTreeMap<String, usize>> {
+    let source: HashMap<&str, &str> = eps
+        .iter()
+        .filter(|e| listed_source(&e.source))
+        .filter_map(|e| Some((e.id.as_str(), e.source.split_once(':')?.0)))
+        .collect();
+    let mut out: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    for ((t, _), fs) in entities {
+        let from: std::collections::BTreeSet<&str> = fs
+            .iter()
+            .flat_map(|f| f.source_episodes.iter())
+            .filter_map(|e| source.get(e.as_str()).copied())
+            .collect();
+        for s in from {
+            *out.entry(t.to_string())
+                .or_default()
+                .entry(s.to_string())
+                .or_default() += 1;
+        }
     }
     out
 }
