@@ -57,6 +57,7 @@ pub(super) async fn handle(
         true => Directory::behind(store).await?,
         false => Directory::load(store).await?,
     };
+    crate::phases::mark("dream directory");
     if !dir.is_admin(who.user(), via, org) {
         return Err(Refused(format!(
             "{} may not review org {org}'s dream (only its admins may)",
@@ -720,6 +721,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     let limit = req["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let vis = store.lagging_visibility(scope, MAIN).await?;
+    crate::phases::mark("dream state");
     let kept = LISTED
         .get(
             &scope.namespace(),
@@ -732,6 +734,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
             },
         )
         .await?;
+    crate::phases::mark("dream decisions kept");
     let all = &kept.decisions;
     // The newest pass that decided something, for the banner: the decisions that name it. Records from before
     // passes were named name none: theirs are those decided within an hour of the newest of them (the gate keeps
@@ -803,6 +806,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     let next = (start + limit < shown.len()).then(|| page.last().map(|d| d.id.clone()));
     let total = shown.len();
     let mut texts = share_texts(store, scope, page).await?;
+    crate::phases::mark("dream shares read");
     let page: Vec<Decision> = page
         .iter()
         .map(|d| Decision {
@@ -812,6 +816,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         .collect();
     let reasons = &kept.reasons;
     let shared_at = crate::keep::people_in(store, scope).await;
+    crate::phases::mark("dream people");
     Ok(json!({
         "decisions": page.iter().map(|d| view(d, reasons.get(&d.id), shared_at)).collect::<Vec<_>>(),
         "next_page": next.flatten(),

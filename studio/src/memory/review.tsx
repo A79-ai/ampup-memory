@@ -192,9 +192,13 @@ function Inbox({
   const cs = useRead(() => review.conflicts(sel, { limit: 1 }), [key]);
   // The conflicts on what the reader owns: Needs you lists a page of them and counts them all, as Home does.
   const own = useRead(() => review.conflicts(sel, { mine: true, limit: CONFLICT_PAGE }), [key]);
-  // The dream's decisions are its builders' (an org admin's): counts and the last pass, for the tabs and banner.
+  // The dream's decisions are its builders' (an org admin's): counts and the last pass, for the tabs and banner, and
+  // the first page of those waiting (Needs you reads the rest a page at a time).
   const ds = useRead(
-    () => (admin ? review.dream(sel, { status: "waiting", limit: 200 }) : Promise.resolve(null)),
+    () =>
+      admin
+        ? review.dream(sel, { status: "waiting", limit: WAITING_PAGE })
+        : Promise.resolve(null),
     [key, admin],
   );
   const [view, setView] = useChoice(
@@ -535,9 +539,29 @@ function NeedsYou({
 }) {
   // What you decided here stays in view, as decided, until you leave: the list read again holds only what waits.
   const [decided, setDecided] = useState<DreamDecision[]>([]);
-  const fresh = dream.data?.decisions ?? [];
+  // The pages read after the first (Show more), and where the next starts; a first page read again starts over.
+  const [more, setMore] = useState<{ pages: DreamDecision[]; next: string | null; loading: boolean }>({
+    pages: [],
+    next: null,
+    loading: false,
+  });
+  useEffect(
+    () => setMore({ pages: [], next: dream.data?.next_page ?? null, loading: false }),
+    [dream.data],
+  );
+  const first = dream.data?.decisions ?? [];
+  const fresh = [...first, ...more.pages.filter((d) => !first.some((w) => w.id === d.id))];
   const waiting = [...fresh, ...decided.filter((d) => !fresh.some((w) => w.id === d.id))];
   const waitingN = Math.max(dream.data?.counts.waiting ?? 0, fresh.length);
+  const showMore = () => {
+    if (!more.next) return;
+    setMore((m) => ({ ...m, loading: true }));
+    review.dream(sel, { status: "waiting", limit: WAITING_PAGE, after: more.next }).then(
+      (r) =>
+        setMore((m) => ({ pages: [...m.pages, ...r.decisions], next: r.next_page, loading: false })),
+      () => setMore((m) => ({ ...m, loading: false })),
+    );
+  };
   const mineToSettle = conflicts.data?.conflicts ?? [];
   const ownN = conflicts.data?.total ?? 0;
   // The conflicts on things others own (or no one does): not the reader's to do, though an admin may settle them.
@@ -606,6 +630,11 @@ function NeedsYou({
                   onFocus={onFocus}
                 />
               ))}
+              {more.next && (
+                <button className="btn rv-more" disabled={more.loading} onClick={showMore}>
+                  {more.loading ? "Loading…" : "Show more"}
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -1163,6 +1192,8 @@ type Read<T> = ReturnType<typeof useRead<T>>;
 
 /** How many conflicts one page shows. */
 const CONFLICT_PAGE = 50;
+/** The dream's decisions waiting for a builder that Needs you reads at a time. */
+const WAITING_PAGE = 30;
 
 function Conflicts({
   sel,
