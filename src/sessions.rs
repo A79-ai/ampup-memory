@@ -1280,6 +1280,13 @@ pub async fn flush() -> Result<usize> {
             dropped.len()
         );
         settle(&dropped).await;
+        // A loss in each scope they were held for, once they have left the buffer: an answer kept from a read that
+        // listed them (a Skills list, the lessons, the advice tallies) is never answered again.
+        let scopes: std::collections::BTreeSet<&String> =
+            dropped.iter().map(|((_, ns, _), _)| ns).collect();
+        for ns in scopes {
+            crate::count_lost(ns);
+        }
     }
     let mut written = 0;
     for ((_, ns, actor), (store, scope, rows, keys)) in groups {

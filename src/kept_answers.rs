@@ -128,6 +128,9 @@ pub struct At {
     pub pinned: Vec<String>,
     /// The scope's answer log as read before the answer was worked out, for an answer that reads it ([`Log`]).
     log: Option<Log>,
+    /// Other side tables the answer reads that are only added to except by a removal (the votes), as read before it
+    /// was worked out ([`At::reading`]): a batch of one gone since is a loss, as for the answer log.
+    tables: Vec<Log>,
     /// Whether the answer is over a window that ends when it is worked out ([`At::windowed`]).
     window: bool,
 }
@@ -142,9 +145,13 @@ pub struct Log(Arc<Vec<arrow_array::RecordBatch>>);
 impl Log {
     /// The log of `scope` as the next read of it would have it.
     pub async fn read(store: &crate::Store, scope: &crate::Scope) -> Result<Log> {
-        Ok(Log(store
-            .side_rows(&scope.namespace(), crate::QA_LOG)
-            .await?))
+        Self::read_table(store, scope, crate::QA_LOG).await
+    }
+
+    /// Side table `name` of `scope` (one only added to except by a removal, as the log is) as the next read of it
+    /// would have it: for [`At::reading`].
+    pub async fn read_table(store: &crate::Store, scope: &crate::Scope, name: &str) -> Result<Log> {
+        Ok(Log(store.side_rows(&scope.namespace(), name).await?))
     }
 
     /// Each batch's identity: its first column, shared by every read of the same data file.
@@ -194,6 +201,7 @@ impl At {
             removals: vis.removals,
             pinned: vec![],
             log: None,
+            tables: vec![],
             window: false,
         }
     }
@@ -205,6 +213,15 @@ impl At {
             window: true,
             ..self
         }
+    }
+
+    /// The same state, for an answer that also reads side table `table` ([`Log::read_table`], read before the answer
+    /// is worked out, after the mark): answered again at once only while it holds the same rows, and while the
+    /// next is worked out only while it lost none of them. A removal another server made (a person forgotten there
+    /// whose votes were all this scope held of them) counts no loss here, but takes its batches away.
+    pub fn reading(mut self, table: Log) -> At {
+        self.tables.push(table);
+        self
     }
 
     /// Whether an answer worked out at `self` `age` ago is answered as it is at `now`: the same state, and for an
@@ -243,6 +260,15 @@ impl At {
         }
         if self.pinned != now.pinned {
             return Some("kept answer not served: its pins moved");
+        }
+        if self.tables.len() != now.tables.len()
+            || self
+                .tables
+                .iter()
+                .zip(&now.tables)
+                .any(|(was, now)| !was.kept_in(now))
+        {
+            return Some("kept answer not served: a table it read lost rows");
         }
         match (&self.log, &now.log) {
             (None, None) => None,

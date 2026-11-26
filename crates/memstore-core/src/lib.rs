@@ -1641,6 +1641,12 @@ fn lost(ns: &str, under: bool) {
     count_loss(ns, under, true)
 }
 
+/// Scope namespace `ns` lost something this process made go that no removal here counts ([`LOSSES`]): rows held
+/// for the answer log and dropped rather than written (their asker disabled or removed since).
+pub fn count_lost(ns: &str) {
+    lost(ns, false)
+}
+
 /// [`lost`], telling [`on_loss`] only when `tell`.
 fn count_loss(ns: &str, under: bool, tell: bool) {
     {

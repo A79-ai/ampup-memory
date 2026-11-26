@@ -636,8 +636,9 @@ static LISTS: std::sync::LazyLock<crate::kept_answers::Kept<Vec<Value>>> =
 /// of the scope. Kept by the reader (who, and every group they read as), what they asked for, main's state, the
 /// sessions log (and the sessions held here for its next flush) and the votes: a session, a vote, a skill or a
 /// proposal written since is a newer state, answered as main moving on is (the last answer while the next is worked
-/// out in the background), and anything forgotten, retracted, erased or narrowed since is a loss, never answered
-/// from what was kept before it. A read of a branch or of a past state works its list out itself.
+/// out in the background), and anything forgotten, retracted, erased or narrowed since (here, or a session row or a
+/// vote another server took away) is a loss, never answered from what was kept before it. A read of a branch or of a
+/// past state works its list out itself.
 pub async fn list(
     store: &Store,
     session: &Session,
@@ -656,10 +657,11 @@ pub async fn list(
                     let mut at = crate::kept_answers::At::with_log(mark, &now, log);
                     let (held, newest) = crate::sessions::held_mark(store, scope);
                     at.heads.push(format!("held sessions {held} {newest}"));
-                    let votes = store.side_rows(&scope.namespace(), crate::FEEDBACK).await?;
-                    let rows: usize = votes.iter().map(|b| b.num_rows()).sum();
-                    at.heads.push(format!("votes {} {rows}", votes.len()));
-                    Some(at)
+                    // The votes, as the log is: one taken away since (a person forgotten on another server) is a
+                    // loss, never answered from before.
+                    let votes =
+                        crate::kept_answers::Log::read_table(store, scope, crate::FEEDBACK).await?;
+                    Some(at.reading(votes))
                 }
                 false => None,
             }
