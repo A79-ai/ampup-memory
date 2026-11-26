@@ -7408,8 +7408,11 @@ impl Store {
                     .entry(ns)
                     .or_insert_with(|| self.ledger_of(&snap.rows, ns));
                 let at = Instant::now();
-                let untouched = self.publications_untouched(scope, ids, ledger).await?;
-                steps.owners += at.elapsed();
+                let (untouched, timed) =
+                    crate::phases::timed(Box::pin(self.publications_untouched(scope, ids, ledger)))
+                        .await;
+                steps.checked(ns, at.elapsed(), timed.marks);
+                let untouched = untouched?;
                 if untouched {
                     cleared.insert(ns);
                 }
@@ -7436,8 +7439,11 @@ impl Store {
                 let recorded = latest.map_or(self.now(), |t| self.now().max(t + 1));
                 if *branch == MAIN && !cleared.contains(ns.as_str()) {
                     let at = Instant::now();
-                    let checked = self.authorize_publication(scope, id, &ps, ledger).await;
-                    steps.owners += at.elapsed();
+                    let (checked, timed) = crate::phases::timed(Box::pin(
+                        self.authorize_publication(scope, id, &ps, ledger),
+                    ))
+                    .await;
+                    steps.checked(ns, at.elapsed(), timed.marks);
                     if checked.is_err() {
                         steps.say(started.elapsed(), "refused");
                     }
@@ -14506,24 +14512,42 @@ static LEDGER_WAIT_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 /// Where one ledger append's time went ([`Store::append_ledger_rows`]): reading the ledger's snapshot, the owner
 /// checks, the compare-and-set append, over how many attempts (a lost race tries again from the snapshot). The rest
-/// is the ledger's rows read for each scope and their heads found.
+/// is the ledger's rows read for each scope and their heads found. The slowest owner check's steps are kept too, with
+/// its scope: the tables it read, main walked, the governance state folded, and the commits' impact.
 #[derive(Default)]
 struct LedgerSteps {
     attempts: u32,
     snapshot: Duration,
     owners: Duration,
     append: Duration,
+    /// The slowest owner check's scope, its steps as ms since it began, and how long it took.
+    slowest: Option<(String, String, u128)>,
 }
 
 impl LedgerSteps {
+    /// One owner check of `ns` done in `took`, its steps `marks` (`step ms, …`): kept when it is the slowest so far.
+    fn checked(&mut self, ns: &str, took: Duration, marks: String) {
+        self.owners += took;
+        let took = took.as_millis();
+        if self.slowest.as_ref().is_none_or(|(_, _, t)| took >= *t) {
+            self.slowest = Some((ns.to_string(), marks, took));
+        }
+    }
+
     /// Logs where the append's time went, when it took [`SLOW_COMMIT`] or longer.
     fn say(&self, took: Duration, how: &str) {
         if took < SLOW_COMMIT {
             return;
         }
         let rest = took.saturating_sub(self.snapshot + self.owners + self.append);
+        let slowest = match &self.slowest {
+            Some((ns, marks, took)) if !marks.is_empty() => {
+                format!(" (slowest owner check, of {ns}, ms since it began: {marks}, done {took})")
+            }
+            _ => String::new(),
+        };
         eprintln!(
-            "ledger append {how} in {} ms over {} attempts: snapshot {} ms, ledger rows and heads {} ms, owner checks {} ms, append {} ms",
+            "ledger append {how} in {} ms over {} attempts: snapshot {} ms, ledger rows and heads {} ms, owner checks {} ms, append {} ms{slowest}",
             took.as_millis(),
             self.attempts,
             self.snapshot.as_millis(),

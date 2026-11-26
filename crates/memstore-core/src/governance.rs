@@ -719,7 +719,13 @@ impl Store {
     /// check and the commits' own read them from this one round trip. Without owners nothing more is loaded.
     async fn check_state(&self, scope: &Scope, ledger: &Ledger) -> Result<State> {
         let rows = self.governance_rows(scope, TABLE).await?;
-        if !fold(&rows, ledger)?.owners.is_empty() {
+        crate::phases::mark("governance read");
+        // What main sees, walked once for the ledger ([`Ledger::main_visible`]) and timed on its own.
+        let main = ledger.main_visible();
+        crate::phases::mark("main walked");
+        let owned = !fold_seen(&rows, ledger, &main)?.owners.is_empty();
+        crate::phases::mark("owners folded");
+        if owned {
             futures::future::try_join_all(
                 [
                     EPISODES,
@@ -733,6 +739,7 @@ impl Store {
                 .map(|t| self.governance_rows(scope, t)),
             )
             .await?;
+            crate::phases::mark("checked tables read");
         }
         self.governance_state(scope, ledger).await
     }
@@ -3630,6 +3637,7 @@ impl Store {
         let new: HashSet<String> = ids.iter().cloned().collect();
         let checked = Instant::now();
         let impact = self.governance_impact(scope, &new, &main, &state).await?;
+        crate::phases::mark("impact");
         if checked.elapsed() > Duration::from_secs(1) {
             eprintln!(
                 "publication check of {} commits in {scope} took {} ms ({} owned changes)",
@@ -3690,8 +3698,10 @@ impl Store {
             );
         }
         new.insert(commit.into());
+        crate::phases::mark("what it brings to main");
         let checked = Instant::now();
         let impact = self.governance_impact(scope, &new, &main, &state).await?;
+        crate::phases::mark("impact");
         // It runs inside the ledger's compare-and-set: a slow check is a slow (and retried) commit.
         if checked.elapsed() > Duration::from_secs(1) {
             eprintln!(
