@@ -2067,6 +2067,15 @@ pub async fn serve_with(
     {
         tokio::spawn(crate::running::watch_jumps(allocated, jump_mb << 20));
     }
+    // A stall of the async runtime of `AMPUP_MEMORY_STALL_MS` (default 1000) or more, with why and what ran then
+    // (`crate::running`); 0 turns it off.
+    let stall_ms = std::env::var("AMPUP_MEMORY_STALL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(1000);
+    if stall_ms > 0 {
+        crate::running::watch_stalls(std::time::Duration::from_millis(stall_ms));
+    }
     if memory_every > 0 {
         let st = state.clone();
         tokio::spawn(async move {
