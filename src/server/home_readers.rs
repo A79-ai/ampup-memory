@@ -13,8 +13,12 @@
 //!   write per read. How many reads it didn't write down, and why, it logs with each write. Every write ([`store_readers`]) merges with what other servers wrote, keeps only
 //!   readers who still read the scope (left, disabled or aged-out ones go), and checks the file again after it.
 //! - **Their reads.** Beside each reader, the other Studio reads they made on main that answer from a kept answer
-//!   (the listings, the advice list and page, the lessons, what each source taught), as they asked them ([`read`],
-//!   [`replayable`]), in fixed shapes alone: never a name, a key, a cursor or a path into memory.
+//!   (the listings, the Team page's counts by source and a schema type's records with their facts, the advice list
+//!   and page, the lessons, what each source taught, the Skills list, and an admin's Traces and Not answered), as they
+//!   asked them ([`read`], [`admin_read`], [`replayable`]), in fixed shapes alone: never a name, a key, a cursor or a
+//!   path into memory. An admin's read is made again through `/admin`, as they are signed in there, which checks
+//!   again that they may make it. The dream's decisions and the conflicts count need no record: Home's parts read
+//!   them through the same kept answers, under the same reader, so a primed Home primes them.
 //! - **Primed.** At start, each scope's readers who still read it as they did (the directory still gives them the
 //!   scope, they aren't disabled) have their Home, their count and list of proposals and those reads worked out, as they ask
 //!   them, [`prime_at_once`] readers at a time. A scope with readers has its skills' summaries read beside them.
@@ -206,7 +210,8 @@ pub(super) fn seen(
 }
 
 /// Another Studio read `req` on `scope`'s main by `who`: noted beside them when it answers from a kept answer and
-/// names no one else ([`replayable`]), so a new server works it out for them too.
+/// names no one else ([`replayable`]; a type's listing only of a type the scope's schema, `schema`, defines), so a new
+/// server works it out for them too.
 pub(super) fn read(
     state: &Arc<State>,
     scope: &Scope,
@@ -214,19 +219,62 @@ pub(super) fn read(
     via: &SignIn,
     superuser: bool,
     req: &Value,
+    schema: Option<&crate::query::schema::Schema>,
 ) {
-    if let Some(q) = replayable(req) {
+    if let Some(q) = replayable(req)
+        && typed_in(&q, schema)
+    {
         note(state, scope, who, via, superuser, Some(q));
     }
 }
 
-/// A Studio read (`/browse`, `/lessons`, `/advice/list`, the MCP `list_advice`, the Skills list) a warm-up may make
-/// again as its reader: one that answers from a kept answer, in one of a few fixed shapes, as it was asked. Only
-/// these fields, each a number, a boolean or one of a few fixed words, never a name, a key, a cursor or a path into
-/// memory (so nothing recorded outlives what it named): the top of the entities, sessions, sources, notes or skills
-/// (`ls`, with its `limit`), the advice list by its space (the rest only filters what is kept), the advice page over
-/// some days, the lessons (their space, days, page and how they are shown), what the sources taught (`top`), and the
-/// Skills list (its origin, whether only those proposed). Anything else isn't recorded.
+/// A read of org `org`'s memory through `/admin` by `who` (as `/admin` signs them in, before any scope is chosen):
+/// noted beside them as a read of the org's scope when it is one a warm-up makes again ([`replayable`]: the lists of
+/// Traces and Not answered).
+pub(super) fn admin_read(
+    state: &Arc<State>,
+    org: &str,
+    who: &Principal,
+    via: &SignIn,
+    superuser: bool,
+    req: &Value,
+) {
+    let Ok(scope) = Scope::org(org) else {
+        return;
+    };
+    if req["org"].as_str() == Some(org)
+        && let Some(q) = replayable(req)
+        && admin_op(&q)
+    {
+        note(state, &scope, who, via, superuser, Some(q));
+    }
+}
+
+/// Whether `q` ([`replayable`]) is read through `/admin`, as its reader is signed in before a scope is chosen
+/// ([`signed_in_as`]), rather than through a read of the scope ([`principal_of`]).
+fn admin_op(q: &Value) -> bool {
+    q["op"] == "activity"
+}
+
+/// Whether `q` names only types `schema` defines: a listing of one type's entities (`ls` at `entities/<type>`) is made
+/// again only for a type of the scope's schema, a name of its configuration and never one of memory.
+fn typed_in(q: &Value, schema: Option<&crate::query::schema::Schema>) -> bool {
+    match q["path"].get(1).and_then(Value::as_str) {
+        None => true,
+        Some(t) => schema.is_some_and(|s| s.types.contains_key(t)),
+    }
+}
+
+/// A Studio read (`/browse`, `/lessons`, `/advice/list`, the MCP `list_advice`, the Skills list, `/admin`'s activity) a
+/// warm-up may make again as its reader: one that answers from a kept answer, in one of a few fixed shapes, as it was
+/// asked. Only these fields, each a number, a boolean or one of a few fixed words, never a name, a key, a cursor or a
+/// path into memory (so nothing recorded outlives what it named): the top of the entities (with each type's records
+/// by source, `sources`), sessions, sources, notes or skills (`ls`, with its `limit`), one type's entities with their
+/// facts (`facts`; the type a word, made again only when the scope's schema defines it, [`typed_in`]), the advice list
+/// by its space (the rest only filters what is kept), the advice page over some days, the lessons (their space, days,
+/// page and how they are shown), what the sources taught (`top`), the Skills list (its origin, whether only those
+/// proposed), and the org's activity as Traces and Not answered list it (`light`, its window, page size and whether
+/// only what wasn't answered: never one person's, one entry, a team's or a later page). Anything else isn't recorded.
 fn replayable(req: &Value) -> Option<Value> {
     let o = req.as_object()?;
     let op = o.get("op")?.as_str()?;
@@ -244,16 +292,30 @@ fn replayable(req: &Value) -> Option<Value> {
                     && matches!(v, Value::Null | Value::Bool(_) | Value::Number(_)))
         })
     };
+    // A type's name as a schema writes one: a short word, never an entity's key.
+    let a_type = |t: &str| {
+        !t.is_empty()
+            && t.len() <= 64
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    };
     let spaces = ["mine", "team", "all"];
     let ok = match op {
         "ls" => {
-            only(&["limit"], &["path"])
-                && o.get("path").and_then(Value::as_array).is_some_and(|p| {
-                    p.len() == 1
-                        && p[0].as_str().is_some_and(|f| {
+            let flag = |k: &str| o.get(k).is_some_and(|v| v == true);
+            only(&["limit", "sources", "facts"], &["path"])
+                && match o.get("path").and_then(Value::as_array).map(Vec::as_slice) {
+                    Some([f]) => {
+                        f.as_str().is_some_and(|f| {
                             ["entities", "sessions", "sources", "notes", "skills"].contains(&f)
-                        })
-                })
+                                && (f == "entities" || !flag("sources"))
+                        }) && !flag("facts")
+                    }
+                    Some([e, t]) => {
+                        e == "entities" && t.as_str().is_some_and(a_type) && !flag("sources")
+                    }
+                    _ => false,
+                }
         }
         "advice" => {
             return Some(
@@ -273,6 +335,22 @@ fn replayable(req: &Value) -> Option<Value> {
         }
         "sources" => only(&["top"], &[]),
         "skills_list" => only(&["proposed"], &["origin"]) && words("origin", &["repo", "compiled"]),
+        // The org is the scope it is recorded under, never kept in the read.
+        "activity" => {
+            if o.get("light") != Some(&Value::Bool(true))
+                || !o.iter().all(|(k, v)| {
+                    k == "org"
+                        || k == "op"
+                        || ["light", "since_secs", "limit", "gaps_only"].contains(&k.as_str())
+                            && matches!(v, Value::Null | Value::Bool(_) | Value::Number(_))
+                })
+            {
+                return None;
+            }
+            let mut q = req.clone();
+            q.as_object_mut()?.remove("org");
+            return Some(q);
+        }
         _ => false,
     };
     ok.then(|| req.clone())
@@ -287,13 +365,38 @@ async fn prune(state: &Arc<State>, store: &Store, scope: &Scope) -> Result<()> {
     Ok(())
 }
 
-/// Makes `q` ([`replayable`]) again as `reader`, through the request's own code: the Skills list's, or browse's.
+/// Makes `q` ([`replayable`]) again as `reader`, through the request's own code: the Skills list's, `/admin`'s (as
+/// `admin`, signed in by `via`, in `scope`'s org: it checks again that they may read it), or browse's.
+#[allow(clippy::too_many_arguments)]
 async fn replay(
+    state: &Arc<State>,
     store: &Store,
     session: &Session,
+    scope: &Scope,
     reader: crate::browse::Reader<'_>,
+    admin: &Principal,
+    via: &SignIn,
     q: &Value,
 ) -> Result<()> {
+    if admin_op(q) {
+        let Some(org) = scope.org_name() else {
+            anyhow::bail!("an org's read, of no org");
+        };
+        let mut body = q.clone();
+        body["org"] = json!(org);
+        Box::pin(directory_change(
+            state,
+            admin,
+            via,
+            false,
+            body.to_string().as_bytes(),
+        ))
+        .await?;
+        return Ok(());
+    }
+    if !typed_in(q, session.schema().as_deref()) {
+        anyhow::bail!("a type the schema no longer defines");
+    }
     match q["op"].as_str() {
         Some("skills_list") => {
             let origin = match q["origin"].as_str() {
@@ -337,7 +440,10 @@ fn note(
     };
     // Nor one whose groups aren't those a warm-up would work out for them (a scope the request named itself, say):
     // nothing primed for them could match their ask.
-    let derived = principal_of(state, who.user(), via, scope);
+    let derived = match read.as_ref().is_some_and(admin_op) {
+        true => signed_in_as(state, who.user(), via),
+        false => principal_of(state, who.user(), via, scope),
+    };
     if crate::kept_answers::reader_key(&derived) != crate::kept_answers::reader_key(who) {
         NOT_WRITTEN.other_key.fetch_add(1, Relaxed);
         return;
@@ -588,11 +694,10 @@ fn canonical(mut r: RecentReader) -> Option<RecentReader> {
     Some(r)
 }
 
-/// Who `user`, signed in by `via`, reads `scope` as: the groups a request of theirs holds, worked out as a request
-/// works them out (the closures as this server holds them, and the org's own group where the directory gave them
-/// the scope), never as written down, reading all of it for a super admin's own sign-in (`via` says one only while this
-/// server lists them as one: [`SignedIn::sign_in`]). A local server's one caller holds the server's groups.
-fn principal_of(state: &State, user: &str, via: &SignIn, scope: &Scope) -> Principal {
+/// Who `user`, signed in by `via`, is as a request signs them in, before any scope is chosen (what `/admin` reads as):
+/// the groups worked out as a request works them out (the closures as this server holds them), never as written
+/// down. A local server's one caller holds the server's groups.
+fn signed_in_as(state: &State, user: &str, via: &SignIn) -> Principal {
     if via.local_admin.is_some() {
         return Principal::from_parts(user.to_string(), state.groups.clone());
     }
@@ -604,7 +709,14 @@ fn principal_of(state: &State, user: &str, via: &SignIn, scope: &Scope) -> Princ
         true => vec![],
         false => state.closures.apply(user, vec![]),
     };
-    let mut who = Principal::from_parts(user.to_string(), groups);
+    Principal::from_parts(user.to_string(), groups)
+}
+
+/// Who `user`, signed in by `via`, reads `scope` as: [`signed_in_as`], with the org's own group where the directory
+/// gave them the scope, as a request's read of the scope holds it, reading all of it for a super admin's own sign-in
+/// (`via` says one only while this server lists them as one: [`SignedIn::sign_in`]).
+fn principal_of(state: &State, user: &str, via: &SignIn, scope: &Scope) -> Principal {
+    let mut who = signed_in_as(state, user, via);
     if !state.fixed()
         && let Some(org) = scope.org_name()
     {
@@ -783,11 +895,8 @@ pub(super) async fn prime_readers(
                             // they are and every group they read as, as there. `/admin` signs a super admin in
                             // without reading all, so neither do these.
                             if let Some(org) = scope.org_name() {
-                                let as_admin_reads = Principal::from_parts(
-                                    who.user().to_string(),
-                                    who.groups().to_vec(),
-                                );
-                                let member = as_member(&as_admin_reads, org);
+                                let member =
+                                    as_member(&signed_in_as(&state, who.user(), &via), org);
                                 governance::waiting_kept(&store, &scope, &member).await?;
                                 governance::proposals_kept(&store, &scope, &member).await?;
                             }
@@ -796,9 +905,17 @@ pub(super) async fn prime_readers(
                                 let session =
                                     crate::workspace::read_session(&store, &scope, None, None)
                                         .await?;
+                                // As `/admin` signs them in, for its reads.
+                                let admin = signed_in_as(&state, who.user(), &via);
                                 for q in &reads {
-                                    // One that fails (a folder gone since) is left to its next read.
-                                    if replay(&store, &session, reader, q).await.is_ok() {
+                                    // One that fails (a folder gone since, an admin's read they may no longer make)
+                                    // is left to its next read.
+                                    if replay(
+                                        &state, &store, &session, &scope, reader, &admin, &via, q,
+                                    )
+                                    .await
+                                    .is_ok()
+                                    {
                                         reads_done
                                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     }

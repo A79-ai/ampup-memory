@@ -7297,6 +7297,10 @@ async fn handle(
             match directory_change(&state, &who, &via, superuser, &body).await {
                 Ok(v) => {
                     record_signin(&state, &who, &via, org);
+                    // A Studio list of the org's activity, noted beside its reader for a new server to make again.
+                    if let Some(org) = named.as_deref() {
+                        home_readers::admin_read(&state, org, &who, &via, superuser, &req);
+                    }
                     reply(StatusCode::OK, v)
                 }
                 // A dream job asked for an org past its limits (`dream_jobs::handle`).
@@ -8270,7 +8274,7 @@ async fn handle(
             && r["params"]["name"] == "list_advice"
         {
             let q = json!({"op": "advice", "space": r["params"]["arguments"]["space"]});
-            home_readers::read(&state, &scope, &who, &via, superuser, &q);
+            home_readers::read(&state, &scope, &who, &via, superuser, &q, None);
         }
         let began = Instant::now();
         let answer = mcp(
@@ -9172,7 +9176,7 @@ async fn handle(
         // The Skills list on main, noted beside its reader so a new server works it out for them before it is ready.
         if view.is_main() && args["op"].as_str().unwrap_or("list") == "list" {
             let q = json!({"op": "skills_list", "origin": args["origin"], "proposed": args["proposed"]});
-            home_readers::read(&state, &scope, &who, &via, superuser, &q);
+            home_readers::read(&state, &scope, &who, &via, superuser, &q, None);
         }
         let done = skill_review_op(&store, &session, &scope, &who, &args, may_review, learns).await;
         return Ok(match done {
@@ -9331,7 +9335,16 @@ async fn handle(
         }
         // A Studio read on main, noted beside its reader so a new server works it out for them before it is ready.
         if view.is_main() {
-            home_readers::read(&state, &scope, &who, &via, superuser, &req);
+            let schema = session.schema();
+            home_readers::read(
+                &state,
+                &scope,
+                &who,
+                &via,
+                superuser,
+                &req,
+                schema.as_deref(),
+            );
         }
         // Boxed: browse's future is large, and inline it would grow the handler's for every request.
         return Ok(

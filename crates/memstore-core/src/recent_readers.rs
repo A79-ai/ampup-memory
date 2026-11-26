@@ -32,7 +32,7 @@ pub const KEPT_FOR: Duration = Duration::from_secs(24 * 3600);
 pub const MAX_READERS: usize = 20;
 
 /// How many of a reader's Studio reads are kept, the newest first.
-pub const MAX_READS: usize = 12;
+pub const MAX_READS: usize = 24;
 
 /// One reader, as the server that answered them wrote them down.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

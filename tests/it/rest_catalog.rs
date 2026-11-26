@@ -1683,11 +1683,12 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
 /// episode; Gina's is answered at once without her old group's episode; Dan and Fay are refused. Alice, demoted after
 /// B worked hers out as an admin, and Bob, made an admin after it worked his out as a member, are each answered their
 /// Home as they stand now on their first ask. Erin, who never opened Home, gets hers worked out for her. Bob's and
-/// Alice's other Studio reads (their sources listing, Bob's Skills list) are made again at start as each of them, and
-/// answered from what was kept (the server's count of kept answers served moves for them, and not for Erin's): each
-/// first listing on B holds only what its reader reads; the skills' summaries read at start list Bob's skill to him
-/// alone. Sam and Sue (a member) open Home through A as super admins, reading all of the org: B, which lists Sam alone
-/// as one, works Sam's out as one reading all, and Sue's as the member she signs in as there, without Bob's episode.
+/// Alice's other Studio reads (their sources listing, Bob's Skills list, Alice's Traces, an admin's read through
+/// `/admin`) are made again at start as each of them, and answered from what was kept (the server's count of kept
+/// answers served moves for them, and not for Erin's): each first listing on B holds only what its reader reads; the
+/// skills' summaries read at start list Bob's skill to him alone; Alice, once demoted, reads Traces no more. Sam and Sue (a member) open
+/// Home through A as super admins, reading all of the org: B, which lists Sam alone as one, works Sam's out as one
+/// reading all, and Sue's as the member she signs in as there, without Bob's episode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     let Some(rest) =
@@ -1857,6 +1858,10 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         status == 200 && l.contains(&format!("{secret}skill")),
         "bob's Skills list on A: {l}"
     );
+    // Alice, the org's admin, opens Traces on A: the org's activity as the list reads it, through `/admin`.
+    let traces = json!({"op": "activity", "org": org, "light": true, "limit": 50});
+    let (status, body) = admin_as(a, &alice, &traces).await;
+    assert_eq!(status, 200, "alice's Traces on A: {body}");
     // And the folder of his source: a read that names memory, never written down.
     let (status, l) = post(
         &format!("{a}/browse{sel}"),
@@ -1901,7 +1906,7 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     let (as_a_left, ok) = wait_until(
         Duration::from_secs(30),
         || async { store.recent_readers(&scope).await.unwrap() },
-        |l| l.len() == 7 && reads_of(l, "bob@acme.com") == 2 && reads_of(l, "alice@acme.com") == 1,
+        |l| l.len() == 7 && reads_of(l, "bob@acme.com") == 2 && reads_of(l, "alice@acme.com") == 2,
     )
     .await;
     assert!(ok, "A never wrote all seven and their reads: {as_a_left:?}");
@@ -2011,7 +2016,7 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     // listing on B is its reader's alone, and answered from what B kept for its reader (the count of kept answers
     // served moves), which Erin's, never made at start, isn't.
     assert!(
-        line.contains("3 of their 3 other Studio reads"),
+        line.contains("4 of their 4 other Studio reads"),
         "B didn't list Alice's and Bob's sources at start: {line}"
     );
     let served = || {
@@ -2133,12 +2138,28 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         h["kept"].is_object(),
         "sue's first Home on B wasn't worked out at start as the member she is there: {h}"
     );
-    // Alice, demoted after B worked hers out as an admin: her first Home is a member's, worked out for her now.
+    // Alice's Traces, made again at start as she, an admin, read them: her first on B is answered from what was kept.
+    let before = served().await;
+    let (status, body) = admin_as(&b, &alice, &traces).await;
+    assert_eq!(status, 200, "alice's Traces on B: {body}");
+    assert!(
+        served().await > before,
+        "alice's first Traces on B weren't the ones made at start"
+    );
+    // Alice, demoted after B worked hers out as an admin: her first Home is a member's, worked out for her now, and
+    // she reads the org's activity no more.
     admin(
         &b,
         json!({"op": "add_member", "org": org, "user": "alice@acme.com", "role": "member"}),
     )
     .await;
+    for (who, bearer) in [("alice", &alice), ("bob", &bob)] {
+        let (status, body) = admin_as(&b, bearer, &traces).await;
+        assert!(
+            status != 200 && body.get("entries").is_none(),
+            "{who}, not an admin, read the org's activity on B: {status} {body}"
+        );
+    }
     let pending = |h: &Value, part: &str| {
         h["pending"]
             .as_array()
