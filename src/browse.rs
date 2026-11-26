@@ -405,6 +405,11 @@ async fn usage_kept(
 static ENTITIES: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
     std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
 
+/// [`ENTITIES`] for the skills (`ls skills`): the Skills page's list, a page's summary kept for a return visit within
+/// the hour ([`crate::kept_answers::Kept::summary`]).
+static SKILLS: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
+
 /// `ls` of `entities` or `entities/<type>`, of `sessions` (and its folders) or of `skills`, unnarrowed, kept by memory
 /// state ([`crate::kept_answers`]) for main as it is now: listing them reads every fact, every episode or every
 /// routing index the reader may read. Kept by the reader (who, and every group they read
@@ -451,8 +456,13 @@ async fn entities_kept(
         reader.who.clone(),
         reader.every_session,
     );
+    let kept: &'static crate::kept_answers::Kept<Option<Value>> =
+        match path.first().map(String::as_str) {
+            Some("skills") => &SKILLS,
+            _ => &ENTITIES,
+        };
     let (path, after) = (path.to_vec(), after.map(String::from));
-    let listed = ENTITIES
+    let listed = kept
         .get(
             &session.scope().namespace(),
             &key,
