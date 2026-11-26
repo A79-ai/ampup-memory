@@ -7297,9 +7297,17 @@ async fn handle(
             match directory_change(&state, &who, &via, superuser, &body).await {
                 Ok(v) => {
                     record_signin(&state, &who, &via, org);
-                    // A Studio list of the org's activity, noted beside its reader for a new server to make again.
-                    if let Some(org) = named.as_deref() {
-                        home_readers::admin_read(&state, org, &who, &via, superuser, &req);
+                    // A Studio list of the org's activity, noted beside its reader for a new server to make again, as
+                    // a read of the org an alias names.
+                    if let Some(named) = named.as_deref()
+                        && req["op"] == "activity"
+                    {
+                        let store = state.store.read().unwrap().clone();
+                        if let Ok(f) = store.directory_behind().await
+                            && let Some(org) = f.dir.org_named(named)
+                        {
+                            home_readers::admin_read(&state, org, &who, &via, superuser, &req);
+                        }
                     }
                     reply(StatusCode::OK, v)
                 }

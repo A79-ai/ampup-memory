@@ -221,7 +221,9 @@ pub(super) fn read(
     req: &Value,
     schema: Option<&crate::query::schema::Schema>,
 ) {
+    // An `/admin` read is recorded by `/admin` alone ([`admin_read`]), whatever a scope's read was asked as.
     if let Some(q) = replayable(req)
+        && !admin_op(&q)
         && typed_in(&q, schema)
     {
         note(state, scope, who, via, superuser, Some(q));
@@ -230,7 +232,7 @@ pub(super) fn read(
 
 /// A read of org `org`'s memory through `/admin` by `who` (as `/admin` signs them in, before any scope is chosen):
 /// noted beside them as a read of the org's scope when it is one a warm-up makes again ([`replayable`]: the lists of
-/// Traces and Not answered).
+/// Traces and Not answered). `org` is the org's own name, an alias the request named already taken as it.
 pub(super) fn admin_read(
     state: &Arc<State>,
     org: &str,
@@ -242,8 +244,7 @@ pub(super) fn admin_read(
     let Ok(scope) = Scope::org(org) else {
         return;
     };
-    if req["org"].as_str() == Some(org)
-        && let Some(q) = replayable(req)
+    if let Some(q) = replayable(req)
         && admin_op(&q)
     {
         note(state, &scope, who, via, superuser, Some(q));
@@ -657,11 +658,17 @@ async fn store_readers(
     scope: &Scope,
     readers: Vec<RecentReader>,
 ) -> Result<Option<Vec<RecentReader>>> {
+    // A type's listing is kept only while the scope's schema defines the type: one it dropped leaves the file here.
+    let schema = store.schema(scope, crate::MAIN).await?;
     let still = |dir: Option<&crate::people::directory::Directory>, readers: Vec<RecentReader>| {
         crate::recent_readers::bounded(
             readers
                 .into_iter()
                 .filter(|r| reader_of(state, dir, scope, r).is_some())
+                .map(|mut r| {
+                    r.reads.retain(|q| typed_in(q, schema.as_deref()));
+                    r
+                })
                 .collect(),
         )
     };
