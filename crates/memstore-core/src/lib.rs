@@ -5809,14 +5809,19 @@ impl Store {
             );
         }
         let wanted: HashMap<&str, i64> = ends.iter().copied().collect();
-        let mut began: HashMap<String, i64> = HashMap::new();
-        for b in facts.rows.iter() {
-            for (commit, f) in decode_facts(b, "source_episodes") {
-                if wanted.contains_key(f.fact_id.as_str()) && vis.committed.contains(&commit) {
-                    began.insert(f.fact_id, f.valid_from);
+        // A decode of every fact: off the async workers when there are many.
+        let many = facts.rows.iter().map(RecordBatch::num_rows).sum::<usize>() >= running::CPU_ROWS;
+        let began = running::cpu(many, || {
+            let mut began: HashMap<String, i64> = HashMap::new();
+            for b in facts.rows.iter() {
+                for (commit, f) in decode_facts(b, "source_episodes") {
+                    if wanted.contains_key(f.fact_id.as_str()) && vis.committed.contains(&commit) {
+                        began.insert(f.fact_id, f.valid_from);
+                    }
                 }
             }
-        }
+            began
+        });
         for (fact, end) in &wanted {
             let from = began
                 .get(*fact)
@@ -6482,15 +6487,19 @@ impl Store {
         newest_first: bool,
     ) -> Result<(Vec<Episode>, Vec<String>)> {
         let (heads, snap) = self.episode_heads(scope, branch).await?;
-        let mut todo: Vec<Episode> = heads
-            .into_iter()
-            .filter(|e| !done.contains(&e.episode_id) && keep(e))
-            .collect();
-        todo.sort_by_key(|e| e.occurred_at);
-        if newest_first {
-            todo.reverse();
-        }
-        todo.truncate(limit);
+        // A pass over every episode (staging ampup's took 3 s): off the async workers when there are many.
+        let todo = running::cpu(heads.len() >= running::CPU_ROWS, || {
+            let mut todo: Vec<Episode> = heads
+                .into_iter()
+                .filter(|e| !done.contains(&e.episode_id) && keep(e))
+                .collect();
+            todo.sort_by_key(|e| e.occurred_at);
+            if newest_first {
+                todo.reverse();
+            }
+            todo.truncate(limit);
+            todo
+        });
         let table = snap.table.clone();
         let reads = todo.into_iter().map(|e| {
             let (io, path) = (table.file_io().clone(), body_path(&table, &e.episode_id));
