@@ -1054,8 +1054,10 @@ const ROOT_STALE: std::time::Duration = std::time::Duration::from_secs(600);
 const MAX_ROOTS: usize = 1000;
 
 struct RootCounts {
-    /// The ledger state they were counted at (or, while none are kept yet, are being counted at).
-    heads: Vec<String>,
+    /// The state they were counted at (or, while none are kept yet, are being counted at): its ledger heads and
+    /// its removals ([`crate::Vis::removals`]). A loss that commits nothing (an erasure or a retention policy
+    /// rewrites the tables, the heads stay) is a state of its own: the counts before it are not its counts.
+    state: (Vec<String>, u64),
     at: std::time::Instant,
     /// None until the reader's first count is done.
     counts: Option<Counts>,
@@ -1073,7 +1075,7 @@ static ROOTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<Str
 /// the new state's are counted in the background. With none kept for the caller (a first visit, a restart, or a
 /// read off main whose state moved) this answers None and counts in the background for a later read.
 fn root_counts(store: &Store, session: &Session, who: &Principal) -> Option<Counts> {
-    let heads = session.vis().heads().to_vec();
+    let state = (session.vis().heads().to_vec(), session.vis().removals);
     let now_main = session.on_main_now();
     let key = format!(
         "{}\n{now_main}\n{}\n{}",
@@ -1084,7 +1086,7 @@ fn root_counts(store: &Store, session: &Session, who: &Principal) -> Option<Coun
     let mut kept = ROOTS.lock().unwrap();
     let (answer, refresh) = match kept.get_mut(&key) {
         Some(c) => {
-            let current = c.heads == heads;
+            let current = c.state == state;
             let answer = if current || now_main {
                 c.counts.clone()
             } else {
@@ -1101,7 +1103,7 @@ fn root_counts(store: &Store, session: &Session, who: &Principal) -> Option<Coun
             (answer, refresh)
         }
         None => {
-            keep_root(&mut kept, key.clone(), heads.clone(), None, true);
+            keep_root(&mut kept, key.clone(), state.clone(), None, true);
             (None, true)
         }
     };
@@ -1112,7 +1114,7 @@ fn root_counts(store: &Store, session: &Session, who: &Principal) -> Option<Coun
             let got = count_root(&store, &session, &who).await;
             let mut kept = ROOTS.lock().unwrap();
             match got {
-                Ok(counts) => keep_root(&mut kept, key, heads, Some(counts), false),
+                Ok(counts) => keep_root(&mut kept, key, state, Some(counts), false),
                 Err(e) => {
                     eprintln!("root counts: {}: {e:#}", session.scope().namespace());
                     // Counts kept from before still answer; a first count that failed is tried again on the
@@ -1132,7 +1134,7 @@ fn root_counts(store: &Store, session: &Session, who: &Principal) -> Option<Coun
 fn keep_root(
     kept: &mut std::collections::HashMap<String, RootCounts>,
     key: String,
-    heads: Vec<String>,
+    state: (Vec<String>, u64),
     counts: Option<Counts>,
     refreshing: bool,
 ) {
@@ -1146,7 +1148,7 @@ fn keep_root(
     kept.insert(
         key,
         RootCounts {
-            heads,
+            state,
             at,
             counts,
             refreshing,
