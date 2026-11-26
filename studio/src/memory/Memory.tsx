@@ -15,6 +15,7 @@ import { GraphSection } from "./graph";
 import { Home, type HomeSummary } from "./home";
 import { AddToMemory, AddToMemoryDialog } from "./addToMemory";
 import { ImportActivity } from "./importActivity";
+import { RepoSkills, SkillReviewCard, useProposedCount } from "./repoSkills";
 import { Advice, AdviceServing, NotAnswered, Owners, People } from "../studio/Admin";
 import { AdvicePage } from "../studio/AdvicePage";
 import { SCOPE_OPTIONS } from "../studio/adviceScope";
@@ -31,6 +32,7 @@ import "../theme.css";
 // glance and survives a reload:
 //   #/home                      Home (what changed, what it answered, what needs you)
 //   #/import                    Import (add files or text to the memory: Add to memory as a page)
+//   #/repo-skills[/<key>]       Repo skills (a connected repository's SKILL.md files, graded; one, and its proposal)
 //   #/explorer/sources/slack/C09  a folder    #/entity/entities/deal/42  an entity
 //   #/sessions/…                the reader's sessions     #/skills/<goal>/<slug>  compiled skills (a folder)
 //   #/episode/<episode id>      an episode    #/search/<text>  a search (Search › Facts)
@@ -89,6 +91,9 @@ function toHash(f: Focus | null): string {
       return at("home");
     case "import":
       return at("import");
+    case "repo-skills":
+    case "skill-proposals":
+      return at(f.kind, f.skill ? encodeURIComponent(f.skill) : "");
     case "folder":
       // Sessions and Skills are pages of their own: their folders are linked by their names.
       if (f.path[0] === "sessions" || f.path[0] === "skills")
@@ -178,6 +183,9 @@ function fromHash(hash: string): Focus | null {
       return { kind: "branches" };
     case "import":
       return { kind: "import" };
+    case "repo-skills":
+    case "skill-proposals":
+      return { kind: name, skill: rest ? decodeURIComponent(rest) : undefined };
     case "owners":
       return { kind: "owners" };
     case "not-answered":
@@ -238,6 +246,8 @@ type Section =
   | "sessions"
   | "schema"
   | "skills"
+  | "repo-skills"
+  | "skill-proposals"
   | "tools"
   | "goals";
 /** The sections only the org's admins see. Advice is everyone's: a member sees the counts and their own sessions. */
@@ -253,6 +263,8 @@ const NEEDS: Partial<Record<Section, keyof Resolved>> = {
   graph: "review",
   ask: "agent",
   learned: "lessons",
+  "repo-skills": "repoSkills",
+  "skill-proposals": "repoSkills",
 };
 function sectionOf(f: Focus | null, start: Section): Section {
   if (!f) return start;
@@ -261,6 +273,9 @@ function sectionOf(f: Focus | null, start: Section): Section {
       return "home";
     case "import":
       return "import";
+    case "repo-skills":
+    case "skill-proposals":
+      return f.kind;
     case "tools":
       return "tools";
     case "search":
@@ -388,6 +403,24 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         icon: "skill",
         to: { kind: "folder", path: ["skills"] },
         reads: true,
+      },
+      // A connected repository's own skills, graded and reviewed: Skills' second tab, lit as Skills.
+      {
+        id: "repo-skills",
+        label: "Repo skills",
+        icon: "code",
+        to: { kind: "repo-skills" },
+        reads: true,
+        hide: true,
+      },
+      // Every skill whose newest review proposes a change: Skills' third tab, lit as Skills.
+      {
+        id: "skill-proposals",
+        label: "Revisions proposed",
+        icon: "refresh",
+        to: { kind: "skill-proposals" },
+        reads: true,
+        hide: true,
       },
       // The memory's tools, called one at a time: not listed, as the Playground runs them for a question.
       { id: "tools", label: "Tools", icon: "tools", to: { kind: "tools" }, reads: true, hide: true },
@@ -553,7 +586,9 @@ export function MemoryStudio({
         ? "sessions"
         : section === "learned"
           ? "advice"
-          : section;
+          : section === "repo-skills" || section === "skill-proposals"
+            ? "skills"
+            : section;
   const sel = useMemo<Selection>(() => {
     const q = new URLSearchParams(search);
     // Studio reads main only: it names no branch, and a link's `branch` is not followed.
@@ -1027,7 +1062,23 @@ export function MemoryStudio({
           <div
             className={`pane-inner ${section === "ask" ? "pane-fill" : section === "import" ? "pane-hold" : ""}`}
           >
-            {section === "import" ? (
+            {section === "repo-skills" || section === "skill-proposals" ? (
+              <>
+                <SkillsTabs
+                  on={section === "repo-skills" ? "repo" : "proposed"}
+                  go={go}
+                  repo={can.repoSkills}
+                  sel={sel}
+                />
+                <RepoSkills
+                  key={`${selKey}:${section}`}
+                  sel={sel}
+                  skill={focus?.kind === section ? focus.skill : undefined}
+                  proposed={section === "skill-proposals"}
+                  onOpen={go}
+                />
+              </>
+            ) : section === "import" ? (
               <div className="import-page">
                 <h2>Import</h2>
                 <p className="muted">
@@ -1178,7 +1229,18 @@ export function MemoryStudio({
               // Skills and Sessions: the Explorer's own folder, on a page of its own.
               <>
                 {section === "sessions" && <TracesTabs on="mine" go={go} team={admin} />}
+                {section === "skills" && (
+                  <SkillsTabs on="compiled" go={go} repo={can.repoSkills} sel={sel} />
+                )}
                 {crumbs}
+                {focus?.kind === "skill" && can.repoSkills && focus.path[0] === "skills" && (
+                  <SkillReviewCard
+                    key={`${selKey}:${focus.path.join("/")}`}
+                    sel={sel}
+                    skillKey={focus.path.join("/")}
+                    onOpen={go}
+                  />
+                )}
                 <Inspector
                   focus={
                     focus?.kind === "skill" || focus?.kind === "folder"
@@ -1315,6 +1377,42 @@ function ShowTabs() {
   const [show, setShow] = useOption("show");
   const on: Whose = show === "mine" || show === "team" ? show : "all";
   return <WhoseTabs on={on} pick={(w) => setShow(w === "all" ? null : w)} />;
+}
+
+/**
+ * Skills' views: the skills the memory compiled (the Explorer's `skills` folder) and a connected repository's own
+ * (Repo skills), where the host reaches them.
+ */
+function SkillsTabs({
+  on,
+  go,
+  repo,
+  sel,
+}: {
+  on: "compiled" | "repo" | "proposed";
+  go: (f: Focus) => void;
+  repo: boolean;
+  sel: Selection;
+}) {
+  const proposed = useProposedCount(sel, repo);
+  if (!repo) return null;
+  return (
+    <PageTabs
+      label="Skills"
+      on={on}
+      go={go}
+      tabs={[
+        { id: "compiled", label: "Compiled", icon: "skill", to: { kind: "folder", path: ["skills"] } },
+        { id: "repo", label: "From repos", icon: "code", to: { kind: "repo-skills" } },
+        {
+          id: "proposed",
+          label: proposed ? `Revisions proposed (${proposed})` : "Revisions proposed",
+          icon: "refresh",
+          to: { kind: "skill-proposals" },
+        },
+      ]}
+    />
+  );
 }
 
 /**

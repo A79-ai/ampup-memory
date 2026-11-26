@@ -81,6 +81,11 @@ pub const SERVED_SOURCE_TAIL: &str = "memstore:served";
 /// Where a note's record of what its writer was served is filed, `served/<note>` ([`SERVED_SOURCE_TAIL`]).
 pub const SERVED_PREFIX: &str = "served/";
 
+/// The source of a skill's proposed revision (`memstore::skill_review`): the engine's own record, whose body names
+/// the episodes it rests on (the skill's version, the transcripts of the sessions it read), so an erasure of any of
+/// them takes it too (the erasure's `records_naming`).
+pub const SKILL_REVIEW_SOURCE: &str = "compile:skill-review";
+
 /// What follows a person in the source of their session records (`mcp:remember_memory:<them>:memstore:session:<id>`,
 /// its conversation so far `…:<id>:conversation`, `memstore::sessions`): a session is no note, and no note may take
 /// it. A retention rule whose prefix starts with it is for session records alone ([`retention::Retention`]).
@@ -13030,6 +13035,9 @@ fn qa_log_schema() -> Result<Schema> {
         // Where an eval runs it, its split: `train` (it teaches advice by the reward its caller gives) or `test` (it
         // reads advice and teaches nothing).
         ("split", false, PrimitiveType::String),
+        // The skills its agent loaded itself (a Claude Code `Skill` call), as a JSON array of their names, read from
+        // its transcript as it ended: what a repository's skills are graded by.
+        ("skills", false, PrimitiveType::String),
     ])
 }
 

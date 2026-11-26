@@ -2320,9 +2320,10 @@ impl Store {
     }
 
     /// The records among the episodes of `ns` that name what an erasure takes: that an episode stated a fact again
-    /// ([`crate::corroboration`]), naming an episode `gone` holds or a fact `dropped` holds; and of what a note's
+    /// ([`crate::corroboration`]), naming an episode `gone` holds or a fact `dropped` holds; of what a note's
     /// writer was served ([`crate::is_served_source`]), naming an episode `gone` holds as their note
-    /// (`served/<note>`) or among what was served, which only the body says. One of the latter whose body is gone is
+    /// (`served/<note>`) or among what was served, which only the body says; and a skill's proposed revision
+    /// ([`crate::SKILL_REVIEW_SOURCE`]) naming an episode it rests on that `gone` holds, which only its body says. One of the latter whose body is gone is
     /// one an erasure stopped before its rows went: it goes too.
     async fn records_naming(
         &self,
@@ -2357,6 +2358,10 @@ impl Store {
                     continue;
                 }
                 if !crate::is_served_source(&source) {
+                    // A skill's proposed revision names what it rests on in its body alone.
+                    if source == crate::SKILL_REVIEW_SOURCE {
+                        records.push(id);
+                    }
                     continue;
                 }
                 let note = document

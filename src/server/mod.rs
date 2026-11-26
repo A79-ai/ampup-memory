@@ -1852,6 +1852,57 @@ pub async fn serve_with(
         Ok(None) => {}
         Err(e) => eprintln!("owner reviews aren't decided by a model: {e:#}"),
     }
+    // Skills reviewed by the learning model (`crate::skill_review`), in every org unless its admins turned it off
+    // (`skill_review`): each skill with new evidence since its last review (sessions that used it, a failure, a vote
+    // against it, its file changed) gets a revision proposed, at most once a day a skill. Without a learning model
+    // nothing is reviewed.
+    match crate::extract::Extractor::advice_from_env() {
+        Ok(Some(cx)) => {
+            let st = state.clone();
+            let every = crate::skill_review::every();
+            eprintln!(
+                "reviewing skills with {} every {}s where it's turned on",
+                cx.model(),
+                every.as_secs()
+            );
+            let lst = state.clone();
+            lst.background("skill_review", async move {
+                let mut walk = ScopeWalk::default();
+                loop {
+                    tokio::time::sleep(every).await;
+                    if !st.writer.holds() {
+                        continue;
+                    }
+                    let store = st.writing_store();
+                    let dir = crate::people::directory::Directory::load(&store).await.ok();
+                    for scope in walk.next(&st, &store).await {
+                        if !st.writer.holds() {
+                            break;
+                        }
+                        let on = (st.fixed() && scope == st.scope)
+                            || scope
+                                .org_name()
+                                .is_some_and(|o| dir.as_ref().is_some_and(|d| d.skill_review(o)));
+                        if !on || crate::limits::paused(scope.org_name()) {
+                            continue;
+                        }
+                        // What happened after a skill was used is read only where the scope learns from sessions.
+                        let excerpts = crate::advice_loop::judging()
+                            && ((st.fixed() && scope == st.scope)
+                                || dir.as_ref().is_some_and(|d| d.learns_advice(&scope)));
+                        let round = crate::skill_review::round(&store, &scope, &cx, excerpts);
+                        match crate::log_org::with(scope.org_name(), round).await {
+                            Ok(r) if r.due > 0 => eprintln!("skill review {scope}: {r:?}"),
+                            Ok(_) => walk.settled(&scope),
+                            Err(e) => eprintln!("skill review {scope}: failed: {e:#}"),
+                        }
+                    }
+                }
+            });
+        }
+        Ok(None) => {}
+        Err(e) => eprintln!("skills aren't reviewed: {e:#}"),
+    }
     // Table maintenance (`Store::maintain_over`): every commit adds an Iceberg snapshot to its table's
     // metadata, and past the catalog's limit on metadata size every write fails, so old snapshots are
     // expired on a timer: a first round a minute after start, then every `AMPUP_MEMORY_MAINTAIN_SECS`
@@ -4565,9 +4616,11 @@ const RESERVED_SOURCES: [&str; 5] = [
 /// ([`crate::compile::SKILLS`], [`crate::compile::AIP`]), learned advice ([`crate::advice::PREFIX`]), which
 /// `get_advice` serves as the scope's own, people's profiles and notes dream records ([`crate::profile::PREFIX`],
 /// [`crate::notes_dream::PREFIX`]), sessions' transcripts ([`crate::transcripts::PREFIX`]), and what extraction met that
-/// the schema has no type for ([`crate::schema_growth::DOC`]).
-const RESERVED_DOCUMENTS: [&str; 9] = [
+/// the schema has no type for ([`crate::schema_growth::DOC`]), and the revisions proposed for a repository's skills
+/// ([`crate::skill_review::PROPOSALS`]).
+const RESERVED_DOCUMENTS: [&str; 10] = [
     "goals/",
+    crate::skill_review::PROPOSALS,
     crate::compile::SKILLS,
     crate::compile::AIP,
     crate::advice::PREFIX,
@@ -6485,6 +6538,8 @@ async fn handle(
     // The Studio's "Add to memory" (`learn`): files and text added by hand, and what was learned from them.
     let learn_route = !internal && path == "/learn";
     let learn_status = !internal && path == "/learn/status";
+    // A connected repository's own skills: how the sessions that loaded them went, and revisions proposed from that.
+    let skill_review_route = !internal && path == "/skills/review";
     // The filterable lists are `/browse` ops with a path of their own: its scope selection, ACLs and metering.
     let list_op = match path.as_str() {
         "/facts/list" => Some("facts"),
@@ -6527,6 +6582,12 @@ async fn handle(
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
             json!({"error": "POST {source, body, acl?} to /remember"}),
+        ));
+    }
+    if skill_review_route && req.method() != hyper::Method::POST {
+        return Ok(reply(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "POST {op: list} to /skills/review, {op: get, skill} or {op: review, skill}"}),
         ));
     }
     if (learn_route || learn_status) && req.method() != hyper::Method::POST {
@@ -6656,6 +6717,7 @@ async fn handle(
         && !remember_route
         && !learn_route
         && !learn_status
+        && !skill_review_route
         && !browse
         && !agent_route
         && !index_notes_route
@@ -8685,7 +8747,7 @@ async fn handle(
             {
                 Ok(id) => reply(StatusCode::OK, json!({"fact_id": id})),
                 Err(e) => match e.downcast_ref::<crate::feedback::Refused>() {
-                    Some(r) if r.0.starts_with("no fact") => {
+                    Some(r) if r.0.starts_with("no fact") || r.0.starts_with("no skill") => {
                         reply(StatusCode::NOT_FOUND, json!({"error": r.to_string()}))
                     }
                     Some(r) if r.0.starts_with("feedback is a person's vote") => {
@@ -9010,6 +9072,45 @@ async fn handle(
                     reply(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({"error": "advice failed"}),
+                    )
+                }
+            },
+        });
+    }
+    if skill_review_route {
+        let who = who.expect("public port");
+        let store = state.store.read().unwrap().clone();
+        let args = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        // A review asks the learning model and writes a proposal: the memory's admins ask for one.
+        let may_review = superuser
+            || state.fixed()
+            || (via.key.is_none()
+                && match scope.org_name() {
+                    Some(org) => Box::pin(crate::people::directory::Directory::load(&store))
+                        .await
+                        .is_ok_and(|d| d.is_admin(who.user(), &via, org)),
+                    None => false,
+                });
+        // What happened after a skill was loaded is read where the scope learns advice from its sessions.
+        let learns = crate::advice_loop::judging()
+            && ((state.fixed() && scope == state.scope)
+                || Box::pin(crate::people::directory::Directory::load(&store))
+                    .await
+                    .is_ok_and(|d| d.learns_advice(&scope)));
+        let done = skill_review_op(&store, &session, &scope, &who, &args, may_review, learns).await;
+        return Ok(match done {
+            Ok(v) => {
+                crate::usage::METER.op(crate::usage::Op::Read, who.user());
+                reply(StatusCode::OK, v)
+            }
+            Err(e) => match e.downcast_ref::<ToolError>() {
+                Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                None => {
+                    eprintln!("repo skills failed: {e:#}");
+                    crate::report::failure("repo skills", &e);
+                    reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "repo skills failed"}),
                     )
                 }
             },
@@ -9714,6 +9815,87 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
     "/pin",
     "/mcp",
 ];
+
+/// `/skills/review`: the skills (a connected repository's and the compiled ones) with how the sessions that used them
+/// went (`list`), one with its newest proposal (`get`), and a review that proposes its next revision (`review`, an
+/// admin's).
+async fn skill_review_op(
+    store: &Store,
+    session: &Session,
+    scope: &Scope,
+    who: &Principal,
+    args: &Value,
+    may_review: bool,
+    learns: bool,
+) -> Result<Value> {
+    use crate::skill_review as rs;
+    let bad = |m: &str| -> anyhow::Error { ToolError(m.to_string()).into() };
+    let one = || async {
+        let wanted = args["skill"].as_str().unwrap_or_default().trim();
+        if wanted.is_empty() {
+            return Err(bad(
+                "skill names one: its key (repo-skills/... or skills/...) or its name",
+            ));
+        }
+        match rs::find(session, store, who, wanted).await {
+            Ok(Some(s)) => Ok(s),
+            Ok(None) => Err(bad(&format!("no skill {wanted:?} you can read here"))),
+            Err(e) => match e.downcast_ref::<rs::Ambiguous>() {
+                Some(a) => Err(bad(&a.to_string())),
+                None => Err(e),
+            },
+        }
+    };
+    let summary = |s: &rs::Skill, g: &rs::Graded, p: &Option<Value>| {
+        let mut v = json!(s);
+        v["graded"] = json!(g);
+        v["feedback"] = g.feedback.to_json();
+        v["proposal"] = json!(p.as_ref().map(|p| json!({
+            "verdict": p["verdict"], "summary": p["summary"], "stale": p["stale"], "proposed_at": p["proposed_at"],
+        })));
+        v
+    };
+    let all = rs::sessions(store, scope).await?;
+    match args["op"].as_str().unwrap_or("list") {
+        "list" => {
+            let origin = args["origin"].as_str();
+            let mut out = vec![];
+            for s in rs::skills(session, store, who).await? {
+                if origin.is_some_and(|o| json!(s.origin) != json!(o)) {
+                    continue;
+                }
+                let (g, _) = rs::grade(store, scope, who, &s, &all).await?;
+                let p = rs::proposal(session, store, &s).await?;
+                out.push(summary(&s, &g, &p));
+            }
+            Ok(json!({"skills": out, "may_review": may_review}))
+        }
+        "get" => {
+            let s = one().await?;
+            let (g, _) = rs::grade(store, scope, who, &s, &all).await?;
+            let p = rs::proposal(session, store, &s).await?;
+            let mut v = summary(&s, &g, &p);
+            v["body"] = json!(s.body);
+            v["proposal"] = p.unwrap_or(Value::Null);
+            v["may_review"] = json!(may_review);
+            Ok(v)
+        }
+        "review" => {
+            if !may_review {
+                return Err(bad("a review is asked for by the memory's admins"));
+            }
+            let s = one().await?;
+            let Some(cx) = crate::extract::Extractor::advice_from_env()? else {
+                return Err(bad("no learning model is set here (AMPUP_MEMORY_ADVICE)"));
+            };
+            let mut p = rs::review(store, scope, who, &cx, &s, &all, learns).await?;
+            // What it rests on is the engine's to check, as `get` serves it.
+            p.as_object_mut().map(|o| o.remove("rests_on"));
+            Ok(json!({"proposal": p}))
+        }
+        op => Err(bad(&format!("op is list, get or review, not {op:?}"))),
+    }
+}
 
 /// A service key's org (and incarnation, see [`member_org`]) and audit id: a directory key (imported
 /// file keys included) is `key:<org>/<name>` in its org. A keys-file key reads no org's memory.
@@ -18359,11 +18541,12 @@ fn feedback_tool() -> Value {
     json!({
         "name": "feedback_memory",
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
-        "description": "Say whether a fact helped: positive, or negative / very_negative when it was wrong or \
-            stale, with a short reason. One vote per person per fact (a later one replaces yours). Search shows \
-            each fact's tally, never who gave it; the reasons go to the memory's owners.",
+        "description": "Say whether a fact, or a repository's skill you loaded, helped: positive, or negative / \
+            very_negative when it was wrong, stale or misled you, with a short reason. One vote per person per fact \
+            or skill (a later one replaces yours). Search shows each fact's tally, never who gave it; the reasons go \
+            to the memory's owners, and a skill's to the review that proposes its next revision.",
         "inputSchema": {"type": "object", "properties": {
-            "fact_id": {"type": "string"},
+            "fact_id": {"type": "string", "description": "The fact's id, or skill:<name> for a skill"},
             "signal": {"type": "string", "enum": ["positive", "negative", "very_negative"]},
             "reason": {"type": "string", "description": "Why, in a sentence"},
         }, "required": ["fact_id", "signal"]},

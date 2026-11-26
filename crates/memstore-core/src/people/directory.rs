@@ -1475,6 +1475,11 @@ pub struct Settings {
     /// unless set false (where a decisions model is configured: without one, every proposal waits for its owners).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_review: Option<bool>,
+    /// Whether `serve` reviews the org's skills by itself (`memstore::skill_review`): a skill with new evidence since
+    /// its last review (sessions that used it, a failure, a vote against it) gets a revision proposed by the
+    /// learning model, for its readers to take or leave. An org setting; on unless set false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_review: Option<bool>,
     /// Whether the scope's schema grows with what extraction meets (`memstore::schema_growth`): where several
     /// episodes hold things of a kind the schema has no type or predicate for, a model drafts an additive change
     /// (new types, or new predicates on existing ones), which goes to the scope's entity owners for review, or is
@@ -1548,6 +1553,7 @@ impl Settings {
             && self.activity.is_none()
             && self.session_branches.is_none()
             && self.auto_review.is_none()
+            && self.skill_review.is_none()
             && self.schema_growth.is_none()
             && self.pii.is_none()
             && self.digest.is_none()
@@ -1594,6 +1600,9 @@ impl Settings {
         }
         if other.auto_review.is_some() {
             self.auto_review = other.auto_review;
+        }
+        if other.skill_review.is_some() {
+            self.skill_review = other.skill_review;
         }
         if other.schema_growth.is_some() {
             self.schema_growth = other.schema_growth;
@@ -3023,6 +3032,14 @@ impl Directory {
         self.orgs
             .get(org)
             .and_then(|o| o.settings.auto_review)
+            .unwrap_or(true)
+    }
+
+    /// Whether `serve` reviews `org`'s skills by itself (its `skill_review` setting): on unless the org set it false.
+    pub fn skill_review(&self, org: &str) -> bool {
+        self.orgs
+            .get(org)
+            .and_then(|o| o.settings.skill_review)
             .unwrap_or(true)
     }
 
@@ -4871,6 +4888,9 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             if team.is_some() && settings.auto_review.is_some() {
                 invalid!("auto_review is the org's setting, not a team's: set it without a team");
             }
+            if team.is_some() && settings.skill_review.is_some() {
+                invalid!("skill_review is the org's setting, not a team's: set it without a team");
+            }
             if team.is_some() && settings.digest.is_some() {
                 invalid!("digest is the org's setting, not a team's: set it without a team");
             }
@@ -4894,7 +4914,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             check_values(settings)?;
