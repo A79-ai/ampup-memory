@@ -224,15 +224,29 @@ impl At {
     /// Whether memory lost nothing between `self` and `now` (the same removals, loss count, facts generation and
     /// pins): only then may an answer worked out at `self` be answered at `now` while `now`'s is worked out.
     pub fn lost_nothing(&self, now: &At) -> bool {
-        self.removals == now.removals
-            && self.mark.losses == now.mark.losses
-            && self.mark.facts.1 == now.mark.facts.1
-            && self.pinned == now.pinned
-            && match (&self.log, &now.log) {
-                (None, None) => true,
-                (Some(was), Some(now)) => was.kept_in(now),
-                _ => false,
-            }
+        self.lost(now).is_none()
+    }
+
+    /// What [`At::lost_nothing`] found moved between `self` and `now`, as a read's step names it ([`Kept::get`]):
+    /// none when nothing did.
+    fn lost(&self, now: &At) -> Option<&'static str> {
+        if self.removals != now.removals {
+            return Some("kept answer not served: main lost something");
+        }
+        if self.mark.losses != now.mark.losses {
+            return Some("kept answer not served: a loss counted");
+        }
+        if self.mark.facts.1 != now.mark.facts.1 {
+            return Some("kept answer not served: facts rewritten");
+        }
+        if self.pinned != now.pinned {
+            return Some("kept answer not served: its pins moved");
+        }
+        match (&self.log, &now.log) {
+            (None, None) => None,
+            (Some(was), Some(now)) if was.kept_in(now) => None,
+            _ => Some("kept answer not served: the answer log lost rows"),
+        }
     }
 }
 
@@ -325,37 +339,56 @@ impl<T: Send + Sync + 'static> Kept<T> {
     {
         let key = format!("{ns}\n{reader}");
         let generation = generation(ns);
-        {
+        // Why the answer is worked out on this read, when it is: a step of the read ([`crate::phases`]).
+        let why = {
             let mut kept = self.entries.lock().unwrap();
-            if let Some(e) = kept.get_mut(&key)
-                && e.generation == generation
-            {
-                let age = e.made.elapsed();
-                if e.at.current(&at, age) {
-                    return Ok(e.answer.clone());
+            match kept.get_mut(&key) {
+                None => "kept answer not served: none kept",
+                Some(e) if e.generation != generation => {
+                    "kept answer not served: changed here since"
                 }
-                if (e.at == at || lag && e.at.lost_nothing(&at)) && age < self.stale {
-                    // Not this state's answer as it is now: shown while the next is worked out, never shared.
-                    not_sharable();
-                    if !e.refreshing {
-                        e.refreshing = true;
-                        let (job, ns) = (past_endings(work()), ns.to_string());
-                        tokio::spawn(async move {
-                            match job.await {
-                                Ok(answer) => self.keep(&ns, key, at, generation, Arc::new(answer)),
-                                Err(err) => {
-                                    eprintln!("kept answer in {ns} not refreshed: {err:#}");
-                                    if let Some(e) = self.entries.lock().unwrap().get_mut(&key) {
-                                        e.refreshing = false;
-                                    }
-                                }
-                            }
-                        });
+                Some(e) => {
+                    let age = e.made.elapsed();
+                    if e.at.current(&at, age) {
+                        return Ok(e.answer.clone());
                     }
-                    return Ok(e.answer.clone());
+                    let lost = match e.at == at {
+                        true => None,
+                        false if !lag => Some("kept answer not served: a pinned state moved"),
+                        false => e.at.lost(&at),
+                    };
+                    match lost {
+                        Some(why) => why,
+                        None if age >= self.stale => "kept answer not served: too old",
+                        None => {
+                            // Not this state's answer as it is now: shown while the next is worked out, never shared.
+                            not_sharable();
+                            if !e.refreshing {
+                                e.refreshing = true;
+                                let (job, ns) = (past_endings(work()), ns.to_string());
+                                tokio::spawn(async move {
+                                    match job.await {
+                                        Ok(answer) => {
+                                            self.keep(&ns, key, at, generation, Arc::new(answer))
+                                        }
+                                        Err(err) => {
+                                            eprintln!("kept answer in {ns} not refreshed: {err:#}");
+                                            if let Some(e) =
+                                                self.entries.lock().unwrap().get_mut(&key)
+                                            {
+                                                e.refreshing = false;
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            return Ok(e.answer.clone());
+                        }
+                    }
                 }
             }
-        }
+        };
+        crate::phases::mark(why);
         self.worked_out(ns, key, at, generation, lag, work).await
     }
 
@@ -384,6 +417,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                     if r.at != at {
                         not_sharable();
                     }
+                    crate::phases::mark("kept answer being worked out: waited for it");
                     r.done.clone()
                 }
                 _ => {
