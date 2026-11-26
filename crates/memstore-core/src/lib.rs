@@ -35,6 +35,7 @@ pub mod pins;
 pub mod platform;
 pub mod priority;
 pub mod query;
+pub mod recent_readers;
 pub mod retention;
 pub mod retry;
 pub mod running;

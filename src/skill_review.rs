@@ -415,6 +415,16 @@ pub async fn listed(
     Ok(out)
 }
 
+/// Reads the summary of each skill's latest version in `scope` ([`SUMMARIES`]), so the first Skills list after a
+/// start reads none from storage: how many. Read as one reading every episode some reader may, which serves no one
+/// more: a summary is kept by its version's episode and listed only to a reader whose visibility gives them that
+/// version. A reader given another version has it read on their first list, as before.
+pub async fn warm(store: &Store, scope: &Scope) -> Result<usize> {
+    let session = store.pin(scope, crate::MAIN).await?;
+    let all = Principal::from_parts("warm-up".into(), vec![]).reading_all();
+    Ok(listed(&session, store, &all, None, false).await?.len())
+}
+
 /// The skill `who` may read under `key`, or the one named `name`: an [`Ambiguous`] error where several they read go by
 /// that name (two repositories', or a repository's and a compiled one's).
 pub async fn find(

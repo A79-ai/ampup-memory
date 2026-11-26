@@ -38,6 +38,7 @@ mod episode_page;
 mod file_keys;
 mod governance;
 mod home;
+mod home_readers;
 mod index_notes;
 mod join;
 mod learn;
@@ -655,6 +656,7 @@ pub async fn serve_with(
     metrics.register(Box::new(crate::metrics::VIS_ORACLE_DIVERGENCE.clone()));
     metrics.register(Box::new(crate::metrics::VIS_BUILDS.clone()));
     metrics.register(Box::new(crate::metrics::PROPOSAL_READS.clone()));
+    metrics.register(Box::new(crate::metrics::KEPT_ANSWERS_SERVED.clone()));
     metrics.register(Box::new(crate::metrics::PROPOSAL_READ_DIVERGENCE.clone()));
     metrics.register(Box::new(crate::metrics::MAIN_VISIBLE_SECONDS.clone()));
     metrics.register(Box::new(
@@ -4877,6 +4879,8 @@ async fn warm_needed(st: &State) -> Result<()> {
 /// idle one is loaded by its first read instead). A scope that fails to warm is logged and left to the
 /// reads, as before.
 async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
+    // Every scope's priming of its recent Home readers shares one deadline, well inside the bound on `/ready`.
+    let prime_until = home_readers::prime_deadline(Instant::now(), ready_timeout());
     let mut wait = Duration::from_secs(1);
     loop {
         // Not held to the background read rate: the server takes no sign-ins until it has this.
@@ -4923,7 +4927,9 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             ),
         }
         warm_advice(&store, &st.scope).await;
+        warm_extractions(&store, &st.scope).await;
         warm_home(&st, &store, &st.scope, false).await;
+        home_readers::prime_readers(&st, &store, &st.scope, prime_until).await;
     }
     if st.fixed() && !st.workspaces {
         return;
@@ -4956,6 +4962,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     let store = &store;
     let read_at = &st.read_at;
     let state = &*st;
+    let shared_state = &st;
     // Only a scope that holds memory written lately: warming never makes tables, and an idle org's indexes would
     // hold memory no one reads (its first read loads them). Which those are, from the ledger every server reads
     // anyway, not a catalog call per org and team in the directory (a deploy restarting every server made those
@@ -4985,7 +4992,9 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
                     );
                     warm_advice(store, &scope).await;
                     warm_qa_log(store, &scope).await;
+                    warm_extractions(store, &scope).await;
                     warm_home(state, store, &scope, true).await;
+                    home_readers::prime_readers(shared_state, store, &scope, prime_until).await;
                     // An org's episodes, as `show` counts them for a plan's page.
                     if matches!(scope, Scope::NamedOrg(_))
                         && let Some(org) = scope.org_name()
@@ -5296,6 +5305,28 @@ async fn warm_qa_log(store: &Store, scope: &Scope) {
         }
         Ok(()) => {}
         Err(e) => eprintln!("warming {scope}'s QA log failed (its first read loads it): {e:#}"),
+    }
+}
+
+/// Loads `scope`'s extractions table (which episodes each extractor read), which a dated search's arrivals (which
+/// episodes in its window no extraction read yet, [`crate::arrivals`]) and the extractor's first round would otherwise
+/// load from the catalog while they wait (4 s on a fresh server).
+async fn warm_extractions(store: &Store, scope: &Scope) {
+    let t = Instant::now();
+    match store
+        .side_rows(&scope.namespace(), crate::EXTRACTIONS)
+        .await
+    {
+        Ok(_) if t.elapsed() > Duration::from_millis(500) => {
+            eprintln!(
+                "warmed {scope}'s extractions in {} ms",
+                t.elapsed().as_millis()
+            )
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("warming {scope}'s extractions failed (their first read loads them): {e:#}")
+        }
     }
 }
 
@@ -8224,6 +8255,16 @@ async fn handle(
             }
             _ => Reads::alone(session),
         };
+        // Studio's advice list (`list_advice`) on main, noted beside its reader as the advice list it shares its kept
+        // answer with (`/advice/list`), so a new server works it out for them before it is ready.
+        if view.is_main()
+            && let Ok(r) = serde_json::from_slice::<Value>(&body)
+            && r["method"] == "tools/call"
+            && r["params"]["name"] == "list_advice"
+        {
+            let q = json!({"op": "advice", "space": r["params"]["arguments"]["space"]});
+            home_readers::read(&state, &scope, &who, &via, superuser, &q);
+        }
         let began = Instant::now();
         let answer = mcp(
             &state,
@@ -9121,6 +9162,11 @@ async fn handle(
                 || Box::pin(crate::people::directory::Directory::load(&store))
                     .await
                     .is_ok_and(|d| d.learns_advice(&scope)));
+        // The Skills list on main, noted beside its reader so a new server works it out for them before it is ready.
+        if view.is_main() && args["op"].as_str().unwrap_or("list") == "list" {
+            let q = json!({"op": "skills_list", "origin": args["origin"], "proposed": args["proposed"]});
+            home_readers::read(&state, &scope, &who, &via, superuser, &q);
+        }
         let done = skill_review_op(&store, &session, &scope, &who, &args, may_review, learns).await;
         return Ok(match done {
             Ok(v) => {
@@ -9275,6 +9321,10 @@ async fn handle(
                     }
                 },
             );
+        }
+        // A Studio read on main, noted beside its reader so a new server works it out for them before it is ready.
+        if view.is_main() {
+            home_readers::read(&state, &scope, &who, &via, superuser, &req);
         }
         // Boxed: browse's future is large, and inline it would grow the handler's for every request.
         return Ok(
