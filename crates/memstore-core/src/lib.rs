@@ -10239,6 +10239,97 @@ impl Store {
         Ok(newest.into_iter().map(|(id, (_, e))| (id, e)).collect())
     }
 
+    /// [`Store::current_episodes_seen`], only those whose newest version `keep` keeps (by its source and document):
+    /// the same episodes it gives, each as it gives it, with only their rows decoded. Each row is first looked at
+    /// in place, its source and document only; then every row of an episode one of them names is read as
+    /// [`Store::current_episodes_seen`] reads it, whichever version `keep` kept. A page after a few kinds of episode
+    /// (the dream's records) in a scope of hundreds of thousands decoded every one, then dropped nearly all.
+    pub async fn current_episodes_seen_where(
+        &self,
+        scope: &Scope,
+        vis: &Vis,
+        keep: impl Fn(&str, Option<&str>) -> bool,
+    ) -> Result<HashMap<String, Episode>> {
+        let snap = self.rows(&scope.namespace(), EPISODES).await?;
+        let column = |b: &RecordBatch, name: &str| {
+            b.column_by_name(name).map(|c| c.as_string::<i32>().clone())
+        };
+        let mut wanted: HashSet<String> = HashSet::new();
+        for b in snap.rows.iter() {
+            let (Some(id), Some(source)) = (column(b, "episode_id"), column(b, "source")) else {
+                continue;
+            };
+            let document = column(b, "document");
+            for i in 0..b.num_rows() {
+                let doc = document
+                    .as_ref()
+                    .and_then(|d| (!d.is_null(i)).then(|| d.value(i)));
+                if keep(source.value(i), doc) && !wanted.contains(id.value(i)) {
+                    wanted.insert(id.value(i).to_string());
+                }
+            }
+        }
+        let mut newest: HashMap<String, (i64, Episode)> = HashMap::new();
+        for b in snap.rows.iter() {
+            let Some(ids) = column(b, "episode_id") else {
+                continue;
+            };
+            let rows: Vec<usize> = (0..b.num_rows())
+                .filter(|i| wanted.contains(ids.value(*i)))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let (commit, id, source, have) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "source"),
+                strings(b, "acl"),
+            );
+            let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
+            let (about, indexed, document) = (
+                optional_strings(b, "about"),
+                optional_bools(b, "index_text"),
+                optional_strings(b, "document"),
+            );
+            for i in rows {
+                let at = at[i].unwrap_or(i64::MIN);
+                if !vis.committed.contains(&commit[i]) || vis.is_retracted(&id[i]) {
+                    continue;
+                }
+                let row = Episode {
+                    episode_id: id[i].clone(),
+                    source: source[i].clone(),
+                    occurred_at: occurred[i].unwrap_or_default(),
+                    acl: split_list(&have[i]),
+                    about: about[i].as_deref().map(split_list).unwrap_or_default(),
+                    index_text: indexed[i].unwrap_or(true),
+                    body: vec![],
+                    recorded_at: Some(at),
+                    document: document[i].clone(),
+                };
+                match newest.get_mut(&id[i]) {
+                    Some((seen, _)) if *seen > at => {}
+                    Some((seen, have)) if *seen == at => {
+                        for a in row.acl {
+                            if !have.acl.contains(&a) {
+                                have.acl.push(a);
+                            }
+                        }
+                    }
+                    _ => {
+                        newest.insert(id[i].clone(), (at, row));
+                    }
+                }
+            }
+        }
+        Ok(newest
+            .into_iter()
+            .map(|(id, (_, e))| (id, e))
+            .filter(|(_, e)| keep(&e.source, e.document.as_deref()))
+            .collect())
+    }
+
     /// What of `held` (stored episodes under a new ACL, refused as letting others read what an entity's owners
     /// must approve first, `governance::private_episodes`) takes readers away, now: each one's current readers
     /// the new ACL drops lose it at once (under [`FORGOTTEN`] when none stay), and only the widening waits.
