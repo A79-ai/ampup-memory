@@ -367,13 +367,13 @@ impl Narrow {
 
 /// Each reader's advice page (`advice_usage`), by memory state and answer log.
 static USAGE: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).however_old());
 
 /// `advice_usage` over the last `days` (none: all), of every note or only `note`, kept by memory state and the scope's
 /// answer log ([`crate::kept_answers`]): it reads every note the reader may read and every session logged. Kept by
 /// the reader (who, every group they read as, and whether they read everyone's sessions), the note and the days asked
-/// for. A window of days ends when the answer was worked out ([`crate::kept_answers::At::windowed`]), never more than
-/// [`crate::kept_answers::SUMMARY_STALE`] before now.
+/// for. A window of days ends when the answer was worked out ([`crate::kept_answers::At::windowed`]): one answered
+/// while the next is worked out ends its window then, and the next read's ends it now.
 async fn usage_kept(
     store: &Store,
     scope: &crate::Scope,
@@ -426,12 +426,12 @@ async fn usage_kept(
 /// Each reader's listing of the entity types, of one type's entities, of their sessions or of the skills, by memory
 /// state (none: no such type or folder).
 static ENTITIES: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500).however_old());
 
-/// [`ENTITIES`] for the skills (`ls skills`): the Skills page's list, a page's summary kept for a return visit within
-/// the hour ([`crate::kept_answers::Kept::summary`]).
+/// [`ENTITIES`] for the skills (`ls skills`): the Skills page's list, a page's summary answered at once on a return visit
+/// however long after while the next is worked out ([`crate::kept_answers::Kept::however_old`]).
 static SKILLS: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).however_old());
 
 /// `ls` of `entities` or `entities/<type>`, of `sessions` (and its folders) or of `skills`, unnarrowed, kept by memory
 /// state ([`crate::kept_answers`]) for main as it is now: listing them reads every fact, every episode or every

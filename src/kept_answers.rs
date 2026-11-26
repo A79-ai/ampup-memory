@@ -11,7 +11,9 @@
 //! - Once main moved on, a reader's last answer is answered at once while the new state's is worked out in the
 //!   background for the next read, but only while memory lost nothing since it was worked out, and for at most
 //!   [`STALE`], or [`SUMMARY_STALE`] for a page's summary ([`Kept::summary`]: a return visit within the hour is
-//!   answered at once). Lost nothing: main's [`crate::Vis::removals`] is the same, so is the scope's loss count
+//!   answered at once), or however long ago it was for a Studio page's read ([`Kept::however_old`]: what was only
+//!   added since, episodes, facts, closures, quotes, decisions or sessions logged, never keeps its reader waiting,
+//!   on a page visited every few hours as on one visited every minute). Lost nothing: main's [`crate::Vis::removals`] is the same, so is the scope's loss count
 //!   ([`crate::losses`], counted by every forget, delete, retraction, narrowed ACL, retired version, retention
 //!   policy, purge and offboarding made here, and by every loss a build of main's state finds, what aged out
 //!   included), so is the facts table's generation (it moves when an erasure or a forget rewrites facts away),
@@ -296,6 +298,8 @@ pub struct Kept<T> {
     stale: Duration,
     /// Whether an answer may be kept: one that isn't is still answered to the reads that waited for it.
     keepable: fn(&T) -> bool,
+    /// Whether [`Kept::get`] answers a kept answer that lost nothing however old it is ([`Kept::however_old`]).
+    any_age: bool,
 }
 
 impl<T: Send + Sync + 'static> Kept<T> {
@@ -319,6 +323,18 @@ impl<T: Send + Sync + 'static> Kept<T> {
             max,
             stale: STALE,
             keepable,
+            any_age: false,
+        }
+    }
+
+    /// These answers, answered by [`Kept::get`] once main moved on while memory lost nothing since, however old,
+    /// the next worked out in the background meanwhile: a Studio page's read, visited every few hours, never waits
+    /// on what was only added since. A loss makes the next read work its answer out, as for any kept answer;
+    /// `stale` still bounds [`Kept::peek`] and says which answers go first when the kept answers are full.
+    pub fn however_old(self) -> Self {
+        Kept {
+            any_age: true,
+            ..self
         }
     }
 
@@ -359,7 +375,9 @@ impl<T: Send + Sync + 'static> Kept<T> {
                     };
                     match lost {
                         Some(why) => why,
-                        None if age >= self.stale => "kept answer not served: too old",
+                        None if !self.any_age && age >= self.stale => {
+                            "kept answer not served: too old"
+                        }
                         None => {
                             // Not this state's answer as it is now: shown while the next is worked out, never shared.
                             not_sharable();
