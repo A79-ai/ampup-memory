@@ -172,6 +172,7 @@ pub const OPS: &[&str] = &[
     "workspace.set",
     "team.create",
     "team.delete",
+    "team.purged",
     "team.add",
     "team.remove",
     "member.add",
@@ -313,7 +314,7 @@ impl Event {
             version: 1,
         }
     }
-    fn team(mut self, team: &str) -> Self {
+    pub(crate) fn team(mut self, team: &str) -> Self {
         self.team = Some(team.into());
         self
     }
@@ -346,6 +347,7 @@ impl Event {
             "org.delete" => format!("delete org {org}"),
             "org.purged" => format!("purge the memory of org {org}"),
             "org.cleared" => format!("clear the memory of org {org}"),
+            "team.purged" => format!("purge the memory of team {org}/{team}"),
             "member.forget" => match self
                 .detail
                 .as_deref()
@@ -649,6 +651,14 @@ pub struct Org {
     /// written before it is no longer the org's: a slow writer that read it before the clear writes none of it after.
     #[serde(skip)]
     pub cleared_at: i64,
+    /// When each team was last made (`team.create`), µs. A team made again after `purge_team` is a new team:
+    /// what was asked or written in the old one before it is not the new one's.
+    #[serde(skip)]
+    pub team_made_at: BTreeMap<String, i64>,
+    /// Teams whose memory was deleted (`team.purged`, `purge_team`), and when, µs: until such a team is made
+    /// again, nothing is written for it, and once it is, nothing from before its making.
+    #[serde(skip)]
+    pub team_purged: BTreeMap<String, i64>,
     /// What people see it called (`set_names`). None: its name, which is what its memory is kept under and
     /// never changes.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -685,6 +695,27 @@ impl Org {
     /// Since when what is asked or written is this org's: its making, or the last time its memory was emptied.
     pub fn since(&self) -> i64 {
         self.created_at.max(self.cleared_at)
+    }
+
+    /// Since when what is asked or written in `scope` (one of this org's) is still its: the org's [`Org::since`],
+    /// and for a team also its making. None for a team the org no longer has: nothing written for it is kept.
+    pub fn since_in(&self, scope: &crate::Scope) -> Option<i64> {
+        let crate::Scope::Team(id) = scope else {
+            return Some(self.since());
+        };
+        let team = id.split_once('/').map_or(id.as_str(), |(_, t)| t);
+        if !self.teams.contains_key(team) {
+            // A purged team is gone; a scope the directory never held as a team (a local server's, the default
+            // org's) or one deleted keeping its memory (`delete_team`) is the org's as before.
+            return match self.team_purged.contains_key(team) {
+                true => None,
+                false => Some(self.since()),
+            };
+        }
+        Some(
+            self.since()
+                .max(self.team_made_at.get(team).copied().unwrap_or(0)),
+        )
     }
 
     /// The org as one of its members who isn't an admin sees it (`/admin {"op": "show"}`): themselves, with
@@ -1714,6 +1745,10 @@ struct SnapOrg {
     created_at: i64,
     #[serde(default, skip_serializing_if = "is_zero")]
     cleared_at: i64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    team_made_at: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    team_purged: BTreeMap<String, i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_by: Option<String>,
     #[serde(default, skip_serializing_if = "crate::limits::OrgLimits::is_empty")]
@@ -2157,11 +2192,30 @@ impl Directory {
             };
             match (e.op.as_str(), team, user) {
                 ("org.cleared", _, _) => org.cleared_at = e.at,
+                ("team.purged", Some(t), _) => {
+                    org.team_purged.insert(t.into(), e.at);
+                    // Nothing reads the purged team any more, nor a team made again under its name later:
+                    // a read set for the old team doesn't carry over to it.
+                    let named = format!("team:{}/{t}", e.org);
+                    for s in std::iter::once(&mut org.own_settings)
+                        .chain(std::iter::once(&mut org.settings))
+                        .chain(org.team_settings.values_mut())
+                    {
+                        if let Some(r) = &mut s.reads {
+                            r.retain(|x| *x != named);
+                            if r.is_empty() {
+                                s.reads = None;
+                            }
+                        }
+                    }
+                }
                 ("team.create", Some(t), _) => {
                     org.teams.entry(t.into()).or_default();
+                    org.team_made_at.insert(t.into(), e.at);
                 }
                 ("team.delete", Some(t), _) => {
                     org.teams.remove(t);
+                    org.team_made_at.remove(t);
                     org.team_settings.remove(t);
                     // A team made again later is a new team: its old keys don't come back with it.
                     org.keys.retain(|_, k| k.team.as_deref() != Some(t));
@@ -2430,6 +2484,8 @@ impl Directory {
                     signin_declined: o.signin_declined.clone(),
                     created_at: o.created_at,
                     cleared_at: o.cleared_at,
+                    team_made_at: o.team_made_at.clone(),
+                    team_purged: o.team_purged.clone(),
                     created_by: o.created_by.clone(),
                     limits: o.own_limits.clone(),
                     workspace: o.workspace.clone(),
@@ -2515,6 +2571,8 @@ impl Directory {
                     signin_declined: o.signin_declined,
                     created_at: o.created_at,
                     cleared_at: o.cleared_at,
+                    team_made_at: o.team_made_at,
+                    team_purged: o.team_purged,
                     created_by: o.created_by,
                     limits: Default::default(),
                     workspace: o.workspace,
@@ -5354,6 +5412,18 @@ pub async fn apply(store: &Store, actor: &Actor, change: &Change) -> Result<Vec<
         && Directory::load(store).await?.purged.contains(org)
     {
         crate::offboard::purge_memory(store, org).await?;
+    }
+    // A purged team's name taken again: whatever a lagging server wrote for the old team after its purge goes
+    // first, so the new team starts with nothing of the old one's.
+    if let Change::CreateTeam { org, team } = change
+        && Directory::fresh(store)
+            .await?
+            .orgs
+            .get(org)
+            .is_some_and(|o| o.team_purged.contains_key(team) && !o.teams.contains_key(team))
+    {
+        plan(&Directory::fresh(store).await?, actor, change)?;
+        crate::offboard::purge_team_memory(store, org, team).await?;
     }
     // Deleting an org rewrites the audit and key usage tables after the directory change: a catalog that
     // can't is refused before anything changes (once the change is known to be allowed), not halfway.

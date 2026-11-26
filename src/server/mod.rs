@@ -11827,6 +11827,54 @@ async fn directory_change(
                    "status": {"op": "advice_status", "org": org, "team": req["team"]}}),
         );
     }
+    if req["op"] == "purge_team" {
+        // An org's admins (and the operator) delete a team and its memory (`crate::offboard::purge_team`).
+        let actor = Actor {
+            user: who.user().to_string(),
+            superuser,
+            via: via.clone(),
+            owner: false,
+            file_keys: Default::default(),
+        };
+        let org = req["org"]
+            .as_str()
+            .ok_or_else(|| Invalid("which org?".into()))?
+            .to_string();
+        let team = req["team"]
+            .as_str()
+            .ok_or_else(|| Invalid("which team?".into()))?
+            .to_string();
+        let confirm = req["confirm"].as_str().map(String::from);
+        let state = state.clone();
+        // Detached, as a clear is: a caller that stops waiting never stops it halfway.
+        let purging = tokio::spawn(async move {
+            let done =
+                crate::offboard::purge_team(&store, &actor, &org, &team, confirm.as_deref()).await;
+            let refused = done.as_ref().err().is_some_and(|e| {
+                e.downcast_ref::<crate::people::directory::Invalid>()
+                    .is_some()
+                    || e.downcast_ref::<crate::people::directory::Refused>()
+                        .is_some()
+            });
+            if !refused {
+                // Nothing of the team is served from this server's caches, nor kept in the training log.
+                let gone = Scope::team(&org, &team).ok();
+                state
+                    .served
+                    .lock()
+                    .unwrap()
+                    .retain(|s| Some(s) != gone.as_ref());
+                renew_store(&state);
+                sweep_train_log(&store, Some(&org)).await;
+            }
+            match &done {
+                Ok(v) => eprintln!("purge_team {org}/{team}: done: {v}"),
+                Err(e) => eprintln!("purge_team {org}/{team}: failed: {e:#}"),
+            }
+            done
+        });
+        return purging.await.context("the purge stopped")?;
+    }
     if req["op"] == "clear_org" {
         // The operator empties an org's memory and keeps the org (`crate::offboard::clear_org`).
         let actor = Actor {

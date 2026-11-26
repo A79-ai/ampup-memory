@@ -1553,9 +1553,9 @@ pub(crate) fn still_theirs(dir: &Directory, scope: &Scope, l: &Logged) -> bool {
     if dir.purging.contains(org) || dir.purged.contains(org) {
         return false;
     }
-    dir.orgs
-        .get(org)
-        .is_some_and(|o| !o.removed(&id) && l.asked_at >= o.since())
+    dir.orgs.get(org).is_some_and(|o| {
+        !o.removed(&id) && o.since_in(scope).is_some_and(|since| l.asked_at >= since)
+    })
 }
 
 /// The messages each session's keep read already, by session, in this process ([`keep_later`]), as their words

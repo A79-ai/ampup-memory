@@ -16,6 +16,9 @@
 //! - the operator clears an org's memory (`clear_org`, its name repeated) and keeps the org: its admin and
 //!   another org's are refused and an unconfirmed clear changes nothing; after it nothing of the org's memory is
 //!   read or stored, and its admin still signs in and writes to it;
+//! - initech's admin deletes its team t1 and its memory (`purge_team`, the team's name repeated): a plain member and
+//!   another org's admin are refused and an unconfirmed purge changes nothing; after it t1 made again holds nothing
+//!   of the old t1, a session held from before the purge included, no file holds it, and initech's memory stays;
 //! - an org deleted only in the directory (a delete that stopped halfway) can't be created again until
 //!   `org delete` is run again, which finishes it;
 //! - `memstore org delete acme --confirm acme` (the operator): acme's key and people are refused, its
@@ -2574,6 +2577,100 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         |r| r.as_ref().is_some_and(|r| r.contains("xqafterclear")),
     )
     .await;
+
+    // Ivy, initech's admin, deletes its team t1 and all t1 remembered (`purge_team`, the team's name repeated):
+    // a plain member and another org's admin are refused, and an unconfirmed purge changes nothing. After it,
+    // a session held from before it (flushed once t1 is made again) and t1's note are in no read and no file, and
+    // initech's own memory stays.
+    for c in [
+        json!({"op": "create_team", "org": "initech", "team": "t1"}),
+        json!({"op": "add_to_team", "org": "initech", "team": "t1", "users": ["ike@initech.com"]}),
+    ] {
+        admin(s, c).await;
+    }
+    let ike = id_token(&issuer, "ike@initech.com");
+    let gone = remember(
+        s,
+        "?org=initech&team=t1",
+        &ike,
+        "xqteamgone the t1 owner note",
+    )
+    .await;
+    until(
+        s,
+        "?org=initech&team=t1",
+        &ike,
+        &[&gone],
+        "t1's note read",
+        |r| r.as_ref().is_some_and(|r| r.contains("xqteamgone")),
+    )
+    .await;
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
+        "arguments": {"context": "xqheldteam deploy the t1 api"}}});
+    let (status, held) = post(&format!("{s}/mcp?org=initech&team=t1"), &ike, &call).await;
+    assert_eq!(status, 200, "{held}");
+    for who in [&ike, &alice] {
+        let (status, body) = admin_as(
+            s,
+            who,
+            json!({"op": "purge_team", "org": "initech", "team": "t1", "confirm": "t1"}),
+        )
+        .await;
+        assert_eq!(
+            status, 403,
+            "purge_team by someone not initech's admin: {body}"
+        );
+    }
+    let (status, body) = admin_as(
+        s,
+        &ivy,
+        json!({"op": "purge_team", "org": "initech", "team": "t1", "confirm": "initech"}),
+    )
+    .await;
+    assert_eq!(status, 400, "purge_team unconfirmed: {body}");
+    assert!(
+        reads(s, "?org=initech&team=t1", &ike, &[&gone])
+            .await
+            .is_some_and(|r| r.contains("xqteamgone")),
+        "a refused purge took t1's memory"
+    );
+    let (status, body) = admin_as(
+        s,
+        &ivy,
+        json!({"op": "purge_team", "org": "initech", "team": "t1", "confirm": "t1"}),
+    )
+    .await;
+    assert_eq!(status, 200, "purge_team by initech's admin: {body}");
+    // t1 made again is a new team: ike, back in it, reads nothing of the old one, nor does the session held
+    // from before the purge come back when it is flushed now.
+    for c in [
+        json!({"op": "create_team", "org": "initech", "team": "t1"}),
+        json!({"op": "add_to_team", "org": "initech", "team": "t1", "users": ["ike@initech.com"]}),
+    ] {
+        admin(s, c).await;
+    }
+    memstore::sessions::flush().await.unwrap();
+    until(
+        s,
+        "?org=initech&team=t1",
+        &ike,
+        &[&gone],
+        "t1 made again",
+        |r| {
+            r.as_ref()
+                .is_some_and(|r| !r.contains("xqteamgone") && !r.contains("xqheldteam"))
+        },
+    )
+    .await;
+    for t in ["xqteamgone", "xqheldteam"] {
+        assert!(in_files(t).is_empty(), "{t}: {:?}", in_files(t));
+    }
+    assert!(
+        reads(s, "?org=initech", &ivy, &[&again])
+            .await
+            .is_some_and(|r| r.contains("xqafterclear")),
+        "purging t1 took initech's own memory"
+    );
 
     // Acme is deleted by the operator: only with its name repeated. Its commits are in the ledger until then.
     assert!(

@@ -3170,6 +3170,116 @@ pub async fn clear_org(
     )
 }
 
+/// A team's namespace with its search index, and its rows in the ledger: `purge_team`, and again when a purged
+/// team is made again (whatever a lagging server wrote for the old team after its purge goes first). Returns the
+/// tables and ledger rows removed.
+pub async fn purge_team_memory(store: &Store, org: &str, team: &str) -> Result<(usize, usize)> {
+    let ns = Scope::team(org, team)?.namespace();
+    let tables = store.purge_namespace(&ns).await?;
+    let _losing = crate::Losing::of(ns.clone());
+    let mut keep = |b: &RecordBatch| -> Result<BooleanArray> {
+        Ok(strings(b, "scope").iter().map(|s| Some(*s != ns)).collect())
+    };
+    let ledger_rows = store.rewrite_table(SYSTEM_NS, LEDGER, &mut keep).await?;
+    Ok((tables, ledger_rows))
+}
+
+/// `purge_team`: delete team `team` of `org` and everything it remembered, for good: the team goes from the
+/// directory first (with its keys and settings, as `delete_team` takes them), so nobody reads or writes it from then
+/// on, then its namespace with its search indexes, and its rows in the ledger. The org's own memory and its other
+/// teams are untouched. An org's admins in their own org and the operator, with the team's name in `confirm`; a key
+/// may not. A team made again under the same name is a new, empty team: a session or note from before the purge
+/// writes nothing into it ([`crate::people::directory::Org::since_in`]). Recorded in the org's audit. Run again
+/// after it stopped partway (the team already gone from the directory), it purges what is left.
+pub async fn purge_team(
+    store: &Store,
+    actor: &Actor,
+    org: &str,
+    team: &str,
+    confirm: Option<&str>,
+) -> Result<Value> {
+    if crate::check_name("org", org).is_err() {
+        return Err(Invalid(format!("invalid org name {org:?}")).into());
+    }
+    if crate::check_name("team", team).is_err() {
+        return Err(Invalid(format!("invalid team name {team:?}")).into());
+    }
+    if org == DEFAULT_ORG {
+        return Err(Invalid("the default org's teams aren't purged this way".into()).into());
+    }
+    // Another cell's org: refused here, never purged halfway from a server that doesn't hold it.
+    crate::cell::check_org(org)?;
+    // As the directory is now, not as this server last folded it: a demotion, or the team made again
+    // elsewhere, counts.
+    let dir = Directory::fresh(store).await?;
+    may_manage(
+        &dir,
+        actor,
+        org,
+        &format!("delete team {team} and its memory"),
+    )?;
+    let Some(entry) = dir.orgs.get(org) else {
+        return Err(refused(format!("no org {org}")));
+    };
+    if confirm != Some(team) {
+        return Err(Invalid(format!(
+            "this deletes team {org}/{team} and all of its memory for good: confirm with \"confirm\": \"{team}\""
+        ))
+        .into());
+    }
+    // Before anything changes: a catalog that can't rewrite the ledger would leave the purge halfway.
+    store.check_rewrites().await?;
+    let had_team = entry.teams.contains_key(team);
+    if had_team {
+        let change = crate::people::directory::Change::DeleteTeam {
+            org: org.to_string(),
+            team: team.to_string(),
+        };
+        crate::people::directory::apply(store, actor, &change).await?;
+    }
+    // Then the purge, in the directory: written at the version an engine from before it stops at (rather than
+    // folding the delete and writing on for the team), and what a team made again under the name starts from.
+    let me = actor.user.clone();
+    store
+        .append_directory_with(|dir| match dir.orgs.contains_key(org) {
+            true => {
+                let mut e = Event::new(&me, "team.purged", org).team(team);
+                e.version = crate::people::directory::OPS_VERSION;
+                Ok(vec![e])
+            }
+            false => Err(refused(format!("no org {org}"))),
+        })
+        .await?;
+    let (tables, ledger_rows) = purge_team_memory(store, org, team).await?;
+    let detail = format!(
+        "purge team {org}/{team}: {tables} tables purged, {ledger_rows} ledger rows removed{}",
+        if had_team {
+            ""
+        } else {
+            " (the team was already gone from the directory)"
+        }
+    );
+    store
+        .append_audit(&[crate::audit::Entry {
+            at: chrono::Utc::now().timestamp_micros(),
+            kind: crate::audit::Kind::Change,
+            org: Some(org.to_string()),
+            actor: crate::audit::clean(&actor.user),
+            scope: None,
+            path: None,
+            detail: Some(detail),
+            status: None,
+            count: 1,
+            reads: 0,
+            writes: 0,
+            incarnation: None,
+        }])
+        .await?;
+    Ok(
+        json!({"org": org, "team": team, "purged": true, "tables": tables, "ledger_rows": ledger_rows}),
+    )
+}
+
 /// `memstore org delete`, after the directory change: purge the org's namespaces and its search indexes,
 /// remove its rows from the ledger, the audit table and the key usage table, and record the delete in the audit log
 /// under no org (the org is gone; only the operator sees it). Can be run again.
