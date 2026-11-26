@@ -9298,7 +9298,10 @@ async fn handle(
         _ => Reads::alone(session),
     };
     let _turn = match (path.as_str(), &who) {
-        ("/search", Some(w)) => Some(state.limiter.search(&search_lane(&state, w, &via)).await),
+        ("/search", Some(w)) => {
+            embed_ahead(&body);
+            Some(state.limiter.search(&search_lane(&state, w, &via)).await)
+        }
         _ => None,
     };
     Ok(
@@ -13278,6 +13281,29 @@ async fn count_key_use(state: &State, via: &SignIn, org: &str) {
 /// nothing matches well, [`weak_match`]); `/episode`
 /// takes (episode_id, around?, max_chars?) and returns an excerpt of the episode's text centred on
 /// `around` (a fact's quote), or null when the episode doesn't exist or isn't visible.
+/// A `/search` request's queries start embedding while it waits for its turn ([`crate::search::embed_ahead`]): those
+/// of its first few rows, as a Studio search or an agent's sends one or a few.
+fn embed_ahead(body: &[u8]) {
+    let Ok(req) = serde_json::from_slice::<Value>(body) else {
+        return;
+    };
+    let (rows, arg) = match (req["data"].as_array(), req["calls"].as_array()) {
+        (Some(rows), _) => (rows, 1),
+        (None, Some(calls)) => (calls, 0),
+        _ => return,
+    };
+    for q in rows
+        .iter()
+        .take(EMBED_AHEAD_ROWS)
+        .filter_map(|r| r[arg].as_str())
+    {
+        crate::search::embed_ahead(q);
+    }
+}
+
+/// The rows of a `/search` request whose queries [`embed_ahead`] starts embedding.
+const EMBED_AHEAD_ROWS: usize = 4;
+
 async fn search_rows(
     state: &State,
     reads: &Reads,
@@ -14540,6 +14566,9 @@ async fn mcp(
             );
             let result = match name {
                 "search_memory" => {
+                    if let Some(q) = args["query"].as_str() {
+                        crate::search::embed_ahead(q);
+                    }
                     let _turn = state.limiter.search(&search_lane(state, who, via)).await;
                     crate::phases::mark("search turn");
                     let json_format = match args["format"].as_str() {

@@ -210,7 +210,8 @@ pub async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
 }
 
 /// Embeddings of recent search texts, so the next page of a search, or the same question asked again,
-/// doesn't embed it again. Cleared when it passes QUERY_CACHE_MAX texts.
+/// doesn't embed it again. Keyed by the text as [`query_key`] spells it; one embedder (provider and model) serves a
+/// process, so the text alone names a vector. Cleared when it passes QUERY_CACHE_MAX texts.
 static QUERY_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<f32>>>> =
     std::sync::LazyLock::new(Default::default);
 const QUERY_CACHE_MAX: usize = 1024;
@@ -223,8 +224,16 @@ static EMBEDDING: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Result<Vec<f32>, (String, bool)>>>>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// A search text as the query cache knows it: trimmed, its runs of white space one space. Texts that differ only
+/// there embed alike, so one asked again with another spacing (a pasted line, a trailing newline) is found.
+fn query_key(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// The unit-length embedding of one text (a search's), from the cache of recent ones when it is there.
 pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
+    let key = query_key(text);
+    let text = key.as_str();
     if let Some(v) = QUERY_CACHE.lock().unwrap().get(text) {
         return Ok(v.clone());
     }
@@ -236,6 +245,18 @@ pub async fn embed_text(text: &str) -> Result<Vec<f32>> {
         .clone();
     let v = cell
         .get_or_init(|| async {
+            // `AMPUP_MEMORY_EMBED_DELAY_MS`: a wait before each embedding of a query, so a measurement with the
+            // local embedder waits about as long as a remote one does (0.3-1 s), and what a search reads meanwhile
+            // overlaps it as it would. A query found in the cache waits none, as it calls no API.
+            static DELAY: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+                std::env::var("AMPUP_MEMORY_EMBED_DELAY_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            });
+            if *DELAY > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(*DELAY)).await;
+            }
             let v = embed(vec![text.to_string()])
                 .await
                 .map_err(|e| (format!("{e:#}"), e.is::<embed::Unavailable>()))?
@@ -292,23 +313,12 @@ pub fn keyword_only(e: &anyhow::Error) {
 /// another, and each would wait out the embedder again): they use a cached query's vector, or rank by keyword
 /// alone. A query the API refuses fails alone.
 pub async fn embed_query(text: &str) -> Option<Vec<f32>> {
-    // `AMPUP_MEMORY_EMBED_DELAY_MS`: a wait before each query's embedding, so a measurement with the local embedder
-    // waits about as long as a remote one does (0.3-1 s), and what a search reads meanwhile overlaps it as it would.
-    static DELAY: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
-        std::env::var("AMPUP_MEMORY_EMBED_DELAY_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    });
-    if *DELAY > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(*DELAY)).await;
-    }
     if QUERY_EMBED_FAILED
         .lock()
         .unwrap()
         .is_some_and(|t| t.elapsed() < QUERY_EMBED_REST)
     {
-        return QUERY_CACHE.lock().unwrap().get(text).cloned();
+        return QUERY_CACHE.lock().unwrap().get(&query_key(text)).cloned();
     }
     let per_try = query_embed_try();
     let unavailable = || *QUERY_EMBED_FAILED.lock().unwrap() = Some(std::time::Instant::now());
@@ -336,6 +346,22 @@ pub async fn embed_query(text: &str) -> Option<Vec<f32>> {
         keyword_only(&e)
     })
     .ok()
+}
+
+/// Starts embedding a search's query (as the fact and passage searches will: without a leading request date) on a
+/// task of its own, for the org this one works for, while the search waits for its turn (the server's search
+/// turns): an API's embedding takes none of the cores a turn guards, and took 0.3-1 s of a search that waited for
+/// a turn 1-5 s. The search then finds it in the query cache, or joins it under way ([`embed_text`]). Nothing is
+/// started for a query the cache holds.
+pub fn embed_ahead(query: &str) {
+    let (_, query) = when::request_date(query);
+    let key = query_key(query);
+    if key.is_empty() || QUERY_CACHE.lock().unwrap().contains_key(&key) {
+        return;
+    }
+    crate::log_org::spawn(async move {
+        embed_query(&key).await;
+    });
 }
 
 /// How many fact searches ranked without a vector they would have had given longer (their query's, or the unindexed
