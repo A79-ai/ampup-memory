@@ -6592,7 +6592,7 @@ async fn handle(
     if skill_review_route && req.method() != hyper::Method::POST {
         return Ok(reply(
             StatusCode::METHOD_NOT_ALLOWED,
-            json!({"error": "POST {op: list} to /skills/review, {op: get, skill} or {op: review, skill}"}),
+            json!({"error": "POST {op: list, origin?, proposed?} to /skills/review, {op: get, skill} or {op: review, skill}"}),
         ));
     }
     if (learn_route || learn_status) && req.method() != hyper::Method::POST {
@@ -9889,7 +9889,9 @@ async fn skill_review_op(
                 _ => None,
             };
             let t = std::time::Instant::now();
-            let skills = rs::listed(session, store, who, origin).await?;
+            // Only those with a proposal (`proposed`): the Studio's count of revisions proposed, and their list.
+            let proposed_only = args["proposed"].as_bool().unwrap_or(false);
+            let skills = rs::listed(session, store, who, origin, proposed_only).await?;
             crate::phases::mark("skills read");
             let read = t.elapsed();
             let graded = rs::grade_many(store, scope, who, &skills, &all).await?;
@@ -9898,11 +9900,12 @@ async fn skill_review_op(
             let proposals = rs::proposals(session, store, &skills).await?;
             crate::phases::mark("skills proposals");
             eprintln!(
-                "skills list in {scope} ({}): {} skills ({} sessions), read {} ms, graded {} ms, proposals {} ms",
+                "skills list in {scope} ({}{}): {} skills ({} sessions), read {} ms, graded {} ms, proposals {} ms",
                 args["origin"]
                     .as_str()
                     .filter(|_| origin.is_some())
                     .unwrap_or("all"),
+                if proposed_only { ", proposed" } else { "" },
                 skills.len(),
                 all.len(),
                 read.as_millis(),

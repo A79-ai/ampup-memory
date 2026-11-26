@@ -324,13 +324,19 @@ static SUMMARIES: std::sync::LazyLock<std::sync::Mutex<Summaries>> =
 const MAX_SUMMARIES: usize = 50_000;
 
 /// [`skills_of`] for a list: each skill without its body, the version `who` may read, its summary read once per
-/// version ([`SUMMARIES`]). Only those not summarised before are read from storage, all at once.
+/// version ([`SUMMARIES`]). Only those not summarised before are read from storage, all at once. `proposed`: only
+/// the skills with a proposal kept ([`proposed`]), which is all a count of the revisions proposed needs.
 pub async fn listed(
     session: &Session,
     store: &Store,
     who: &Principal,
     origin: Option<Origin>,
+    proposed_only: bool,
 ) -> Result<Vec<Skill>> {
+    let there = match proposed_only {
+        true => Some(proposed(session)),
+        false => None,
+    };
     let prefixes: &[&str] = match origin {
         Some(Origin::Repo) => &[PREFIX],
         Some(Origin::Compiled) => &[crate::compile::SKILLS],
@@ -342,6 +348,11 @@ pub async fn listed(
         .iter()
         .flat_map(|p| session.documents(who, p, None))
         .filter(|k| !crate::compile::is_index(k))
+        .filter(|k| {
+            there
+                .as_ref()
+                .is_none_or(|p| proposal_key_of(k).is_some_and(|pk| p.contains(&pk)))
+        })
         .filter_map(|k| {
             let (t, id) = vis.version_at(&k, who, None)?;
             let id = id.to_string();
@@ -590,6 +601,15 @@ impl<'a> Uses<'a> {
         }
         g
     }
+}
+
+/// The proposal key of the skill kept under `key`, as [`proposal_key`] has it.
+fn proposal_key_of(key: &str) -> Option<String> {
+    if let Some(rest) = key.strip_prefix(PREFIX) {
+        return Some(format!("{PROPOSALS}repo/{rest}"));
+    }
+    let slug = key.strip_prefix(crate::compile::SKILLS)?;
+    Some(format!("{PROPOSALS}compiled/{slug}"))
 }
 
 /// A skill's proposal key.
@@ -887,7 +907,7 @@ pub async fn round(
     let now = now_micros();
     let mut queue = vec![];
     // Only the skills a review is due for are read whole.
-    let library = listed(&session, store, &who, None).await?;
+    let library = listed(&session, store, &who, None, false).await?;
     let graded = grade_many(store, scope, &who, &library, &all).await?;
     let last = proposals(&session, store, &library).await?;
     for ((skill, (g, used)), last) in library.into_iter().zip(graded).zip(last) {

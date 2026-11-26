@@ -409,7 +409,10 @@ export function RepoSkills({
     call<{ skills: Summary[] }>(
       sel,
       "skills",
-      proposed ? { op: "list" } : { op: "list", origin: "repo" },
+      // Revisions proposed: only the skills with a proposal are read, not the whole library.
+      proposed
+        ? { op: "list", proposed: true }
+        : { op: "list", origin: "repo" },
     )
       .then((r) => {
         setList(
@@ -577,7 +580,10 @@ export function useProposedCount(sel: Selection, on: boolean): number {
   const [n, setN] = useState(0);
   useEffect(() => {
     if (!on) return;
-    call<{ skills: Summary[] }>(sel, "skills", { op: "list" }).then(
+    call<{ skills: Summary[] }>(sel, "skills", {
+      op: "list",
+      proposed: true,
+    }).then(
       (r) =>
         setN(r.skills.filter((s) => s.proposal?.verdict === "revise").length),
       () => setN(0),
