@@ -5,7 +5,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-pub(crate) const TABLE: &str = "governance";
+pub const TABLE: &str = "governance";
 
 /// The prefix of the branches main's extraction holds owned changes on ([`Store::stage_extracted`]).
 pub const HELD_PREFIX: &str = "held-";

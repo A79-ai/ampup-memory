@@ -173,19 +173,19 @@ use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
 use sha2::{Digest, Sha256};
 
 pub const SYSTEM_NS: &str = "memory_system";
-const LEDGER: &str = "ledger";
+pub const LEDGER: &str = "ledger";
 pub const FACTS: &str = "facts";
 pub const EPISODES: &str = "episodes";
 /// Quotes attached to facts after they were written (backfill); facts keep their own `quote`
 /// when extraction produced one. Append-only, committed through the ledger like any write.
-const QUOTES: &str = "fact_quotes";
+pub const QUOTES: &str = "fact_quotes";
 /// The scope's schema, versioned through the ledger: the latest committed row on a branch wins,
 /// so a branch can try a different schema without touching main.
-const SCHEMAS: &str = "schemas";
+pub const SCHEMAS: &str = "schemas";
 /// Explicit ends: a fact stopped being true at a time, with no successor to supersede it (a
 /// champion left, a role was removed). Append-only, committed through the ledger like quotes; each
 /// row cites the episode that shows the end, and applies only to readers who can see it.
-const CLOSURES: &str = "fact_closures";
+pub const CLOSURES: &str = "fact_closures";
 /// Which episodes an extractor has read: one row per (episode, extractor), committed with the facts it
 /// produced, so an episode is extracted once per extractor and a crash can't leave facts without their row.
 pub const EXTRACTIONS: &str = "extractions";
@@ -196,7 +196,7 @@ pub const EXTRACTIONS: &str = "extractions";
 /// facts that cite it. The rows stay until a purge rewrites the tables. A row marked `superseded` is not a
 /// delete: `/ingest`'s `replaces_source` retired that version because a newer one replaced it, so it is hidden
 /// only until it is written again (see [`retracted`]).
-const RETRACTIONS: &str = "episode_retractions";
+pub const RETRACTIONS: &str = "episode_retractions";
 /// What the summariser derived per subject (GM4, [`aggregate`]): item statuses, element scores, flags.
 /// Append-only and committed through the ledger; each run's rows replace the subject's previous run.
 pub const AGGREGATES: &str = "aggregates";
@@ -205,10 +205,10 @@ pub const QA_LOG: &str = "qa_log";
 pub const FEEDBACK: &str = "feedback";
 /// The scope's retention policy ([`retention::Retention`]), versioned through the ledger: main's newest
 /// committed row holds on every branch.
-const RETENTION: &str = "retention";
+pub const RETENTION: &str = "retention";
 /// Orgs, teams and who belongs to them (`directory`): one append-only table of changes in the system
 /// namespace, folded into the current state on read.
-const DIRECTORY: &str = "directory";
+pub const DIRECTORY: &str = "directory";
 /// Who owns each connector installation (`people::installations`): registrations and revocations,
 /// append-only in the system namespace, folded into the current state on read.
 const INSTALLATIONS: &str = "installations";
@@ -1363,6 +1363,52 @@ fn added_batches<'a>(was: &[RecordBatch], now: &'a [RecordBatch]) -> Option<Vec<
     )
 }
 
+/// [`Store::scope_ledger_label`] of `ns`'s rows in `batches`: `<rows>:<sha256>`, the SHA-256 over each row's own
+/// SHA-256 (every column, each length-prefixed, a null marked apart from any value), sorted.
+fn scope_ledger_label(batches: &[RecordBatch], ns: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut rows: Vec<[u8; 32]> = vec![];
+    for batch in batches {
+        let text = |c: &str| batch.column_by_name(c).map(|c| c.as_string::<i32>());
+        let Some(scope) = text("scope") else {
+            continue;
+        };
+        let columns = ["commit_id", "branch", "actor", "parents"].map(text);
+        let at = batch
+            .column_by_name("recorded_at")
+            .map(|c| c.as_primitive::<TimestampMicrosecondType>());
+        for i in 0..batch.num_rows() {
+            if scope.is_null(i) || scope.value(i) != ns {
+                continue;
+            }
+            let mut h = Sha256::new();
+            let mut field = |v: Option<&[u8]>| match v {
+                None => h.update([0u8]),
+                Some(v) => {
+                    h.update([1u8]);
+                    h.update((v.len() as u64).to_le_bytes());
+                    h.update(v);
+                }
+            };
+            for c in &columns {
+                field(c.filter(|c| !c.is_null(i)).map(|c| c.value(i).as_bytes()));
+            }
+            let at = at
+                .filter(|a| !a.is_null(i))
+                .map(|a| a.value(i).to_le_bytes());
+            field(at.as_ref().map(|a| &a[..]));
+            rows.push(h.finalize().into());
+        }
+    }
+    rows.sort_unstable();
+    let mut all = Sha256::new();
+    for r in &rows {
+        all.update(r);
+    }
+    let hex: String = all.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}:{hex}", rows.len())
+}
+
 /// This scope's rows of the ledger, order-blind: how many, and two independent sums of their hashes.
 type LedgerPrint = (usize, u64, u64);
 
@@ -1556,6 +1602,13 @@ impl Vis {
     /// A state kept as it is (only other scopes' ledger rows moved) keeps its build.
     pub fn build(&self) -> u64 {
         self.build
+    }
+
+    /// When the next episode this state holds ages out under the scope's retention policy (µs since the epoch): no
+    /// table is written when it does, so anything worked out from this state holds only until then. None: nothing
+    /// ages out.
+    pub fn fresh_until(&self) -> Option<i64> {
+        self.fresh_until
     }
 
     /// Why this main state, built from the tables `built_from`, must be built again before a read of the tables
@@ -9736,6 +9789,83 @@ impl Store {
     pub async fn facts_mark(&self, scope: &Scope) -> Result<(i64, u64)> {
         let (seq, files) = self.fact_files_at(scope).await?;
         Ok((seq, query::facts_generation(&scope.namespace(), seq, files)))
+    }
+
+    /// The Iceberg snapshot id of table `name` in namespace `ns`, as this server would read it now or before: the
+    /// snapshot it holds (for the facts table, the older of its plan's and its cached rows', where both are held; for
+    /// the directory, the one its fold read),
+    /// else the table's current one, read from the catalog's metadata alone (no data file is read). None: the table
+    /// doesn't exist or has no snapshot yet (nothing written). A snapshot id is the same on every server, so it names
+    /// a table's content durably: read before an answer is worked out, the answer holds at least what it names.
+    pub async fn snapshot_id(&self, ns: &str, name: &str) -> Result<Option<i64>> {
+        let key = format!("{ns}.{name}");
+        // The directory is read through this server's fold of it ([`Store::directory_behind`]), not the table cache:
+        // the snapshot that fold read.
+        if ns == SYSTEM_NS
+            && name == DIRECTORY
+            && let Some((_, sid, _)) = &*self.dir.latest.lock().unwrap()
+        {
+            return Ok(*sid);
+        }
+        // (sequence number, snapshot id) of what is held: the lower sequence number is the older snapshot.
+        let mut held: Option<(i64, Option<i64>)> = None;
+        let mut hold = |snap: Option<&iceberg::spec::SnapshotRef>| {
+            let s = snap.map_or((0, None), |s| (s.sequence_number(), Some(s.snapshot_id())));
+            if held.is_none_or(|h| s.0 < h.0) {
+                held = Some(s);
+            }
+        };
+        if let Some(e) = self.cache.entries.lock().unwrap().get(&key) {
+            hold(e.snap.table.metadata().current_snapshot());
+        }
+        if name == FACTS
+            && let Some(p) = self.plans.lock().unwrap().get(ns)
+        {
+            hold(p.snapshot());
+        }
+        if let Some((_, id)) = held {
+            return Ok(id);
+        }
+        if self
+            .no_side_table
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < self.refresh_after())
+        {
+            return Ok(None);
+        }
+        let ident = TableIdent::new(NamespaceIdent::new(ns.into()), name.into());
+        match with_retries(|| async { Ok(self.catalog().load_table(&ident).await?) }).await {
+            Ok(t) => Ok(t.metadata().current_snapshot().map(|s| s.snapshot_id())),
+            Err(_) if !self.has_table(&ident).await? => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("load table {key}")),
+        }
+    }
+
+    /// A label of namespace `ns`'s own rows in the ledger, as this server's next read of the ledger serves them
+    /// ([`Store::rows`], as a visibility state is built from): the SHA-256 of every column of each of its rows, in
+    /// no order, and how many. The ledger is one table for every scope, so its snapshot id moves with any scope's
+    /// commit; this moves only with `ns`'s own rows: any commit of it, and any of its rows rewritten or dropped. The
+    /// same on every server for the same rows. Worked out once per ledger read (a few ms over a large ledger).
+    pub async fn scope_ledger_label(&self, ns: &str) -> Result<String> {
+        type Labels = HashMap<String, (std::sync::Weak<Vec<RecordBatch>>, String)>;
+        static LABELS: std::sync::LazyLock<Mutex<Labels>> =
+            std::sync::LazyLock::new(Default::default);
+        let rows = self.rows(SYSTEM_NS, LEDGER).await?.rows;
+        if let Some((of, label)) = LABELS.lock().unwrap().get(ns)
+            && of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, &rows))
+        {
+            return Ok(label.clone());
+        }
+        let label = {
+            let (rows, ns) = (rows.clone(), ns.to_string());
+            tokio::task::spawn_blocking(move || scope_ledger_label(&rows, &ns)).await?
+        };
+        let mut labels = LABELS.lock().unwrap();
+        labels.retain(|_, (of, _)| of.strong_count() > 0);
+        labels.insert(ns.to_string(), (Arc::downgrade(&rows), label.clone()));
+        Ok(label)
     }
 
     /// The facts table's data files for `scope` by file key, with the sequence number of the snapshot
