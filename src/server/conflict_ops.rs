@@ -340,30 +340,20 @@ async fn list(
     crate::phases::mark("conflicts owners");
     let me = auth::norm_id(who.user());
     let mine = req["mine"] == true;
-    // Only the conflicts on what the caller owns, and they own nothing: none, without reading a fact.
+    // Only the conflicts on what the caller owns, and they own nothing: none, without reading a fact. Home asks
+    // so; the Review page it leads to counts every conflict the caller may read, so those are worked out now in
+    // the background and kept for it ([`CONFLICTED`]).
     if mine && !owners.values().any(|u| *u == me) {
+        let (store, who, scope) = (store.clone(), who.clone(), scope.clone());
+        tokio::spawn(async move {
+            if let Err(e) = conflicted(&store, &who, &scope).await {
+                eprintln!("conflicts in {scope} not worked out ahead: {e:#}");
+            }
+        });
         return Ok(json!({"conflicts": [], "total": 0, "next": null}));
     }
-    // Main's last visibility state while the next is built: a list never waits for a build of what another
-    // conversation just wrote, and never holds what was taken away (a resolution's ending of a fact included).
-    let mark = crate::kept_answers::Mark::read(store, scope).await?;
-    let session = store.pin_lagging(scope, MAIN).await?;
-    crate::phases::mark("conflicts pinned");
+    let (session, facts) = conflicted(store, who, scope).await?;
     let vis = session.vis();
-    // The caller's open facts in conflict, kept by memory state ([`crate::kept_answers`]): reading them reads every
-    // fact of the scope.
-    let facts = CONFLICTED
-        .get(
-            &scope.namespace(),
-            &crate::kept_answers::reader_key(who),
-            crate::kept_answers::At::of(mark, vis),
-            true,
-            || {
-                let (store, session, who) = (store.clone(), session.clone(), who.clone());
-                async move { open_conflicted(&store, &session, &who).await }
-            },
-        )
-        .await?;
     crate::phases::mark("conflicts read");
     let open: HashMap<&str, &Fact> = facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
     let entity = req["entity"].as_str().filter(|e| !e.is_empty());
@@ -469,21 +459,55 @@ async fn list(
         "total_groups": total_groups, "total_pairs": total_pairs}))
 }
 
-/// Each reader's open facts recorded in conflict, by memory state.
+/// Each reader's open facts recorded in conflict, by memory state: the Review page's list and count, answered at
+/// once on a return visit within the hour while the next is worked out, never past a loss. A resolution made here
+/// drops them ([`crate::kept_answers::changed`]); one listed after it was settled elsewhere is refused on
+/// `resolve_conflict`, which reads both facts again.
 static CONFLICTED: std::sync::LazyLock<crate::kept_answers::Kept<Vec<Fact>>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
+
+/// Main's last visibility state while the next is built (a list never waits for a build of what another
+/// conversation just wrote, and never holds what was taken away, a resolution's ending of a fact included), and the
+/// caller's open facts in conflict there, kept by memory state ([`CONFLICTED`]).
+async fn conflicted(
+    store: &Store,
+    who: &Principal,
+    scope: &Scope,
+) -> Result<(Session, Arc<Vec<Fact>>)> {
+    let mark = crate::kept_answers::Mark::read(store, scope).await?;
+    let session = store.pin_lagging(scope, MAIN).await?;
+    crate::phases::mark("conflicts pinned");
+    let facts = CONFLICTED
+        .get(
+            &scope.namespace(),
+            &crate::kept_answers::reader_key(who),
+            crate::kept_answers::At::of(mark, session.vis()),
+            true,
+            || {
+                let (store, session, who) = (store.clone(), session.clone(), who.clone());
+                async move { open_conflicted(&store, &session, &who).await }
+            },
+        )
+        .await?;
+    Ok((session, facts))
+}
+
+/// Fact ids one read of the facts looks up.
+const CHUNK: usize = 500;
 
 /// The facts recorded in conflict that `who` may read and that are open, of an attribute that holds one value.
 async fn open_conflicted(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
-    // Only the facts recorded in conflict, not every fact of the scope.
+    // Only the facts recorded in conflict, not every fact of the scope: a chunk of ids a read, the reads at once.
     let ids: Vec<String> = session.vis().conflicted().map(String::from).collect();
-    if ids.is_empty() {
-        return Ok(vec![]);
-    }
+    let reads = ids
+        .chunks(CHUNK)
+        .map(|chunk| session.read_in(store, who, search::Col::FactId, chunk, Some(i64::MAX)));
     let schema = session.schema();
-    let mut facts = session
-        .read_in(store, who, search::Col::FactId, &ids, Some(i64::MAX))
-        .await?;
+    let mut facts: Vec<Fact> = futures::future::try_join_all(reads)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
     facts.retain(|f| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f));
     Ok(facts)
 }
