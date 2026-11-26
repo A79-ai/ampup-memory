@@ -414,6 +414,7 @@ pub async fn grade_many(
         .map(|s| (target(s), vec![s.episode_id.clone()]))
         .collect();
     let mut tallies = crate::feedback::tallies(store, scope, who, &targets, true).await?;
+    crate::phases::mark("skills votes");
     Ok(skills
         .iter()
         .map(|skill| {
