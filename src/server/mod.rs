@@ -2349,7 +2349,7 @@ async fn listen(
                             None => Err(req),
                         };
                         // Boxed: the request's future is large, and held in the timer's it would be on the stack.
-                        let (r, phases) = crate::phases::timed(Box::pin(crate::running::within(
+                        let (r, timed) = crate::phases::timed(Box::pin(crate::running::within(
                             &_running,
                             Box::pin(async {
                                 match req {
@@ -2429,6 +2429,15 @@ async fn listen(
                             .request_seconds
                             .with_label_values(&[route])
                             .observe(took.as_secs_f64());
+                        // A Studio read, by its op and org: timed where it was answered, never on a front that
+                        // forwarded it (which names none).
+                        if let Some(read) = timed.studio_read {
+                            state
+                                .metrics
+                                .studio_read_seconds
+                                .with_label_values(&[read.op, &read.org])
+                                .observe(took.as_secs_f64());
+                        }
                         if let Ok(r) = &r {
                             state
                                 .metrics
@@ -2437,9 +2446,10 @@ async fn listen(
                                 .inc();
                             if took >= slow {
                                 eprintln!(
-                                    "slow request: {route} {} in {} ms (ms since start: {phases})",
+                                    "slow request: {route} {} in {} ms (ms since start: {})",
                                     r.status().as_u16(),
-                                    took.as_millis()
+                                    took.as_millis(),
+                                    timed.marks
                                 );
                             }
                         }
@@ -8996,6 +9006,11 @@ async fn handle(
         if let Some(op) = list_op {
             req["op"] = json!(op);
         }
+        // Timed apart by its op and org (`memstore_studio_read_seconds`), now that it is signed in.
+        crate::phases::studio_read(
+            crate::browse::op_label(&req),
+            scope.org_name().unwrap_or("-"),
+        );
         // Which scopes there are to browse: every one in the catalog on the dev loop's server, else this one.
         if req["op"] == "scopes" {
             let scopes = if state.any_scope {

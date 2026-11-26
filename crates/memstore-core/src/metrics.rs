@@ -107,6 +107,8 @@ pub struct Metrics {
     pub requests: IntCounterVec,
     /// Seconds from a request's headers being read to its response, by route template.
     pub request_seconds: prometheus::HistogramVec,
+    /// Seconds the Studio's reads (`/browse` and its lists) took, by op and org: `/browse` alone lumps every page.
+    pub studio_read_seconds: prometheus::HistogramVec,
     /// Seconds an MCP `tools/call` took to answer, by tool (one the server knows, else `other`) and outcome
     /// (`ok`, `error`, `tool-error`): the route histogram lumps every tool under `/mcp`.
     pub mcp_tool_seconds: prometheus::HistogramVec,
@@ -149,6 +151,20 @@ impl Metrics {
         .unwrap();
         registry
             .register(Box::new(request_seconds.clone()))
+            .unwrap();
+        let studio_read_seconds = prometheus::HistogramVec::new(
+            HistogramOpts::new(
+                "memstore_studio_read_seconds",
+                "Seconds from a Studio read's headers being read to its response, by op and org",
+            )
+            .buckets(vec![
+                0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+            ]),
+            &["op", "org"],
+        )
+        .unwrap();
+        registry
+            .register(Box::new(studio_read_seconds.clone()))
             .unwrap();
         let mcp_tool_seconds = prometheus::HistogramVec::new(
             HistogramOpts::new(
@@ -195,6 +211,7 @@ impl Metrics {
             registry,
             requests,
             request_seconds,
+            studio_read_seconds,
             mcp_tool_seconds,
             refusals,
             key_uses,

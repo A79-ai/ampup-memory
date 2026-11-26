@@ -265,7 +265,8 @@ ledger last. A backup holds what was deleted after it: apply forgets and deletes
 - **Metrics.** `/metrics` is Prometheus text. Serve it on its own port with `AMPUP_MEMORY_METRICS_PORT=9464` (expose it
   to the scraper only), or read it on the public port with the operator's admin key. Labels come from fixed sets:
   route templates, statuses, reason codes, the directory's orgs. Useful series: `memstore_http_requests_total`,
-  `memstore_http_request_seconds`, `memstore_auth_refusals_total`, `memstore_index_freshness_lag_seconds`,
+  `memstore_http_request_seconds`, `memstore_studio_read_seconds` (the Studio's reads by op and org),
+  `memstore_auth_refusals_total`, `memstore_index_freshness_lag_seconds`,
   `memstore_store_commit_failures_total`, `memstore_extraction_backlog_episodes`, `memstore_model_tokens_total`,
   `memstore_model_cache_total`, `memstore_writer_lease_held`, `memstore_directory_blocked`.
 - **Slow requests.** A request taking `AMPUP_MEMORY_SLOW_REQUEST_MS` (1000) or longer is logged with its route and time.

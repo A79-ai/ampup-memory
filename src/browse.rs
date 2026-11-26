@@ -100,6 +100,29 @@ pub struct Reader<'a> {
     pub every_session: bool,
 }
 
+/// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
+/// `other`, never the caller's own text. `home` and `scopes` the server answers itself; the rest [`run`] does.
+const OPS: [&str; 12] = [
+    "home",
+    "scopes",
+    "facts",
+    "advice",
+    "advice_usage",
+    "lessons",
+    "ls",
+    "sources",
+    "episode",
+    "entity",
+    "branches",
+    "schema",
+];
+
+/// A `/browse` request's op as a metric's label ([`OPS`]); a request naming none is an `ls`, as [`run`] takes it.
+pub fn op_label(req: &Value) -> &'static str {
+    let op = req["op"].as_str().unwrap_or("ls");
+    OPS.into_iter().find(|o| *o == op).unwrap_or("other")
+}
+
 /// Answers one `/browse` request as `reader`.
 pub async fn run(
     store: &Store,
