@@ -156,6 +156,7 @@ fn ms() -> u64 {
 /// Call it from inside the runtime; it runs for the process's life.
 pub fn watch_stalls(at_least: Duration) {
     LazyLock::force(&BORN);
+    stacks::install();
     BEAT.store(ms(), Ordering::Relaxed);
     tokio::spawn(async {
         loop {
@@ -178,7 +179,12 @@ pub fn watch_stalls(at_least: Duration) {
                 let lag = ms().saturating_sub(beat);
                 match &mut stall {
                     None if lag >= at_least => {
-                        let found = format!("threads: {}; running: {}", threads(), now(12));
+                        let found = format!(
+                            "threads: {}; running: {}{}",
+                            threads(),
+                            now(12),
+                            stacks::of_running_workers()
+                        );
                         let before = std::mem::replace(&mut healthy, (ms(), Usage::now()));
                         stall = Some((beat, before, found, false));
                     }
@@ -366,4 +372,212 @@ fn futex_wait(task: &std::path::Path) -> Option<String> {
     let text = std::fs::read_to_string(task.join("syscall")).ok()?;
     let mut fields = text.split_whitespace();
     (fields.next()? == FUTEX).then(|| fields.next().map(str::to_string))?
+}
+
+/// What the async workers are doing in a stall, as their stacks: a stall whose task holds a worker without listing
+/// itself ([`running`]) is named by the code it is in, and workers blocked on a lock it holds by where they wait.
+/// When a stall is noticed, each async worker (at most sixteen) is sent a signal whose handler records its stack's
+/// return addresses, and the watch's own thread names them. Once a stall. Linux only; off with
+/// `AMPUP_MEMORY_STALL_STACKS=0`.
+mod stacks {
+    /// `; stacks: running leaf <- caller <- ... | ×7 waiting ...` for the async workers, those on a CPU first, the
+    /// same stack once with its count; an idle worker (parked in the runtime, nothing of ours on its stack) isn't
+    /// shown. Nothing when no stack was taken.
+    pub fn of_running_workers() -> String {
+        #[cfg(target_os = "linux")]
+        {
+            if !linux::on() {
+                return String::new();
+            }
+            let mut seen: Vec<(String, usize)> = vec![];
+            for (tid, running) in linux::workers().into_iter().take(16) {
+                let Some(ips) = linux::stack_of(tid) else {
+                    continue;
+                };
+                let named = name(&ips);
+                if named == "unnamed" {
+                    continue;
+                }
+                let s = format!("{} {named}", if running { "running" } else { "waiting" });
+                match seen.iter_mut().find(|(k, _)| *k == s) {
+                    Some(e) => e.1 += 1,
+                    None => seen.push((s, 1)),
+                }
+            }
+            if !seen.is_empty() {
+                let all: Vec<String> = seen
+                    .into_iter()
+                    .map(|(s, n)| match n {
+                        1 => s,
+                        n => format!("×{n} {s}"),
+                    })
+                    .collect();
+                return format!("; stacks: {}", all.join(" | "));
+            }
+        }
+        String::new()
+    }
+
+    pub fn install() {
+        #[cfg(target_os = "linux")]
+        linux::install();
+    }
+
+    /// The most frames a stack shows, and the most characters of each.
+    const FRAMES: usize = 14;
+    const NAME: usize = 100;
+
+    /// A stack's frames by name, innermost first: the signal's own and the runtime's plumbing (std, core, tokio,
+    /// futures) left out, so what shows is the code that held the worker.
+    #[allow(dead_code)]
+    fn name(ips: &[usize]) -> String {
+        let mut out: Vec<String> = vec![];
+        for ip in ips {
+            let mut here: Vec<String> = vec![];
+            backtrace::resolve((*ip).saturating_sub(1) as *mut std::ffi::c_void, |s| {
+                if let Some(n) = s.name() {
+                    here.push(format!("{n:#}"));
+                }
+            });
+            for n in here {
+                let plumbing = [
+                    "std::",
+                    "core::",
+                    "alloc::",
+                    "tokio::",
+                    "futures",
+                    "backtrace::",
+                ]
+                .iter()
+                .any(|p| n.starts_with(p) || n.starts_with(&format!("<{p}")))
+                    || n.contains("running::stacks")
+                    || n.starts_with("__")
+                    || n.starts_with("_start")
+                    || n.starts_with("start_thread")
+                    || n.starts_with("clone");
+                if plumbing || out.last() == Some(&n) {
+                    continue;
+                }
+                out.push(n.chars().take(NAME).collect());
+            }
+            if out.len() >= FRAMES {
+                break;
+            }
+        }
+        match out.is_empty() {
+            true => "unnamed".into(),
+            false => out.join(" <- "),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        const MAX: usize = 64;
+        static IPS: [AtomicUsize; MAX] = [const { AtomicUsize::new(0) }; MAX];
+        static DEPTH: AtomicUsize = AtomicUsize::new(0);
+        /// 0 idle, 1 asked, 2 being taken, 3 taken.
+        static STATE: AtomicU32 = AtomicU32::new(0);
+        static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+        fn signal() -> libc::c_int {
+            libc::SIGRTMIN() + 6
+        }
+
+        pub fn on() -> bool {
+            *INSTALLED.get().unwrap_or(&false)
+        }
+
+        pub fn install() {
+            INSTALLED.get_or_init(|| {
+                if std::env::var("AMPUP_MEMORY_STALL_STACKS").is_ok_and(|v| v == "0") {
+                    return false;
+                }
+                // SAFETY: a zeroed sigaction with a handler that only reads its own stack and stores into atomics.
+                unsafe {
+                    let mut sa: libc::sigaction = std::mem::zeroed();
+                    sa.sa_sigaction = on_signal as *const () as usize;
+                    sa.sa_flags = libc::SA_RESTART;
+                    libc::sigemptyset(&mut sa.sa_mask);
+                    libc::sigaction(signal(), &sa, std::ptr::null_mut()) == 0
+                }
+            });
+        }
+
+        extern "C" fn on_signal(_: libc::c_int) {
+            if STATE
+                .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let mut n = 0;
+            // SAFETY: walks this thread's own stack; nothing allocates, and the watch waits for it before reading.
+            unsafe {
+                backtrace::trace_unsynchronized(|f| {
+                    IPS[n].store(f.ip() as usize, Ordering::Relaxed);
+                    n += 1;
+                    n < MAX
+                });
+            }
+            DEPTH.store(n, Ordering::Relaxed);
+            STATE.store(3, Ordering::Release);
+        }
+
+        /// The async workers by thread id, and whether each is on a CPU now (state `R`): those that are first.
+        pub fn workers() -> Vec<(i32, bool)> {
+            let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
+                return vec![];
+            };
+            let mut all: Vec<(i32, bool)> = dir
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    let comm = std::fs::read_to_string(p.join("comm")).ok()?;
+                    if !comm.starts_with("tokio-rt-worker") {
+                        return None;
+                    }
+                    let stat = std::fs::read_to_string(p.join("stat")).ok()?;
+                    let state = stat
+                        .rfind(')')
+                        .and_then(|i| stat[i + 1..].trim_start().chars().next());
+                    Some((e.file_name().to_str()?.parse().ok()?, state == Some('R')))
+                })
+                .collect();
+            all.sort_by_key(|(_, running)| !running);
+            all
+        }
+
+        /// `tid`'s stack's return addresses, innermost first, if it answered the signal within 200 ms.
+        pub fn stack_of(tid: i32) -> Option<Vec<usize>> {
+            STATE
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .ok()?;
+            // SAFETY: tgkill sends a signal to one thread of this process; the handler is installed.
+            let sent =
+                unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, signal()) == 0 };
+            let until = Instant::now() + Duration::from_millis(200);
+            loop {
+                match STATE.load(Ordering::Acquire) {
+                    3 => break,
+                    // Not taken (no answer in time, or never sent): take back the ask, unless the handler just began.
+                    1 if !sent || Instant::now() >= until => {
+                        if STATE
+                            .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            return None;
+                        }
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(1)),
+                }
+            }
+            let n = DEPTH.load(Ordering::Relaxed);
+            let ips = IPS[..n].iter().map(|a| a.load(Ordering::Relaxed)).collect();
+            STATE.store(0, Ordering::Release);
+            Some(ips)
+        }
+    }
 }
