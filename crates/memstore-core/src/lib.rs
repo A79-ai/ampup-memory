@@ -7029,6 +7029,8 @@ impl Store {
 
     /// Commit whatever is queued, batch after batch, until the queue is empty.
     async fn lead_commits(&self) {
+        // Listed while it leads, so a stall or a memory jump it causes names it ([`running`]).
+        let _running = running::running("group commit");
         let mut guard = LeaderGuard {
             group: self.group.clone(),
             armed: true,

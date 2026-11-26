@@ -186,14 +186,14 @@ pub fn watch_stalls(at_least: Duration) {
                     Some((from, _, found, said)) if !*said && lag >= 10_000 => {
                         *said = true;
                         eprintln!(
-                            "runtime stalled for {} ms so far: no async worker free ({found})",
+                            "runtime stalled for {} ms so far: a task waits that long for an async worker ({found})",
                             ms().saturating_sub(*from)
                         );
                     }
                     Some((from, (read_at, usage), found, _)) if beat > *from => {
                         let took = beat.saturating_sub(*from);
                         eprintln!(
-                            "runtime stalled {took} ms: no async worker free ({}; {found})",
+                            "runtime stalled {took} ms: a task waited that long for an async worker ({}; {found})",
                             usage.since(ms().saturating_sub(*read_at))
                         );
                         stall = None;
@@ -290,12 +290,17 @@ fn throttled() -> Option<(u64, u64)> {
 }
 
 /// The process's threads by name (digits dropped, so a pool's threads count together), each as how many are
-/// running or runnable, and how many are waiting (`S`, or `D` in the kernel), the busiest pools first. Linux only.
+/// running or runnable, and how many are waiting (`S`, or `D` in the kernel), the busiest pools first. Of a pool's
+/// waiting threads, those blocked on one lock (two or more in a futex wait on the same address) are told apart:
+/// an idle async worker parks on a condition of its own, so seven workers "waiting" may be idle or may all wait for
+/// one lock that a running thread holds. Linux only.
 fn threads() -> String {
     let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
         return "unknown".into();
     };
     let mut by: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    // Each pool's threads in a futex wait, by the address they wait on.
+    let mut futex: HashMap<String, HashMap<String, usize>> = HashMap::new();
     for e in dir.flatten() {
         let p = e.path();
         let (Ok(comm), Ok(stat)) = (
@@ -311,6 +316,15 @@ fn threads() -> String {
         let state = stat
             .rfind(')')
             .and_then(|i| stat[i + 1..].trim_start().chars().next());
+        if !matches!(state, Some('R'))
+            && let Some(addr) = futex_wait(&p)
+        {
+            *futex
+                .entry(name.clone())
+                .or_default()
+                .entry(addr)
+                .or_default() += 1;
+        }
         let n = by.entry(name).or_default();
         match state {
             Some('R') => n.0 += 1,
@@ -321,10 +335,35 @@ fn threads() -> String {
     let mut all: Vec<_> = by.into_iter().collect();
     all.sort_by_key(|(name, n)| (std::cmp::Reverse(n.0), name.clone()));
     all.iter()
-        .map(|(name, (r, s, d))| match d {
-            0 => format!("{name} {r} running {s} waiting"),
-            d => format!("{name} {r} running {s} waiting {d} in io"),
+        .map(|(name, (r, s, d))| {
+            let mut out = format!("{name} {r} running {s} waiting");
+            if *d > 0 {
+                out += &format!(" {d} in io");
+            }
+            // The most waiting on one address, when two or more do.
+            if let Some(n) = futex
+                .get(name)
+                .and_then(|a| a.values().max().copied())
+                .filter(|n| *n >= 2)
+            {
+                out += &format!(" ({n} on one lock)");
+            }
+            out
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The address a thread (its `/proc/self/task/<tid>` directory) waits on in a futex call, if it is in one: its
+/// `syscall` file names the call's number and its arguments, the first being that address.
+fn futex_wait(task: &std::path::Path) -> Option<String> {
+    // futex's number: 202 on x86-64, 98 on arm64.
+    const FUTEX: &str = if cfg!(target_arch = "aarch64") {
+        "98"
+    } else {
+        "202"
+    };
+    let text = std::fs::read_to_string(task.join("syscall")).ok()?;
+    let mut fields = text.split_whitespace();
+    (fields.next()? == FUTEX).then(|| fields.next().map(str::to_string))?
 }
