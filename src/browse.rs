@@ -581,6 +581,34 @@ async fn entities_kept(
     }
 }
 
+/// Listings worked out at once that read every fact or every episode the reader may read
+/// (`AMPUP_MEMORY_WHOLE_LISTINGS`, default 3; 0 no cap). One holds an async worker for its CPU for 1-3 s on a large
+/// org, decoding and copying each fact or episode, and a page asks for several at once. On staging ampup a burst of
+/// seven, when a new server met Studio with nothing kept, held all eight of the runtime's workers for 1.5-7 s, and
+/// every other request (`/ready` too) waited that long for a worker before it started. Past the cap a listing waits
+/// its turn without holding a worker, so the rest of the server keeps answering.
+static WHOLE_LISTINGS: std::sync::LazyLock<Option<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| {
+        let n = std::env::var("AMPUP_MEMORY_WHOLE_LISTINGS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(3);
+        (n > 0).then(|| tokio::sync::Semaphore::new(n))
+    });
+
+/// A turn at working out a listing of every fact or episode ([`WHOLE_LISTINGS`]), held while it is worked out: none
+/// with no cap. A wait for one is marked in the request's phases.
+async fn whole_listing_turn() -> Option<tokio::sync::SemaphorePermit<'static>> {
+    let turns = WHOLE_LISTINGS.as_ref()?;
+    if let Ok(turn) = turns.try_acquire() {
+        return Some(turn);
+    }
+    // Never closed, so acquire can't fail.
+    let turn = turns.acquire().await.unwrap();
+    crate::phases::mark("listing turn waited");
+    Some(turn)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn ls(
     store: &Store,
@@ -593,6 +621,13 @@ async fn ls(
     with: With,
 ) -> Result<Value> {
     let who = reader.who;
+    // The listings that read every fact or every episode take a turn ([`WHOLE_LISTINGS`]); the root (its counts are
+    // worked out in the background, [`count_root`]), one entity, the skills and the advice don't.
+    let _turn = match path.first().map(String::as_str) {
+        Some("entities") if path.len() < 3 => whole_listing_turn().await,
+        Some("notes" | "sessions" | "sources") => whole_listing_turn().await,
+        _ => None,
+    };
     let page = |mut children: Vec<Value>| {
         children.retain(|c| after.is_none_or(|a| c["name"].as_str().unwrap_or_default() > a));
         let more = children.len() > limit;
@@ -1391,6 +1426,8 @@ async fn engine_path(
 
 /// Counts the root's folders: the episodes (and from them the notes), the facts and the advice read side by side.
 async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result<Counts> {
+    // It reads every fact and every episode, as the listings do ([`WHOLE_LISTINGS`]).
+    let _turn = whole_listing_turn().await;
     let read_eps = async {
         let eps = episodes(store, session, who).await?;
         let notes = notes(store, session, who, &eps).await?.len();
