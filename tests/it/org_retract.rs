@@ -1123,6 +1123,23 @@ async fn a_skill_s_proposal_goes_with_its_skill() {
         assert_eq!(status, 200, "{v}");
         assert!(!v.to_string().contains(tag), "{v}");
     }
+    // Both list it, which keeps each one's list (`skill_review::list`): what is taken away below is never answered
+    // from those.
+    let list = async |who: &str| {
+        let (status, v) = post(
+            &format!("{s}/skills/review"),
+            who,
+            &in_acme,
+            &json!({"op": "list"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+        v
+    };
+    for who in [&alice, &bob] {
+        let v = list(who).await;
+        assert!(v.to_string().contains(key), "{v}");
+    }
     // The repository's readers narrowed to Alice: Bob loses the proposal with the skill.
     let (status, v) = post(
         &format!("{s}/acl"),
@@ -1135,6 +1152,8 @@ async fn a_skill_s_proposal_goes_with_its_skill() {
     let (status, v) = get(&bob).await;
     assert_eq!(status, 400, "{v}");
     assert!(!v.to_string().contains(tag), "{v}");
+    let v = list(&bob).await;
+    assert!(!v.to_string().contains(key), "{v}");
     let (status, v) = get(&alice).await;
     assert_eq!(status, 200, "{v}");
     assert!(
@@ -1153,15 +1172,11 @@ async fn a_skill_s_proposal_goes_with_its_skill() {
     assert_eq!((status, v), (200, json!({"retracted": 1})));
     let (status, v) = get(&alice).await;
     assert_eq!(status, 400, "{v}");
-    let (status, v) = post(
-        &format!("{s}/skills/review"),
-        &alice,
-        &in_acme,
-        &json!({"op": "list"}),
-    )
-    .await;
-    assert_eq!(status, 200, "{v}");
-    assert!(!v.to_string().contains(tag), "{v}");
+    let v = list(&alice).await;
+    assert!(
+        !v.to_string().contains(tag) && !v.to_string().contains(key),
+        "{v}"
+    );
     // The purge erases the skill and the proposal resting on it: nothing of either is left on disk.
     let ns = Scope::org("acme").unwrap().namespace();
     assert!(
