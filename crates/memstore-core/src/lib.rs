@@ -11454,8 +11454,22 @@ impl Store {
             self.visibility(scope, MAIN),
             self.rows(&ns, FACTS)
         )?;
+        // A pass over the whole ledger and every fact: off the async workers on a large scope.
+        let big = facts.rows.iter().map(RecordBatch::num_rows).sum::<usize>() >= running::CPU_ROWS;
+        Ok(running::cpu(big, || {
+            Self::fact_authors_here(&ns, &snap.rows, &vis, &facts.rows)
+        }))
+    }
+
+    /// [`Store::fact_authors`]' pass over the ledger's rows and the facts, on this thread.
+    fn fact_authors_here(
+        ns: &str,
+        ledger: &[RecordBatch],
+        vis: &Vis,
+        facts: &[RecordBatch],
+    ) -> HashMap<String, String> {
         let mut actor_of: HashMap<String, String> = HashMap::new();
-        for b in snap.rows.iter() {
+        for b in ledger.iter() {
             let (commit, actor, sc) = (
                 strings(b, "commit_id"),
                 strings(b, "actor"),
@@ -11468,7 +11482,7 @@ impl Store {
             }
         }
         let mut out = HashMap::new();
-        for b in facts.rows.iter() {
+        for b in facts.iter() {
             let (commit, id) = (strings(b, "commit_id"), strings(b, "fact_id"));
             for i in 0..b.num_rows() {
                 if vis.committed.contains(&commit[i])
@@ -11478,7 +11492,7 @@ impl Store {
                 }
             }
         }
-        Ok(out)
+        out
     }
 
     /// Who last changed each of `ids` in `scope` on main: the actor of the commit of its newest committed row (the
