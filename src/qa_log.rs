@@ -1079,7 +1079,9 @@ pub async fn list_where(
     crate::phases::mark("qa_log view");
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
     let decoded = decoded(scope, rows);
-    let out = newest(&view, &decoded, goal, keep);
+    // A pass over every row of the log, 0.8 s on staging ampup's 83k: off the async workers ([`crate::running::cpu`]).
+    let many = decoded.iter().map(|c| c.len()).sum::<usize>() >= crate::running::CPU_ROWS;
+    let out = crate::running::cpu(many, || newest(&view, &decoded, goal, keep));
     crate::phases::mark("qa_log newest");
     Ok(out)
 }

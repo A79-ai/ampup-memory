@@ -159,11 +159,11 @@ pub async fn facts(
     let (limit, after) = (limit(req, MAX_FACTS)?, cursor(req)?);
 
     // The episodes the caller may read, for the sources filter and to say what each fact cites.
-    let eps: BTreeMap<String, String> = episodes(store, session, who)
-        .await?
-        .into_iter()
-        .map(|e| (e.id, e.source))
-        .collect();
+    let eps = episodes(store, session, who).await?;
+    let eps: BTreeMap<String, String> =
+        crate::running::cpu(eps.len() >= crate::running::CPU_ROWS, || {
+            eps.into_iter().map(|e| (e.id, e.source)).collect()
+        });
 
     // What the index can narrow on goes into one filter; the rest is checked on what comes back.
     let mut all = vec![];
@@ -212,6 +212,31 @@ pub async fn facts(
             .read_where(store, who, &Filter::And(all), None)
             .await?
     };
+    // What follows passes over every fact read, seconds of CPU on a large org (Home's week reads a month of them): off
+    // the async workers ([`crate::running::cpu`]).
+    let many = found.len() >= crate::running::CPU_ROWS;
+    crate::running::cpu(many, || {
+        page_of(
+            found, session, who, req, &eps, notes, &types, &text, oldest, &after, limit,
+        )
+    })
+}
+
+/// [`facts`]' page of `found`, on this thread.
+#[allow(clippy::too_many_arguments)]
+fn page_of(
+    found: Vec<Fact>,
+    session: &Session,
+    who: &Principal,
+    req: &Value,
+    eps: &BTreeMap<String, String>,
+    notes: bool,
+    types: &[String],
+    text: &Option<String>,
+    oldest: bool,
+    after: &Option<(i64, String)>,
+    limit: usize,
+) -> Result<Value> {
     let type_of = |f: &Fact| {
         f.entity_type
             .clone()
@@ -253,7 +278,7 @@ pub async fn facts(
         };
         by_time.then_with(|| a.fact_id.cmp(&b.fact_id))
     };
-    if let Some((t, id)) = &after {
+    if let Some((t, id)) = after {
         facts.retain(|f| {
             let key = (f.valid_from, &f.fact_id);
             let at = (*t, id);
