@@ -1281,6 +1281,8 @@ pub async fn serve_with(
                             if crate::limits::paused(scope.org_name()) {
                                 continue;
                             }
+                            // After interactive reads under way, a while at most (`crate::priority`).
+                            crate::priority::pause_for_reads().await;
                             let tick = crate::dream::tick(&store, &scope, &dx, &gate);
                             match crate::log_org::with(scope.org_name(), tick).await {
                                 Ok(r) => {
@@ -1879,6 +1881,8 @@ pub async fn serve_with(
                 let mut system = cell::is_default();
                 let scopes = walk.next(&st, &store).await;
                 for scope in scopes {
+                    // Each scope's round after interactive reads under way, a while at most (`crate::priority`).
+                    crate::priority::pause_for_reads().await;
                     let with_system = std::mem::take(&mut system);
                     let maintained = store.maintain_over(&scope, keep, 2 * keep, with_system);
                     match crate::log_org::with(scope.org_name(), maintained).await {
@@ -2012,6 +2016,9 @@ pub async fn serve_with(
             tokio::time::sleep(Duration::from_secs(60)).await;
             if let Some(r) = crate::loads::report() {
                 eprintln!("catalog in the last minute: {r}");
+            }
+            if let Some(r) = crate::priority::report() {
+                eprintln!("in the last minute: {r}");
             }
             let walks = walks_report();
             if !walks.is_empty() {
@@ -2327,6 +2334,10 @@ async fn listen(
                     // Counted and timed by route template and status: never the caller's own path. The hooks'
                     // `/mcp/hook` apart from `/mcp`, and each console page's route apart from `other`.
                     let route = audit::metric_route(req.uri().path());
+                    // A read someone is looking at the page for: background loops step aside while it runs.
+                    let _interactive = INTERACTIVE_ROUTES
+                        .contains(&req.uri().path())
+                        .then(crate::priority::Interactive::begin);
                     let started = Instant::now();
                     let _running = crate::running::running(format!("request {route}"));
                     // Its lines name the org it selected, then the one its scope is in (`log_org`).
@@ -5018,10 +5029,14 @@ async fn keep_warm(st: Arc<State>) {
             keep_counts_fresh(&store, keep_warm_idle());
         }
         for scope in scopes {
+            // Each step waits while a Studio page or an agent's read is under way, a while at most
+            // (`crate::priority`): touched a little later, never skipped.
+            crate::priority::pause_for_reads().await;
             let t = Instant::now();
             let running = crate::running::running(format!("keep-warm {scope}: search"));
             let touched = async {
                 search::warm(&store, &scope).await?;
+                crate::priority::pause_for_reads().await;
                 running.step(format!("keep-warm {scope}: qa_log"));
                 crate::qa_log::warm(&store, &scope).await
             };
@@ -5037,6 +5052,7 @@ async fn keep_warm(st: Arc<State>) {
                 .is_none_or(|at| at.elapsed() >= ADVICE_EVERY)
             {
                 advice_at.insert(scope.clone(), Instant::now());
+                crate::priority::pause_for_reads().await;
                 warm_advice(&store, &scope).await;
             }
         }
@@ -14128,6 +14144,9 @@ async fn mcp(
                 return ok(text(l.message, true));
             }
             let started = Instant::now();
+            let _interactive = INTERACTIVE_TOOLS
+                .contains(&name)
+                .then(crate::priority::Interactive::begin);
             // Which tool: the slow-request line is the route's, and every tool is `/mcp`.
             crate::phases::mark(
                 MCP_TOOL_MARKS
@@ -14881,6 +14900,26 @@ const DEFAULT_TOOLS: [&str; 9] = [
     "get_brief",
     "list_briefs",
 ];
+
+/// The routes a Studio page reads, and advice and search over HTTP: interactive reads, which background loops step
+/// aside for while they run ([`crate::priority`]). An MCP call is one when its tool is in [`INTERACTIVE_TOOLS`].
+const INTERACTIVE_ROUTES: [&str; 12] = [
+    "/browse",
+    "/admin",
+    "/me",
+    "/facts/list",
+    "/advice/list",
+    "/lessons",
+    "/advice-traces",
+    "/brief",
+    "/transcripts",
+    "/advice",
+    "/search",
+    "/episode",
+];
+
+/// The MCP tools whose calls are interactive reads (a hook's `get_advice` among them): an agent waits for each.
+const INTERACTIVE_TOOLS: [&str; 2] = ["get_advice", "search_memory"];
 
 /// The mark each tool's call sets in a slow request's steps (`crate::phases`, which takes static names).
 const MCP_TOOL_MARKS: [(&str, &str); 20] = [

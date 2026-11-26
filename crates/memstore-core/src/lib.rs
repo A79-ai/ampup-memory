@@ -33,6 +33,7 @@ pub mod people;
 pub mod phases;
 pub mod pins;
 pub mod platform;
+pub mod priority;
 pub mod query;
 pub mod retention;
 pub mod retry;
@@ -4214,7 +4215,7 @@ impl Store {
             Some(_) => "past the hard staleness limit",
         };
         // A loop's read waits for its turn before it takes the load's lock, not holding it.
-        loads::turn().await;
+        let _load = loads::turn().await;
         let started = Instant::now();
         let loading = self.cache.loading(&key);
         let _turn = loading.lock().await;
@@ -4389,13 +4390,13 @@ impl Store {
             let (catalog, cache) = (self.catalog(), self.cache.clone());
             let (ns, name) = (ns.to_string(), name.to_string());
             tokio::spawn(loads::later(async move {
-                loads::turn().await;
+                let load = loads::turn().await;
                 // One load of a table at a time: a reader that finds the cache past the hard limit meanwhile
                 // waits for this one rather than reading the whole table again beside it.
                 let loading = cache.loading(&format!("{ns}.{name}"));
                 let turn = loading.lock().await;
                 let refreshed = refresh(&*catalog, &cache, &ns, &name).await;
-                drop(turn);
+                drop((turn, load));
                 if let Err(e) = refreshed {
                     eprintln!("memstore: background refresh of {ns}.{name} failed: {e:#}");
                     // Readers keep the cached rows meanwhile: a refresh started by each of them would spend a
@@ -7230,8 +7231,9 @@ impl Store {
     ) -> Result<Vec<(String, usize, usize)>> {
         let mut out = vec![];
         for &(tns, name) in tables {
-            // Within the loops' rate of catalog reads, as their table reads are.
-            loads::turn().await;
+            // Within the loops' rate of catalog reads, as their table reads are (which take their own permits, so
+            // none is held here).
+            let _ = loads::turn().await;
             let ident = TableIdent::new(NamespaceIdent::new(tns.into()), name.into());
             if !self.has_table(&ident).await? {
                 continue;
@@ -9547,7 +9549,7 @@ impl Store {
         }
         self.touch(ns);
         // As `rows`: a loop's read waits for its turn before it takes the load's lock, not holding it.
-        loads::turn().await;
+        let _load = loads::turn().await;
         let started = Instant::now();
         let loading = self.cache.loading(&key);
         let _turn = loading.lock().await;

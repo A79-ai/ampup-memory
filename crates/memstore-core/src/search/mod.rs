@@ -3601,6 +3601,8 @@ pub async fn search(
 pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
     let running = crate::running::running(format!("warm {scope}: main's state"));
     store.pin(scope, crate::MAIN).await?;
+    // A loop's touch steps aside between its parts while an interactive read is under way (`crate::priority`).
+    crate::priority::pause_for_reads().await;
     running.step(format!("warm {scope}: fact index and tail"));
     let query = "warm up";
     // Without the embedding model (not fetched, and offline), the rest still warms: searches rank by keyword.
@@ -3638,6 +3640,7 @@ pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
             rows::ids(scan).await?;
         }
     }
+    crate::priority::pause_for_reads().await;
     running.step(format!("warm {scope}: passages"));
     passages::warm(store, scope, query, q.as_ref()).await?;
     // The parts' rows, held in memory in the background once the index files the first searches need are in, so
