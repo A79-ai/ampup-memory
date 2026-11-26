@@ -2062,12 +2062,19 @@ pub async fn categories(store: &Store, scope: &Scope, who: &Principal) -> Result
     Ok(json!({"categories": names}))
 }
 
+/// The trail (see above). `light` is what a page lists and opens: the whole trail carries no runs or sessions, only
+/// how many (`learned_from_count`, `served_in_count`, …, absent at none), and no note text or items, only `has_note`
+/// and `harmed_items` (the items that harmed more than helped); one note (`key`) carries its [`TRAIL_SHOWN`] newest
+/// of each, with the counts.
 pub async fn trail(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     only: Option<&str>,
+    light: bool,
 ) -> Result<Value> {
+    // A light list only counts each note's runs and sessions: they make most of a full trail's bytes.
+    let counted = light && only.is_none();
     // A page of what advice did: the last visibility state serves, never waiting for a build of what was just
     // written (it never holds what was taken away).
     let session = store.pin_lagging(scope, crate::MAIN).await?;
@@ -2084,20 +2091,35 @@ pub async fn trail(
     fn slot<'a>(
         notes: &'a mut BTreeMap<String, Value>,
         only: Option<&str>,
+        counted: bool,
         k: &str,
         (c, s): (&str, &str),
     ) -> Option<&'a mut Value> {
         if only.is_some_and(|o| o != k) {
             return None;
         }
-        Some(notes.entry(k.to_string()).or_insert_with(|| {
-            json!({"key": k, "category": c, "situation": s, "learned_from": [], "served_in": [],
-                   "validated_in": [], "withheld_in": []})
+        Some(notes.entry(k.to_string()).or_insert_with(|| match counted {
+            true => json!({"key": k, "category": c, "situation": s}),
+            false => {
+                json!({"key": k, "category": c, "situation": s, "learned_from": [], "served_in": [],
+                       "validated_in": [], "withheld_in": []})
+            }
         }))
     }
+    // One more run or session on a note's list: the entry itself, or (`counted`) only its count.
+    fn add(v: &mut Value, list: &str, counted: bool, entry: impl FnOnce() -> Value) {
+        if counted {
+            let n = format!("{list}_count");
+            v[&n] = json!(v[&n].as_u64().unwrap_or(0) + 1);
+        } else {
+            v[list].as_array_mut().expect("a list").push(entry());
+        }
+    }
+    // Who each note was served to.
+    let mut served_to: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
     for (c, cat) in &m.categories {
         for (s, sit) in &cat.situations {
-            if let Some(v) = slot(&mut notes, only, &key(c, s), (c, s))
+            if let Some(v) = slot(&mut notes, only, counted, &key(c, s), (c, s))
                 && sit.conversation == Some(true)
             {
                 // Its task is the conversation itself: the team serves it no note.
@@ -2107,17 +2129,16 @@ pub async fn trail(
     }
     for (run, (c, s)) in &m.assign {
         let k = key(c, s);
-        if let Some(v) = slot(&mut notes, only, &k, (c, s)) {
-            // A request's run is `<session>#<offset>` ([`task_runs`]): its session's entry.
-            let l = by_id.get(run.split('#').next().unwrap_or(run));
-            v["learned_from"]
-                .as_array_mut()
-                .expect("a list")
-                .push(json!({
+        if let Some(v) = slot(&mut notes, only, counted, &k, (c, s)) {
+            add(v, "learned_from", counted, || {
+                // A request's run is `<session>#<offset>` ([`task_runs`]): its session's entry.
+                let l = by_id.get(run.split('#').next().unwrap_or(run));
+                json!({
                     "id": run, "user": l.map(|l| &l.asker),
                     "question": l.map(|l| &l.question),
                     "at": l.map(|l| l.asked_at), "reward": l.and_then(|l| l.reward),
-                }));
+                })
+            });
         }
     }
     // Each item's tally by its id ([`curate::item_id`]), per note: the judged sessions whose served version held it,
@@ -2142,11 +2163,11 @@ pub async fn trail(
         // The holdout: the sessions a note was withheld from, to compare with those it was served in.
         for k in &s.withheld {
             if let Some(v) = notes.get_mut(k) {
-                v["withheld_in"].as_array_mut().expect("a list").push(
+                add(v, "withheld_in", counted, || {
                     json!({"id": l.answer_id, "user": l.asker, "question": &l.question,
-                                 "at": l.asked_at, "checked": checked,
-                                 "outcome": verdicts.as_ref().and_then(|v| v["outcome"].as_str())}),
-                );
+                           "at": l.asked_at, "checked": checked,
+                           "outcome": verdicts.as_ref().and_then(|v| v["outcome"].as_str())})
+                });
             }
         }
         for k in &s.served {
@@ -2156,19 +2177,23 @@ pub async fn trail(
             };
             let n = verdicts.as_ref().map(|v| &v["notes"][k]);
             let helped = n.and_then(|n| n["helped"].as_bool());
-            let e = json!({"id": l.answer_id, "user": l.asker,
-                           "question": &l.question, "at": l.asked_at,
-                           "applied": n.and_then(|n| n["applied"].as_bool()), "helped": helped,
-                           "redundant": n.and_then(|n| n["redundant"].as_bool()),
-                           "checked": checked,
-                           "outcome": verdicts.as_ref().and_then(|v| v["outcome"].as_str())});
+            let e = || {
+                json!({"id": l.answer_id, "user": l.asker,
+                       "question": &l.question, "at": l.asked_at,
+                       "applied": n.and_then(|n| n["applied"].as_bool()), "helped": helped,
+                       "redundant": n.and_then(|n| n["redundant"].as_bool()),
+                       "checked": checked,
+                       "outcome": verdicts.as_ref().and_then(|v| v["outcome"].as_str())})
+            };
             if helped == Some(true) {
-                v["validated_in"]
-                    .as_array_mut()
-                    .expect("a list")
-                    .push(e.clone());
+                add(v, "validated_in", counted, e);
             }
-            v["served_in"].as_array_mut().expect("a list").push(e);
+            add(v, "served_in", counted, e);
+            if counted {
+                // The newest session it was served in (the plain table's "Last served").
+                v["last_served"] = json!(v["last_served"].as_i64().unwrap_or(0).max(l.asked_at));
+            }
+            served_to.entry(k.clone()).or_default().insert(&l.asker);
         }
     }
     // Each note's text, as `who` may read it, and what it was last written from: an admin reads what is served.
@@ -2194,15 +2219,28 @@ pub async fn trail(
                 }
                 Some(item.to_string())
             });
-            v["items"] = json!(items.into_inner());
-            v["note"] = json!(text);
+            let items = items.into_inner();
+            if light && only.is_none() {
+                // What a list shows of them: that there is a note, and whether an item of it hurts.
+                v["has_note"] = json!(true);
+                let harmed = items
+                    .iter()
+                    .filter(|i| i["harmed"].as_u64() > i["helped"].as_u64())
+                    .count();
+                if harmed > 0 {
+                    v["harmed_items"] = json!(harmed);
+                }
+            } else {
+                v["items"] = json!(items);
+                v["note"] = json!(text);
+            }
             if let Some(w) = m.written.get(k) {
                 v["written"] = json!({"runs": w.runs, "wrong": w.wrong});
             }
             if m.held.contains(k) {
                 v["held"] = json!(true);
             }
-            if let Some(why) = m.unbacked(k) {
+            if let Some(why) = m.unbacked(k).filter(|_| !counted) {
                 v["needs_backing"] = json!(why);
             }
             if m.ratified.contains_key(k) {
@@ -2228,26 +2266,31 @@ pub async fn trail(
             v["evidence"] = e;
         }
     }
-    for v in notes.values_mut() {
-        for k in ["learned_from", "served_in", "validated_in", "withheld_in"] {
-            if let Some(a) = v[k].as_array_mut() {
+    for (k, v) in notes.iter_mut() {
+        for list in ["learned_from", "served_in", "validated_in", "withheld_in"] {
+            if let Some(a) = v[list].as_array_mut() {
                 a.sort_by_key(|e| std::cmp::Reverse(e["at"].as_i64()));
+                if light {
+                    // One note opened: how many, and the newest few.
+                    let n = a.len();
+                    a.truncate(TRAIL_SHOWN);
+                    v[format!("{list}_count")] = json!(n);
+                }
             }
         }
-        let users: BTreeSet<&str> = v["served_in"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e["user"].as_str())
-            .collect();
-        let n = users.len();
-        v["people"] = json!(n);
+        let n = served_to.get(k).map_or(0, BTreeSet::len);
+        if !counted || n > 0 {
+            v["people"] = json!(n);
+        }
     }
     Ok(
         json!({"notes": notes.into_values().collect::<Vec<_>>(), "map": true, "evidence_bar": bar,
               "proof_sessions": crate::sessions::proof_sessions()}),
     )
 }
+
+/// The runs and sessions of each kind a light trail of one note lists, newest first (what its page shows).
+const TRAIL_SHOWN: usize = 20;
 
 /// The most sessions [`usage`] lists for one note.
 const USAGE_SESSIONS: usize = 500;

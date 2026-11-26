@@ -31,12 +31,13 @@ function admin<T>(sel: Selection, body: Record<string, unknown>): Promise<T> {
   return call<T>({ org: sel.org, team }, "admin", body);
 }
 
-/** One read, refreshed when its key changes. */
-function useAdmin<T>(sel: Selection, body: Record<string, unknown>) {
+/** One read, refreshed when its key changes; none while `body` is null. */
+function useAdmin<T>(sel: Selection, body: Record<string, unknown> | null) {
   const key = JSON.stringify([sel.org, sel.team, body]);
   const [got, setGot] = useState<{ key: string; data?: T; error?: unknown } | null>(null);
   const [n, setN] = useState(0);
   useEffect(() => {
+    if (!body) return;
     let live = true;
     admin<T>(sel, body).then(
       (data) => live && setGot({ key, data }),
@@ -1551,16 +1552,29 @@ interface Item {
   helped: number;
   harmed: number;
 }
+/** A note's lists of runs and sessions. */
+type UseList = "learned_from" | "served_in" | "validated_in" | "withheld_in";
 interface Note {
   key: string;
   category: string;
   situation: string;
-  learned_from: Use[];
-  served_in: Use[];
-  validated_in: Use[];
+  // The lists, newest first. A light list (`light: true`) has only their counts and an opened note its newest few;
+  // an older engine sends all of them, with no counts.
+  learned_from?: Use[];
+  served_in?: Use[];
+  validated_in?: Use[];
   /** The sessions it was withheld from (the holdout); absent from older engines. */
   withheld_in?: Use[];
-  people: number;
+  learned_from_count?: number;
+  served_in_count?: number;
+  validated_in_count?: number;
+  withheld_in_count?: number;
+  /** A light list's: the newest session it was served in (µs). */
+  last_served?: number;
+  /** A light list's, for `note` and `items`: whether it has a note, and its items that harmed more than helped. */
+  has_note?: boolean;
+  harmed_items?: number;
+  people?: number;
   /** The note's text, where one is written and the reader may read it; a bare situation has none. */
   note?: string | null;
   /** What the note was last written from: its runs, and how many of them went wrong. */
@@ -1619,6 +1633,10 @@ const IMPACTS: { id: Impact; title: string; about: string }[] = [
 
 /** Served to at least this many people, a note applied in fewer than half of them is served where it doesn't fit. */
 const MISFIRE_MIN = 3;
+/** How many runs or sessions a note's list holds: its count, or (an older engine's) the list itself. */
+const many = (n: Note, list: UseList) => n[`${list}_count`] ?? n[list]?.length ?? 0;
+/** Whether the note has text (a light list says so without sending it). */
+const noted = (n: Note) => !!(n.note || n.has_note);
 const pct = (ok: number, bad: number) =>
   ok + bad ? `${Math.round((100 * ok) / (ok + bad))}% of ${ok + bad}` : "—";
 const points = (v: number) => `${v > 0 ? "+" : ""}${Math.round(v * 100)} pts`;
@@ -1626,10 +1644,10 @@ const points = (v: number) => `${v > 0 ? "+" : ""}${Math.round(v * 100)} pts`;
 /** Where a note stands, and the reason, from the server's tally (the one serving and ratification go by). */
 function impact(n: Note): { is: Impact; why: string } {
   const e = n.evidence;
-  if (!n.note) return { is: "none", why: "" };
-  const harmed = (n.items ?? []).filter((i) => i.harmed > i.helped);
+  if (!noted(n)) return { is: "none", why: "" };
+  const harmed = n.harmed_items ?? (n.items ?? []).filter((i) => i.harmed > i.helped).length;
   if (!e || e.served + e.withheld === 0) {
-    return n.served_in.length
+    return many(n, "served_in")
       ? { is: "early", why: "Served, no judged session yet." }
       : { is: "unserved", why: "" };
   }
@@ -1648,10 +1666,10 @@ function impact(n: Note): { is: Impact; why: string } {
   if (e.not_helped > e.helped) {
     return { is: "hurting", why: `The judge: didn't help ${e.not_helped}, helped ${e.helped}.` };
   }
-  if (harmed.length) {
+  if (harmed) {
     return {
       is: "hurting",
-      why: `${harmed.length} item${harmed.length > 1 ? "s" : ""} harmed more than helped.`,
+      why: `${harmed} item${harmed > 1 ? "s" : ""} harmed more than helped.`,
     };
   }
   // Served where it doesn't fit: an agent shown it mostly didn't use it, so it costs attention for nothing.
@@ -1677,15 +1695,21 @@ function impact(n: Note): { is: Impact; why: string } {
 }
 
 export function Advice({ sel, onUser }: { sel: Selection; onUser: (u: string) => void }) {
-  const { data, error, loading, reload } = useAdmin<AdviceTrail>(sel, { op: "advice_trail" });
+  // Each note's counts only: an opened note's text, runs and sessions are read as it opens (`Opened`).
+  const { data, error, loading, reload } = useAdmin<AdviceTrail>(sel, {
+    op: "advice_trail",
+    light: true,
+  });
   const [open, setOpen] = useOption("open");
   const owners = useOwners(sel.org);
   const notes = [...(data?.notes ?? [])].sort(
-    (a, b) => b.served_in.length - a.served_in.length || a.key.localeCompare(b.key),
+    (a, b) => many(b, "served_in") - many(a, "served_in") || a.key.localeCompare(b.key),
   );
-  const unproven = notes.filter((n) => n.served_in.length > 0 && n.validated_in.length === 0);
+  const unproven = notes.filter((n) => many(n, "served_in") > 0 && many(n, "validated_in") === 0);
   // Grouped by impact from the server's evidence; an engine that predates it gets the plain list.
-  const hasEvidence = notes.some((n) => n.withheld_in !== undefined);
+  const hasEvidence = notes.some(
+    (n) => n.withheld_in !== undefined || n.withheld_in_count !== undefined || !!n.evidence,
+  );
   const graded = notes.map((n) => ({ n, ...impact(n) }));
   const count = (i: Impact) => graded.filter((g) => g.is === i).length;
   const showImpact = hasEvidence;
@@ -1708,38 +1732,7 @@ export function Advice({ sel, onUser }: { sel: Selection; onUser: (u: string) =>
   const detail = (n: Note, cols: number) => (
     <tr className="st-detail">
       <td colSpan={cols}>
-        {n.note ? (
-          <div className="st-detail-in st-note">
-            <p className="st-note-src">
-              The note AmpUp Memory serves for this situation, learned from{" "}
-              <b>{n.written?.runs ?? n.learned_from.length} graded runs</b>
-              {n.written && (
-                <>
-                  {" "}
-                  ({n.written.runs - n.written.wrong} went right, {n.written.wrong} went wrong)
-                </>
-              )}
-              : the steps of the runs that went right and the pitfalls of the rest.
-            </p>
-            <Items items={n.items ?? []} />
-            <div className="st-note-body">
-              {/* Without its items' ids (`<!--i:…-->`), as an agent is served it. */}
-              <Markdown text={n.note.replace(/ ?<!--i:[0-9a-f]+-->/g, "")} />
-            </div>
-          </div>
-        ) : (
-          <p className="st-detail-in st-quiet">
-            No note yet: a situation gets one once enough of its runs went wrong, from enough
-            people.
-          </p>
-        )}
-        <div className="st-detail-in st-trail">
-          <Trail title="Served in" uses={n.served_in} onUser={onUser} />
-          {n.withheld_in && (
-            <Trail title="Withheld from (holdout)" uses={n.withheld_in} onUser={onUser} />
-          )}
-          <Trail title="Learned from" uses={n.learned_from} onUser={onUser} />
-        </div>
+        <Opened sel={sel} note={n} onUser={onUser} />
       </td>
     </tr>
   );
@@ -1754,7 +1747,7 @@ export function Advice({ sel, onUser }: { sel: Selection; onUser: (u: string) =>
       </button>
       <div className="st-quiet st-small">
         {n.category}
-        {!n.note && !showImpact && " · no note yet"}
+        {!noted(n) && !showImpact && " · no note yet"}
         {n.held && " · held back"}
         <OwnerHint who={owners.of("category", n.category)} />
       </div>
@@ -1770,7 +1763,7 @@ export function Advice({ sel, onUser }: { sel: Selection; onUser: (u: string) =>
             ? IMPACTS.map(({ id, title }): [string, React.ReactNode] => [title, jump(id)])
             : [
                 ["Notes", notes.length],
-                ["Served", notes.reduce((n, x) => n + x.served_in.length, 0)],
+                ["Served", notes.reduce((n, x) => n + many(x, "served_in"), 0)],
                 ["Never validated", unproven.length],
               ]
       }
@@ -1820,7 +1813,7 @@ export function Advice({ sel, onUser }: { sel: Selection; onUser: (u: string) =>
                             <Fragment key={n.key}>
                               <tr>
                                 <td>{name(n, isOpen)}</td>
-                                <td className="st-num st-fig">{n.learned_from.length}</td>
+                                <td className="st-num st-fig">{many(n, "learned_from")}</td>
                               </tr>
                               {isOpen && detail(n, 2)}
                             </Fragment>
@@ -1930,17 +1923,17 @@ export function Advice({ sel, onUser }: { sel: Selection; onUser: (u: string) =>
                   <Fragment key={n.key}>
                     <tr>
                       <td>{name(n, isOpen)}</td>
-                      <td className="st-num st-fig">{n.learned_from.length}</td>
-                      <td className="st-num st-fig">{n.served_in.length}</td>
+                      <td className="st-num st-fig">{many(n, "learned_from")}</td>
+                      <td className="st-num st-fig">{many(n, "served_in")}</td>
                       <td
                         className={`st-num st-fig ${
-                          n.served_in.length && !n.validated_in.length ? "st-watch" : ""
+                          many(n, "served_in") && !many(n, "validated_in") ? "st-watch" : ""
                         }`}
                       >
-                        {n.validated_in.length}
+                        {many(n, "validated_in")}
                       </td>
-                      <td className="st-num st-fig">{n.people}</td>
-                      <td className="st-quiet">{ago(n.served_in[0]?.at)}</td>
+                      <td className="st-num st-fig">{n.people ?? 0}</td>
+                      <td className="st-quiet">{ago(n.last_served ?? n.served_in?.[0]?.at)}</td>
                     </tr>
                     {isOpen && detail(n, 6)}
                   </Fragment>
@@ -1951,6 +1944,77 @@ export function Advice({ sel, onUser }: { sel: Selection; onUser: (u: string) =>
         </div>
       )}
     </Sheet>
+  );
+}
+
+/**
+ * An opened note: its text and items and the newest of its runs and sessions, read as it opens (`advice_trail` with
+ * its `key`), since the list has only their counts. A list that has them already (an older engine's) reads nothing.
+ */
+function Opened({ sel, note, onUser }: { sel: Selection; note: Note; onUser: (u: string) => void }) {
+  const full = note.served_in !== undefined;
+  const got = useAdmin<AdviceTrail>(
+    sel,
+    full ? null : { op: "advice_trail", key: note.key, light: true },
+  );
+  const n = full ? note : got.data?.notes.find((x) => x.key === note.key);
+  if (!full && got.error) return <Failed error={got.error} onRetry={got.reload} />;
+  if (!n) {
+    return (
+      <p className="st-detail-in st-quiet">
+        {got.loading ? "Reading the note and where it was served…" : "This note is gone."}
+      </p>
+    );
+  }
+  return (
+    <>
+      {n.note ? (
+        <div className="st-detail-in st-note">
+          <p className="st-note-src">
+            The note AmpUp Memory serves for this situation, learned from{" "}
+            <b>{n.written?.runs ?? many(n, "learned_from")} graded runs</b>
+            {n.written && (
+              <>
+                {" "}
+                ({n.written.runs - n.written.wrong} went right, {n.written.wrong} went wrong)
+              </>
+            )}
+            : the steps of the runs that went right and the pitfalls of the rest.
+          </p>
+          <Items items={n.items ?? []} />
+          <div className="st-note-body">
+            {/* Without its items' ids (`<!--i:…-->`), as an agent is served it. */}
+            <Markdown text={n.note.replace(/ ?<!--i:[0-9a-f]+-->/g, "")} />
+          </div>
+        </div>
+      ) : (
+        <p className="st-detail-in st-quiet">
+          No note yet: a situation gets one once enough of its runs went wrong, from enough people.
+        </p>
+      )}
+      <div className="st-detail-in st-trail">
+        <Trail
+          title="Served in"
+          uses={n.served_in ?? []}
+          count={many(n, "served_in")}
+          onUser={onUser}
+        />
+        {(n.withheld_in || n.withheld_in_count !== undefined) && (
+          <Trail
+            title="Withheld from (holdout)"
+            uses={n.withheld_in ?? []}
+            count={many(n, "withheld_in")}
+            onUser={onUser}
+          />
+        )}
+        <Trail
+          title="Learned from"
+          uses={n.learned_from ?? []}
+          count={many(n, "learned_from")}
+          onUser={onUser}
+        />
+      </div>
+    </>
   );
 }
 
@@ -1980,16 +2044,20 @@ function Items({ items }: { items: Item[] }) {
 function Trail({
   title,
   uses,
+  count,
   onUser,
 }: {
   title: string;
+  /** The newest of them (the first 20 are listed). */
   uses: Use[];
+  /** How many there are in all. */
+  count: number;
   onUser: (u: string) => void;
 }) {
   return (
     <section>
       <h3>
-        {title} <span className="st-quiet st-fig">{uses.length}</span>
+        {title} <span className="st-quiet st-fig">{count}</span>
       </h3>
       {uses.length === 0 ? (
         <p className="st-quiet">None yet.</p>
