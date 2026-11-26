@@ -4888,17 +4888,31 @@ async fn ranked(
     // a group isn't shown again, and a group is one of the `k`. Each group takes at most `rank.group` other
     // hits, so the `k`-th group's hit is among the first (group + 1) * k: their entities are every group's,
     // and a group is the same at every `k` that shows it.
-    let mut entities: Vec<Lit> = vec![];
-    let mut seen: HashSet<&str> = HashSet::new();
-    for h in kept.iter().take((rank.group + 1) * k + 10) {
-        let e = Lit::Str(h.fact.entity.clone());
-        if seen.insert(&h.fact.entity) {
-            entities.push(e);
-        }
-    }
+    //
+    // A group needs only its own entity's facts, so the facts of an entity are read when a hit about it is first
+    // to lead a group, with those of the next hits' entities (`GROUP_READ_AHEAD`): a search reads the facts of
+    // about as many entities as it shows groups, not of every entity among the first (group + 1) * k hits, and its
+    // groups are the same.
+    let groupable: HashSet<String> = kept
+        .iter()
+        .take((rank.group + 1) * k + 10)
+        .map(|h| h.fact.entity.clone())
+        .collect();
     let mut about: HashMap<String, Vec<Fact>> = HashMap::new();
-    if !entities.is_empty() {
-        for (commit, f) in scan(store, scope, &Filter::In(Col::Entity, entities), false).await? {
+    let mut read: HashSet<String> = HashSet::new();
+    let mut grouping = Grouping::default();
+    let read_about = async |entities: Vec<String>,
+                            about: &mut HashMap<String, Vec<Fact>>,
+                            grouping: &mut Grouping|
+           -> Result<()> {
+        let t = std::time::Instant::now();
+        grouping.reads += 1;
+        grouping.entities += entities.len();
+        let lits = entities.into_iter().map(Lit::Str).collect();
+        let rows = scan(store, scope, &Filter::In(Col::Entity, lits), false).await?;
+        grouping.scan_ms += t.elapsed().as_secs_f64() * 1000.0;
+        grouping.rows += rows.len();
+        for (commit, f) in rows {
             let key = (f.entity.clone(), f.predicate.clone());
             if crate::dream_name(&f)
                 || !vis.allows(&commit, &f, who, valid_at)
@@ -4912,8 +4926,9 @@ async fn ranked(
                 .or_default()
                 .push(vis.annotate(f, who));
         }
-    }
-    slow.mark("grouped");
+        grouping.ms += t.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    };
     let rank_of: HashMap<String, usize> = kept
         .iter()
         .enumerate()
@@ -4932,6 +4947,24 @@ async fn ranked(
     while let Some((mut h, linked, own)) = queue.pop_front() {
         if groups.len() >= k {
             break;
+        }
+        if !shown.contains(&h.fact.fact_id)
+            && groupable.contains(&h.fact.entity)
+            && !read.contains(&h.fact.entity)
+        {
+            let ahead = k - groups.len() + GROUP_READ_AHEAD;
+            let mut next: Vec<String> = vec![];
+            for e in
+                std::iter::once(&h.fact.entity).chain(queue.iter().map(|(q, _, _)| &q.fact.entity))
+            {
+                if next.len() >= ahead {
+                    break;
+                }
+                if groupable.contains(e) && read.insert(e.clone()) {
+                    next.push(e.clone());
+                }
+            }
+            read_about(next, &mut about, &mut grouping).await?;
         }
         if !shown.insert(h.fact.fact_id.clone()) {
             // Shown already, in a better hit's group: what a dream's link folded into it would go unseen with it, so
@@ -4999,9 +5032,31 @@ async fn ranked(
         h.group = group;
         groups.push(h);
     }
+    slow.mark("grouped");
+    if let Ok(mut l) = slow.lists.lock() {
+        l.push(format!(
+            "groups {} entities in {} reads, {} rows, {:.0} ms ({:.0} ms reading them)",
+            grouping.entities, grouping.reads, grouping.rows, grouping.ms, grouping.scan_ms
+        ));
+    }
     missed.extend(misses_of(scored, &groups, cut));
     Ok((groups, saturated, missed))
 }
+
+/// What reading the facts for a search's groups took: how many entities' facts, in how many reads, how many rows.
+#[derive(Default)]
+struct Grouping {
+    entities: usize,
+    reads: usize,
+    rows: usize,
+    ms: f64,
+    scan_ms: f64,
+}
+
+/// Besides the entity of the hit about to lead a group, the facts of this many more of the next hits' entities are
+/// read with it (beyond one per group still to show), so a hit shown already in a group, or a second hit about one
+/// entity, rarely needs a read of its own.
+const GROUP_READ_AHEAD: usize = 10;
 
 /// The scored candidates (in rank order) that `shown` doesn't hold as a hit or in a hit's group, each with why: as
 /// `cut` says, else it ranked below. A dream's names of a thing are never one (they are never hits).
