@@ -3,12 +3,14 @@
 //! is answered from it at once, as a return visit is.
 //!
 //! - **Written down.** Each Home ask on main notes its reader ([`seen`]): who they are and how they signed in, as the
-//!   ask had them ([`ReadsAs`]): not their groups, worked out again when they are read. Only a member's own sign-in (or
+//!   ask had them ([`ReadsAs`]): not their groups, worked out again when they are read. Only a person's own sign-in (or
 //!   a local server's one caller), never a superuser's, and only when the groups the ask held are those a warm-up
-//!   would work out for them: a key's, a platform's or a recorder's is never written, nor an operator's or a super
-//!   admin's (who read every org, and whose reads are no org's to record), nor anything that signs someone in.
-//!   Written by this server every [`flush_every`] at most, and a reader already written only once [`WRITTEN_FOR`] has
-//!   passed: not a write per read. Every write ([`store_readers`]) merges with what other servers wrote, keeps only
+//!   would work out for them: a key's, a platform's or a recorder's is never written, nor an operator's (whose reads
+//!   are no org's to record), nor anything that signs someone in. A super admin's own sign-in is written as theirs,
+//!   saying they signed in as one; a warm-up reads all of the scope as them ([`principal_of`]) only while the server
+//!   it runs on lists them as one too, and otherwise as the person they sign in as there. Written by this server every
+//!   [`flush_every`] at most, at shutdown, and a reader already written only once [`WRITTEN_FOR`] has passed: not a
+//!   write per read. How many reads it didn't write down, and why, it logs with each write. Every write ([`store_readers`]) merges with what other servers wrote, keeps only
 //!   readers who still read the scope (left, disabled or aged-out ones go), and checks the file again after it.
 //! - **Their reads.** Beside each reader, the other Studio reads they made on main that answer from a kept answer
 //!   (the listings, the advice list and page, the lessons, what each source taught), as they asked them ([`read`],
@@ -99,11 +101,16 @@ struct SignedIn {
     unverified: Option<String>,
     local_admin: Option<String>,
     read_only: bool,
+    /// They signed in as a super admin (`AMPUP_MEMORY_SUPER_ADMINS`). Read back only while the server reading it lists
+    /// them as one too ([`SignedIn::sign_in`]): what is written here never makes anyone one. Not written when false, so
+    /// everyone else's sign-in reads as before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    super_admin: bool,
 }
 
 impl SignedIn {
-    /// `via` as written down: none for a sign-in that isn't a member's own (a key, a platform's or its tenant's, a
-    /// provisioner's, a recorder's, an operator's, a super admin's), or a local server's one caller.
+    /// `via` as written down: none for a sign-in that isn't a person's own (a key, a platform's or its tenant's, a
+    /// provisioner's, a recorder's, an operator's), or a local server's one caller.
     fn of(via: &SignIn) -> Option<SignedIn> {
         let SignIn {
             person,
@@ -130,7 +137,6 @@ impl SignedIn {
             || tenant.is_some()
             || recorded
             || operator
-            || super_admin
             || !(person || local_admin.is_some())
         {
             return None;
@@ -146,10 +152,12 @@ impl SignedIn {
             unverified,
             local_admin,
             read_only,
+            super_admin,
         })
     }
 
-    fn sign_in(&self) -> SignIn {
+    /// `user`'s sign-in as written down, a super admin's only while this server lists `user` as one.
+    fn sign_in(&self, user: &str) -> SignIn {
         SignIn {
             person: self.person,
             orgs: self.orgs.clone(),
@@ -161,7 +169,7 @@ impl SignedIn {
             mfa: self.mfa,
             unverified: self.unverified.clone(),
             operator: false,
-            super_admin: false,
+            super_admin: self.super_admin && auth::listed_super_admin(user),
             recorded: false,
             local_admin: self.local_admin.clone(),
             provisioner: None,
@@ -312,17 +320,26 @@ fn note(
     superuser: bool,
     read: Option<Value>,
 ) {
-    // A reader of everything (an operator's or a super admin's own sign-in), or a superuser, isn't written down.
-    if who.reads_all() || superuser {
+    // The writer runs from the first read on, so it says what it left out even when it writes no one.
+    FLUSHING.call_once(|| {
+        tokio::spawn(crate::loads::by("home_readers", flush(state.clone())));
+    });
+    use std::sync::atomic::Ordering::Relaxed;
+    // A superuser, or a reader of everything other than a super admin's own sign-in (an operator's), isn't written
+    // down.
+    if superuser || (who.reads_all() && !super_admin_reads(via)) {
+        NOT_WRITTEN.all.fetch_add(1, Relaxed);
         return;
     }
     let Some(sign_in) = SignedIn::of(via) else {
+        NOT_WRITTEN.not_a_person.fetch_add(1, Relaxed);
         return;
     };
     // Nor one whose groups aren't those a warm-up would work out for them (a scope the request named itself, say):
     // nothing primed for them could match their ask.
     let derived = principal_of(state, who.user(), via, scope);
     if crate::kept_answers::reader_key(&derived) != crate::kept_answers::reader_key(who) {
+        NOT_WRITTEN.other_key.fetch_add(1, Relaxed);
         return;
     }
     let reads_as = ReadsAs { sign_in };
@@ -364,65 +381,107 @@ fn note(
             }
         }
     }
-    FLUSHING.call_once(|| {
-        tokio::spawn(crate::loads::by("home_readers", flush(state.clone())));
-    });
+}
+
+/// The reads [`note`] didn't write down since the writer last said so, by why: logged with the next write ([`flush`]),
+/// as counts alone (never who).
+struct NotWritten {
+    /// A superuser's, or an operator's (who reads all of the org).
+    all: std::sync::atomic::AtomicUsize,
+    /// Not a person's own sign-in: a key's, a platform's, a provisioner's, a recorder's.
+    not_a_person: std::sync::atomic::AtomicUsize,
+    /// Read as other than a warm-up would work them out (a scope the request named itself, groups the closures
+    /// don't give them).
+    other_key: std::sync::atomic::AtomicUsize,
+}
+
+static NOT_WRITTEN: NotWritten = NotWritten {
+    all: std::sync::atomic::AtomicUsize::new(0),
+    not_a_person: std::sync::atomic::AtomicUsize::new(0),
+    other_key: std::sync::atomic::AtomicUsize::new(0),
+};
+
+/// Logs the reads [`note`] left out since the last time, when there were any.
+fn say_not_written() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (all, not_a_person, other_key) = (
+        NOT_WRITTEN.all.swap(0, Relaxed),
+        NOT_WRITTEN.not_a_person.swap(0, Relaxed),
+        NOT_WRITTEN.other_key.swap(0, Relaxed),
+    );
+    if all + not_a_person + other_key > 0 {
+        eprintln!(
+            "home readers: {} reads not written down: {all} by a superuser or an operator, {not_a_person} not a person's own sign-in, {other_key} read as other than a warm-up would work them out",
+            all + not_a_person + other_key
+        );
+    }
 }
 
 /// Writes the readers this server saw that are due ([`WRITTEN_FOR`]), every [`flush_every`], for as long as it runs.
 async fn flush(state: Arc<State>) {
     loop {
         tokio::time::sleep(flush_every()).await;
-        let due: Vec<(Scope, Vec<(String, RecentReader)>)> = {
-            let mut all = SEEN.lock().unwrap();
-            let since = crate::now_micros() - crate::recent_readers::KEPT_FOR.as_micros() as i64;
-            all.retain(|_, readers| {
-                readers.retain(|_, s| s.reader.seen >= since);
-                !readers.is_empty()
-            });
-            all.values()
-                .filter_map(|readers| {
-                    let due: Vec<(String, RecentReader)> = readers
-                        .iter()
-                        .filter(|(_, s)| s.written.is_none_or(|w| w.elapsed() >= WRITTEN_FOR))
-                        .map(|(id, s)| (id.clone(), s.reader.clone()))
-                        .collect();
-                    let scope = readers.values().next()?.scope.clone();
-                    (!due.is_empty()).then_some((scope, due))
-                })
-                .collect()
-        };
-        for (scope, due) in due {
-            match write(&state, &scope, due.iter().map(|(_, r)| r.clone()).collect()).await {
-                // The scope is gone (deleted, cleared, purged): nothing of it is held to be written again.
-                Ok(None) => {
-                    SEEN.lock().unwrap().remove(&scope.namespace());
-                }
-                Ok(Some(kept)) => {
-                    let mut all = SEEN.lock().unwrap();
-                    if let Some(readers) = all.get_mut(&scope.namespace()) {
-                        for (id, r) in &due {
-                            // One the write left out (they left, are disabled, or were forgotten) is no longer
-                            // held here either, so a later write never puts them back.
-                            match kept
-                                .iter()
-                                .any(|k| k.user == r.user && k.reads_as == r.reads_as)
-                            {
-                                true => {
-                                    if let Some(s) = readers.get_mut(id) {
-                                        s.written = Some(Instant::now());
-                                    }
+        say_not_written();
+        write_due(&state).await;
+    }
+}
+
+/// Writes the readers this server saw that are due ([`WRITTEN_FOR`]): every [`flush_every`], and at shutdown.
+pub(super) async fn write_due(state: &State) {
+    let due: Vec<(Scope, Vec<(String, RecentReader)>)> = {
+        let mut all = SEEN.lock().unwrap();
+        let since = crate::now_micros() - crate::recent_readers::KEPT_FOR.as_micros() as i64;
+        all.retain(|_, readers| {
+            readers.retain(|_, s| s.reader.seen >= since);
+            !readers.is_empty()
+        });
+        all.values()
+            .filter_map(|readers| {
+                let due: Vec<(String, RecentReader)> = readers
+                    .iter()
+                    .filter(|(_, s)| s.written.is_none_or(|w| w.elapsed() >= WRITTEN_FOR))
+                    .map(|(id, s)| (id.clone(), s.reader.clone()))
+                    .collect();
+                let scope = readers.values().next()?.scope.clone();
+                (!due.is_empty()).then_some((scope, due))
+            })
+            .collect()
+    };
+    for (scope, due) in due {
+        match write(state, &scope, due.iter().map(|(_, r)| r.clone()).collect()).await {
+            // The scope is gone (deleted, cleared, purged): nothing of it is held to be written again.
+            Ok(None) => {
+                SEEN.lock().unwrap().remove(&scope.namespace());
+            }
+            Ok(Some(kept)) => {
+                eprintln!(
+                    "home readers of {scope}: {} written down, {} in the file now",
+                    due.len(),
+                    kept.len()
+                );
+                let mut all = SEEN.lock().unwrap();
+                if let Some(readers) = all.get_mut(&scope.namespace()) {
+                    for (id, r) in &due {
+                        // One the write left out (they left, are disabled, or were forgotten) is no longer
+                        // held here either, so a later write never puts them back.
+                        match kept
+                            .iter()
+                            .any(|k| k.user == r.user && k.reads_as == r.reads_as)
+                        {
+                            true => {
+                                if let Some(s) = readers.get_mut(id) {
+                                    s.written = Some(Instant::now());
                                 }
-                                false => {
-                                    readers.remove(id);
-                                }
+                            }
+                            false => {
+                                readers.remove(id);
                             }
                         }
                     }
                 }
-                // Tried again at the next flush.
-                Err(e) => eprintln!("home readers of {scope} not written: {e:#}"),
             }
+            // Tried again at the next flush.
+            Err(e) => eprintln!("home readers of {scope} not written: {e:#}"),
         }
     }
 }
@@ -430,7 +489,7 @@ async fn flush(state: Arc<State>) {
 /// `seen` written into `scope`'s readers as other servers left them: each reader once, as last seen, and only those
 /// who still read the scope as they did ([`store_readers`]). What the file holds after; none when the scope is gone.
 async fn write(
-    state: &Arc<State>,
+    state: &State,
     scope: &Scope,
     seen: Vec<RecentReader>,
 ) -> Result<Option<Vec<RecentReader>>> {
@@ -531,7 +590,8 @@ fn canonical(mut r: RecentReader) -> Option<RecentReader> {
 
 /// Who `user`, signed in by `via`, reads `scope` as: the groups a request of theirs holds, worked out as a request
 /// works them out (the closures as this server holds them, and the org's own group where the directory gave them
-/// the scope), never as written down. A local server's one caller holds the server's groups.
+/// the scope), never as written down, reading all of it for a super admin's own sign-in (`via` says one only while this
+/// server lists them as one: [`SignedIn::sign_in`]). A local server's one caller holds the server's groups.
 fn principal_of(state: &State, user: &str, via: &SignIn, scope: &Scope) -> Principal {
     if via.local_admin.is_some() {
         return Principal::from_parts(user.to_string(), state.groups.clone());
@@ -552,6 +612,9 @@ fn principal_of(state: &State, user: &str, via: &SignIn, scope: &Scope) -> Princ
         if !who.groups().contains(&all) {
             who.add_groups([all]);
         }
+        if super_admin_reads(via) {
+            who = who.reading_all();
+        }
     }
     who
 }
@@ -566,7 +629,7 @@ fn reader_of(
     r: &RecentReader,
 ) -> Option<(Principal, SignIn)> {
     let reads_as: ReadsAs = serde_json::from_value(r.reads_as.clone()).ok()?;
-    let via = reads_as.sign_in.sign_in();
+    let via = reads_as.sign_in.sign_in(&r.user);
     let mut ids = vec![r.user.clone()];
     ids.extend(via.unverified.clone());
     // The directory's decision where it has one (made through any server), else this server's.
@@ -618,7 +681,10 @@ pub(super) async fn prime_readers(
     }
     let t = Instant::now();
     let written = match store.recent_readers_held(scope).await {
-        Ok(r) if r.is_empty() => return,
+        Ok(r) if r.is_empty() => {
+            eprintln!("warm-up: no recent Home readers of {scope} written down to prime");
+            return;
+        }
         Ok(r) => r,
         Err(e) => {
             eprintln!(
@@ -714,9 +780,14 @@ pub(super) async fn prime_readers(
                             let whole = home::prime(&state, &scope, reader, &via, false).await?;
                             // Their count of proposals waiting for review (Home's) and their list (Review's, and the
                             // first page opened from Home), as `/admin` counts and lists them for them: kept by who
-                            // they are and every group they read as, as there.
+                            // they are and every group they read as, as there. `/admin` signs a super admin in
+                            // without reading all, so neither do these.
                             if let Some(org) = scope.org_name() {
-                                let member = as_member(&who, org);
+                                let as_admin_reads = Principal::from_parts(
+                                    who.user().to_string(),
+                                    who.groups().to_vec(),
+                                );
+                                let member = as_member(&as_admin_reads, org);
                                 governance::waiting_kept(&store, &scope, &member).await?;
                                 governance::proposals_kept(&store, &scope, &member).await?;
                             }

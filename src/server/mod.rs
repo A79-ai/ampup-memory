@@ -2270,9 +2270,16 @@ pub async fn serve_with(
     Ok(())
 }
 
-/// Writes the buffered audit events and the held session rows, each bounded: a catalog that doesn't answer
-/// doesn't keep the process from stopping.
+/// Writes the buffered audit events, the held session rows and the Studio readers not written down yet, each bounded:
+/// a catalog that doesn't answer doesn't keep the process from stopping.
 async fn flush_buffers(state: &State) {
+    // A reader seen within the last write's interval is still read by the next server's warm-up.
+    if tokio::time::timeout(Duration::from_secs(10), home_readers::write_due(state))
+        .await
+        .is_err()
+    {
+        eprintln!("home readers not written at shutdown: the catalog took over 10s");
+    }
     let store = state.store.read().unwrap().clone();
     match tokio::time::timeout(Duration::from_secs(10), state.audit.flush(&store)).await {
         Ok(Ok(n)) => eprintln!("audit: wrote {n} buffered events"),
