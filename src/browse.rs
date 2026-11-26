@@ -173,11 +173,12 @@ pub async fn run(
                 .clamp(1, MAX_LIMIT);
             let after = req["after"].as_str();
             let narrow = Narrow::of(req, reader)?;
-            // The entities and their types, and the sessions, unnarrowed: kept ([`entities_kept`]).
+            // The entities and their types, the sessions and the skills, unnarrowed: kept ([`entities_kept`]).
             if narrow.is_empty()
                 && match path.first().map(String::as_str) {
                     Some("entities") => path.len() <= 2,
                     Some("sessions") => true,
+                    Some("skills") => path.len() == 1,
                     _ => false,
                 }
             {
@@ -211,10 +212,17 @@ pub async fn run(
         "branches" => branches(store, session.scope(), who, req["build"] != false).await,
         // The schema the memory is typed with on the branch read, and every version committed there (oldest
         // first): it holds no memory, only the types and what its `extract` section names.
+        // `history: false`: only how many versions there are (`versions`), not each of them (a page counting them
+        // needn't read every version's types).
         "schema" => {
-            let history: Vec<&crate::query::schema::Schema> =
-                session.vis().schemas.iter().map(|s| &**s).collect();
-            Ok(json!({"schema": session.schema().as_deref(), "history": history}))
+            let schemas = &session.vis().schemas;
+            let mut v = json!({"schema": session.schema().as_deref(), "versions": schemas.len()});
+            if req["history"] != false {
+                let history: Vec<&crate::query::schema::Schema> =
+                    schemas.iter().map(|s| &**s).collect();
+                v["history"] = json!(history);
+            }
+            Ok(v)
         }
         op => Err(bad(format!(
             "unknown op {op:?}: ls, entity, episode, branches, schema, sources, facts, advice, advice_usage, lessons or home"
@@ -392,14 +400,14 @@ async fn usage_kept(
     Ok((*usage).clone())
 }
 
-/// Each reader's listing of the entity types, of one type's entities, or of their sessions, by memory state (none: no
-/// such type or folder).
+/// Each reader's listing of the entity types, of one type's entities, of their sessions or of the skills, by memory
+/// state (none: no such type or folder).
 static ENTITIES: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
     std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500));
 
-/// `ls` of `entities` or `entities/<type>`, or of `sessions` (and its folders), unnarrowed, kept by memory state
-/// ([`crate::kept_answers`]) for main as it is now: listing them reads every fact, or every episode, the reader may
-/// read. Kept by the reader (who, and every group they read
+/// `ls` of `entities` or `entities/<type>`, of `sessions` (and its folders) or of `skills`, unnarrowed, kept by memory
+/// state ([`crate::kept_answers`]) for main as it is now: listing them reads every fact, every episode or every
+/// routing index the reader may read. Kept by the reader (who, and every group they read
 /// as) and what they listed (the path, the page); a read of a branch or of a past state lists them itself.
 async fn entities_kept(
     store: &Store,
@@ -862,12 +870,18 @@ async fn skills(
             let skills = skill_keys(session, who);
             // When each skill applies, from the index lines (`- `slug`: when (`aip key`)`) of every index
             // the caller may read.
+            // The indexes are read at once: each is a body read from object storage.
+            let indexes = futures::future::try_join_all(index_keys(session, who).into_iter().map(
+                |(name, key)| async move {
+                    let doc = session.document(store, who, &key, None).await?;
+                    anyhow::Ok(doc.map(|(_, at, body)| (name, at, body)))
+                },
+            ))
+            .await?;
+            crate::phases::mark("skills indexes read");
             let mut when: BTreeMap<String, String> = BTreeMap::new();
             let mut children = vec![];
-            for (name, key) in index_keys(session, who) {
-                let Some((_, at, body)) = session.document(store, who, &key, None).await? else {
-                    continue;
-                };
+            for (name, at, body) in indexes.into_iter().flatten() {
                 let mut lines = 0;
                 for line in String::from_utf8_lossy(&body).lines() {
                     let Some((slug, rest)) =
