@@ -1686,7 +1686,8 @@ async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
 /// Alice's other Studio reads (their sources listing, Bob's Skills list) are made again at start as each of them, and
 /// answered from what was kept (the server's count of kept answers served moves for them, and not for Erin's): each
 /// first listing on B holds only what its reader reads; the skills' summaries read at start list Bob's skill to him
-/// alone.
+/// alone. Sam and Sue (a member) open Home through A as super admins, reading all of the org: B, which lists Sam alone
+/// as one, works Sam's out as one reading all, and Sue's as the member she signs in as there, without Bob's episode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     let Some(rest) =
@@ -1696,13 +1697,22 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     };
     let dir = tempfile::tempdir().unwrap();
     let issuer = start_idp().await;
+    // The platform's tenant, which signs super admins in.
+    let tenant = start_idp().await;
     let catalog = rest.catalog().await;
     let store = Store::new(catalog.clone());
-    // Readers are written down every second, and a server reads what this test commits at most 2 s late.
-    let env = [
-        ("AMPUP_MEMORY_HOME_READERS_SECS", "1"),
-        ("AMPUP_MEMORY_HARD_STALENESS_MS", "2000"),
-    ];
+    // Readers are written down every second, and a server reads what this test commits at most 2 s late. A lists Sam
+    // and Sue as super admins, B Sam alone.
+    let env_with = |super_admins: &'static str| {
+        [
+            ("AMPUP_MEMORY_HOME_READERS_SECS", "1"),
+            ("AMPUP_MEMORY_HARD_STALENESS_MS", "2000"),
+            ("AMPUP_MEMORY_AUTH0_ISSUER", tenant.as_str()),
+            ("AMPUP_MEMORY_AUTH0_CLIENT_IDS", CLIENT_ID),
+            ("AMPUP_MEMORY_SUPER_ADMINS", super_admins),
+        ]
+    };
+    let env = env_with("sam@acme.com,sue@acme.com");
     let sa = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env).await;
     let a = sa.url.as_str();
     let org = fresh("primed");
@@ -1715,7 +1725,7 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     .await;
     admin(
         a,
-        json!({"op": "invite", "org": org, "members": [{"user": "bob@acme.com"}, {"user": "dan@acme.com"}, {"user": "erin@acme.com"}, {"user": fay_id}, {"user": "gina@acme.com"}]}),
+        json!({"op": "invite", "org": org, "members": [{"user": "bob@acme.com"}, {"user": "dan@acme.com"}, {"user": "erin@acme.com"}, {"user": fay_id}, {"user": "gina@acme.com"}, {"user": "sue@acme.com"}]}),
     )
     .await;
     let [alice, bob, dan, erin, fay, gina] = [
@@ -1727,6 +1737,13 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         "gina@acme.com",
     ]
     .map(|u| id_token(&issuer, u));
+    let [sam, sue] = ["sam", "sue"].map(|u| {
+        crate::isolation::tenant_token(
+            &tenant,
+            &format!("{u}@acme.com"),
+            &format!("google-oauth2|{u}"),
+        )
+    });
     let scope = Scope::org(&org).unwrap();
     store.ensure_scope(&scope).await.unwrap();
     let sel = format!("?org={org}");
@@ -1808,6 +1825,9 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         ("dan", &dan, &shared),
         ("fay", &fay, &shared),
         ("gina", &gina, &clubbed),
+        // Super admins read all of the org, Bob's episode too.
+        ("sam", &sam, &secret),
+        ("sue", &sue, &secret),
     ] {
         let (h, ok) = wait_until(
             Duration::from_secs(60),
@@ -1860,6 +1880,8 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         "dan@acme.com",
         fay_id.as_str(),
         "gina@acme.com",
+        "sam@acme.com",
+        "sue@acme.com",
     ] {
         let (_, ok) = wait_until(
             Duration::from_secs(30),
@@ -1869,7 +1891,7 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         .await;
         assert!(ok, "{user} never written down as a recent Home reader");
     }
-    // The file as A left it, all five in it, with Bob's two reads (his sources and his Skills list) and Alice's one
+    // The file as A left it, all seven in it, with Bob's two reads (his sources and his Skills list) and Alice's one
     // (her sources): A writes a reader again once they read something new.
     let reads_of = |l: &[memstore::recent_readers::RecentReader], user: &str| {
         l.iter()
@@ -1879,10 +1901,10 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     let (as_a_left, ok) = wait_until(
         Duration::from_secs(30),
         || async { store.recent_readers(&scope).await.unwrap() },
-        |l| l.len() == 5 && reads_of(l, "bob@acme.com") == 2 && reads_of(l, "alice@acme.com") == 1,
+        |l| l.len() == 7 && reads_of(l, "bob@acme.com") == 2 && reads_of(l, "alice@acme.com") == 1,
     )
     .await;
-    assert!(ok, "A never wrote all five and their reads: {as_a_left:?}");
+    assert!(ok, "A never wrote all seven and their reads: {as_a_left:?}");
     // What they read is written in fixed shapes alone: nothing in the file names Bob's source.
     let named: Vec<String> = rest
         .objects_with(&prefix, &secret)
@@ -1927,7 +1949,14 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         .await
         .unwrap();
 
-    let sb = serve_env(&rest, &rest.uri, dir.path(), &issuer, &env).await;
+    let sb = serve_env(
+        &rest,
+        &rest.uri,
+        dir.path(),
+        &issuer,
+        &env_with("sam@acme.com"),
+    )
+    .await;
     let b = sb.url.clone();
     let t = Instant::now();
     while reqwest::get(format!("{b}/ready"))
@@ -1937,7 +1966,7 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         assert!(t.elapsed() < Duration::from_secs(120), "B never ready");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    // B worked Bob's, Alice's and Gina's Home out before it was ready, and neither Dan's nor Fay's (a positive control:
+    // B worked Bob's, Alice's, Gina's, Sam's and Sue's Home out before it was ready, and neither Dan's nor Fay's (a positive control:
     // without it, the checks below could pass with nothing worked out at start). Dan and Fay, still written down, are
     // left out and taken out of the file: by B, or first by another test's server warming every org in the catalog.
     let log = std::fs::read_to_string(&sb.log).unwrap_or_default();
@@ -1953,10 +1982,10 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
         .and_then(|(g, f)| Some((g.parse::<usize>().ok()?, f.parse::<usize>().ok()?)))
         .unwrap_or((usize::MAX, 0));
     assert!(
-        line.contains("primed the Home of 3 of 3 ") && gone <= 2 && found == gone + 3,
-        "B didn't work out Alice's, Bob's and Gina's Home alone at start: {log}"
+        line.contains("primed the Home of 5 of 5 ") && gone <= 2 && found == gone + 5,
+        "B didn't work out Alice's, Bob's, Gina's, Sam's and Sue's Home alone at start: {log}"
     );
-    // Dan and Fay are out of the file now B started; the three who still read the org as they did are in it.
+    // Dan and Fay are out of the file now B started; the five who still read the org are in it.
     let now: Vec<String> = store
         .recent_readers(&scope)
         .await
@@ -1967,9 +1996,15 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     assert!(
         !now.iter()
             .any(|u| u == "dan@acme.com" || u == fay_id.as_str())
-            && ["alice@acme.com", "bob@acme.com", "gina@acme.com"]
-                .iter()
-                .all(|u| now.iter().any(|n| n == u)),
+            && [
+                "alice@acme.com",
+                "bob@acme.com",
+                "gina@acme.com",
+                "sam@acme.com",
+                "sue@acme.com",
+            ]
+            .iter()
+            .all(|u| now.iter().any(|n| n == u)),
         "the readers file once B started: {now:?}"
     );
     // B made Bob's and Alice's `ls sources` and Bob's Skills list from A again, each as its own reader: each first
@@ -2077,6 +2112,26 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
     assert!(
         !h.to_string().contains(&clubbed) && !h.to_string().contains(&secret),
         "gina's Home on B holds what she no longer reads: {h}"
+    );
+    // Sam, still a super admin on B, reads all of the org: his first Home is the one worked out for him so, with Bob's
+    // episode.
+    let (status, h) = first_home(b.clone(), sam.clone()).await;
+    assert_eq!(status, 200, "{h}");
+    assert!(
+        h["kept"].is_object() && h.to_string().contains(&secret),
+        "sam's first Home on B wasn't worked out at start as a super admin's: {h}"
+    );
+    // Sue, a super admin on A and not on B, is the member she signs in as on B: her first Home is the one worked out
+    // for her as a member, without Bob's episode.
+    let (status, h) = first_home(b.clone(), sue.clone()).await;
+    assert_eq!(status, 200, "{h}");
+    assert!(
+        !h.to_string().contains(&secret),
+        "sue, no longer a super admin, was answered a Home reading all of the org: {h}"
+    );
+    assert!(
+        h["kept"].is_object(),
+        "sue's first Home on B wasn't worked out at start as the member she is there: {h}"
     );
     // Alice, demoted after B worked hers out as an admin: her first Home is a member's, worked out for her now.
     admin(
