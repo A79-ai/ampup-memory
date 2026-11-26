@@ -22,8 +22,9 @@
 //! - **Primed.** At start, each scope's readers who still read it as they did (the directory still gives them the
 //!   scope, they aren't disabled) have their Home, their count and list of proposals and those reads worked out, as they ask
 //!   them, [`prime_at_once`] readers at a time. A scope with readers has its skills' summaries read beside them.
-//!   The scopes the server is for (its served scope, and on an org's own cell that org and its teams) are warmed
-//!   first and primed as soon as their Home is, before `/ready`, up to its bound. Every other scope's priming shares
+//!   The scopes the server is for (its served scope, and on an org's own cell that org and its teams, one with
+//!   readers written down even when nothing was written to it lately) are warmed first and primed as soon as their
+//!   Home is, before `/ready`, up to its bound. Every other scope's priming shares
 //!   one deadline ([`prime_deadline`]): at most [`prime_budget`] after the warm-up began, and never past half the
 //!   warm-up's bound on `/ready`; what is left goes on in the background. Those not written down any more (they
 //!   left, or are disabled) are taken out of the file then.
@@ -275,7 +276,7 @@ fn typed_in(q: &Value, schema: Option<&crate::query::schema::Schema>) -> bool {
 /// by source, `sources`), sessions, sources, notes or skills (`ls`, with its `limit`), one type's entities with their
 /// facts (`facts`; the type a word, made again only when the scope's schema defines it, [`typed_in`]), the advice list
 /// by its space (the rest only filters what is kept), the advice page over some days, the lessons (their space, days,
-/// page and how they are shown), what the sources taught (`top`), the Skills list (its origin, whether only those
+/// page, trail entries and how they are shown), what the sources taught (`top`), the Skills list (its origin, whether only those
 /// proposed), and the org's activity as Traces and Not answered list it (`light`, its window, page size and whether
 /// only what wasn't answered: never one person's, one entry, a team's or a later page). Anything else isn't recorded.
 fn replayable(req: &Value) -> Option<Value> {
@@ -331,7 +332,9 @@ fn replayable(req: &Value) -> Option<Value> {
         "advice_usage" => only(&["days"], &[]),
         "lessons" => {
             only(
-                &["days", "limit", "page", "probe", "count", "as_usage"],
+                &[
+                    "days", "limit", "page", "trail", "probe", "count", "as_usage",
+                ],
                 &["space", "show"],
             ) && words("space", &spaces)
                 && words("show", &["", "team", "mine"])
