@@ -196,12 +196,13 @@ pub async fn run(
                 .clamp(1, MAX_LIMIT);
             let after = req["after"].as_str();
             let narrow = Narrow::of(req, reader)?;
-            // The entities and their types, the sessions and the skills, unnarrowed: kept ([`entities_kept`]).
+            // The entities and their types, the sessions, the sources, the notes and the skills, unnarrowed: kept
+            // ([`entities_kept`]).
             if narrow.is_empty()
                 && match path.first().map(String::as_str) {
                     Some("entities") => path.len() <= 2,
-                    Some("sessions") => true,
-                    Some("skills") => path.len() == 1,
+                    Some("sessions" | "sources") => true,
+                    Some("skills" | "notes") => path.len() == 1,
                     _ => false,
                 }
             {
@@ -425,8 +426,8 @@ async fn usage_kept(
     Ok((*usage).clone())
 }
 
-/// Each reader's listing of the entity types, of one type's entities, of their sessions or of the skills, by memory
-/// state (none: no such type or folder).
+/// Each reader's listing of the entity types, of one type's entities, of their sessions, of the sources, of the notes
+/// or of the skills, by memory state (none: no such type or folder).
 static ENTITIES: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
     std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500).however_old());
 
@@ -435,10 +436,10 @@ static ENTITIES: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
 static SKILLS: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
     std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).however_old());
 
-/// `ls` of `entities` or `entities/<type>`, of `sessions` (and its folders) or of `skills`, unnarrowed, kept by memory
-/// state ([`crate::kept_answers`]) for main as it is now: listing them reads every fact, every episode or every
-/// routing index the reader may read. Kept by the reader (who, and every group they read
-/// as) and what they listed (the path, the page); a read of a branch or of a past state lists them itself.
+/// `ls` of `entities` or `entities/<type>`, of `sessions` or `sources` (and their folders), of `notes` or of `skills`,
+/// unnarrowed, kept by memory state ([`crate::kept_answers`]) for main as it is now: listing them reads every fact,
+/// every episode or every routing index the reader may read. Kept by the reader (who, and every group they read as)
+/// and what they listed (the path, the page); a read of a branch or of a past state lists them itself.
 async fn entities_kept(
     store: &Store,
     session: &Session,
