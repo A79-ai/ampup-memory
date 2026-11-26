@@ -22,10 +22,11 @@
 //! - `branches`: the memory's branches with their skills (`branches`), a branch whose state isn't built with none
 //!   known; `schema`: how many types it declares.
 //!
-//! Home builds no branch's visibility state: each is a build of the whole memory, seconds on a large one. Which
-//! proposals a reader may see is read from main's state ([`crate::Store::proposal_branches_built`]), so they are
-//! listed at once. The few main's state can't tell wait for their branch's state, built meanwhile in the background
-//! one at a time, and no longer than the other parts asked for.
+//! Home builds no branch's visibility state: each is a build of the whole memory, seconds on a large one. The
+//! proposals are counted, not listed ([`crate::Store::proposals_waiting`]): where each stands is read from the ledger
+//! and the governance records alone, and only those waiting for review are checked for whether the reader may see
+//! them, from main's state. The few main's state can't tell wait for their branch's state, built meanwhile in the
+//! background one at a time, and no longer than the other parts asked for.
 //!
 //! The parts that read every fact or record are kept per reader by memory state ([`crate::kept_answers`]): the root
 //! counts, the review lists and the lessons are kept by their own ops; the week's facts, the advice served and the
@@ -679,27 +680,17 @@ async fn answer(
         }
         Some(v)
     };
-    // Listed once no proposal needs its branch's state built: read from main's, or built already (those main's state
-    // can't tell are built meanwhile in the background, one after another: never on this request, side by side).
+    // Counted once none of those waiting needs its branch's state built: read from main's, or built already (those
+    // main's state can't tell are built meanwhile in the background, one after another: never on this request).
     let proposals = async {
-        let p = loop {
-            let p = admin(json!({"op": "list_proposals", "built": true})).await?;
-            if !p["result"]["proposals"].is_null() {
-                break p;
+        loop {
+            let p = admin(json!({"op": "list_proposals", "count": true})).await?;
+            let w = &p["result"]["waiting"];
+            if !w.is_null() {
+                return Some(json!({"mine": w["mine"], "pending": w["pending"]}));
             }
             tokio::time::sleep(COUNTS_EVERY).await;
-        };
-        let all: Vec<&Value> = p["result"]["proposals"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .collect();
-        let pending = |p: &&&Value| p["status"] == "pending_review";
-        let has = |list: &Value, me: &str| list.as_array().into_iter().flatten().any(|u| u == me);
-        Some(json!({
-            "mine": all.iter().filter(pending).filter(|p| has(&p["required_owners"], who.user()) && !has(&p["approvals"], who.user())).count(),
-            "pending": all.iter().filter(pending).count(),
-        }))
+        }
     };
     let conflicts = async {
         let c = admin(json!({"op": "list_conflicts", "mine": true, "limit": 1})).await;

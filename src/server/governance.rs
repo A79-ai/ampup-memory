@@ -69,16 +69,26 @@ pub(super) async fn handle(
         "list_proposals" => {
             let limit = req["limit"].as_u64().unwrap_or(200).clamp(1, 500) as usize;
             let entity = req["entity"].as_str().filter(|e| !e.is_empty());
-            // `built: true` (Studio's Home): listed only once the list builds no branch's state (each proposal read
-            // from main's, or its branch's built already); until then `proposals` is null, and those branches are
-            // built in the background.
-            // Governance read as this server holds it, as the list itself is: Home asks again while they build.
-            if req["built"] == true && !store.held(store.proposal_branches_built(&scope)).await? {
-                crate::phases::mark("proposals building");
+            // `count: true` (Studio's Home): how many wait for review, and how many of those on the caller, as the
+            // list would list them ([`Store::proposals_waiting`]), from governance as this server holds it. Null
+            // while one of those needs its branch's state built (built in the background): Home asks again.
+            if req["count"] == true {
+                let waiting = store.held(store.proposals_waiting(&scope, &reader)).await?;
+                crate::phases::mark("proposals counted");
+                // The proposals page is most often opened from Home: once counted, its list is worked out meanwhile
+                // and kept for it ([`proposals_kept`]), never on this request.
+                if waiting.is_some() {
+                    let ahead = (store.clone(), scope.clone(), reader.clone());
+                    tokio::spawn(crate::loads::later(async move {
+                        let (store, scope, reader) = ahead;
+                        if let Err(e) = proposals_kept(&store, &scope, &reader).await {
+                            eprintln!("proposals in {scope} not listed ahead of the page: {e:#}");
+                        }
+                    }));
+                }
                 return Ok(json!({"org": org, "scope": scope.to_string(),
-                    "result": {"proposals": null, "building": true}}));
+                    "result": {"waiting": waiting, "building": waiting.is_none()}}));
             }
-            crate::phases::mark("proposals built");
             let all = proposals_kept(store, &scope, &reader).await?;
             crate::phases::mark("proposals read");
             let listed: Vec<&crate::governance::ProposalSummary> = all

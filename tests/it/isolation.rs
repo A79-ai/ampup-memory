@@ -4527,6 +4527,24 @@ async fn an_approved_value_reaches_only_its_readers() {
             .collect();
         assert_eq!(ids.contains(&&p["proposal"]["id"]), shown, "{listed}");
     }
+    // Home counts what waits for review as the list shows it: Carol's to decide; nothing for Dave, not even that
+    // something waits.
+    for (token, waiting) in [
+        (&carol, json!({"mine": 1, "pending": 1})),
+        (&dave, json!({"mine": 0, "pending": 0})),
+    ] {
+        let counted = call(token, json!({"op":"list_proposals","count":true})).await;
+        assert_eq!(counted["waiting"], waiting, "{counted}");
+        let (status, body) = post(
+            &format!("{url}/browse"),
+            token,
+            &json!({"org":"acme","op":"home","parts":["proposals"]}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let home: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(home["proposals"], waiting, "{home}");
+    }
     assert_eq!(memstore::metrics::PROPOSAL_READ_DIVERGENCE.get(), 0);
     let r = call(&carol, json!({"op":"review_proposal","proposal":p["proposal"]["id"],"digest":p["proposal"]["digest"],"decision":"approve","expires_days":30})).await;
     assert_eq!(r["status"], "published", "{r}");

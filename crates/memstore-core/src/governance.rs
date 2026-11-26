@@ -178,6 +178,15 @@ pub struct Approval {
     pub ended: Vec<String>,
 }
 
+/// What waits for review, as one reader may see it ([`Store::proposals_waiting`]).
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Waiting {
+    /// Proposals waiting for review.
+    pub pending: usize,
+    /// Of those, the ones waiting on the reader: a required owner who hasn't approved.
+    pub mine: usize,
+}
+
 /// An episode a proposal rests on, as the reader may know it. A proposal is shown only to someone
 /// who may read all of its evidence, so `readable` is always true here; it is kept for the API's shape.
 #[derive(Clone, Debug, Serialize)]
@@ -2064,13 +2073,33 @@ impl Store {
         proposals: &[&Proposal],
         who: &Principal,
     ) -> Vec<bool> {
-        let told = self
-            .evidence_on_main(scope, ledger, proposals)
+        let told = self.told_on_main(scope, ledger, proposals).await;
+        self.readable_told(scope, proposals, who, &told).await
+    }
+
+    /// [`Store::evidence_on_main`], none told where it fails.
+    async fn told_on_main(
+        &self,
+        scope: &Scope,
+        ledger: &Arc<Ledger>,
+        proposals: &[&Proposal],
+    ) -> HashMap<String, Vec<Option<Vec<String>>>> {
+        self.evidence_on_main(scope, ledger, proposals)
             .await
             .unwrap_or_else(|e| {
                 eprintln!("proposals in {scope} read from their branches: {e:#}");
                 HashMap::new()
-            });
+            })
+    }
+
+    /// [`Store::proposals_readable`], given what main's state `told` of their evidence.
+    async fn readable_told(
+        &self,
+        scope: &Scope,
+        proposals: &[&Proposal],
+        who: &Principal,
+        told: &HashMap<String, Vec<Option<Vec<String>>>>,
+    ) -> Vec<bool> {
         let shadow = proposals_shadow();
         let on_branch = futures::future::join_all(proposals.iter().map(|p| async {
             match shadow || !told.contains_key(&p.id) {
@@ -2538,20 +2567,30 @@ impl Store {
             .collect())
     }
 
-    /// Whether a list of proposals builds no branch's visibility state: every proposal is read from main's
-    /// ([`Store::evidence_on_main`]), or its branch's state is built already, as [`Store::pin_if_built`] serves one.
-    /// Those not built are built in the background, one after another ([`Store::build_later`]), for a later ask.
-    pub async fn proposal_branches_built(&self, scope: &Scope) -> Result<bool> {
-        let ledger = self.governance_ledger(scope).await?;
-        let state = self.governance_state(scope, &ledger).await?;
+    /// The proposals waiting for review that `who` may see, and of those the ones waiting on `who` (a required owner
+    /// who hasn't approved): what Studio's Home shows, as [`Store::list_proposals`] would list them. Where a proposal
+    /// stands is read from the ledger and the stored events alone, so only those waiting are checked for whether
+    /// `who` may see them (a list checks every proposal, each a pass over the episodes or a build of its branch's
+    /// state). None while one of those needs its branch's state built: built in the background meanwhile, one after
+    /// another ([`Store::build_later`]), for a later ask.
+    pub async fn proposals_waiting(
+        &self,
+        scope: &Scope,
+        who: &Principal,
+    ) -> Result<Option<Waiting>> {
+        let (ledger, state, now) = self.governance_held(scope).await?;
         crate::phases::mark("proposals state");
-        let all: Vec<&Proposal> = state.proposals.values().collect();
-        // Not told (main's state failed to build): each branch's state, as a list would read it.
-        let told = self
-            .evidence_on_main(scope, &ledger, &all)
-            .await
-            .unwrap_or_default();
-        let branches: BTreeSet<String> = all
+        let mut waiting = vec![];
+        for p in state.proposals.values() {
+            if Self::status_at(&ledger, &state, &now, p)?.status == "pending_review" {
+                waiting.push(p);
+            }
+        }
+        if waiting.is_empty() {
+            return Ok(Some(Waiting::default()));
+        }
+        let told = self.told_on_main(scope, &ledger, &waiting).await;
+        let branches: BTreeSet<String> = waiting
             .iter()
             .filter(|p| !told.contains_key(&p.id))
             .map(|p| p.branch.clone())
@@ -2562,9 +2601,28 @@ impl Store {
                 unbuilt.push(b);
             }
         }
-        let built = unbuilt.is_empty();
-        self.build_later(scope, unbuilt);
-        Ok(built)
+        if !unbuilt.is_empty() {
+            self.build_later(scope, unbuilt);
+            return Ok(None);
+        }
+        let readable = self.readable_told(scope, &waiting, who, &told).await;
+        crate::phases::mark("proposals readable");
+        let mut out = Waiting::default();
+        for (p, readable) in waiting.into_iter().zip(readable) {
+            if !readable {
+                continue;
+            }
+            out.pending += 1;
+            if p.required_owners.contains(who.user())
+                && !state
+                    .approvals
+                    .get(&p.id)
+                    .is_some_and(|a| a.contains(who.user()))
+            {
+                out.mine += 1;
+            }
+        }
+        Ok(Some(out))
     }
 
     /// The proposals this reader may see (all of whose evidence they may read), newest activity first;

@@ -764,8 +764,8 @@ const VIS_AND_READS: [Table; 13] = [
 ///   recalls), the directory;
 /// - `activity` (`/admin activity`): the answer log, read through main's view (the facts), the directory (who is an
 ///   admin, whether the org shows its people's activity);
-/// - `proposals` (`/admin list_proposals {built: true}`): the governance table and the ledger (in [`VIS`]), the facts
-///   (each proposal's facts), every branch's state (the same tables), the directory;
+/// - `proposals` (`/admin list_proposals {count: true}`): the governance table and the ledger (in [`VIS`]), the facts
+///   (each pending proposal's facts), those proposals' branches' states (the same tables), the directory;
 /// - `conflicts` (`/admin list_conflicts {mine: true}`): the entities' owners (governance, in [`VIS`]), the facts,
 ///   the directory;
 /// - `dream` (`/admin dream_decisions`): the dream's records and reviews (episodes, their bodies), the facts they
