@@ -55,6 +55,8 @@ export function retryable(e: unknown): boolean {
  * - `review`  `{op, …}`: owner review and the entity graph (memstore's `/admin` governance ops), for any member.
  * - `learn`   `{op: "add", items, for?}`: add files, pasted text or an answer to the memory (memstore's `/learn`);
  *             `{op: "status", episode_ids}`: what it learned from them so far (memstore's `/learn/status`).
+ * - `skills`  `{op: "list" | "get" | "review", skill?, origin?}`: the skills (a repository's and the compiled ones), how the sessions that
+ *             loaded them went, and the revisions proposed from that (memstore's `/skills/review`).
  *
  * The selection's team and branch go along (`?team=`, `?branch=`); its org is the transport's to place (a
  * console names it in its own path; the local server serves one memory and names none).
@@ -68,7 +70,8 @@ export type Area =
   | "agent"
   | "admin"
   | "review"
-  | "learn";
+  | "learn"
+  | "skills";
 
 /**
  * Whether a transport reaches what a group of sections needs: `true`, `false` (the sections are hidden), or
@@ -95,6 +98,8 @@ export interface Capabilities {
   settings?: boolean;
   /** Adding to the memory by hand and reading back what it learned (`learn`): Add to memory, Remember this. */
   learn?: boolean;
+  /** A connected repository's skills, graded and reviewed (`skills`): Repo skills. */
+  repoSkills?: boolean;
   /**
    * Changing the memory: adding to it, deciding a review, resolving a conflict, handing an entity on, running a tool
    * that writes. Left out, it is probed: `/me` says whether the org holds the caller as a viewer, who only reads.
@@ -216,6 +221,7 @@ export type Resolved = {
   lessons: boolean;
   teams: boolean;
   settings: boolean;
+  repoSkills: boolean;
   /** May change the memory: false for a viewer of the org. */
   write: boolean;
 };
@@ -303,6 +309,7 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
     lessons,
     teams: caps.teams ?? false,
     settings: caps.settings ?? false,
+    repoSkills: caps.repoSkills ?? false,
     write: write === "probe" ? (said?.write ?? true) : write,
   };
 }
@@ -318,6 +325,7 @@ export function given(t: Transport): Resolved {
     lessons: c.lessons === true,
     teams: c.teams ?? false,
     settings: c.settings ?? false,
+    repoSkills: c.repoSkills ?? false,
     write: c.write !== false,
   };
 }

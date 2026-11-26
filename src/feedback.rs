@@ -103,6 +103,28 @@ pub async fn give(
             who.user()
         )));
     }
+    // A repository's skill (`skill:<name>`, [`crate::skill_review`]): only one the caller may read, voted on by its
+    // name, citing the version read (a skill no one may read any more takes its votes with it).
+    if fact_id.starts_with("skill:") {
+        let session = store.pin_lagging(scope, crate::MAIN).await?;
+        let Some(skill) = crate::skill_review::find(&session, store, who, fact_id).await? else {
+            return Err(refuse(format!(
+                "no skill {fact_id} you can read in {scope}"
+            )));
+        };
+        let target = crate::skill_review::target(&skill.name);
+        store
+            .write_feedback(
+                scope,
+                who.user(),
+                &target,
+                signal,
+                reason,
+                std::slice::from_ref(&skill.episode_id),
+            )
+            .await?;
+        return Ok(target);
+    }
     // Only a fact the caller may read; one that doesn't exist answers the same.
     let Some(fact) = store.fact_seen(scope, who, fact_id).await? else {
         return Err(refuse(format!("no fact {fact_id} you can read in {scope}")));

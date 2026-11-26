@@ -4489,7 +4489,8 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
             }
             Step::Call { line, result, .. } => {
                 seg.calls += 1;
-                let pr = pr_call(&line);
+                // A PR's call links the PR; a skill's says which skill the session used: both are kept whole.
+                let pr = pr_call(&line) || skill_call(&line);
                 lines.push((
                     match result {
                         Some(r) => format!("  tool {line}\n    -> {r}"),
@@ -4561,6 +4562,13 @@ fn pr_call(call: &str) -> bool {
     PR_MARKS.iter().any(|m| call.contains(m))
 }
 
+/// Whether a step is a Claude Code `Skill` call (`Skill {"skill":"name"}`), which the server grades the skill by.
+fn skill_call(call: &str) -> bool {
+    call.trim_start()
+        .trim_start_matches("tool ")
+        .starts_with("Skill {")
+}
+
 /// `text` on one line, at most `n` characters: its start and end when longer.
 fn ends(text: &str, n: usize) -> String {
     let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -4595,8 +4603,10 @@ fn fit(lines: &[(String, bool)], max: usize, head: usize) -> String {
         for (cap, answers) in [(300, true), (150, false), (80, false)] {
             let only: Vec<String> = lines
                 .iter()
-                .filter(|(l, k)| *k && (answers || pr_call(l) || l.starts_with("User: ")))
-                .map(|(l, _)| match pr_call(l) {
+                .filter(|(l, k)| {
+                    *k && (answers || pr_call(l) || skill_call(l) || l.starts_with("User: "))
+                })
+                .map(|(l, _)| match pr_call(l) || skill_call(l) {
                     true => l.clone(),
                     false => clip(l, cap),
                 })
