@@ -428,7 +428,7 @@ struct MainNow {
 
 impl MainNow {
     fn of(ledger: &Ledger, state: &State) -> Result<Self> {
-        Self::seen(ledger, state, Arc::new(ledger.visible(MAIN)))
+        Self::seen(ledger, state, ledger.main_visible())
     }
 
     /// Given what main sees in `ledger`.
@@ -738,7 +738,7 @@ impl Store {
     }
 
     async fn governance_state(&self, scope: &Scope, ledger: &Ledger) -> Result<State> {
-        self.governance_state_seen(scope, ledger, &ledger.visible(MAIN))
+        self.governance_state_seen(scope, ledger, &ledger.main_visible())
             .await
     }
 
@@ -2220,7 +2220,7 @@ impl Store {
         anyhow::ensure!(ledger.base(branch).is_some(), "no such branch");
         let state = self.governance_state(scope, &ledger).await?;
         let heads = sorted(ledger.heads(branch));
-        let main = ledger.visible(MAIN);
+        let main = ledger.main_visible();
         let new: HashSet<_> = ledger
             .reachable(&heads)
             .difference(&main)
@@ -2928,7 +2928,7 @@ impl Store {
         );
         anyhow::ensure!(p.digest == digest, "proposal digest changed");
         self.governance_readable(scope, p, who).await?;
-        if p.heads.iter().all(|h| ledger.visible(MAIN).contains(h)) {
+        if p.heads.iter().all(|h| ledger.main_visible().contains(h)) {
             return self.review_from(scope, &ledger, &state, p, who).await;
         }
         if !state.current(&ledger, p)? {
@@ -3093,7 +3093,7 @@ impl Store {
     pub async fn publish_auto_approved(&self, scope: &Scope) -> Result<usize> {
         let ledger = self.governance_ledger(scope).await?;
         let state = self.governance_state(scope, &ledger).await?;
-        let main = ledger.visible(MAIN);
+        let main = ledger.main_visible();
         let mut n = 0;
         for p in state.proposals.values() {
             if state.auto.get(&p.id) != Some(&true)
@@ -3123,7 +3123,7 @@ impl Store {
     pub async fn renew_held(&self, scope: &Scope) -> Result<Vec<String>> {
         let ledger = self.governance_ledger(scope).await?;
         let state = self.governance_state(scope, &ledger).await?;
-        let main = ledger.visible(MAIN);
+        let main = ledger.main_visible();
         let retired: HashSet<&str> = state
             .proposals
             .values()
@@ -3174,7 +3174,7 @@ impl Store {
     /// still reads (one it stages, the other on main or staged too). Returns the new branch.
     async fn restage_held(&self, scope: &Scope, held: &str) -> Result<Option<String>> {
         let ledger = self.governance_ledger(scope).await?;
-        let main = ledger.visible(MAIN);
+        let main = ledger.main_visible();
         let own: HashSet<String> = ledger
             .reachable(&ledger.heads(held))
             .difference(&main)
@@ -3419,7 +3419,7 @@ impl Store {
     async fn said_at(&self, scope: &Scope, ids: &[String]) -> Result<HashMap<String, i64>> {
         let ledger = self.governance_ledger(scope).await?;
         let times = ledger.times();
-        let main = ledger.visible(MAIN);
+        let main = ledger.main_visible();
         let mut out: HashMap<String, i64> = HashMap::new();
         for b in self.governance_rows(scope, EPISODES).await?.iter() {
             let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
@@ -3451,7 +3451,7 @@ impl Store {
     ) -> Result<()> {
         let ledger = self.governance_ledger(scope).await?;
         let state = self.governance_state(scope, &ledger).await?;
-        let main = ledger.visible(MAIN);
+        let main = ledger.main_visible();
         let new: HashSet<String> = ledger
             .reachable(&ledger.heads(branch))
             .difference(&main)
@@ -3489,7 +3489,7 @@ impl Store {
         }
         let ledger = self.governance_ledger(scope).await?;
         let state = self.governance_state(scope, &ledger).await?;
-        let main = ledger.visible(MAIN);
+        let main = ledger.main_visible();
         let vis = self.visibility(scope, MAIN).await?;
         let retired: HashSet<&str> = state
             .proposals
@@ -3562,7 +3562,7 @@ impl Store {
             .get(id)
             .ok_or_else(|| anyhow::anyhow!("no such proposal"))?;
         anyhow::ensure!(p.digest == digest, "proposal digest changed");
-        let main = ledger.visible(MAIN);
+        let main = ledger.main_visible();
         anyhow::ensure!(
             !p.heads.iter().all(|h| main.contains(h)),
             "proposal is published"
@@ -3626,7 +3626,7 @@ impl Store {
         if state.owners.is_empty() {
             return Ok(true);
         }
-        let main = ledger.visible(MAIN);
+        let main = ledger.main_visible();
         let new: HashSet<String> = ids.iter().cloned().collect();
         let checked = Instant::now();
         let impact = self.governance_impact(scope, &new, &main, &state).await?;
@@ -3667,12 +3667,28 @@ impl Store {
         if state.owners.is_empty() {
             return Ok(());
         }
-        let main = ledger.visible(MAIN);
-        let mut new: HashSet<_> = ledger
-            .reachable(parents)
-            .difference(&main)
-            .cloned()
-            .collect();
+        let main = ledger.main_visible();
+        // What the commit brings to main: none of its parents' history when main sees every parent (a commit on
+        // main's heads, as a rule), since main sees all a commit it sees reaches; else a walk from them.
+        let mut new: HashSet<String> = match parents.iter().all(|p| main.contains(p)) {
+            true => HashSet::new(),
+            false => ledger
+                .reachable(parents)
+                .difference(&main)
+                .cloned()
+                .collect(),
+        };
+        if governance_oracle() {
+            let walked: HashSet<String> = ledger
+                .reachable(parents)
+                .difference(&main)
+                .cloned()
+                .collect();
+            assert_eq!(
+                new, walked,
+                "governance oracle: what a commit brings to main"
+            );
+        }
         new.insert(commit.into());
         let checked = Instant::now();
         let impact = self.governance_impact(scope, &new, &main, &state).await?;
@@ -3735,7 +3751,7 @@ impl Store {
     ) -> Result<String> {
         let ledger = self.governance_ledger(scope).await?;
         let state = self.governance_state(scope, &ledger).await?;
-        let main = ledger.visible(MAIN);
+        let main = ledger.main_visible();
         let decoded: Vec<_> = self
             .governance_rows(scope, FACTS)
             .await?
@@ -3954,7 +3970,7 @@ fn cell(c: Option<&StringArray>, i: usize) -> Option<&str> {
 
 /// The governance state main's ledger holds: its events folded in ledger order.
 fn fold(rows: &[RecordBatch], ledger: &Ledger) -> Result<State> {
-    fold_seen(rows, ledger, &ledger.visible(MAIN))
+    fold_seen(rows, ledger, &ledger.main_visible())
 }
 
 /// [`fold`], given what main sees in `ledger` (`visible`).
@@ -4115,7 +4131,7 @@ fn approvals_in(ledger: &Ledger, state: &State) -> Result<Vec<Approval>> {
     let mut out = state.stated.clone();
     // When each commit reached main, as [`Store::status_of`] tells it (the earliest main row that brought it in: the
     // commit itself or a merge of it), read once for every proposal: this runs on each rebuild of a read's view.
-    let main = ledger.visible(MAIN);
+    let main = ledger.main_visible();
     let mut reached: HashMap<&str, i64> = HashMap::new();
     for r in ledger
         .rows
