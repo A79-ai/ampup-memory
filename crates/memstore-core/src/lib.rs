@@ -1025,7 +1025,7 @@ pub struct Vis {
     /// ([`Store::visibility_of`]) is never older than [`VIS_LAG_LIMIT`], and holds no write after it.
     built_at: Instant,
     /// When the full build this state was made from read its tables ([`Vis::extended`]): past
-    /// [`VIS_FULL_EVERY`], the next state is built in full.
+    /// [`vis_full_every`], main's state is built in full again, in the background ([`Store::full_build_later`]).
     full_at: Instant,
     /// Which build made this state ([`Vis::build`]): never the same for two states built apart.
     build: u64,
@@ -1034,8 +1034,49 @@ pub struct Vis {
 /// How long each step of a visibility build took, in milliseconds, for the slow-build line.
 type BuildSteps = Vec<(&'static str, u128)>;
 
-/// The longest states are made from the last one ([`Vis::extended`]) before one is built in full again.
-const VIS_FULL_EVERY: Duration = Duration::from_secs(600);
+/// How long main's states are made from the last one ([`Vis::extended`]) before one is built in full again
+/// (`AMPUP_MEMORY_VIS_FULL_EVERY_SECS`, default 600). The full build runs in the background while reads and writes
+/// are served states made from the last one ([`Store::full_build_later`]), and is checked against the state it
+/// replaces ([`Vis::same_as`]).
+fn vis_full_every() -> Duration {
+    static EVERY: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+        Duration::from_secs(
+            std::env::var("AMPUP_MEMORY_VIS_FULL_EVERY_SECS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(600),
+        )
+    });
+    *EVERY
+}
+
+/// Whether main's next state must be built in full before it is served: its periodic full build
+/// ([`vis_full_every`]) didn't land in the background for as long again. With [`vis_oracle`] on, at once, as
+/// every state made from the last one is checked against a full build there anyway.
+fn vis_full_overdue(v: &Vis) -> bool {
+    v.full_at.elapsed()
+        >= match vis_oracle() {
+            true => vis_full_every(),
+            false => 2 * vis_full_every(),
+        }
+}
+
+/// How long after a background full build that didn't land the next is started ([`Store::full_build_later`]).
+const FULL_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Clears its key's [`VisRefresh::full_running`] when dropped, however the background full build ends.
+struct FullBuildDone(
+    Arc<Mutex<HashMap<(String, String), VisRefresh>>>,
+    (String, String),
+);
+
+impl Drop for FullBuildDone {
+    fn drop(&mut self) {
+        if let Some(r) = self.0.lock().unwrap().get_mut(&self.1) {
+            r.full_running = false;
+        }
+    }
+}
 
 /// How often main's visibility state is rebuilt while writes only add memory (`AMPUP_MEMORY_VIS_REFRESH_MS`,
 /// default 5000; 0: every read that finds a change builds the state before it is served, as before).
@@ -1065,6 +1106,10 @@ struct VisRefresh {
     checked: Option<(VisStamp, Arc<Vis>, Arc<Added>)>,
     /// Reads served the last state since the build was asked for.
     lagged: u64,
+    /// Main's periodic full build runs in the background ([`Store::full_build_later`]): one at a time.
+    full_running: bool,
+    /// When the last background full build that didn't land started: the next waits [`FULL_RETRY_AFTER`].
+    full_tried: Option<Instant>,
 }
 
 /// What was committed to main since a lagging state was built ([`Vis::only_added`]): only additions, so each
@@ -6217,8 +6262,8 @@ impl Store {
                 added: Some((now, added)),
             })));
         }
-        // A state due its periodic full build would be built in full here: the next read builds it so anyway.
-        if last.full_at.elapsed() >= VIS_FULL_EVERY {
+        // A state overdue its periodic full build would be built in full here: the next read builds it so anyway.
+        if vis_full_overdue(&last) {
             return Ok(Held::None);
         }
         let current = self.visibility(scope, MAIN).await?;
@@ -9297,6 +9342,166 @@ impl Store {
         }
     }
 
+    /// Main's periodic full build of `key`'s state from the tables `built_from` names ([`vis_full_every`]), run in the
+    /// background holding no build gate: reads and writes go on being served states made from the last one
+    /// meanwhile. Started once per key at a time; [`Store::full_landed`] puts what it built in place.
+    fn full_build_later<F>(&self, key: (String, String), built_from: VisStamp, full: F)
+    where
+        F: FnOnce() -> Result<(Arc<Vis>, BuildSteps)> + Send + 'static,
+    {
+        {
+            let mut all = self.vis_refresh.lock().unwrap();
+            let r = all.entry(key.clone()).or_default();
+            if r.full_running || r.full_tried.is_some_and(|t| t.elapsed() < FULL_RETRY_AFTER) {
+                return;
+            }
+            r.full_running = true;
+            r.full_tried = Some(Instant::now());
+        }
+        let store = self.clone();
+        let build = async move {
+            let _done = FullBuildDone(store.vis_refresh.clone(), key.clone());
+            let started = Instant::now();
+            let (fresh, steps) = match tokio::task::spawn_blocking(full).await {
+                Ok(Ok(built)) => built,
+                Ok(Err(e)) => {
+                    eprintln!(
+                        "visibility of {} {}: its periodic full build failed in the background: {e:#}",
+                        key.0, key.1
+                    );
+                    return;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "visibility of {} {}: its periodic full build failed in the background: {e}",
+                        key.0, key.1
+                    );
+                    return;
+                }
+            };
+            metrics::VIS_BUILDS
+                .with_label_values(&["full in background"])
+                .inc();
+            let took = started.elapsed();
+            metrics::VIS_BUILD_SECONDS
+                .with_label_values(&["background"])
+                .observe(took.as_secs_f64());
+            let landed = store.full_landed(&key, &built_from, fresh).await;
+            if landed.0
+                && let Some(r) = store.vis_refresh.lock().unwrap().get_mut(&key)
+            {
+                r.full_tried = None;
+            }
+            eprintln!(
+                "visibility of {} {}: its periodic full build ran in the background in {} ms, served to no reader ({}; steps: {})",
+                key.0,
+                key.1,
+                took.as_millis(),
+                landed.1,
+                steps
+                    .iter()
+                    .map(|(n, ms)| format!("{n} {ms}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        };
+        tokio::spawn(VIS_BACKGROUND.scope((), build));
+    }
+
+    /// Put `fresh`, a full build of `key`'s state from the tables `built_from` names, in place of the state held,
+    /// made from the last ones: as it is when the state held was made from the same tables, or made from it up to
+    /// those the state held was ([`Vis::extended`]) when they moved on meanwhile. Done on the key's build gate, as a
+    /// build is: a build under way, made from the state held, would otherwise put its state back over this one, and
+    /// the tables move on no further while it is made up to them (one incremental build's time). The two must be the
+    /// same ([`Vis::same_as`], compared once the gate is let go): a difference is counted as the oracle counts one,
+    /// and the full build's state is kept, a loss it found told as a build tells one. Not put in place when a full
+    /// build landed meanwhile, either is past its freshness, or the tables moved past what [`Vis::extended`]
+    /// follows (the build after it is due in full then). Whether it was put in place, and what happened.
+    async fn full_landed(
+        &self,
+        key: &(String, String),
+        built_from: &VisStamp,
+        fresh: Arc<Vis>,
+    ) -> (bool, String) {
+        let gate = GateHeld::take(&self.vis_builds, key);
+        let building = gate.gate.clone().lock_owned().await;
+        let Some((stamp, held)) = self.vis.lock().unwrap().get(key).cloned() else {
+            return (false, "not used: no state held any more".into());
+        };
+        if held.full_at >= fresh.full_at {
+            return (false, "not used: a full build landed meanwhile".into());
+        }
+        // An episode aged out since either was made: they would differ by it, and the next read builds in full.
+        let now_us = now_micros();
+        if [&held, &fresh]
+            .iter()
+            .any(|v| v.fresh_until.is_some_and(|t| now_us >= t))
+        {
+            return (false, "not used: past its freshness".into());
+        }
+        let moved = !stamp.iter().zip(built_from).all(|(a, b)| Arc::ptr_eq(a, b));
+        let next = match moved {
+            false => fresh,
+            true => {
+                let (f, ns, from, to, print, at) = (
+                    fresh,
+                    key.0.clone(),
+                    built_from.clone(),
+                    stamp.clone(),
+                    held.ledger_print,
+                    held.built_at,
+                );
+                match tokio::task::spawn_blocking(move || f.extended(&ns, &from, &to, print, at))
+                    .await
+                {
+                    Ok(Ok((next, _))) => Arc::new(next),
+                    Ok(Err(why)) => {
+                        return (false, format!("not used: the tables moved past it ({why})"));
+                    }
+                    Err(e) => return (false, format!("not used: {e}")),
+                }
+            }
+        };
+        // It found a loss the state held missed: what was kept past it goes, as after any build that finds one,
+        // before the state is served.
+        if key.1 == MAIN && next.removals != held.removals {
+            query::drop_lasting(&key.0, next.removals);
+            count_loss(&key.0, false, true);
+        }
+        self.vis
+            .lock()
+            .unwrap()
+            .insert(key.clone(), (stamp, next.clone()));
+        drop((building, gate));
+        let differs = tokio::task::spawn_blocking(move || held.same_as(&next))
+            .await
+            .ok()
+            .flatten();
+        let tables = match moved {
+            true => ", made up to the tables read since",
+            false => "",
+        };
+        match differs {
+            None => (
+                true,
+                format!("the same as the state made from the last one{tables}"),
+            ),
+            Some(what) => {
+                metrics::VIS_ORACLE_DIVERGENCE.inc();
+                eprintln!(
+                    "visibility oracle: the state of {} made from the last one differs from its periodic full build in {what}",
+                    key.0
+                );
+                (
+                    true,
+                    format!(
+                        "differed from the state made from the last one in {what}{tables}; replaced it"
+                    ),
+                )
+            }
+        }
+    }
+
     /// [`vis_oracle`]: a fresh build of the tables `stamp` names holds all that a lagged read of them was served
     /// (`last` and what was `added` since), or the read fails. Called holding no build gate: it builds.
     async fn lag_checked(
@@ -9404,12 +9609,18 @@ impl Store {
         // what was appended is read, not every table again. Another branch's last state is served as it is when a
         // build of these tables gives the same one ([`Vis::branch_unchanged`]): an open proposal's branch is read
         // for every listing of proposals, and main moves under it all the time. Only main's made state is built in
-        // full every [`VIS_FULL_EVERY`]: a branch's kept state is the one a build gives, however long ago that was.
+        // full every [`vis_full_every`], in the background: a branch's kept state is the one a build gives, however
+        // long ago that was.
+        let full_due = branch == MAIN
+            && pinned.is_none()
+            && kept
+                .as_ref()
+                .is_some_and(|(_, p)| p.full_at.elapsed() >= vis_full_every());
         let extended = match kept {
             Some((built_from, p))
                 if pinned.is_none()
                     && p.fresh_until.is_none_or(|t| now_micros() < t)
-                    && (branch != MAIN || p.full_at.elapsed() < VIS_FULL_EVERY) =>
+                    && (branch != MAIN || !vis_full_overdue(&p)) =>
             {
                 let (ns, stamp, on) = (ns.clone(), stamp.clone(), branch.clone());
                 tokio::task::spawn_blocking(move || match on == MAIN {
@@ -9422,7 +9633,7 @@ impl Store {
                 })
                 .await?
             }
-            Some(_) => Err("pinned, past its freshness, or ten minutes since a full build"),
+            Some(_) => Err("pinned, past its freshness, or its periodic full build overdue"),
             None => Err("none cached"),
         };
         let since = self.ledger_since(&ns);
@@ -9727,6 +9938,8 @@ impl Store {
                             "visibility oracle: the state of {scope_ns} made from the last one differs from a build in {what}"
                         );
                     }
+                } else if full_due && made == "incremental" {
+                    self.full_build_later(key.clone(), stamp.clone(), full);
                 }
                 metrics::VIS_BUILDS.with_label_values(&[made]).inc();
                 let took = build_started.elapsed().as_millis();
