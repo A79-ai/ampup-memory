@@ -9837,9 +9837,14 @@ async fn skill_review_op(
                 "skill names one: its key (repo-skills/... or skills/...) or its name",
             ));
         }
-        rs::find(session, store, who, wanted)
-            .await?
-            .ok_or_else(|| bad(&format!("no skill {wanted:?} you can read here")))
+        match rs::find(session, store, who, wanted).await {
+            Ok(Some(s)) => Ok(s),
+            Ok(None) => Err(bad(&format!("no skill {wanted:?} you can read here"))),
+            Err(e) => match e.downcast_ref::<rs::Ambiguous>() {
+                Some(a) => Err(bad(&a.to_string())),
+                None => Err(e),
+            },
+        }
     };
     let summary = |s: &rs::Skill, g: &rs::Graded, p: &Option<Value>| {
         let mut v = json!(s);

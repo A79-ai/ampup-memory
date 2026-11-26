@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { call } from "./api";
 import { Markdown } from "./markdown";
 import type { Focus, Selection } from "./types";
+import { transport } from "../transport";
 import { Icon } from "./ui";
 
 // Repo skills: a connected repository's own SKILL.md files (memstore's `/skills/review`), how the sessions that loaded
@@ -463,17 +464,7 @@ export function RepoSkills({
           </span>
         </div>
       )}
-      {!proposed && list && list.length === 0 && (
-        <div className="card rs-empty">
-          <Icon name="code" size={18} />
-          <strong>No repository skills yet</strong>
-          <span className="muted">
-            Connect a repository that holds SKILL.md files (locally:{" "}
-            <code>ampup-memory sources add skills OWNER/REPO</code>
-            ).
-          </span>
-        </div>
-      )}
+      {!proposed && list && list.length === 0 && <NoRepos sel={sel} />}
       {!list && !error && <p className="muted">Reading…</p>}
       {[...repos].map(([repo, skills]) => (
         <section key={repo} className="rs-repo">
@@ -593,4 +584,34 @@ export function useProposedCount(sel: Selection, on: boolean): number {
     );
   }, [sel.org, sel.team, sel.branch, on]);
   return n;
+}
+
+/**
+ * From repos with nothing in it: connect GitHub where the host has a connector for it (a console), else how a
+ * local server reads a repository's skills.
+ */
+function NoRepos({ sel }: { sel: Selection }) {
+  const href = transport().connectRepos?.(sel);
+  return (
+    <div className="card rs-empty">
+      <Icon name="code" size={18} />
+      <strong>No repository skills yet</strong>
+      {href ? (
+        <>
+          <span className="muted">
+            Connect GitHub and the SKILL.md files in your repos show here,
+            graded by how the sessions that loaded them went.
+          </span>
+          <a className="btn btn-primary" href={href}>
+            <Icon name="code" size={13} /> Connect GitHub
+          </a>
+        </>
+      ) : (
+        <span className="muted">
+          Read a repository's SKILL.md files with{" "}
+          <code>ampup-memory sources add skills OWNER/REPO</code>.
+        </span>
+      )}
+    </div>
+  );
 }

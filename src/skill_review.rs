@@ -106,10 +106,21 @@ fn skill_called(line: &str) -> Option<String> {
     (!name.is_empty() && name.len() <= 200).then(|| name.to_string())
 }
 
-/// Whether a loaded skill's name (`name`, or a plugin's `plugin:name`) is the skill named `name`.
+/// Whether a loaded skill's name (`name`, or a plugin's `plugin:name`, either with the session's repository after
+/// an `@`, [`use_in_repo`]) is the skill named `name`.
 pub fn same_skill(loaded: &str, name: &str) -> bool {
+    let loaded = loaded.split_once('@').map_or(loaded, |(n, _)| n);
     let bare = loaded.rsplit(':').next().unwrap_or(loaded);
     bare.eq_ignore_ascii_case(name) || loaded.eq_ignore_ascii_case(name)
+}
+
+/// A use as a session's row keeps it: the skill's name, and the repository the session ran in when it names one
+/// (`name@owner/repo`), so two repositories' skills of the same name are each graded by their own sessions.
+pub fn use_in_repo(name: &str, repo: Option<&str>) -> String {
+    match repo {
+        Some(r) => format!("{name}@{r}"),
+        None => name.to_string(),
+    }
 }
 
 /// A skill's name and description from its frontmatter (`---` lines opening it), if it has them.
@@ -231,8 +242,16 @@ impl Skill {
             return false;
         };
         match self.origin {
-            Origin::Repo => s.skills.iter().any(|u| same_skill(u, &self.name)),
-            Origin::Compiled => s.served.contains(&target(&self.name)),
+            // A use naming its session's repository counts only for that repository's skill of the name.
+            Origin::Repo => s.skills.iter().any(|u| {
+                same_skill(u, &self.name)
+                    && u.split_once('@').is_none_or(|(_, r)| {
+                        self.repo
+                            .as_deref()
+                            .is_some_and(|mine| mine.eq_ignore_ascii_case(r))
+                    })
+            }),
+            Origin::Compiled => s.served.contains(&format!("skill:{}", self.name)),
         }
     }
 }
@@ -259,7 +278,8 @@ pub async fn skills(session: &Session, store: &Store, who: &Principal) -> Result
     Ok(out)
 }
 
-/// The skill `who` may read under `key`, or named `name` (a repository's first, where a compiled one has the same).
+/// The skill `who` may read under `key`, or the one named `name`: an [`Ambiguous`] error where several they read go by
+/// that name (two repositories', or a repository's and a compiled one's).
 pub async fn find(
     session: &Session,
     store: &Store,
@@ -273,10 +293,21 @@ pub async fn find(
             None => None,
         });
     }
-    Ok(skills(session, store, who)
+    let mut named: Vec<Skill> = skills(session, store, who)
         .await?
         .into_iter()
-        .find(|s| s.name.eq_ignore_ascii_case(wanted)))
+        .filter(|s| s.name.eq_ignore_ascii_case(wanted))
+        .collect();
+    if named.len() > 1 {
+        let keys: Vec<&str> = named.iter().map(|s| s.key.as_str()).collect();
+        return Err(Ambiguous(format!(
+            "{} skills go by the name {wanted:?}: name one by its key ({})",
+            named.len(),
+            keys.join(", ")
+        ))
+        .into());
+    }
+    Ok(named.pop())
 }
 
 /// What came of the sessions that used a skill.
@@ -294,10 +325,23 @@ pub struct Graded {
     pub feedback: crate::feedback::Tally,
 }
 
-/// The feedback target a skill is voted on by.
-pub fn target(name: &str) -> String {
-    format!("skill:{name}")
+/// The feedback target a skill is voted on by: its document's key, never its name alone (two repositories may each
+/// hold a skill of the same name, and one's votes are not the other's).
+pub fn target(skill: &Skill) -> String {
+    format!("skill:{}", skill.key)
 }
+
+/// More than one skill the caller reads goes by the name they gave: they name one by its key.
+#[derive(Debug)]
+pub struct Ambiguous(pub String);
+
+impl std::fmt::Display for Ambiguous {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Ambiguous {}
 
 /// The scope's sessions as they stand, read once for every skill graded from them.
 pub async fn sessions(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
@@ -327,7 +371,7 @@ pub async fn grade(
             None => g.unknown += 1,
         }
     }
-    let id = target(&skill.name);
+    let id = target(skill);
     g.feedback = crate::feedback::tallies(
         store,
         scope,

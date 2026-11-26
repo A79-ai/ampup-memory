@@ -2527,6 +2527,90 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    // Another repository holds a skill of the same name, Alice's alone. Its votes and its uses are its own: none of
+    // them reaches the shared one's readers, by name or by count.
+    let other = "repo-skills/acme/other/.claude/skills/ship-release/SKILL.md";
+    let (status, body) = post(
+        &s,
+        "/ingest?org=acme",
+        ADMIN_KEY,
+        &json!({"episodes": [{
+            "source": "github:acme/other#skill/.claude/skills/ship-release/SKILL.md",
+            "occurred_at": now, "acl": ["user:alice@acme.com"], "document": other,
+            "body": "---\nname: ship-release\ndescription: The other one.\n---\n\n# Other\n",
+        }]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // Two she reads go by the name: she names one by its key.
+    let (status, body) = post(
+        &s,
+        "/feedback?org=acme",
+        &alice,
+        &json!({"fact_id": "skill:ship-release", "signal": "negative"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains(other), "{body}");
+    let (status, body) = post(
+        &s,
+        "/feedback?org=acme",
+        &alice,
+        &json!({"fact_id": format!("skill:{other}"), "signal": "very_negative", "reason": "zzotherreason"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // A session in the other repository that loads it.
+    let (status, started) = post(
+        &s,
+        "/sessions?org=acme",
+        &alice,
+        &json!({"harness": "claude-code"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{started}");
+    let (status, body) = post(
+        &s,
+        "/sessions/end?org=acme",
+        &alice,
+        &json!({"session_id": started["session_id"], "repo": "acme/other", "task": "Ship it",
+                "transcript": "User: Ship it\n  tool Skill {\"skill\":\"ship-release\"}\n    -> ok\nClaude: Shipped."}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let get = |who: String, skill: &str| {
+        let (s, skill) = (s.clone(), skill.to_string());
+        async move {
+            post(
+                &s,
+                "/skills/review?org=acme",
+                &who,
+                &json!({"op": "get", "skill": skill}),
+            )
+            .await
+        }
+    };
+    let shared = "repo-skills/acme/app/.claude/skills/ship-release/SKILL.md";
+    // The shared one: Bob's vote alone, and no use; the other: Alice's vote and the session's use.
+    let t = std::time::Instant::now();
+    loop {
+        let (status, mine) = get(alice.clone(), other).await;
+        assert_eq!(status, 200, "{mine}");
+        if mine["graded"]["uses"] == 1 || t.elapsed() > Duration::from_secs(15) {
+            assert_eq!(mine["graded"]["uses"], 1, "{mine}");
+            assert_eq!(mine["feedback"]["very_negative"], 1, "{mine}");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    for who in [&alice, &bob] {
+        let (status, theirs) = get(who.clone(), shared).await;
+        assert_eq!(status, 200, "{theirs}");
+        assert_eq!(theirs["graded"]["uses"], 0, "{theirs}");
+        assert_eq!(theirs["feedback"]["very_negative"], 0, "{theirs}");
+        assert_eq!(theirs["feedback"]["positive"], 1, "{theirs}");
+        assert!(!theirs.to_string().contains("zzotherreason"), "{theirs}");
+    }
     // He reads the shared one, but a review is the admins'.
     let (status, body) = post(
         &s,

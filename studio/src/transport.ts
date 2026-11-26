@@ -172,6 +172,11 @@ export interface Transport {
   owners?: AreaOwnerStore;
   /** The org's members, for the admin's "by person" facet beside who was active. */
   members?(sel: Selection): Promise<string[]>;
+  /**
+   * Where the host connects a repository whose skills Repo skills reads (a console's GitHub connector), for its
+   * empty state. Without one, the page says how a local server reads one (`sources add skills`).
+   */
+  connectRepos?(sel: Selection): string | undefined;
   /** An error as the pages say it. A host may act on one first (sign in again on a 401). */
   errorText?(e: unknown): string;
 }

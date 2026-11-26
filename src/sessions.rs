@@ -4131,7 +4131,11 @@ pub async fn end(
     if let Some(t) = &transcript {
         crate::session_prs::merge(&mut s.prs, crate::session_prs::links_in(t));
         // The skills its agent loaded, which a repository's skills are graded by (`crate::skill_review`).
-        s.skills = crate::skill_review::uses_in(t);
+        let repo = repo_arg(args);
+        s.skills = crate::skill_review::uses_in(t)
+            .iter()
+            .map(|n| crate::skill_review::use_in_repo(n, repo.as_deref()))
+            .collect();
     }
     // A session opened before anything was asked (a harness's start hook) takes the task its end names (the
     // first prompt), so its transcript says what it was for.
