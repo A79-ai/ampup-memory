@@ -12395,16 +12395,31 @@ async fn activity_kept(
     audit_window(&json!({"since_secs": since_secs}))?;
     let limit = req["limit"].as_u64().unwrap_or(100).clamp(1, 500) as usize;
     let user = req["user"].as_str().map(String::from);
+    let after = match &req["after"] {
+        Value::Null => None,
+        Value::String(a) => {
+            Some(crate::activity::cursor_of(a).ok_or_else(|| {
+                crate::people::directory::Invalid("after is a page's next".into())
+            })?)
+        }
+        _ => return Err(crate::people::directory::Invalid("after is a page's next".into()).into()),
+    };
+    let how = crate::activity::Listing {
+        light: req["light"] == true,
+        gaps_only: req["gaps_only"] == true,
+        after,
+    };
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let now = store.lagging_visibility(scope, crate::MAIN).await?;
     let log = crate::kept_answers::Log::read(store, scope).await?;
     let at = crate::kept_answers::At::with_log(mark, &now, log).windowed();
     crate::phases::mark("activity pinned");
     let key = format!(
-        "{}\n{}\n{since_secs}\n{limit}",
+        "{}\n{}\n{since_secs}\n{limit}\n{}",
         crate::kept_answers::reader_key(who),
         user.as_deref()
             .map_or_else(String::new, |u| format!("user {u}")),
+        how.key(),
     );
     let (store2, scope2) = (store.clone(), scope.clone());
     let v = ACTIVITY
@@ -12417,7 +12432,13 @@ async fn activity_kept(
                 l.updated_at.max(l.asked_at) >= from
             })
             .await?;
-            Ok(crate::activity::view(&log, user.as_deref(), since, limit))
+            Ok(crate::activity::view(
+                &log,
+                user.as_deref(),
+                since,
+                limit,
+                &how,
+            ))
         })
         .await?;
     crate::phases::mark("activity read");

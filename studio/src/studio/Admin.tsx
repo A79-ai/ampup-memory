@@ -448,11 +448,27 @@ interface Entry {
     /** What each advice lookup in it came to (absent from sessions kept before lookups were). */
     lookups?: Lookup[];
   };
+  /** Why it wasn't answered well (a `gaps_only` read's). */
+  why?: "unhelpful" | "went_wrong" | "no_facts";
+  /** Its place in its conversation, one of several parts, over the whole window (a light read's, `parts`). */
+  part?: Part;
+}
+/** An entry's place in its conversation: its part, how many, and (for a later part) the conversation's start. */
+interface Part {
+  k: number;
+  n: number;
+  task?: string;
 }
 interface Activity {
   people: Person[];
   entries: Entry[];
   more: boolean;
+  /** Where the next page starts (`after`); null on the last (an engine that pages the activity says it). */
+  next?: string | null;
+  /** The entries carry their `part`, worked out over the window (an engine that does says it). */
+  parts?: boolean;
+  /** Only the entries not answered well were listed (an engine that can echoes it). */
+  gaps_only?: boolean;
   /** When advice was served and when it wasn't, over the window (absent from older engines). */
   serving?: Serving;
   /** The entries in the window not answered well, all of them, by why (absent from older engines). */
@@ -460,8 +476,11 @@ interface Activity {
 }
 
 const WINDOWS = [7, 30, 90] as const;
-/** Most entries one activity read lists (the server's cap). */
+/** Most entries one activity read lists (the server's cap): Not answered's read where the engine can't list only
+ * the gaps. */
 const READ_AT_MOST = 500;
+/** Entries a page of Traces or Not answered lists at a time; "Show more" reads the next. */
+const PAGE = 40;
 
 /** A session a harness opened before anything was asked, with nothing kept yet: the start hook opens one as the
  * harness starts, and its first prompt names it. Most end empty, out of the activity; until then they'd show as rows
@@ -486,13 +505,13 @@ const asked = (entries: Entry[]) => entries.filter((e) => !unasked(e));
 /** Where each entry stands in its conversation, among the entries read: its part and the conversation's first
  * question, for a session that is one of several (a harness ends one at a compaction or when idle, and opens the
  * next for the same conversation). */
-function threads(entries: Entry[]): Map<string, { k: number; n: number; task: string }> {
+function threads(entries: Entry[]): Map<string, Part> {
   const by = new Map<string, Entry[]>();
   for (const e of entries) {
     const t = e.session?.thread;
     if (t) by.set(t, [...(by.get(t) ?? []), e]);
   }
-  const out = new Map<string, { k: number; n: number; task: string }>();
+  const out = new Map<string, Part>();
   for (const parts of by.values()) {
     if (parts.length < 2) continue;
     parts.sort((a, b) => a.asked_at - b.asked_at);
@@ -504,10 +523,113 @@ function threads(entries: Entry[]): Map<string, { k: number; n: number; task: st
   return out;
 }
 
+/** Where each entry stands in its conversation: as the engine worked it out over the window where it says so
+ * (`parts`), else among the entries read. */
+function partsOf(data: Activity | undefined, entries: Entry[]): Map<string, Part> {
+  if (!data?.parts) return threads(entries);
+  return new Map(entries.flatMap((e) => (e.part ? [[e.id, e.part] as [string, Part]] : [])));
+}
+
+/**
+ * An activity list read a page at a time: the first page as `body` asks, then each next one on demand (`after` the
+ * last page's `next`), appended. An entry already listed (a live session that moved up while paging) is kept once.
+ */
+function usePages(sel: Selection, body: Record<string, unknown> | null) {
+  const first = useAdmin<Activity>(sel, body);
+  const [more, setMore] = useState<{
+    base: Activity;
+    entries: Entry[];
+    next: string | null;
+    busy: boolean;
+    error?: unknown;
+  } | null>(null);
+  const base = first.data;
+  const cur = base && more?.base === base ? more : null;
+  const next = cur ? cur.next : (base?.next ?? null);
+  const entries = (() => {
+    const all = [...(base?.entries ?? []), ...(cur?.entries ?? [])];
+    const seen = new Set<string>();
+    return all.filter((e) => !seen.has(e.id) && (seen.add(e.id), true));
+  })();
+  const loadMore = () => {
+    if (!base || !body || !next || cur?.busy) return;
+    setMore({ base, entries: cur?.entries ?? [], next, busy: true });
+    admin<Activity>(sel, { ...body, after: next }).then(
+      (page) =>
+        setMore((m) =>
+          m?.base === base
+            ? { base, entries: [...m.entries, ...page.entries], next: page.next ?? null, busy: false }
+            : m,
+        ),
+      (error: unknown) =>
+        setMore((m) => (m?.base === base ? { ...m, busy: false, error } : m)),
+    );
+  };
+  return { ...first, entries, next, loadMore, busy: !!cur?.busy, moreError: cur?.error };
+}
+
+/** "Show more", under a paged list: how many are left where that is known. */
+function ShowMore({
+  pages,
+  left,
+}: {
+  pages: { next: string | null; loadMore: () => void; busy: boolean; moreError?: unknown };
+  left?: number;
+}) {
+  if (!pages.next) return null;
+  return (
+    <p className="st-pad">
+      {!!pages.moreError && (
+        <span className="st-out" role="alert">
+          {errorText(pages.moreError)}{" "}
+        </span>
+      )}
+      <button className="st-btn" disabled={pages.busy} onClick={pages.loadMore}>
+        {pages.busy ? "Reading more…" : left ? `Show more (${fig(left)} left)` : "Show more"}
+      </button>
+    </p>
+  );
+}
+
+/** The entry a link opens (`open`) that isn't among the rows read yet: read whole, above the list. */
+function Linked({
+  sel,
+  id,
+  children,
+}: {
+  sel: Selection;
+  id: string;
+  children: (e: Entry) => React.ReactNode;
+}) {
+  const got = useAdmin<{ entries: Entry[] }>(sel, { op: "activity", id });
+  const e = got.data?.entries.find((x) => x.id === id);
+  return (
+    <div className="st-detail st-pad-x">
+      {got.error ? (
+        <Failed error={got.error} onRetry={got.reload} />
+      ) : !e ? (
+        <p className="st-quiet">{got.loading ? "Reading it…" : "This link's entry isn't in the answer log."}</p>
+      ) : (
+        <>
+          <p>
+            <b>
+              <QuestionText e={e} />
+            </b>{" "}
+            <span className="st-quiet">
+              {e.user} · {ago(e.updated_at || e.asked_at)}
+            </span>
+          </p>
+          {children(e)}
+        </>
+      )}
+    </div>
+  );
+}
+
 /** An entry's place in its conversation, under its question. */
-function PartOf({ part }: { part?: { k: number; n: number; task: string } }) {
+function PartOf({ part }: { part?: Part }) {
   if (!part) return null;
-  const task = plainQuestion(part.task);
+  const task = plainQuestion(part.task ?? "");
   return (
     <div className="st-small st-quiet">
       Part {part.k} of {part.n} of one conversation
@@ -533,14 +655,15 @@ export function People({
   onTrace: (id: string) => void;
 }) {
   const [days, setDays] = useChoice("days", WINDOWS, 30);
-  const { data, error, loading, reload } = useAdmin<Activity>(sel, {
+  // A page at a time, each entry as its row shows it: an opened row reads the rest.
+  const pages = usePages(sel, {
     op: "activity",
     sinceDays: days,
     ...(user ? { user } : {}),
-    limit: 100,
-    // Each entry as its row shows it: an opened row reads the rest.
+    limit: PAGE,
     light: true,
   });
+  const { data, error, loading, reload } = pages;
   const [busy, setBusy] = useState(false);
   const off = error instanceof ApiError && error.status === 403 && /activity/i.test(error.message);
 
@@ -748,8 +871,9 @@ export function People({
       ) : (
         <Entries
           sel={sel}
-          entries={asked(data?.entries ?? [])}
-          more={Boolean(data?.more)}
+          data={data}
+          entries={asked(pages.entries)}
+          pages={pages}
           onEpisode={onEpisode}
           onTrace={onTrace}
         />
@@ -788,22 +912,37 @@ function AdviceCell({ e }: { e: Entry }) {
 
 function Entries({
   sel,
+  data,
   entries,
-  more,
+  pages,
   onEpisode,
   onTrace,
 }: {
   sel: Selection;
+  data?: Activity;
   entries: Entry[];
-  more: boolean;
+  pages: { next: string | null; loadMore: () => void; busy: boolean; moreError?: unknown };
   onEpisode: (id: string) => void;
   onTrace: (id: string) => void;
 }) {
   const [open, setOpen] = useOption("open");
-  const parts = threads(entries);
-  if (!entries.length) return <p className="st-quiet st-pad">Nothing in this window.</p>;
+  const parts = partsOf(data, entries);
+  const linked = open && !entries.some((e) => e.id === open) ? open : null;
+  const opened = linked && (
+    <Linked key={linked} sel={sel} id={linked}>
+      {(e) => <EntryOpened sel={sel} entry={e} onEpisode={onEpisode} />}
+    </Linked>
+  );
+  if (!entries.length)
+    return (
+      <>
+        {opened}
+        <p className="st-quiet st-pad">Nothing in this window.</p>
+      </>
+    );
   return (
     <div className="st-table-wrap st-pad-x">
+      {opened}
       <table className="st-table">
         <thead>
           <tr>
@@ -890,7 +1029,12 @@ function Entries({
           })}
         </tbody>
       </table>
-      {more && <p className="st-quiet st-pad">Showing the newest 100.</p>}
+      {pages.next ? (
+        <ShowMore pages={pages} />
+      ) : (
+        data?.more &&
+        !data.next && <p className="st-quiet st-pad">Showing the newest {fig(entries.length)}.</p>
+      )}
     </div>
   );
 }
@@ -1345,22 +1489,35 @@ export function NotAnswered({
   onTrace: (id: string) => void;
 }) {
   const [days, setDays] = useChoice("days", WINDOWS, 30);
-  const { data, error, loading, reload } = useAdmin<Activity>(sel, {
+  // Only the gaps, a page at a time, each entry as its row shows it: an opened row reads the rest.
+  const pages = usePages(sel, {
     op: "activity",
     sinceDays: days,
-    limit: READ_AT_MOST,
-    // Each entry as its row shows it: an opened row reads the rest.
+    limit: PAGE,
     light: true,
+    gaps_only: true,
   });
+  // An engine that can't list only the gaps (it doesn't echo `gaps_only`): its newest entries, the gaps among them.
+  const fallback = useAdmin<Activity>(
+    sel,
+    pages.data && !pages.data.gaps_only
+      ? { op: "activity", sinceDays: days, limit: READ_AT_MOST, light: true }
+      : null,
+  );
+  const onlyGaps = !!pages.data?.gaps_only;
+  const { data, error, loading, reload } = onlyGaps || !pages.data ? pages : fallback;
   const [open, setOpen] = useOption("open");
   // The window's totals: `people` counts every entry in it, however few the read lists.
   const people = data?.people ?? [];
   const sessions = people.reduce((n, p) => n + p.sessions + p.runs, 0);
   const answers = people.reduce((n, p) => n + p.answers, 0);
   const read = data?.entries.length ?? 0;
-  const all = asked(data?.entries ?? []);
-  const gaps = all.map((e) => ({ e, why: gapOf(e) })).filter((g) => g.why);
-  const parts = threads(all);
+  const all = asked(onlyGaps ? pages.entries : (data?.entries ?? []));
+  const gaps = all
+    .map((e) => ({ e, why: onlyGaps && e.why ? WHY[e.why] : gapOf(e) }))
+    .filter((g) => g.why);
+  const parts = partsOf(data, all);
+  const linked = open && !gaps.some((g) => g.e.id === open) ? open : null;
   // What wasn't answered well in all, where the engine counts it over the window; else among the entries read,
   // which are all of the window's unless `more`.
   const counted = data?.gaps;
@@ -1423,7 +1580,7 @@ export function NotAnswered({
         <Failed error={error} onRetry={reload} />
       ) : loading ? (
         <p className="st-quiet st-pad">Reading the answer log…</p>
-      ) : inAll === 0 ? (
+      ) : inAll === 0 && !linked ? (
         <p className="st-quiet st-pad">
           {sampled
             ? `None of the newest ${fig(read)} of the ${fig(entriesInWindow)} sessions, runs and answers in the last ${days} days went wrong, was rated unhelpful or was answered without facts. The older ones weren't checked.`
@@ -1444,6 +1601,11 @@ export function NotAnswered({
         </p>
       ) : (
         <div className="st-table-wrap st-pad-x">
+          {linked && (
+            <Linked key={linked} sel={sel} id={linked}>
+              {(e) => <GapOpened sel={sel} entry={e} onEpisode={onEpisode} onTrace={onTrace} />}
+            </Linked>
+          )}
           {gaps.length > 0 && (
             <table className="st-table">
               <thead>
@@ -1511,11 +1673,19 @@ export function NotAnswered({
               </tbody>
             </table>
           )}
+          {onlyGaps && <ShowMore pages={pages} left={inAll - gaps.length} />}
         </div>
       )}
     </Sheet>
   );
 }
+
+/** A `gaps_only` read's `why`, as the page names it. */
+const WHY = {
+  unhelpful: "unhelpful",
+  went_wrong: "went wrong",
+  no_facts: "no facts",
+} as const;
 
 /** An opened row of Not answered: the entry's answer, why it went wrong, its trace and episodes. */
 function GapOpened({
