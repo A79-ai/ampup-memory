@@ -763,6 +763,9 @@ impl Store {
     async fn governance_held(&self, scope: &Scope) -> Result<(Arc<Ledger>, State, MainNow)> {
         let ledger = self.governance_ledger(scope).await?;
         crate::phases::mark("governance ledger");
+        // Numbered once per ledger: what main moved past, the proposals' standing and their readability walk it.
+        ledger.graph();
+        crate::phases::mark("governance graph");
         let visible = self.main_visible_held(&scope.namespace(), &ledger).await;
         crate::phases::mark("governance main reach");
         let state = self.governance_state_seen(scope, &ledger, &visible).await?;
@@ -851,32 +854,56 @@ impl Store {
             evidence: HashSet<&'a str>,
             touched: bool,
         }
-        let mut opens: Vec<Open> = open
-            .iter()
-            .map(|p| {
-                let before = ledger.reachable(&p.base);
-                Open {
-                    since: main
+        // A read that only shows governance walks the commit graph by number ([`Ledger::reach`]): main's commits
+        // numbered once, not each looked up for every proposal. A publication check keeps the walk of the ledger.
+        let held = HELD.try_with(|_| ()).is_ok();
+        let numbered: Vec<(Option<u32>, &String)> = match held {
+            true => {
+                let graph = ledger.graph();
+                main.iter().map(|c| (graph.number(c), c)).collect()
+            }
+            false => vec![],
+        };
+        let mut opens = Vec::with_capacity(open.len());
+        for p in &open {
+            let since: HashSet<&str> = match held {
+                true => {
+                    let before = reach_of(ledger, &p.base)?;
+                    numbered
                         .iter()
+                        .filter(|(n, c)| match n {
+                            Some(n) => !before.has(*n),
+                            None => !before.contains(ledger.graph(), c),
+                        })
+                        .filter(|(_, c)| !state.metadata.contains(*c))
+                        .map(|(_, c)| c.as_str())
+                        .collect()
+                }
+                false => {
+                    let before = ledger.reachable(&p.base);
+                    main.iter()
                         .filter(|c| !before.contains(*c) && !state.metadata.contains(*c))
                         .map(String::as_str)
-                        .collect(),
-                    keys: p
-                        .changes
-                        .iter()
-                        .filter(|c| c["kind"] == "fact")
-                        .filter_map(|c| Some((c["entity"].as_str()?, c["predicate"].as_str()?)))
-                        .collect(),
-                    ids: p
-                        .changes
-                        .iter()
-                        .filter_map(|c| c["id"].as_str().or(c["fact_id"].as_str()))
-                        .collect(),
-                    evidence: p.evidence.iter().map(String::as_str).collect(),
-                    touched: false,
+                        .collect()
                 }
-            })
-            .collect();
+            };
+            opens.push(Open {
+                since,
+                keys: p
+                    .changes
+                    .iter()
+                    .filter(|c| c["kind"] == "fact")
+                    .filter_map(|c| Some((c["entity"].as_str()?, c["predicate"].as_str()?)))
+                    .collect(),
+                ids: p
+                    .changes
+                    .iter()
+                    .filter_map(|c| c["id"].as_str().or(c["fact_id"].as_str()))
+                    .collect(),
+                evidence: p.evidence.iter().map(String::as_str).collect(),
+                touched: false,
+            });
+        }
         // One pass over the facts for every proposal at once (not a pass each): which proposals each key is one of,
         // and which proposals each commit is since the base of. A row is looked at again only when its key is one
         // a proposal changes, or its commit one main made since a proposal's base.
@@ -1967,15 +1994,22 @@ impl Store {
         crate::phases::mark("proposals main ledger");
         // Kept with the held ledger ([`Store::main_visible_held`]): not a walk of main's whole graph.
         let main = self.main_visible_held(&ns, ledger).await;
+        // Walked by number ([`Ledger::reach`]), main's commits numbered once: what a branch reaches that main doesn't
+        // is then the bits one has and the other hasn't, not a lookup of each of the branch's commits.
+        let graph = ledger.graph();
+        let main_reach = graph.of_ids(main.iter());
         // Each branch: what it reaches, and of that what main doesn't (its own commits), unless those delete, retire,
         // withdraw or set the retention.
-        let mut branches: HashMap<&str, (HashSet<String>, HashSet<String>)> = HashMap::new();
+        let mut branches: HashMap<&str, (Reach, HashSet<String>)> = HashMap::new();
         for p in proposals {
             if branches.contains_key(p.branch.as_str()) || ledger.base(&p.branch).is_none() {
                 continue;
             }
-            let reach = ledger.visible(&p.branch);
-            let own: HashSet<String> = reach.difference(&*main).cloned().collect();
+            let reach = reach_of(ledger, &ledger.heads(&p.branch))?;
+            let own: HashSet<String> = reach
+                .without(graph, &main_reach)
+                .map(str::to_string)
+                .collect();
             let writes = |rows: &[RecordBatch]| {
                 rows.iter().any(|b| {
                     let c = b
@@ -2038,7 +2072,7 @@ impl Store {
                 {
                     continue 'proposals;
                 }
-                if !of.iter().any(|(c, _, _)| reach.contains(c)) {
+                if !of.iter().any(|(c, _, _)| reach.contains(graph, c)) {
                     evidence.push(None);
                 } else if !of.iter().any(|(c, _, _)| own.contains(c)) {
                     evidence.push(
@@ -2056,7 +2090,7 @@ impl Store {
                 } else {
                     let acl = latest_acls(
                         of.iter()
-                            .filter(|(c, _, _)| reach.contains(c) || main.contains(c))
+                            .filter(|(c, _, _)| reach.contains(graph, c) || main.contains(c))
                             .map(|(_, at, acl)| (e.clone(), *at, acl.clone()))
                             .collect(),
                     )
@@ -2279,14 +2313,15 @@ impl Store {
         // When it reached main: the earliest main row that brought a head in (the merge, or the head itself).
         let published_at = published
             .then(|| {
+                // The proposal's heads first: a few comparisons a row, where main's reach is a lookup a row.
                 ledger
                     .rows
                     .iter()
-                    .filter(|r| r.branch == MAIN && main.contains(&r.commit_id))
                     .filter(|r| {
                         p.heads.contains(&r.commit_id)
                             || r.parents.iter().any(|x| p.heads.contains(x))
                     })
+                    .filter(|r| r.branch == MAIN && main.contains(&r.commit_id))
                     .map(|r| r.recorded_at)
                     .min()
             })
@@ -4302,7 +4337,26 @@ fn proposals_shadow() -> bool {
 /// Whether a commit whose publication check found nothing owned (by [`Store::touches_nothing_owned`]) is checked
 /// again in full, and fails if the full check finds an owner (`AMPUP_MEMORY_GOVERNANCE_ORACLE`: `1` on, `0` off;
 /// on by default in debug builds, so every test that commits to a scope with owners checks it, and off in release).
-fn governance_oracle() -> bool {
+/// [`Ledger::reach`]: with [`governance_oracle`] on, checked against a walk of the ledger's rows
+/// ([`Ledger::reachable`]), and an error where they differ.
+fn reach_of(ledger: &Ledger, from: &[String]) -> Result<Reach> {
+    let reach = ledger.reach(from);
+    if governance_oracle() {
+        let walked: HashSet<&str> = reach.ids(ledger.graph()).collect();
+        let was = ledger.reachable(from);
+        if walked.len() != was.len() || !was.iter().all(|c| walked.contains(c.as_str())) {
+            eprintln!(
+                "governance oracle: the commit graph reaches {} commits from {from:?}, the ledger's rows {}",
+                walked.len(),
+                was.len()
+            );
+            anyhow::bail!("governance oracle: the commit graph's walk differs from the ledger's");
+        }
+    }
+    Ok(reach)
+}
+
+pub(crate) fn governance_oracle() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         match std::env::var("AMPUP_MEMORY_GOVERNANCE_ORACLE").as_deref() {
             Ok("1") => true,
