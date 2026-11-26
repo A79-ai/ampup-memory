@@ -159,7 +159,8 @@ fn oracle() -> bool {
 
 /// An episode the caller reads, as the tally counts it.
 struct EpRow<'a> {
-    id: &'a str,
+    /// Its place in the state's index ([`crate::Reading::sees`]).
+    place: u32,
     source: &'a str,
     occurred_at: i64,
     recorded_at: i64,
@@ -171,26 +172,21 @@ struct FactSeen<'a> {
     /// Not ended for the caller ([`crate::Vis::valid_to`]).
     current: bool,
     valid_from: i64,
-    cited: Cited<'a>,
+    /// The places of the episodes it cites, in [`Read::places`].
+    cited: std::ops::Range<usize>,
 }
 
-/// The episodes a fact cites: its row's comma-separated list, or a decoded fact's ids.
-enum Cited<'a> {
-    Listed(&'a str),
-    Ids(&'a [String]),
-}
-
-impl<'a> Cited<'a> {
-    fn each(&self, mut f: impl FnMut(&'a str)) {
-        match *self {
-            Cited::Listed(s) => s.split(',').filter(|e| !e.is_empty()).for_each(f),
-            Cited::Ids(ids) => ids.iter().for_each(|e| f(e)),
-        }
-    }
+/// The episodes and facts the caller reads.
+struct Read<'a> {
+    eps: Vec<EpRow<'a>>,
+    facts: Vec<FactSeen<'a>>,
+    /// Every fact's cited episodes' places, one after another.
+    places: Vec<u32>,
 }
 
 /// The answer to `ask`, worked out from every episode and fact `who` reads in `session`: read in place from the
-/// tables' rows as cached, each row checked as every read checks it ([`crate::Vis::allows_row`]) but never decoded.
+/// tables' rows as cached, each row checked as every read checks it ([`crate::Reading::allows_row`]) but never
+/// decoded.
 async fn tally(store: &Store, session: &Session, who: &Principal, ask: &Ask) -> Result<Value> {
     let started = std::time::Instant::now();
     let ns = session.scope().namespace();
@@ -198,28 +194,41 @@ async fn tally(store: &Store, session: &Session, who: &Principal, ask: &Ask) -> 
         store.episode_files(session.scope()),
         store.rows(&ns, crate::FACTS)
     )?;
-    let vis = session.vis();
-    let eps = episodes_in_place(&files, vis, who);
-    let seen = facts_in_place(&facts.rows, vis, who);
+    let reading = session.vis().reading(who);
+    let mut seen = Read {
+        eps: episodes_in_place(&files, &reading),
+        facts: vec![],
+        places: vec![],
+    };
+    facts_in_place(&facts.rows, &reading, &mut seen);
     let read = started.elapsed();
-    let answer = fold(&eps, &seen, ask);
+    let answer = fold(&seen, ask);
     let folded = started.elapsed();
-    let (n_eps, n_facts) = (eps.len(), seen.len());
-    drop((eps, seen));
+    let (n_eps, n_facts, n_cited) = (seen.eps.len(), seen.facts.len(), seen.places.len());
+    let (n_rows, n_batches) = (
+        facts.rows.iter().map(|b| b.num_rows()).sum::<usize>(),
+        facts.rows.len(),
+    );
+    drop(seen);
     let answer = match oracle() {
-        true => checked(answer, &files, &facts.rows, session, who, ask)?,
+        true => checked(answer, &files, &facts.rows, session, who, &reading, ask)?,
         false => answer,
     };
     // Worked out away from the request that asked (a kept answer's work), so its steps are said here when slow.
     if folded > std::time::Duration::from_millis(100) {
         eprintln!(
-            "slow sources tally: {} in {} ms ({} episodes and {} facts read in {} ms, counted in {} ms)",
+            "slow sources tally: {} in {} ms ({} episodes and {} facts read in {} ms, counted in {} ms; {} fact rows \
+             in {} batches, {} citations, {} rows citing what the row before did)",
             session.scope(),
             folded.as_millis(),
             n_eps,
             n_facts,
             read.as_millis(),
-            (folded - read).as_millis()
+            (folded - read).as_millis(),
+            n_rows,
+            n_batches,
+            n_cited,
+            reading.reused()
         );
     }
     Ok(answer)
@@ -233,31 +242,47 @@ fn checked(
     rows: &[RecordBatch],
     session: &Session,
     who: &Principal,
+    reading: &crate::Reading,
     ask: &Ask,
 ) -> Result<Value> {
     let eps = crate::browse::episodes_in(files, session, who);
     let mut facts = crate::browse::once_each(session.read_rows(rows, who, None));
     facts.retain(|f| !crate::is_note_fact(f));
-    let eps: Vec<EpRow> = eps
-        .iter()
-        .map(|e| EpRow {
-            id: &e.id,
-            source: &e.source,
-            occurred_at: e.occurred_at,
-            recorded_at: e.recorded_at,
+    // Each episode told by its place, as the tally tells it: every one the decoded reads let through has one, and
+    // one that hasn't is a difference too.
+    let unplaced = std::cell::Cell::new(0usize);
+    let place = |e: &str| {
+        reading.sees(e).unwrap_or_else(|| {
+            unplaced.set(unplaced.get() + 1);
+            u32::MAX
         })
-        .collect();
-    let facts: Vec<FactSeen> = facts
-        .iter()
-        .map(|f| FactSeen {
+    };
+    let mut seen = Read {
+        eps: eps
+            .iter()
+            .map(|e| EpRow {
+                place: place(&e.id),
+                source: &e.source,
+                occurred_at: e.occurred_at,
+                recorded_at: e.recorded_at,
+            })
+            .collect(),
+        facts: vec![],
+        places: vec![],
+    };
+    for f in &facts {
+        let start = seen.places.len();
+        seen.places
+            .extend(f.source_episodes.iter().map(|e| place(e)));
+        seen.facts.push(FactSeen {
             entity: &f.entity,
             current: f.valid_to.is_none(),
             valid_from: f.valid_from,
-            cited: Cited::Ids(&f.source_episodes),
-        })
-        .collect();
-    let decoded = fold(&eps, &facts, ask);
-    if decoded == answer {
+            cited: start..seen.places.len(),
+        });
+    }
+    let decoded = fold(&seen, ask);
+    if decoded == answer && unplaced.get() == 0 {
         return Ok(answer);
     }
     // Counts only: a line outlives a forget, so it names no entity.
@@ -273,10 +298,11 @@ fn checked(
         )
     };
     let why = format!(
-        "sources oracle: the tally of {} read in place ({}) differs from the decoded one ({})",
+        "sources oracle: the tally of {} read in place ({}) differs from the decoded one ({}; {} episodes unplaced)",
         session.scope(),
         sums(&answer),
-        sums(&decoded)
+        sums(&decoded),
+        unplaced.get()
     );
     // A test (a debug build) fails on it; a server that turned the oracle on serves the decoded one.
     anyhow::ensure!(!cfg!(debug_assertions), "{why}");
@@ -312,14 +338,13 @@ impl<'a> Micros<'a> {
     }
 }
 
-/// Every committed episode `vis` shows that `who` may read, once each, as [`crate::browse::episodes`] reads them
-/// (the first row met of one written again), borrowed from the episodes table's files.
+/// Every committed episode the reading shows, once each, as [`crate::browse::episodes`] reads them (the first row
+/// met of one written again), borrowed from the episodes table's files.
 fn episodes_in_place<'a>(
     files: &'a HashMap<String, std::sync::Arc<Vec<RecordBatch>>>,
-    vis: &crate::Vis,
-    who: &Principal,
+    reading: &crate::Reading,
 ) -> Vec<EpRow<'a>> {
-    let mut once: HashSet<&str> = HashSet::new();
+    let mut once: HashSet<u32> = HashSet::new();
     let mut out = vec![];
     for b in files.values().flat_map(|bs| bs.iter()) {
         let (commit, id, source) = (
@@ -329,15 +354,14 @@ fn episodes_in_place<'a>(
         );
         let (at, recorded) = (Micros::of(b, "occurred_at"), Micros::of(b, "recorded_at"));
         for i in 0..b.num_rows() {
-            let e = id.value(i);
-            if !vis.committed.contains(commit.value(i))
-                || !vis.can_see_episode(e, who)
-                || !once.insert(e)
-            {
+            if !reading.committed(commit.value(i)) {
                 continue;
             }
+            let Some(place) = reading.sees(id.value(i)).filter(|p| once.insert(*p)) else {
+                continue;
+            };
             out.push(EpRow {
-                id: e,
+                place,
                 source: source.value(i),
                 occurred_at: at.at(i).unwrap_or_default(),
                 recorded_at: recorded.at(i).unwrap_or_default(),
@@ -347,16 +371,12 @@ fn episodes_in_place<'a>(
     out
 }
 
-/// Every fact `who` may read in `vis`, as [`crate::browse::facts`] reads them (each the first row allowed of its
-/// id, notes' own facts left out), borrowed from the facts table's rows.
-fn facts_in_place<'a>(
-    rows: &'a [RecordBatch],
-    vis: &crate::Vis,
-    who: &Principal,
-) -> Vec<FactSeen<'a>> {
-    let mut once: HashSet<&str> = HashSet::new();
+/// Every fact the reading lets through, as [`crate::browse::facts`] reads them (each the first row allowed of its
+/// id, notes' own facts left out), borrowed from the facts table's rows, into `out`.
+fn facts_in_place<'a>(rows: &'a [RecordBatch], reading: &crate::Reading, out: &mut Read<'a>) {
+    let mut once: HashSet<&str> = HashSet::with_capacity(rows.iter().map(|b| b.num_rows()).sum());
     let mut cited: Vec<&str> = vec![];
-    let mut out = vec![];
+    let mut places: Vec<u32> = vec![];
     for b in rows {
         let (commit, id, entity, predicate, value, sources) = (
             text(b, "commit_id"),
@@ -370,9 +390,9 @@ fn facts_in_place<'a>(
         let quote = b.column_by_name("quote").map(|a| a.as_string::<i32>());
         let (from, to) = (Micros::of(b, "valid_from"), Micros::of(b, "valid_to"));
         for i in 0..b.num_rows() {
-            let (fact_id, listed) = (id.value(i), sources.value(i));
+            let fact_id = id.value(i);
             cited.clear();
-            cited.extend(listed.split(',').filter(|e| !e.is_empty()));
+            cited.extend(sources.value(i).split(',').filter(|e| !e.is_empty()));
             let row = crate::FactRow {
                 commit: commit.value(i),
                 fact_id,
@@ -382,7 +402,7 @@ fn facts_in_place<'a>(
                 value: value.value(i),
                 quote: quote.filter(|q| !q.is_null(i)).map(|q| q.value(i)),
             };
-            let Some(ends) = vis.allows_row(&row, who) else {
+            let Some(ends) = reading.allows_row(&row, &mut places) else {
                 continue;
             };
             if !once.insert(fact_id)
@@ -390,19 +410,20 @@ fn facts_in_place<'a>(
             {
                 continue;
             }
-            out.push(FactSeen {
+            let start = out.places.len();
+            out.places.extend_from_slice(&places);
+            out.facts.push(FactSeen {
                 entity: entity.value(i),
                 current: ends.is_none(),
                 valid_from: row.valid_from,
-                cited: Cited::Listed(listed),
+                cited: start..out.places.len(),
             });
         }
     }
-    out
 }
 
 /// The answer to `ask` from the episodes and facts the caller reads.
-fn fold<'a>(eps: &[EpRow], facts: &[FactSeen<'a>], ask: &Ask) -> Value {
+fn fold<'a>(read: &Read<'a>, ask: &Ask) -> Value {
     let (prefixes, top, since) = (&ask.prefixes, ask.top, ask.since);
 
     // Each source's key, and which keys each episode the caller reads counts toward.
@@ -412,9 +433,10 @@ fn fold<'a>(eps: &[EpRow], facts: &[FactSeen<'a>], ask: &Ask) -> Value {
         .enumerate()
         .map(|(i, k)| (k.clone(), i))
         .collect();
-    let mut of_episode: HashMap<&str, Vec<usize>> = HashMap::new();
+    // By place: the sources each episode counts toward.
+    let mut of_episode: Vec<Vec<usize>> = vec![];
     let mut tallies: Vec<Tally> = keys.iter().map(|_| Tally::default()).collect();
-    for e in eps {
+    for e in &read.eps {
         let at: Vec<usize> = match prefixes {
             Some(p) => p
                 .iter()
@@ -443,18 +465,22 @@ fn fold<'a>(eps: &[EpRow], facts: &[FactSeen<'a>], ask: &Ask) -> Value {
             );
             t.since += usize::from(since.is_some_and(|s| e.occurred_at >= s));
         }
-        if !at.is_empty() {
-            of_episode.insert(e.id, at);
+        let p = e.place as usize;
+        if !at.is_empty() && p < u32::MAX as usize {
+            if of_episode.len() <= p {
+                of_episode.resize_with(p + 1, Vec::new);
+            }
+            of_episode[p] = at;
         }
     }
     let mut at: Vec<usize> = vec![];
-    for f in facts {
+    for f in &read.facts {
         at.clear();
-        f.cited.each(|e| {
-            if let Some(i) = of_episode.get(e) {
+        for &p in &read.places[f.cited.clone()] {
+            if let Some(i) = of_episode.get(p as usize) {
                 at.extend(i);
             }
-        });
+        }
         at.sort_unstable();
         at.dedup();
         for &i in &at {

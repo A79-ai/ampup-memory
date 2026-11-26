@@ -3181,25 +3181,15 @@ impl Vis {
             )
     }
 
-    /// [`Vis::allows`] of a fact read in place, as every reading of all facts would read it after `allows` and
-    /// [`Vis::annotate`]: None when `who` may not read it now, else when it stops being true for them
-    /// ([`Vis::valid_to`]).
-    pub fn allows_row(&self, f: &FactRow, who: &Principal) -> Option<Option<i64>> {
-        if self.retracted_facts.contains(f.fact_id)
-            || self.forgotten_in(f.fact_id, f.source_episodes, f.value, f.quote)
-        {
-            return None;
+    /// `who`'s reading of this state, for a read that checks every row ([`Reading`]).
+    pub fn reading<'a>(&'a self, who: &'a Principal) -> Reading<'a> {
+        Reading {
+            vis: self,
+            seen: self.seen(who),
+            commit: std::cell::RefCell::new(None),
+            cited: std::cell::RefCell::new(None),
+            reused: std::cell::Cell::new(0),
         }
-        let ends = self.ends_where(f.fact_id, f.valid_to, |e| self.can_see_episode(e, who));
-        self.allows_parts(
-            f.commit,
-            Some(f.valid_from),
-            ends,
-            f.source_episodes,
-            who,
-            None,
-        )
-        .then_some(ends)
     }
 
     fn allows_parts<S: AsRef<str>>(
@@ -3211,21 +3201,129 @@ impl Vis {
         who: &Principal,
         valid_at: Option<i64>,
     ) -> bool {
-        if !self.committed.contains(commit) {
-            return false;
-        }
-        if let Some(t) = valid_at
-            && (valid_from.unwrap_or(i64::MIN) > t || valid_to.is_some_and(|end| end <= t))
-        {
-            return false;
-        }
         let seen = self.seen(who);
-        !sources.is_empty()
-            && sources.iter().all(|id| {
-                self.index
-                    .ordinal(id.as_ref())
-                    .is_some_and(|o| seen.contains(o))
-            })
+        allows_with(
+            self.committed.contains(commit),
+            valid_from,
+            valid_to,
+            sources,
+            valid_at,
+            |id| self.index.ordinal(id).is_some_and(|o| seen.contains(o)),
+        )
+    }
+}
+
+/// What [`Vis::allows`] decides of a fact's parts, beside the fact's own withholding: its commit committed, valid at
+/// `valid_at` (any time: None), and citing at least one episode, every one of which the reader `sees` (D-6, fail
+/// closed).
+fn allows_with<S: AsRef<str>>(
+    committed: bool,
+    valid_from: Option<i64>,
+    valid_to: Option<i64>,
+    sources: &[S],
+    valid_at: Option<i64>,
+    mut sees: impl FnMut(&str) -> bool,
+) -> bool {
+    if !committed {
+        return false;
+    }
+    if let Some(t) = valid_at
+        && (valid_from.unwrap_or(i64::MIN) > t || valid_to.is_some_and(|end| end <= t))
+    {
+        return false;
+    }
+    !sources.is_empty() && sources.iter().all(|id| sees(id.as_ref()))
+}
+
+/// Episodes a fact cites, whether a reader sees every one, and their places ([`Reading::sees`]).
+type CitedSeen = (Vec<String>, bool, Vec<u32>);
+
+/// One reader's reading of a visibility state ([`Vis::reading`]), for a read that checks every row of a table: who
+/// they may read is worked out once, not again for each row, and each episode is told by its place in the state's
+/// index, which the reading hands back.
+pub struct Reading<'a> {
+    vis: &'a Vis,
+    seen: Arc<roaring::RoaringBitmap>,
+    /// The last commit asked about and whether it is committed: a batch's rows mostly share one.
+    commit: std::cell::RefCell<Option<(String, bool)>>,
+    /// The last episodes a fact asked about cited, whether the reader sees every one, and their places: a batch's
+    /// facts drawn from one episode come one after another.
+    cited: std::cell::RefCell<Option<CitedSeen>>,
+    /// How often the last cited episodes were asked about again.
+    reused: std::cell::Cell<usize>,
+}
+
+impl Reading<'_> {
+    /// The episode's place in the state's index, if the reader may read it ([`Vis::can_see_episode`]).
+    pub fn sees(&self, episode: &str) -> Option<u32> {
+        self.vis
+            .index
+            .ordinal(episode)
+            .filter(|o| self.seen.contains(*o))
+    }
+
+    /// Whether `commit` is committed in the state.
+    pub fn committed(&self, commit: &str) -> bool {
+        let mut last = self.commit.borrow_mut();
+        match &*last {
+            Some((c, ok)) if c == commit => *ok,
+            _ => {
+                let ok = self.vis.committed.contains(commit);
+                *last = Some((commit.to_string(), ok));
+                ok
+            }
+        }
+    }
+
+    /// [`Vis::allows`] of a fact read in place, as every reading of all facts reads it, then [`Vis::annotate`]: None
+    /// when the reader may not read it now, else when it stops being true for them ([`Vis::valid_to`]), with the
+    /// places of the episodes it cites in `places` ([`Reading::sees`]).
+    pub fn allows_row(&self, f: &FactRow, places: &mut Vec<u32>) -> Option<Option<i64>> {
+        let vis = self.vis;
+        if vis.retracted_facts.contains(f.fact_id)
+            || vis.forgotten_in(f.fact_id, f.source_episodes, f.value, f.quote)
+        {
+            return None;
+        }
+        let ends = vis.ends_where(f.fact_id, f.valid_to, |e| self.sees(e).is_some());
+        let sees_all = self.sees_all(f.source_episodes, places);
+        allows_with(
+            self.committed(f.commit),
+            Some(f.valid_from),
+            ends,
+            f.source_episodes,
+            None,
+            |_| sees_all,
+        )
+        .then_some(ends)
+    }
+
+    /// Whether the reader sees every episode in `cited`, with their places in `places` when they do.
+    fn sees_all(&self, cited: &[&str], places: &mut Vec<u32>) -> bool {
+        let mut last = self.cited.borrow_mut();
+        places.clear();
+        if let Some((ids, all, at)) = &*last
+            && ids.len() == cited.len()
+            && ids.iter().zip(cited).all(|(a, b)| a == b)
+        {
+            self.reused.set(self.reused.get() + 1);
+            places.extend_from_slice(at);
+            return *all;
+        }
+        let all = cited
+            .iter()
+            .all(|e| self.sees(e).map(|o| places.push(o)).is_some());
+        *last = Some((
+            cited.iter().map(|e| e.to_string()).collect(),
+            all,
+            places.clone(),
+        ));
+        all
+    }
+
+    /// How many facts asked about the same episodes as the fact before them ([`Reading::allows_row`]).
+    pub fn reused(&self) -> usize {
+        self.reused.get()
     }
 }
 
