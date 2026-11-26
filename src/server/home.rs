@@ -71,7 +71,7 @@
 //!
 //! Shared between servers ([`crate::shared_answers`], when `AMPUP_MEMORY_SHARED_ANSWERS` names a store): each part's
 //! answer on main is also kept under a key naming the memory state durably (the snapshot id of every table the part
-//! reads, read before the state it is worked out from is pinned, and the hour) and who it is for ([`class_of`]), so
+//! reads, read before the state it is worked out from is pinned, and the hour) and who it is for ([`classes_of`]), so
 //! any server at the same state answers it without reading the memory again. An ask looks for its parts there after
 //! the asker's own answer kept here ([`at_once`]: before anything is pinned, every part asked for or none; then each
 //! part on its own as it is worked out, [`answer`]), and a part worked out is put there once its work is shown to be
@@ -887,11 +887,52 @@ async fn standing(
     )
 }
 
-/// Who part `part`'s shared answer is for, as its key names it (hashed, [`crate::shared_answers::key`]): the reader's
-/// class ([`crate::shared_answers::reader_class`]) and their [`standing`], for every part alike for now. The one place
-/// a part's class is said.
-fn class_of(_part: &str, who: &Principal, standing: &str) -> String {
-    format!("{}{standing}", crate::shared_answers::reader_class(who))
+/// Who each of Home's parts' shared answers is for, as its key names it (hashed, [`crate::shared_answers::key`]), by
+/// part: the class [`crate::shared_answers::class_for`] works out for `who` with `standing` in `scope` as it is now
+/// (the reader alone, unless `AMPUP_MEMORY_SHARED_ANSWERS_CLASSES` lets readers who read the same share it). The one
+/// place a part's class is said. A part whose class can't be worked out is left out: its answer is neither looked
+/// for nor put.
+async fn classes_of(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    standing: &str,
+) -> std::collections::HashMap<&'static str, String> {
+    let parts = crate::shared_answers::PART_TABLES.iter().map(|(p, _)| *p);
+    futures::future::join_all(parts.map(|part| async move {
+        crate::shared_answers::class_for(store, scope, part, who, standing)
+            .await
+            .map_err(|e| eprintln!("home: no shared class for {part} in {scope}: {e:#}"))
+            .ok()
+            .map(|class| (part, class))
+    }))
+    .await
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Whether part `part`'s answer `v` reads no state its class `class` leaves out: a class of the readers who read the
+/// same of each state (`branches`') names every branch the answer counts skills on, so a branch whose state was
+/// built while the answer was worked out, or built on another server, is never counted for a class that left it out.
+/// A class of that kind not written as [`crate::shared_answers::class_for`] writes it fails closed.
+fn class_covers(part: &str, class: &str, v: &Value) -> bool {
+    use crate::shared_answers::{Sharing, classes_on, sharing};
+    if !classes_on() || sharing(part) != Sharing::Visible {
+        return true;
+    }
+    let Some(states) = class
+        .strip_prefix("visible\n")
+        .and_then(|s| serde_json::from_str::<Vec<(String, Value)>>(s).ok())
+    else {
+        return false;
+    };
+    let named: std::collections::HashSet<&str> = states.iter().map(|(b, _)| b.as_str()).collect();
+    v.as_array().is_some_and(|branches| {
+        branches
+            .iter()
+            .all(|b| b["name"].as_str().is_some_and(|n| named.contains(n)))
+    })
 }
 
 /// Home's parts in the shared store ([`crate::shared_answers`]) for one answer on main as it is now: the snapshot ids
@@ -910,6 +951,9 @@ struct Shared {
     guard: (u64, u64),
     /// Whether parts are looked for in the store before they are worked out (else they are only put there).
     read: bool,
+    /// Each part's class ([`classes_of`]), worked out before the answer: a part is put only under the class worked
+    /// out again after it, when the two are the same ([`Shared::put_later`]).
+    classes: std::collections::HashMap<&'static str, String>,
 }
 
 /// Every table any of Home's parts reads ([`crate::shared_answers::PART_TABLES`]): one read of their ids per answer.
@@ -938,6 +982,10 @@ impl Shared {
         read: bool,
     ) -> Option<Shared> {
         let answers = crate::shared_answers::handle()?;
+        // The classes first: working one out may build main's state here, and a first build counts a loss (nothing
+        // this process kept is answered past it). Read after it, the guard holds; read before, every part found would
+        // be refused on a server's first Home.
+        let classes = classes_of(store, scope, who, standing).await;
         let guard = guard_of(scope);
         let hour = crate::shared_answers::hour_of(crate::now_micros());
         let ids = crate::shared_answers::Snapshots::read(store, scope, &every_table())
@@ -953,13 +1001,14 @@ impl Shared {
             standing: standing.to_string(),
             guard,
             read,
+            classes,
         })
     }
 
-    /// Part `part`'s key.
+    /// Part `part`'s key, under its class worked out before the answer: none for a part without one.
     fn key(&self, part: &str) -> Option<String> {
-        let class = class_of(part, &self.who, &self.standing);
-        crate::shared_answers::part_key(&self.scope, part, &class, &self.ids, self.hour)
+        let class = self.classes.get(part)?;
+        crate::shared_answers::part_key(&self.scope, part, class, &self.ids, self.hour)
             .map_err(|e| eprintln!("home: no shared key for {part} in {}: {e:#}", self.scope))
             .ok()
     }
@@ -1009,6 +1058,8 @@ impl Shared {
     /// background, once shown to be at the ids' state: the ids read again the same, main's state the one a pin now
     /// would serve, built from the tables as they are now ([`Store::pin_if_built`]: not a state served while the next
     /// is built), and nothing lost here since. For as long as that state holds ([`crate::shared_answers::ttl_for`]).
+    /// Each part only under its class worked out again now the same as before the answer, naming every state the
+    /// answer read ([`class_covers`]): a class that moved while the answer was worked out isn't the answer's.
     fn put_later(&self, store: &Store, session: &Session, worked: Vec<(&'static str, Value)>) {
         if worked.is_empty() {
             return;
@@ -1028,7 +1079,12 @@ impl Shared {
             if !shared.holds() || ttl.is_zero() {
                 return;
             }
+            let after = classes_of(&store, scope, &shared.who, &shared.standing).await;
             for (part, v) in worked {
+                let class = shared.classes.get(part);
+                if class.is_none_or(|c| after.get(part) != Some(c) || !class_covers(part, c, &v)) {
+                    continue;
+                }
                 let Some(key) = shared.key(part) else {
                     continue;
                 };
