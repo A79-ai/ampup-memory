@@ -1093,10 +1093,20 @@ impl Store {
     /// for showing owners and filtering a list by them. What lets someone act (resolving a conflict, a review)
     /// reads them as they are now ([`Store::entity_owners`]). Forcing both reloads at every Studio page load
     /// spent the catalog's read quota, and a ledger reloaded for one reader is one every reader here waits on.
+    ///
+    /// Folded once per snapshot of the two tables as held ([`Store::ledger_held`]): Home's conflicts asked for them at
+    /// every open, two seconds on a busy deployment.
     pub async fn entity_owners_held(&self, scope: &Scope) -> Result<Vec<Owner>> {
-        let ledger = self.ledger(scope).await?;
-        let rows = self.side_rows(&scope.namespace(), TABLE).await?;
-        Ok(fold(&rows, &ledger)?.owners.into_values().collect())
+        let ns = scope.namespace();
+        let ledger = self.ledger_held(scope).await?;
+        let rows = self.side_rows(&ns, TABLE).await?;
+        if let Some(owners) = self.owners_held(&ns, &ledger, &rows) {
+            return Ok((*owners).clone());
+        }
+        let owners: Arc<Vec<Owner>> =
+            Arc::new(fold(&rows, &ledger)?.owners.into_values().collect());
+        self.keep_owners(&ns, &ledger, rows, owners.clone());
+        Ok((*owners).clone())
     }
 
     pub(crate) async fn check_owned_subject_merge(
@@ -2430,7 +2440,7 @@ impl Store {
         &self,
         scope: &Scope,
     ) -> Result<Vec<(String, Vec<String>)>> {
-        let ledger = self.ledger(scope).await?;
+        let ledger = self.ledger_held(scope).await?;
         let rows = self.side_rows(&scope.namespace(), TABLE).await?;
         let state = fold(&rows, &ledger)?;
         let branches: BTreeSet<&str> = state

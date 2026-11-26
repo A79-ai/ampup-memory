@@ -692,6 +692,7 @@ impl Fact {
 
 pub const MAIN: &str = "main";
 
+#[derive(Clone)]
 struct LedgerRow {
     commit_id: String,
     branch: String,
@@ -837,7 +838,21 @@ struct Cache {
     /// Per table: held by the reader doing a blocking refresh, so readers that arrive meanwhile wait for
     /// its rows instead of each asking the catalog.
     loading: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per scope: its ledger as last read from the cached ledger table ([`Store::ledger_held`]).
+    ledgers: Mutex<HashMap<String, HeldLedger>>,
 }
+
+/// A scope's [`Ledger`], read from one cached snapshot of the ledger table (its rows held, so their batches' addresses
+/// are never reused while this is kept), with what was worked out from it since.
+struct HeldLedger {
+    rows: Arc<Vec<RecordBatch>>,
+    ledger: Arc<Ledger>,
+    /// The owners folded from it and one snapshot of the governance table (held, as `rows`).
+    owners: Option<HeldOwners>,
+}
+
+/// Owners folded from a held ledger and the governance table's rows they were folded with.
+type HeldOwners = (Arc<Vec<RecordBatch>>, Arc<Vec<governance::Owner>>);
 
 impl Cache {
     fn loading(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -7314,11 +7329,18 @@ impl Store {
         scope: &Scope,
     ) -> Result<Vec<(String, String, Vec<String>, i64)>> {
         Ok(self
-            .ledger(scope)
+            .ledger_held(scope)
             .await?
             .rows
-            .into_iter()
-            .map(|r| (r.commit_id, r.branch, r.parents, r.recorded_at))
+            .iter()
+            .map(|r| {
+                (
+                    r.commit_id.clone(),
+                    r.branch.clone(),
+                    r.parents.clone(),
+                    r.recorded_at,
+                )
+            })
             .collect())
     }
 
@@ -7614,7 +7636,7 @@ impl Store {
     /// behind, refreshed in the background): for a page that lists the branches, never to decide whether one
     /// exists before writing to it.
     pub async fn branch_heads_held(&self, scope: &Scope) -> Result<BTreeMap<String, Vec<String>>> {
-        let ledger = self.ledger(scope).await?;
+        let ledger = self.ledger_held(scope).await?;
         let branches: BTreeSet<&str> = ledger.rows.iter().map(|r| r.branch.as_str()).collect();
         Ok(branches
             .into_iter()
@@ -11211,6 +11233,92 @@ impl Store {
     async fn ledger(&self, scope: &Scope) -> Result<Ledger> {
         let snap = self.rows(SYSTEM_NS, LEDGER).await?;
         Ok(Ledger::from_batches(&snap.rows, &scope.namespace()))
+    }
+
+    /// [`Store::ledger`], read once per snapshot of the ledger table as this store holds it, for the pages that read
+    /// it as held (branches, owners, proposals, when the dream last ran): the ledger table holds every scope's
+    /// commits, and reading one scope's out of it took a second on a busy deployment, once per Home part. Read again
+    /// when the table moves: from the last read plus the batches appended since when only appended to (each batch
+    /// never changes), in full otherwise (a rewrite, an offboarding). Readers that miss it together wait for one read.
+    pub(crate) async fn ledger_held(&self, scope: &Scope) -> Result<Arc<Ledger>> {
+        let ns = scope.namespace();
+        let snap = self.rows(SYSTEM_NS, LEDGER).await?;
+        let held = |ledgers: &HashMap<String, HeldLedger>| {
+            ledgers
+                .get(&ns)
+                .filter(|h| Arc::ptr_eq(&h.rows, &snap.rows))
+                .map(|h| h.ledger.clone())
+        };
+        if let Some(l) = held(&self.cache.ledgers.lock().unwrap()) {
+            return Ok(l);
+        }
+        let turn = self.cache.loading(&format!("ledger of {ns}"));
+        let _turn = turn.lock().await;
+        let before = {
+            let ledgers = self.cache.ledgers.lock().unwrap();
+            if let Some(l) = held(&ledgers) {
+                return Ok(l);
+            }
+            ledgers.get(&ns).map(|h| (h.rows.clone(), h.ledger.clone()))
+        };
+        let batch_id = |b: &RecordBatch| Arc::as_ptr(b.column(0)) as *const u8 as usize;
+        let now: HashSet<usize> = snap.rows.iter().map(batch_id).collect();
+        let ledger = match before {
+            // Only appended to: the rows read before, and those of the new batches.
+            Some((rows, l)) if rows.iter().all(|b| now.contains(&batch_id(b))) => {
+                let had: HashSet<usize> = rows.iter().map(batch_id).collect();
+                let added: Vec<RecordBatch> = snap
+                    .rows
+                    .iter()
+                    .filter(|b| !had.contains(&batch_id(b)))
+                    .cloned()
+                    .collect();
+                let mut all = l.rows.clone();
+                all.extend(Ledger::from_batches(&added, &ns).rows);
+                Ledger { rows: all }
+            }
+            _ => Ledger::from_batches(&snap.rows, &ns),
+        };
+        let ledger = Arc::new(ledger);
+        self.cache.ledgers.lock().unwrap().insert(
+            ns,
+            HeldLedger {
+                rows: snap.rows.clone(),
+                ledger: ledger.clone(),
+                owners: None,
+            },
+        );
+        Ok(ledger)
+    }
+
+    /// The owners folded from the held ledger and governance `rows`, if worked out for exactly those snapshots.
+    fn owners_held(
+        &self,
+        ns: &str,
+        ledger: &Arc<Ledger>,
+        rows: &Arc<Vec<RecordBatch>>,
+    ) -> Option<Arc<Vec<governance::Owner>>> {
+        let ledgers = self.cache.ledgers.lock().unwrap();
+        let h = ledgers.get(ns).filter(|h| Arc::ptr_eq(&h.ledger, ledger))?;
+        let (of, owners) = h.owners.as_ref()?;
+        Arc::ptr_eq(of, rows).then(|| owners.clone())
+    }
+
+    /// Keep `owners`, folded from `ledger` and governance `rows`, with the ledger while it is the one held.
+    fn keep_owners(
+        &self,
+        ns: &str,
+        ledger: &Arc<Ledger>,
+        rows: Arc<Vec<RecordBatch>>,
+        owners: Arc<Vec<governance::Owner>>,
+    ) {
+        let mut ledgers = self.cache.ledgers.lock().unwrap();
+        if let Some(h) = ledgers
+            .get_mut(ns)
+            .filter(|h| Arc::ptr_eq(&h.ledger, ledger))
+        {
+            h.owners = Some((rows, owners));
+        }
     }
 }
 
