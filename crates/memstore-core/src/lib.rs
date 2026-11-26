@@ -1031,6 +1031,9 @@ pub struct Vis {
     build: u64,
 }
 
+/// How long each step of a visibility build took, in milliseconds, for the slow-build line.
+type BuildSteps = Vec<(&'static str, u128)>;
+
 /// The longest states are made from the last one ([`Vis::extended`]) before one is built in full again.
 const VIS_FULL_EVERY: Duration = Duration::from_secs(600);
 
@@ -2141,7 +2144,14 @@ impl Vis {
         now: &[Arc<Vec<RecordBatch>>; 8],
         print: LedgerPrint,
         read_at: Instant,
-    ) -> std::result::Result<Vis, &'static str> {
+    ) -> std::result::Result<(Vis, BuildSteps), &'static str> {
+        // How long each step took, for the slow-build line.
+        let mut steps: Vec<(&'static str, u128)> = Vec::new();
+        let mut last = Instant::now();
+        let mut step = |name: &'static str| {
+            steps.push((name, last.elapsed().as_millis()));
+            last = Instant::now();
+        };
         // Everything but the closures is looked at as `only_added` looks at it: the closures' place left empty in
         // both, so neither a closure row written since nor one written before its commit refuses.
         let (mut from, mut to) = (built_from.clone(), now.clone());
@@ -2157,6 +2167,7 @@ impl Vis {
                         (0..c.len()).any(|i| added.commits.contains(c.value(i)))
                     })
                 }));
+        step("only added");
         let ledger = added_batches(&built_from[0], &now[0]).ok_or("the ledger rewritten")?;
         let new_batches: HashSet<usize> = added_batches(&built_from[1], &now[1])
             .ok_or("the episodes rewritten")?
@@ -2206,8 +2217,10 @@ impl Vis {
             .filter(|c| !parents.contains(c))
             .map(str::to_string)
             .collect();
+        step("ledger");
         let mut committed = self.committed.clone();
         committed.extend(added.commits.iter().cloned());
+        step("committed");
         // Every row a build would look at anew: those of the new files, and the new commits' rows wherever they are.
         // A source a delete names, or retention, hides an episode by any of its rows, committed or not.
         let deleted_sources: HashSet<&str> = self
@@ -2288,6 +2301,7 @@ impl Vis {
                 }
             }
         }
+        step("episodes");
         // Each new episode under its newest ACL, as a build holds it (a forgotten one too, which grants no one).
         let mut new_acls = latest_acls(
             rows.iter()
@@ -2364,6 +2378,7 @@ impl Vis {
                 v.sort_by(|a, b| b.cmp(a));
             }
         }
+        step("documents");
         let replaced_sources: HashSet<&String> = self.superseded.values().collect();
         let (mut kinds, mut merges, mut source_acls) = (
             self.kinds.clone(),
@@ -2402,6 +2417,7 @@ impl Vis {
         }
         // A new record of a conflict or a restatement only adds to what is recorded ([`conflicts::recorded`],
         // [`corroboration::recorded`]): its pair, and the earliest record of a restatement.
+        step("kinds");
         let (mut conflicts, mut restated) = (self.conflicts.clone(), self.restated.clone());
         for r in records {
             let Some((key, at)) = versions.get(r) else {
@@ -2426,16 +2442,20 @@ impl Vis {
                 }
             }
         }
+        step("conflicts");
         let index = self.index.extended(new_acls.iter());
+        step("index");
         let mut acls = self.acls.clone();
         acls.extend(new_acls);
+        step("acls");
         let mut retracted = self.retracted.clone();
         retracted.extend(hidden);
         let closures = match closed {
             true => closures_of(&now[CLOSED], &committed),
             false => self.closures.clone(),
         };
-        Ok(Vis {
+        step("closures");
+        let next = Vis {
             committed,
             acls,
             index,
@@ -2468,7 +2488,9 @@ impl Vis {
             built_at: read_at,
             full_at: self.full_at,
             build: next_build(),
-        })
+        };
+        step("rest");
+        Ok((next, steps))
     }
 
     /// The first way this state differs from `full`, a build of the same tables: what [`Vis::extended`] promises
@@ -9335,10 +9357,10 @@ impl Store {
                 tokio::task::spawn_blocking(move || match on == MAIN {
                     true => p
                         .extended(&ns, &built_from, &stamp, print, read_at)
-                        .map(|next| (Arc::new(next), "incremental")),
+                        .map(|(next, steps)| (Arc::new(next), "incremental", steps)),
                     false => p
                         .branch_unchanged(&ns, &on, &built_from, &stamp)
-                        .map(|()| (p, "kept")),
+                        .map(|()| (p, "kept", vec![])),
                 })
                 .await?
             }
@@ -9625,7 +9647,7 @@ impl Store {
             Ok::<_, anyhow::Error>((Arc::new(vis), steps))
         };
         let (vis, steps, how) = match extended {
-            Ok((next, made)) => {
+            Ok((next, made, made_steps)) => {
                 if vis_oracle() {
                     // A build of the same tables: the state made from the last one must be the same, nothing more
                     // nor less.
@@ -9650,7 +9672,11 @@ impl Store {
                 }
                 metrics::VIS_BUILDS.with_label_values(&[made]).inc();
                 let took = build_started.elapsed().as_millis();
-                (next, vec![(made, took)], made.to_string())
+                let steps = match made_steps.is_empty() {
+                    true => vec![(made, took)],
+                    false => made_steps,
+                };
+                (next, steps, made.to_string())
             }
             Err(why) => {
                 metrics::VIS_BUILDS.with_label_values(&["full"]).inc();
