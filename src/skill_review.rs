@@ -256,18 +256,53 @@ impl Skill {
     }
 }
 
+/// Documents read at once when listing skills: a library holds hundreds, each its own read from storage.
+const READS_AT_ONCE: usize = 16;
+
 /// The skills `who` may read: the repositories' by name, then the compiled ones by slug.
 pub async fn skills(session: &Session, store: &Store, who: &Principal) -> Result<Vec<Skill>> {
-    let mut out = vec![];
-    for prefix in [PREFIX, crate::compile::SKILLS] {
-        for key in session.documents(who, prefix, None) {
-            if let Some((id, at, body)) = session.document(store, who, &key, None).await?
-                && let Some(s) = Skill::of(&key, id, at, &body)
-            {
-                out.push(s);
-            }
-        }
-    }
+    skills_of(session, store, who, None).await
+}
+
+/// The skills `who` may read of one origin (none: both), each read once and several at a time.
+pub async fn skills_of(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    origin: Option<Origin>,
+) -> Result<Vec<Skill>> {
+    use futures::StreamExt;
+    let prefixes: &[&str] = match origin {
+        Some(Origin::Repo) => &[PREFIX],
+        Some(Origin::Compiled) => &[crate::compile::SKILLS],
+        None => &[PREFIX, crate::compile::SKILLS],
+    };
+    let keys: Vec<String> = prefixes
+        .iter()
+        .flat_map(|p| session.documents(who, p, None))
+        .filter(|k| !crate::compile::is_index(k))
+        .collect();
+    let reads: Vec<futures::future::BoxFuture<'_, Result<Option<Skill>>>> = keys
+        .into_iter()
+        .map(|key| {
+            Box::pin(async move {
+                Ok(match session.document(store, who, &key, None).await? {
+                    Some((id, at, body)) => Skill::of(&key, id, at, &body),
+                    None => None,
+                })
+            }) as futures::future::BoxFuture<'_, _>
+        })
+        .collect();
+    let read: Vec<Result<Option<Skill>>> = futures::stream::iter(reads)
+        .buffered(READS_AT_ONCE)
+        .collect()
+        .await;
+    let mut out: Vec<Skill> = read
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
     out.sort_by(|a, b| {
         (a.origin != Origin::Repo, &a.name, &a.key).cmp(&(
             b.origin != Origin::Repo,
@@ -357,6 +392,40 @@ pub async fn grade(
     skill: &Skill,
     all: &[Logged],
 ) -> Result<(Graded, Vec<Logged>)> {
+    Ok(
+        grade_many(store, scope, who, std::slice::from_ref(skill), all)
+            .await?
+            .pop()
+            .expect("one graded"),
+    )
+}
+
+/// [`grade`] for each of `skills`, in order, their votes tallied at once (one read of the votes and the visibility,
+/// however many skills).
+pub async fn grade_many(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    skills: &[Skill],
+    all: &[Logged],
+) -> Result<Vec<(Graded, Vec<Logged>)>> {
+    let targets: Vec<(String, Vec<String>)> = skills
+        .iter()
+        .map(|s| (target(s), vec![s.episode_id.clone()]))
+        .collect();
+    let mut tallies = crate::feedback::tallies(store, scope, who, &targets, true).await?;
+    Ok(skills
+        .iter()
+        .map(|skill| {
+            let (mut g, used) = outcomes(skill, all);
+            g.feedback = tallies.remove(&target(skill)).unwrap_or_default();
+            (g, used)
+        })
+        .collect())
+}
+
+/// What came of the sessions in `all` that used `skill`, its votes aside.
+fn outcomes(skill: &Skill, all: &[Logged]) -> (Graded, Vec<Logged>) {
     let used: Vec<Logged> = all.iter().filter(|l| skill.used_in(l)).cloned().collect();
     let mut g = Graded {
         uses: used.len(),
@@ -371,18 +440,7 @@ pub async fn grade(
             None => g.unknown += 1,
         }
     }
-    let id = target(skill);
-    g.feedback = crate::feedback::tallies(
-        store,
-        scope,
-        who,
-        &[(id.clone(), vec![skill.episode_id.clone()])],
-        true,
-    )
-    .await?
-    .remove(&id)
-    .unwrap_or_default();
-    Ok((g, used))
+    (g, used)
 }
 
 /// A skill's proposal key.
@@ -394,6 +452,38 @@ pub fn proposal_key(skill: &Skill) -> String {
         ),
         Origin::Compiled => format!("{PROPOSALS}compiled/{}", skill.name),
     }
+}
+
+/// The keys of the proposals there are: a skill with none isn't read for one.
+pub fn proposed(session: &Session) -> std::collections::HashSet<String> {
+    session.engine_documents(PROPOSALS).into_iter().collect()
+}
+
+/// [`proposal`] for each of `skills`, in order, read only where there is one, several at a time.
+pub async fn proposals(
+    session: &Session,
+    store: &Store,
+    skills: &[Skill],
+) -> Result<Vec<Option<Value>>> {
+    use futures::StreamExt;
+    let there = proposed(session);
+    let reads: Vec<futures::future::BoxFuture<'_, Result<Option<Value>>>> = skills
+        .iter()
+        .map(|s| {
+            let there = there.contains(&proposal_key(s));
+            Box::pin(async move {
+                match there {
+                    true => proposal(session, store, s).await,
+                    false => Ok(None),
+                }
+            }) as futures::future::BoxFuture<'_, _>
+        })
+        .collect();
+    let read: Vec<Result<Option<Value>>> = futures::stream::iter(reads)
+        .buffered(READS_AT_ONCE)
+        .collect()
+        .await;
+    read.into_iter().collect()
 }
 
 /// The newest proposal for `skill`, which the caller found readable, as written, with when it was made and whether
@@ -647,9 +737,10 @@ pub async fn round(
     let all = sessions(store, scope).await?;
     let now = now_micros();
     let mut queue = vec![];
-    for skill in skills(&session, store, &who).await? {
-        let (g, used) = grade(store, scope, &who, &skill, &all).await?;
-        let last = proposal(&session, store, &skill).await?;
+    let library = skills(&session, store, &who).await?;
+    let graded = grade_many(store, scope, &who, &library, &all).await?;
+    let last = proposals(&session, store, &library).await?;
+    for ((skill, (g, used)), last) in library.into_iter().zip(graded).zip(last) {
         if due(&used, &g, last.as_ref(), now) {
             queue.push((g.failed, skill));
         }
