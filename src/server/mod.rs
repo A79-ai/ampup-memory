@@ -1960,6 +1960,10 @@ pub async fn serve_with(
                 "keep_directory",
                 keep_directory_fresh(st.clone()),
             ));
+            tokio::spawn(crate::loads::by(
+                "keep_fresh",
+                keep_tables_fresh(st.clone()),
+            ));
             tokio::spawn(crate::loads::by("keep_warm", keep_warm(st)));
         });
     }
@@ -4984,6 +4988,57 @@ fn keep_warm_idle() -> Duration {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map_or(Duration::from_secs(1800), Duration::from_secs)
+}
+
+/// The tables Studio's Home reads that no search reads, so [`keep_warm`] never reloads them: the facts' rows (the
+/// root's counts, the week, the dream's decisions and the proposals each read them whole) and the aggregates.
+const HOME_TABLES: [&str; 2] = [crate::FACTS, crate::AGGREGATES];
+
+/// Keeps [`HOME_TABLES`] held for a scope in use (the served one, and those [`keep_warm`] keeps) from passing the hard
+/// staleness limit: every sixth of it, each one half way there or more (or held only for reuse, as the start's
+/// warm-up leaves them) is reloaded, reading only the files appended since ([`Store::refresh_held`]). On its own
+/// clock, not in [`keep_warm`]'s pass over its scopes, which takes seconds a scope on a large org: Home's tables went
+/// unread for minutes between Home's opens, and the first open after waited for the whole facts table (3.5 s on one
+/// deployment, three of Home's parts behind it). Never a table nobody read: one not held is left to its first reader.
+/// About two catalog loads a minute per table and scope in use. The rest of what Home reads, a search reads too, and
+/// [`keep_warm`] keeps it.
+async fn keep_tables_fresh(st: Arc<State>) {
+    if keep_warm_every().is_none() || st.role == Role::Worker {
+        return;
+    }
+    loop {
+        let hard = st.store.read().unwrap().hard_staleness();
+        tokio::time::sleep(hard / 6).await;
+        let store = st.store.read().unwrap().clone();
+        let mut scopes: Vec<Scope> = vec![st.scope.clone()];
+        {
+            let idle = keep_warm_idle();
+            let read_at = st.read_at.lock().unwrap();
+            scopes.extend(
+                read_at
+                    .iter()
+                    .filter(|(_, at)| at.elapsed() < idle)
+                    .map(|(s, _)| s.clone()),
+            );
+        }
+        scopes.sort();
+        scopes.dedup();
+        scopes.retain(cell::mine);
+        for scope in scopes {
+            // After interactive reads under way, a while at most (`crate::priority`): never holding a table's load.
+            crate::priority::pause_for_reads().await;
+            let t = Instant::now();
+            let n = store
+                .refresh_held(&scope.namespace(), &HOME_TABLES, hard / 2)
+                .await;
+            if t.elapsed() > Duration::from_secs(5) {
+                eprintln!(
+                    "keep-fresh of {scope}: {n} tables in {} ms",
+                    t.elapsed().as_millis()
+                );
+            }
+        }
+    }
 }
 
 async fn keep_warm(st: Arc<State>) {

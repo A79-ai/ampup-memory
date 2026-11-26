@@ -4467,6 +4467,61 @@ impl Store {
         }
     }
 
+    /// Reload, one at a time, each of `names` in `ns` held here that is `age` old or more, or held only for reuse
+    /// ([`Store::held_for_reuse`]) or made stale by an own write: each reads only the files appended since, beside
+    /// the copy reads are served meanwhile, as a refresh behind a read does. Only what is held: a table no read
+    /// loaded (or the cache budget dropped) is left to its next reader, never loaded here. For a server's loop that
+    /// keeps a scope in use from ever making a read wait past the hard staleness limit. How many it reloaded.
+    pub async fn refresh_held(&self, ns: &str, names: &[&str], age: Duration) -> usize {
+        let due: Vec<(String, &str)> = {
+            let entries = self.cache.entries.lock().unwrap();
+            names
+                .iter()
+                .map(|n| (format!("{ns}.{n}"), *n))
+                .filter(|(k, _)| {
+                    entries
+                        .get(k)
+                        .is_some_and(|e| e.fetched.is_none_or(|at| at.elapsed() >= age))
+                })
+                .collect()
+        };
+        let mut done = 0;
+        for (key, name) in due {
+            // One refresh of a table at a time, whoever started it: a read's background refresh under way is left to it.
+            if !self.cache.refreshing.lock().unwrap().insert(key.clone()) {
+                continue;
+            }
+            // A loop's turn and load permit, held while it loads (`loads::turn`).
+            let load = loads::turn().await;
+            let loading = self.cache.loading(&key);
+            let turn = loading.lock().await;
+            // A read may have reloaded it meanwhile.
+            let still = self
+                .cache
+                .entries
+                .lock()
+                .unwrap()
+                .get(&key)
+                .is_some_and(|e| e.fetched.is_none_or(|at| at.elapsed() >= age));
+            let refreshed = match still {
+                true => refresh(&*self.catalog(), &self.cache, ns, name)
+                    .await
+                    .map(|_| true),
+                false => Ok(false),
+            };
+            drop((turn, load));
+            match refreshed {
+                Ok(true) => done += 1,
+                Ok(false) => {}
+                Err(e) => eprintln!(
+                    "memstore: refreshing {key} failed (reads serve the held copy until the hard limit): {e:#}"
+                ),
+            }
+            self.cache.refreshing.lock().unwrap().remove(&key);
+        }
+        done
+    }
+
     /// The rows of `ns.name` held here, kept only for the next read to start from: it loads the table again (reading
     /// only the files appended since, as any reload does) rather than being served them. For a load made ahead of
     /// any reader (a warm-up), so what is written meanwhile through another server is read as it would have been
