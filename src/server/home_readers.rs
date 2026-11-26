@@ -945,9 +945,27 @@ pub(super) async fn prime_readers(
         }
     };
     // Past the budget the rest go on in the background, and the warm-up goes on to the next scope.
-    let work = tokio::spawn(crate::loads::by("home_prime", work));
-    let in_time = tokio::time::timeout_at(until, work).await.is_ok();
+    let mut work = tokio::spawn(crate::loads::by("home_prime", work));
+    let in_time = tokio::time::timeout_at(until, &mut work).await.is_ok();
     let n = |a: &Arc<std::sync::atomic::AtomicUsize>| a.load(std::sync::atomic::Ordering::Relaxed);
+    // Those past the budget say when they are done too, so the log shows whether they were primed at all.
+    if !in_time {
+        let scope = scope.clone();
+        let (done, settled, reads_done) = (done.clone(), settled.clone(), reads_done.clone());
+        tokio::spawn(async move {
+            let _ = work.await;
+            let n = |a: &Arc<std::sync::atomic::AtomicUsize>| {
+                a.load(std::sync::atomic::Ordering::Relaxed)
+            };
+            eprintln!(
+                "warm-up: primed the Home of {} of {still} recent readers of {scope} in the background ({} with every part, {} of their {asked} other Studio reads) in {} ms",
+                n(&done),
+                n(&settled),
+                n(&reads_done),
+                t.elapsed().as_millis(),
+            );
+        });
+    }
     eprintln!(
         "warm-up: primed the Home of {} of {still} recent readers of {scope} ({} with every part, {} of their {asked} other Studio reads, {gone} of {found} written down no longer read it so) in {} ms{}",
         n(&done),
