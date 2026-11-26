@@ -498,7 +498,7 @@ mod stacks {
                 // SAFETY: a zeroed sigaction with a handler that only reads its own stack and stores into atomics.
                 unsafe {
                     let mut sa: libc::sigaction = std::mem::zeroed();
-                    sa.sa_sigaction = on_signal as usize;
+                    sa.sa_sigaction = on_signal as *const () as usize;
                     sa.sa_flags = libc::SA_RESTART;
                     libc::sigemptyset(&mut sa.sa_mask);
                     libc::sigaction(signal(), &sa, std::ptr::null_mut()) == 0
