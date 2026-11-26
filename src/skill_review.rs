@@ -313,6 +313,87 @@ pub async fn skills_of(
     Ok(out)
 }
 
+/// Each skill version's summary as a list shows it (no body), by scope namespace, key and episode: a version's body
+/// never changes, so a list reads from storage only the versions it hasn't summarised before. One is served only
+/// for the version the reader's visibility gives them ([`crate::Vis::version_at`]), and goes from here at the next
+/// list of its scope once its episode is gone (retracted, superseded, erased or forgotten).
+type Summaries = std::collections::HashMap<(String, String, String), Skill>;
+static SUMMARIES: std::sync::LazyLock<std::sync::Mutex<Summaries>> =
+    std::sync::LazyLock::new(Default::default);
+/// Most summaries kept, every scope's together: past it they are all read again.
+const MAX_SUMMARIES: usize = 50_000;
+
+/// [`skills_of`] for a list: each skill without its body, the version `who` may read, its summary read once per
+/// version ([`SUMMARIES`]). Only those not summarised before are read from storage, all at once.
+pub async fn listed(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    origin: Option<Origin>,
+) -> Result<Vec<Skill>> {
+    let prefixes: &[&str] = match origin {
+        Some(Origin::Repo) => &[PREFIX],
+        Some(Origin::Compiled) => &[crate::compile::SKILLS],
+        None => &[PREFIX, crate::compile::SKILLS],
+    };
+    let ns = session.scope().namespace();
+    let vis = session.vis();
+    let seen: Vec<(String, String, i64)> = prefixes
+        .iter()
+        .flat_map(|p| session.documents(who, p, None))
+        .filter(|k| !crate::compile::is_index(k))
+        .filter_map(|k| {
+            let (t, id) = vis.version_at(&k, who, None)?;
+            let id = id.to_string();
+            Some((k, id, t))
+        })
+        .collect();
+    let mut out = vec![];
+    let mut missing = vec![];
+    {
+        let mut kept = SUMMARIES.lock().unwrap();
+        // What is gone from the scope goes from here.
+        kept.retain(|(n, _, id), _| *n != ns || !vis.is_gone(id));
+        for (key, id, t) in seen {
+            match kept.get(&(ns.clone(), key.clone(), id.clone())) {
+                Some(s) => out.push(s.clone()),
+                None => missing.push((key, id, t)),
+            }
+        }
+    }
+    if !missing.is_empty() {
+        let mut bodies = store
+            .episode_bodies(
+                session.scope(),
+                missing.iter().map(|(_, id, _)| id.clone()).collect(),
+            )
+            .await?;
+        let mut kept = SUMMARIES.lock().unwrap();
+        if kept.len() + missing.len() > MAX_SUMMARIES {
+            kept.clear();
+        }
+        for (key, id, t) in missing {
+            let Some(body) = bodies.remove(&id) else {
+                continue;
+            };
+            let Some(mut s) = Skill::of(&key, id.clone(), t, &body) else {
+                continue;
+            };
+            s.body = String::new();
+            kept.insert((ns.clone(), key, id), s.clone());
+            out.push(s);
+        }
+    }
+    out.sort_by(|a, b| {
+        (a.origin != Origin::Repo, &a.name, &a.key).cmp(&(
+            b.origin != Origin::Repo,
+            &b.name,
+            &b.key,
+        ))
+    });
+    Ok(out)
+}
+
 /// The skill `who` may read under `key`, or the one named `name`: an [`Ambiguous`] error where several they read go by
 /// that name (two repositories', or a repository's and a compiled one's).
 pub async fn find(
@@ -805,7 +886,8 @@ pub async fn round(
     let all = sessions(store, scope).await?;
     let now = now_micros();
     let mut queue = vec![];
-    let library = skills(&session, store, &who).await?;
+    // Only the skills a review is due for are read whole.
+    let library = listed(&session, store, &who, None).await?;
     let graded = grade_many(store, scope, &who, &library, &all).await?;
     let last = proposals(&session, store, &library).await?;
     for ((skill, (g, used)), last) in library.into_iter().zip(graded).zip(last) {
@@ -818,7 +900,10 @@ pub async fn round(
         due: queue.len(),
         ..Default::default()
     };
-    for (_, skill) in queue.into_iter().take(PER_ROUND) {
+    for (_, listed) in queue.into_iter().take(PER_ROUND) {
+        let Some(skill) = find(&session, store, &who, &listed.key).await? else {
+            continue;
+        };
         match review(store, scope, &who, cx, &skill, &all, excerpts).await {
             Ok(_) => r.reviewed += 1,
             Err(e) => {

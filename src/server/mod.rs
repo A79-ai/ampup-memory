@@ -9889,7 +9889,7 @@ async fn skill_review_op(
                 _ => None,
             };
             let t = std::time::Instant::now();
-            let skills = rs::skills_of(session, store, who, origin).await?;
+            let skills = rs::listed(session, store, who, origin).await?;
             crate::phases::mark("skills read");
             let read = t.elapsed();
             let graded = rs::grade_many(store, scope, who, &skills, &all).await?;
