@@ -23,12 +23,23 @@
 //!   with a time to live no longer than its visibility state holds ([`ttl_for`]), and a store never answers one
 //!   past its time to live.
 //! - **Deletion**: a store holds copies of what memory showed. Every removal path purges the scope's answers
-//!   ([`SharedAnswers::purge`], the prefix [`namespace_prefix`]), and every answer lives at most [`TTL`].
+//!   ([`SharedAnswers::purge`], the prefix [`namespace_prefix`]), and every answer lives at most [`TTL`]. The
+//!   purge hangs on the one place every removal is counted ([`crate::on_loss`], told by `memstore_core`'s loss
+//!   count: a forget of an episode, a note's sentence or a fact, a retraction, a narrowed ACL, a version retired, a
+//!   retention policy, an erasure, a purge of a namespace, an offboarding, an org deleted, the ledger rewritten,
+//!   and every loss a build of main's state finds, aged out or made by another server): [`purge_on_loss`]. An
+//!   answer worked out before a loss and put after its purge would be kept: [`put_unless_lost`] puts only while
+//!   the scope's loss count hasn't moved since it was read, and purges again when it moved meanwhile.
+//! - **The object store** ([`ObjectAnswers`]): one object per answer under `_answers/<key>` beside the catalog's
+//!   system tables (where the writer lease, uploads and reports are kept: the bucket memory is already in, or the
+//!   directory `serve --local` keeps it in), its expiry in its first line; a purge deletes the namespace's prefix,
+//!   and [`ObjectAnswers::sweep`] deletes every answer older than [`TTL`] that no read came to.
 //!
-//! No caller uses this yet: the contract the shared store, Home's wiring and the reader classes are built on.
+//! No caller reads or puts answers yet (Home's wiring does): the store a server installs ([`ObjectAnswers`]) and
+//! the purges are in place.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
@@ -55,6 +66,9 @@ pub trait SharedAnswers: Send + Sync {
     async fn put(&self, key: &str, bytes: Bytes, ttl: Duration) -> Result<()>;
     /// Removes every answer of scope namespace `namespace` (every key under [`namespace_prefix`]).
     async fn purge(&self, namespace: &str) -> Result<()>;
+    /// Removes every answer of each scope namespace `which` holds true of: an org's and its teams' (`<ns>__…`), or
+    /// every namespace's.
+    async fn purge_where(&self, which: &(dyn for<'n> Fn(&'n str) -> bool + Sync)) -> Result<()>;
 }
 
 /// Where a process keeps shared answers, from [`ENV`].
@@ -87,29 +101,177 @@ impl Mode {
 
 static HANDLE: OnceLock<Option<Arc<dyn SharedAnswers>>> = OnceLock::new();
 
+/// This process's [`Mode`], read from [`ENV`] once.
+pub fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(Mode::from_env)
+}
+
 /// This process's store of shared answers: none when [`ENV`] is off. `memory` is [`InProcess`]. `object` is the
-/// store a server installs at start ([`install`]); until one is, there is none.
+/// store a server installs at start ([`install`], an [`ObjectAnswers`]); until one is, there is none (and a read
+/// meanwhile doesn't settle that there never is).
 pub fn handle() -> Option<Arc<dyn SharedAnswers>> {
+    if mode() == Mode::Object {
+        return HANDLE.get().cloned().flatten();
+    }
     HANDLE
-        .get_or_init(|| match Mode::from_env() {
-            Mode::Off => None,
-            Mode::Memory => Some(Arc::new(InProcess::new(IN_PROCESS_MAX))),
-            Mode::Object => {
-                eprintln!(
-                    "shared answers: {ENV}=object, but the object store is not built yet: off"
-                );
-                None
+        .get_or_init(|| match mode() {
+            Mode::Off | Mode::Object => None,
+            Mode::Memory => {
+                hold_runtime();
+                crate::on_loss(purge_on_loss);
+                Some(Arc::new(InProcess::new(IN_PROCESS_MAX)))
             }
         })
         .clone()
 }
 
 /// Installs this process's store (the object store, made where the memory's storage is known), before the first
-/// [`handle`]. An error once a store is set, or [`handle`] was read first.
+/// [`handle`] in a mode other than `object`: from then on every loss counted purges it ([`purge_on_loss`]). An
+/// error once a store is set.
 pub fn install(store: Arc<dyn SharedAnswers>) -> Result<()> {
     HANDLE
         .set(Some(store))
-        .map_err(|_| anyhow!("the shared answers store is set already"))
+        .map_err(|_| anyhow!("the shared answers store is set already"))?;
+    hold_runtime();
+    crate::on_loss(purge_on_loss);
+    Ok(())
+}
+
+/// The runtime the store was set on: purges of losses counted off any runtime (a removal on a thread of its own)
+/// run on it.
+static RUNTIME: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+
+/// Keeps the runtime this is called on as [`RUNTIME`], when there is one.
+fn hold_runtime() {
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let _ = RUNTIME.set(rt);
+    }
+}
+
+/// Installs an [`ObjectAnswers`] over `store` (a command's, which isn't renewed) when [`mode`] is `object`: what
+/// the command removes is purged from the answers servers share ([`settled`] waits for it). Said in the log when
+/// it can't be (a store is set already).
+pub fn install_object_for(store: &Store) {
+    if mode() != Mode::Object {
+        return;
+    }
+    let store = Arc::new(store.clone());
+    if let Err(e) = install(Arc::new(ObjectAnswers::new(move || store.clone()))) {
+        eprintln!("shared answers: {e:#}");
+    }
+}
+
+/// How many purges are under way or waiting to start ([`purge_on_loss`]).
+static PURGES_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Waits, at most `within`, until no purge is under way or waiting: a command's before it exits. Whether none is.
+pub async fn settled(within: Duration) -> bool {
+    let until = Instant::now() + within;
+    loop {
+        if PURGES_OPEN.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            return true;
+        }
+        if Instant::now() >= until {
+            eprintln!(
+                "shared answers: purges still under way after {}s: what they didn't reach goes within {}h",
+                within.as_secs(),
+                TTL.as_secs() / 3600
+            );
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The namespaces a purge is waiting to start for: a loss while one waits needs no other.
+static PURGES_DUE: LazyLock<Mutex<HashSet<(String, bool)>>> = LazyLock::new(Default::default);
+
+/// How many times a failed purge is tried again before the answers are left to their time to live ([`TTL`]).
+const PURGE_TRIES: u32 = 4;
+
+/// Told of every loss this process counts ([`crate::on_loss`]): purges the answers of namespace `ns` (and of every
+/// namespace under it, when `under`; of every namespace, when `ns` is the system's, whose ledger an erasure
+/// rewrote) from this process's store, in the background: on the runtime it is counted on, else the one the store
+/// was set on ([`RUNTIME`]). A loss counted with neither leaves its answers to their time to live, said in the log.
+pub fn purge_on_loss(ns: &str, under: bool) {
+    let Some(store) = HANDLE.get().cloned().flatten() else {
+        return;
+    };
+    let Some(rt) = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| RUNTIME.get().cloned())
+    else {
+        eprintln!(
+            "shared answers: {ns} lost something off any runtime: its answers are not purged, and go within {}h",
+            TTL.as_secs() / 3600
+        );
+        return;
+    };
+    let due = (ns.to_string(), under);
+    if !PURGES_DUE.lock().unwrap().insert(due.clone()) {
+        return;
+    }
+    PURGES_OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    rt.spawn(async move {
+        /// The purge counted open until it ends, however it ends.
+        struct Open;
+        impl Drop for Open {
+            fn drop(&mut self) {
+                PURGES_OPEN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _open = Open;
+        // Taken off before the purge lists anything: a loss from here on purges again.
+        PURGES_DUE.lock().unwrap().remove(&due);
+        let (ns, under) = due;
+        let team = format!("{ns}__");
+        let mut wait = Duration::from_millis(200);
+        for attempt in 1..=PURGE_TRIES {
+            let purged = if ns == crate::SYSTEM_NS {
+                store.purge_where(&|_| true).await
+            } else if under {
+                store
+                    .purge_where(&|n| n == ns || n.starts_with(&team))
+                    .await
+            } else {
+                store.purge(&ns).await
+            };
+            match purged {
+                Ok(()) => return,
+                Err(e) if attempt == PURGE_TRIES => eprintln!(
+                    "ALERT shared answers: {ns}'s answers not purged after a loss ({attempt} tries): they go within {}h: {e:#}",
+                    TTL.as_secs() / 3600
+                ),
+                Err(_) => {
+                    tokio::time::sleep(wait).await;
+                    wait *= 4;
+                }
+            }
+        }
+    });
+}
+
+/// Puts `bytes` under `key` in `store` for `ttl`, an answer of scope namespace `ns` worked out from a state pinned
+/// after its loss count read `losses` ([`crate::losses`]): not at all once the count moved (a loss since, whose
+/// purge may be done already), and with the namespace purged again when it moved while the answer was put. Zero
+/// `ttl` puts nothing ([`ttl_for`]).
+pub async fn put_unless_lost(
+    store: &dyn SharedAnswers,
+    ns: &str,
+    losses: u64,
+    key: &str,
+    bytes: Bytes,
+    ttl: Duration,
+) -> Result<()> {
+    if ttl.is_zero() || crate::losses(ns) != losses {
+        return Ok(());
+    }
+    store.put(key, bytes, ttl).await?;
+    if crate::losses(ns) != losses {
+        store.purge(ns).await?;
+    }
+    Ok(())
 }
 
 /// The answers [`InProcess`] keeps at most when [`handle`] makes it.
@@ -170,6 +332,241 @@ impl SharedAnswers for InProcess {
             .lock()
             .unwrap()
             .retain(|k, _| !k.starts_with(&prefix));
+        Ok(())
+    }
+
+    async fn purge_where(&self, which: &(dyn for<'n> Fn(&'n str) -> bool + Sync)) -> Result<()> {
+        self.held
+            .lock()
+            .unwrap()
+            .retain(|k, _| namespace_of(k).is_none_or(|ns| !which(ns)));
+        Ok(())
+    }
+}
+
+/// The scope namespace of key `key` ([`key`]): none for one not of this version's form.
+fn namespace_of(key: &str) -> Option<&str> {
+    key.strip_prefix(VERSION)?
+        .strip_prefix('/')?
+        .split_once('/')
+        .map(|(ns, _)| ns)
+}
+
+/// Where answers are kept, beside the catalog's system tables.
+const ANSWERS_DIR: &str = "_answers";
+/// How long the place answers are kept is used before it is found again (fresh credentials), at most.
+const PLACE_FOR: Duration = Duration::from_secs(600);
+/// What an answer's object starts with: this, its expiry (µs since the epoch) and a line's end, then the answer.
+const OBJECT_HEAD: &str = "answer-until ";
+/// How often [`ObjectAnswers::sweep_every`] deletes the answers past [`TTL`].
+pub const SWEEP_EVERY: Duration = Duration::from_secs(3600);
+
+/// Answers kept in the object store memory is kept in: one object per answer, under `_answers/<key>` beside the
+/// catalog's system tables ([`crate::server::writer::beside`]: the bucket the writer lease and reports are kept in,
+/// or the local directory). Its first line is its expiry; a read past it finds none (and deletes it). A purge
+/// deletes the namespace's prefix. Where the catalog keeps no such place, nothing is kept (and nothing found).
+pub struct ObjectAnswers {
+    /// The server's store now (it is renewed: after a deletion, on new credentials).
+    store: Box<dyn Fn() -> Arc<Store> + Send + Sync>,
+    /// The place found, for which store (by address), until when.
+    place: tokio::sync::Mutex<Option<(usize, opendal::Operator, Instant)>>,
+}
+
+impl ObjectAnswers {
+    /// Answers kept beside the catalog of whatever store `store` gives at the time.
+    pub fn new(store: impl Fn() -> Arc<Store> + Send + Sync + 'static) -> ObjectAnswers {
+        ObjectAnswers {
+            store: Box::new(store),
+            place: Default::default(),
+        }
+    }
+
+    /// The place answers are kept, found again every [`PLACE_FOR`], before its credentials run out, for a store
+    /// renewed, and after a failure; none where the catalog keeps no place beside its tables.
+    async fn op(&self) -> Result<Option<opendal::Operator>> {
+        let store = (self.store)();
+        let id = Arc::as_ptr(&store) as usize;
+        let mut p = self.place.lock().await;
+        if let Some((i, op, until)) = p.as_ref()
+            && *i == id
+            && Instant::now() < *until
+        {
+            return Ok(Some(op.clone()));
+        }
+        let found = tokio::time::timeout(
+            Duration::from_secs(30),
+            crate::server::writer::beside(&store, ANSWERS_DIR),
+        )
+        .await
+        .map_err(|_| anyhow!("finding where shared answers are kept took over 30s"))??;
+        if found.is_none() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                eprintln!(
+                    "shared answers: this catalog keeps nothing beside its tables: no answer is shared"
+                )
+            });
+        }
+        *p = found
+            .clone()
+            .map(|(op, until)| (id, op, until.min(Instant::now() + PLACE_FOR)));
+        Ok(found.map(|(op, _)| op))
+    }
+
+    /// After a failure: the place is found again (fresh credentials) next time.
+    async fn lose_place(&self) {
+        *self.place.lock().await = None;
+    }
+
+    /// `r`, the place forgotten when it failed.
+    async fn checked<T>(&self, r: opendal::Result<T>) -> Result<T> {
+        match r {
+            Ok(t) => Ok(t),
+            Err(e) => {
+                self.lose_place().await;
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Deletes every answer older than [`TTL`]: those no read came to past their expiry. An answer's expiry is at
+    /// most [`TTL`] after it was written, so none outlives its expiry by more than the sweeps' interval.
+    pub async fn sweep(&self) -> Result<usize> {
+        let Some(op) = self.op().await? else {
+            return Ok(0);
+        };
+        let listed = op.list_with(&format!("{VERSION}/")).recursive(true).await;
+        let entries = match listed {
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(0),
+            r => self.checked(r).await?,
+        };
+        let before = opendal::raw::Timestamp::from_second(
+            crate::now_micros() / 1_000_000 - TTL.as_secs() as i64,
+        )?;
+        let mut gone = 0;
+        for e in entries {
+            if e.path().ends_with('/') {
+                continue;
+            }
+            let written = match e.metadata().last_modified() {
+                Some(t) => Some(t),
+                None => op.stat(e.path()).await.ok().and_then(|m| m.last_modified()),
+            };
+            if written.is_some_and(|t| t < before) {
+                match op.delete(e.path()).await {
+                    Ok(()) => gone += 1,
+                    Err(err) if err.kind() == opendal::ErrorKind::NotFound => {}
+                    Err(err) => eprintln!("shared answers: {} not swept: {err}", e.path()),
+                }
+            }
+        }
+        Ok(gone)
+    }
+
+    /// [`ObjectAnswers::sweep`] every `every`, for as long as the process runs.
+    pub async fn sweep_every(self: Arc<Self>, every: Duration) {
+        loop {
+            match self.sweep().await {
+                Ok(0) => {}
+                Ok(n) => eprintln!("shared answers: swept {n} past their time to live"),
+                Err(e) => eprintln!("shared answers: sweep failed: {e:#}"),
+            }
+            tokio::time::sleep(every).await;
+        }
+    }
+}
+
+/// An answer's object: its expiry, then the answer.
+fn object_of(until: i64, bytes: &[u8]) -> Vec<u8> {
+    let mut out = format!("{OBJECT_HEAD}{until}\n").into_bytes();
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// An object's expiry and answer: none for one not of [`object_of`]'s form.
+fn parse_object(b: &Bytes) -> Option<(i64, Bytes)> {
+    let end = b.iter().position(|c| *c == b'\n')?;
+    let until = std::str::from_utf8(&b[..end])
+        .ok()?
+        .strip_prefix(OBJECT_HEAD)?
+        .parse()
+        .ok()?;
+    Some((until, b.slice(end + 1..)))
+}
+
+#[async_trait::async_trait]
+impl SharedAnswers for ObjectAnswers {
+    async fn get(&self, key: &str) -> Result<Option<Bytes>> {
+        let Some(op) = self.op().await? else {
+            return Ok(None);
+        };
+        let read = match op.read(key).await {
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(None),
+            r => self.checked(r).await?.to_bytes(),
+        };
+        match parse_object(&read) {
+            Some((until, answer)) if crate::now_micros() < until => Ok(Some(answer)),
+            _ => {
+                // Past its time to live (or not an answer's form): never answered, and not kept either.
+                if let Err(e) = op.delete(key).await
+                    && e.kind() != opendal::ErrorKind::NotFound
+                {
+                    eprintln!("shared answers: {key} past its time not deleted: {e}");
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    async fn put(&self, key: &str, bytes: Bytes, ttl: Duration) -> Result<()> {
+        let ttl = ttl.min(TTL);
+        if ttl.is_zero() {
+            return Ok(());
+        }
+        let Some(op) = self.op().await? else {
+            return Ok(());
+        };
+        let until = crate::now_micros() + ttl.as_micros() as i64;
+        let r = op.write(key, object_of(until, &bytes)).await.map(|_| ());
+        self.checked(r).await
+    }
+
+    async fn purge(&self, namespace: &str) -> Result<()> {
+        let Some(op) = self.op().await? else {
+            return Ok(());
+        };
+        match op
+            .delete_with(&namespace_prefix(namespace))
+            .recursive(true)
+            .await
+        {
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(()),
+            r => self.checked(r).await,
+        }
+    }
+
+    async fn purge_where(&self, which: &(dyn for<'n> Fn(&'n str) -> bool + Sync)) -> Result<()> {
+        let Some(op) = self.op().await? else {
+            return Ok(());
+        };
+        let root = format!("{VERSION}/");
+        let entries = match op.list(&root).await {
+            Err(e) if e.kind() == opendal::ErrorKind::NotFound => return Ok(()),
+            r => self.checked(r).await?,
+        };
+        for e in entries {
+            let Some(ns) = e
+                .path()
+                .strip_prefix(&root)
+                .and_then(|r| r.strip_suffix('/'))
+                .filter(|ns| !ns.is_empty() && !ns.contains('/'))
+            else {
+                continue;
+            };
+            if which(ns) {
+                self.purge(ns).await?;
+            }
+        }
         Ok(())
     }
 }

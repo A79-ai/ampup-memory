@@ -735,6 +735,21 @@ pub async fn serve_with(
     if state.directory_only {
         crate::extract::readers_through_directory();
     }
+    // Answers shared between servers (`AMPUP_MEMORY_SHARED_ANSWERS=object`): kept beside this catalog's tables,
+    // purged on every loss from here on, and swept of those past their time to live.
+    if crate::shared_answers::mode() == crate::shared_answers::Mode::Object {
+        let st = state.clone();
+        let object = Arc::new(crate::shared_answers::ObjectAnswers::new(move || {
+            st.store.read().unwrap().clone()
+        }));
+        match crate::shared_answers::install(object.clone()) {
+            Ok(()) => {
+                eprintln!("shared answers: kept in the object store, beside the catalog's tables");
+                tokio::spawn(object.sweep_every(crate::shared_answers::SWEEP_EVERY));
+            }
+            Err(e) => eprintln!("shared answers: {e:#}"),
+        }
+    }
     let st = state.clone();
     tokio::spawn(
         state

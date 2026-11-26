@@ -380,6 +380,23 @@ fn files_with(root: &Path, tag: &str) -> Vec<PathBuf> {
     out
 }
 
+/// An answer holding `tag` kept for `scope` in the answers servers share (as a server's Home keeps one), once
+/// the purges under way are done: the server's own store, the object store beside the catalog's tables.
+async fn share_answer(scope: &Scope, tag: &str) {
+    assert!(memstore::shared_answers::settled(Duration::from_secs(20)).await);
+    let answers = memstore::shared_answers::handle().expect("the server keeps shared answers");
+    let key = format!(
+        "{}home/counts/reader/{tag}",
+        memstore::shared_answers::namespace_prefix(&scope.namespace())
+    );
+    let answer = Bytes::from(format!("{{\"note\":\"{tag}\"}}"));
+    answers
+        .put(&key, answer.clone(), Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert_eq!(answers.get(&key).await.unwrap(), Some(answer));
+}
+
 /// The hits `bearer` gets from `/search` for `query` in selection `sel`, by the value each fact holds.
 async fn hits(s: &str, sel: &str, bearer: &str, query: &str) -> HashMap<String, Value> {
     fn walk(v: &Value, out: &mut HashMap<String, Value>) {
@@ -502,6 +519,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_WINDOW", "always") };
     unsafe { std::env::set_var("AMPUP_MEMORY_MAINTAIN_PACE", "0") };
     unsafe { std::env::set_var("AMPUP_MEMORY_LEDGER_COMPACT_FILES", "2") };
+    // The server keeps answers it shares with other servers in the object store, beside the catalog's tables in
+    // the warehouse: every file check below covers them too.
+    unsafe { std::env::set_var("AMPUP_MEMORY_SHARED_ANSWERS", "object") };
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
         |tag: &str| -> Vec<PathBuf> { roots.iter().flat_map(|r| files_with(r, tag)).collect() };
@@ -2052,6 +2072,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let usage = json!({"op": "advice_usage", "days": 30});
     let (status, text) = post(&format!("{s}/browse?org=acme"), &alice, &usage).await;
     assert_eq!(status, 200, "{text}");
+    // Answers kept for acme and for globex in the answers servers share, each holding what it showed.
+    share_answer(&acme, "xqcarolanswer").await;
+    share_answer(&globex, "xqglobexanswer").await;
+    assert!(!in_files("xqcarolanswer").is_empty() && !in_files("xqglobexanswer").is_empty());
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,
@@ -2060,6 +2084,17 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    // The answers acme's memory showed are purged with her; globex's are kept.
+    assert!(memstore::shared_answers::settled(Duration::from_secs(20)).await);
+    assert_eq!(
+        in_files("xqcarolanswer"),
+        Vec::<PathBuf>::new(),
+        "a shared answer outlived the forget"
+    );
+    assert!(
+        !in_files("xqglobexanswer").is_empty(),
+        "the forget purged another org's shared answers"
+    );
     // What was kept of her activity and of the advice page is never answered again: none of hers right after.
     let (status, text) = admin_as(s, &alice, activity.clone()).await;
     assert_eq!(status, 200, "{text}");
@@ -2672,6 +2707,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "purging t1 took initech's own memory"
     );
 
+    // Answers kept for acme and its team in the answers servers share.
+    share_answer(&acme, "xqacmeanswer").await;
+    share_answer(&a1, "xqteamanswer").await;
     // Acme is deleted by the operator: only with its name repeated. Its commits are in the ledger until then.
     assert!(
         !ledger_with("memory_org_acme").is_empty(),
@@ -2716,8 +2754,14 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         })
         .await;
     }
-    // Its tags are in no file under the warehouse or the index.
-    for t in acme_tags.iter().chain(&carol_tags) {
+    // Its tags are in no file under the warehouse or the index, its answers and its team's in none of the
+    // answers servers share.
+    assert!(memstore::shared_answers::settled(Duration::from_secs(20)).await);
+    for t in acme_tags
+        .iter()
+        .chain(&carol_tags)
+        .chain(&["xqacmeanswer", "xqteamanswer"])
+    {
         assert!(
             in_files(t).is_empty(),
             "{t} still stored: {:?}",
@@ -2760,7 +2804,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         r.as_ref().is_some_and(|r| r.contains("xqorgbeta"))
     })
     .await;
-    for t in globex_tags {
+    for t in globex_tags.iter().chain(&["xqglobexanswer"]) {
         assert!(!in_files(t).is_empty(), "{t} lost deleting acme");
     }
     // The window compacts the ledger again after the delete (globex's commits since give it files to merge), and

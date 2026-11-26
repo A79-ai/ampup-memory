@@ -1481,18 +1481,41 @@ pub fn losses(ns: &str) -> u64 {
     *LOSSES.lock().unwrap().entry(ns.to_string()).or_insert(0)
 }
 
+/// What else is told of each loss ([`on_loss`]): once set, called with every loss counted, after it is counted.
+static ON_LOSS: std::sync::OnceLock<fn(&str, bool)> = std::sync::OnceLock::new();
+
+/// Have `f` told of every loss this process counts from now on ([`LOSSES`]): the namespace, and whether every
+/// namespace under it (`<ns>__…`) lost too. What keeps copies of memory outside this crate (the answers shared
+/// between servers) purges them there, so every path that counts a loss also purges. Set once: a second call is
+/// ignored.
+pub fn on_loss(f: fn(&str, bool)) {
+    let _ = ON_LOSS.set(f);
+}
+
 /// `ns` lost something: and so did every namespace under it (`<ns>__…`, an org's teams), when `under`.
 fn lost(ns: &str, under: bool) {
-    let mut all = LOSSES.lock().unwrap();
-    *all.entry(ns.to_string()).or_insert(0) += 1;
-    if under {
-        for (k, n) in all.iter_mut() {
-            if k.strip_prefix(ns)
-                .is_some_and(|rest| rest.starts_with("__"))
-            {
-                *n += 1;
+    count_loss(ns, under, true)
+}
+
+/// [`lost`], telling [`on_loss`] only when `tell`.
+fn count_loss(ns: &str, under: bool, tell: bool) {
+    {
+        let mut all = LOSSES.lock().unwrap();
+        *all.entry(ns.to_string()).or_insert(0) += 1;
+        if under {
+            for (k, n) in all.iter_mut() {
+                if k.strip_prefix(ns)
+                    .is_some_and(|rest| rest.starts_with("__"))
+                {
+                    *n += 1;
+                }
             }
         }
+    }
+    // Told after the count moved: a copy put once its writer read the count unmoved is purged here (see
+    // `on_loss`'s caller).
+    if tell && let Some(f) = ON_LOSS.get() {
+        f(ns, under);
     }
 }
 
@@ -9598,7 +9621,11 @@ impl Store {
         // Main's memory lost something: what was kept past new writes from before goes.
         if key.1 == MAIN && prev_removals != Some(vis.removals) {
             query::drop_lasting(&scope_ns, vis.removals);
-            lost(&scope_ns, false);
+            // A first build (none before it here: a process just started, or its state let go) can't tell a loss
+            // from none: counted, so nothing this process kept is answered past it, but not told ([`on_loss`]),
+            // or every server started would purge the answers shared between servers. A loss made on a server is
+            // told there as it is made; one this build found against the state before it is told here.
+            count_loss(&scope_ns, false, prev_removals.is_some());
         }
         let mut cached = self.vis.lock().unwrap();
         // Pages pin their first page's heads ([`Session::resume`]): keep a few such states per scope, not one
