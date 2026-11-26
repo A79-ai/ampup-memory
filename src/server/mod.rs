@@ -9086,6 +9086,16 @@ async fn handle(
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
         let args = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        // Timed apart by its op and org (`memstore_studio_read_seconds`), as the Studio's other reads are.
+        crate::phases::studio_read(
+            match args["op"].as_str().unwrap_or("list") {
+                "list" => "skills list",
+                "get" => "skills get",
+                "review" => "skills review",
+                _ => "skills other",
+            },
+            scope.org_name().unwrap_or("-"),
+        );
         // A review asks the learning model and writes a proposal: the memory's admins ask for one.
         let may_review = superuser
             || state.fixed()
@@ -9862,6 +9872,7 @@ async fn skill_review_op(
     };
     let t = std::time::Instant::now();
     let all = rs::sessions(store, scope).await?;
+    crate::phases::mark("skills sessions");
     if t.elapsed() > std::time::Duration::from_secs(2) {
         eprintln!(
             "skills: reading {}'s {} sessions took {} ms",
@@ -9879,12 +9890,19 @@ async fn skill_review_op(
             };
             let t = std::time::Instant::now();
             let skills = rs::skills_of(session, store, who, origin).await?;
+            crate::phases::mark("skills read");
             let read = t.elapsed();
             let graded = rs::grade_many(store, scope, who, &skills, &all).await?;
+            crate::phases::mark("skills graded");
             let tallied = t.elapsed();
             let proposals = rs::proposals(session, store, &skills).await?;
+            crate::phases::mark("skills proposals");
             eprintln!(
-                "skills list in {scope}: {} skills ({} sessions), read {} ms, graded {} ms, proposals {} ms",
+                "skills list in {scope} ({}): {} skills ({} sessions), read {} ms, graded {} ms, proposals {} ms",
+                args["origin"]
+                    .as_str()
+                    .filter(|_| origin.is_some())
+                    .unwrap_or("all"),
                 skills.len(),
                 all.len(),
                 read.as_millis(),
