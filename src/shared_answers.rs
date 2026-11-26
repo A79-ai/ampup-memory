@@ -13,7 +13,11 @@
 //!   ([`scope_state_label`]). Every removal (a forget, a delete, a retraction, a
 //!   narrowed ACL, a retention policy, an erasure, an offboarding) writes or rewrites a table, so an answer worked
 //!   out before a removal is never found under the key of the state after it. `<class>` is a hash of who the answer
-//!   is for ([`reader_class`]): never a name in an object's path.
+//!   is for ([`class_for`]): never a name in an object's path.
+//! - **Who shares an answer** ([`class_for`], [`sharing`]): one reader alone unless
+//!   `AMPUP_MEMORY_SHARED_ANSWERS_CLASSES` is on ([`classes_on`]). Then a part that reads its reader only through what
+//!   the ACLs let them read is shared by every reader who holds the same of the ACL entries the states it reads name
+//!   (and one that doesn't read its reader at all by everyone): who reads the same, gets the same answer.
 //! - **Read before** ([`Snapshots::read`]): the snapshot ids are read before the state the answer is worked out from
 //!   is pinned, as [`crate::kept_answers::Mark`] is. A table only moves forward, so the answer then holds at least
 //!   what its key names: ids older than the answer are safe (it may show a little more than its state), ids newer
@@ -44,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use bytes::Bytes;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{Principal, Scope, Store};
@@ -804,12 +809,129 @@ pub fn part_key(
     key(scope, part, class, tables, snapshots, hour)
 }
 
-/// Who an answer is for, as a string the key hashes: for now the reader exactly, as a kept answer's key names them
-/// ([`crate::kept_answers::reader_key`]: who, and every group they read as), so no answer is shared between readers.
-/// A caller whose answer also turns on how the reader signed in or what the directory lets them read (Home's admin
-/// parts) appends that, as Home's own key does.
+/// Who an answer is for, as a string the key hashes: the reader exactly, as a kept answer's key names them
+/// ([`crate::kept_answers::reader_key`]: who, and every token they read with), so no answer is shared between
+/// readers. Written as JSON: a reader's groups come from their IdP and aren't checked as an ACL's entries are, so no
+/// separator could tell a group `a,group:b` from groups `a` and `b`. A caller whose answer also turns on how the
+/// reader signed in or what the directory lets them read (Home's admin parts) appends that, as Home's own key does.
+/// [`class_for`] is the class of one of Home's parts, which may be wider.
 pub fn reader_class(who: &Principal) -> String {
-    crate::kept_answers::reader_key(who)
+    let mut tokens = who.tokens().to_vec();
+    tokens.sort();
+    json!([who.user(), tokens]).to_string()
+}
+
+/// The environment variable that lets readers share answers ([`class_for`]): `on`, or `off` (the default: every
+/// answer is one reader's).
+pub const CLASSES_ENV: &str = "AMPUP_MEMORY_SHARED_ANSWERS_CLASSES";
+
+/// Whether readers may share answers ([`CLASSES_ENV`]), read once: off unless it says `on` (or `true`, `1`).
+pub fn classes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var(CLASSES_ENV).unwrap_or_default();
+        match v.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" => true,
+            "" | "off" | "false" | "0" => false,
+            other => {
+                eprintln!("shared answers: {CLASSES_ENV}={other:?} is not on or off: off");
+                false
+            }
+        }
+    })
+}
+
+/// Who may share a part's answer ([`sharing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sharing {
+    /// Every reader of the scope: the answer reads nothing that turns on its reader.
+    Everyone,
+    /// Every reader who reads the same of each visibility state the answer reads ([`crate::Vis::reader_entries`]).
+    Visible,
+    /// The reader alone ([`reader_class`]).
+    Reader,
+}
+
+/// Who may share the answer of Home's part `part`, found by following each part's op to everything it reads of its
+/// reader. The proof for [`Sharing::Visible`]: a part's answer is a function of the states it reads and of its
+/// reader, and the reader is read only through the episodes each state lets them read ([`crate::Vis`]'s `seen`, the
+/// OR of the ACL index's bitmaps of their tokens). A token no episode of a state names adds nothing to that OR, so
+/// the reader's tokens that some episode names ([`crate::auth::AclIndex::matched`], with the token of a reader of
+/// everything) decide it: two readers with the same ones read the same episodes, facts and documents of the state,
+/// and get the same answer. In particular `*` and `user:<id>`, in every reader's tokens, count only where an ACL of
+/// the state names them: a reader no ACL names by their id shares with their colleagues of the same groups, one an
+/// ACL names has a class of their own.
+///
+/// - `schema`: how many types main's schema declares, the same for every reader of the scope ([`Sharing::Everyone`]).
+/// - `branches` (`browse {op: "branches"}`): each branch's compiled skills the reader may read, through
+///   `Session::documents` (`Vis::version_at`, `Vis::can_see_episode`), only `seen` ([`Sharing::Visible`], of main's
+///   state and every other branch's it reads: [`class_for`]).
+/// - Every other part reads its reader by who they are, beyond what the ACLs grant ([`Sharing::Reader`]):
+///   - `counts`: the sessions folder counts the sessions whose source names the reader as author (`browse::filed`),
+///     whatever their ACL (one shared with a team is the author's alone there), and the advice their own space's
+///     (`advice::Space::mine`);
+///   - `week`: the advice served counts the sessions the reader asked (`advice::usage`, the answer log's `asker`,
+///     which no ACL names), and their own notes;
+///   - `lessons`: the reader's own lessons and sessions (`lessons::run`, `me`);
+///   - `conflicts`: those on the entities the reader owns (`conflict_ops`, the owners against `me`);
+///   - `proposals` (those waiting on the reader), `dream` and `activity` (an org's admins): who they are and their
+///     standing, as Home's own key has them.
+pub fn sharing(part: &str) -> Sharing {
+    match part {
+        "schema" => Sharing::Everyone,
+        "branches" => Sharing::Visible,
+        _ => Sharing::Reader,
+    }
+}
+
+/// The class of Home's part `part` for reader `who` in `scope`, as the key ([`part_key`]) takes it: with
+/// [`classes_on`], who may share it ([`sharing`]); else, and for a part each reader has their own of,
+/// [`reader_class`] followed by `standing` (what else the answer turns on of the reader: how they signed in,
+/// whether they read everyone's sessions, what the directory lets them read, as Home's key has them).
+///
+/// A [`Sharing::Visible`] class is of the states the answer reads: main's as it is now and every other branch's
+/// built here, as `branches` pins them, written as JSON. An ACL entry holds no `,` (`validate_acl_entry`) and a
+/// branch's name no `=` or newline (`Store::make_branch`), but JSON keeps the class unambiguous whatever they allow.
+/// Worked out before the answer (for the get) and again after it (for the put): put only when both are the same
+/// and name every branch the answer counts skills on, so the class is of every state the answer read (a branch's
+/// state built while it was worked out moves it). A branch not built here is left out, so a server holding other
+/// branches' states than the answer's has another class and shares nothing. One holding an older state of the same
+/// branches may count fewer of a reader's tokens, never more: their tokens are then a superset of the answer's
+/// reader's on every state it read, so the answer may show them less than they read, never more.
+pub async fn class_for(
+    store: &Store,
+    scope: &Scope,
+    part: &str,
+    who: &Principal,
+    standing: &str,
+) -> Result<String> {
+    let sharing = match classes_on() {
+        true => sharing(part),
+        false => Sharing::Reader,
+    };
+    Ok(match sharing {
+        Sharing::Reader => format!("reader\n{}\n{standing}", reader_class(who)),
+        Sharing::Everyone => "everyone".to_string(),
+        Sharing::Visible => {
+            let mut branches: Vec<String> =
+                store.branch_heads_held(scope).await?.into_keys().collect();
+            branches.retain(|b| b != crate::MAIN);
+            branches.sort();
+            let main = store.lagging_visibility(scope, crate::MAIN).await?;
+            let others = futures::future::try_join_all(
+                branches.iter().map(|b| store.pin_if_built(scope, b)),
+            )
+            .await?;
+            let mut states = vec![json!([crate::MAIN, main.reader_entries(who)])];
+            for (b, s) in branches.iter().zip(others) {
+                // A branch not built is read by no answer: none of its tokens counts.
+                if let Some(s) = s {
+                    states.push(json!([b, s.vis().reader_entries(who)]));
+                }
+            }
+            format!("visible\n{}", Value::Array(states))
+        }
+    })
 }
 
 /// How long an answer worked out from visibility state `vis` may be kept: at most [`TTL`], and never past when the

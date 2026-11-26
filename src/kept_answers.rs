@@ -19,8 +19,13 @@
 //!   never shows what was taken away.
 //! - The loss count and the facts table are read before the state the answer reads is pinned ([`Mark`]): a
 //!   removal that ends while an answer is worked out leaves that answer behind.
-//! - An answer is one reader's: its key names the reader exactly (who, and every group they read as), so no reader
-//!   is ever answered what was worked out for another, wider or narrower.
+//! - An answer kept here is one reader's: its key names the reader exactly (who, and every group they read as), so
+//!   no reader is ever answered what was worked out for another, wider or narrower. An answer shared between
+//!   servers ([`crate::shared_answers`]) is too, unless `AMPUP_MEMORY_SHARED_ANSWERS_CLASSES` is on: then a part
+//!   that reads its reader only through what the ACLs let them read is shared by the readers who hold the same of
+//!   the ACL entries the states it reads name, who read exactly the same of them, and a part that reads nothing of
+//!   its reader by every reader of the scope ([`crate::shared_answers::class_for`]). A part that reads who its reader
+//!   is (their sessions, their own advice, what they own, their standing) stays one reader's.
 //! - A change this server makes to what these read (a conflict resolved, a proposal decided, a dream decision
 //!   undone or applied, an owner set) drops the scope's answers ([`changed`]): its maker's next read is worked out
 //!   on it. Another server's change reaches this one's readers as any write does, within [`STALE`].

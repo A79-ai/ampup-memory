@@ -2696,6 +2696,13 @@ impl Vis {
         b
     }
 
+    /// What of the reader this state reads: their ACL tokens that grant an episode here, and whether they read
+    /// everything ([`auth::AclIndex::matched`]). Every read of a state that turns on its reader goes through
+    /// [`Vis::seen`], the episodes these grant, so two readers with the same ones read the same of this state.
+    pub fn reader_entries(&self, who: &Principal) -> Vec<String> {
+        self.index.matched(&who.tokens)
+    }
+
     /// Every episode the reader may see, when there are at most `max`: a narrow reader's whole visible set,
     /// which search hands to the index as a prefilter instead of ranking everyone's and filtering after.
     /// `None` for a wide reader, who is filtered after ranking.
