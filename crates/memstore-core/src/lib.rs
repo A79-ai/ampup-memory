@@ -1382,6 +1382,9 @@ fn same_readers(a: &[String], b: &[String]) -> bool {
     a == b
 }
 
+/// The closures table's place in a [`VisStamp`].
+const CLOSED: usize = 4;
+
 /// Why a lagging state isn't served ([`Vis::only_added`]), by the side table written since it was built.
 const SIDE_WRITTEN: [&str; 6] = [
     "a quote written",
@@ -2124,6 +2127,13 @@ impl Vis {
     /// merge: this state's sets with the new commits and their episodes added. A merge can publish a proposal and
     /// so change approvals, which only a build reads; it, and whatever `only_added` refuses, says why a build is
     /// needed instead.
+    ///
+    /// A closure written or committed since is no reason to build in full: of all a build reads, a closure changes
+    /// the closures alone (a fact's end for the readers of its episode; [`Vis::lost_since`] counts none), so they
+    /// are read again as a build reads them ([`closures_of`]) when a row was written since or a new commit holds
+    /// one, and kept otherwise. The state made here holds the closure, unlike the last state a lagging read is
+    /// served: only a read that may be served past endings takes that one ([`Vis::only_added_past`]), and every
+    /// other refuses it ([`Vis::only_added`]).
     fn extended(
         &self,
         ns: &str,
@@ -2132,7 +2142,21 @@ impl Vis {
         print: LedgerPrint,
         read_at: Instant,
     ) -> std::result::Result<Vis, &'static str> {
-        let added = self.only_added(ns, built_from, now)?;
+        // Everything but the closures is looked at as `only_added` looks at it: the closures' place left empty in
+        // both, so neither a closure row written since nor one written before its commit refuses.
+        let (mut from, mut to) = (built_from.clone(), now.clone());
+        let none: Arc<Vec<RecordBatch>> = Arc::default();
+        (from[CLOSED], to[CLOSED]) = (none.clone(), none);
+        let added = self.only_added(ns, &from, &to)?;
+        // The closures change when a row was written since, or a new commit holds one written before it landed.
+        let closed = !Arc::ptr_eq(&built_from[CLOSED], &now[CLOSED])
+            || (!added.commits.is_empty()
+                && now[CLOSED].iter().any(|b| {
+                    b.column_by_name("commit_id").is_some_and(|c| {
+                        let c = c.as_string::<i32>();
+                        (0..c.len()).any(|i| added.commits.contains(c.value(i)))
+                    })
+                }));
         let ledger = added_batches(&built_from[0], &now[0]).ok_or("the ledger rewritten")?;
         let new_batches: HashSet<usize> = added_batches(&built_from[1], &now[1])
             .ok_or("the episodes rewritten")?
@@ -2407,6 +2431,10 @@ impl Vis {
         acls.extend(new_acls);
         let mut retracted = self.retracted.clone();
         retracted.extend(hidden);
+        let closures = match closed {
+            true => closures_of(&now[CLOSED], &committed),
+            false => self.closures.clone(),
+        };
         Ok(Vis {
             committed,
             acls,
@@ -2414,7 +2442,7 @@ impl Vis {
             quotes: self.quotes.clone(),
             schema: self.schema.clone(),
             schemas: self.schemas.clone(),
-            closures: self.closures.clone(),
+            closures,
             merges,
             approved: self.approved.clone(),
             conflicts,
@@ -9543,34 +9571,8 @@ impl Store {
                 .map(|(_, _, body)| schema::Schema::parse(&body).map(Arc::new))
                 .collect::<Result<Vec<_>>>()?;
             let schema = schemas.last().cloned();
-            // Closures: every committed row per fact, newest recorded first. Which one applies
-            // depends on the reader (see `Vis::valid_to`).
-            let mut ends: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
-            for b in closures.iter() {
-                let (commit, fid, episode) = (
-                    strings(b, "commit_id"),
-                    strings(b, "fact_id"),
-                    strings(b, "episode_id"),
-                );
-                let (end, at) = (timestamps(b, "valid_to"), timestamps(b, "recorded_at"));
-                for i in 0..b.num_rows() {
-                    if let Some(end) = end[i]
-                        && committed.contains(&commit[i])
-                    {
-                        let t = at[i].unwrap_or_default();
-                        ends.entry(fid[i].clone())
-                            .or_default()
-                            .push((t, end, episode[i].clone()));
-                    }
-                }
-            }
-            let closures = ends
-                .into_iter()
-                .map(|(f, mut rows)| {
-                    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
-                    (f, rows.into_iter().map(|(_, end, ep)| (end, ep)).collect())
-                })
-                .collect();
+            // Closures: every committed row per fact, newest recorded first.
+            let closures = closures_of(&closures, &committed);
             step("schemas and closures");
             actors.retain(|c, _| committed.contains(c));
             let mut vis = Vis {
@@ -11702,6 +11704,39 @@ impl Store {
             .await
             .with_context(|| format!("load table {ns}.{name}"))
     }
+}
+
+/// The committed closures by fact id, newest recorded first: (when it ended, the episode that shows it), from the
+/// closures table's rows. Which one applies depends on the reader ([`Vis::valid_to`]).
+fn closures_of(
+    rows: &[RecordBatch],
+    committed: &HashSet<String>,
+) -> HashMap<String, Vec<(i64, String)>> {
+    let mut ends: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
+    for b in rows {
+        let (commit, fid, episode) = (
+            strings(b, "commit_id"),
+            strings(b, "fact_id"),
+            strings(b, "episode_id"),
+        );
+        let (end, at) = (timestamps(b, "valid_to"), timestamps(b, "recorded_at"));
+        for i in 0..b.num_rows() {
+            if let Some(end) = end[i]
+                && committed.contains(&commit[i])
+            {
+                let t = at[i].unwrap_or_default();
+                ends.entry(fid[i].clone())
+                    .or_default()
+                    .push((t, end, episode[i].clone()));
+            }
+        }
+    }
+    ends.into_iter()
+        .map(|(f, mut rows)| {
+            rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+            (f, rows.into_iter().map(|(_, end, ep)| (end, ep)).collect())
+        })
+        .collect()
 }
 
 /// The newest ACL per episode from (episode, recorded_at, acl) rows; rows tied at the newest time are unioned.
