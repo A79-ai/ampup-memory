@@ -1322,6 +1322,12 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     json!({"op": "sources", "top": 20}),
                     Want::Facts,
                 ),
+                // Again, answered from what was kept for this caller: never another's.
+                (
+                    "/browse",
+                    json!({"op": "sources", "top": 20}),
+                    Want::Facts,
+                ),
                 // The sessions folder and the advice page, each twice: the second answered from what was
                 // kept for this caller, never another's.
                 (

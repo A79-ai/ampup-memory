@@ -45,38 +45,106 @@ struct Tally {
     entities: HashMap<String, usize>,
 }
 
-/// Answers `{op: "sources", prefixes?, top?}` as `who`.
+/// Each reader's answer, by memory state ([`crate::kept_answers`]): a page's summary (a console shows it beside
+/// each connected source, and asks again every minute), answered at once on a return visit within the hour while
+/// the next is worked out, never past a loss.
+static KEPT: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
+
+/// Answers `{op: "sources", prefixes?, top?, since?}` as `who`: on main as it is now, kept by memory state (it reads
+/// every episode and every fact the caller may read), by the reader (who, and every group they read as) and what
+/// they asked; on a branch or at a past state, worked out each time.
 pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value) -> Result<Value> {
-    let prefixes: Option<Vec<String>> = match &req["prefixes"] {
-        Value::Null => None,
-        Value::Array(a) => Some(
-            a.iter()
-                .map(|s| s.as_str().filter(|s| !s.is_empty()).map(String::from))
-                .collect::<Option<_>>()
-                .ok_or_else(|| bad("prefixes is a list of source prefixes"))?,
-        ),
-        _ => return Err(bad("prefixes is a list of source prefixes")),
+    let ask = Ask::of(req)?;
+    let at = match session.on_main_now() {
+        true => {
+            let mark = crate::kept_answers::Mark::read(store, session.scope()).await?;
+            let now = store
+                .lagging_visibility(session.scope(), crate::MAIN)
+                .await?;
+            std::ptr::eq(session.vis(), &*now).then(|| crate::kept_answers::At::of(mark, &now))
+        }
+        false => None,
     };
-    if prefixes.as_ref().is_some_and(|p| p.len() > MAX_PREFIXES) {
-        return Err(bad(format!("at most {MAX_PREFIXES} prefixes")));
+    crate::phases::mark("sources state");
+    let Some(at) = at else {
+        return tally(store, session, who, &ask).await;
+    };
+    let key = format!(
+        "{}\n{}\n{}\n{}",
+        crate::kept_answers::reader_key(who),
+        ask.prefixes
+            .as_ref()
+            .map_or_else(|| "*".to_string(), |p| p.join("\u{1f}")),
+        ask.top,
+        ask.since.map_or_else(|| "-".to_string(), |s| s.to_string())
+    );
+    let (store2, session2, who2) = (store.clone(), session.clone(), who.clone());
+    let answer = KEPT
+        .get(
+            &session.scope().namespace(),
+            &key,
+            at,
+            true,
+            || async move { tally(&store2, &session2, &who2, &ask).await },
+        )
+        .await?;
+    crate::phases::mark("sources answered");
+    Ok((*answer).clone())
+}
+
+/// What a `sources` request asks.
+struct Ask {
+    prefixes: Option<Vec<String>>,
+    top: usize,
+    since: Option<i64>,
+}
+
+impl Ask {
+    fn of(req: &Value) -> Result<Ask> {
+        let prefixes: Option<Vec<String>> = match &req["prefixes"] {
+            Value::Null => None,
+            Value::Array(a) => Some(
+                a.iter()
+                    .map(|s| s.as_str().filter(|s| !s.is_empty()).map(String::from))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| bad("prefixes is a list of source prefixes"))?,
+            ),
+            _ => return Err(bad("prefixes is a list of source prefixes")),
+        };
+        if prefixes.as_ref().is_some_and(|p| p.len() > MAX_PREFIXES) {
+            return Err(bad(format!("at most {MAX_PREFIXES} prefixes")));
+        }
+        let top = match &req["top"] {
+            Value::Null => TOP,
+            v => v
+                .as_u64()
+                .filter(|n| *n as usize <= MAX_TOP)
+                .ok_or_else(|| bad(format!("top is a whole number, 0 to {MAX_TOP}")))?
+                as usize,
+        };
+        // `since` (µs): also count each source's episodes that happened at or after it, so a caller sees what a window holds.
+        let since = match &req["since"] {
+            Value::Null => None,
+            v => Some(
+                v.as_i64()
+                    .ok_or_else(|| bad("since is a time in microseconds"))?,
+            ),
+        };
+        Ok(Ask {
+            prefixes,
+            top,
+            since,
+        })
     }
-    let top = match &req["top"] {
-        Value::Null => TOP,
-        v => v
-            .as_u64()
-            .filter(|n| *n as usize <= MAX_TOP)
-            .ok_or_else(|| bad(format!("top is a whole number, 0 to {MAX_TOP}")))?
-            as usize,
-    };
-    // `since` (µs): also count each source's episodes that happened at or after it, so a caller sees what a window holds.
-    let since = match &req["since"] {
-        Value::Null => None,
-        v => Some(
-            v.as_i64()
-                .ok_or_else(|| bad("since is a time in microseconds"))?,
-        ),
-    };
+}
+
+/// The answer to `ask`, worked out from every episode and fact `who` reads in `session`.
+async fn tally(store: &Store, session: &Session, who: &Principal, ask: &Ask) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let (prefixes, top, since) = (&ask.prefixes, ask.top, ask.since);
     let (eps, facts) = tokio::try_join!(episodes(store, session, who), facts(store, session, who))?;
+    let read = started.elapsed();
 
     // Each source's key, and which keys each episode the caller reads counts toward.
     let mut keys: Vec<String> = prefixes.clone().unwrap_or_default();
@@ -88,7 +156,7 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value)
     let mut of_episode: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut tallies: Vec<Tally> = keys.iter().map(|_| Tally::default()).collect();
     for e in &eps {
-        let at: Vec<usize> = match &prefixes {
+        let at: Vec<usize> = match prefixes {
             Some(p) => p
                 .iter()
                 .enumerate()
@@ -174,6 +242,17 @@ pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value)
             v
         })
         .collect();
+    // Worked out away from the request that asked (a kept answer's work), so its steps are said here when slow.
+    if started.elapsed() > std::time::Duration::from_secs(1) {
+        eprintln!(
+            "slow sources tally: {} in {} ms ({} episodes and {} facts read in {} ms)",
+            session.scope(),
+            started.elapsed().as_millis(),
+            eps.len(),
+            facts.len(),
+            read.as_millis()
+        );
+    }
     Ok(json!({"sources": sources}))
 }
 
