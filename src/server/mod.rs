@@ -9855,19 +9855,43 @@ async fn skill_review_op(
         })));
         v
     };
+    let t = std::time::Instant::now();
     let all = rs::sessions(store, scope).await?;
+    if t.elapsed() > std::time::Duration::from_secs(2) {
+        eprintln!(
+            "skills: reading {}'s {} sessions took {} ms",
+            scope,
+            all.len(),
+            t.elapsed().as_millis()
+        );
+    }
     match args["op"].as_str().unwrap_or("list") {
         "list" => {
-            let origin = args["origin"].as_str();
-            let mut out = vec![];
-            for s in rs::skills(session, store, who).await? {
-                if origin.is_some_and(|o| json!(s.origin) != json!(o)) {
-                    continue;
-                }
-                let (g, _) = rs::grade(store, scope, who, &s, &all).await?;
-                let p = rs::proposal(session, store, &s).await?;
-                out.push(summary(&s, &g, &p));
-            }
+            let origin = match args["origin"].as_str() {
+                Some("repo") => Some(rs::Origin::Repo),
+                Some("compiled") => Some(rs::Origin::Compiled),
+                _ => None,
+            };
+            let t = std::time::Instant::now();
+            let skills = rs::skills_of(session, store, who, origin).await?;
+            let read = t.elapsed();
+            let graded = rs::grade_many(store, scope, who, &skills, &all).await?;
+            let tallied = t.elapsed();
+            let proposals = rs::proposals(session, store, &skills).await?;
+            eprintln!(
+                "skills list in {scope}: {} skills ({} sessions), read {} ms, graded {} ms, proposals {} ms",
+                skills.len(),
+                all.len(),
+                read.as_millis(),
+                (tallied - read).as_millis(),
+                (t.elapsed() - tallied).as_millis()
+            );
+            let out: Vec<Value> = skills
+                .iter()
+                .zip(&graded)
+                .zip(&proposals)
+                .map(|((s, (g, _)), p)| summary(s, g, p))
+                .collect();
             Ok(json!({"skills": out, "may_review": may_review}))
         }
         "get" => {
