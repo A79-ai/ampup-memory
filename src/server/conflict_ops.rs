@@ -10,6 +10,8 @@
 //!   (every value of it in dispute, and the pairs of them recorded in conflict), with the owner of each thing and
 //!   whether the caller may settle it, a page at a time (`limit`, at most 200; `after`, the last page's `next`)
 //!   with the `total`, and `total_groups` and `total_pairs` beside it; `by: "pair"` lists one per pair instead;
+//!   `view: "rows"` lists each as a list's row shows it (its first two values, shortened, and how many values
+//!   disagree), `view: "count"` answers only the `total`, and `predicate` (with `entity`) one attribute's;
 //! - `resolve_conflict` (the thing's owner, or an org admin): keep one fact, or state the value, which ends both.
 //!   What loses is ended, not deleted: history keeps it. The ending cites the engine's record of the resolution (ids
 //!   only), and where the thing is owned it goes through owner review, approved by the one resolving it.
@@ -330,6 +332,12 @@ async fn list(
             as usize,
     };
     let after = req["after"].as_str().filter(|a| !a.is_empty());
+    let view = match req["view"].as_str().unwrap_or_default() {
+        "" | "full" => View::Full,
+        "rows" => View::Rows,
+        "count" => View::Count,
+        _ => return Err(Invalid("view is full (the default), rows or count".into()).into()),
+    };
     // Shown and filtered by, not acted on: as this server holds them.
     let owners: HashMap<String, String> = store
         .entity_owners_held(scope)
@@ -350,16 +358,20 @@ async fn list(
                 eprintln!("conflicts in {scope} not worked out ahead: {e:#}");
             }
         });
-        return Ok(json!({"conflicts": [], "total": 0, "next": null}));
+        return Ok(match view {
+            View::Count => json!({"total": 0}),
+            _ => json!({"conflicts": [], "total": 0, "next": null}),
+        });
     }
     let (session, facts) = conflicted(store, who, scope).await?;
     let vis = session.vis();
     crate::phases::mark("conflicts read");
     let open: HashMap<&str, &Fact> = facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
     let entity = req["entity"].as_str().filter(|e| !e.is_empty());
+    let predicate = req["predicate"].as_str().filter(|p| !p.is_empty());
     let mut pairs: Vec<(String, &Fact, &Fact)> = vec![];
     for a in open.values() {
-        if entity.is_some_and(|e| e != a.entity) {
+        if entity.is_some_and(|e| e != a.entity) || predicate.is_some_and(|p| p != a.predicate) {
             continue;
         }
         if mine && owners.get(&a.entity) != Some(&me) {
@@ -424,10 +436,26 @@ async fn list(
             .collect(),
     };
     let total = listed.len();
+    // The Review page's count, and Home's: the number, without a page.
+    if view == View::Count {
+        return Ok(json!({"total": total}));
+    }
     let from = after.map_or(0, |a| listed.partition_point(|p| p.0.as_str() <= a));
     let to = (from + limit).min(total);
     let next = (to < total).then(|| listed[to - 1].0.clone());
     let page: Vec<_> = listed.drain(from..to).collect();
+    // A list's rows: what each shows, with no source read. Opening one reads it in full (`entity` and `predicate`).
+    if view == View::Rows {
+        let rows: Vec<Value> = page
+            .iter()
+            .map(|(_, sides, _)| {
+                json!({"entity": sides[0].entity, "predicate": sides[0].predicate,
+                    "values": sides.iter().take(2).map(|f| short(&f.value)).collect::<Vec<_>>(),
+                    "count": sides.len()})
+            })
+            .collect();
+        return Ok(json!({"conflicts": rows, "total": total, "next": next}));
+    }
     // Where each side was said, for the page's facts only.
     let eps: Vec<String> = page
         .iter()
@@ -601,6 +629,26 @@ async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<
         .filter(|(commit, f)| f.valid_to.is_none() && vis.allows(commit, f, who, Some(i64::MAX)))
         .map(|(_, f)| vis.annotate(f, who))
         .collect())
+}
+
+/// How `list_conflicts` answers: each conflict in full (its sides with their sources and quotes, the pairs, the owner
+/// and whether the caller may settle it), each as a list's row shows it, or only how many there are.
+#[derive(PartialEq)]
+enum View {
+    Full,
+    Rows,
+    Count,
+}
+
+/// Most characters of a value a list's row shows.
+const ROW_VALUE: usize = 80;
+
+/// `v` as a list's row shows it: its first [`ROW_VALUE`] characters, and an ellipsis where it goes on.
+fn short(v: &str) -> String {
+    match v.char_indices().nth(ROW_VALUE) {
+        Some((at, _)) => format!("{}…", v[..at].trim_end()),
+        None => v.to_string(),
+    }
 }
 
 /// A listed conflict: its cursor key, its sides (the first two a recorded pair) and the pairs recorded among them.

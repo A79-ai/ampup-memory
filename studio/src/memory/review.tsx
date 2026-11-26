@@ -20,7 +20,8 @@ import {
   type Change,
   type Conflict,
   type ConflictCheck,
-  type ConflictPage,
+  type ConflictRow,
+  type ConflictRowPage,
   type ConflictSide,
   type DreamDecision,
   type DreamKind,
@@ -188,10 +189,10 @@ function Inbox({
 }) {
   const key = JSON.stringify([sel.org, sel.team]);
   const ps = useRead(() => review.proposals(sel), [key]);
-  // Every conflict the reader may see, for the tab: only its total.
-  const cs = useRead(() => review.conflicts(sel, { limit: 1 }), [key]);
-  // The conflicts on what the reader owns: Needs you lists a page of them and counts them all, as Home does.
-  const own = useRead(() => review.conflicts(sel, { mine: true, limit: CONFLICT_PAGE }), [key]);
+  // Every conflict the reader may see, for the tab: only how many.
+  const cs = useRead(() => review.conflictCount(sel), [key]);
+  // The conflicts on what the reader owns: Needs you lists a page of them as rows and counts them all, as Home does.
+  const own = useRead(() => review.conflictRows(sel, { mine: true, limit: CONFLICT_PAGE }), [key]);
   // The dream's decisions are its builders' (an org admin's): counts and the last pass, for the tabs and banner, and
   // the first page of those waiting (Needs you reads the rest a page at a time).
   const ds = useRead(
@@ -286,9 +287,7 @@ function Inbox({
         onClick={() => setView("conflicts")}
       >
         Conflicts
-        {cs.data && cs.data.total > 0 && (
-          <span className="rv-n">{cs.data.total.toLocaleString()}</span>
-        )}
+        {cs.data ? <span className="rv-n">{cs.data.toLocaleString()}</span> : null}
       </button>
     </div>
   );
@@ -333,7 +332,7 @@ function Inbox({
             proposalsLoading={!ps.data}
             dream={ds}
             conflicts={own}
-            allConflicts={cs.data?.total}
+            allConflicts={cs.data}
             schema={schema}
             onSeeConflicts={(mine) => {
               setView("conflicts");
@@ -527,8 +526,8 @@ function NeedsYou({
   mine: ProposalSummary[];
   proposalsLoading: boolean;
   dream: Read<DreamList | null>;
-  /** A page of the conflicts on what the reader owns, with how many there are in all. */
-  conflicts: Read<ConflictPage>;
+  /** A page of the conflicts on what the reader owns, as rows, with how many there are in all. */
+  conflicts: Read<ConflictRowPage>;
   /** How many conflicts the reader may see in all, theirs or not. */
   allConflicts?: number;
   schema?: Map<string, OrgType>;
@@ -562,7 +561,7 @@ function NeedsYou({
       () => setMore((m) => ({ ...m, loading: false })),
     );
   };
-  const mineToSettle = conflicts.data?.conflicts ?? [];
+  const mineToSettle = conflicts.data?.rows ?? [];
   const ownN = conflicts.data?.total ?? 0;
   // The conflicts on things others own (or no one does): not the reader's to do, though an admin may settle them.
   const othersN = Math.max(0, (allConflicts ?? 0) - ownN);
@@ -653,14 +652,14 @@ function NeedsYou({
           {!conflicts.data ? (
             <Skeleton rows={2} title={false} />
           ) : (
-            <div className="rv-conflicts">
+            <div className="card rv-rows rv-conflict-rows">
               {mineToSettle.map((c) => (
-                <ConflictCard
-                  key={`${c.facts[0].fact_id}:${c.facts[1].fact_id}`}
+                <ConflictRowView
+                  key={`${c.entity}\u001f${c.predicate}`}
                   sel={sel}
-                  c={c}
+                  row={c}
                   me={me}
-                  values={closedValues(schema, c.entity, c.predicate)}
+                  schema={schema}
                   onFocus={onFocus}
                 />
               ))}
@@ -1191,7 +1190,7 @@ export function ProposalRow({
 type Read<T> = ReturnType<typeof useRead<T>>;
 
 /** How many conflicts one page shows. */
-const CONFLICT_PAGE = 50;
+const CONFLICT_PAGE = 20;
 /** The dream's decisions waiting for a builder that Needs you reads at a time. */
 const WAITING_PAGE = 30;
 
@@ -1207,7 +1206,7 @@ function Conflicts({
   me?: string;
   admin: boolean;
   /** How many conflicts the reader may see in all, read by the inbox for its tab. */
-  count: Read<ConflictPage>;
+  count: Read<number>;
   schema?: Map<string, OrgType>;
   onFocus: (f: Focus) => void;
 }) {
@@ -1216,23 +1215,23 @@ function Conflicts({
   const [mine, setMine] = useFlag("mine");
   // The first page; "Show more" adds the next ones after it, and a reload starts again from the first.
   const r = useRead(
-    () => review.conflicts(sel, { mine: mine || undefined, limit: CONFLICT_PAGE }),
+    () => review.conflictRows(sel, { mine: mine || undefined, limit: CONFLICT_PAGE }),
     [key, mine],
   );
   const [more, setMore] = useState<{
-    of?: ConflictPage;
-    pages: ConflictPage[];
+    of?: ConflictRowPage;
+    pages: ConflictRowPage[];
     busy: boolean;
     error?: string;
   }>({ pages: [], busy: false });
   const pages = r.data ? [r.data, ...(more.of === r.data ? more.pages : [])] : [];
   const last = pages[pages.length - 1];
-  const list = r.data ? pages.flatMap((p) => p.conflicts) : undefined;
+  const list = r.data ? pages.flatMap((p) => p.rows) : undefined;
   const showMore = () => {
     if (!r.data || !last?.next) return;
     const of = r.data;
     setMore((m) => ({ ...m, busy: true, error: undefined }));
-    review.conflicts(sel, { mine: mine || undefined, limit: CONFLICT_PAGE, after: last.next }).then(
+    review.conflictRows(sel, { mine: mine || undefined, limit: CONFLICT_PAGE, after: last.next }).then(
       (p) =>
         setMore((m) => ({
           of,
@@ -1276,9 +1275,7 @@ function Conflicts({
                 onClick={() => setMine(m)}
               >
                 {label}
-                {!m && count.data && count.data.total > 0 && (
-                  <span className="rv-n">{count.data.total}</span>
-                )}
+                {!m && count.data ? <span className="rv-n">{count.data}</span> : null}
               </button>
             ))}
           </div>
@@ -1296,16 +1293,18 @@ function Conflicts({
           </EmptyState>
         ) : (
           <div className="rv-conflicts">
-            {list.map((c) => (
-              <ConflictCard
-                key={`${c.facts[0].fact_id}:${c.facts[1].fact_id}`}
-                sel={sel}
-                c={c}
-                me={me}
-                values={closedValues(schema, c.entity, c.predicate)}
-                onFocus={onFocus}
-              />
-            ))}
+            <div className="card rv-rows rv-conflict-rows">
+              {list.map((c) => (
+                <ConflictRowView
+                  key={`${c.entity}\u001f${c.predicate}`}
+                  sel={sel}
+                  row={c}
+                  me={me}
+                  schema={schema}
+                  onFocus={onFocus}
+                />
+              ))}
+            </div>
             {last?.next && (
               <button className="btn rv-more" onClick={showMore} disabled={more.busy}>
                 {more.busy
@@ -1337,6 +1336,98 @@ function Conflicts({
           </ul>
         </div>
       </aside>
+    </div>
+  );
+}
+
+/**
+ * One conflict as a list shows it: the thing, the attribute and its first two values. Opened, it reads the conflict in
+ * full (each side's source and quote, who may settle it) and settles it there.
+ */
+function ConflictRowView({
+  sel,
+  row,
+  me,
+  schema,
+  onFocus,
+}: {
+  sel: Selection;
+  row: ConflictRow;
+  me?: string;
+  schema?: Map<string, OrgType>;
+  onFocus: (f: Focus) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [full, setFull] = useState<{ c?: Conflict | null; error?: string }>({});
+  useEffect(() => {
+    if (!open || full.c !== undefined) return;
+    let live = true;
+    review.conflict(sel, row.entity, row.predicate).then(
+      (c) => live && setFull({ c }),
+      (e: unknown) => live && setFull({ error: errorOf(e) }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [open, full.c, sel, row.entity, row.predicate]);
+  const more = row.count - row.values.length;
+  return (
+    <div className={`rv-conflict-row ${open ? "rv-conflict-row-open" : ""}`}>
+      <button
+        className="list-row rv-row"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <Icon name={open ? "down" : "chevron"} size={13} />
+        <div className="list-main">
+          <div className="list-title">
+            <span className="mono" title={row.entity}>
+              {row.entity}
+            </span>{" "}
+            <span className="rv-pred" title={row.predicate}>
+              {humanize(row.predicate)}
+            </span>
+          </div>
+          <div className="list-sub rv-conflict-values">
+            {row.values.map((v, i) => (
+              <span key={i}>
+                {i > 0 && <span className="muted"> vs </span>}
+                <b>{v}</b>
+              </span>
+            ))}
+            {more > 0 && (
+              <span className="muted">
+                {" "}
+                and {more} more {more === 1 ? "value" : "values"}
+              </span>
+            )}
+          </div>
+        </div>
+      </button>
+      {open &&
+        (full.error ? (
+          <p className="error-text rv-small rv-conflict-open" role="alert">
+            {full.error}
+          </p>
+        ) : full.c === undefined ? (
+          <div className="rv-conflict-open">
+            <Skeleton rows={2} title={false} />
+          </div>
+        ) : full.c === null ? (
+          <p className="muted rv-small rv-conflict-open">
+            Already settled: the list shows it until it's read again.
+          </p>
+        ) : (
+          <div className="rv-conflict-open">
+            <ConflictCard
+              sel={sel}
+              c={full.c}
+              me={me}
+              values={closedValues(schema, full.c.entity, full.c.predicate)}
+              onFocus={onFocus}
+            />
+          </div>
+        ))}
     </div>
   );
 }

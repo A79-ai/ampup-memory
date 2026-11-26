@@ -706,7 +706,7 @@ async fn answer(
         }
     };
     let conflicts = async {
-        let c = admin(json!({"op": "list_conflicts", "mine": true, "limit": 1})).await;
+        let c = admin(json!({"op": "list_conflicts", "mine": true, "view": "count"})).await;
         crate::phases::mark("home conflicts");
         c.map(|c| c["result"]["total"].clone())
     };

@@ -954,6 +954,24 @@
   .rv-more {
     justify-self: center;
   }
+  /* A conflict as a list's row; opened, its card below it. */
+  .rv-conflict-row + .rv-conflict-row {
+    border-top: 1px solid var(--line);
+  }
+  .rv-conflict-row .list-row .icon {
+    color: var(--faint);
+    flex: none;
+  }
+  .rv-conflict-values b {
+    font-weight: 600;
+    color: var(--ink-2);
+  }
+  .rv-conflict-open {
+    padding: 0 var(--s4) var(--s3);
+  }
+  .rv-conflict-open .rv-conflict {
+    box-shadow: none;
+  }
   .rv-conflict {
     padding: var(--s3) var(--s4);
     display: grid;
