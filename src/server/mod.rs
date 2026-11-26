@@ -9894,7 +9894,10 @@ async fn skill_review_op(
             crate::phases::mark("skills proposals");
             eprintln!(
                 "skills list in {scope} ({}): {} skills ({} sessions), read {} ms, graded {} ms, proposals {} ms",
-                args["origin"].as_str().filter(|_| origin.is_some()).unwrap_or("all"),
+                args["origin"]
+                    .as_str()
+                    .filter(|_| origin.is_some())
+                    .unwrap_or("all"),
                 skills.len(),
                 all.len(),
                 read.as_millis(),
