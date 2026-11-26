@@ -2643,4 +2643,39 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     .await;
     assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("server's own"), "{body}");
+    // The connector's ops are the org's own ingest key's: another org's key gets nothing of acme's, whichever org it
+    // names; acme's own key lists only acme's.
+    let globex_feed = "msk_globex_feed_for_repo_skills_review_001";
+    let (status, body) = post(
+        &s,
+        "/admin",
+        ADMIN_KEY,
+        &json!({"op": "create_key", "org": "globex", "name": "feed", "role": "ingest", "key": globex_feed}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    for path in ["/skills/review?org=acme", "/skills/review"] {
+        for op in [
+            json!({"op": "connector_list"}),
+            json!({"op": "pr", "skill": other, "pr": {"state": "closed"}}),
+        ] {
+            let (status, body) = post(&s, path, globex_feed, &op).await;
+            if op["op"] == "pr" {
+                // Acme's skill isn't there to be found from globex.
+                assert!(
+                    status == 400 || status == 403,
+                    "{path} {op}: {status} {body}"
+                );
+                assert!(!body.to_string().contains("rotate-keys"), "{body}");
+            } else {
+                assert!(
+                    status != 200 || body["proposals"] == json!([]),
+                    "{path} {op}: {status} {body}"
+                );
+                assert!(!body.to_string().contains("ship-release"), "{path}: {body}");
+            }
+        }
+    }
+    let (status, body) = post(&s, "/skills/review", feed, &json!({"op": "connector_list"})).await;
+    assert_eq!(status, 200, "{body}");
 }

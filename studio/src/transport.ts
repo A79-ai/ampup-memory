@@ -101,6 +101,11 @@ export interface Capabilities {
   /** A connected repository's skills, graded and reviewed (`skills`): Repo skills. */
   repoSkills?: boolean;
   /**
+   * The host opens a pull request for a repository skill's proposed revision an admin approves (`skills`'s
+   * `approve`): a console with a GitHub connector. Without it, a proposal is copied by hand.
+   */
+  skillPrs?: boolean;
+  /**
    * Changing the memory: adding to it, deciding a review, resolving a conflict, handing an entity on, running a tool
    * that writes. Left out, it is probed: `/me` says whether the org holds the caller as a viewer, who only reads.
    * The controls that change something are hidden or disabled for a viewer (the server refuses them anyway).

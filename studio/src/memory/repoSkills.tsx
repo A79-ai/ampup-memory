@@ -28,7 +28,54 @@ type Proposal = {
   skill_md?: string | null;
   evidence?: { reviewed?: number; excerpts?: boolean };
   model?: string;
+  /** The pull request opened for it (an org's connector opens them), and what became of it. */
+  pr?: Pr | null;
+  /** An admin approved it for a pull request, which the connector opens next. */
+  approved?: { by: string; at: number } | null;
 };
+type Pr = {
+  number?: number;
+  url?: string;
+  state: "open" | "merged" | "closed";
+  reason?: string;
+};
+
+/** A proposal's pull request, as a chip linking to it on GitHub. */
+function PrChip({
+  pr,
+  approved,
+}: {
+  pr?: Pr | null;
+  approved?: Proposal["approved"];
+}) {
+  if (!pr) {
+    return approved ? (
+      <span className="rs-badge is-revise">
+        Approved · opening a pull request…
+      </span>
+    ) : null;
+  }
+  const label =
+    pr.state === "open"
+      ? "open"
+      : pr.state === "merged"
+        ? "merged"
+        : "closed without merging";
+  const chip = (
+    <span
+      className={`rs-badge ${pr.state === "merged" ? "is-keep" : pr.state === "open" ? "is-revise" : ""}`}
+    >
+      PR {pr.number ? `#${pr.number}` : ""} {label}
+    </span>
+  );
+  return pr.url ? (
+    <a href={pr.url} target="_blank" rel="noreferrer">
+      {chip}
+    </a>
+  ) : (
+    chip
+  );
+}
 type Summary = {
   key: string;
   name: string;
@@ -42,7 +89,7 @@ type Summary = {
   feedback: Tally;
   proposal: Pick<
     Proposal,
-    "verdict" | "summary" | "stale" | "proposed_at"
+    "verdict" | "summary" | "stale" | "proposed_at" | "pr" | "approved"
   > | null;
 };
 /** A skill's row in a list: what the row shows, the rest read when it is opened ([`Detail`]). */
@@ -76,6 +123,7 @@ const down = (t: Tally) => t.negative + t.very_negative;
 /** The badge a skill's latest proposal shows on the list. */
 function badge(p: Row["proposal"]) {
   if (!p) return null;
+  if (p.pr || p.approved) return <PrChip pr={p.pr} approved={p.approved} />;
   if (p.stale)
     return <span className="rs-badge">Skill changed since review</span>;
   return p.verdict === "revise" ? (
@@ -208,6 +256,21 @@ function SkillPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sel.org, sel.team, sel.branch, skill]);
 
+  const [opening, setOpening] = useState(false);
+  // Approving asks the host's connector to open (or update) the pull request; it says on the proposal once it has.
+  const approve = () => {
+    setOpening(true);
+    setError(null);
+    call<{ proposal: Proposal }>(sel, "skills", { op: "approve", skill })
+      .then((r) => {
+        setD((was) => (was ? { ...was, proposal: r.proposal } : was));
+        // The connector opens it in a few seconds: read again then, and once more.
+        setTimeout(load, 5000);
+        setTimeout(load, 15000);
+      })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setOpening(false));
+  };
   const review = () => {
     setReviewing(true);
     setError(null);
@@ -309,6 +372,7 @@ function SkillPage({
                 The skill changed since this review
               </span>
             )}
+            <PrChip pr={p.pr} approved={p.approved} />
             <span className="muted">
               {ago(p.proposed_at)} · read {p.evidence?.reviewed ?? 0} sessions
               {p.evidence?.excerpts ? " and what happened in them" : ""}
@@ -343,6 +407,25 @@ function SkillPage({
                   </button>
                 ))}
                 <span className="rs-grow" />
+                {d.may_review &&
+                  d.origin === "repo" &&
+                  !p.stale &&
+                  transport().capabilities.skillPrs === true && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={opening || (Boolean(p.approved) && !p.pr)}
+                      onClick={approve}
+                      title="Approve this revision: a pull request changing this SKILL.md is opened on GitHub"
+                    >
+                      <Icon name="branch" size={13} />{" "}
+                      {opening
+                        ? "Approving…"
+                        : p.pr?.state === "open"
+                          ? "Update pull request"
+                          : "Open pull request"}
+                    </button>
+                  )}
                 <button
                   type="button"
                   className="btn"
@@ -366,10 +449,20 @@ function SkillPage({
               )}
               <p className="muted rs-note">
                 {d.origin === "repo" ? (
-                  <>
-                    Nothing is written to {d.repo}: copy it into{" "}
-                    <code>{d.path}</code> and open a pull request, or leave it.
-                  </>
+                  transport().capabilities.skillPrs === true ? (
+                    <>
+                      Opening a pull request changes <code>{d.path}</code> in{" "}
+                      {d.repo} and nothing else; a person merges it on GitHub.
+                      Closing it unmerged tells the next review not to propose
+                      it again.
+                    </>
+                  ) : (
+                    <>
+                      Nothing is written to {d.repo}: copy it into{" "}
+                      <code>{d.path}</code> and open a pull request, or leave
+                      it.
+                    </>
+                  )
                 ) : (
                   <>
                     The compiled skill stays as its compile wrote it: what it
