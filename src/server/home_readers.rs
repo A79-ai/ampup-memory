@@ -22,9 +22,11 @@
 //! - **Primed.** At start, each scope's readers who still read it as they did (the directory still gives them the
 //!   scope, they aren't disabled) have their Home, their count and list of proposals and those reads worked out, as they ask
 //!   them, [`prime_at_once`] readers at a time. A scope with readers has its skills' summaries read beside them.
-//!   Every scope's priming shares one deadline ([`prime_deadline`]): at most [`prime_budget`] after the warm-up
-//!   began, and never past half the warm-up's bound on `/ready`. Those not written down any more (they left, or are
-//!   disabled) are taken out of the file then.
+//!   The scopes the server is for (its served scope, and on an org's own cell that org and its teams) are warmed
+//!   first and primed as soon as their Home is, before `/ready`, up to its bound. Every other scope's priming shares
+//!   one deadline ([`prime_deadline`]): at most [`prime_budget`] after the warm-up began, and never past half the
+//!   warm-up's bound on `/ready`; what is left goes on in the background. Those not written down any more (they
+//!   left, or are disabled) are taken out of the file then.
 //! - **Never another's.** A Home worked out here is kept under its reader's key (who they are, every group they read
 //!   as now, how they signed in, and their standing as the directory says now), as every Home worked out ahead is:
 //!   only an ask whose own key is the same is answered from it. Their other reads are made as the reader, through
