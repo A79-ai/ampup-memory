@@ -2516,7 +2516,7 @@ async fn listen(
                             .observe(took.as_secs_f64());
                         // A Studio read, by its op and org: timed where it was answered, never on a front that
                         // forwarded it (which names none).
-                        if let Some(read) = timed.studio_read {
+                        if let Some(read) = &timed.studio_read {
                             state
                                 .metrics
                                 .studio_read_seconds
@@ -2530,8 +2530,13 @@ async fn listen(
                                 .with_label_values(&[route, r.status().as_str()])
                                 .inc();
                             if took >= slow {
+                                // A Studio read says which: a `/browse` is any of them.
+                                let op = timed
+                                    .studio_read
+                                    .as_ref()
+                                    .map_or(String::new(), |r| format!(" {}", r.op));
                                 eprintln!(
-                                    "slow request: {route} {} in {} ms (ms since start: {})",
+                                    "slow request: {route}{op} {} in {} ms (ms since start: {})",
                                     r.status().as_u16(),
                                     took.as_millis(),
                                     timed.marks
