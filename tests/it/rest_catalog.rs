@@ -11,6 +11,9 @@
 //! - Isolation: every caller reads only the scope they are entitled to, through either process.
 //! - The catalog can rewrite a table (`Store::check_rewrites`), which forget and org delete need; one throttled
 //!   while they check (BigLake's 429) has them answered busy (503, the catalog's `Retry-After`), nothing changed.
+//! - Home's answers shared between servers (`AMPUP_MEMORY_SHARED_ANSWERS=object`): an episode forgotten through
+//!   one process (sharing or not), or aged out under a retention policy, is in no Home either process or a new
+//!   one answers, and in no shared answer left in the bucket.
 //!
 //! They need the fixture in `tests/fixtures/rest-catalog` (the Iceberg REST fixture and MinIO):
 //!
@@ -243,6 +246,17 @@ fn keys_file(dir: &Path) -> PathBuf {
 /// Start `memstore serve org <port>` on the REST catalog at `uri` (the fixture, or a stand-in in front of
 /// it), taking the operator's key and people's ID tokens from `issuer`.
 async fn serve(rest: &Rest, uri: &str, dir: &Path, issuer: &str) -> Server {
+    serve_env(rest, uri, dir, issuer, &[]).await
+}
+
+/// [`serve`], with `env` set too.
+async fn serve_env(
+    rest: &Rest,
+    uri: &str,
+    dir: &Path,
+    issuer: &str,
+    env: &[(&str, &str)],
+) -> Server {
     let port = free_port();
     let log = dir.join(format!("serve-{port}.log"));
     let out = std::fs::File::create(&log).unwrap();
@@ -269,6 +283,7 @@ async fn serve(rest: &Rest, uri: &str, dir: &Path, issuer: &str) -> Server {
         .env_remove("MEMSTORE_DISABLED_FILE")
         .env_remove("AMPUP_MEMORY_TEAM_CSV")
         .env_remove("MEMSTORE_TEAM_CSV")
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(out.try_clone().unwrap())
         .stderr(out)
@@ -1159,5 +1174,223 @@ async fn isolation_holds_across_two_server_processes_on_a_rest_catalog() {
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
         }
+    }
+}
+
+/// What `bearer`'s Home through `s` (selection `sel`) answers, every part of it, as text.
+async fn home(s: &str, sel: &str, bearer: &str) -> String {
+    let parts = [
+        "counts",
+        "week",
+        "lessons",
+        "branches",
+        "activity",
+        "proposals",
+        "conflicts",
+        "dream",
+        "schema",
+    ];
+    let (status, text) = post(
+        &format!("{s}/browse{sel}"),
+        bearer,
+        &json!({"op": "home", "parts": parts}),
+    )
+    .await;
+    assert_eq!(status, 200, "home through {s}: {text}");
+    text
+}
+
+/// Waits, at most `within`, until `check` holds of what `get` answers: what it last answered, and whether it did.
+async fn wait_until<T, F: std::future::Future<Output = T>>(
+    within: Duration,
+    mut get: impl FnMut() -> F,
+    check: impl Fn(&T) -> bool,
+) -> (T, bool) {
+    let t = Instant::now();
+    loop {
+        let got = get().await;
+        if check(&got) || t.elapsed() >= within {
+            let ok = check(&got);
+            return (got, ok);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer() {
+    let Some(rest) = Rest::from_env("a_forgotten_or_aged_out_episode_leaves_no_shared_home_answer")
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let issuer = start_idp().await;
+    let store = Store::new(rest.catalog().await);
+    // Every server shares Home's answers in the bucket, beside the catalog's system tables, and reads what another
+    // server wrote at most 2 s late.
+    let sharing = [
+        ("AMPUP_MEMORY_SHARED_ANSWERS", "object"),
+        ("AMPUP_MEMORY_HARD_STALENESS_MS", "2000"),
+    ];
+    let sa = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
+    let a = sa.url.as_str();
+    let answers = [rest.key_of(&format!("{}/memory_system/_answers", rest.warehouse))];
+    let org = fresh("shared");
+    admin(
+        a,
+        json!({"op": "create_org", "org": org, "admin": "alice@acme.com"}),
+    )
+    .await;
+    // A reader of their own for each case: a Home kept for a reader is answered past later additions until it is
+    // worked out again, so a reader who opened Home before an episode was written may not see it for a while.
+    let reader = |n: &str| {
+        let (org, issuer) = (org.clone(), issuer.clone());
+        let user = format!("{n}@acme.com");
+        async move {
+            admin(
+                a,
+                json!({"op": "invite", "org": org, "members": [{"user": user}]}),
+            )
+            .await;
+            id_token(&issuer, &user)
+        }
+    };
+    let scope = Scope::org(&org).unwrap();
+    store.ensure_scope(&scope).await.unwrap();
+    let sel = format!("?org={org}");
+    let run = run_id();
+    // An episode shared with the whole org from a source of its own: Home's sources name it by the tag.
+    let write = |tag: String, occurred_at: Option<i64>| {
+        let (store, scope, org) = (store.clone(), scope.clone(), org.clone());
+        async move {
+            let all = format!("group:{org}.all");
+            let mut ep = Episode::new(
+                &format!("{tag}:note"),
+                format!("{tag} note").as_bytes(),
+                &[&all],
+            );
+            if let Some(at) = occurred_at {
+                ep.occurred_at = at;
+            }
+            store.commit(&scope, "test", &[ep], &[]).await.unwrap();
+        }
+    };
+    // The reader's first Home through `s`, once `s` reads the episode, shows `tag`, and an answer in the bucket
+    // holds it.
+    let shown_and_shared = |s: String, tag: String, bob: String| {
+        let (sel, answers) = (sel.clone(), answers.clone());
+        let rest = &rest;
+        async move {
+            let ls = json!({"op": "ls", "path": ["sources"]});
+            let url = format!("{s}/browse{sel}");
+            let (_, ok) = wait_until(
+                Duration::from_secs(30),
+                || post(&url, &bob, &ls),
+                |(_, t)| t.contains(&tag),
+            )
+            .await;
+            assert!(ok, "{s} never read {tag}");
+            let (_, ok) = wait_until(
+                Duration::from_secs(60),
+                || home(&s, &sel, &bob),
+                |h| h.contains(&tag),
+            )
+            .await;
+            assert!(ok, "{tag} never shown on {s}'s Home");
+            let (_, ok) = wait_until(
+                Duration::from_secs(30),
+                || rest.objects_with(&answers, &tag),
+                |o| !o.is_empty(),
+            )
+            .await;
+            assert!(ok, "no shared answer of {s}'s holds {tag}");
+        }
+    };
+
+    // Forgotten (retracted) through server B, once with B sharing nothing (A finds the loss on its next build and
+    // purges) and once with B sharing too (B purges as it forgets).
+    for (variant, b_shares) in [("off", false), ("on", true)] {
+        let b_env = [
+            (
+                "AMPUP_MEMORY_SHARED_ANSWERS",
+                if b_shares { "object" } else { "off" },
+            ),
+            ("AMPUP_MEMORY_HARD_STALENESS_MS", "2000"),
+        ];
+        let sb = serve_env(&rest, &rest.uri, dir.path(), &issuer, &b_env).await;
+        let tag = format!("xq{run}forget{variant}");
+        let bob = reader(&format!("forget{variant}")).await;
+        write(tag.clone(), None).await;
+        shown_and_shared(a.to_string(), tag.clone(), bob.clone()).await;
+        let (status, body) = post(
+            &format!("{}/retract{sel}", sb.url),
+            ADMIN_KEY,
+            &json!({"source": format!("{tag}:note")}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        // A stops showing it within its staleness window, and then never again.
+        let (h, ok) = wait_until(
+            Duration::from_secs(30),
+            || home(a, &sel, &bob),
+            |h| !h.contains(&tag),
+        )
+        .await;
+        assert!(
+            ok,
+            "B {variant}: A still shows {tag} after B forgot it: {h}"
+        );
+        // No shared answer holds it once A's purge (B's too, when it shares) is done.
+        let (left, ok) = wait_until(
+            Duration::from_secs(30),
+            || rest.objects_with(&answers, &tag),
+            |o| o.is_empty(),
+        )
+        .await;
+        assert!(
+            ok,
+            "B {variant}: shared answers outlived the forget of {tag}: {left:?}"
+        );
+        // A new server's first Home (from the shared answers, or worked out) doesn't show it, nor A's next ones.
+        let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
+        for s in [sc.url.as_str(), a, sc.url.as_str(), a] {
+            let h = home(s, &sel, &bob).await;
+            assert!(
+                !h.contains(&tag),
+                "B {variant}: {s} showed {tag} after it was forgotten: {h}"
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let left = rest.objects_with(&answers, &tag).await;
+        assert!(
+            left.is_empty(),
+            "B {variant}: a shared answer holding {tag} was put after its forget: {left:?}"
+        );
+    }
+
+    // Aged out: a policy keeps the tag's source a day, and its episode turns a day old shortly. No table is written
+    // when it does, so the answers' key doesn't move: only their expiry keeps it from being answered.
+    let tag = format!("xq{run}ages");
+    let bob = reader("ages").await;
+    admin(
+        a,
+        json!({"op": "retention", "org": org, "rules": [format!("{tag}:=1d")]}),
+    )
+    .await;
+    let day = 86_400_000_000_i64;
+    let ages_out = chrono::Utc::now().timestamp_micros() + 40_000_000;
+    write(tag.clone(), Some(ages_out - day)).await;
+    shown_and_shared(a.to_string(), tag.clone(), bob.clone()).await;
+    let left = ages_out - chrono::Utc::now().timestamp_micros();
+    assert!(
+        left > 0,
+        "seeding took past the episode's ageing out: make it age out later"
+    );
+    tokio::time::sleep(Duration::from_micros(left as u64 + 200_000)).await;
+    // Answered at once (A's own kept answer, or the shared answers) and by a new server alike: not shown.
+    let sc = serve_env(&rest, &rest.uri, dir.path(), &issuer, &sharing).await;
+    for s in [a, sc.url.as_str(), a, sc.url.as_str()] {
+        let h = home(s, &sel, &bob).await;
+        assert!(!h.contains(&tag), "{s} showed {tag} after it aged out: {h}");
     }
 }
