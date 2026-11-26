@@ -6545,35 +6545,40 @@ impl Store {
         let ns = scope.namespace();
         let vis = self.visibility(scope, branch).await?;
         let snap = self.rows(&ns, EPISODES).await?;
-        let mut todo: BTreeMap<String, Episode> = BTreeMap::new();
-        for b in snap.rows.iter() {
-            let (commit, id, source) = (
-                strings(b, "commit_id"),
-                strings(b, "episode_id"),
-                strings(b, "source"),
-            );
-            let at = timestamps(b, "occurred_at");
-            let about = optional_strings(b, "about");
-            let docs = optional_strings(b, "document");
-            for i in 0..b.num_rows() {
-                if !vis.committed.contains(&commit[i]) || vis.is_retracted(&id[i]) {
-                    continue;
+        // A pass over every episode (56,000 on staging's ampup, seconds of CPU): off the async workers when large.
+        let rows = snap.rows.iter().map(RecordBatch::num_rows).sum::<usize>();
+        let heads = running::cpu(rows >= running::CPU_ROWS, || {
+            let mut todo: BTreeMap<String, Episode> = BTreeMap::new();
+            for b in snap.rows.iter() {
+                let (commit, id, source) = (
+                    strings(b, "commit_id"),
+                    strings(b, "episode_id"),
+                    strings(b, "source"),
+                );
+                let at = timestamps(b, "occurred_at");
+                let about = optional_strings(b, "about");
+                let docs = optional_strings(b, "document");
+                for i in 0..b.num_rows() {
+                    if !vis.committed.contains(&commit[i]) || vis.is_retracted(&id[i]) {
+                        continue;
+                    }
+                    let acl = vis.acls.get(&id[i]).cloned().unwrap_or_default();
+                    todo.entry(id[i].clone()).or_insert_with(|| Episode {
+                        episode_id: id[i].clone(),
+                        source: source[i].clone(),
+                        occurred_at: at[i].unwrap_or_default(),
+                        acl,
+                        about: about[i].as_deref().map(split_list).unwrap_or_default(),
+                        index_text: true,
+                        body: vec![],
+                        recorded_at: None,
+                        document: docs[i].clone(),
+                    });
                 }
-                let acl = vis.acls.get(&id[i]).cloned().unwrap_or_default();
-                todo.entry(id[i].clone()).or_insert_with(|| Episode {
-                    episode_id: id[i].clone(),
-                    source: source[i].clone(),
-                    occurred_at: at[i].unwrap_or_default(),
-                    acl,
-                    about: about[i].as_deref().map(split_list).unwrap_or_default(),
-                    index_text: true,
-                    body: vec![],
-                    recorded_at: None,
-                    document: docs[i].clone(),
-                });
             }
-        }
-        Ok((todo.into_values().collect(), snap))
+            todo.into_values().collect()
+        });
+        Ok((heads, snap))
     }
 
     /// How far `extractor` has read the episodes `keep` takes on `branch`: how many it has read, and how many
