@@ -812,12 +812,6 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         .collect();
     let reasons = &kept.reasons;
     let shared_at = crate::keep::people_in(store, scope).await;
-    let key = scope.to_string();
-    let available = dream::internal_scheduler().unwrap_or(false)
-        && crate::extract::Extractor::dream_from_env()
-            .ok()
-            .flatten()
-            .is_some();
     Ok(json!({
         "decisions": page.iter().map(|d| view(d, reasons.get(&d.id), shared_at)).collect::<Vec<_>>(),
         "next_page": next.flatten(),
@@ -825,14 +819,41 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         "counts": counts,
         "last_pass": in_last,
         "last_run": ran,
-        "scope": key,
-        "dreaming": {
-            "available": available,
-            "running": RUNNING.lock().unwrap().contains(&key),
-            "last": here.map(|(at, counts)| json!({"at": at, "counts": counts})),
-            "failed": FAILED.lock().unwrap().get(&key).map(|(at, e)| json!({"at": at, "error": e})),
-        },
+        "scope": scope.to_string(),
+        "dreaming": dreaming(scope, here),
     }))
+}
+
+/// What this process knows of `scope`'s dream, not its memory: whether it can dream, whether a pass runs here, the
+/// last pass here (`here`, [`dream::last_pass`]) and the last that failed here.
+fn dreaming(scope: &Scope, here: Option<(i64, Value)>) -> Value {
+    let key = scope.to_string();
+    let available = dream::internal_scheduler().unwrap_or(false)
+        && crate::extract::Extractor::dream_from_env()
+            .ok()
+            .flatten()
+            .is_some();
+    json!({
+        "available": available,
+        "running": RUNNING.lock().unwrap().contains(&key),
+        "last": here.map(|(at, counts)| json!({"at": at, "counts": counts})),
+        "failed": FAILED.lock().unwrap().get(&key).map(|(at, e)| json!({"at": at, "error": e})),
+    })
+}
+
+/// A decisions list `list` worked out by another server ([`crate::shared_answers`]) as this one would answer it:
+/// its `dreaming` this process's, and its last run this process's last pass where that is newer.
+pub(super) fn as_here(scope: &Scope, list: &mut Value) {
+    if !list.is_object() {
+        return;
+    }
+    let here = dream::last_pass(scope);
+    if let Some((t, _)) = &here
+        && list["last_run"]["at"].as_i64().is_none_or(|at| *t > at)
+    {
+        list["last_run"] = json!({"at": t, "pass": null});
+    }
+    list["dreaming"] = dreaming(scope, here);
 }
 
 /// Apply, undo or dismiss one decision: its record's ACL to its audience or to no one, and a review recorded beside

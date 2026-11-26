@@ -68,6 +68,20 @@
 //! the admins' parts (an admin of the memory's org, an org that shows its people's activity), as the ask finds
 //! them. Not per memory and shared between readers: every part reads only what its reader may read, so the same
 //! memory's numbers differ between two readers.
+//!
+//! Shared between servers ([`crate::shared_answers`], when `AMPUP_MEMORY_SHARED_ANSWERS` names a store): each part's
+//! answer on main is also kept under a key naming the memory state durably (the snapshot id of every table the part
+//! reads, read before the state it is worked out from is pinned, and the hour) and who it is for ([`class_of`]), so
+//! any server at the same state answers it without reading the memory again. An ask looks for its parts there after
+//! the asker's own answer kept here ([`at_once`]: before anything is pinned, every part asked for or none; then each
+//! part on its own as it is worked out, [`answer`]), and a part worked out is put there once its work is shown to be
+//! at the key's state: no part of it answered from an earlier state ([`crate::kept_answers::sharable`]) or failed,
+//! the tables' ids the same after it as before, and main's state the one built from them
+//! ([`crate::Store::pin_if_built`]). A part found is used only while the scope lost nothing here and its reviewed
+//! memory didn't change here since the ids were read (the loss count and the review changes, as a kept answer is
+//! checked). The background work of a reader's answer looks there only for its first answer on this server: after
+//! that it works each part out and puts it again, so a part another server put from a state just before (all it
+//! could see then) is soon replaced.
 
 use std::future::Future;
 
@@ -78,6 +92,8 @@ const WEEK_DAYS: i64 = 7;
 /// The days Home's chart shows, one bar each (the activity's `by_day` counts as many).
 const MONTH_DAYS: i64 = crate::activity::BY_DAY_DAYS;
 const DAY_MICROS: i64 = 86_400_000_000;
+/// The days Home counts back over, in µs.
+const WEEK_MICROS: i64 = WEEK_DAYS * DAY_MICROS;
 /// The newest of the week's facts read to say where they came from (`count` is the whole week's).
 const FACT_SAMPLE: usize = 200;
 /// Source folders named, the newest first.
@@ -141,6 +157,12 @@ const REFRESH_WAIT: Duration = AGAIN;
 const REFRESH_AFTER: Duration = Duration::from_secs(30);
 /// How many answers asks have worked out in the background at once, across the server (the loop's runs aside).
 const REFRESH_AT_ONCE: usize = 2;
+/// How long a part is looked for in the shared store ([`Shared`]) before it is worked out instead: a store's read is
+/// tens of milliseconds.
+const SHARED_GET: Duration = Duration::from_millis(400);
+/// How long an ask answered at once looks only at the answer kept here before it also looks in the shared store: on
+/// a server that kept one, it answers well within this, and the store isn't read for nothing.
+const SHARED_AFTER: Duration = Duration::from_millis(100);
 
 /// Each watched reader's last answer, worked out ahead, by memory and reader ([`ahead_key`]).
 static AHEAD: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
@@ -221,7 +243,9 @@ fn wanted_of(req: &Value) -> Vec<&'static str> {
 /// A Home ask on main answered at once, before the request pins anything, from the asking reader's last answer
 /// ([`AHEAD`]): when there is one memory lost nothing since (checked as [`checked_now`] reads main, never waiting
 /// for a build), younger than [`KEPT_FOR`] and with every part asked for. It says so (`kept`: how old it is), and
-/// when it is old enough ([`due`]), the reader's next answer is worked out in the background ([`refresh`]). None: the ask is answered as before ([`run`]).
+/// when it is old enough ([`due`]), the reader's next answer is worked out in the background ([`refresh`]). Else,
+/// every part asked for found in the shared store at main's state now ([`shared_whole`]). None: the ask is answered as
+/// before ([`run`]).
 pub(super) async fn at_once(
     state: &Arc<State>,
     store: &Store,
@@ -233,17 +257,62 @@ pub(super) async fn at_once(
 ) -> Option<Value> {
     crate::phases::mark("home");
     let wanted = wanted_of(req);
-    let key = ahead_key(store, scope, reader, via, superuser).await;
+    let standing = standing(store, scope, reader, via, superuser).await;
+    let key = ahead_key(reader, &standing);
     crate::phases::mark("home key");
     watch(state, scope, reader, via, superuser, &key);
-    let out = tokio::time::timeout(first_left(), kept(store, scope, &key, &wanted))
-        .await
-        .ok()
-        .flatten();
+    let shared = async {
+        let shared = Shared::read(store, scope, reader.who, &standing, true).await?;
+        shared_whole(&shared, &wanted).await
+    };
+    let out = tokio::time::timeout(
+        first_left(),
+        first_found(kept(store, scope, &key, &wanted), shared, SHARED_AFTER),
+    )
+    .await
+    .ok()
+    .flatten();
     if out.is_some() {
         crate::phases::mark("home at once");
     }
     out
+}
+
+/// What `here` finds, else what `there` does: `there` starts once `here` found nothing, or after `head` at most,
+/// and the first to find something answers.
+async fn first_found<T>(
+    here: impl Future<Output = Option<T>>,
+    there: impl Future<Output = Option<T>>,
+    head: Duration,
+) -> Option<T> {
+    let mut here = std::pin::pin!(here);
+    let started = tokio::time::Instant::now();
+    let here_none = tokio::select! {
+        found = &mut here => match found {
+            Some(v) => return Some(v),
+            None => true,
+        },
+        () = tokio::time::sleep_until(started + head) => false,
+    };
+    if here_none {
+        return there.await;
+    }
+    let mut there = std::pin::pin!(there);
+    let (mut here_done, mut there_done) = (false, false);
+    loop {
+        tokio::select! {
+            found = &mut here, if !here_done => match found {
+                Some(v) => return Some(v),
+                None if there_done => return None,
+                None => here_done = true,
+            },
+            found = &mut there, if !there_done => match found {
+                Some(v) => return Some(v),
+                None if here_done => return None,
+                None => there_done = true,
+            },
+        }
+    }
 }
 
 /// The `wanted` parts of `key`'s kept answer, when memory lost nothing since it was worked out (see [`at_once`]).
@@ -342,9 +411,11 @@ pub(super) async fn run(
     // parts are worked out on main pinned again, as any other read pins it.
     let pinned;
     let mut keep = None;
+    let mut shared = None;
     let session = match session.on_main_now() {
         true => {
-            let key = ahead_key(store, session.scope(), reader, via, superuser).await;
+            let standing = standing(store, session.scope(), reader, via, superuser).await;
+            let key = ahead_key(reader, &standing);
             watch(state, session.scope(), reader, via, superuser, &key);
             // A first ask looks within `FIRST` too (the answer log's first read since a restart is a catalog
             // read): past it every part is pending, as below.
@@ -371,8 +442,13 @@ pub(super) async fn run(
             // A first ask waits for the pin within `FIRST` too: past it every part is pending, worked out in the
             // background meanwhile for the ask again. Pinned with what the answer is kept by, read before it.
             let generation = crate::kept_answers::generation(&ns);
-            let pin = state_now(store, session.scope());
-            let (at, _, s) = match first {
+            // The shared store's ids are read before the pin too ([`Shared::read`]).
+            let pin = async {
+                let shared =
+                    Shared::read(store, session.scope(), reader.who, &standing, true).await;
+                anyhow::Ok((shared, state_now(store, session.scope()).await?))
+            };
+            let (found, (at, _, s)) = match first {
                 false => pin.await?,
                 true => match tokio::time::timeout(first_left(), pin).await {
                     Ok(s) => s?,
@@ -382,6 +458,7 @@ pub(super) async fn run(
                     }
                 },
             };
+            shared = found;
             pinned = s;
             keep = Some((ns, key, at, generation));
             crate::phases::mark("home pinned");
@@ -407,6 +484,7 @@ pub(super) async fn run(
             &wanted,
             until,
             Some(BESIDE),
+            shared.as_ref(),
         ),
     )
     .await?;
@@ -429,7 +507,9 @@ fn first_left() -> Duration {
 }
 
 /// The answer's `wanted` parts, worked out by `until`; with `beside`, the proposals are left pending that long after
-/// the other parts asked for have answered (unless they are all that was asked for).
+/// the other parts asked for have answered (unless they are all that was asked for). With `shared` (main as it is now,
+/// its ids read before `session` was pinned), each part is looked for in the shared store first where it says to, and
+/// those worked out are put there once shown to be at its state ([`Shared::put_later`]).
 #[allow(clippy::too_many_arguments)]
 async fn answer(
     state: &Arc<State>,
@@ -440,6 +520,7 @@ async fn answer(
     wanted: &[&str],
     until: tokio::time::Instant,
     beside: Option<Duration>,
+    shared: Option<&Shared>,
 ) -> Result<Value> {
     let who = reader.who;
     let want = |p: &str| wanted.contains(&p);
@@ -455,6 +536,10 @@ async fn answer(
     };
     // The week is counted back from the start of this hour: Home's numbers move with the hour, not with every load.
     let since = week_since();
+    // Not across an hour's turn: the parts' key names the hour their ids were read in.
+    let shared = shared.filter(|s| s.hour == crate::shared_answers::hour_of(since + WEEK_MICROS));
+    // The parts worked out here that may be put in the shared store.
+    let worked: std::sync::Mutex<Vec<(&'static str, Value)>> = Default::default();
     let browse = |req: Value| async move {
         Box::pin(crate::browse::run(store, session, reader, &req))
             .await
@@ -545,8 +630,15 @@ async fn answer(
             None => work().await,
         };
         crate::phases::mark("home week");
-        got.map_err(|e| eprintln!("home: the week in {} not read: {e:#}", session.scope()))
-            .ok()
+        // A week with a read that failed is shown, never shared.
+        if got.as_ref().is_ok_and(|v| v["partial"] == true) {
+            crate::kept_answers::not_sharable();
+        }
+        got.map_err(|e| {
+            crate::kept_answers::not_sharable();
+            eprintln!("home: the week in {} not read: {e:#}", session.scope())
+        })
+        .ok()
     };
     let lessons = async {
         let l = browse(json!({"op": "lessons", "since": since, "count": true})).await;
@@ -631,13 +723,41 @@ async fn answer(
     let alone = wanted == ["proposals"] || beside.is_none();
     let rest = async {
         let got = tokio::join!(
-            part(want("counts"), until, counts),
-            part(want("week"), until, week),
-            part(want("lessons"), until, lessons),
-            part(want("branches"), until, branches),
-            part(want("activity"), until, activity),
-            part(want("conflicts"), until, conflicts),
-            part(want("dream"), until, dream),
+            part(
+                want("counts"),
+                until,
+                shared_part(shared, "counts", &worked, Box::pin(counts))
+            ),
+            part(
+                want("week"),
+                until,
+                shared_part(shared, "week", &worked, Box::pin(week))
+            ),
+            part(
+                want("lessons"),
+                until,
+                shared_part(shared, "lessons", &worked, Box::pin(lessons))
+            ),
+            part(
+                want("branches"),
+                until,
+                shared_part(shared, "branches", &worked, Box::pin(branches))
+            ),
+            part(
+                want("activity"),
+                until,
+                shared_part(shared, "activity", &worked, Box::pin(activity))
+            ),
+            part(
+                want("conflicts"),
+                until,
+                shared_part(shared, "conflicts", &worked, Box::pin(conflicts))
+            ),
+            part(
+                want("dream"),
+                until,
+                shared_part(shared, "dream", &worked, Box::pin(dream))
+            ),
         );
         crate::phases::mark("home parts");
         let _ = rest_done.send(true);
@@ -652,7 +772,7 @@ async fn answer(
             tokio::time::sleep(beside.unwrap_or_default()).await;
         };
         tokio::select! {
-            got = part(want("proposals"), until, proposals) => got,
+            got = part(want("proposals"), until, shared_part(shared, "proposals", &worked, Box::pin(proposals))) => got,
             () = after_rest => Some(Err(Pending)),
         }
     };
@@ -685,16 +805,66 @@ async fn answer(
     }
     if want("schema") {
         out["schema"] = json!({"types": session.schema().map_or(0, |s| s.types.len())});
+        worked
+            .lock()
+            .unwrap()
+            .push(("schema", out["schema"].clone()));
     }
     out["pending"] = json!(pending);
+    if let Some(shared) = shared {
+        shared.put_later(store, session, worked.into_inner().unwrap());
+    }
     Ok(out)
 }
 
+/// Part `name`'s answer: from the shared store, where `shared` says to look there and it is found; else worked out
+/// by `work`, and noted in `worked` for the store when nothing it read answered from an earlier state or failed
+/// ([`crate::kept_answers::sharable`]) and it is whole ([`whole_part`]).
+async fn shared_part(
+    shared: Option<&Shared>,
+    name: &'static str,
+    worked: &std::sync::Mutex<Vec<(&'static str, Value)>>,
+    work: std::pin::Pin<Box<dyn Future<Output = Option<Value>> + Send + '_>>,
+) -> Option<Value> {
+    let Some(shared) = shared else {
+        return work.await;
+    };
+    if shared.read
+        && let Some(v) = shared.get(name).await
+    {
+        return (!v.is_null()).then_some(v);
+    }
+    let (got, ok) = crate::kept_answers::sharable(work).await;
+    let v = got.clone().unwrap_or_default();
+    if ok && whole_part(name, &v) {
+        worked.lock().unwrap().push((name, v));
+    }
+    got
+}
+
+/// Whether part `name`'s answer `v` holds everything it can: the branches with every branch's skills known (whether
+/// a branch's state is built is this server's, not the memory's: one not built yet is never shared). The rest of
+/// what a part says of this process, not the memory, is settled before it is noted (the counts and the proposals
+/// once counted and built, [`answer`]), or made this process's on a hit (the dream's, [`Shared::get`]).
+fn whole_part(name: &str, v: &Value) -> bool {
+    match name {
+        "branches" => v
+            .as_array()
+            .is_none_or(|b| b.iter().all(|b| !b["skills"].is_null())),
+        _ => true,
+    }
+}
+
 /// The key of a reader's answers worked out ahead: who they are and every group they read as
-/// ([`crate::kept_answers::reader_key`]), how they signed in, and what the directory, as this ask finds it, lets them
-/// read of the admins' parts. A reader the directory no longer lets read them (an admin no longer) has another key,
-/// and never the answers worked out while they could.
-async fn ahead_key(
+/// ([`crate::kept_answers::reader_key`]) and their [`standing`]. A reader the directory no longer lets read the
+/// admins' parts (an admin no longer) has another key, and never the answers worked out while they could.
+fn ahead_key(reader: crate::browse::Reader<'_>, standing: &str) -> String {
+    format!("{}{standing}", crate::kept_answers::reader_key(reader.who))
+}
+
+/// What a reader's answer turns on beyond who they are: how they signed in, whether they read every session, and
+/// what the directory, as this ask finds it, lets them read of the admins' parts.
+async fn standing(
     store: &Store,
     scope: &Scope,
     reader: crate::browse::Reader<'_>,
@@ -712,10 +882,191 @@ async fn ahead_key(
         None => (false, false),
     };
     format!(
-        "{}\n{via:?}\n{superuser}\n{}\n{admin}\n{shows}",
-        crate::kept_answers::reader_key(reader.who),
+        "\n{via:?}\n{superuser}\n{}\n{admin}\n{shows}",
         reader.every_session
     )
+}
+
+/// Who part `part`'s shared answer is for, as its key names it (hashed, [`crate::shared_answers::key`]): the reader's
+/// class ([`crate::shared_answers::reader_class`]) and their [`standing`], for every part alike for now. The one place
+/// a part's class is said.
+fn class_of(_part: &str, who: &Principal, standing: &str) -> String {
+    format!("{}{standing}", crate::shared_answers::reader_class(who))
+}
+
+/// Home's parts in the shared store ([`crate::shared_answers`]) for one answer on main as it is now: the snapshot ids
+/// of the tables they read, read before the state the answer is worked out from is pinned, the hour they were read
+/// in, and who the answer is for.
+#[derive(Clone)]
+struct Shared {
+    answers: Arc<dyn crate::shared_answers::SharedAnswers>,
+    scope: Scope,
+    ids: crate::shared_answers::Snapshots,
+    hour: i64,
+    who: Principal,
+    standing: String,
+    /// The scope's loss count and the changes made here to its reviewed memory ([`crate::kept_answers::generation`]),
+    /// read before the ids: a part found is answered only while neither moved, as a kept answer is.
+    guard: (u64, u64),
+    /// Whether parts are looked for in the store before they are worked out (else they are only put there).
+    read: bool,
+}
+
+/// Every table any of Home's parts reads ([`crate::shared_answers::PART_TABLES`]): one read of their ids per answer.
+fn every_table() -> Vec<crate::shared_answers::Table> {
+    crate::shared_answers::PART_TABLES
+        .iter()
+        .flat_map(|(_, t)| t.iter().copied())
+        .collect()
+}
+
+/// The scope's loss count and review changes here, as [`Shared::guard`] holds them.
+fn guard_of(scope: &Scope) -> (u64, u64) {
+    let ns = scope.namespace();
+    (crate::losses(&ns), crate::kept_answers::generation(&ns))
+}
+
+impl Shared {
+    /// The shared store's view of `scope`'s main as it is now, for `who` with `standing`: read before the state the
+    /// answer is worked out from is pinned. None when the server shares no answers, or the ids can't be read (the
+    /// answer is then worked out as before, and put nowhere).
+    async fn read(
+        store: &Store,
+        scope: &Scope,
+        who: &Principal,
+        standing: &str,
+        read: bool,
+    ) -> Option<Shared> {
+        let answers = crate::shared_answers::handle()?;
+        let guard = guard_of(scope);
+        let hour = crate::shared_answers::hour_of(crate::now_micros());
+        let ids = crate::shared_answers::Snapshots::read(store, scope, &every_table())
+            .await
+            .map_err(|e| eprintln!("home: {scope}'s snapshot ids not read, nothing shared: {e:#}"))
+            .ok()?;
+        Some(Shared {
+            answers,
+            scope: scope.clone(),
+            ids,
+            hour,
+            who: who.clone(),
+            standing: standing.to_string(),
+            guard,
+            read,
+        })
+    }
+
+    /// Part `part`'s key.
+    fn key(&self, part: &str) -> Option<String> {
+        let class = class_of(part, &self.who, &self.standing);
+        crate::shared_answers::part_key(&self.scope, part, &class, &self.ids, self.hour)
+            .map_err(|e| eprintln!("home: no shared key for {part} in {}: {e:#}", self.scope))
+            .ok()
+    }
+
+    /// Whether the scope lost nothing here, and its reviewed memory didn't change here, since the ids were read.
+    fn holds(&self) -> bool {
+        guard_of(&self.scope) == self.guard
+    }
+
+    /// Part `part`'s answer from the store (null: the reader may not read it), when it holds one at this state and
+    /// answers within [`SHARED_GET`]. A store that fails is one that holds none.
+    async fn get(&self, part: &str) -> Option<Value> {
+        let key = self.key(part)?;
+        let got = tokio::time::timeout(SHARED_GET, self.answers.get(&key)).await;
+        let bytes = match got {
+            Ok(Ok(Some(b))) => b,
+            Ok(Ok(None)) => {
+                crate::phases::mark("home shared miss");
+                return None;
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "home: shared answer {part} in {} not read: {e:#}",
+                    self.scope
+                );
+                return None;
+            }
+            Err(_) => {
+                crate::phases::mark("home shared slow");
+                return None;
+            }
+        };
+        let mut v = serde_json::from_slice::<Value>(&bytes).ok()?;
+        // What the dream's list says of the process that worked it out is this one's here.
+        if part == "dream" {
+            super::dream_review::as_here(&self.scope, &mut v);
+        }
+        if !self.holds() {
+            crate::phases::mark("home shared refused: lost since");
+            return None;
+        }
+        crate::phases::mark("home shared hit");
+        Some(v)
+    }
+
+    /// Puts the parts `worked` out at `session` (main pinned after the ids were read) in the store, in the
+    /// background, once shown to be at the ids' state: the ids read again the same, main's state the one a pin now
+    /// would serve, built from the tables as they are now ([`Store::pin_if_built`]: not a state served while the next
+    /// is built), and nothing lost here since. For as long as that state holds ([`crate::shared_answers::ttl_for`]).
+    fn put_later(&self, store: &Store, session: &Session, worked: Vec<(&'static str, Value)>) {
+        if worked.is_empty() {
+            return;
+        }
+        let (shared, store, session) = (self.clone(), store.clone(), session.clone());
+        tokio::spawn(crate::loads::later(async move {
+            let scope = &shared.scope;
+            match crate::shared_answers::Snapshots::read(&store, scope, &every_table()).await {
+                Ok(ids) if ids == shared.ids => {}
+                _ => return,
+            }
+            match store.pin_if_built(scope, crate::MAIN).await {
+                Ok(Some(now)) if std::ptr::eq(now.vis(), session.vis()) => {}
+                _ => return,
+            }
+            let ttl = crate::shared_answers::ttl_for(session.vis());
+            if !shared.holds() || ttl.is_zero() {
+                return;
+            }
+            for (part, v) in worked {
+                let Some(key) = shared.key(part) else {
+                    continue;
+                };
+                let Ok(bytes) = serde_json::to_vec(&v) else {
+                    continue;
+                };
+                if let Err(e) = shared.answers.put(&key, bytes.into(), ttl).await {
+                    eprintln!("home: shared answer {part} in {scope} not put: {e:#}");
+                }
+            }
+        }));
+    }
+}
+
+/// Every `wanted` part from the shared store at `shared`'s state, as one answer (as [`answer`] composes its parts):
+/// none unless each is found.
+async fn shared_whole(shared: &Shared, wanted: &[&str]) -> Option<Value> {
+    let found = futures::future::join_all(
+        wanted
+            .iter()
+            .map(|p| async move { (*p, shared.get(p).await) }),
+    )
+    .await;
+    let since = shared.hour * 3_600_000_000 - WEEK_MICROS;
+    let mut out = json!({"since": since, "pending": [], "shared": true});
+    for (name, v) in found {
+        let v = v?;
+        match name {
+            "week" => {
+                for k in ["week", "sources", "advice", "month"] {
+                    out[k] = v[k].clone();
+                }
+            }
+            name => out[name] = v,
+        }
+    }
+    crate::phases::mark("home shared whole");
+    Some(out)
 }
 
 /// Watch the asking reader: their answer is worked out ahead from now on, until [`WATCHED_FOR`] after their last ask.
@@ -841,6 +1192,48 @@ fn refresh(ns: &str, key: &str) {
     }));
 }
 
+/// Warm-up's hook: works out `reader`'s Home on `scope`'s main as it is now, as their first answer on this server is
+/// worked out ahead, so each part another server put in the shared store at this state is read from it rather than
+/// worked out ([`Shared`]), and keeps it here for their first ask ([`at_once`]); they are watched from now on
+/// ([`watch`]). Warm-up names the readers (those who opened Home lately, say): no server keeps who did, and the store's
+/// keys hash who each answer is for, so they can't be listed from it.
+#[allow(dead_code)]
+pub(super) async fn prime(
+    state: &Arc<State>,
+    scope: &Scope,
+    reader: crate::browse::Reader<'_>,
+    via: &SignIn,
+    superuser: bool,
+) -> Result<()> {
+    let store = state.store.read().unwrap().clone();
+    let standing = standing(&store, scope, reader, via, superuser).await;
+    let key = ahead_key(reader, &standing);
+    watch(state, scope, reader, via, superuser, &key);
+    let ns = scope.namespace();
+    let Some(w) = WATCHED
+        .lock()
+        .unwrap()
+        .get(&ns)
+        .and_then(|r| r.get(&key))
+        .cloned()
+    else {
+        return Ok(());
+    };
+    let worked = {
+        let _turn = REFRESH_TURNS.acquire().await?;
+        work_out(&ns, &key, &w, AHEAD_WAIT, true).await?
+    };
+    if let Some(w) = WATCHED
+        .lock()
+        .unwrap()
+        .get_mut(&ns)
+        .and_then(|r| r.get_mut(&key))
+    {
+        w.worked = Some(worked);
+    }
+    Ok(())
+}
+
 /// Works out the answers of a memory's watched readers ahead, while any is watched: at most [`PER_RUN`] a run, the one
 /// worked out longest ago (or never) first, and at most one run of its org every [`run_every`].
 async fn ahead_loop(ns: String) {
@@ -937,6 +1330,7 @@ fn run_not_made(org: &str, last: Option<std::time::Instant>) {
 /// worked out once more: what it worked out, if it did.
 async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<Worked>> {
     let store = w.state.store.read().unwrap().clone();
+    let shared = shared_of(&store, w).await;
     let (at, main, session) = state_now(&store, &w.scope).await?;
     let since = week_since();
     let last = w.worked.as_ref();
@@ -952,17 +1346,37 @@ async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<Worked>> 
     }
     // Once more after this at the next run, unless this is that once more.
     let again = moved || last.is_none_or(|l| !l.again);
-    work_on(ns, key, w, (store, at, main, session), AHEAD_WAIT, again)
-        .await
-        .map(Some)
+    work_on(
+        ns,
+        key,
+        w,
+        (store, at, main, session),
+        shared,
+        AHEAD_WAIT,
+        again,
+    )
+    .await
+    .map(Some)
+}
+
+/// The shared store's view for `w`'s next answer, read before its state is pinned: looked in for its parts only for
+/// its first answer on this server (after it, each is worked out and put again: see the module's doc).
+async fn shared_of(store: &Store, w: &Watched) -> Option<Shared> {
+    let reader = crate::browse::Reader {
+        who: &w.who,
+        every_session: w.every_session,
+    };
+    let standing = standing(store, &w.scope, reader, &w.via, w.superuser).await;
+    Shared::read(store, &w.scope, &w.who, &standing, w.worked.is_none()).await
 }
 
 /// Works out `w`'s answer at main's state now, waiting `wait` for its parts; `again`: it is worked out once more at
 /// the loop's next run (its parts may have answered from earlier states).
 async fn work_out(ns: &str, key: &str, w: &Watched, wait: Duration, again: bool) -> Result<Worked> {
     let store = w.state.store.read().unwrap().clone();
+    let shared = shared_of(&store, w).await;
     let (at, main, session) = state_now(&store, &w.scope).await?;
-    work_on(ns, key, w, (store, at, main, session), wait, again).await
+    work_on(ns, key, w, (store, at, main, session), shared, wait, again).await
 }
 
 /// [`work_out`] at a state already read.
@@ -976,6 +1390,7 @@ async fn work_on(
         crate::kept_answers::At,
         Session,
     ),
+    shared: Option<Shared>,
     wait: Duration,
     again: bool,
 ) -> Result<Worked> {
@@ -996,6 +1411,7 @@ async fn work_on(
                 &PARTS,
                 until,
                 None,
+                shared.as_ref(),
             );
             crate::lagging_past_endings(true, parts).await
         })
@@ -1020,7 +1436,7 @@ fn settled(kept: &Value) -> bool {
 /// Where the week Home counts begins: seven days before the start of this hour.
 fn week_since() -> i64 {
     let hour = crate::now_micros() / 3_600_000_000 * 3_600_000_000;
-    hour - WEEK_DAYS * DAY_MICROS
+    hour - WEEK_MICROS
 }
 
 /// A part not worked out in time: named in `pending`, for an ask again.
@@ -1054,6 +1470,7 @@ fn quiet(what: &str, req: &Value, e: anyhow::Error) -> anyhow::Error {
         || e.is::<crate::browse::NotFound>()
         || e.is::<crate::browse::BadRequest>();
     if !refused {
+        crate::kept_answers::not_sharable();
         eprintln!("home: {what} {} not read: {e:#}", req["op"]);
     }
     e
@@ -1087,6 +1504,8 @@ async fn week(
         Box::pin(sources),
         Box::pin(month)
     );
+    // A read that failed leaves its numbers out: shown so, never shared ([`answer`]).
+    let partial = facts.is_err() || advice.is_err() || sources.is_err() || month.is_err();
     let week = facts.ok().map(|f| {
         let sample = f["facts"].as_array().cloned().unwrap_or_default();
         let entities: HashSet<&str> = sample.iter().filter_map(|f| f["entity"].as_str()).collect();
@@ -1142,5 +1561,9 @@ async fn week(
             .collect();
         json!({"facts": days})
     });
-    Ok(json!({"week": week, "advice": advice, "sources": sources, "month": month}))
+    let mut out = json!({"week": week, "advice": advice, "sources": sources, "month": month});
+    if partial {
+        out["partial"] = json!(true);
+    }
+    Ok(out)
 }

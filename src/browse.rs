@@ -1090,6 +1090,10 @@ fn root_counts(store: &Store, session: &Session, who: &Principal) -> Option<Coun
             } else {
                 None
             };
+            // Counts from an earlier state: shown, never shared as this state's.
+            if !current && answer.is_some() {
+                crate::kept_answers::not_sharable();
+            }
             let refresh = !c.refreshing && !(current && c.counts.is_some());
             if refresh {
                 c.refreshing = true;

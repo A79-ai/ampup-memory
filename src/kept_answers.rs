@@ -36,6 +36,9 @@
 //!   than working it out again, if it is at the same state, or (a read that may lag) at one an answer kept from
 //!   would be served at, as above. The work runs on its own, so a request that
 //!   stops waiting (a page closed, a read answered without it) doesn't stop it: the next read finds it kept.
+//! - An answer served from an earlier state than the one asked for (while the next is worked out) is noted
+//!   ([`not_sharable`]): an answer built from it is not one to share with other servers under the asked state's key
+//!   ([`crate::shared_answers`]), only to show.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -64,6 +67,27 @@ pub const SUMMARY_STALE: Duration = Duration::from_secs(3600);
 /// How old a kept answer over a window that ends now ([`At::windowed`]) may be and still be answered as it is at the
 /// same state: past it, it is answered while the next is worked out in the background, up to its kind's [`STALE`].
 pub const WINDOW_FRESH: Duration = Duration::from_secs(600);
+
+tokio::task_local! {
+    /// Set within [`sharable`]: whether what the task worked out may be shared ([`not_sharable`]).
+    static SHARABLE: Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// `fut`'s output, and whether it may be shared with other servers under the key of the state it was asked at
+/// ([`crate::shared_answers`]): not when anything it read answered from an earlier state while the next was worked
+/// out, or failed ([`not_sharable`]).
+pub async fn sharable<F: Future>(fut: F) -> (F::Output, bool) {
+    let ok = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let out = SHARABLE.scope(ok.clone(), fut).await;
+    (out, ok.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// What this task is working out is not to be shared ([`sharable`]): it read an answer from an earlier state than
+/// the one asked for (a kept answer served while the next is worked out), or a read failed. Nothing outside
+/// [`sharable`].
+pub fn not_sharable() {
+    let _ = SHARABLE.try_with(|ok| ok.store(false, std::sync::atomic::Ordering::Relaxed));
+}
 
 /// What is read of a scope before the state an answer reads is pinned: its loss count and its facts table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,6 +335,8 @@ impl<T: Send + Sync + 'static> Kept<T> {
                     return Ok(e.answer.clone());
                 }
                 if (e.at == at || lag && e.at.lost_nothing(&at)) && age < self.stale {
+                    // Not this state's answer as it is now: shown while the next is worked out, never shared.
+                    not_sharable();
                     if !e.refreshing {
                         e.refreshing = true;
                         let (job, ns) = (past_endings(work()), ns.to_string());
@@ -355,6 +381,9 @@ impl<T: Send + Sync + 'static> Kept<T> {
                     if r.generation == generation
                         && (r.at == at || lag && r.at.lost_nothing(&at)) =>
                 {
+                    if r.at != at {
+                        not_sharable();
+                    }
                     r.done.clone()
                 }
                 _ => {
@@ -419,7 +448,11 @@ impl<T: Send + Sync + 'static> Kept<T> {
         let e = kept.get(&key).filter(|e| e.generation == generation(ns))?;
         let made = e.made.elapsed();
         let exact = e.at.current(at, made);
-        (exact || e.at.lost_nothing(at) && made < age).then(|| (e.answer.clone(), exact, made))
+        let found = exact || e.at.lost_nothing(at) && made < age;
+        if found && !exact {
+            not_sharable();
+        }
+        found.then(|| (e.answer.clone(), exact, made))
     }
 
     /// Keeps `answer` for `reader`, worked out at `at` (its mark read before the state it read was pinned) under the

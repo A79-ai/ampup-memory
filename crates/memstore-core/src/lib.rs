@@ -9825,12 +9825,15 @@ impl Store {
         Ok((seq, query::facts_generation(&scope.namespace(), seq, files)))
     }
 
-    /// The Iceberg snapshot id of table `name` in namespace `ns`, as this server would read it now or before: the
-    /// snapshot it holds (for the facts table, the older of its plan's and its cached rows', where both are held; for
-    /// the directory, the one its fold read),
-    /// else the table's current one, read from the catalog's metadata alone (no data file is read). None: the table
-    /// doesn't exist or has no snapshot yet (nothing written). A snapshot id is the same on every server, so it names
-    /// a table's content durably: read before an answer is worked out, the answer holds at least what it names.
+    /// The Iceberg snapshot id of table `name` in namespace `ns`, as this server's next read would read it: the
+    /// snapshot it holds and would serve (for the facts table, the older of its plan's and its cached rows', where
+    /// both are; for the directory, the one its fold read), else the table's current one, read from the catalog's
+    /// metadata alone (no data file is read). What is held but would not be served is not taken: rows or a plan an
+    /// own write made stale (an own forget's retraction, say, until its rows are read), or past the hard staleness
+    /// limit; the next read reads the table again, so its id is the catalog's. None: the table doesn't exist or has no
+    /// snapshot yet (nothing written). A snapshot id is the same on every server, so it names a table's content
+    /// durably: read before an answer is worked out, the answer holds at least what it names, and an answer found
+    /// under the ids read now never predates this server's own removals.
     pub async fn snapshot_id(&self, ns: &str, name: &str) -> Result<Option<i64>> {
         let key = format!("{ns}.{name}");
         // The directory is read through this server's fold of it ([`Store::directory_behind`]), not the table cache:
@@ -9849,11 +9852,15 @@ impl Store {
                 held = Some(s);
             }
         };
-        if let Some(e) = self.cache.entries.lock().unwrap().get(&key) {
+        let hard = self.hard_staleness;
+        if let Some(e) = self.cache.entries.lock().unwrap().get(&key)
+            && e.fetched.is_some_and(|f| f.elapsed() < hard)
+        {
             hold(e.snap.table.metadata().current_snapshot());
         }
         if name == FACTS
             && let Some(p) = self.plans.lock().unwrap().get(ns)
+            && p.at.is_some_and(|at| at.elapsed() < hard)
         {
             hold(p.snapshot());
         }
