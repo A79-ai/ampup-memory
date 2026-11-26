@@ -479,8 +479,51 @@ impl Store {
     /// manifest, and a cold read (each server's first, at boot) reads them all. One commit swaps the files, so
     /// writers and readers never wait: a ledger commit landing meanwhile is carried over (the compaction's
     /// commit is the one retried). None if there is no ledger.
+    ///
+    /// Rows of a purged team (`purge_team`) recorded before its purge go on the way: none of its memory is left
+    /// for them to name, and a team made again under its name starts with none of them.
     pub async fn compact_ledger(&self, progress: Progress<'_>) -> Result<Option<Compacted>> {
-        self.compact_table(SYSTEM_NS, LEDGER, progress).await
+        match self.purged_teams_keep().await? {
+            None => self.compact_table(SYSTEM_NS, LEDGER, progress).await,
+            Some(mut keep) => {
+                self.compact_table_keeping(SYSTEM_NS, LEDGER, &mut keep, progress)
+                    .await
+            }
+        }
+    }
+
+    /// The ledger rows a compaction keeps of purged teams' (`purge_team`): those recorded since the purge, of a
+    /// team made again under the name. None when no team was purged.
+    async fn purged_teams_keep(
+        &self,
+    ) -> Result<Option<impl FnMut(&RecordBatch) -> Result<BooleanArray> + Send + use<>>> {
+        let dir = Directory::fresh(self).await?;
+        let purged: HashMap<String, i64> = dir
+            .orgs
+            .iter()
+            .flat_map(|(org, o)| {
+                o.team_purged.iter().filter_map(move |(t, at)| {
+                    Scope::team(org, t).ok().map(|s| (s.namespace(), *at))
+                })
+            })
+            .collect();
+        if purged.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(move |b: &RecordBatch| -> Result<BooleanArray> {
+            let at = timestamps(b, "recorded_at");
+            Ok(strings(b, "scope")
+                .iter()
+                .zip(at)
+                .map(|(s, at)| {
+                    Some(
+                        purged
+                            .get(s.as_str())
+                            .is_none_or(|purged_at| at.is_some_and(|at| at >= *purged_at)),
+                    )
+                })
+                .collect())
+        }))
     }
 
     /// Compact a scope's summaries ([`Store::compact_table`]), as [`Store::compact_ledger`] does the ledger: a
@@ -2514,9 +2557,17 @@ impl Store {
         if !compact && erased.is_none() {
             return Ok(None);
         }
+        // The ledger's compaction takes purged teams' rows on the way (`purge_team` leaves them to it).
+        let mut purged_teams = match compact && ns == SYSTEM_NS && name == LEDGER {
+            true => self.purged_teams_keep().await?,
+            false => None,
+        };
         let mut keep = |b: &RecordBatch| -> Result<BooleanArray> {
             let mut k = keep_all(b)?;
             if let Some(f) = older_runs.as_mut() {
+                k = arrow_arith::boolean::and(&k, &f(b)?)?;
+            }
+            if let Some(f) = purged_teams.as_mut() {
                 k = arrow_arith::boolean::and(&k, &f(b)?)?;
             }
             if let Some(f) = erased.as_mut() {
@@ -3173,15 +3224,13 @@ pub async fn clear_org(
 /// A team's namespace with its search index, and its rows in the ledger: `purge_team`, and again when a purged
 /// team is made again (whatever a lagging server wrote for the old team after its purge goes first). Returns the
 /// tables and ledger rows removed.
-pub async fn purge_team_memory(store: &Store, org: &str, team: &str) -> Result<(usize, usize)> {
-    let ns = Scope::team(org, team)?.namespace();
-    let tables = store.purge_namespace(&ns).await?;
-    let _losing = crate::Losing::of(ns.clone());
-    let mut keep = |b: &RecordBatch| -> Result<BooleanArray> {
-        Ok(strings(b, "scope").iter().map(|s| Some(*s != ns)).collect())
-    };
-    let ledger_rows = store.rewrite_table(SYSTEM_NS, LEDGER, &mut keep).await?;
-    Ok((tables, ledger_rows))
+pub async fn purge_team_memory(store: &Store, org: &str, team: &str) -> Result<usize> {
+    // Its rows in the shared ledger (commit ids, branches, actors: none of its memory) go at the ledger's next
+    // compaction ([`Store::compact_ledger`]), not here: rewriting the whole ledger for one team took most of a
+    // minute on a busy production-sized catalog.
+    store
+        .purge_namespace(&Scope::team(org, team)?.namespace())
+        .await
 }
 
 /// `purge_team`: delete team `team` of `org` and everything it remembered, for good: the team goes from the
@@ -3227,8 +3276,6 @@ pub async fn purge_team(
         ))
         .into());
     }
-    // Before anything changes: a catalog that can't rewrite the ledger would leave the purge halfway.
-    store.check_rewrites().await?;
     let had_team = entry.teams.contains_key(team);
     if had_team {
         let change = crate::people::directory::Change::DeleteTeam {
@@ -3250,9 +3297,9 @@ pub async fn purge_team(
             false => Err(refused(format!("no org {org}"))),
         })
         .await?;
-    let (tables, ledger_rows) = purge_team_memory(store, org, team).await?;
+    let tables = purge_team_memory(store, org, team).await?;
     let detail = format!(
-        "purge team {org}/{team}: {tables} tables purged, {ledger_rows} ledger rows removed{}",
+        "purge team {org}/{team}: {tables} tables purged; its ledger rows go at the ledger's next compaction{}",
         if had_team {
             ""
         } else {
@@ -3275,9 +3322,7 @@ pub async fn purge_team(
             incarnation: None,
         }])
         .await?;
-    Ok(
-        json!({"org": org, "team": team, "purged": true, "tables": tables, "ledger_rows": ledger_rows}),
-    )
+    Ok(json!({"org": org, "team": team, "purged": true, "tables": tables}))
 }
 
 /// `memstore org delete`, after the directory change: purge the org's namespaces and its search indexes,

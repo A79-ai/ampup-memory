@@ -2792,6 +2792,11 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     }
     assert_eq!(ledger_with("memory_org_acme"), Vec::<PathBuf>::new());
     assert!(!ledger_with("memory_org_globex").is_empty());
+    // The same compaction took the purged t1's ledger rows: nothing of the old t1 is named there either.
+    assert_eq!(
+        ledger_with("memory_org_initech__team_t1"),
+        Vec::<PathBuf>::new()
+    );
     // The name is free again, and a new acme reads nothing of the old one.
     admin(
         s,
