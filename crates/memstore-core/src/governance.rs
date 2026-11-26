@@ -3975,6 +3975,16 @@ fn fold(rows: &[RecordBatch], ledger: &Ledger) -> Result<State> {
 
 /// [`fold`], given what main sees in `ledger` (`visible`).
 fn fold_seen(rows: &[RecordBatch], ledger: &Ledger, visible: &HashSet<String>) -> Result<State> {
+    // It places every event by the ledger's order, a pass over every row: off the async workers on a large ledger.
+    crate::running::cpu(ledger.big(), || fold_seen_here(rows, ledger, visible))
+}
+
+/// [`fold_seen`], on this thread.
+fn fold_seen_here(
+    rows: &[RecordBatch],
+    ledger: &Ledger,
+    visible: &HashSet<String>,
+) -> Result<State> {
     let mut events = HashMap::new();
     for b in rows.iter() {
         for (id, body) in strings(b, "commit_id").into_iter().zip(strings(b, "body")) {
