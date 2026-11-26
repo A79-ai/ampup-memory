@@ -816,6 +816,7 @@ impl Store {
                 }
             )),
         )?;
+        crate::phases::mark("moved past tables");
         let text = |b: &RecordBatch, name: &str| -> Option<StringArray> {
             b.column_by_name(name)
                 .and_then(|c| c.as_string_opt::<i32>())
@@ -904,6 +905,7 @@ impl Store {
                 touched: false,
             });
         }
+        crate::phases::mark("moved past bases walked");
         // One pass over the facts for every proposal at once (not a pass each): which proposals each key is one of,
         // and which proposals each commit is since the base of. A row is looked at again only when its key is one
         // a proposal changes, or its commit one main made since a proposal's base.
@@ -954,6 +956,7 @@ impl Store {
                 }
             }
         }
+        crate::phases::mark("moved past facts scanned");
         for (table, rows) in &side {
             for b in rows.iter() {
                 let Some(commits) = text(b, "commit_id") else {
