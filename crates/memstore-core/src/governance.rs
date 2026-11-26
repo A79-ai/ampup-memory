@@ -759,7 +759,27 @@ impl Store {
         let rows = self.governance_rows(scope, TABLE).await?;
         let mut state = fold_seen(&rows, ledger, visible)?;
         crate::phases::mark("governance folded");
-        state.clear = self.moved_past(scope, ledger, &state, visible).await?;
+        // A publication check ([`Store::authorize_publication`]) asks whether a proposal still describes what it
+        // publishes only of the accepted ones: what main moved past is worked out for those alone there. On staging
+        // ampup two proposals the decisions model rejected (an owner may still approve them, so they count as open)
+        // cost every commit a walk of the ledger from each one's base, half a second of each check.
+        let in_check = CHECK_ROWS.try_with(|_| ()).is_ok() && HELD.try_with(|_| ()).is_err();
+        state.clear = self
+            .moved_past(scope, ledger, &state, visible, in_check)
+            .await?;
+        if in_check && governance_oracle() {
+            let full = self
+                .moved_past(scope, ledger, &state, visible, false)
+                .await?;
+            let accepted: HashSet<String> = full
+                .into_iter()
+                .filter(|id| state.proposals.get(id).is_some_and(|p| state.accepted(p)))
+                .collect();
+            assert_eq!(
+                state.clear, accepted,
+                "governance oracle: what main moved past, of the accepted proposals"
+            );
+        }
         crate::phases::mark("governance moved past");
         Ok(state)
     }
@@ -785,12 +805,16 @@ impl Store {
     /// facts, or anything about their evidence, and none changes the schema or withdraws an extractor's facts.
     /// Such a proposal still describes what publishing it changes, so a busy main (extraction commits every few
     /// seconds) doesn't void it. Anything else that moved main since its base makes it stale, as before.
+    ///
+    /// `accepted_only`: only of the proposals accepted for publishing ([`State::accepted`]), all a publication check
+    /// reads it for.
     async fn moved_past(
         &self,
         scope: &Scope,
         ledger: &Ledger,
         state: &State,
         main: &HashSet<String>,
+        accepted_only: bool,
     ) -> Result<HashSet<String>> {
         let heads = state.memory_heads(ledger);
         let open: Vec<&Proposal> = state
@@ -800,6 +824,7 @@ impl Store {
                 p.base != heads
                     && !state.rejected.contains(&p.id)
                     && !p.heads.iter().all(|h| main.contains(h))
+                    && (!accepted_only || state.accepted(p))
             })
             .collect();
         if open.is_empty() {
