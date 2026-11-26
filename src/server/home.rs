@@ -1080,6 +1080,7 @@ impl Shared {
                 return;
             }
             let after = classes_of(&store, scope, &shared.who, &shared.standing).await;
+            let ns = scope.namespace();
             for (part, v) in worked {
                 let class = shared.classes.get(part);
                 if class.is_none_or(|c| after.get(part) != Some(c) || !class_covers(part, c, &v)) {
@@ -1091,7 +1092,17 @@ impl Shared {
                 let Ok(bytes) = serde_json::to_vec(&v) else {
                     continue;
                 };
-                if let Err(e) = shared.answers.put(&key, bytes.into(), ttl).await {
+                // Not once the scope lost something since the ids were read (its purge may be done already), and
+                // purged again when it lost something while this was put.
+                let put = crate::shared_answers::put_unless_lost(
+                    &*shared.answers,
+                    &ns,
+                    shared.guard.0,
+                    &key,
+                    bytes.into(),
+                    ttl,
+                );
+                if let Err(e) = put.await {
                     eprintln!("home: shared answer {part} in {scope} not put: {e:#}");
                 }
             }
