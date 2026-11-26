@@ -177,9 +177,24 @@ async fn proposals_kept(
             || {
                 let (store, scope, reader) = (store.clone(), scope.clone(), reader.clone());
                 async move {
-                    store
-                        .held(store.list_proposals(&scope, &reader, None, usize::MAX))
-                        .await
+                    // Worked out apart from the request that asked for it, which may stop waiting: its own line when
+                    // slow, with its steps.
+                    let started = std::time::Instant::now();
+                    let (list, timed) = crate::phases::timed(store.held(store.list_proposals(
+                        &scope,
+                        &reader,
+                        None,
+                        usize::MAX,
+                    )))
+                    .await;
+                    if started.elapsed() >= Duration::from_secs(1) {
+                        eprintln!(
+                            "slow proposals list: {scope} in {} ms ({})",
+                            started.elapsed().as_millis(),
+                            timed.marks
+                        );
+                    }
+                    list
                 }
             },
         )

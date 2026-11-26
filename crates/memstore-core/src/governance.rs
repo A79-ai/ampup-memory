@@ -368,9 +368,19 @@ impl State {
 
     /// Why the proposal no longer describes what would publish, or None while it does.
     fn stale_reason(&self, ledger: &Ledger, p: &Proposal) -> Result<Option<&'static str>> {
-        Ok(if p.policy_revision != self.revision()? {
+        self.stale_reason_at(ledger, &MainNow::of(ledger, self)?, p)
+    }
+
+    /// [`State::stale_reason`], with what it reads of main worked out already.
+    fn stale_reason_at(
+        &self,
+        ledger: &Ledger,
+        now: &MainNow,
+        p: &Proposal,
+    ) -> Result<Option<&'static str>> {
+        Ok(if p.policy_revision != now.revision {
             Some("ownership_changed")
-        } else if p.base != self.memory_heads(ledger) && !self.clear.contains(&p.id) {
+        } else if p.base != now.memory_heads && !self.clear.contains(&p.id) {
             Some("base_changed")
         } else if p.heads != sorted(ledger.heads(&p.branch)) {
             Some("draft_changed")
@@ -393,6 +403,32 @@ impl State {
     fn auto_rejected(&self, p: &Proposal) -> bool {
         self.auto.get(&p.id) == Some(&false)
             && self.approvals.get(&p.id).is_none_or(|a| a.is_empty())
+    }
+}
+
+/// What where a proposal stands reads of main ([`Store::status_of`]): the same for every proposal, so a list works it
+/// out once, not once a proposal (each is a walk of the scope's whole ledger).
+struct MainNow {
+    /// Every commit main reaches.
+    visible: Arc<HashSet<String>>,
+    /// Main's heads, past the governance records ([`State::memory_heads`]).
+    memory_heads: Vec<String>,
+    /// The owners' revision ([`State::revision`]).
+    revision: String,
+}
+
+impl MainNow {
+    fn of(ledger: &Ledger, state: &State) -> Result<Self> {
+        Self::seen(ledger, state, Arc::new(ledger.visible(MAIN)))
+    }
+
+    /// Given what main sees in `ledger`.
+    fn seen(ledger: &Ledger, state: &State, visible: Arc<HashSet<String>>) -> Result<Self> {
+        Ok(Self {
+            visible,
+            memory_heads: state.memory_heads(ledger),
+            revision: state.revision()?,
+        })
     }
 }
 
@@ -693,10 +729,32 @@ impl Store {
     }
 
     async fn governance_state(&self, scope: &Scope, ledger: &Ledger) -> Result<State> {
+        self.governance_state_seen(scope, ledger, &ledger.visible(MAIN))
+            .await
+    }
+
+    /// [`Store::governance_state`], given what main sees in `ledger` (`visible`).
+    async fn governance_state_seen(
+        &self,
+        scope: &Scope,
+        ledger: &Ledger,
+        visible: &HashSet<String>,
+    ) -> Result<State> {
         let rows = self.governance_rows(scope, TABLE).await?;
-        let mut state = fold(&rows, ledger)?;
-        state.clear = self.moved_past(scope, ledger, &state).await?;
+        let mut state = fold_seen(&rows, ledger, visible)?;
+        state.clear = self.moved_past(scope, ledger, &state, visible).await?;
         Ok(state)
+    }
+
+    /// The governance state for a read that only shows it ([`HELD`]), with what its proposals' standing reads of
+    /// main: what main sees is the one kept with the held ledger ([`Store::main_visible_held`]), not a walk of main's
+    /// whole graph for each.
+    async fn governance_held(&self, scope: &Scope) -> Result<(Arc<Ledger>, State, MainNow)> {
+        let ledger = self.governance_ledger(scope).await?;
+        let visible = self.main_visible_held(&scope.namespace(), &ledger).await;
+        let state = self.governance_state_seen(scope, &ledger, &visible).await?;
+        let now = MainNow::seen(&ledger, &state, visible)?;
+        Ok((ledger, state, now))
     }
 
     /// The open proposals main has moved past since their base without touching what they change: no commit
@@ -709,9 +767,9 @@ impl Store {
         scope: &Scope,
         ledger: &Ledger,
         state: &State,
+        main: &HashSet<String>,
     ) -> Result<HashSet<String>> {
         let heads = state.memory_heads(ledger);
-        let main = ledger.visible(MAIN);
         let open: Vec<&Proposal> = state
             .proposals
             .values()
@@ -893,7 +951,7 @@ impl Store {
             }
         }
         if governance_oracle() {
-            let was = moved_past_each(&open, &main, ledger, state, &facts, &side)?;
+            let was = moved_past_each(&open, main, ledger, state, &facts, &side)?;
             if was != out {
                 eprintln!(
                     "governance oracle: main moved past {out:?} of the open proposals in {scope} in one pass, {was:?} checked one by one"
@@ -906,12 +964,19 @@ impl Store {
         Ok(out)
     }
 
-    async fn governance_ledger(&self, scope: &Scope) -> Result<Ledger> {
+    /// The scope's ledger: as this server holds it for a read that only shows governance ([`HELD`]), read once per
+    /// snapshot of the ledger table ([`Store::ledger_held`]); as the catalog holds it now otherwise.
+    async fn governance_ledger(&self, scope: &Scope) -> Result<Arc<Ledger>> {
         if HELD.try_with(|_| ()).is_ok() {
-            return self.ledger(scope).await;
+            let ledger = self.ledger_held(scope).await?;
+            // Let whoever waited on the ledger's read with this one run now (Home's other parts read it too): a
+            // reader the read woke would otherwise wait on this thread until the caller's walks and folds over it
+            // are done, seconds on a large memory.
+            tokio::task::yield_now().await;
+            return Ok(ledger);
         }
         let snap = self.ledger_now().await?;
-        Ok(self.ledger_of(&snap.rows, &scope.namespace()))
+        Ok(Arc::new(self.ledger_of(&snap.rows, &scope.namespace())))
     }
 
     /// Records `event` on main. With `expected`, only while main's heads are still those (an owner's change,
@@ -1105,7 +1170,7 @@ impl Store {
             return Ok((*owners).clone());
         }
         // What main sees, kept with the held ledger and carried to the next: not a walk of main's whole graph.
-        let visible = self.main_visible_held(&ns, &ledger);
+        let visible = self.main_visible_held(&ns, &ledger).await;
         let owners: Arc<Vec<Owner>> = Arc::new(
             fold_seen(&rows, &ledger, &visible)?
                 .owners
@@ -1860,7 +1925,7 @@ impl Store {
     async fn evidence_on_main(
         &self,
         scope: &Scope,
-        ledger: &Ledger,
+        ledger: &Arc<Ledger>,
         proposals: &[&Proposal],
     ) -> Result<HashMap<String, Vec<Option<Vec<String>>>>> {
         let mut told = HashMap::new();
@@ -1869,20 +1934,25 @@ impl Store {
         }
         let ns = scope.namespace();
         let vis = self.visibility(scope, MAIN).await?;
-        let (_, (ledger_rows, episodes, _, _, _, retractions, retention, _), _) =
+        crate::phases::mark("proposals main state");
+        let (_, (_, episodes, _, _, _, retractions, retention, _), _) =
             self.vis_tables(&ns).await?;
+        // The caller's ledger may be behind the state's: then the one this server holds now, read once per snapshot
+        // of the ledger table ([`Store::ledger_held`]), not out of the whole table again.
         let read;
         let ledger = match sorted(ledger.heads(MAIN)) == vis.heads() {
             true => ledger,
             false => {
-                read = self.ledger_of(&ledger_rows.rows, &ns);
+                read = self.ledger_held(scope).await?;
                 &read
             }
         };
         if sorted(ledger.heads(MAIN)) != vis.heads() {
             return Ok(told);
         }
-        let main = ledger.visible(MAIN);
+        crate::phases::mark("proposals main ledger");
+        // Kept with the held ledger ([`Store::main_visible_held`]): not a walk of main's whole graph.
+        let main = self.main_visible_held(&ns, ledger).await;
         // Each branch: what it reaches, and of that what main doesn't (its own commits), unless those delete, retire,
         // withdraw or set the retention.
         let mut branches: HashMap<&str, (HashSet<String>, HashSet<String>)> = HashMap::new();
@@ -1891,7 +1961,7 @@ impl Store {
                 continue;
             }
             let reach = ledger.visible(&p.branch);
-            let own: HashSet<String> = reach.difference(&main).cloned().collect();
+            let own: HashSet<String> = reach.difference(&*main).cloned().collect();
             let writes = |rows: &[RecordBatch]| {
                 rows.iter().any(|b| {
                     let c = b
@@ -1990,7 +2060,7 @@ impl Store {
     async fn proposals_readable(
         &self,
         scope: &Scope,
-        ledger: &Ledger,
+        ledger: &Arc<Ledger>,
         proposals: &[&Proposal],
         who: &Principal,
     ) -> Vec<bool> {
@@ -2150,10 +2220,15 @@ impl Store {
 
     /// Where a proposal stands, from the ledger and the stored events alone: no table is read.
     fn status_of(ledger: &Ledger, state: &State, p: &Proposal) -> Result<Standing> {
-        let main = ledger.visible(MAIN);
+        Self::status_at(ledger, state, &MainNow::of(ledger, state)?, p)
+    }
+
+    /// [`Store::status_of`], with what it reads of main worked out already: once for every proposal of a list.
+    fn status_at(ledger: &Ledger, state: &State, now: &MainNow, p: &Proposal) -> Result<Standing> {
+        let main = &now.visible;
         let published = p.heads.iter().all(|h| main.contains(h));
         let rejected = state.rejected.contains(&p.id) || state.auto_rejected(p);
-        let stale_reason = state.stale_reason(ledger, p)?;
+        let stale_reason = state.stale_reason_at(ledger, now, p)?;
         let status = if published {
             "published"
         } else if rejected {
@@ -2450,7 +2525,8 @@ impl Store {
         let ns = scope.namespace();
         let ledger = self.ledger_held(scope).await?;
         let rows = self.side_rows(&ns, TABLE).await?;
-        let state = fold_seen(&rows, &ledger, &self.main_visible_held(&ns, &ledger))?;
+        let visible = self.main_visible_held(&ns, &ledger).await;
+        let state = fold_seen(&rows, &ledger, &visible)?;
         let branches: BTreeSet<&str> = state
             .proposals
             .values()
@@ -2500,8 +2576,8 @@ impl Store {
         entity: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ProposalSummary>> {
-        let ledger = self.governance_ledger(scope).await?;
-        let state = self.governance_state(scope, &ledger).await?;
+        let (ledger, state, now) = self.governance_held(scope).await?;
+        crate::phases::mark("proposals state");
         let wanted: Vec<&Proposal> = state
             .proposals
             .values()
@@ -2516,7 +2592,7 @@ impl Store {
                 continue;
             }
             let entities = entities_of(p);
-            let s = Self::status_of(&ledger, &state, p)?;
+            let s = Self::status_at(&ledger, &state, &now, p)?;
             out.push(ProposalSummary {
                 id: p.id.clone(),
                 branch: p.branch.clone(),

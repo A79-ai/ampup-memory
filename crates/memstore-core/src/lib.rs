@@ -11571,16 +11571,28 @@ impl Store {
     /// What main sees in `ledger`, one this store holds ([`Store::ledger_held`]), for a fold of the governance table
     /// over it: kept with it, and carried to the next ledger read from it and the rows appended since. Walking main's
     /// whole graph again at every commit (165k commits on a busy deployment) was nearly all of each owners fold.
-    pub(crate) fn main_visible_held(&self, ns: &str, ledger: &Arc<Ledger>) -> Arc<HashSet<String>> {
-        let kept = self
-            .cache
-            .ledgers
-            .lock()
-            .unwrap()
-            .get(ns)
-            .filter(|h| Arc::ptr_eq(&h.ledger, ledger))
-            .and_then(|h| h.visible.clone());
-        if let Some(v) = kept {
+    /// Readers that miss it together (Home's owners and proposals, after a restart, a merge or a compaction) wait for
+    /// one walk.
+    pub(crate) async fn main_visible_held(
+        &self,
+        ns: &str,
+        ledger: &Arc<Ledger>,
+    ) -> Arc<HashSet<String>> {
+        let kept = || {
+            self.cache
+                .ledgers
+                .lock()
+                .unwrap()
+                .get(ns)
+                .filter(|h| Arc::ptr_eq(&h.ledger, ledger))
+                .and_then(|h| h.visible.clone())
+        };
+        if let Some(v) = kept() {
+            return v;
+        }
+        let turn = self.cache.loading(&format!("main's reach in {ns}"));
+        let _walking = turn.lock().await;
+        if let Some(v) = kept() {
             return v;
         }
         let started = Instant::now();
