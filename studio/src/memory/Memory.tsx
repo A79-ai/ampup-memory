@@ -938,9 +938,16 @@ export function MemoryStudio({
   if (section === "explorer") {
     body = (
       <div className={`app ${hostNav ? "hosted" : ""} ${drawer ? "drawer-open" : ""}`}>
-        <header className="bar">
+        {/* One line: where you are (the crumbs), then the search, the folders' toggle and the two views. */}
+        <header className="bar explorer-bar">
           <div className="bar-title">
-            <ExplorerTabs on="tree" go={go} />
+            {crumbs || (
+              <nav className="crumbs" aria-label="Location">
+                <button className="crumb-on" onClick={() => go({ kind: "folder", path: [] })}>
+                  Memory
+                </button>
+              </nav>
+            )}
           </div>
           <button
             className="search-box search-open"
@@ -954,7 +961,7 @@ export function MemoryStudio({
             <span>Search facts</span>
             <span className="kbd">⌘K</span>
           </button>
-          {/* The folders' drawer, after the tabs: a quiet toggle at the bar's end. */}
+          {/* The folders' drawer: a quiet toggle before the views. */}
           <button
             className="icon-btn menu-btn"
             aria-label={drawer ? "Hide the folders" : "Show the folders"}
@@ -964,6 +971,7 @@ export function MemoryStudio({
             <Icon name={drawer ? "close" : "menu"} size={16} />
             {hostNav && <span className="menu-label">{drawer ? "Hide folders" : "Folders"}</span>}
           </button>
+          <ExplorerTabs on="tree" go={go} />
         </header>
         {banners}
         <main className="main">
@@ -983,7 +991,6 @@ export function MemoryStudio({
           <div className="scrim" onClick={() => setDrawer(false)} />
           <section className="pane">
             <div className="pane-inner">
-              {crumbs}
               <Inspector
                 focus={focus}
                 sel={sel}

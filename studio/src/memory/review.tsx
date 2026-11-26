@@ -2554,6 +2554,7 @@ export function EntityOwnership({
   const ow = useRead(() => review.owners(sel), [key]);
   const ps = useRead(() => review.proposals(sel, entity), [key]);
   const [err, setErr] = useState<string | null>(null);
+  const [assigning, setAssigning] = useState(false);
   // A memstore without owner review: say nothing on the entity's page.
   if (ow.error && /unknown op|not supported|unexpected op/i.test(ow.error)) return null;
   const owner = ow.data?.find((o) => o.entity === entity) ?? null;
@@ -2561,42 +2562,60 @@ export function EntityOwnership({
     (p) => p.status === "pending_review" || p.status === "approved" || p.status === "stale",
   );
   const done = (ps.data ?? []).filter((p) => p.status === "published" || p.status === "rejected");
+  // A panel only when there is something under the owner's line (changes waiting or reviewed, the assign form);
+  // otherwise the owner is one quiet line.
+  const quiet = !open.length && !done.length && !assigning;
   return (
-    <div className="card card-pad rv-entity">
+    <div className={`rv-entity ${quiet ? "rv-entity-quiet" : "card card-pad"}`}>
       <div className="rv-entity-head">
-        <div className="h-section">
-          <Icon name="lock" size={14} /> Owner
-        </div>
-        <button className="link rv-small" onClick={() => onFocus({ kind: "review" })}>
+        <span className="rv-entity-label">
+          <Icon name="lock" size={13} /> Owner
+        </span>
+        {!ow.data && !ow.error ? (
+          <span className="muted rv-owner-line">…</span>
+        ) : owner ? (
+          <p className="rv-owner-line">
+            <Who user={owner.user} me={me} />
+            {owner.since ? <span className="muted"> since {when(owner.since)}</span> : null}
+            <span className="muted">
+              {" "}
+              · changes wait for {owner.user === me ? "you" : "them"}
+              {open.length ? `; ${open.length} waiting now` : ""}
+            </span>
+            {owner.user === me && (
+              <>
+                {" "}
+                <TransferButton sel={sel} owner={owner} onDone={ow.reload} onError={setErr} />
+              </>
+            )}
+          </p>
+        ) : (
+          <p className="rv-owner-line muted">
+            None · changes publish without review
+            {admin && !assigning && (
+              <>
+                {" · "}
+                <button className="link" onClick={() => setAssigning(true)}>
+                  Assign an owner
+                </button>
+              </>
+            )}
+          </p>
+        )}
+        <button className="link rv-small rv-inbox" onClick={() => onFocus({ kind: "review" })}>
           Review inbox
         </button>
       </div>
-      {!ow.data && !ow.error ? (
-        <Skeleton rows={1} title={false} />
-      ) : owner ? (
-        <p className="rv-owner-line">
-          <Who user={owner.user} me={me} />
-          {owner.since ? <span className="muted"> since {when(owner.since)}</span> : null}
-          <span className="muted">
-            {" "}
-            · every change to this entity waits for {owner.user === me ? "you" : "them"}
-            {open.length ? `; ${open.length} ${open.length === 1 ? "is" : "are"} waiting now` : ""}.
-          </span>
-          {owner.user === me && (
-            <>
-              {" "}
-              <TransferButton sel={sel} owner={owner} onDone={ow.reload} onError={setErr} />
-            </>
-          )}
-        </p>
-      ) : (
-        <>
-          <p className="muted rv-small">
-            No owner: changes publish without review.
-            {admin ? " Assign one to protect what is recorded here from now on." : ""}
-          </p>
-          {admin && <AssignOwner sel={sel} taken={[]} preset={entity} onDone={ow.reload} />}
-        </>
+      {!owner && admin && assigning && (
+        <AssignOwner
+          sel={sel}
+          taken={[]}
+          preset={entity}
+          onDone={() => {
+            setAssigning(false);
+            ow.reload();
+          }}
+        />
       )}
       {err && (
         <p className="error-text rv-small" role="alert">
