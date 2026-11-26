@@ -385,13 +385,13 @@ pub async fn sessions(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
 
 /// How the sessions in `all` that used `skill` went (newest first, as `all` is), and its votes as `who` may see
 /// them.
-pub async fn grade(
+pub async fn grade<'a>(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     skill: &Skill,
-    all: &[Logged],
-) -> Result<(Graded, Vec<Logged>)> {
+    all: &'a [Logged],
+) -> Result<(Graded, Vec<&'a Logged>)> {
     Ok(
         grade_many(store, scope, who, std::slice::from_ref(skill), all)
             .await?
@@ -401,47 +401,114 @@ pub async fn grade(
 }
 
 /// [`grade`] for each of `skills`, in order, their votes tallied at once (one read of the votes and the visibility,
-/// however many skills).
-pub async fn grade_many(
+/// however many skills) and their sessions found in one pass over `all` ([`Uses`]), however many skills.
+pub async fn grade_many<'a>(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     skills: &[Skill],
-    all: &[Logged],
-) -> Result<Vec<(Graded, Vec<Logged>)>> {
+    all: &'a [Logged],
+) -> Result<Vec<(Graded, Vec<&'a Logged>)>> {
     let targets: Vec<(String, Vec<String>)> = skills
         .iter()
         .map(|s| (target(s), vec![s.episode_id.clone()]))
         .collect();
     let mut tallies = crate::feedback::tallies(store, scope, who, &targets, true).await?;
     crate::phases::mark("skills votes");
+    let uses = Uses::of(all);
     Ok(skills
         .iter()
         .map(|skill| {
-            let (mut g, used) = outcomes(skill, all);
+            let used = uses.of_skill(skill, all);
+            let mut g = uses.outcomes(&used, all);
             g.feedback = tallies.remove(&target(skill)).unwrap_or_default();
-            (g, used)
+            (g, used.into_iter().map(|i| &all[i]).collect())
         })
         .collect())
 }
 
-/// What came of the sessions in `all` that used `skill`, its votes aside.
-fn outcomes(skill: &Skill, all: &[Logged]) -> (Graded, Vec<Logged>) {
-    let used: Vec<Logged> = all.iter().filter(|l| skill.used_in(l)).cloned().collect();
-    let mut g = Graded {
-        uses: used.len(),
-        people: used.iter().map(|l| &l.asker).collect::<BTreeSet<_>>().len(),
-        last_used: used.iter().map(|l| l.asked_at).max(),
-        ..Default::default()
-    };
-    for l in &used {
-        match crate::sessions::checked_outcome(l) {
-            Some(true) => g.succeeded += 1,
-            Some(false) => g.failed += 1,
-            None => g.unknown += 1,
+/// The ended sessions of a list that used each skill, found in one pass over them rather than once a skill: a
+/// repository's skill by the names its sessions loaded (each as [`same_skill`] matches it: its bare name and its
+/// whole name, without the repository, ASCII-lowercased), a compiled one's by the `skill:<slug>` advice they were
+/// served. Each holds a session's place in the list once, in the list's order. What came of each session that used
+/// any is read once ([`crate::sessions::checked_outcome`] reads its verdicts), however many skills it used.
+struct Uses<'a> {
+    loaded: std::collections::HashMap<String, Vec<usize>>,
+    served: std::collections::HashMap<&'a str, Vec<usize>>,
+    outcome: std::collections::HashMap<usize, Option<bool>>,
+}
+
+impl<'a> Uses<'a> {
+    fn of(all: &'a [Logged]) -> Self {
+        let mut u = Uses {
+            loaded: Default::default(),
+            served: Default::default(),
+            outcome: Default::default(),
+        };
+        let add = |v: &mut Vec<usize>, i: usize| {
+            if v.last() != Some(&i) {
+                v.push(i)
+            }
+        };
+        for (i, l) in all.iter().enumerate() {
+            let Some(s) = l.session.as_ref().filter(|s| s.ended_at.is_some()) else {
+                continue;
+            };
+            for used in &s.skills {
+                let loaded = used.split_once('@').map_or(used.as_str(), |(n, _)| n);
+                let bare = loaded.rsplit(':').next().unwrap_or(loaded);
+                for name in [bare, loaded] {
+                    add(u.loaded.entry(name.to_ascii_lowercase()).or_default(), i);
+                }
+            }
+            let mut any = !s.skills.is_empty();
+            for slug in s.served.iter().filter_map(|a| a.strip_prefix("skill:")) {
+                add(u.served.entry(slug).or_default(), i);
+                any = true;
+            }
+            if any {
+                u.outcome.insert(i, crate::sessions::checked_outcome(l));
+            }
         }
+        u
     }
-    (g, used)
+
+    /// The places of the sessions that used `skill`, in the list's order: those found by its name, each as
+    /// [`Skill::used_in`] reads it (a use naming another repository is that repository's).
+    fn of_skill(&self, skill: &Skill, all: &'a [Logged]) -> Vec<usize> {
+        let found = match skill.origin {
+            Origin::Repo => self.loaded.get(&skill.name.to_ascii_lowercase()),
+            Origin::Compiled => self.served.get(skill.name.as_str()),
+        };
+        found
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&i| skill.used_in(&all[i]))
+            .collect()
+    }
+
+    /// What came of the sessions at `used` that used a skill, its votes aside.
+    fn outcomes(&self, used: &[usize], all: &[Logged]) -> Graded {
+        let mut g = Graded {
+            uses: used.len(),
+            people: used
+                .iter()
+                .map(|&i| &all[i].asker)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            last_used: used.iter().map(|&i| all[i].asked_at).max(),
+            ..Default::default()
+        };
+        for i in used {
+            match self.outcome.get(i).copied().flatten() {
+                Some(true) => g.succeeded += 1,
+                Some(false) => g.failed += 1,
+                None => g.unknown += 1,
+            }
+        }
+        g
+    }
 }
 
 /// A skill's proposal key.
@@ -512,7 +579,7 @@ pub async fn proposal(session: &Session, store: &Store, skill: &Skill) -> Result
 /// Whether `serve` reviews `skill` now, given the sessions that used it (newest first), its votes and its last
 /// proposal: never within [`EVERY_SKILL`] of the last; then only on evidence since: [`ENOUGH_USES`] new sessions, a
 /// new one that failed, more votes against it than the last review read, or the skill changed since (with a use).
-pub fn due(used: &[Logged], g: &Graded, last: Option<&Value>, now: i64) -> bool {
+pub fn due(used: &[&Logged], g: &Graded, last: Option<&Value>, now: i64) -> bool {
     if used.is_empty() {
         return false;
     }
@@ -526,7 +593,7 @@ pub fn due(used: &[Logged], g: &Graded, last: Option<&Value>, now: i64) -> bool 
     if now - at < EVERY_SKILL.as_micros() as i64 {
         return false;
     }
-    let new: Vec<&Logged> = used.iter().filter(|l| l.asked_at > at).collect();
+    let new: Vec<&Logged> = used.iter().copied().filter(|l| l.asked_at > at).collect();
     let against = (g.feedback.negative + g.feedback.very_negative) as u64;
     new.len() >= ENOUGH_USES
         || new
@@ -578,7 +645,7 @@ pub async fn review(
         );
     }
     let (graded, used) = grade(store, scope, who, skill, all).await?;
-    let used: Vec<&Logged> = used.iter().take(MAX_REVIEWED).collect();
+    let used: Vec<&Logged> = used.into_iter().take(MAX_REVIEWED).collect();
     let transcripts: BTreeMap<String, String> = match excerpts {
         true => {
             let ids: Vec<String> = used
