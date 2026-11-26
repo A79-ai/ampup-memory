@@ -968,6 +968,33 @@ pub async fn review(
     Ok(row)
 }
 
+/// Who writes the engine's judgements of runs ([`judged`]), each as a row of the run's own recorder.
+pub const JUDGE: &str = "advice:judge";
+
+/// Whether row `l`, written by `actor`, may take something away from what this server kept of the pages that read
+/// the log (activity, advice usage, lessons, list_advice, Home's counts), so they are worked out again on their next
+/// read ([`crate::kept_answers::changed`]) rather than answered while the next is worked out:
+/// - every row ending a session as one that doesn't count ([`crate::sessions::discarded`]: discarded, or empty as an
+///   admin's clear ends it), whoever writes it: the session leaves the activity, the day's count and advice;
+/// - every row one person writes for another's entry (an admin naming their tasks or marking them automated, a
+///   reviewer's grade replacing a reward, an admin's or operator's import of runs), but
+/// - not the judge's judgement of a run nobody rewarded ([`judged`]): it is written only while the run's row has no
+///   reward, rating or judgement, and keeps all of that row, so it only adds.
+///
+/// A row its own asker writes otherwise (an ask, a step, an end that counts, a rating, a reward, a name) only adds
+/// to what the pages show, or replaces what the asker said with what they say now.
+pub fn narrows(l: &Logged, actor: &str) -> bool {
+    if crate::sessions::discarded(l) {
+        return true;
+    }
+    let judgement = actor == JUDGE
+        && l.kind.as_deref() == Some("run")
+        && l.reward_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(JUDGED));
+    l.asker != actor && !judgement
+}
+
 /// What a judgement of a run says (`crate::advice_loop`): its reward, none when the judge couldn't tell, and
 /// why, starting with [`JUDGED`].
 pub struct Judgement {
@@ -1013,7 +1040,7 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
         store
             .write_qa(
                 scope,
-                "advice:judge",
+                JUDGE,
                 &Logged {
                     reward: j.reward,
                     reward_reason: Some(j.reason.clone()),
@@ -1541,10 +1568,9 @@ impl StoreQaLog for Store {
         }) {
             forget_counts(scope);
         }
-        // Rows one person writes for another's entries (an admin clearing empty sessions, naming their tasks or
-        // marking them automated, a reviewer's grade) change what the activity and advice pages show of them: what
-        // was kept of those pages is worked out again on their next read here.
-        if rows.iter().any(|l| l.asker != actor) {
+        // Rows that may take something away from what the activity, advice and lessons pages showed ([`narrows`]):
+        // what was kept of those pages is worked out again on their next read here.
+        if rows.iter().any(|l| narrows(l, actor)) {
             crate::kept_answers::changed(&ns);
         }
         self.append_ledger(

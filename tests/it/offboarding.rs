@@ -1060,6 +1060,47 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         assert!(t.elapsed() < Duration::from_secs(20), "{body}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // A session of hers, once it shows in the activity alice reads and keeps, then ended discarded by her own run:
+    // what was kept of the activity is not answered again, the read right after the end doesn't show it.
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
+        "arguments": {"context": "xqcaroldiscarded summarize the launch notes"}}});
+    let (status, raw) = post(&format!("{s}/mcp?org=acme"), &carol, &call).await;
+    assert_eq!(status, 200, "{raw}");
+    let text: Value = serde_json::from_str(&raw).unwrap();
+    let started: Value = serde_json::from_str(
+        text["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("{}"),
+    )
+    .unwrap_or_default();
+    let discarded = started["session_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(!discarded.is_empty(), "{raw}");
+    memstore::sessions::flush().await.unwrap();
+    let t = Instant::now();
+    loop {
+        let (status, body) = admin_as(s, &alice, activity.clone()).await;
+        assert_eq!(status, 200, "{body}");
+        if body.contains("xqcaroldiscarded") {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(20), "{body}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "end_session",
+        "arguments": {"session_id": discarded, "task": "summarize the launch notes", "discard": true,
+                      "transcript": "User: summarize the launch notes\nClaude: summarized"}}});
+    let (status, raw) = post(&format!("{s}/mcp?org=acme"), &carol, &call).await;
+    assert_eq!(status, 200, "{raw}");
+    memstore::sessions::flush().await.unwrap();
+    let (status, body) = admin_as(s, &alice, activity.clone()).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body.contains("xqcaroldiscarded"),
+        "her discarded session read right after its end: {body}"
+    );
     // A branch's conflicts show their admin each side's values, but only those they may read: a value from Bob's
     // private note is withheld (counted, never shown). A member may not resolve them by merging.
     {
