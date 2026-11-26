@@ -92,13 +92,18 @@ pub fn view(entries: &[Logged], user: Option<&str>, since: i64, limit: usize) ->
 
 /// The days [`by_day`] counts back over.
 pub const BY_DAY_DAYS: i64 = 30;
+
+/// The first of the days [`by_day`] counts (UTC midnight, µs): it counts no entry asked before it.
+pub fn by_day_from() -> i64 {
+    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY_MICROS) * DAY_MICROS;
+    today - (BY_DAY_DAYS - 1) * DAY_MICROS
+}
 const DAY_MICROS: i64 = 86_400_000_000;
 
 /// Sessions, runs and answers begun on each of the last [`BY_DAY_DAYS`] days (UTC), oldest first, a day with none
 /// included: Home's chart of the month. Counted as the window above counts them (no internal or discarded entry).
 fn by_day(entries: &[Logged]) -> Vec<Value> {
-    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY_MICROS) * DAY_MICROS;
-    let first = today - (BY_DAY_DAYS - 1) * DAY_MICROS;
+    let first = by_day_from();
     let mut n = vec![0u64; BY_DAY_DAYS as usize];
     for l in entries
         .iter()

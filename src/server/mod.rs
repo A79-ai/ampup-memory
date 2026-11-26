@@ -12362,7 +12362,13 @@ async fn activity_kept(
     let v = ACTIVITY
         .get(&scope.namespace(), &key, at, true, || async move {
             let (since, _) = audit_window(&json!({"since_secs": since_secs}))?;
-            let log = crate::qa_log::list(&store2, &scope2, None).await?;
+            // Only the entries the page counts are copied out of the log (a GB in a large org): those of the window,
+            // and those of the month its chart counts by day ([`crate::activity::view`] reads no other).
+            let from = since.min(crate::activity::by_day_from());
+            let log = crate::qa_log::list_where(&store2, &scope2, None, |l| {
+                l.updated_at.max(l.asked_at) >= from
+            })
+            .await?;
             Ok(crate::activity::view(&log, user.as_deref(), since, limit))
         })
         .await?;
