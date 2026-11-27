@@ -5,8 +5,8 @@ import { useChoice, useOption } from "../memory/hashOptions";
 // 7, 30, 90 or all; 30 when it names none) and one set of notes (the team's and the reader's own, or for the org's
 // admins one person's own in the reader's place: `person` in the link), shown all at once or only the reader's own or
 // the team's (`show`: the All / Mine / Team pill above both tabs). Moving between the tabs keeps all three. The
-// platform's operator may also count every person's own notes at once on Served (`person=*`); Learned then counts the
-// reader's own.
+// platform's operator may also count every person's own notes at once on Served (`person=*`). Learned, for an admin
+// who names no one, already lists every person's own.
 
 /** The windows, as the link names them (`#/advice?days=7`; 30 days when it names none). */
 export const RANGES = [
