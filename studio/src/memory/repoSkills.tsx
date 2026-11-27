@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { call } from "./api";
 import { Markdown } from "./markdown";
 import type { Focus, Selection } from "./types";
@@ -100,6 +100,18 @@ type Detail = Omit<Summary, "proposal"> & {
   uses?: { sessions: Use[]; daily: Day[] };
   versions?: Version[];
 };
+
+/** A page of the list, and the counts the tabs show (an engine before paging sends every skill and no counts). */
+type Paged = {
+  skills: Row[];
+  may_review?: boolean;
+  total?: number;
+  attention_total?: number;
+  repo_total?: number;
+  next_offset?: number | null;
+};
+/** Skills a page reads. */
+const PAGE = 50;
 
 const ago = (micros?: number | null) => {
   if (!micros) return "never";
@@ -1333,16 +1345,71 @@ export function RepoSkills({
   const [mayReview, setMayReview] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
+  // What the engine pages through (`limit`), and its counts: every skill `q` names, those needing attention, and
+  // how many are a repository's. An engine before paging answers every skill at once, and these stay unknown.
+  const [counts, setCounts] = useState<{
+    total: number;
+    attention: number;
+    repo: number;
+  } | null>(null);
+  const [next, setNext] = useState<number | null>(null);
+  const [loading, setLoading] = useState(false);
+  const words = q.trim().toLowerCase();
+  // The search, once typing pauses: each one reads the first page again.
+  const [asked, setAsked] = useState("");
   useEffect(() => {
-    if (skill) return;
-    call<{ skills: Row[]; may_review?: boolean }>(sel, "skills", { op: "list" })
+    const t = setTimeout(() => setAsked(words), 250);
+    return () => clearTimeout(t);
+  }, [words]);
+  const read = (offset: number) => {
+    setLoading(true);
+    return call<Paged>(sel, "skills", {
+      op: "list",
+      limit: PAGE,
+      offset,
+      ...(asked ? { q: asked } : {}),
+      ...(proposed ? { attention: true } : {}),
+    })
       .then((r) => {
-        setList(r.skills);
+        setList((was) =>
+          offset === 0 ? r.skills : [...(was ?? []), ...r.skills],
+        );
         setMayReview(r.may_review === true);
+        setCounts(
+          typeof r.total === "number"
+            ? {
+                total: r.total,
+                attention: r.attention_total ?? 0,
+                repo: r.repo_total ?? 0,
+              }
+            : null,
+        );
+        setNext(r.next_offset ?? null);
         setError(null);
       })
-      .catch((e: Error) => setError(e.message));
-  }, [sel.org, sel.team, sel.branch, skill]);
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setLoading(false));
+  };
+  useEffect(() => {
+    if (skill) return;
+    setList(null);
+    setNext(null);
+    void read(0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sel.org, sel.team, sel.branch, skill, proposed, asked]);
+  // The next page as the end of the list comes into view.
+  const end = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = end.current;
+    if (!el || next === null || loading) return;
+    const seen = new IntersectionObserver(
+      (es) => es.some((e) => e.isIntersecting) && void read(next),
+      { rootMargin: "400px" },
+    );
+    seen.observe(el);
+    return () => seen.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [next, loading, list]);
 
   if (skill)
     return (
@@ -1358,16 +1425,22 @@ export function RepoSkills({
     );
 
   const all = list ?? [];
-  const attention = all.filter((s) => needsAttention(s.proposal));
-  const words = q.trim().toLowerCase();
-  const shown = (proposed ? attention : all).filter(
-    (s) =>
-      !words ||
-      [s.name, s.title, s.description, s.repo].some((t) =>
-        t?.toLowerCase().includes(words),
-      ),
-  );
-  // Grouped by where each comes from: a repository's own, then what the memory compiled.
+  const paged = counts !== null;
+  // An engine before paging answered every skill: filtered and counted here, as before.
+  const attention = paged ? [] : all.filter((s) => needsAttention(s.proposal));
+  const shown = paged
+    ? all
+    : (proposed ? attention : all).filter(
+        (s) =>
+          !words ||
+          [s.name, s.title, s.description, s.repo].some((t) =>
+            t?.toLowerCase().includes(words),
+          ),
+      );
+  const allCount = paged ? counts.total : all.length;
+  const attentionCount = paged ? counts.attention : attention.length;
+  // Grouped by where each comes from: a repository's own, then what the memory compiled (the engine pages them in
+  // that order).
   const groups = new Map<string, Row[]>();
   for (const s of shown)
     groups.set(s.repo ?? COMPILED, [
@@ -1377,9 +1450,11 @@ export function RepoSkills({
   const ordered = [...groups].sort(([a], [b]) =>
     a === COMPILED ? 1 : b === COMPILED ? -1 : a.localeCompare(b),
   );
-  const repoSkills = all.filter((s) => s.origin === "repo").length;
+  const repoSkills = paged
+    ? counts.repo
+    : all.filter((s) => s.origin === "repo").length;
   // Skills, but none a repository's: connecting GitHub is offered beside the list, not above it.
-  const sideCard = !proposed && repoSkills === 0 && all.length > 0;
+  const sideCard = !proposed && repoSkills === 0 && allCount > 0;
   return (
     <div className="rs-page">
       <div className="rs-head">
@@ -1400,7 +1475,7 @@ export function RepoSkills({
             className={`rs-pill ${!proposed ? "is-on" : ""}`}
             onClick={() => onOpen({ kind: "repo-skills" })}
           >
-            All <span className="rs-pill-n">{all.length}</span>
+            All <span className="rs-pill-n">{allCount}</span>
           </button>
           <button
             type="button"
@@ -1409,8 +1484,7 @@ export function RepoSkills({
             className={`rs-pill ${proposed ? "is-on" : ""}`}
             onClick={() => onOpen({ kind: "skill-proposals" })}
           >
-            Needs attention{" "}
-            <span className="rs-pill-n">{attention.length}</span>
+            Needs attention <span className="rs-pill-n">{attentionCount}</span>
           </button>
         </div>
         <label className="rs-search">
@@ -1426,7 +1500,7 @@ export function RepoSkills({
       </div>
       {error && <p className="rs-error">{error}</p>}
       {!list && !error && <p className="muted">Reading…</p>}
-      {list && !proposed && all.length === 0 && (
+      {list && !proposed && !words && allCount === 0 && (
         <NoRepos sel={sel} admin={mayReview} />
       )}
       {list && shown.length === 0 && proposed && !words && (
@@ -1526,6 +1600,9 @@ export function RepoSkills({
           {sideCard && <NoRepos sel={sel} admin={mayReview} compact />}
         </div>
       )}
+      {/* Reaching it reads the next page. */}
+      <div ref={end} aria-hidden />
+      {loading && list && <p className="muted rs-small">Reading more…</p>}
     </div>
   );
 }
