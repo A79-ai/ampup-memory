@@ -15109,7 +15109,11 @@ async fn mcp(
                     let agent = args["max_chars"].is_null();
                     // A start refused (at the day's most, say) answers at once: the notes are not waited for.
                     let started = tokio::try_join!(
-                        Box::pin(start_session(state, session, &store, who, via, args, agent)),
+                        // Its opening ask routes to the note of the repository it runs in, when its hook said.
+                        Box::pin(crate::advice_route::in_repo(
+                            crate::advice_route::repo_arg(args),
+                            start_session(state, session, &store, who, via, args, agent)
+                        )),
                         Box::pin(async {
                             let remembered = crate::keep::for_session(session, &store, who, state.fixed())
                                 .await
@@ -15200,8 +15204,12 @@ async fn mcp(
                         .map_err(runs_error)
                 }
                 "get_advice" => {
-                    Box::pin(get_advice_tool(
-                        state, session, &store, scope, who, via, writes, args, hook,
+                    // Routed to the note of the repository the session runs in, when its hook said.
+                    Box::pin(crate::advice_route::in_repo(
+                        crate::advice_route::repo_arg(args),
+                        get_advice_tool(
+                            state, session, &store, scope, who, via, writes, args, hook,
+                        ),
                     ))
                     .await
                 }
@@ -17568,6 +17576,7 @@ async fn advise_tool(
             };
             let (tx, mut rx) = tokio::sync::oneshot::channel();
             let began = Instant::now();
+            let step = crate::advice_route::carry_repo(step);
             crate::log_org::spawn(crate::advice_lookups::carry(async move {
                 let out = step.await;
                 if let Err((text, resolved, (store, session, who, args))) = tx.send(out) {

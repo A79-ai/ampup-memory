@@ -3394,6 +3394,7 @@ async fn open_session(
             args["split"] = json!(split);
         }
     }
+    with_repo(&mut args, input);
     let text = client.tool("start_session", kept_unless_off(args)).await?;
     let v: Value = serde_json::from_str(&text).context("start_session answered no JSON")?;
     let id = v["session_id"]
@@ -3794,7 +3795,8 @@ const HOOK_MCP: &str = "/mcp/hook";
 
 /// `get_advice` in the session this harness opened. A session the server says has ended, or isn't
 /// this caller's, is dropped: its markers go, so the next hook opens a new one instead of asking a dead id.
-async fn in_session(client: &Client, input: &Value, args: Value) -> Result<String> {
+async fn in_session(client: &Client, input: &Value, mut args: Value) -> Result<String> {
+    with_repo(&mut args, input);
     let answered = client.hook_advice(kept_unless_off(args)).await;
     if let Err(e) = &answered
         && session_gone(e)
@@ -3802,6 +3804,14 @@ async fn in_session(client: &Client, input: &Value, args: Value) -> Result<Strin
         forget_session(input);
     }
     answered
+}
+
+/// `args` with the git repository the session runs in (`repo`), when it runs in one: the server routes to that
+/// repository's note for a kind of task, not another repository's note for the same kind.
+fn with_repo(args: &mut Value, input: &Value) {
+    if let Some(repo) = git_repo(input) {
+        args["repo"] = json!(repo);
+    }
 }
 
 /// A session call's `args`, with `keep: false` under AMPUP_MEMORY_CAPTURE=off: the server then keeps nothing the user

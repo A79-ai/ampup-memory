@@ -6504,6 +6504,41 @@ async fn offered(
     Ok((map, candidates))
 }
 
+/// Takes off `candidates` another repository's note for a kind of task that `repo`, the repository the session runs
+/// in, has a note of its own for. Notes written from a repository are filed under `<repo> repository`
+/// ([`crate::repo_advice`]), so a person working in two has two "open a pull request" notes, each with its own
+/// repository's commands; read without the repository, a request ("merge it when able") fits both, and on one
+/// production person's replayed sessions the router served the other repository's merge procedure. Another
+/// repository's note for a kind of task this one has none for stays on the list.
+fn other_repos_left_out(candidates: &mut Vec<(usize, Candidate)>, repo: &str) {
+    let here = format!("{}/", slug(&format!("{repo} repository")));
+    let in_a_repo = |key: &str| {
+        key.split_once('/')
+            .filter(|(c, _)| c.ends_with("-repository"))
+            .map(|(_, s)| s.to_string())
+    };
+    let ours: BTreeSet<String> = candidates
+        .iter()
+        .filter_map(|(_, c)| match c {
+            Candidate::Situation { key, .. } if key.starts_with(&here) => in_a_repo(key),
+            _ => None,
+        })
+        .collect();
+    let before = candidates.len();
+    candidates.retain(|(_, c)| match c {
+        Candidate::Situation { key, .. } if !key.starts_with(&here) => {
+            in_a_repo(key).is_none_or(|s| !ours.contains(&s))
+        }
+        _ => true,
+    });
+    if candidates.len() < before {
+        eprintln!(
+            "advice: {} note(s) of other repositories left out for {repo}'s own",
+            before - candidates.len()
+        );
+    }
+}
+
 /// [`get_in`] over `space` in the caller's scope and over `also` ([`get_across`]).
 #[allow(clippy::too_many_arguments)]
 async fn route(
@@ -6552,6 +6587,9 @@ async fn route(
     }
     if weigh_skills == Skills::Off {
         candidates.retain(|(_, c)| !matches!(c, Candidate::Skill(_)));
+    }
+    if let Some(repo) = crate::advice_route::session_repo() {
+        other_repos_left_out(&mut candidates, &repo);
     }
     if candidates.is_empty() {
         // A person with no advice of their own yet has nothing to note: the team's lines answer.

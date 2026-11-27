@@ -516,6 +516,37 @@ fn asked() -> Option<Asked> {
     ASKED.try_with(Clone::clone).ok()
 }
 
+tokio::task_local! {
+    static REPO: String;
+}
+
+/// The git repository a lookup's session runs in, as its hook names it (`repo`: the repository's name, or
+/// `owner/name`, whose name is read): none when not said, or not a name.
+pub fn repo_arg(args: &serde_json::Value) -> Option<String> {
+    let r = args["repo"].as_str()?.trim();
+    let name = r.rsplit('/').next()?.trim();
+    (!name.is_empty() && name.len() <= 200).then(|| name.to_string())
+}
+
+/// Runs a lookup `f` from a session in `repo` ([`repo_arg`]): routing then serves that repository's note for a kind
+/// of task, not another repository's note for the same kind ([`session_repo`]).
+pub async fn in_repo<F: std::future::Future>(repo: Option<String>, f: F) -> F::Output {
+    match repo {
+        Some(r) => REPO.scope(r, f).await,
+        None => f.await,
+    }
+}
+
+/// The repository the lookup being routed comes from, when its hook said ([`in_repo`]).
+pub fn session_repo() -> Option<String> {
+    REPO.try_with(Clone::clone).ok()
+}
+
+/// `f`, run in a task of its own (a hook's step that goes on past its wait), from the same repository as this one.
+pub fn carry_repo<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    in_repo(session_repo(), f)
+}
+
 /// What the fit check came to for routed advice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fit {
