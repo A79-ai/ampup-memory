@@ -502,7 +502,8 @@ impl<T: Send + Sync + 'static> Kept<T> {
                             let renewed = e.renewed.is_some_and(|t| t.elapsed() < AHEAD_FRESH);
                             if !e.refreshing && !renewed {
                                 e.refreshing = true;
-                                let (job, ns) = (past_endings(work()), ns.to_string());
+                                // Boxed at once, as in [`Kept::worked_out`].
+                                let (job, ns) = (Box::pin(past_endings(work())), ns.to_string());
                                 let queued = Instant::now();
                                 // Behind the reads people wait on, [`REFRESHES_AT_ONCE`] at a time.
                                 tokio::spawn(crate::loads::later(crate::loads::by(
@@ -594,7 +595,11 @@ impl<T: Send + Sync + 'static> Kept<T> {
                             done: rx.clone(),
                         },
                     );
-                    let (job, ns) = (ahead_if(ahead, past_endings(work())), ns.to_string());
+                    // Boxed at once: the work is large (Home's over half a megabyte), and each wrapper around it
+                    // ([`ahead_if`], the spawned task) would hold another copy, built on the stack before the task
+                    // moves it to the heap; unboxed, priming Home ahead overflowed a worker's stack.
+                    let job = Box::pin(past_endings(work()));
+                    let (job, ns) = (ahead_if(ahead, job), ns.to_string());
                     let why = if ahead { "ahead" } else { "read" };
                     tokio::spawn(async move {
                         let got = timed_work(&ns, why, job).await.map(Arc::new);
