@@ -112,6 +112,7 @@ Requests carry `X-Title: ampup-memory`, so their spend shows apart on a shared k
 | `AMPUP_MEMORY_ADVICE_LEARN_PEOPLE` (3, never below 2) | People a team note's runs must come from, whatever rewarded them, for it to be learned and served. |
 | `AMPUP_MEMORY_ADVICE_EVIDENCE` (3) | People a note must have helped before it is reported ratified (a team note must also be backed by outcomes or people's responses). Reported only: every note is served. |
 | `AMPUP_MEMORY_ADVICE_HOLDOUT` (0) | Share of sessions routed but served no advice, to measure lift. |
+| `AMPUP_MEMORY_ADVICE_RECUR_SESSIONS` (40), `AMPUP_MEMORY_ADVICE_RECUR_MIN` (0.7) | Ended sessions checked per round for a note's lessons said again, and how sure the model must be ([recurrence](advice.md#recurrence)); 0 sessions turns it off. |
 | `AMPUP_MEMORY_ADVICE_PERSONAL_MAX` (3) | People whose personal notes are learned per round; 0 turns personal notes off. |
 | `AMPUP_MEMORY_ADVICE_JUDGE=off`, `AMPUP_MEMORY_ADVICE_JUDGE_AFTER_SECS` (1800), `AMPUP_MEMORY_ADVICE_JUDGE_MAX` (50) | Judging unrewarded runs. |
 | `AMPUP_MEMORY_ADVICE_FORMAT` | `notes` (default) or `checklist`. |

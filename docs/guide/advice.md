@@ -56,6 +56,20 @@ replaces it. `by` is taken on the route alone: the `reward_run` MCP tool, whose 
 - `AMPUP_MEMORY_ADVICE_HOLDOUT` (0 to 1, default 0): that share of new sessions is routed but served nothing.
   Comparing served against withheld outcomes measures lift.
 
+### Recurrence
+
+A note is learned from what people had to tell an agent. If it works, they stop having to say it. Each learning
+round reads the later messages (every request after the first) of the newest ended sessions a note was served in or
+withheld from, and the decisions model says, lesson by lesson, whether the person had to tell the agent that lesson
+again. The advice trail and lessons show the counts as `recurrence`: sessions and how many had a lesson said again,
+on each side, per note and per item. `value` (withheld rate less served rate) appears once each side has
+`AMPUP_MEMORY_ADVICE_PROOF_SESSIONS` sessions. Personal notes are never withheld, so they have the served side
+only: an item said again in two sessions it was served in is one to rewrite. A person's own sessions are read only
+on the extraction's route. Reported only: serving doesn't follow it.
+
+- `AMPUP_MEMORY_ADVICE_RECUR_SESSIONS` (default 40, 0 turns it off): sessions checked per round, each once.
+- `AMPUP_MEMORY_ADVICE_RECUR_MIN` (default 0.7): how sure the model must be that a lesson was said again.
+
 ### Ratified
 
 Every note learning writes is served to everyone it is learned for; there is no trial arm and no gate. Whether a

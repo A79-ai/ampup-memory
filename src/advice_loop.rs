@@ -735,6 +735,8 @@ pub struct Round {
     pub down: bool,
     /// People whose own advice was learned this round: a note of theirs written.
     pub personal: usize,
+    /// Ended sessions whose notes' lessons were checked for coming back ([`crate::advice_recur`]).
+    pub recurrence: crate::advice_recur::Checked,
 }
 
 impl Round {
@@ -743,6 +745,7 @@ impl Round {
         self.judged.runs + self.judged.unavailable > 0
             || self.learned.is_some()
             || self.personal > 0
+            || self.recurrence.sessions > 0
             || self.failed.is_some()
     }
 
@@ -814,6 +817,8 @@ pub async fn round(
         }
     }
     done.personal = personal(store, scope, cx, tried).await?;
+    // Whether the notes served stop the corrections they were learned from, session by session as they end.
+    done.recurrence = crate::advice_recur::check(store, scope).await;
     Ok(done)
 }
 

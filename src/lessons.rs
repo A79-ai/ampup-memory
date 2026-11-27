@@ -404,6 +404,10 @@ async fn full(
 ) -> Result<Full> {
     let me = norm_id(reader.who.user());
     let scope = session.scope();
+    // Whether each lesson stops coming back where it is served ([`crate::advice_recur`]).
+    let recurrence = crate::advice_recur::read(store, scope)
+        .await
+        .unwrap_or_default();
     let by_id: BTreeMap<&str, &Logged> = log.iter().map(|l| (l.answer_id.as_str(), l)).collect();
     let people = people_of(log, &me, reader.every_session, want);
     let build_started = std::time::Instant::now();
@@ -432,7 +436,7 @@ async fn full(
         let (owner, listed, assigned, times, took) = r?;
         read.add(&owner, times, took);
         for l in listed.iter().filter(|l| want.holds(l)) {
-            if let Some(v) = lesson(
+            if let Some(mut v) = lesson(
                 l,
                 Some(&owner),
                 &assigned,
@@ -443,6 +447,11 @@ async fn full(
                 limit,
                 since,
             ) {
+                if let Some(r) =
+                    recurrence.get(&crate::advice_recur::note_ref(Some(&owner), &l.key))
+                {
+                    v["recurrence"] = crate::advice_recur::view(r);
+                }
                 owners.insert(owner.clone());
                 out.push(v);
             }
@@ -492,6 +501,9 @@ async fn full(
                         let mut e = json!(t);
                         e["ratified"] = json!(ratified);
                         v["evidence"] = e;
+                    }
+                    if let Some(r) = recurrence.get(&l.key) {
+                        v["recurrence"] = crate::advice_recur::view(r);
                     }
                     out.push(v);
                 }
