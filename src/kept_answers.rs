@@ -214,6 +214,8 @@ pub struct At {
     tables: Vec<Log>,
     /// Whether the answer is over a window that ends when it is worked out ([`At::windowed`]).
     window: bool,
+    /// Where the window the answer counts over begins, for one that begins at a set time ([`At::counted_from`]).
+    from: Option<i64>,
 }
 
 /// The rows of a scope's answer log (`qa_log`) as this server holds them, held so no batch of them is freed (and its
@@ -284,6 +286,7 @@ impl At {
             log: None,
             tables: vec![],
             window: false,
+            from: None,
         }
     }
 
@@ -292,6 +295,16 @@ impl At {
     pub fn windowed(self) -> At {
         At {
             window: true,
+            ..self
+        }
+    }
+
+    /// For an answer counted from `from` (Home's week, from the start of the hour): one counted from another start is
+    /// not this answer, but memory lost nothing for it, so it is answered while the next is worked out, as when main
+    /// moved on. Its key needn't name the start, so a new hour finds the last hour's answer rather than none.
+    pub fn counted_from(self, from: i64) -> At {
+        At {
+            from: Some(from),
             ..self
         }
     }
@@ -328,7 +341,8 @@ impl At {
     }
 
     /// What [`At::lost_nothing`] found moved between `self` and `now`, as a read's step names it ([`Kept::get`]):
-    /// none when nothing did.
+    /// none when nothing did. Where a window begins ([`At::counted_from`]) is never a loss: what was taken away is
+    /// told by the removals, the loss count, the facts generation and the tables, whatever the window.
     fn lost(&self, now: &At) -> Option<&'static str> {
         if self.removals != now.removals {
             return Some("kept answer not served: main lost something");
