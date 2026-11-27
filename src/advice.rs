@@ -545,7 +545,8 @@ Answer in markdown with exactly these sections:
 `tool: <tool name> — <what to check before calling it>` or `error: <words a tool's result holds> — <what to do \
 then>`; these are matched against the agent's tool calls as it works, so name the tool as the agent calls it. \
 Withhold when: one bullet per shape of task that looks like this situation but isn't, where this advice would \
-mislead. Freshness: one bullet per thing that must still be true for the advice to hold (a tool, a field, a \
+mislead, told from the request alone: never a state of the world (a pull request merging, a date, a version), which \
+the fit check can't see and which, once true, would withhold the note from every request. Freshness: one bullet per thing that must still be true for the advice to hold (a tool, a field, a \
 procedure); an agent that finds one false sets the advice aside. Verification: one bullet, the check people here \
 use to confirm the rewarded outcome (a command, a query, a page), only where the runs show one. Leave a section \
 empty rather than invent an entry. Evidence: one or two sentences giving how many runs went right and how many \
