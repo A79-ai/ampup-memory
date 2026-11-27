@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { call } from "./api";
 import type { Focus, Selection } from "./types";
+import { transport } from "../transport";
 import { Icon } from "./ui";
 
 // Import's Processing panel: the person's own latest imports (memstore's `/learn/status {recent}`), what is still in
@@ -40,6 +41,9 @@ function stage(i: Item): string {
   if (i.compile === "compiled") {
     const n = i.skills?.length ?? 0;
     parts.push(n ? `${n} ${n === 1 ? "skill" : "skills"}` : "no procedure");
+  } else if (i.compile === "off" && i.status === "read") {
+    // Read, but this memory doesn't compile skills from it: said, so nobody waits for skills that won't come.
+    parts.push("not compiled into skills here");
   }
   return parts.join(" · ");
 }
@@ -127,7 +131,12 @@ export function ImportActivity({
                 type="button"
                 className="chip"
                 onClick={() =>
-                  onOpen({ kind: "skill", path: ["skills", s.slug] })
+                  onOpen(
+                    // Its page among every skill, where the host grades them; else the Explorer's.
+                    transport().capabilities.repoSkills === true
+                      ? { kind: "repo-skills", skill: `skills/${s.slug}` }
+                      : { kind: "skill", path: ["skills", s.slug] },
+                  )
                 }
               >
                 <Icon name="skill" size={11} /> {s.title}
@@ -147,7 +156,8 @@ export function ImportActivity({
             <ul className="imp-list">{flying.map(row)}</ul>
             {slow && (
               <p className="muted imp-slow">
-                Taking longer than usual: this panel checks again every half minute.
+                Taking longer than usual: this panel checks again every half
+                minute.
               </p>
             )}
           </>

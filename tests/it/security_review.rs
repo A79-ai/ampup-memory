@@ -2611,6 +2611,63 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
         assert_eq!(theirs["feedback"]["positive"], 1, "{theirs}");
         assert!(!theirs.to_string().contains("zzotherreason"), "{theirs}");
     }
+    // Alice runs a session that loads the shared one. Its page lists it to both, but who ran it and what it was for
+    // are hers: to Bob, a reader of the skill and no admin, it is a session with neither. Nor does the skill's
+    // history carry the other repository's skill of the same name.
+    let (status, started) = post(
+        &s,
+        "/sessions?org=acme",
+        &alice,
+        &json!({"harness": "claude-code"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{started}");
+    let (status, body) = post(
+        &s,
+        "/sessions/end?org=acme",
+        &alice,
+        &json!({"session_id": started["session_id"], "repo": "acme/app", "task": "zzalicetask rotate the vault",
+                "transcript": "User: zzalicetask rotate the vault\n  tool Skill {\"skill\":\"ship-release\"}\n    -> ok\nClaude: Done."}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let t = std::time::Instant::now();
+    loop {
+        let (status, hers) = get(alice.clone(), shared).await;
+        assert_eq!(status, 200, "{hers}");
+        if hers["uses"]["sessions"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1)
+            || t.elapsed() > Duration::from_secs(15)
+        {
+            let used = &hers["uses"]["sessions"][0];
+            assert_eq!(used["person"], "alice@acme.com", "{hers}");
+            assert!(
+                used["task"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("zzalicetask")),
+                "{hers}"
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (status, his) = get(bob.clone(), shared).await;
+    assert_eq!(status, 200, "{his}");
+    let used = his["uses"]["sessions"].as_array().unwrap();
+    assert_eq!(used.len(), 1, "{his}");
+    assert!(
+        used[0]["person"].is_null() && used[0]["task"].is_null(),
+        "{his}"
+    );
+    assert!(
+        !his.to_string().contains("zzalicetask") && !his.to_string().contains("alice@acme.com"),
+        "{his}"
+    );
+    assert!(
+        !his["versions"].to_string().contains("The other one"),
+        "{his}"
+    );
     // He reads the shared one, but a review is the admins'.
     let (status, body) = post(
         &s,

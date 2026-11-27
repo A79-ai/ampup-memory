@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { createPortal } from "react-dom";
 import { ApiError, browse, me as loadMe } from "./api";
 import { displayName } from "./format";
@@ -15,14 +22,33 @@ import { GraphSection } from "./graph";
 import { Home, type HomeSummary } from "./home";
 import { AddToMemory, AddToMemoryDialog } from "./addToMemory";
 import { ImportActivity } from "./importActivity";
-import { RepoSkills, SkillReviewCard, useProposedCount } from "./repoSkills";
-import { Advice, AdviceServing, NotAnswered, Owners, People } from "../studio/Admin";
+import { RepoSkills, SkillReviewCard } from "./repoSkills";
+import {
+  Advice,
+  AdviceServing,
+  NotAnswered,
+  Owners,
+  People,
+} from "../studio/Admin";
 import { AdvicePage } from "../studio/AdvicePage";
 import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
 import { Trace } from "../studio/Trace";
-import { NAVIGATE, optionsOf, setOptions, subscribe, useOption, viewOf } from "./hashOptions";
-import { given, probe, setTransport, type Resolved, type Transport } from "../transport";
+import {
+  NAVIGATE,
+  optionsOf,
+  setOptions,
+  subscribe,
+  useOption,
+  viewOf,
+} from "./hashOptions";
+import {
+  given,
+  probe,
+  setTransport,
+  type Resolved,
+  type Transport,
+} from "../transport";
 import { CanWrite } from "./writes";
 import "../base.css";
 import "./memory.css";
@@ -132,7 +158,10 @@ function toHash(f: Focus | null): string {
     case "conversation":
       return at("conversation", encodeURIComponent(f.id));
     case "ask":
-      return at("ask", `${encodeURIComponent(f.parts ?? "fae")}/${encodeURIComponent(f.question)}`);
+      return at(
+        "ask",
+        `${encodeURIComponent(f.parts ?? "fae")}/${encodeURIComponent(f.question)}`,
+      );
     case "agent":
       return at("playground");
     case "review":
@@ -196,13 +225,20 @@ function fromHash(hash: string): Focus | null {
     case "playground":
       return { kind: "agent" };
     case "review":
-      return { kind: "review", proposal: decodeURIComponent(rest) || undefined };
+      return {
+        kind: "review",
+        proposal: decodeURIComponent(rest) || undefined,
+      };
     case "graph":
       return { kind: "graph", entity: decodeURIComponent(rest) || undefined };
     case "ask": {
       const i = rest.indexOf("/");
       return i < 0
-        ? { kind: "ask", question: "", parts: decodeURIComponent(rest) || "fae" }
+        ? {
+            kind: "ask",
+            question: "",
+            parts: decodeURIComponent(rest) || "fae",
+          }
         : {
             kind: "ask",
             parts: decodeURIComponent(rest.slice(0, i)),
@@ -307,25 +343,50 @@ function sectionOf(f: Focus | null, start: Section): Section {
     case "skill":
       return "skills";
     case "folder":
-      return f.path[0] === "skills" ? "skills" : f.path[0] === "sessions" ? "sessions" : "explorer";
+      return f.path[0] === "skills"
+        ? "skills"
+        : f.path[0] === "sessions"
+          ? "sessions"
+          : "explorer";
     default:
       return "explorer";
   }
 }
 /** `hide`: a page that still answers at its link but isn't listed (the Graph is a tab of the Explorer). */
-type Item = { id: Section; label: string; icon: string; to: Focus; reads: boolean; hide?: boolean };
+type Item = {
+  id: Section;
+  label: string;
+  icon: string;
+  to: Focus;
+  reads: boolean;
+  hide?: boolean;
+};
 // The sidebar follows a builder's journey: feed the memory and see what it learned (Memory), fix it (Review),
 // see it used (Answers), know it pays off (Impact), and shape what it learns (Build). Home sums them up.
 const SECTIONS: { group: string; items: Item[] }[] = [
   {
     group: "",
-    items: [{ id: "home", label: "Home", icon: "home", to: { kind: "home" }, reads: true }],
+    items: [
+      {
+        id: "home",
+        label: "Home",
+        icon: "home",
+        to: { kind: "home" },
+        reads: true,
+      },
+    ],
   },
   {
     group: "Memory",
     items: [
       // Feeding it comes first: files and text added by hand, before (or beside) a connected source.
-      { id: "import", label: "Import", icon: "upload", to: { kind: "import" }, reads: true },
+      {
+        id: "import",
+        label: "Import",
+        icon: "upload",
+        to: { kind: "import" },
+        reads: true,
+      },
       {
         id: "explorer",
         label: "Explorer",
@@ -334,7 +395,14 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         reads: true,
       },
       // The Graph is the Explorer's second tab: lit as the Explorer.
-      { id: "graph", label: "Graph", icon: "entity", to: { kind: "graph" }, reads: true, hide: true },
+      {
+        id: "graph",
+        label: "Graph",
+        icon: "entity",
+        to: { kind: "graph" },
+        reads: true,
+        hide: true,
+      },
       // Facts (a search) and Look up (a question through the agent tools): one page, two modes.
       {
         id: "search",
@@ -343,7 +411,13 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         to: { kind: "search", query: "" },
         reads: true,
       },
-      { id: "ask", label: "Ask", icon: "chat", to: { kind: "agent" }, reads: true },
+      {
+        id: "ask",
+        label: "Ask",
+        icon: "chat",
+        to: { kind: "agent" },
+        reads: true,
+      },
       // What the memory answered: the reader's own sessions, and for the org's admins everyone's (where Traces opens
       // for them) and the team's person by person, tabs of the same section with each conversation's trace.
       {
@@ -359,8 +433,20 @@ const SECTIONS: { group: string; items: Item[] }[] = [
   {
     group: "Review",
     items: [
-      { id: "review", label: "Review", icon: "check", to: { kind: "review" }, reads: true },
-      { id: "owners", label: "Owners", icon: "lock", to: { kind: "owners" }, reads: true },
+      {
+        id: "review",
+        label: "Review",
+        icon: "check",
+        to: { kind: "review" },
+        reads: true,
+      },
+      {
+        id: "owners",
+        label: "Owners",
+        icon: "lock",
+        to: { kind: "owners" },
+        reads: true,
+      },
     ],
   },
   // Whether it pays off: the advice served and how it went, what it learned, what it couldn't answer, who uses it.
@@ -368,7 +454,13 @@ const SECTIONS: { group: string; items: Item[] }[] = [
     group: "Impact",
     items: [
       // Advice opens on its first tab, the lessons (`#/learned`); `#/advice` is its Serving tab.
-      { id: "advice", label: "Advice", icon: "skill", to: { kind: "learned" }, reads: true },
+      {
+        id: "advice",
+        label: "Advice",
+        icon: "skill",
+        to: { kind: "learned" },
+        reads: true,
+      },
       // What it learned: every lesson the person may read (their own and the team's; an admin's, everyone's). The
       // first tab of Advice, lit as it.
       {
@@ -379,7 +471,13 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         reads: true,
         hide: true,
       },
-      { id: "gaps", label: "Not answered", icon: "quote", to: { kind: "gaps" }, reads: true },
+      {
+        id: "gaps",
+        label: "Not answered",
+        icon: "quote",
+        to: { kind: "gaps" },
+        reads: true,
+      },
       {
         id: "handover",
         label: "Handover",
@@ -388,15 +486,34 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         reads: false,
       },
       // The team's traces: the second tab of Traces, lit as it.
-      { id: "people", label: "Team traces", icon: "user", to: { kind: "people" }, reads: true, hide: true },
+      {
+        id: "people",
+        label: "Team traces",
+        icon: "user",
+        to: { kind: "people" },
+        reads: true,
+        hide: true,
+      },
     ],
   },
   // What shapes what it learns: the types, the goals, the compiled skills, the tools agents call.
   {
     group: "Build",
     items: [
-      { id: "schema", label: "Schema", icon: "schema", to: { kind: "schema" }, reads: true },
-      { id: "goals", label: "Goals", icon: "goal", to: { kind: "goals" }, reads: false },
+      {
+        id: "schema",
+        label: "Schema",
+        icon: "schema",
+        to: { kind: "schema" },
+        reads: true,
+      },
+      {
+        id: "goals",
+        label: "Goals",
+        icon: "goal",
+        to: { kind: "goals" },
+        reads: false,
+      },
       {
         id: "skills",
         label: "Skills",
@@ -423,7 +540,14 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         hide: true,
       },
       // The memory's tools, called one at a time: not listed, as the Playground runs them for a question.
-      { id: "tools", label: "Tools", icon: "tools", to: { kind: "tools" }, reads: true, hide: true },
+      {
+        id: "tools",
+        label: "Tools",
+        icon: "tools",
+        to: { kind: "tools" },
+        reads: true,
+        hide: true,
+      },
     ],
   },
 ];
@@ -530,15 +654,22 @@ export function MemoryStudio({
   // Every call the pages make below goes through it.
   setTransport(transport);
   // What the transport reaches: what it says it does at once, what it probes once the server answers.
-  const [caps, setCaps] = useState<{ of: Transport; org: string; caps: Resolved } | null>(null);
+  const [caps, setCaps] = useState<{
+    of: Transport;
+    org: string;
+    caps: Resolved;
+  } | null>(null);
   useEffect(() => {
     let live = true;
-    void probe(transport, { org }).then((c) => live && setCaps({ of: transport, org, caps: c }));
+    void probe(transport, { org }).then(
+      (c) => live && setCaps({ of: transport, org, caps: c }),
+    );
     return () => {
       live = false;
     };
   }, [transport, org]);
-  const can: Resolved = caps?.of === transport && caps.org === org ? caps.caps : given(transport);
+  const can: Resolved =
+    caps?.of === transport && caps.org === org ? caps.caps : given(transport);
   const admin = (isAdmin ?? true) && can.admin;
   // Adding to the memory: where the transport can, and not for a viewer, who only reads.
   const learns = transport.capabilities.learn === true && can.write;
@@ -552,6 +683,18 @@ export function MemoryStudio({
   // A view's options (`?…` after it) are read by the view itself: changing one doesn't move the focus.
   const view = viewOf(hash);
   const focus = useMemo(() => fromHash(view), [view]);
+  // Skills is every skill where the host grades them: the compiled folder's old link (`#/skills`) opens that list.
+  const toSkills =
+    can.repoSkills &&
+    focus?.kind === "folder" &&
+    focus.path.length === 1 &&
+    focus.path[0] === "skills";
+  useEffect(() => {
+    if (toSkills)
+      location.replace(
+        `${location.pathname}${location.search}${toHash({ kind: "repo-skills" })}`,
+      );
+  }, [toSkills]);
   // A trace is the org's admins' to read: anyone else lands on the first section they have.
   const wanted =
     focus?.kind === "conversation" && !admin
@@ -561,16 +704,26 @@ export function MemoryStudio({
     ...g,
     items: g.items
       // An admin's Traces opens on everyone's sessions (All); anyone else's, on their own.
-      .map((i) => (i.id === "sessions" && admin ? { ...i, to: { kind: "people" } as Focus } : i))
+      .map((i) =>
+        i.id === "sessions" && admin
+          ? { ...i, to: { kind: "people" } as Focus }
+          : i,
+      )
+      // Skills opens on every skill, a repository's and the compiled ones, where the host grades them.
+      .map((i) =>
+        i.id === "skills" && can.repoSkills
+          ? { ...i, to: { kind: "repo-skills" } as Focus }
+          : i,
+      )
       .filter(
-      (i) =>
-        (canBrowse || !i.reads) &&
-        (i.id !== "goals" || goals) &&
-        (i.id !== "handover" || handover) &&
-        (i.id !== "import" || learns) &&
-        (!ADMIN.includes(i.id) || admin) &&
-        (!NEEDS[i.id] || can[NEEDS[i.id]!]),
-    ),
+        (i) =>
+          (canBrowse || !i.reads) &&
+          (i.id !== "goals" || goals) &&
+          (i.id !== "handover" || handover) &&
+          (i.id !== "import" || learns) &&
+          (!ADMIN.includes(i.id) || admin) &&
+          (!NEEDS[i.id] || can[NEEDS[i.id]!]),
+      ),
   })).filter((g) => g.items.length);
   const section = visible.some((g) => g.items.some((i) => i.id === wanted))
     ? wanted
@@ -594,22 +747,31 @@ export function MemoryStudio({
     // Studio reads main only: it names no branch, and a link's `branch` is not followed.
     return { org, team: q.get("team") ?? undefined };
   }, [org, search]);
-  const [who, setWho] = useState<{ key: string; me?: Me; error?: ApiError | Error } | null>(null);
+  const [who, setWho] = useState<{
+    key: string;
+    me?: Me;
+    error?: ApiError | Error;
+  } | null>(null);
   const [query, setQuery] = useState("");
   // Bumped when Import adds something, so its Processing panel reads again at once.
   const [imported, setImported] = useState(0);
   const memoryKey = JSON.stringify([sel.org, sel.team]);
   const selKey = JSON.stringify([sel.org, sel.team, sel.branch]);
   // On Home, its Home read counts the schema's types: it isn't read here while that is out, nor after it answered. undefined: not answered yet; null: a server with no such read.
-  const [homeSaid, setHomeSaid] = useState<{ key: string; h: HomeSummary | null } | null>(null);
+  const [homeSaid, setHomeSaid] = useState<{
+    key: string;
+    h: HomeSummary | null;
+  } | null>(null);
   const onHome = section === "home";
   const said = homeSaid?.key === selKey ? homeSaid.h : undefined;
-  const [schema, retrySchema] = useOrgSchema(sel, canBrowse && !(onHome && said !== null));
+  const [schema, retrySchema] = useOrgSchema(
+    sel,
+    canBrowse && !(onHome && said !== null),
+  );
   const onSummary = useCallback(
     (h: HomeSummary | null) => setHomeSaid({ key: selKey, h }),
     [selKey],
   );
-
 
   useEffect(() => {
     if (!canBrowse) return;
@@ -642,7 +804,8 @@ export function MemoryStudio({
     (f: Focus) => {
       if (!wide) setDrawer(false);
       const h = toHash(f);
-      if (h !== location.hash) navigate(`${location.pathname}${location.search}${h}`);
+      if (h !== location.hash)
+        navigate(`${location.pathname}${location.search}${h}`);
     },
     [wide],
   );
@@ -650,13 +813,16 @@ export function MemoryStudio({
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
       const typing =
-        e.target instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
+        e.target instanceof HTMLElement &&
+        /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName);
       if (
         canBrowse &&
-        ((!hostNav && (e.metaKey || e.ctrlKey) && e.key === "k") || (e.key === "/" && !typing))
+        ((!hostNav && (e.metaKey || e.ctrlKey) && e.key === "k") ||
+          (e.key === "/" && !typing))
       ) {
         e.preventDefault();
-        if (fromHash(location.hash)?.kind !== "search") go({ kind: "search", query: "" });
+        if (fromHash(location.hash)?.kind !== "search")
+          go({ kind: "search", query: "" });
         requestAnimationFrame(() => {
           searchRef.current?.focus();
           searchRef.current?.select();
@@ -677,11 +843,17 @@ export function MemoryStudio({
   const current = who?.key === selKey ? who : null;
   const me = current?.me;
   const teams = useMemo(() => {
-    const m = (me?.memberships ?? {}) as Record<string, { teams?: string[] } | undefined>;
+    const m = (me?.memberships ?? {}) as Record<
+      string,
+      { teams?: string[] } | undefined
+    >;
     return m[org]?.teams ?? [];
   }, [me, org]);
   const reveal =
-    focus && (focus.kind === "folder" || focus.kind === "entity" || focus.kind === "skill")
+    focus &&
+    (focus.kind === "folder" ||
+      focus.kind === "entity" ||
+      focus.kind === "skill")
       ? focus.path
       : null;
 
@@ -693,10 +865,14 @@ export function MemoryStudio({
           aria-label="Memory"
           title="The memory you are reading: the org's own, or one of its teams'"
           value={sel.team ?? ""}
-          onChange={(e) => choose({ team: e.target.value || undefined, branch: sel.branch })}
+          onChange={(e) =>
+            choose({ team: e.target.value || undefined, branch: sel.branch })
+          }
         >
           <option value="">All of {org}</option>
-          {sel.team && !teams.includes(sel.team) && <option value={sel.team}>{sel.team}</option>}
+          {sel.team && !teams.includes(sel.team) && (
+            <option value={sel.team}>{sel.team}</option>
+          )}
           {teams.map((t) => (
             <option key={t} value={t}>
               Team: {t}
@@ -713,9 +889,10 @@ export function MemoryStudio({
   );
 
   // For a host that draws the sections: tell it what they are whenever that changes.
-  const typeCount = schema?.types?.size ?? (onHome && said ? said.schema?.types : undefined);
+  const typeCount =
+    schema?.types?.size ?? (onHome && said ? said.schema?.types : undefined);
   const navigationKey = JSON.stringify([
-    listed.map((g) => [g.group, g.items.map((i) => i.id)]),
+    listed.map((g) => [g.group, g.items.map((i) => [i.id, toHash(i.to)])]),
     lit,
     typeCount,
   ]);
@@ -740,8 +917,14 @@ export function MemoryStudio({
     pickersIn ? (
       pickers ? (
         createPortal(
-          <div className="memory-studio studio-pickers-root" data-studio-theme={theme}>
-            <div className="memory studio-pickers-host" aria-label="Memory being read">
+          <div
+            className="memory-studio studio-pickers-root"
+            data-studio-theme={theme}
+          >
+            <div
+              className="memory studio-pickers-host"
+              aria-label="Memory being read"
+            >
               {pickers}
             </div>
           </div>,
@@ -805,14 +988,14 @@ export function MemoryStudio({
             />
           ) : (
             <>
-            <ExplorerTabs on="graph" go={go} />
-            <GraphSection
-              key={memoryKey}
-              sel={sel}
-              me={me?.user}
-              focus={focus?.kind === "graph" ? focus.entity : undefined}
-              onFocus={go}
-            />
+              <ExplorerTabs on="graph" go={go} />
+              <GraphSection
+                key={memoryKey}
+                sel={sel}
+                me={me?.user}
+                focus={focus?.kind === "graph" ? focus.entity : undefined}
+                onFocus={go}
+              />
             </>
           )}
         </section>
@@ -839,7 +1022,9 @@ export function MemoryStudio({
     // own notes (adviceScope.tsx), plus any of `keep`.
     const inAdvice = (f: Focus, keep: Record<string, string | null> = {}) => {
       const now = optionsOf(location.hash);
-      const scope = Object.fromEntries(SCOPE_OPTIONS.map((k) => [k, now.get(k)]));
+      const scope = Object.fromEntries(
+        SCOPE_OPTIONS.map((k) => [k, now.get(k)]),
+      );
       go(f);
       setOptions({ ...scope, ...keep });
     };
@@ -857,33 +1042,37 @@ export function MemoryStudio({
             />
           ) : section === "people" ? (
             <>
-            <TracesTabs on={optionsOf(hash).get("show") === "team" ? "team" : "all"} go={go} team />
-            <People
-              sel={sel}
-              user={focus?.kind === "people" ? focus.user : undefined}
-              everyone={optionsOf(hash).get("show") !== "team"}
-              onUser={toPerson}
-              onEpisode={(id) => go({ kind: "episode", id })}
-              onTrace={(id) => go({ kind: "conversation", id })}
-            />
+              <TracesTabs
+                on={optionsOf(hash).get("show") === "team" ? "team" : "all"}
+                go={go}
+                team
+              />
+              <People
+                sel={sel}
+                user={focus?.kind === "people" ? focus.user : undefined}
+                everyone={optionsOf(hash).get("show") !== "team"}
+                onUser={toPerson}
+                onEpisode={(id) => go({ kind: "episode", id })}
+                onTrace={(id) => go({ kind: "conversation", id })}
+              />
             </>
           ) : section === "learned" ? (
             <>
-            <AdviceTabs on="learned" go={inAdvice} admin={admin} />
-            <ShowTabs />
-            <Learned
-              key={memoryKey}
-              sel={sel}
-              admin={admin}
-              lesson={focus?.kind === "learned" ? focus.lesson : undefined}
-              onLesson={(lesson) => {
-                // Picking a lesson keeps whose lessons are shown.
-                const show = optionsOf(location.hash).get("show");
-                inAdvice({ kind: "learned", lesson }, { show });
-              }}
-              onTrace={(id) => go({ kind: "conversation", id })}
-              onAdvice={(note) => inAdvice({ kind: "advice" }, { note })}
-            />
+              <AdviceTabs on="learned" go={inAdvice} admin={admin} />
+              <ShowTabs />
+              <Learned
+                key={memoryKey}
+                sel={sel}
+                admin={admin}
+                lesson={focus?.kind === "learned" ? focus.lesson : undefined}
+                onLesson={(lesson) => {
+                  // Picking a lesson keeps whose lessons are shown.
+                  const show = optionsOf(location.hash).get("show");
+                  inAdvice({ kind: "learned", lesson }, { show });
+                }}
+                onTrace={(id) => go({ kind: "conversation", id })}
+                onAdvice={(note) => inAdvice({ kind: "advice" }, { note })}
+              />
             </>
           ) : section === "advice" || section === "serving" ? (
             // Advice's tabs: Serving (each team note), and for the org's admins Impact (`#/serving`): whether advice
@@ -953,14 +1142,19 @@ export function MemoryStudio({
             className={i === reveal.length - 1 ? "crumb-on" : ""}
             onClick={() =>
               go(
-                (focus?.kind === "entity" || focus?.kind === "skill") && i === reveal.length - 1
+                (focus?.kind === "entity" || focus?.kind === "skill") &&
+                  i === reveal.length - 1
                   ? focus
                   : { kind: "folder", path: reveal.slice(0, i + 1) },
               )
             }
           >
-            {focus?.kind === "entity" && i === reveal.length - 1 && focus.path.length === 3
-              ? displayName(focus.path[1] === "_" ? seg : `${focus.path[1]}:${seg}`)
+            {focus?.kind === "entity" &&
+            i === reveal.length - 1 &&
+            focus.path.length === 3
+              ? displayName(
+                  focus.path[1] === "_" ? seg : `${focus.path[1]}:${seg}`,
+                )
               : seg || "∅"}
           </button>
         </span>
@@ -972,13 +1166,18 @@ export function MemoryStudio({
   let body: React.ReactNode;
   if (section === "explorer") {
     body = (
-      <div className={`app ${hostNav ? "hosted" : ""} ${drawer ? "drawer-open" : ""}`}>
+      <div
+        className={`app ${hostNav ? "hosted" : ""} ${drawer ? "drawer-open" : ""}`}
+      >
         {/* One line: where you are (the crumbs), then the search, the folders' toggle and the two views. */}
         <header className="bar explorer-bar">
           <div className="bar-title">
             {crumbs || (
               <nav className="crumbs" aria-label="Location">
-                <button className="crumb-on" onClick={() => go({ kind: "folder", path: [] })}>
+                <button
+                  className="crumb-on"
+                  onClick={() => go({ kind: "folder", path: [] })}
+                >
                   Memory
                 </button>
               </nav>
@@ -1004,7 +1203,11 @@ export function MemoryStudio({
             onClick={() => setDrawer((d) => !d)}
           >
             <Icon name={drawer ? "close" : "menu"} size={16} />
-            {hostNav && <span className="menu-label">{drawer ? "Hide folders" : "Folders"}</span>}
+            {hostNav && (
+              <span className="menu-label">
+                {drawer ? "Hide folders" : "Folders"}
+              </span>
+            )}
           </button>
           <ExplorerTabs on="tree" go={go} />
         </header>
@@ -1064,12 +1267,6 @@ export function MemoryStudio({
           >
             {section === "repo-skills" || section === "skill-proposals" ? (
               <>
-                <SkillsTabs
-                  on={section === "repo-skills" ? "repo" : "proposed"}
-                  go={go}
-                  repo={can.repoSkills}
-                  sel={sel}
-                />
                 <RepoSkills
                   key={`${selKey}:${section}`}
                   sel={sel}
@@ -1082,8 +1279,9 @@ export function MemoryStudio({
               <div className="import-page">
                 <h2>Import</h2>
                 <p className="muted">
-                  What a document says is learned as facts, and the procedures it describes are compiled into skills
-                  where this memory compiles them.
+                  What a document says is learned as facts, and the procedures
+                  it describes are compiled into skills where this memory
+                  compiles them.
                 </p>
                 <div className="import-grid">
                   <AddToMemory
@@ -1112,7 +1310,9 @@ export function MemoryStudio({
                 onSummary={onSummary}
                 // The "Add to memory" control, where the transport can learn and the reader may write. The dream's
                 // summary is Home's own read (an admin's).
-                addToMemory={learns ? <AddToMemoryDialog sel={sel} /> : undefined}
+                addToMemory={
+                  learns ? <AddToMemoryDialog sel={sel} /> : undefined
+                }
               />
             ) : section === "ask" ? (
               <Agent
@@ -1124,7 +1324,9 @@ export function MemoryStudio({
                   if (then) go(then);
                 }}
                 connect={connect}
-                addToMemory={learns ? <AddToMemoryDialog sel={sel} /> : undefined}
+                addToMemory={
+                  learns ? <AddToMemoryDialog sel={sel} /> : undefined
+                }
               />
             ) : section === "search" ? (
               <>
@@ -1141,7 +1343,9 @@ export function MemoryStudio({
                     className="ask-mode"
                     role="tab"
                     aria-selected={focus?.kind === "ask"}
-                    onClick={() => go({ kind: "ask", question: "", parts: "fae" })}
+                    onClick={() =>
+                      go({ kind: "ask", question: "", parts: "fae" })
+                    }
                   >
                     Look up
                   </button>
@@ -1151,7 +1355,9 @@ export function MemoryStudio({
                     sel={sel}
                     question={focus.question}
                     parts={partsOf(focus.parts)}
-                    onAsk={(question, p) => go({ kind: "ask", question, parts: lettersOf(p) })}
+                    onAsk={(question, p) =>
+                      go({ kind: "ask", question, parts: lettersOf(p) })
+                    }
                     onFocus={go}
                   />
                 ) : (
@@ -1161,7 +1367,8 @@ export function MemoryStudio({
                       role="search"
                       onSubmit={(e) => {
                         e.preventDefault();
-                        if (query.trim()) go({ kind: "search", query: query.trim() });
+                        if (query.trim())
+                          go({ kind: "search", query: query.trim() });
                       }}
                     >
                       <div className="search-box retrieval-box">
@@ -1176,7 +1383,11 @@ export function MemoryStudio({
                         />
                         <span className="kbd">⌘K</span>
                       </div>
-                      <button className="btn btn-primary" type="submit" disabled={!query.trim()}>
+                      <button
+                        className="btn btn-primary"
+                        type="submit"
+                        disabled={!query.trim()}
+                      >
                         Search
                       </button>
                     </form>
@@ -1194,17 +1405,23 @@ export function MemoryStudio({
                         <div className="eyebrow">Search</div>
                         <h1 className="title">Search the org's memory</h1>
                         <p className="muted">
-                          The 30 facts that best match, current and past, each with the quote it
-                          rests on and the episodes that say it. Searches read as you, so they find
-                          what you can read.
+                          The 30 facts that best match, current and past, each
+                          with the quote it rests on and the episodes that say
+                          it. Searches read as you, so they find what you can
+                          read.
                         </p>
                         <p className="muted">
-                          To see what an agent gets for a question (facts, advice and the episodes
-                          behind them, through its tools), use{" "}
+                          To see what an agent gets for a question (facts,
+                          advice and the episodes behind them, through its
+                          tools), use{" "}
                           <button
                             className="link"
                             onClick={() =>
-                              go({ kind: "ask", question: query.trim(), parts: "fae" })
+                              go({
+                                kind: "ask",
+                                question: query.trim(),
+                                parts: "fae",
+                              })
                             }
                           >
                             Look up
@@ -1228,24 +1445,39 @@ export function MemoryStudio({
             ) : (
               // Skills and Sessions: the Explorer's own folder, on a page of its own.
               <>
-                {section === "sessions" && <TracesTabs on="mine" go={go} team={admin} />}
-                {section === "skills" && (
-                  <SkillsTabs on="compiled" go={go} repo={can.repoSkills} sel={sel} />
+                {section === "sessions" && (
+                  <TracesTabs on="mine" go={go} team={admin} />
+                )}
+                {section === "skills" && can.repoSkills && (
+                  <button
+                    type="button"
+                    className="rs-crumb"
+                    onClick={() => go({ kind: "repo-skills" })}
+                  >
+                    ← All skills
+                  </button>
                 )}
                 {crumbs}
-                {focus?.kind === "skill" && can.repoSkills && focus.path[0] === "skills" && (
-                  <SkillReviewCard
-                    key={`${selKey}:${focus.path.join("/")}`}
-                    sel={sel}
-                    skillKey={focus.path.join("/")}
-                    onOpen={go}
-                  />
-                )}
+                {focus?.kind === "skill" &&
+                  can.repoSkills &&
+                  focus.path[0] === "skills" && (
+                    <SkillReviewCard
+                      key={`${selKey}:${focus.path.join("/")}`}
+                      sel={sel}
+                      skillKey={focus.path.join("/")}
+                      onOpen={go}
+                    />
+                  )}
                 <Inspector
                   focus={
                     focus?.kind === "skill" || focus?.kind === "folder"
                       ? focus
-                      : { kind: "folder", path: [section === "sessions" ? "sessions" : "skills"] }
+                      : {
+                          kind: "folder",
+                          path: [
+                            section === "sessions" ? "sessions" : "skills",
+                          ],
+                        }
                   }
                   sel={sel}
                   onFocus={go}
@@ -1279,7 +1511,6 @@ function partsOf(letters: string | undefined): AskParts {
 const lettersOf = (p: AskParts) =>
   `${p.facts ? "f" : ""}${p.advice ? "a" : ""}${p.episodes ? "e" : ""}`;
 
-
 /** Whether a media query matches, kept up to date as the window changes. */
 function useMedia(query: string): boolean {
   return useSyncExternalStore(
@@ -1294,8 +1525,19 @@ function useMedia(query: string): boolean {
 }
 
 /** The Explorer's two views: the context tree and the graph of the same memory. */
-function ExplorerTabs({ on, go }: { on: "tree" | "graph"; go: (f: Focus) => void }) {
-  const tab = (id: "tree" | "graph", label: string, icon: string, to: Focus) => (
+function ExplorerTabs({
+  on,
+  go,
+}: {
+  on: "tree" | "graph";
+  go: (f: Focus) => void;
+}) {
+  const tab = (
+    id: "tree" | "graph",
+    label: string,
+    icon: string,
+    to: Focus,
+  ) => (
     <button
       role="tab"
       aria-selected={on === id}
@@ -1380,46 +1622,18 @@ function ShowTabs() {
 }
 
 /**
- * Skills' views: the skills the memory compiled (the Explorer's `skills` folder) and a connected repository's own
- * (Repo skills), where the host reaches them.
- */
-function SkillsTabs({
-  on,
-  go,
-  repo,
-  sel,
-}: {
-  on: "compiled" | "repo" | "proposed";
-  go: (f: Focus) => void;
-  repo: boolean;
-  sel: Selection;
-}) {
-  const proposed = useProposedCount(sel, repo);
-  if (!repo) return null;
-  return (
-    <PageTabs
-      label="Skills"
-      on={on}
-      go={go}
-      tabs={[
-        { id: "compiled", label: "Compiled", icon: "skill", to: { kind: "folder", path: ["skills"] } },
-        { id: "repo", label: "From repos", icon: "code", to: { kind: "repo-skills" } },
-        {
-          id: "proposed",
-          label: proposed ? `Revisions proposed (${proposed})` : "Revisions proposed",
-          icon: "refresh",
-          to: { kind: "skill-proposals" },
-        },
-      ]}
-    />
-  );
-}
-
-/**
  * Traces' views: every session the answer log holds (the default), the reader's own sessions, and the team's,
  * person by person. Only the org's admins read anyone else's: anyone else gets their own, with no pill.
  */
-function TracesTabs({ on, go, team }: { on: Whose; go: (f: Focus) => void; team: boolean }) {
+function TracesTabs({
+  on,
+  go,
+  team,
+}: {
+  on: Whose;
+  go: (f: Focus) => void;
+  team: boolean;
+}) {
   if (!team) return null;
   return (
     <WhoseTabs
@@ -1439,12 +1653,15 @@ function TracesTabs({ on, go, team }: { on: Whose; go: (f: Focus) => void; team:
  * that names all of them).
  */
 function ImpactScope() {
-  const days = optionsOf(useSyncExternalStore(subscribe, () => location.hash)).get("days");
+  const days = optionsOf(
+    useSyncExternalStore(subscribe, () => location.hash),
+  ).get("days");
   const span = days === "7" || days === "90" ? days : "30";
   return (
     <p className="ap-scope ap-muted ap-small">
-      Counted apart from Advice and Serving: &ldquo;Does advice help&rdquo; reads the team&apos;s notes and every
-      judged session; &ldquo;When advice is given&rdquo; reads every lookup in the last {span} days.
+      Counted apart from Advice and Serving: &ldquo;Does advice help&rdquo;
+      reads the team&apos;s notes and every judged session; &ldquo;When advice
+      is given&rdquo; reads every lookup in the last {span} days.
     </p>
   );
 }
@@ -1469,10 +1686,27 @@ function AdviceTabs({
       on={on}
       go={go}
       tabs={[
-        { id: "learned", label: "Advice", icon: "history", to: { kind: "learned" } },
-        { id: "served", label: "Serving", icon: "skill", to: { kind: "advice" } },
+        {
+          id: "learned",
+          label: "Advice",
+          icon: "history",
+          to: { kind: "learned" },
+        },
+        {
+          id: "served",
+          label: "Serving",
+          icon: "skill",
+          to: { kind: "advice" },
+        },
         ...(admin
-          ? [{ id: "impact", label: "Impact", icon: "goal", to: { kind: "serving" } as Focus }]
+          ? [
+              {
+                id: "impact",
+                label: "Impact",
+                icon: "goal",
+                to: { kind: "serving" } as Focus,
+              },
+            ]
           : []),
       ]}
     />
