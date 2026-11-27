@@ -802,7 +802,8 @@
    and its dialogs (a version, a review's changes). */
 .memory {
   .rs-page {
-    max-width: 1120px;
+    /* As wide as the pane, as the other pages are. */
+    max-width: none;
   }
   .rs-crumb {
     align-self: flex-start;

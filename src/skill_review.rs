@@ -851,6 +851,78 @@ pub async fn list(
         .await
 }
 
+/// A skill whose newest review proposes a change nobody has acted on yet (no pull request of it merged, nor the
+/// skill changed since): what Skills' "Needs attention" lists.
+fn needs_attention(row: &Value) -> bool {
+    let p = &row["proposal"];
+    p["verdict"] == "revise" && p["stale"] != true && p["pr"]["state"] != "merged"
+}
+
+/// A page of a [`list`]: the rows `q` names (in their name, title, description or repository, any case), those
+/// needing attention only with `attention`, in the order the page groups them (a repository's, by repository, then
+/// the compiled ones; the most used first in each, then by name), `limit` of them from `offset`. With the totals the
+/// tabs count: every skill, and those needing attention, of those `q` names.
+pub fn page(
+    rows: &[Value],
+    q: &str,
+    attention: bool,
+    offset: usize,
+    limit: usize,
+    may_review: bool,
+) -> Value {
+    let q = q.trim().to_lowercase();
+    let named = |r: &&Value| {
+        q.is_empty()
+            || ["name", "title", "description", "repo"].iter().any(|k| {
+                r[*k]
+                    .as_str()
+                    .is_some_and(|t| t.to_lowercase().contains(&q))
+            })
+    };
+    let mut matched: Vec<&Value> = rows.iter().filter(named).collect();
+    let attention_total = matched.iter().filter(|r| needs_attention(r)).count();
+    let total = matched.len();
+    if attention {
+        matched.retain(|r| needs_attention(r));
+    }
+    matched.sort_by(|a, b| {
+        let group = |r: &Value| {
+            (
+                r["origin"] != "repo",
+                r["repo"].as_str().unwrap_or_default().to_string(),
+            )
+        };
+        group(a)
+            .cmp(&group(b))
+            .then_with(|| {
+                b["graded"]["uses"]
+                    .as_u64()
+                    .cmp(&a["graded"]["uses"].as_u64())
+            })
+            .then_with(|| {
+                let shown = |r: &Value| {
+                    r["title"]
+                        .as_str()
+                        .or(r["name"].as_str())
+                        .unwrap_or_default()
+                        .to_lowercase()
+                };
+                shown(a).cmp(&shown(b))
+            })
+    });
+    let shown = matched.len();
+    let skills: Vec<&Value> = matched.into_iter().skip(offset).take(limit).collect();
+    let next = offset + skills.len();
+    json!({
+        "skills": skills,
+        "may_review": may_review,
+        "total": total,
+        "attention_total": attention_total,
+        "repo_total": rows.iter().filter(|r| r["origin"] == "repo").count(),
+        "next_offset": (next < shown).then_some(next),
+    })
+}
+
 /// [`list`], worked out now.
 async fn list_now(
     store: &Store,

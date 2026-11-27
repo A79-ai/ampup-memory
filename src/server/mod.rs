@@ -10116,7 +10116,20 @@ async fn skill_review_op(
             // Only those with a proposal (`proposed`): the Studio's count of revisions proposed, and their list.
             let proposed_only = args["proposed"].as_bool().unwrap_or(false);
             let out = rs::list(store, session, who, origin, proposed_only).await?;
-            Ok(json!({"skills": *out, "may_review": may_review}))
+            // A page of it (`limit`, from `offset`), where the caller asks for one: those that `q` names (in their
+            // name, title, description or repository) and, with `attention`, those whose newest review proposes a
+            // change nobody has acted on, grouped as the page shows them. Without `limit`, all of them as before.
+            let Some(limit) = args["limit"].as_u64() else {
+                return Ok(json!({"skills": *out, "may_review": may_review}));
+            };
+            Ok(rs::page(
+                &out,
+                args["q"].as_str().unwrap_or_default(),
+                args["attention"].as_bool().unwrap_or(false),
+                args["offset"].as_u64().unwrap_or(0) as usize,
+                limit.min(200) as usize,
+                may_review,
+            ))
         }
         "get" => {
             let s = one().await?;
