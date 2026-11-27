@@ -2390,7 +2390,12 @@ pub async fn usage(
     let session = store.pin_lagging(scope, crate::MAIN).await?;
     let bar = crate::sessions::evidence_bar(store, scope).await?;
     let tallies = crate::sessions::evidence(store, scope).await?;
-    let log = crate::qa_log::list(store, scope, None).await?;
+    // Only the sessions counted below are copied out of the log (the whole log is a GB in a large org): those asked
+    // since `since` by a person, not a program.
+    let log = crate::qa_log::list_where(store, scope, None, |l| {
+        l.session.is_some() && l.asked_at >= since && !crate::sessions::automated(l)
+    })
+    .await?;
     let everyone = person == Some(EVERYONE);
     // Whose own notes are read beside the team's, each as its `owner` is said: the reader's, the person's named, or
     // every person's whose own space the scope holds ([`own_spaces`]).

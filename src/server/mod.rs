@@ -4953,7 +4953,9 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
         }
         warm_advice(&store, &st.scope).await;
         warm_home(&st, &store, &st.scope, false).await;
-        // Its readers primed as soon as its Home is, beside the rest of its warming.
+        // Its QA log decoded once before its readers' Homes read it (as every other scope's, below).
+        warm_qa_log(&store, &st.scope).await;
+        // Its readers primed as soon as its Home and its log are, beside the rest of its warming.
         tokio::join!(
             home_readers::prime_readers(&st, &store, &st.scope, served_until),
             warm_extractions(&store, &st.scope),
@@ -5046,13 +5048,13 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
                     );
                     warm_advice(store, &scope).await;
                     warm_home(state, store, &scope, true).await;
-                    // Its readers primed as soon as its Home is, beside the rest of its warming.
+                    // The QA log loaded and decoded once before its readers are primed: their Homes' parts each read
+                    // it, and four readers' parts at once waiting on its load all decoded it as it came.
+                    warm_qa_log(store, &scope).await;
+                    // Its readers primed as soon as its Home and its log are, beside the rest of its warming.
                     tokio::join!(
                         home_readers::prime_readers(shared_state, store, &scope, deadline(&scope)),
-                        async {
-                            warm_qa_log(store, &scope).await;
-                            warm_extractions(store, &scope).await;
-                        },
+                        warm_extractions(store, &scope),
                     );
                     // An org's episodes, as `show` counts them for a plan's page.
                     if matches!(scope, Scope::NamedOrg(_))
