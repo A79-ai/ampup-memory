@@ -395,13 +395,16 @@ pub fn generation(ns: &str) -> u64 {
     GENERATIONS.lock().unwrap().get(ns).copied().unwrap_or(0)
 }
 
-/// This server changed what the kept answers of scope namespace `ns` read: each is worked out again on its next read.
-pub fn changed(ns: &str) {
+/// This server changed what the kept answers of scope namespace `ns` read (`why`: what changed, never who): each is
+/// worked out again on its next read. Logged, so a visit that finds its answers dropped (`changed here since`) can
+/// be traced to what dropped them.
+pub fn changed(ns: &str, why: &str) {
     *GENERATIONS
         .lock()
         .unwrap()
         .entry(ns.to_string())
         .or_default() += 1;
+    eprintln!("kept answers of {ns} worked out again on their next read: {why}");
 }
 
 /// An answer being worked out, for the reads that want the same.
