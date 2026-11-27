@@ -1039,8 +1039,9 @@ pub async fn review(
         "proposed_at": now_micros(),
         // What it rests on: it is served only while each is there, and erased with any of them.
         "rests_on": rests_on,
-        // A pull request still open for the skill carries over: the next one updates it rather than opening another.
-        "pr": if revise { open_pr.unwrap_or(Value::Null) } else { Value::Null },
+        // A pull request still open for the skill carries over, whatever this review says: the next revision updates
+        // it rather than opening another, and what becomes of it (merged, or closed with why) is still kept.
+        "pr": open_pr.unwrap_or(Value::Null),
         "rejected": rejected,
     });
     // Kept for the engine alone: `proposal` serves it to whoever may read the skill then.
@@ -1156,10 +1157,37 @@ pub async fn pr_reported(store: &Store, scope: &Scope, skill: &Skill, pr: &Value
     if let Some(r) = pr["reason"].as_str().filter(|r| !r.trim().is_empty()) {
         kept["reason"] = json!(cut(r.trim(), 1000));
     }
+    // Which revision the pull request holds: the one the connector wrote to it (`revision`, its `proposed_at`), not
+    // whichever proposal is newest when it closes, since a newer one may never have been written to it. Its summary
+    // and changes are kept with it, for a rejection to name what was rejected.
+    let before = &p["pr"];
+    let holds = match pr["revision"].as_i64() {
+        Some(r) if p["proposed_at"].as_i64() == Some(r) => {
+            json!({"proposed_at": r, "summary": p["summary"], "changes": p["changes"]})
+        }
+        Some(r) if before["holds"]["proposed_at"].as_i64() == Some(r) => before["holds"].clone(),
+        Some(r) => json!({"proposed_at": r}),
+        None => before["holds"].clone(),
+    };
+    if !holds.is_null() {
+        kept["holds"] = holds;
+    }
+    // The branch's head as the connector left it: a different one next time is someone else's commit, kept.
+    let head = match pr["head"].as_str() {
+        Some(h) => json!(cut(h, 64)),
+        None => before["head"].clone(),
+    };
+    if !head.is_null() {
+        kept["head"] = head;
+    }
     if state == "closed" {
         let mut rejected = p["rejected"].as_array().cloned().unwrap_or_default();
+        let what = match kept["holds"].is_object() {
+            true => &kept["holds"],
+            false => &p,
+        };
         rejected.push(json!({
-            "summary": p["summary"], "changes": p["changes"], "reason": kept["reason"], "pr": kept["url"],
+            "summary": what["summary"], "changes": what["changes"], "reason": kept["reason"], "pr": kept["url"],
         }));
         let from = rejected.len().saturating_sub(MAX_REJECTED);
         p["rejected"] = json!(rejected[from..]);
@@ -1172,8 +1200,8 @@ pub async fn pr_reported(store: &Store, scope: &Scope, skill: &Skill, pr: &Value
 /// For the org's connector, which opens the pull requests: every repository skill's newest proposal that revises
 /// the version read now (approved by an admin, or not yet, for an org that opens them on its own), with its
 /// revised text and the pull request it has; and each made from an older version whose pull request is still open
-/// (`stale`: no pull request is opened or updated for it, but what came of it is kept). Read as the engine: the
-/// connector reads no memory.
+/// (`stale`, as is one whose newest review proposes no change: no pull request is opened or updated for it, but
+/// what came of it is kept). Read as the engine: the connector reads no memory.
 pub async fn for_connector(store: &Store, scope: &Scope) -> Result<Vec<Value>> {
     let who = engine();
     let session = store.pin_lagging(scope, crate::MAIN).await?;

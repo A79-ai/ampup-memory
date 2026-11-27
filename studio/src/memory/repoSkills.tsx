@@ -38,6 +38,10 @@ type Pr = {
   url?: string;
   state: "open" | "merged" | "closed";
   reason?: string;
+  /** When it was last opened or updated (µs). */
+  at?: number;
+  /** The revision written to it: its proposal's `proposed_at`. */
+  holds?: { proposed_at?: number };
 };
 
 /** A proposal's pull request, as a chip linking to it on GitHub. */
@@ -264,9 +268,22 @@ function SkillPage({
     call<{ proposal: Proposal }>(sel, "skills", { op: "approve", skill })
       .then((r) => {
         setD((was) => (was ? { ...was, proposal: r.proposal } : was));
-        // The connector opens it in a few seconds: read again then, and once more.
-        setTimeout(load, 5000);
-        setTimeout(load, 15000);
+        // The connector opens it in a few seconds: read again every 3 s until the proposal says it has (a minute at
+        // most), so "opening a pull request…" turns into its link without a reload.
+        const approvedAt = r.proposal.approved?.at ?? 0;
+        let tries = 0;
+        const poll = () =>
+          call<Detail>(sel, "skills", { op: "get", skill })
+            .then((v) => {
+              setD(v);
+              const pr = v.proposal?.pr;
+              if (!(pr && (pr.at ?? 0) >= approvedAt) && ++tries < 20)
+                setTimeout(poll, 3000);
+            })
+            .catch(() => {
+              if (++tries < 20) setTimeout(poll, 3000);
+            });
+        setTimeout(poll, 3000);
       })
       .catch((e: Error) => setError(e.message))
       .finally(() => setOpening(false));
@@ -407,9 +424,26 @@ function SkillPage({
                   </button>
                 ))}
                 <span className="rs-grow" />
+                {/* Its pull request already holds this revision: nothing to update, only to see. */}
+                {p.pr?.state === "open" &&
+                  p.pr.url &&
+                  p.pr.holds?.proposed_at === p.proposed_at && (
+                    <a
+                      className="btn"
+                      href={p.pr.url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      <Icon name="branch" size={13} /> View pull request
+                    </a>
+                  )}
                 {d.may_review &&
                   d.origin === "repo" &&
                   !p.stale &&
+                  !(
+                    p.pr?.state === "open" &&
+                    p.pr.holds?.proposed_at === p.proposed_at
+                  ) &&
                   transport().capabilities.skillPrs === true && (
                     <button
                       type="button"
