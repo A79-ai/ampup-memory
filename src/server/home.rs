@@ -1632,14 +1632,14 @@ async fn work_on(
     })
 }
 
-/// Whether an answer worked out ahead has every part: none pending, and every branch's skills known (a branch's
-/// state is built in the background, and its skills read once it is, at the same memory state). One that hasn't is
-/// worked out again at the next run, not only once the state moves or [`RENEW`] is up.
+/// Whether an answer worked out ahead has every part: none pending. One that hasn't is worked out again at the next
+/// run, not only once the state moves or [`RENEW`] is up. A branch whose skills are unknown (its state not built:
+/// Home builds none) doesn't hold it back: nothing Home does builds it, so a memory with such a branch would never
+/// have its Home settled, and would have it worked out at every run. Its skills show once its state is built
+/// elsewhere, at the next answer worked out ([`RENEW`] at most). The shared store still takes no such answer
+/// ([`whole_part`]).
 fn settled(kept: &Value) -> bool {
     kept["pending"].as_array().is_none_or(|p| p.is_empty())
-        && kept["branches"]
-            .as_array()
-            .is_none_or(|b| b.iter().all(|b| !b["skills"].is_null()))
 }
 
 /// Where the week Home counts begins: seven days before the start of this hour.
