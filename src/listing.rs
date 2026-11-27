@@ -374,7 +374,10 @@ pub async fn advice(
                    evidence: Option<&crate::sessions::Tally>,
                    ratified_now: bool| {
         let at = l.note.as_ref().map_or(0, |(_, at, _)| *at);
-        let note = l.note.as_ref().map(|(_, _, t)| t.as_str()).unwrap_or("");
+        // As an agent is served it: item ids and their basis metadata are no part of what it says.
+        let note = crate::advice_curate::without_ids(
+            l.note.as_ref().map(|(_, _, t)| t.as_str()).unwrap_or(""),
+        );
         if !categories.is_empty() && !categories.contains(&l.category)
             || !situations.is_empty() && !situations.contains(&l.situation)
             || text.as_ref().is_some_and(|t| {

@@ -865,10 +865,6 @@ struct Written {
     /// runs are new to the note.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     shown: Vec<String>,
-    /// The full ids of the runs the note was last written or edited from, so the basis metadata for each
-    /// item can be traced back to the runs that produced it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    run_ids: Vec<String>,
     /// The [`NOTE_FORMAT`] it was written as; empty before there was one.
     #[serde(default)]
     format: String,
@@ -3636,6 +3632,36 @@ fn cited_because(item: &str) -> (String, Option<String>) {
     (text, Some(cause))
 }
 
+/// Whether a `(because: …)` cause names a mechanism someone could check today, as NOTE_PROMPT asks: not
+/// `unknown`, and not the runs themselves ("it worked in run 3", "the right runs did it"), which only say that it
+/// worked.
+fn names_mechanism(cause: &str) -> bool {
+    let c = cause.trim().to_lowercase();
+    let words: Vec<&str> = c
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    // "run 3", "runs worked", "sessions showed": the runs standing in for a cause.
+    let anecdote = words.windows(2).any(|w| {
+        matches!(w[0], "run" | "runs" | "session" | "sessions")
+            && (w[1].bytes().all(|b| b.is_ascii_digit())
+                || matches!(
+                    w[1],
+                    "worked" | "succeeded" | "failed" | "did" | "showed" | "show"
+                ))
+    }) || words.iter().any(|w| {
+        // A run or person label as the note's citations number them (R2, P1).
+        let (head, n) = w.split_at(1);
+        matches!(head, "r" | "p")
+            && (1..=2).contains(&n.len())
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && !(head == "p" && n.len() == 2)
+    }) || ["it worked", "right runs", "in the runs"]
+        .iter()
+        .any(|p| c.contains(p));
+    !c.is_empty() && c != "unknown" && !anecdote
+}
+
 /// The placeholder comment appended by [`gated`] to record basis metadata before [`stamp_ids`] assigns a
 /// permanent id. `item_id` returns `None` for placeholders (the space after `<!--i:` means the first token
 /// is empty), so they don't collide with real ids and are stripped cleanly by `without_ids`.
@@ -3670,10 +3696,13 @@ fn gated(
         let (text, cites) = cited(item);
         // Strip (because: ...) before the gating check; record basis metadata for stamp_ids.
         let (text, because_text) = cited_because(&text);
+        // A team's note names no person: a cause holding an asker's address is dropped (the item stays).
+        let because_text = because_text.filter(|c| {
+            let c = c.to_lowercase();
+            min_people <= 1 || !addresses.iter().any(|a| c.contains(a.as_str()))
+        });
         let basis = match &because_text {
-            Some(c) if !c.trim().eq_ignore_ascii_case("unknown") && !c.trim().is_empty() => {
-                "mechanism"
-            }
+            Some(c) if names_mechanism(c) => "mechanism",
             _ => "observed",
         };
         if min_people <= 1 {
@@ -3875,6 +3904,8 @@ async fn edit(
                 },
                 None => cited(text).0,
             };
+            // The editor gives no cause; one it writes anyway is no part of what is served.
+            let text = cited_because(&text).0;
             Some(match e {
                 curate::Edit::Add { section, after, .. } => curate::Edit::Add {
                     section,
@@ -4447,21 +4478,22 @@ fn stamp_ids(note: &str, key: &str) -> String {
     let taken = std::cell::RefCell::new(BTreeSet::<String>::new());
     map_items(note, |_, item| {
         let mut taken = taken.borrow_mut();
+        let meta = curate::extract_basis_meta(item);
         if let Some(id) = curate::item_id(item)
             && taken.insert(id.to_string())
         {
-            return Some(item.to_string());
+            // An item that kept its id may carry a new placeholder (after its last line): one comment, on its first.
+            return Some(match &meta {
+                Some(m) => curate::with_meta_id(item, id, Some(m)),
+                None => item.to_string(),
+            });
         }
         let id = (0..)
             .map(|salt| curate::mint_id(key, item, salt))
             .find(|id| !taken.contains(id))
             .expect("an id");
         taken.insert(id.clone());
-        Some(curate::with_meta_id(
-            item,
-            &id,
-            curate::extract_basis_meta(item).as_ref(),
-        ))
+        Some(curate::with_meta_id(item, &id, meta.as_ref()))
     })
     .0
 }
@@ -5469,7 +5501,6 @@ async fn learn_space(
             backed_wrong,
             context,
             shown: note_runs(rs).iter().map(|r| run_tag(&r.id)).collect(),
-            run_ids: rs.iter().map(|r| r.id.clone()).collect(),
             format: NOTE_FORMAT.to_string(),
             first: map
                 .written
