@@ -631,7 +631,13 @@ pub fn row(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
         "key": s.key, "origin": s.origin, "name": s.name, "title": s.title, "repo": s.repo, "path": s.path,
         "graded": {"uses": g.uses, "succeeded": g.succeeded, "failed": g.failed, "last_used": g.last_used},
         "feedback": g.feedback.to_json(),
-        "proposal": p.as_ref().map(|p| json!({"verdict": p["verdict"], "stale": p["stale"]})),
+        // Its pull request (what the list's badge says of it) and whether an admin approved one.
+        "proposal": p.as_ref().map(|p| json!({
+            "verdict": p["verdict"], "stale": p["stale"], "approved": p["approved"],
+            "pr": p["pr"].is_object().then(|| json!({
+                "number": p["pr"]["number"], "url": p["pr"]["url"], "state": p["pr"]["state"],
+            })),
+        })),
     })
 }
 

@@ -102,7 +102,7 @@ type Row = Pick<
   "key" | "name" | "origin" | "title" | "repo" | "path" | "feedback"
 > & {
   graded: Pick<Graded, "uses" | "succeeded" | "failed" | "last_used">;
-  proposal: Pick<Proposal, "verdict" | "stale"> | null;
+  proposal: Pick<Proposal, "verdict" | "stale" | "pr" | "approved"> | null;
 };
 type Detail = Omit<Summary, "proposal"> & {
   body: string;
