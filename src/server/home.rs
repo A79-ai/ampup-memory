@@ -1278,6 +1278,25 @@ fn watch(
     if first {
         tokio::spawn(crate::loads::by("home_ahead", ahead_loop(ns)));
     }
+    drop(all);
+    // Their other Studio reads too, ahead of their next visit.
+    super::home_readers::start_reads_ahead(state, scope);
+}
+
+/// Who of `ns`'s readers is watched now (asked for their Home, or was primed, less than [`WATCHED_FOR`] ago): their
+/// user ids, for the loop that makes their other Studio reads again ahead ([`super::home_readers`]).
+pub(super) fn watched_users(ns: &str) -> HashSet<String> {
+    WATCHED
+        .lock()
+        .unwrap()
+        .get(ns)
+        .map(|r| {
+            r.values()
+                .filter(|w| w.asked.elapsed() < WATCHED_FOR)
+                .map(|w| w.who.user().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Main's state as it is now, as an answer worked out ahead is kept by: the loss count and the facts table read
