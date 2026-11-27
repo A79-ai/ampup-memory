@@ -853,6 +853,17 @@ pub(super) async fn prime_readers(
         })
         .collect();
     let asked: usize = readers.iter().map(|r| r.2.len()).sum();
+    // Which reads those are, by op (`ls 20, lessons 1`): whether a page's read was written down at all.
+    let asked_ops = {
+        let mut ops: BTreeMap<&str, usize> = BTreeMap::new();
+        for q in readers.iter().flat_map(|r| &r.2) {
+            *ops.entry(q["op"].as_str().unwrap_or("?")).or_default() += 1;
+        }
+        ops.iter()
+            .map(|(op, n)| format!("{op} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let (found, still) = (written.len(), readers.len());
     let gone = written
         .iter()
@@ -914,12 +925,16 @@ pub(super) async fn prime_readers(
                             }
                             // Their other Studio reads, as they asked them, on main as a request reads it.
                             if !reads.is_empty() {
-                                let session =
-                                    crate::workspace::read_session(&store, &scope, None, None)
-                                        .await?;
                                 // As `/admin` signs them in, for its reads.
                                 let admin = signed_in_as(&state, who.user(), &via);
                                 for q in &reads {
+                                    // Main pinned as it is now for each read: an answer is kept only when worked out
+                                    // at main's state as it is when the read begins, and a reader's reads take long
+                                    // enough at a start for main to move on between the first and the last (a read
+                                    // at a state it moved past is worked out and not kept).
+                                    let session =
+                                        crate::workspace::read_session(&store, &scope, None, None)
+                                            .await?;
                                     // One that fails (a folder gone since, an admin's read they may no longer make)
                                     // is left to its next read.
                                     if replay(
@@ -957,13 +972,14 @@ pub(super) async fn prime_readers(
     if !in_time {
         let scope = scope.clone();
         let (done, settled, reads_done) = (done.clone(), settled.clone(), reads_done.clone());
+        let asked_ops = asked_ops.clone();
         tokio::spawn(async move {
             let _ = work.await;
             let n = |a: &Arc<std::sync::atomic::AtomicUsize>| {
                 a.load(std::sync::atomic::Ordering::Relaxed)
             };
             eprintln!(
-                "warm-up: primed the Home of {} of {still} recent readers of {scope} in the background ({} with every part, {} of their {asked} other Studio reads) in {} ms",
+                "warm-up: primed the Home of {} of {still} recent readers of {scope} in the background ({} with every part, {} of their {asked} other Studio reads: {asked_ops}) in {} ms",
                 n(&done),
                 n(&settled),
                 n(&reads_done),
@@ -972,7 +988,7 @@ pub(super) async fn prime_readers(
         });
     }
     eprintln!(
-        "warm-up: primed the Home of {} of {still} recent readers of {scope} ({} with every part, {} of their {asked} other Studio reads, {gone} of {found} written down no longer read it so) in {} ms{}",
+        "warm-up: primed the Home of {} of {still} recent readers of {scope} ({} with every part, {} of their {asked} other Studio reads ({asked_ops}), {gone} of {found} written down no longer read it so) in {} ms{}",
         n(&done),
         n(&settled),
         n(&reads_done),
