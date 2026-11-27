@@ -62,12 +62,16 @@ fn flush_every() -> Duration {
     )
 }
 
-/// How many readers' Homes the warm-up works out at once (`AMPUP_MEMORY_PRIME_AT_ONCE`, default 4; 0: none).
+/// How many readers' Homes the warm-up works out at once (`AMPUP_MEMORY_PRIME_AT_ONCE`, default 2; 0: none). Each
+/// one's parts hold their own copies of what they read while they are worked out (its sessions out of the answer
+/// log, for its lessons, its advice and its activity): four at once on a large org's server took a GB or more each
+/// over what the warm-up holds after, and a 12 GiB server past its limit before it was ready. However many readers
+/// there are, only this many are worked out at a time: the rest wait their turn.
 fn prime_at_once() -> usize {
     std::env::var("AMPUP_MEMORY_PRIME_AT_ONCE")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(4)
+        .unwrap_or(2)
 }
 
 /// How long the warm-up works readers' Homes out, every scope's together (`AMPUP_MEMORY_PRIME_SECS`, default 60).
@@ -1114,6 +1118,9 @@ pub(super) async fn prime_readers(
                         dreams_done.clone(),
                     );
                     async move {
+                        // Named in a memory jump's line while it runs; never who.
+                        let _running =
+                            crate::running::running(format!("prime {scope}: a reader's Home"));
                         let store = state.store.read().unwrap().clone();
                         // No one written down reads as a superuser.
                         let every_session = every_session(&store, &scope, &who, &via, false).await;
@@ -1150,7 +1157,8 @@ pub(super) async fn prime_readers(
         }
     };
     // Past the budget the rest go on in the background, and the warm-up goes on to the next scope.
-    let mut work = tokio::spawn(crate::loads::by("home_prime", work));
+    // Boxed: every reader's Home is in it, and a spawned future is built on the stack before it is moved to the heap.
+    let mut work = tokio::spawn(crate::loads::by("home_prime", Box::pin(work)));
     let in_time = tokio::time::timeout_at(until, &mut work).await.is_ok();
     let n = |a: &Arc<std::sync::atomic::AtomicUsize>| a.load(std::sync::atomic::Ordering::Relaxed);
     // Those past the budget say when they are done too, so the log shows whether they were primed at all.
@@ -1179,7 +1187,7 @@ pub(super) async fn prime_readers(
         });
     }
     eprintln!(
-        "warm-up: primed the Home of {} of {still} recent readers of {scope} ({} with every part, {} admins' dream decisions, {} of their {asked} other Studio reads ({asked_ops}), {gone} of {found} written down no longer read it so) in {} ms{}",
+        "warm-up: primed the Home of {} of {still} recent readers of {scope}, {at_once} at a time ({} with every part, {} admins' dream decisions, {} of their {asked} other Studio reads ({asked_ops}), {gone} of {found} written down no longer read it so) in {} ms{}",
         n(&done),
         n(&settled),
         n(&dreams_done),

@@ -1079,10 +1079,36 @@ pub async fn list_where(
     let view = store.lagging_view(scope, MAIN).await?;
     crate::phases::mark("qa_log view");
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
-    let decoded = decoded(scope, rows);
-    // A pass over every row of the log, 0.8 s on staging ampup's 83k: off the async workers ([`crate::running::cpu`]).
-    let picks = passed(scope, &view, &decoded);
+    let (decoded, picks) = {
+        // One decode and one pass of a scope's log at a time ([`turn`]); the copy below is each caller's own.
+        let _turn = turn(scope).await;
+        let decoded = decoded(scope, rows);
+        // A pass over every row of the log, 0.8 s on staging ampup's 83k: off the async workers
+        // ([`crate::running::cpu`]).
+        let picks = passed(scope, &view, &decoded);
+        (decoded, picks)
+    };
     Ok(listed(&decoded, &picks, goal, keep))
+}
+
+/// Each scope's turn to decode its log and pass over it ([`turn`]).
+static TURNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Waits for `scope`'s turn to decode its log ([`decoded`]) and pass over it ([`passed`]), held until dropped. The
+/// table's load is shared by the reads that wait for it, and all of them got its rows at the same moment: each found
+/// nothing decoded yet and decoded the whole log itself (six at once on a server's start, 83k rows each, a GB and
+/// more beside what the decode keeps). In turn, the first decodes and passes, and each after finds what it kept, as
+/// [`decoded`] and [`passed`] check it (the same rows, the same view or one only grown from it), and reads it from
+/// there. Only the decode and the pass are held: not the table's load, nor a caller's copy of what it lists.
+async fn turn(scope: &Scope) -> tokio::sync::OwnedMutexGuard<()> {
+    let turn = TURNS
+        .lock()
+        .unwrap()
+        .entry(scope.to_string())
+        .or_default()
+        .clone();
+    turn.lock_owned().await
 }
 
 /// A scope's last pass over its log ([`Pass`]), with the view and the decoded batches it read (held without keeping
@@ -1166,6 +1192,7 @@ fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Vec<Pick>> {
 /// doesn't load the table itself (7.7 s on staging, Nov 2026).
 pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
+    let _turn = turn(scope).await;
     let _ = decoded(scope, rows);
     Ok(())
 }
@@ -1275,6 +1302,9 @@ fn decoded(scope: &Scope, rows: Arc<Vec<arrow_array::RecordBatch>>) -> Chunks {
         .filter(|b| !known.contains_key(&batch_id(b)))
         .map(arrow_array::RecordBatch::num_rows)
         .sum();
+    // Named in a memory jump's line while it runs.
+    let _running = (unknown > 0)
+        .then(|| crate::running::running(format!("qa_log decode {scope}: {unknown} rows")));
     let d: Chunks = crate::running::cpu(unknown >= crate::running::CPU_ROWS, || {
         Arc::new(
             rows.iter()
