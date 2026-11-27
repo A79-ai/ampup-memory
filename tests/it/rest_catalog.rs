@@ -1713,6 +1713,8 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
             ("AMPUP_MEMORY_AUTH0_ISSUER", tenant.as_str()),
             ("AMPUP_MEMORY_AUTH0_CLIENT_IDS", CLIENT_ID),
             ("AMPUP_MEMORY_SUPER_ADMINS", super_admins),
+            // The readers' other Studio reads are made again ahead every second.
+            ("AMPUP_MEMORY_READS_AHEAD_SECS", "1"),
         ]
     };
     let env = env_with("sam@acme.com,sue@acme.com");
@@ -2089,6 +2091,61 @@ async fn a_home_worked_out_at_start_is_answered_only_to_its_own_reader() {
             kept > 0,
             who != "erin",
             "{who}'s first sources listing on B answered {kept} kept answers"
+        );
+    }
+    // B makes those reads again ahead of their next visit, as the readers it primed and only them (Dan and Fay aren't),
+    // each still as its own reader: Bob's listing again shows what only he reads, Alice's doesn't, and both are
+    // answered from what was kept for each of them.
+    // A round may run while the warm-up still primes, before every reader is watched: the one with all six.
+    let t = Instant::now();
+    let (ahead, rounds) = loop {
+        let log = std::fs::read_to_string(&sb.log).unwrap_or_default();
+        let rounds: Vec<String> = log
+            .lines()
+            .filter(|l| l.contains("reads ahead: made") && l.contains(&format!(" of org:{org} ")))
+            .map(String::from)
+            .collect();
+        if let Some(l) = rounds.iter().find(|l| l.contains(" of 6 watched readers ")) {
+            break (l.clone(), rounds);
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "B never made the reads of its six readers again ahead: {rounds:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert!(
+        ahead.contains("made 4 of 5 reads of 6 watched readers"),
+        "B's reads ahead weren't Alice's and Bob's alone, as they made them: {ahead}"
+    );
+    assert!(
+        rounds
+            .iter()
+            .all(|l| (1..=6).any(|n| l.contains(&format!(" of {n} watched readers ")))),
+        "B made reads ahead for readers it no longer has (Dan, Fay): {rounds:?}"
+    );
+    for (who, bearer, sees_secret) in [
+        ("bob", &bob, true),
+        ("alice", &alice, false),
+        ("erin", &erin, false),
+    ] {
+        let before = served().await;
+        let (status, l) = post(
+            &format!("{b}/browse{sel}"),
+            bearer,
+            &json!({"op": "ls", "path": ["sources"]}),
+        )
+        .await;
+        let kept = served().await - before;
+        assert_eq!(status, 200, "{l}");
+        assert_eq!(
+            l.contains(secret.as_str()),
+            sees_secret,
+            "{who}'s sources listing on B once made again ahead: {l}"
+        );
+        assert!(
+            kept > 0 || who == "erin",
+            "{who}'s sources listing on B once made again ahead answered no kept answer"
         );
     }
     // B read both skills' summaries at start, as one reading all: each is listed only to who reads its skill.

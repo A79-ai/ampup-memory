@@ -31,12 +31,17 @@
 //! - A change this server makes to what these read (a conflict resolved, a proposal decided, a dream decision
 //!   undone or applied, an owner set) drops the scope's answers ([`changed`]): its maker's next read is worked out
 //!   on it. Another server's change reaches this one's readers as any write does: within [`STALE`], or on the
-//!   read after the next for an answer kept however old ([`Kept::however_old`]).
+//!   read after the next for an answer kept however old ([`Kept::however_old`]), or, for an answer worked out ahead,
+//!   once the loop works it out again (within [`AHEAD_FRESH`], see below).
 //! - An answer over a window that ends now (the last 30 days, [`At::windowed`]) is answered as it is for
 //!   [`WINDOW_FRESH`] at the same state; past it, it is answered while the next is worked out in the background, as
 //!   when main moved on: its window never ends more than its kind's [`STALE`] (or [`SUMMARY_STALE`]) before now.
 //! - The answers worked out again in the background while an older one is answered take turns across the server,
-//!   a few at a time behind the reads people wait on ([`REFRESHES_AT_ONCE`]).
+//!   one at a time, each waiting while a read someone waits on is under way ([`REFRESHES_AT_ONCE`]).
+//! - Worked out ahead: a server's loop may make a reader's reads again before they ask ([`ahead`]), each kept answer
+//!   they read then worked out at main's state as it is (not answered from an earlier one). For [`AHEAD_FRESH`] after,
+//!   a read that finds main moved on since is answered it as above (never past a loss) without working its next out:
+//!   the loop works it out again before then. A visit to a page kept so starts no work in the background.
 //! - An answer is worked out once at a time: a read that finds the reader's being worked out waits for it rather
 //!   than working it out again, if it is at the same state, or (a read that may lag) at one an answer kept from
 //!   would be served at, as above. The work runs on its own, so a request that
@@ -86,8 +91,10 @@ async fn timed_work<T>(ns: &str, why: &str, job: impl Future<Output = Result<T>>
 /// How many kept answers are worked out again in the background at once across the server, while an older one is
 /// answered ([`Kept::get`]): a visit a while after the last finds every answer its pages read behind main, and
 /// their refreshes, all started at once, held the workers that visit's own reads were waiting for (six at once, 1-6 s
-/// each, on staging). Each waits its turn; the reads asked meanwhile are answered the older answer, as before.
-const REFRESHES_AT_ONCE: usize = 2;
+/// each, on staging; two at once still slowed a page's listing from 0.1 s to 0.7 s). Each waits its turn, and then
+/// while a read someone waits on is under way ([`crate::priority::pause_for_reads`]); the reads asked meanwhile are
+/// answered the older answer, as before.
+const REFRESHES_AT_ONCE: usize = 1;
 
 /// The turns of [`REFRESHES_AT_ONCE`].
 static REFRESH_TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(REFRESHES_AT_ONCE);
@@ -99,6 +106,37 @@ pub const STALE: Duration = Duration::from_secs(600);
 /// [`STALE`] for a page's summary ([`Kept::summary`]: Home's, Advice's and Learned's counts and lists), whose numbers
 /// may lag what was added since: a return visit within the hour is answered at once.
 pub const SUMMARY_STALE: Duration = Duration::from_secs(3600);
+
+/// How long after a loop worked a kept answer out ahead ([`ahead`]), or found it still current, a read that finds main
+/// moved on since is answered it without working its next out in the background: the loop works it out again first
+/// (`AMPUP_MEMORY_READS_AHEAD_SECS` apart, at most half of this). Never past a loss, as any kept answer.
+pub const AHEAD_FRESH: Duration = Duration::from_secs(600);
+
+tokio::task_local! {
+    /// Set within [`ahead`].
+    static AHEAD: ();
+}
+
+/// `fut`, made by a loop ahead of the reads that want its answers: every kept answer it reads is worked out at main's
+/// state as it is now (or found current there), rather than answered from an earlier state while the next is worked
+/// out in the background, and marked so for [`AHEAD_FRESH`]. What it works out is kept under the same keys as when
+/// the reader asks: its reads must be made as the reader, through the request's own code.
+pub async fn ahead<F: Future>(fut: F) -> F::Output {
+    AHEAD.scope((), fut).await
+}
+
+/// Whether this task works answers out ahead ([`ahead`]).
+fn is_ahead() -> bool {
+    AHEAD.try_with(|_| ()).is_ok()
+}
+
+/// `job`, under [`ahead`] when `ahead`: work spawned from an ahead read reads its own kept answers ahead too.
+async fn ahead_if<F: Future>(ahead: bool, job: F) -> F::Output {
+    match ahead {
+        true => AHEAD.scope((), job).await,
+        false => job.await,
+    }
+}
 
 /// How old a kept answer over a window that ends now ([`At::windowed`]) may be and still be answered as it is at the
 /// same state: past it, it is answered while the next is worked out in the background, up to its kind's [`STALE`].
@@ -328,6 +366,9 @@ struct Entry<T> {
     generation: u64,
     answer: Arc<T>,
     refreshing: bool,
+    /// When a loop last worked it out ahead or found it current ([`ahead`]): within [`AHEAD_FRESH`] of it, a read
+    /// answered it while main moved on leaves its next to the loop.
+    renewed: Option<Instant>,
 }
 
 /// How many times this server changed each scope's reviewed memory: an answer worked out before the last is not
@@ -424,6 +465,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
     {
         let key = format!("{ns}\n{reader}");
         let generation = generation(ns);
+        let ahead = is_ahead();
         // Why the answer is worked out on this read, when it is: a step of the read ([`crate::phases`]).
         let why = {
             let mut kept = self.entries.lock().unwrap();
@@ -435,7 +477,11 @@ impl<T: Send + Sync + 'static> Kept<T> {
                 Some(e) => {
                     let age = e.made.elapsed();
                     if e.at.current(&at, age) {
-                        crate::metrics::KEPT_ANSWERS_SERVED.inc();
+                        // A loop's look is no read served.
+                        match ahead {
+                            true => e.renewed = Some(Instant::now()),
+                            false => crate::metrics::KEPT_ANSWERS_SERVED.inc(),
+                        }
                         return Ok(e.answer.clone());
                     }
                     let lost = match e.at == at {
@@ -445,41 +491,55 @@ impl<T: Send + Sync + 'static> Kept<T> {
                     };
                     match lost {
                         Some(why) => why,
+                        None if ahead => "kept answer worked out again ahead",
                         None if !self.any_age && age >= self.stale => {
                             "kept answer not served: too old"
                         }
                         None => {
                             // Not this state's answer as it is now: shown while the next is worked out, never shared.
                             not_sharable();
-                            if !e.refreshing {
+                            // Worked out ahead lately: the loop works the next out before it is too old.
+                            let renewed = e.renewed.is_some_and(|t| t.elapsed() < AHEAD_FRESH);
+                            if !e.refreshing && !renewed {
                                 e.refreshing = true;
                                 let (job, ns) = (past_endings(work()), ns.to_string());
                                 let queued = Instant::now();
                                 // Behind the reads people wait on, [`REFRESHES_AT_ONCE`] at a time.
-                                tokio::spawn(crate::loads::later(async move {
-                                    let _turn = REFRESH_TURNS.acquire().await;
-                                    // Worked out meanwhile (by a read that couldn't be answered the older one): not
-                                    // again.
-                                    if let Some(e) = self.entries.lock().unwrap().get_mut(&key)
-                                        && (e.made > queued || e.at == at)
-                                    {
-                                        e.refreshing = false;
-                                        return;
-                                    }
-                                    match timed_work(&ns, "refresh", job).await {
-                                        Ok(answer) => {
-                                            self.keep(&ns, key, at, generation, Arc::new(answer))
+                                tokio::spawn(crate::loads::later(crate::loads::by(
+                                    "kept_refresh",
+                                    async move {
+                                        let _turn = REFRESH_TURNS.acquire().await;
+                                        crate::priority::pause_for_reads().await;
+                                        // Worked out meanwhile (by a read that couldn't be answered the older one): not
+                                        // again.
+                                        if let Some(e) = self.entries.lock().unwrap().get_mut(&key)
+                                            && (e.made > queued || e.at == at)
+                                        {
+                                            e.refreshing = false;
+                                            return;
                                         }
-                                        Err(err) => {
-                                            eprintln!("kept answer in {ns} not refreshed: {err:#}");
-                                            if let Some(e) =
-                                                self.entries.lock().unwrap().get_mut(&key)
-                                            {
-                                                e.refreshing = false;
+                                        match timed_work(&ns, "refresh", job).await {
+                                            Ok(answer) => self.keep(
+                                                &ns,
+                                                key,
+                                                at,
+                                                generation,
+                                                Arc::new(answer),
+                                                false,
+                                            ),
+                                            Err(err) => {
+                                                eprintln!(
+                                                    "kept answer in {ns} not refreshed: {err:#}"
+                                                );
+                                                if let Some(e) =
+                                                    self.entries.lock().unwrap().get_mut(&key)
+                                                {
+                                                    e.refreshing = false;
+                                                }
                                             }
                                         }
-                                    }
-                                }));
+                                    },
+                                )));
                             }
                             crate::metrics::KEPT_ANSWERS_SERVED.inc();
                             return Ok(e.answer.clone());
@@ -489,11 +549,14 @@ impl<T: Send + Sync + 'static> Kept<T> {
             }
         };
         crate::phases::mark(why);
-        self.worked_out(ns, key, at, generation, lag, work).await
+        self.worked_out(ns, key, at, generation, lag && !ahead, ahead, work)
+            .await
     }
 
     /// The answer for `key` at `at` under `generation`, from the work already under way for it (at `at`, or with `lag`
-    /// at a state it may be answered at), else from `work`, started now and kept once done.
+    /// at a state it may be answered at), else from `work`, started now and kept once done (marked worked out ahead
+    /// with `ahead`, [`ahead`]).
+    #[allow(clippy::too_many_arguments)]
     async fn worked_out<F, Fut>(
         &'static self,
         ns: &str,
@@ -501,6 +564,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
         at: At,
         generation: u64,
         lag: bool,
+        ahead: bool,
         work: F,
     ) -> Result<Arc<T>>
     where
@@ -530,11 +594,19 @@ impl<T: Send + Sync + 'static> Kept<T> {
                             done: rx.clone(),
                         },
                     );
-                    let (job, ns) = (past_endings(work()), ns.to_string());
+                    let (job, ns) = (ahead_if(ahead, past_endings(work())), ns.to_string());
+                    let why = if ahead { "ahead" } else { "read" };
                     tokio::spawn(async move {
-                        let got = timed_work(&ns, "read", job).await.map(Arc::new);
+                        let got = timed_work(&ns, why, job).await.map(Arc::new);
                         if let Ok(answer) = &got {
-                            self.keep(&ns, key.clone(), at.clone(), generation, answer.clone());
+                            self.keep(
+                                &ns,
+                                key.clone(),
+                                at.clone(),
+                                generation,
+                                answer.clone(),
+                                ahead,
+                            );
                         }
                         let mut running = self.running.lock().unwrap();
                         if running
@@ -599,6 +671,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
             at,
             generation,
             Arc::new(answer),
+            false,
         );
     }
 
@@ -618,12 +691,14 @@ impl<T: Send + Sync + 'static> Kept<T> {
     {
         let key = format!("{ns}\n{reader}");
         let generation = generation(ns);
-        self.worked_out(ns, key, at, generation, false, work).await
+        self.worked_out(ns, key, at, generation, false, false, work)
+            .await
     }
 
-    /// Keeps `answer`, worked out at `at` under `generation`: unless the scope changed here since (the answer may
-    /// not hold the change), or lost something since `at` was marked (it would never be answered again).
-    fn keep(&self, ns: &str, key: String, at: At, generation: u64, answer: Arc<T>) {
+    /// Keeps `answer`, worked out at `at` under `generation` (`ahead`: by a loop ahead of the reads, [`ahead`]): unless
+    /// the scope changed here since (the answer may not hold the change), or lost something since `at` was marked (it
+    /// would never be answered again).
+    fn keep(&self, ns: &str, key: String, at: At, generation: u64, answer: Arc<T>, ahead: bool) {
         if self::generation(ns) != generation
             || crate::losses(ns) != at.mark.losses
             || !(self.keepable)(&answer)
@@ -653,6 +728,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                 generation,
                 answer,
                 refreshing: false,
+                renewed: ahead.then(Instant::now),
             },
         );
     }
