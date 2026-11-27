@@ -310,15 +310,6 @@ pub(crate) fn without_ids(text: &str) -> String {
     out
 }
 
-/// Item text `text` carrying id `id` on its first line, in place of any id it had.
-pub(crate) fn with_id(text: &str, id: &str) -> String {
-    let t = without_ids(text);
-    match t.split_once('\n') {
-        Some((first, rest)) => format!("{first} {ID_OPEN}{id}{ID_CLOSE}\n{rest}"),
-        None => format!("{t} {ID_OPEN}{id}{ID_CLOSE}"),
-    }
-}
-
 /// A new id for an item of note `key` whose text is `text` (its id, case and spacing aside): a hash of both, so the
 /// same lesson written again in the same note gets the id it had. `salt` tells apart two items of the same text.
 pub(crate) fn mint_id(key: &str, text: &str, salt: usize) -> String {
@@ -355,22 +346,35 @@ pub(crate) fn escape_comment(s: &str) -> String {
 /// written by [`crate::advice::gated`] (`<!--i: {...}-->`) and the final stored form
 /// (`<!--i:HEXID {...}-->`). Returns `None` when no JSON metadata is present.
 pub(crate) fn extract_basis_meta(text: &str) -> Option<BasisMeta> {
-    let first = text.lines().next()?;
-    let (_, after) = first.rsplit_once(ID_OPEN)?;
-    let content = after.split_once(ID_CLOSE)?.0;
-    // Find the JSON object inside the comment (after the optional hex id).
-    let json_start = content.find('{')?;
-    // Anything before `{` must be empty or a hex id; guard against accidental matches.
-    let before = content[..json_start].trim();
-    if !before.is_empty() && !before.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return None;
+    // Any comment of the item's, not only its first line's: the placeholder lands after an item's last line. The
+    // last one wins: a placeholder written now follows a stored comment the item kept.
+    let mut found = None;
+    let mut rest = text;
+    while let Some(i) = rest.find(ID_OPEN) {
+        let after = &rest[i + ID_OPEN.len()..];
+        let Some((content, next)) = after.split_once(ID_CLOSE) else {
+            break;
+        };
+        rest = next;
+        // The JSON object inside the comment (after the optional hex id).
+        let Some(json_start) = content.find('{') else {
+            continue;
+        };
+        // Anything before `{` must be empty or a hex id; guard against accidental matches.
+        let before = content[..json_start].trim();
+        if !before.is_empty() && !before.chars().all(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&content[json_start..]) else {
+            continue;
+        };
+        found = Some(BasisMeta {
+            basis: v["b"].as_str().unwrap_or("observed").to_string(),
+            because: v["c"].as_str().unwrap_or("").to_string(),
+            runs: v["r"].as_str().unwrap_or("").to_string(),
+        });
     }
-    let v: serde_json::Value = serde_json::from_str(&content[json_start..]).ok()?;
-    Some(BasisMeta {
-        basis: v["b"].as_str().unwrap_or("observed").to_string(),
-        because: v["c"].as_str().unwrap_or("").to_string(),
-        runs: v["r"].as_str().unwrap_or("").to_string(),
-    })
+    found
 }
 
 /// `text` with a permanent id and basis metadata on its first line, replacing any existing id or
@@ -707,8 +711,11 @@ pub fn apply(note: &Note, edits: &[Edit]) -> (Note, Edits) {
                         done.skipped += 1;
                     } else {
                         // A modified item is the same lesson, refined: it keeps its id.
+                        // It keeps the cause it was written with too: the editor gives none.
                         slot.1.text = match item_id(&slot.1.text) {
-                            Some(id) => with_id(text, id),
+                            Some(id) => {
+                                with_meta_id(text, id, extract_basis_meta(&slot.1.text).as_ref())
+                            }
                             None => text.clone(),
                         };
                         done.modified += 1;
