@@ -221,9 +221,15 @@ async fn proposals_at(store: &Store, scope: &Scope) -> Result<crate::kept_answer
 
 /// Each reader's count of the proposals waiting for review (Studio's Home), kept by the same memory state as their
 /// list ([`proposals_at`]): counting reads the governance tables and every waiting proposal's evidence (235-270 ms
-/// on staging), on every Home. A count not made yet (a branch's state still to build: null) is not kept.
+/// on staging, 1.5 s while a visit's other reads run), on every Home. A count not made yet (a branch's state still
+/// to build: null) is not kept. A page's number: answered however old while memory lost nothing since (a proposal's
+/// own branch moving is a loss here: its heads are pinned), the next counted in the background
+/// ([`crate::kept_answers::Kept::however_old`]), as Home's other parts are, so a visit long after the last isn't
+/// kept waiting on it.
 static WAITING: std::sync::LazyLock<crate::kept_answers::Kept<Option<crate::governance::Waiting>>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new_if(500, Option::is_some));
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::new_if(500, Option::is_some).however_old()
+    });
 
 /// How many proposals wait for `reader`'s review in `scope`, and how many on them ([`Store::proposals_waiting`]),
 /// kept as their list is.
