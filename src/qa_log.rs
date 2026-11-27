@@ -975,16 +975,24 @@ pub const JUDGE: &str = "advice:judge";
 /// the log (activity, advice usage, lessons, list_advice, Home's counts), so they are worked out again on their next
 /// read ([`crate::kept_answers::changed`]) rather than answered while the next is worked out:
 /// - every row ending a session as one that doesn't count ([`crate::sessions::discarded`]: discarded, or empty as an
-///   admin's clear ends it), whoever writes it: the session leaves the activity, the day's count and advice;
-/// - every row one person writes for another's entry (an admin naming their tasks or marking them automated, a
-///   reviewer's grade replacing a reward, an admin's or operator's import of runs), but
+///   admin's clear ends it) once anything shows of it (a task, an outcome, a transcript): the session leaves the
+///   activity, the day's count and advice, and what was asked in it is never read after its end;
+/// - every row one person writes for another's entry (an admin's clear ending their empty sessions, an admin naming
+///   their tasks or marking them automated, a reviewer's grade replacing a reward, an admin's or operator's import of
+///   runs), but
 /// - not the judge's judgement of a run nobody rewarded ([`judged`]): it is written only while the run's row has no
 ///   reward, rating or judgement, and keeps all of that row, so it only adds.
 ///
 /// A row its own asker writes otherwise (an ask, a step, an end that counts, a rating, a reward, a name) only adds
-/// to what the pages show, or replaces what the asker said with what they say now.
+/// to what the pages show, or replaces what the asker said with what they say now. So does their own end that
+/// doesn't count of a session that shows nothing ([`shows_nothing`]: a harness's hook opened it and closed it before
+/// anything was asked): it takes away only a number, of a session nobody asked anything in. Such ends come every few
+/// minutes from every harness with hooks, and each dropped every kept answer of the scope (Home's parts, the review
+/// lists, the Studio pages), so a visit after one waited on all of them. The kept answers that read the log now see
+/// it grow, as for any row, and are answered while the next is worked out ([`crate::kept_answers::Kept::get`]),
+/// never past a loss.
 pub fn narrows(l: &Logged, actor: &str) -> bool {
-    if crate::sessions::discarded(l) {
+    if crate::sessions::discarded(l) && !(l.asker == actor && shows_nothing(l)) {
         return true;
     }
     let judgement = actor == JUDGE
@@ -993,6 +1001,11 @@ pub fn narrows(l: &Logged, actor: &str) -> bool {
             .as_deref()
             .is_some_and(|r| r.starts_with(JUDGED));
     l.asker != actor && !judgement
+}
+
+/// Whether session row `l` shows nothing anyone asked or kept: no task, no outcome, no transcript or other episode.
+pub fn shows_nothing(l: &Logged) -> bool {
+    l.question.trim().is_empty() && l.answer.is_none() && l.episodes.is_empty()
 }
 
 /// What a judgement of a run says (`crate::advice_loop`): its reward, none when the judge couldn't tell, and
@@ -1807,7 +1820,15 @@ impl StoreQaLog for Store {
         // Rows that may take something away from what the activity, advice and lessons pages showed ([`narrows`]):
         // what was kept of those pages is worked out again on their next read here.
         if rows.iter().any(|l| narrows(l, actor)) {
-            crate::kept_answers::changed(&ns);
+            // What took something away, as a kind of row: never whose.
+            let why = match rows
+                .iter()
+                .any(|l| narrows(l, actor) && crate::sessions::discarded(l))
+            {
+                true => "a session ended that doesn't count, with something shown of it",
+                false => "log rows written for another's entry",
+            };
+            crate::kept_answers::changed(&ns, why);
         }
         self.append_ledger(
             &id,

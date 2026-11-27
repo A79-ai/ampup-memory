@@ -149,7 +149,11 @@ pub(super) async fn handle(
         "entity_owners" | "list_proposals" | "entity_graph" | "get_proposal" | "list_conflicts"
     ) {
         // And on the next read of the review lists, for whoever changed it first of all.
-        crate::kept_answers::changed(&scope.namespace());
+        // Named by its op, one of those matched above (never who made it, nor what it named).
+        crate::kept_answers::changed(
+            &scope.namespace(),
+            &format!("governance op {}", field("op")),
+        );
     }
     Ok(json!({"org": org, "scope": scope.to_string(), "result": result}))
 }

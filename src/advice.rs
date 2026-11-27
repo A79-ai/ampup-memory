@@ -1896,7 +1896,7 @@ pub async fn hold(
     }
     write_admin_map(store, scope, &mut map, "advice:hold", vec![]).await?;
     // What the advice page kept shows each note held or ratified as it was: worked out again on its next read here.
-    crate::kept_answers::changed(&scope.namespace());
+    crate::kept_answers::changed(&scope.namespace(), "team notes held or released");
     Ok(map.held)
 }
 
@@ -1924,7 +1924,7 @@ pub async fn ratify(
     }
     write_admin_map(store, scope, &mut map, "advice:ratify", vec![]).await?;
     // What the advice page kept shows each note held or ratified as it was: worked out again on its next read here.
-    crate::kept_answers::changed(&scope.namespace());
+    crate::kept_answers::changed(&scope.namespace(), "team notes ratified or withdrawn");
     Ok(map.ratified.into_keys().collect())
 }
 
@@ -4986,7 +4986,7 @@ pub async fn write_admin(
     if !dry_run {
         write_admin_map(store, scope, &mut map, "advice:admin", docs).await?;
         // What the advice page kept shows each note as it was: worked out again on its next read here.
-        crate::kept_answers::changed(&scope.namespace());
+        crate::kept_answers::changed(&scope.namespace(), "a team note written by an admin");
     }
     Ok(AdminWrote {
         key: k,

@@ -10056,7 +10056,7 @@ async fn skill_review_op(
                     .await
                     .map_err(refused)?;
                 // The Skills lists (kept answers) show the pull request at once.
-                crate::kept_answers::changed(&scope.namespace());
+                crate::kept_answers::changed(&scope.namespace(), "a skill's pull request reported");
                 Ok(json!({ "pr": pr }))
             }
             _ => Err(ToolError(format!(
@@ -10133,7 +10133,7 @@ async fn skill_review_op(
             let mut p = rs::review(store, scope, who, &cx, &s, &all, learns).await?;
             // The scope's kept answers (its Skills lists among them) are worked out again on their next read, so
             // the proposal shows there at once.
-            crate::kept_answers::changed(&scope.namespace());
+            crate::kept_answers::changed(&scope.namespace(), "a skill's revision proposed");
             // What it rests on is the engine's to check, as `get` serves it.
             p.as_object_mut().map(|o| o.remove("rests_on"));
             Ok(json!({"proposal": p}))
@@ -10145,7 +10145,7 @@ async fn skill_review_op(
             let s = one().await?;
             let p = rs::approve(store, scope, who, &s).await.map_err(refused)?;
             // The Skills lists (kept answers) show it approved at once.
-            crate::kept_answers::changed(&scope.namespace());
+            crate::kept_answers::changed(&scope.namespace(), "a skill's pull request approved");
             Ok(json!({"proposal": p}))
         }
         op => Err(bad(&format!(
