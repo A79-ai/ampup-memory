@@ -30,10 +30,13 @@
 //!   is (their sessions, their own advice, what they own, their standing) stays one reader's.
 //! - A change this server makes to what these read (a conflict resolved, a proposal decided, a dream decision
 //!   undone or applied, an owner set) drops the scope's answers ([`changed`]): its maker's next read is worked out
-//!   on it. Another server's change reaches this one's readers as any write does, within [`STALE`].
+//!   on it. Another server's change reaches this one's readers as any write does: within [`STALE`], or on the
+//!   read after the next for an answer kept however old ([`Kept::however_old`]).
 //! - An answer over a window that ends now (the last 30 days, [`At::windowed`]) is answered as it is for
 //!   [`WINDOW_FRESH`] at the same state; past it, it is answered while the next is worked out in the background, as
 //!   when main moved on: its window never ends more than its kind's [`STALE`] (or [`SUMMARY_STALE`]) before now.
+//! - The answers worked out again in the background while an older one is answered take turns across the server,
+//!   a few at a time behind the reads people wait on ([`REFRESHES_AT_ONCE`]).
 //! - An answer is worked out once at a time: a read that finds the reader's being worked out waits for it rather
 //!   than working it out again, if it is at the same state, or (a read that may lag) at one an answer kept from
 //!   would be served at, as above. The work runs on its own, so a request that
@@ -79,6 +82,15 @@ async fn timed_work<T>(ns: &str, why: &str, job: impl Future<Output = Result<T>>
     }
     got
 }
+
+/// How many kept answers are worked out again in the background at once across the server, while an older one is
+/// answered ([`Kept::get`]): a visit a while after the last finds every answer its pages read behind main, and
+/// their refreshes, all started at once, held the workers that visit's own reads were waiting for (six at once, 1-6 s
+/// each, on staging). Each waits its turn; the reads asked meanwhile are answered the older answer, as before.
+const REFRESHES_AT_ONCE: usize = 2;
+
+/// The turns of [`REFRESHES_AT_ONCE`].
+static REFRESH_TURNS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(REFRESHES_AT_ONCE);
 
 /// How old a kept answer may be and still be answered while the memory moved on, its next worked out in the
 /// background meanwhile (it never is past a loss): a review list's or a listing's ([`Kept::new`]).
@@ -442,7 +454,18 @@ impl<T: Send + Sync + 'static> Kept<T> {
                             if !e.refreshing {
                                 e.refreshing = true;
                                 let (job, ns) = (past_endings(work()), ns.to_string());
-                                tokio::spawn(async move {
+                                let queued = Instant::now();
+                                // Behind the reads people wait on, [`REFRESHES_AT_ONCE`] at a time.
+                                tokio::spawn(crate::loads::later(async move {
+                                    let _turn = REFRESH_TURNS.acquire().await;
+                                    // Worked out meanwhile (by a read that couldn't be answered the older one): not
+                                    // again.
+                                    if let Some(e) = self.entries.lock().unwrap().get_mut(&key)
+                                        && (e.made > queued || e.at == at)
+                                    {
+                                        e.refreshing = false;
+                                        return;
+                                    }
                                     match timed_work(&ns, "refresh", job).await {
                                         Ok(answer) => {
                                             self.keep(&ns, key, at, generation, Arc::new(answer))
@@ -456,7 +479,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
                                             }
                                         }
                                     }
-                                });
+                                }));
                             }
                             crate::metrics::KEPT_ANSWERS_SERVED.inc();
                             return Ok(e.answer.clone());
