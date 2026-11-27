@@ -1869,7 +1869,12 @@ pub async fn serve_with(
             );
             let lst = state.clone();
             lst.background("skill_review", async move {
-                let mut walk = ScopeWalk::default();
+                // What makes a skill due comes with time (sessions end, votes are given), not only with a scope's
+                // writes: a scope is gone over until it has stood a day (each 10 minutes while nothing is due), and
+                // one whose review failed (the model's API down) is gone over again the next round.
+                let mut walk = ScopeWalk::waiting(Duration::from_secs(26 * 3600))
+                    .every(Duration::from_secs(600))
+                    .rechecked(Duration::from_secs(3600));
                 loop {
                     tokio::time::sleep(every).await;
                     if !st.writer.holds() {
@@ -8386,8 +8391,14 @@ async fn handle(
             None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
         });
     }
-    // `/search`, `/query`, `/episode` and `/browse` all read: an ingest key gets none of them.
-    if !via.may_read() {
+    // `/search`, `/query`, `/episode` and `/browse` all read: an ingest key gets none of them. The one exception is
+    // the org's connector's own work on `/skills/review` (the revisions it opens pull requests for, and what came of
+    // them), which that route checks is the org's own ingest key's.
+    let connector_op = skill_review_route
+        && serde_json::from_slice::<Value>(&body)
+            .ok()
+            .is_some_and(|v| matches!(v["op"].as_str(), Some("connector_list" | "pr")));
+    if !via.may_read() && !connector_op {
         let who = who.as_ref().map_or("-", |w| w.user());
         eprintln!("refused {path} for {who}: an ingest key (app {app})");
         let mine = member_org(&state, None, &via, None).await;
@@ -9242,7 +9253,19 @@ async fn handle(
             let q = json!({"op": "skills_list", "origin": args["origin"], "proposed": args["proposed"]});
             home_readers::read(&state, &scope, &who, &via, superuser, &q, None);
         }
-        let done = skill_review_op(&store, &session, &scope, &who, &args, may_review, learns).await;
+        // The org's connector (its own ingest key, the org's and no team's): it opens the pull requests, so it lists
+        // what is to be opened and says what came of each; it reads nothing else here.
+        let connector = via.key.as_ref().is_some_and(|k| {
+            k.role == crate::people::directory::KeyRole::Ingest
+                && k.team.is_none()
+                && scope.org_name() == Some(k.org.as_str())
+        });
+        let caller = SkillCaller {
+            may_review,
+            learns,
+            connector,
+        };
+        let done = skill_review_op(&store, &session, &scope, &who, &args, caller).await;
         return Ok(match done {
             Ok(v) => {
                 crate::usage::METER.op(crate::usage::Op::Read, who.user());
@@ -9980,16 +10003,66 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
 /// `/skills/review`: the skills (a connected repository's and the compiled ones) with how the sessions that used them
 /// went (`list`), one with its newest proposal (`get`), and a review that proposes its next revision (`review`, an
 /// admin's).
+/// What a `/skills/review` caller may do there.
+#[derive(Clone, Copy)]
+struct SkillCaller {
+    /// Ask for a review, and approve one for a pull request: the memory's admins.
+    may_review: bool,
+    /// Reviews read what happened in sessions: where the scope learns advice from them.
+    learns: bool,
+    /// The org's own ingest key: its connector, which lists what to open pull requests for and says what came of
+    /// them.
+    connector: bool,
+}
+
 async fn skill_review_op(
     store: &Store,
     session: &Session,
     scope: &Scope,
     who: &Principal,
     args: &Value,
-    may_review: bool,
-    learns: bool,
+    caller: SkillCaller,
 ) -> Result<Value> {
     use crate::skill_review as rs;
+    let SkillCaller {
+        may_review,
+        learns,
+        connector,
+    } = caller;
+    let refused = |e: anyhow::Error| -> anyhow::Error {
+        match e.downcast_ref::<rs::Refused>() {
+            Some(r) => ToolError(r.0.clone()).into(),
+            None => e,
+        }
+    };
+    let op = args["op"].as_str().unwrap_or("list");
+    // The connector's ops, and only the connector's: what it lists is the engine's to read, not a reader's.
+    if connector || matches!(op, "connector_list" | "pr") {
+        if !connector {
+            return Err(
+                ToolError(format!("{op} is the org's connector's (its ingest key)")).into(),
+            );
+        }
+        return match op {
+            "connector_list" => Ok(json!({"proposals": rs::for_connector(store, scope).await?})),
+            "pr" => {
+                let key = args["skill"].as_str().unwrap_or_default();
+                let Some(skill) = rs::by_key(store, scope, key).await.map_err(refused)? else {
+                    return Err(ToolError(format!("no repository skill {key:?}")).into());
+                };
+                let pr = rs::pr_reported(store, scope, &skill, &args["pr"])
+                    .await
+                    .map_err(refused)?;
+                // The Skills lists (kept answers) show the pull request at once.
+                crate::kept_answers::changed(&scope.namespace());
+                Ok(json!({ "pr": pr }))
+            }
+            _ => Err(ToolError(format!(
+                "the connector's ops are connector_list and pr, not {op:?}"
+            ))
+            .into()),
+        };
+    }
     let bad = |m: &str| -> anyhow::Error { ToolError(m.to_string()).into() };
     let one = || async {
         let wanted = args["skill"].as_str().unwrap_or_default().trim();
@@ -10023,7 +10096,7 @@ async fn skill_review_op(
         }
         anyhow::Ok(all)
     };
-    match args["op"].as_str().unwrap_or("list") {
+    match op {
         "list" => {
             let origin = match args["origin"].as_str() {
                 Some("repo") => Some(rs::Origin::Repo),
@@ -10063,7 +10136,19 @@ async fn skill_review_op(
             p.as_object_mut().map(|o| o.remove("rests_on"));
             Ok(json!({"proposal": p}))
         }
-        op => Err(bad(&format!("op is list, get or review, not {op:?}"))),
+        "approve" => {
+            if !may_review {
+                return Err(bad("a pull request is approved by the memory's admins"));
+            }
+            let s = one().await?;
+            let p = rs::approve(store, scope, who, &s).await.map_err(refused)?;
+            // The Skills lists (kept answers) show it approved at once.
+            crate::kept_answers::changed(&scope.namespace());
+            Ok(json!({"proposal": p}))
+        }
+        op => Err(bad(&format!(
+            "op is list, get, review or approve, not {op:?}"
+        ))),
     }
 }
 

@@ -113,7 +113,10 @@ have one). A file removed from the repository stays in memory.
 `serve` also reviews by itself, every `AMPUP_MEMORY_SKILL_REVIEW_SECS` (default an hour), in every org that doesn't
 set `skill_review` false: a repository's skill or a compiled one, once it has new evidence since its last review
 (five sessions that used it, one that failed, a new vote against it, or the skill changed), at most once a day a skill
-and three a scope a round.
+and three a scope a round. A repository skill's revision can become a pull request where a connector opens them (the hosted console's
+GitHub connector): an admin approves it (`/skills/review {op: approve}`), and the org's own ingest key lists what to
+open (`connector_list`) and says what came of each (`pr`: open, merged, or closed with the reviewers' reason, which
+the next review is told so it doesn't propose the same again).
 
 `ampup-memory sources add slack CHANNEL [--since DATE] [--dir DIR]` reads a Slack channel (its name without `#`, or
 its id) the same way, with a bot token from a Slack app you make in your own workspace, `SLACK_BOT_TOKEN` in the
