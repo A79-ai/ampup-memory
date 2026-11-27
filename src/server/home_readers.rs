@@ -276,7 +276,8 @@ fn typed_in(q: &Value, schema: Option<&crate::query::schema::Schema>) -> bool {
 /// by source, `sources`), sessions, sources, notes or skills (`ls`, with its `limit`), one type's entities with their
 /// facts (`facts`; the type a word, made again only when the scope's schema defines it, [`typed_in`]), the advice list
 /// by its space (the rest only filters what is kept), the advice page over some days, the lessons (their space, days,
-/// page, trail entries and how they are shown), what the sources taught (`top`), the Skills list (its origin, whether only those
+/// page, trail entries and how they are shown), what the sources taught (`top`, and `prefixes` only when each is a
+/// connector's kind alone, [`connector_kind`]), the Skills list (its origin, whether only those
 /// proposed), and the org's activity as Traces and Not answered list it (`light`, its window, page size and whether
 /// only what wasn't answered: never one person's, one entry, a team's or a later page). Anything else isn't recorded.
 fn replayable(req: &Value) -> Option<Value> {
@@ -339,7 +340,19 @@ fn replayable(req: &Value) -> Option<Value> {
             ) && words("space", &spaces)
                 && words("show", &["", "team", "mine"])
         }
-        "sources" => only(&["top"], &[]),
+        // The console's Sources page asks what each kind of connector taught (`hubspot:`, `granola:`): a prefix that is
+        // a connector's kind alone, a word and a colon, names nothing in memory. One that names more (a repo, a
+        // channel) isn't recorded.
+        "sources" => {
+            only(&["top"], &["prefixes"])
+                && o.get("prefixes").is_none_or(|p| {
+                    p.is_null()
+                        || p.as_array().is_some_and(|a| {
+                            a.len() <= MAX_KIND_PREFIXES
+                                && a.iter().all(|k| k.as_str().is_some_and(connector_kind))
+                        })
+                })
+        }
         "skills_list" => only(&["proposed"], &["origin"]) && words("origin", &["repo", "compiled"]),
         // The org is the scope it is recorded under, never kept in the read.
         "activity" => {
@@ -360,6 +373,19 @@ fn replayable(req: &Value) -> Option<Value> {
         _ => false,
     };
     ok.then(|| req.clone())
+}
+
+/// At most this many connector kinds in a recorded `sources` read ([`replayable`]).
+const MAX_KIND_PREFIXES: usize = 20;
+
+/// A source prefix that is a connector's kind alone (`hubspot:`, `dynamicsCRM:`): a short word and a colon, nothing
+/// after it.
+fn connector_kind(p: &str) -> bool {
+    p.strip_suffix(':').is_some_and(|w| {
+        (1..=32).contains(&w.len())
+            && w.starts_with(|c: char| c.is_ascii_alphabetic())
+            && w.chars().all(|c| c.is_ascii_alphanumeric())
+    })
 }
 
 /// Takes out of `scope`'s file those who no longer read it as written ([`store_readers`], with the directory read now:
@@ -893,16 +919,26 @@ pub(super) async fn prime_readers(
     let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let settled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let reads_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dreams_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = {
-        let (done, settled, reads_done) = (done.clone(), settled.clone(), reads_done.clone());
+        let (done, settled, reads_done, dreams_done) = (
+            done.clone(),
+            settled.clone(),
+            reads_done.clone(),
+            dreams_done.clone(),
+        );
         let (state, scope) = (state.clone(), scope.clone());
         async move {
             use futures::StreamExt;
             futures::stream::iter(readers)
                 .for_each_concurrent(at_once, |(who, via, reads)| {
                     let (state, scope) = (state.clone(), scope.clone());
-                    let (done, settled, reads_done) =
-                        (done.clone(), settled.clone(), reads_done.clone());
+                    let (done, settled, reads_done, dreams_done) = (
+                        done.clone(),
+                        settled.clone(),
+                        reads_done.clone(),
+                        dreams_done.clone(),
+                    );
                     async move {
                         let store = state.store.read().unwrap().clone();
                         // No one written down reads as a superuser.
@@ -922,6 +958,12 @@ pub(super) async fn prime_readers(
                                     as_member(&signed_in_as(&state, who.user(), &via), org);
                                 governance::waiting_kept(&store, &scope, &member).await?;
                                 governance::proposals_kept(&store, &scope, &member).await?;
+                                // An admin's list of the dream's decisions (Review's), as `/admin` lists it for
+                                // them: Home's dream part may have come from another server's shared answer.
+                                let admin = signed_in_as(&state, who.user(), &via);
+                                if dream_review::prime(&store, &scope, &admin, &via, org).await? {
+                                    dreams_done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
                             }
                             // Their other Studio reads, as they asked them, on main as a request reads it.
                             if !reads.is_empty() {
@@ -971,7 +1013,12 @@ pub(super) async fn prime_readers(
     // Those past the budget say when they are done too, so the log shows whether they were primed at all.
     if !in_time {
         let scope = scope.clone();
-        let (done, settled, reads_done) = (done.clone(), settled.clone(), reads_done.clone());
+        let (done, settled, reads_done, dreams_done) = (
+            done.clone(),
+            settled.clone(),
+            reads_done.clone(),
+            dreams_done.clone(),
+        );
         let asked_ops = asked_ops.clone();
         tokio::spawn(async move {
             let _ = work.await;
@@ -979,18 +1026,20 @@ pub(super) async fn prime_readers(
                 a.load(std::sync::atomic::Ordering::Relaxed)
             };
             eprintln!(
-                "warm-up: primed the Home of {} of {still} recent readers of {scope} in the background ({} with every part, {} of their {asked} other Studio reads: {asked_ops}) in {} ms",
+                "warm-up: primed the Home of {} of {still} recent readers of {scope} in the background ({} with every part, {} admins' dream decisions, {} of their {asked} other Studio reads: {asked_ops}) in {} ms",
                 n(&done),
                 n(&settled),
+                n(&dreams_done),
                 n(&reads_done),
                 t.elapsed().as_millis(),
             );
         });
     }
     eprintln!(
-        "warm-up: primed the Home of {} of {still} recent readers of {scope} ({} with every part, {} of their {asked} other Studio reads ({asked_ops}), {gone} of {found} written down no longer read it so) in {} ms{}",
+        "warm-up: primed the Home of {} of {still} recent readers of {scope} ({} with every part, {} admins' dream decisions, {} of their {asked} other Studio reads ({asked_ops}), {gone} of {found} written down no longer read it so) in {} ms{}",
         n(&done),
         n(&settled),
+        n(&dreams_done),
         n(&reads_done),
         t.elapsed().as_millis(),
         match in_time {
