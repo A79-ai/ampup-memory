@@ -1541,7 +1541,43 @@ pub struct View {
     added: Arc<Added>,
 }
 
+/// A view as something worked out from it read it ([`View::id`]): its state, held without keeping it alive, and what
+/// was added since the state was built.
+#[derive(Clone)]
+pub struct ViewId(std::sync::Weak<Vis>, Arc<Added>);
+
+impl ViewId {
+    /// Whether `view` is the view this was taken from: the same state and the same additions read since. Never for a
+    /// state freed since (its memory may be another's now): this is only said of states still held.
+    pub fn is(&self, view: &View) -> bool {
+        self.same_state(view) && Arc::ptr_eq(&self.1, &view.added)
+    }
+
+    /// Whether `view` reads all this one did and perhaps more: the same state, with what was added since it was built
+    /// only grown (every commit and episode this one knew, `view` knows). A commit or episode this one let be read,
+    /// `view` does too; one it didn't may be read now. A removal is never this: it gives another state.
+    pub fn grown_into(&self, view: &View) -> bool {
+        self.same_state(view)
+            && (Arc::ptr_eq(&self.1, &view.added)
+                || (self.1.commits.is_subset(&view.added.commits)
+                    && self
+                        .1
+                        .episodes
+                        .keys()
+                        .all(|e| view.added.episodes.contains_key(e))))
+    }
+
+    fn same_state(&self, view: &View) -> bool {
+        self.0.upgrade().is_some_and(|v| Arc::ptr_eq(&v, &view.vis))
+    }
+}
+
 impl View {
+    /// This view's identity, for what is worked out from it alone and may be used again while it is the view read.
+    pub fn id(&self) -> ViewId {
+        ViewId(Arc::downgrade(&self.vis), self.added.clone())
+    }
+
     /// Whether `commit` is on main: in the state, or committed since.
     pub fn is_committed(&self, commit: &str) -> bool {
         self.vis.committed.contains(commit) || self.added.commits.contains(commit)
