@@ -105,9 +105,11 @@ const FACT_SAMPLE: usize = 200;
 /// Source folders named, the newest first.
 const SOURCES_SHOWN: usize = 8;
 
-/// The week's facts, the advice served and the sources, as one reader reads them at one memory state.
+/// The week's facts, the advice served and the sources, as one reader reads them at one memory state, counted from one
+/// hour ([`week_kept`]). Kept by the reader alone, not the hour: a new hour, as a newer state, is answered the last
+/// hour's while its own is worked out. However old, as the other parts' kept answers are: never past a loss.
 static WEEK: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).however_old());
 
 /// The parts of the answer, by name (`week` also answers `sources` and `advice`).
 const PARTS: [&str; 9] = [
@@ -603,49 +605,24 @@ async fn answer(
         }
     };
     let week = async {
-        let work = || {
-            let (store, session, who) = (store.clone(), session.clone(), who.clone());
-            let every_session = reader.every_session;
-            async move {
-                let reader = crate::browse::Reader {
-                    who: &who,
-                    every_session,
-                };
-                week(&store, &session, reader, since).await
-            }
-        };
-        // Kept only for main as it is now, and only when main's state is still the one the request pinned, read
-        // after the scope's loss count ([`crate::kept_answers::Mark`]).
-        let at = match session.on_main_now() {
-            true => async {
-                let mark = crate::kept_answers::Mark::read(store, session.scope()).await?;
-                let now = store
-                    .lagging_visibility(session.scope(), crate::MAIN)
-                    .await?;
-                anyhow::Ok(
-                    std::ptr::eq(session.vis(), &*now)
-                        .then(|| crate::kept_answers::At::of(mark, &now)),
-                )
-            }
-            .await
-            .unwrap_or_default(),
-            false => None,
-        };
-        crate::phases::mark("week pinned");
-        let got = match at {
-            Some(at) => {
-                let key = format!(
-                    "{}\n{}\n{since}",
-                    crate::kept_answers::reader_key(who),
-                    reader.every_session
-                );
-                WEEK.get(&session.scope().namespace(), &key, at, true, work)
-                    .await
-                    .map(|v| (*v).clone())
-            }
-            None => work().await,
-        };
+        let began = std::time::Instant::now();
+        let (got, kept) = week_kept(store, session, reader, since).await;
         crate::phases::mark("home week");
+        // An ask says how its week was answered (Home's slowest part to work out): one line a visit, never who.
+        if beside.is_some() && got.is_ok() {
+            match kept {
+                Some(age) => eprintln!(
+                    "home: the week of {} answered from a kept answer worked out {} s ago",
+                    session.scope(),
+                    age.as_secs()
+                ),
+                None => eprintln!(
+                    "home: the week of {} worked out for an ask in {} ms",
+                    session.scope(),
+                    began.elapsed().as_millis()
+                ),
+            }
+        }
         // A week with a read that failed is shown, never shared.
         if got.as_ref().is_ok_and(|v| v["partial"] == true) {
             crate::kept_answers::not_sharable();
@@ -821,6 +798,84 @@ async fn answer(
         shared.put_later(store, session, worked.into_inner().unwrap());
     }
     Ok(out)
+}
+
+/// The week's part for `reader` on `session`, counted from `since` (see [`week`]): kept by memory state for main as it
+/// is now ([`WEEK`]), and only when main's state is still the one `session` pinned, read after the scope's loss count
+/// ([`crate::kept_answers::Mark`]). Kept by the reader (who, every group they read as, and whether they read every
+/// session), never shared with another; the hour it counts from is part of its state, not its key
+/// ([`crate::kept_answers::At::counted_from`]), so the last hour's answer is answered while the next is worked out,
+/// never past a loss. With it, how old the kept answer it was answered from is, when it was (peeked at just before,
+/// [`crate::kept_answers::Kept::peek_within`]: for the log).
+async fn week_kept(
+    store: &Store,
+    session: &Session,
+    reader: crate::browse::Reader<'_>,
+    since: i64,
+) -> (Result<Value>, Option<Duration>) {
+    let who = reader.who;
+    let work = || {
+        let (store, session, who) = (store.clone(), session.clone(), who.clone());
+        let every_session = reader.every_session;
+        async move {
+            let reader = crate::browse::Reader {
+                who: &who,
+                every_session,
+            };
+            week(&store, &session, reader, since).await
+        }
+    };
+    let at = match session.on_main_now() {
+        true => async {
+            let mark = crate::kept_answers::Mark::read(store, session.scope()).await?;
+            let now = store
+                .lagging_visibility(session.scope(), crate::MAIN)
+                .await?;
+            anyhow::Ok(
+                std::ptr::eq(session.vis(), &*now)
+                    .then(|| crate::kept_answers::At::of(mark, &now).counted_from(since)),
+            )
+        }
+        .await
+        .unwrap_or_default(),
+        false => None,
+    };
+    crate::phases::mark("week pinned");
+    let Some(at) = at else {
+        return (work().await, None);
+    };
+    let ns = session.scope().namespace();
+    let key = format!(
+        "{}\n{}",
+        crate::kept_answers::reader_key(who),
+        reader.every_session
+    );
+    // What the read below answers at once, as [`crate::kept_answers::Kept::get`] would (a loop's look ahead aside).
+    let kept = WEEK
+        .peek_within(&ns, &key, &at, Duration::MAX)
+        .map(|(_, _, age)| age);
+    let got = WEEK.get(&ns, &key, at, true, work).await;
+    (got.map(|v| (*v).clone()), kept)
+}
+
+/// Makes `reader`'s week again on `scope`'s main as it is now ([`week_kept`], as their Home's ask reads it), for the
+/// loop that makes their other Studio reads again ahead ([`super::home_readers`]): under
+/// [`crate::kept_answers::ahead`], it is worked out at main's state as it is, and a visit within
+/// [`crate::kept_answers::AHEAD_FRESH`] is answered it without working its next out.
+pub(super) async fn week_ahead(
+    store: &Store,
+    scope: &Scope,
+    reader: crate::browse::Reader<'_>,
+) -> Result<()> {
+    // Pinned as an answer worked out ahead pins main ([`state_now`]), so its state is the one Home's ask finds.
+    // Boxed at once, as a kept answer's work is ([`crate::kept_answers::Kept::get`]): the week's read is large, and
+    // this runs inside the loop's own large futures; each wrapper around it would hold another copy on the stack.
+    let read = Box::pin(async {
+        let session = store.pin_lagging(scope, crate::MAIN).await?;
+        week_kept(store, &session, reader, week_since()).await.0
+    });
+    crate::lagging_past_endings(true, read).await?;
+    Ok(())
 }
 
 /// Part `name`'s answer: from the shared store, where `shared` says to look there and it is found; else worked out
