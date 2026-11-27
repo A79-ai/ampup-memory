@@ -22,7 +22,8 @@ export class ApiError extends Error {
  * in front of the server giving up on it (slow, or restarting), not from the server refusing: worth trying again.
  */
 export function failedWithout(status: number): string {
-  if (status === 504) return "The server took too long to answer (504). Nothing was lost: try again.";
+  if (status === 504)
+    return "The server took too long to answer (504). Nothing was lost: try again.";
   if (status === 502 || status === 503) {
     return `The server couldn't be reached just now (${status}). Try again in a moment.`;
   }
@@ -119,7 +120,15 @@ export interface Arm {
   name: string;
   tools: string[];
   /** A name memstore's `/agent/run` takes (its `MODELS`). */
-  model: "haiku" | "sonnet" | "opus" | "fable" | "gpt-sol" | "gpt-terra" | "deepseek" | "qwen";
+  model:
+    | "haiku"
+    | "sonnet"
+    | "opus"
+    | "fable"
+    | "gpt-sol"
+    | "gpt-terra"
+    | "deepseek"
+    | "qwen";
   maxToolCalls: number;
   /** One every memory has, not saved and not deletable. */
   builtin?: boolean;
@@ -129,7 +138,10 @@ export interface Arm {
 export interface ArmStore {
   list(sel: Selection): Promise<Arm[]>;
   /** Saves a new arm (no `id`) or changes one; answers it as saved. */
-  save(sel: Selection, arm: Omit<Arm, "id" | "builtin"> & { id?: string }): Promise<Arm>;
+  save(
+    sel: Selection,
+    arm: Omit<Arm, "id" | "builtin"> & { id?: string },
+  ): Promise<Arm>;
   remove(sel: Selection, id: string): Promise<void>;
 }
 
@@ -148,7 +160,12 @@ export interface AreaOwner {
 export interface AreaOwnerStore {
   list(org: string): Promise<AreaOwner[]>;
   /** Sets (or, with `owner` null, removes) an area's owner; answers every owner after. */
-  set(org: string, kind: AreaOwnerKind, area: string, owner: string | null): Promise<AreaOwner[]>;
+  set(
+    org: string,
+    kind: AreaOwnerKind,
+    area: string,
+    owner: string | null,
+  ): Promise<AreaOwner[]>;
 }
 
 /**
@@ -166,7 +183,11 @@ export interface KeptAnswers {
 
 export interface Transport {
   /** One call to the memory (see `Area`). Rejects with an `ApiError` on a refusal. */
-  call<T>(sel: Selection, area: Area, body?: Record<string, unknown>): Promise<T>;
+  call<T>(
+    sel: Selection,
+    area: Area,
+    body?: Record<string, unknown>,
+  ): Promise<T>;
   /** Where the slowest pages' last answers are kept between visits; without it, every open reads anew. */
   kept?: KeptAnswers;
   /** What it reaches; what it leaves out is hidden. */
@@ -182,6 +203,11 @@ export interface Transport {
    * empty state. Without one, the page says how a local server reads one (`sources add skills`).
    */
   connectRepos?(sel: Selection): string | undefined;
+  /**
+   * The mark Skills shows beside a skill the memory compiled (the host's brand, a console's own). Without one, the
+   * Studio's mark.
+   */
+  compiledMark?(): React.ReactNode;
   /** An error as the pages say it. A host may act on one first (sign in again on a 401). */
   errorText?(e: unknown): string;
 }
@@ -191,7 +217,9 @@ let current: Transport | null = null;
 /** The transport the pages call through; `MemoryStudio` sets it. */
 export function transport(): Transport {
   if (!current)
-    throw new Error("no transport: render the pages inside <MemoryStudio transport={…}>");
+    throw new Error(
+      "no transport: render the pages inside <MemoryStudio transport={…}>",
+    );
   return current;
 }
 
@@ -211,7 +239,10 @@ export function errorText(e: unknown): string {
  * The calls each probed capability is checked with where `/me` doesn't say (a server before its `capabilities`): a
  * harmless read that only a caller allowed it can make. A reply is a yes; a refusal is a no.
  */
-const PROBES: Record<"admin" | "review" | "lessons", [Area, Record<string, unknown>]> = {
+const PROBES: Record<
+  "admin" | "review" | "lessons",
+  [Area, Record<string, unknown>]
+> = {
   // Each answers without reading every session: the categories' names alone, and the lessons' probe.
   admin: ["admin", { op: "advice_trail", categories_only: true }],
   review: ["review", { op: "entity_owners" }],
@@ -266,7 +297,12 @@ async function told(
   t: Transport,
   sel: Selection,
 ): Promise<
-  { can?: Record<keyof typeof PROBES, boolean>; write: boolean; everyone: boolean } | undefined
+  | {
+      can?: Record<keyof typeof PROBES, boolean>;
+      write: boolean;
+      everyone: boolean;
+    }
+  | undefined
 > {
   let me: MeCapabilities;
   try {
@@ -275,10 +311,13 @@ async function told(
     return undefined;
   }
   const inOrg = <T>(all: Record<string, T> | undefined): T | undefined =>
-    all && typeof all === "object" ? (all[sel.org] ?? (me.org ? all[me.org] : undefined)) : undefined;
+    all && typeof all === "object"
+      ? (all[sel.org] ?? (me.org ? all[me.org] : undefined))
+      : undefined;
   const write = inOrg(me?.memberships)?.role !== "viewer";
   const c = inOrg(me?.capabilities);
-  if (!me?.capabilities || typeof me.capabilities !== "object") return { write, everyone: false };
+  if (!me?.capabilities || typeof me.capabilities !== "object")
+    return { write, everyone: false };
   return {
     everyone: c?.advice_everyone === true,
     can: {
@@ -299,7 +338,9 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
   const keys = Object.keys(PROBES) as (keyof typeof PROBES)[];
   const write = caps.write ?? "probe";
   const said =
-    write === "probe" || keys.some((k) => caps[k] === "probe") ? await told(t, sel) : undefined;
+    write === "probe" || keys.some((k) => caps[k] === "probe")
+      ? await told(t, sel)
+      : undefined;
   const one = async (k: keyof typeof PROBES): Promise<boolean> => {
     const c = caps[k];
     if (c !== "probe") return c ?? false;
@@ -310,7 +351,11 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
       () => false,
     );
   };
-  const [admin, review, lessons] = await Promise.all([one("admin"), one("review"), one("lessons")]);
+  const [admin, review, lessons] = await Promise.all([
+    one("admin"),
+    one("review"),
+    one("lessons"),
+  ]);
   return {
     admin,
     everyone: said?.everyone ?? false,

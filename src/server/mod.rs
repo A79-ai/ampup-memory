@@ -9262,10 +9262,15 @@ async fn handle(
                 && k.team.is_none()
                 && scope.org_name() == Some(k.org.as_str())
         });
+        // A skill's page lists the sessions that used it: each person's, and everyone's to whoever reads every
+        // session's on the advice page.
+        let sees_all =
+            args["op"] == "get" && every_session(&store, &scope, &who, &via, superuser).await;
         let caller = SkillCaller {
             may_review,
             learns,
             connector,
+            sees_all,
         };
         let done = skill_review_op(&store, &session, &scope, &who, &args, caller).await;
         return Ok(match done {
@@ -10015,6 +10020,8 @@ struct SkillCaller {
     /// The org's own ingest key: its connector, which lists what to open pull requests for and says what came of
     /// them.
     connector: bool,
+    /// Reads who ran each session that used a skill, and its task, not only their own ([`every_session`]).
+    sees_all: bool,
 }
 
 async fn skill_review_op(
@@ -10030,6 +10037,7 @@ async fn skill_review_op(
         may_review,
         learns,
         connector,
+        sees_all,
     } = caller;
     let refused = |e: anyhow::Error| -> anyhow::Error {
         match e.downcast_ref::<rs::Refused>() {
@@ -10113,10 +10121,12 @@ async fn skill_review_op(
         "get" => {
             let s = one().await?;
             let all = sessions().await?;
-            let (g, _) = rs::grade(store, scope, who, &s, &all).await?;
+            let (g, used) = rs::grade(store, scope, who, &s, &all).await?;
             let p = rs::proposal(session, store, &s).await?;
             let mut v = rs::summary(&s, &g, &p);
             v["body"] = json!(s.body);
+            v["uses"] = rs::uses_of(&used, who, sees_all);
+            v["versions"] = json!(rs::versions(session, store, who, &s).await?);
             v["proposal"] = p.unwrap_or(Value::Null);
             v["may_review"] = json!(may_review);
             Ok(v)

@@ -467,6 +467,8 @@ pub struct Graded {
     /// Neither yet: no PR outcome, rating or next move graded it.
     pub unknown: usize,
     pub last_used: Option<i64>,
+    /// Sessions in the last 7 days.
+    pub recent: usize,
     /// Shown beside it as `feedback`.
     #[serde(skip)]
     pub feedback: crate::feedback::Tally,
@@ -610,6 +612,10 @@ impl<'a> Uses<'a> {
                 .collect::<BTreeSet<_>>()
                 .len(),
             last_used: used.iter().map(|&i| all[i].asked_at).max(),
+            recent: {
+                let since = now_micros() - 7 * DAY_MICROS;
+                used.iter().filter(|&&i| all[i].asked_at >= since).count()
+            },
             ..Default::default()
         };
         for i in used {
@@ -623,13 +629,143 @@ impl<'a> Uses<'a> {
     }
 }
 
+/// A day, in µs.
+const DAY_MICROS: i64 = 86_400_000_000;
+
+/// Sessions of a skill's listed on its page, newest first, at most.
+const SESSIONS_SHOWN: usize = 200;
+
+/// The sessions that used a skill, as its page lists them, newest first: when, how it went, and what graded it (its
+/// pull request's fate, the person's rating, or their next moves). Who ran it and the task are given only for the
+/// caller's own sessions, and everyone's for a caller who reads every session's (`sees_all`: an org's admins where
+/// it shows its people's activity, as the advice page decides): to anyone else another person's session is a row
+/// with neither. With them, each day of the last 30's sessions by outcome, for its activity chart.
+pub fn uses_of(used: &[&Logged], who: &Principal, sees_all: bool) -> Value {
+    let now = now_micros();
+    let today = now.div_euclid(DAY_MICROS);
+    let mut daily = vec![[0usize; 3]; 30];
+    let mut rows: Vec<&&Logged> = used.iter().collect();
+    rows.sort_by_key(|l| std::cmp::Reverse(l.asked_at));
+    for l in &rows {
+        let back = today - l.asked_at.div_euclid(DAY_MICROS);
+        if (0..30).contains(&back) {
+            let slot = match crate::sessions::checked_outcome(l) {
+                Some(true) => 0,
+                Some(false) => 1,
+                None => 2,
+            };
+            daily[29 - back as usize][slot] += 1;
+        }
+    }
+    let sessions: Vec<Value> = rows
+        .iter()
+        .take(SESSIONS_SHOWN)
+        .map(|l| {
+            let outcome = match crate::sessions::checked_outcome(l) {
+                Some(true) => "succeeded",
+                Some(false) => "failed",
+                None => "unknown",
+            };
+            let shown = sees_all || l.asker == who.user();
+            let task = l
+                .goal
+                .as_deref()
+                .filter(|g| !g.trim().is_empty())
+                .unwrap_or(&l.question);
+            json!({
+                "id": l.answer_id,
+                "at": l.asked_at,
+                "outcome": outcome,
+                "graded_by": graded_by(l),
+                "person": shown.then_some(l.asker.as_str()),
+                "task": shown.then(|| cut(task.trim(), 160)),
+                "mine": l.asker == who.user(),
+            })
+        })
+        .collect();
+    let daily: Vec<Value> = daily
+        .iter()
+        .enumerate()
+        .map(|(i, [ok, bad, open])| {
+            json!({"day": (today - 29 + i as i64) * DAY_MICROS, "succeeded": ok, "failed": bad, "unknown": open})
+        })
+        .collect();
+    json!({"sessions": sessions, "daily": daily})
+}
+
+/// What graded session `l`, in a few words: its pull request's fate first, else the person's rating, else their next
+/// moves; none while nothing has.
+fn graded_by(l: &Logged) -> Option<String> {
+    let s = l.session.as_ref()?;
+    for p in &s.prs {
+        let n = p.number.map(|n| format!(" #{n}")).unwrap_or_default();
+        let fate = ["reverted", "regression", "merged", "closed"]
+            .into_iter()
+            .find(|k| p.events.iter().any(|e| e.kind == *k));
+        if let Some(k) = fate {
+            return Some(match k {
+                "regression" => format!("PR{n} caused a regression"),
+                "closed" => format!("PR{n} closed without merging"),
+                k => format!("PR{n} {k}"),
+            });
+        }
+    }
+    match l.rating.as_deref() {
+        Some("helpful") => return Some("Rated helpful".into()),
+        Some("not_helpful") => return Some("Rated not helpful".into()),
+        _ => {}
+    }
+    if let Some((_, graded)) = crate::sessions::graded_tasks(l) {
+        if graded.iter().any(|(_, _, ok)| !ok) {
+            return Some("The person corrected it".into());
+        }
+        if graded.iter().any(|(_, _, ok)| *ok) {
+            return Some("The person went on".into());
+        }
+    }
+    s.prs.first().map(|p| {
+        format!(
+            "PR{} still open",
+            p.number.map(|n| format!(" #{n}")).unwrap_or_default()
+        )
+    })
+}
+
+/// Versions of a skill shown on its page, at most.
+const VERSIONS_SHOWN: usize = 20;
+
+/// Every version of `skill` the caller reads, newest first: each one's episode, when it was written and its text (a
+/// compiled skill's without the compiler's record line), for its history and the diff between any two.
+pub async fn versions(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    skill: &Skill,
+) -> Result<Vec<Value>> {
+    let all = session.versions(store, who, &skill.key).await?;
+    Ok(all
+        .iter()
+        .take(VERSIONS_SHOWN)
+        .map(|(id, at, body)| {
+            let text = String::from_utf8_lossy(body);
+            let text = match text.split_once('\n') {
+                Some((first, rest)) if first.starts_with("<!-- memstore skill ") => rest,
+                _ => text.as_ref(),
+            };
+            json!({"episode_id": id, "at": at, "body": text, "live": *id == skill.episode_id})
+        })
+        .collect())
+}
+
 /// What a skill's row in a list shows ([`list`]): what names it and where it is from, how many sessions used it and
 /// how they went, its votes and its newest proposal's verdict. Its description, version, the rest of its grades and
 /// the proposal's summary are on its page ([`summary`]): a large library's list is a few hundred bytes a skill.
 pub fn row(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
     json!({
         "key": s.key, "origin": s.origin, "name": s.name, "title": s.title, "repo": s.repo, "path": s.path,
-        "graded": {"uses": g.uses, "succeeded": g.succeeded, "failed": g.failed, "last_used": g.last_used},
+        "description": s.description.as_deref().map(|d| cut(d, 200)),
+        "graded": {"uses": g.uses, "succeeded": g.succeeded, "failed": g.failed, "last_used": g.last_used,
+            "recent": g.recent},
         "feedback": g.feedback.to_json(),
         // Its pull request (what the list's badge says of it) and whether an admin approved one.
         "proposal": p.as_ref().map(|p| json!({
