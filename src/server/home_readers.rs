@@ -29,11 +29,11 @@
 //!   warm-up's bound on `/ready`; what is left goes on in the background. Those not written down any more (they
 //!   left, or are disabled) are taken out of the file then.
 //! - **Made again ahead.** While a reader's Home is worked out ahead (they asked for it, or were primed, in the last
-//!   half hour: [`home::watched_users`]), their reads beside it are made again every few minutes ([`reads_ahead`]),
-//!   from the file as above, one reader at a time across the server and behind the reads someone waits on, and kept
-//!   as worked out ahead ([`crate::kept_answers::ahead`]): a visit is answered from them without starting any work
-//!   in the background. Their numbers then lag what was added since by at most the loop's round (a few minutes);
-//!   nothing taken away is ever answered.
+//!   half hour: [`home::watched_users`]), their reads beside it, and their Home's week, are made again every few
+//!   minutes ([`reads_ahead`]), from the file as above, one reader at a time across the server and behind the reads
+//!   someone waits on, and kept as worked out ahead ([`crate::kept_answers::ahead`]): a visit is answered from them
+//!   without starting any work in the background. Their numbers then lag what was added since by at most the loop's
+//!   round (a few minutes); nothing taken away is ever answered.
 //! - **Never another's.** A Home worked out here is kept under its reader's key (who they are, every group they read
 //!   as now, how they signed in, and their standing as the directory says now), as every Home worked out ahead is:
 //!   only an ask whose own key is the same is answered from it. Their other reads are made as the reader, through
@@ -822,9 +822,10 @@ fn reader_of(
 
 /// A reader's reads beside their Home, made as they would make them: their count and list of proposals waiting for
 /// review (Home's, and Review's, the first page opened from Home), an admin's list of the dream's decisions, and their
-/// other Studio reads ([`replayable`]) on main as a request reads it. Whether the dream's decisions were listed, and
-/// how many of `reads` were made. For the warm-up ([`prime_readers`]) and the loop that makes them again ahead
-/// ([`reads_ahead`]), which steps aside between them while a read someone waits on is under way.
+/// other Studio reads ([`replayable`]) on main as a request reads it; with `week`, their Home's week too
+/// ([`home::week_ahead`]: the warm-up has just worked it out with their Home). Whether the dream's decisions were
+/// listed, and how many of `reads` were made. For the warm-up ([`prime_readers`]) and the loop that makes them again
+/// ahead ([`reads_ahead`]), which steps aside between them while a read someone waits on is under way.
 async fn beside_home(
     state: &Arc<State>,
     store: &Store,
@@ -832,9 +833,17 @@ async fn beside_home(
     reader: crate::browse::Reader<'_>,
     via: &SignIn,
     reads: &[Value],
+    week: bool,
 ) -> Result<(bool, usize)> {
     let who = reader.who;
     let mut dreams = false;
+    // Home's slowest part, kept by the reader as their ask keeps it: one that fails is left to their next ask.
+    if week {
+        crate::priority::pause_for_reads().await;
+        if let Err(e) = home::week_ahead(store, scope, reader).await {
+            eprintln!("reads ahead: a week of {scope} not made again: {e:#}");
+        }
+    }
     // As `/admin` counts and lists them for them: kept by who they are and every group they read as, as there.
     // `/admin` signs a super admin in without reading all, so neither do these.
     if let Some(org) = scope.org_name() {
@@ -980,7 +989,7 @@ async fn make_ahead(state: &Arc<State>, scope: &Scope) -> Result<(usize, usize, 
             who: &who,
             every_session,
         };
-        match beside_home(state, &store, scope, reader, &via, &reads).await {
+        match beside_home(state, &store, scope, reader, &via, &reads, true).await {
             Ok((_, n)) => made += n,
             Err(e) => eprintln!("reads ahead: a reader of {scope} not made again: {e:#}"),
         }
@@ -1126,7 +1135,7 @@ pub(super) async fn prime_readers(
                             // Worked out ahead, as the loop makes them again ([`reads_ahead`]): a visit before
                             // its first round is answered from them without working any out again.
                             let (dreams, made) = crate::kept_answers::ahead(beside_home(
-                                &state, &store, &scope, reader, &via, &reads,
+                                &state, &store, &scope, reader, &via, &reads, false,
                             ))
                             .await?;
                             if dreams {
