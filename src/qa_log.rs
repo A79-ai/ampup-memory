@@ -1058,8 +1058,9 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
 /// Decoding the log's rows is most of what an activity, lessons or advice read costs, and a page asks for it
 /// several times at once, so the decoded rows are kept per scope, by data file: a write to the log gives a new
 /// snapshot, of which only the files not decoded before are decoded. What may be read
-/// (committed, not retracted, not erased or forgotten) is applied to them on every call, from main's visibility
-/// as it is now. Never cached by time.
+/// (committed, not retracted, not erased or forgotten) is applied to them from main's visibility as it is now, in a
+/// pass shared by the calls that read the same state ([`PASSES`]): a later view of it that only knows more reads only
+/// what is new to it, and any other view (a removal's) makes the pass again. Never cached by time.
 pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Vec<Logged>> {
     list_where(store, scope, goal, |_| true).await
 }
@@ -1080,10 +1081,84 @@ pub async fn list_where(
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
     let decoded = decoded(scope, rows);
     // A pass over every row of the log, 0.8 s on staging ampup's 83k: off the async workers ([`crate::running::cpu`]).
-    let many = decoded.iter().map(|c| c.len()).sum::<usize>() >= crate::running::CPU_ROWS;
-    let out = crate::running::cpu(many, || newest(&view, &decoded, goal, keep));
-    crate::phases::mark("qa_log newest");
-    Ok(out)
+    let picks = passed(scope, &view, &decoded);
+    Ok(listed(&decoded, &picks, goal, keep))
+}
+
+/// A scope's last pass over its log ([`Pass`]), with the view and the decoded batches it read (held without keeping
+/// either's state alive) and its picks.
+struct Passed {
+    view: crate::ViewId,
+    batches: Vec<std::sync::Weak<Vec<Row>>>,
+    pass: Arc<Pass>,
+    picks: Arc<Vec<Pick>>,
+}
+
+/// Each scope's last pass over its log. The pass over every row (0.4-1 s on staging ampup's log) was made by every
+/// read that lists the log: a page's reads at once (its activity, its lessons twice, its advice) and the kept answers
+/// worked out again behind them each made it. Now it is made once and shared: by a read of the same view and rows
+/// as it is, and by one whose view only grew since (the same state, with more added since it was built: no
+/// removal) and whose log only had batches added, from it, reading only the new batches and the rows it couldn't read
+/// then. What it holds is the same for every reader, which rows the view lets be read: each read then keeps its
+/// reader's own ([`listed`]). Any other view (a removal gives a new state) or log (an erasure rewrites its files)
+/// makes the pass again.
+static PASSES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<Passed>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The answers `view` lets be read of `chunks`, `scope`'s log, from its last pass when it may be ([`PASSES`]).
+fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Vec<Pick>> {
+    let key = scope.to_string();
+    let last = PASSES.lock().unwrap().get(&key).cloned();
+    // How many of `chunks` the last pass read, when they are its batches still, in the same order.
+    let read_before = last.as_ref().and_then(|l| {
+        (l.batches.len() <= chunks.len()
+            && l.batches
+                .iter()
+                .zip(chunks.iter())
+                .all(|(w, c)| w.upgrade().is_some_and(|b| Arc::ptr_eq(&b, c))))
+        .then_some(l.batches.len())
+    });
+    if let (Some(l), Some(n)) = (&last, read_before)
+        && n == chunks.len()
+        && l.view.is(view)
+    {
+        crate::phases::mark("qa_log newest shared");
+        return l.picks.clone();
+    }
+    let grown = match (&last, read_before) {
+        (Some(l), Some(n)) if l.view.grown_into(view) => {
+            let mut pass = (*l.pass).clone();
+            pass.grow(view, chunks, n).then_some(pass)
+        }
+        _ => None,
+    };
+    let pass = match grown {
+        Some(p) => {
+            crate::phases::mark("qa_log newest added");
+            p
+        }
+        None => {
+            let many = chunks.iter().map(|c| c.len()).sum::<usize>() >= crate::running::CPU_ROWS;
+            let p = crate::running::cpu(many, || {
+                let mut p = Pass::default();
+                p.grow(view, chunks, 0);
+                p
+            });
+            crate::phases::mark("qa_log newest");
+            p
+        }
+    };
+    let picks = Arc::new(pass.picks(chunks));
+    PASSES.lock().unwrap().insert(
+        key,
+        Arc::new(Passed {
+            view: view.id(),
+            batches: chunks.iter().map(Arc::downgrade).collect(),
+            pass: Arc::new(pass),
+            picks: picks.clone(),
+        }),
+    );
+    picks
 }
 
 /// Loads the log's rows of `scope` and decodes those not decoded before, as [`list`] reads them, without listing:
@@ -1326,67 +1401,148 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
     out
 }
 
-/// The answers `vis` lets be read, each as its newest row; only `goal`'s with one; newest first.
-fn newest(
-    view: &View,
+/// An answer as a [`Pass`] chose it: its newest row (by batch and row), with the PRs every row of it holds and its
+/// newest review.
+struct Pick {
+    row: (usize, usize),
+    prs: Option<Vec<crate::session_prs::Pr>>,
+    review: Option<(f64, String)>,
+}
+
+/// The answers of `picks` ([`Pass::picks`]) only `goal`'s with one, and only those `keep` keeps, each copied as its
+/// newest row with its PRs and review: newest first.
+fn listed(
     chunks: &[Arc<Vec<Row>>],
+    picks: &[Pick],
     goal: Option<&str>,
     keep: impl Fn(&Logged) -> bool,
 ) -> Vec<Logged> {
-    let rows: Vec<&Row> = chunks.iter().flat_map(|c| c.iter()).collect();
-    // Each answer's newest row, except that a session its agent ended is final: no row without that end (a
-    // conversation kept, or the sweep's idle end, from a read taken before the end landed) supersedes it.
-    let mut newest: BTreeMap<&str, ((bool, i64), usize)> = BTreeMap::new();
-    // A session's PRs as every row of it holds them (`crate::session_prs::merge`): they only grow, and a row written
-    // from a read taken before another pod's row landed would otherwise drop what that row added.
-    let mut prs_of: BTreeMap<&str, Vec<crate::session_prs::Pr>> = BTreeMap::new();
-    // Each entry's newest review ([`review`]): (when, reward, reason). It stands over any row that isn't one, so a
-    // row written from a read taken before the review landed doesn't undo it.
-    let mut review_of: BTreeMap<&str, (i64, f64, &str)> = BTreeMap::new();
-    for (i, r) in rows.iter().enumerate() {
-        let l = &r.logged;
-        // An answer citing an episode retracted or erased since is gone with it, even one logged while the
-        // erasure ran (its rows are swept by the next erasure in the scope), as is one citing a retracted fact.
-        if !view.is_committed(&r.commit)
-            || l.episodes.iter().any(|e| view.is_gone(e))
-            || l.cited.iter().any(|f| view.vis.retracted_facts.contains(f))
-        {
-            continue;
-        }
-        let id = l.answer_id.as_str();
-        if let Some(p) = &r.prs {
-            crate::session_prs::merge(prs_of.entry(id).or_default(), p.clone());
-        }
-        let at = l.updated_at;
-        if let Some((rw, why)) = &r.review
-            && review_of.get(id).is_none_or(|(t, _, _)| *t < at)
-        {
-            review_of.insert(id, (at, *rw, why));
-        }
-        let rank = (r.final_end, at);
-        if newest.get(id).is_some_and(|(k, _)| *k >= rank) {
-            continue;
-        }
-        newest.insert(id, (rank, i));
-    }
-    let mut out: Vec<Logged> = newest
-        .into_values()
-        .map(|(_, i)| &rows[i].logged)
-        .filter(|l| goal.is_none_or(|g| l.goal.as_deref() == Some(g)) && keep(l))
-        .map(|l| {
+    picks
+        .iter()
+        .filter_map(|p| {
+            let l = &chunks[p.row.0][p.row.1].logged;
+            (goal.is_none_or(|g| l.goal.as_deref() == Some(g)) && keep(l)).then_some((p, l))
+        })
+        .map(|(p, l)| {
             let mut l = l.clone();
-            if let (Some(s), Some(p)) = (l.session.as_mut(), prs_of.remove(l.answer_id.as_str())) {
-                crate::session_prs::merge(&mut s.prs, p);
+            if let (Some(s), Some(prs)) = (l.session.as_mut(), &p.prs) {
+                crate::session_prs::merge(&mut s.prs, prs.clone());
             }
-            if let Some((_, r, why)) = review_of.remove(l.answer_id.as_str()) {
-                l.reward = Some(r);
-                l.reward_reason = Some(why.to_string());
+            if let Some((r, why)) = &p.review {
+                l.reward = Some(*r);
+                l.reward_reason = Some(why.clone());
             }
             l
         })
-        .collect();
-    out.sort_by_key(|l| std::cmp::Reverse(l.asked_at));
-    out
+        .collect()
+}
+
+/// Where a row is in the log: its batch and its place in it. Rows are in the order written, as these sort.
+type At = (usize, usize);
+
+/// A pass over a log's rows as a view lets them be read: each answer's newest row, its PRs and its newest review.
+#[derive(Clone, Default)]
+struct Pass {
+    /// Each answer's newest row, except that a session its agent ended is final: no row without that end (a
+    /// conversation kept, or the sweep's idle end, from a read taken before the end landed) supersedes it. Between
+    /// two rows of the same rank, the first written.
+    newest: HashMap<String, ((bool, i64), At)>,
+    /// A session's PRs as every row of it holds them (`crate::session_prs::merge`, in the order written): they only
+    /// grow, and a row written from a read taken before another pod's row landed would otherwise drop what that row
+    /// added.
+    prs: HashMap<String, Vec<crate::session_prs::Pr>>,
+    /// Each entry's newest review ([`review`]): when, where, reward, reason. It stands over any row that isn't one, so
+    /// a row written from a read taken before the review landed doesn't undo it. Between two at the same time, the
+    /// first written.
+    reviews: HashMap<String, (i64, At, f64, String)>,
+    /// Rows the view didn't let be read for a commit or an episode it didn't know (yet): a view of the same state that
+    /// knows more may.
+    unread: Vec<At>,
+}
+
+impl Pass {
+    /// Reads `chunks` from batch `from` on, and the rows it couldn't read before, as `view` lets them be read: false
+    /// when a row read now holds PRs written before others already merged (their order would differ from one pass
+    /// over every row), and the pass must be made again from the start.
+    fn grow(&mut self, view: &View, chunks: &[Arc<Vec<Row>>], from: usize) -> bool {
+        let row = |at: At| &chunks[at.0][at.1];
+        for at in std::mem::take(&mut self.unread) {
+            if !self.read(view, row(at), at, true) {
+                return false;
+            }
+        }
+        for (b, rows) in chunks.iter().enumerate().skip(from) {
+            for i in 0..rows.len() {
+                self.read(view, &rows[i], (b, i), false);
+            }
+        }
+        true
+    }
+
+    /// Reads row `r` at `at`; `late`: after rows written after it (one the view couldn't read before). False when it
+    /// holds PRs and is late.
+    fn read(&mut self, view: &View, r: &Row, at: At, late: bool) -> bool {
+        let l = &r.logged;
+        // An answer citing a retracted fact is gone with it, for this state and any that grows from it.
+        if l.cited.iter().any(|f| view.vis.retracted_facts.contains(f)) {
+            return true;
+        }
+        // An answer citing an episode retracted or erased since is gone with it, even one logged while the erasure
+        // ran (its rows are swept by the next erasure in the scope); one whose commit or episode the view doesn't
+        // know may be read by a later view.
+        if !view.is_committed(&r.commit) || l.episodes.iter().any(|e| view.is_gone(e)) {
+            self.unread.push(at);
+            return true;
+        }
+        let id = l.answer_id.as_str();
+        if let Some(p) = &r.prs {
+            if late {
+                return false;
+            }
+            crate::session_prs::merge(self.prs.entry(id.to_string()).or_default(), p.clone());
+        }
+        let when = l.updated_at;
+        if let Some((rw, why)) = &r.review
+            && self
+                .reviews
+                .get(id)
+                .is_none_or(|(t, was, _, _)| *t < when || (*t == when && at < *was))
+        {
+            self.reviews
+                .insert(id.to_string(), (when, at, *rw, why.clone()));
+        }
+        let rank = (r.final_end, when);
+        if self
+            .newest
+            .get(id)
+            .is_none_or(|(k, was)| *k < rank || (*k == rank && at < *was))
+        {
+            self.newest.insert(id.to_string(), (rank, at));
+        }
+        true
+    }
+
+    /// Each answer as chosen, newest asked first (by answer id between two asked at once).
+    fn picks(&self, chunks: &[Arc<Vec<Row>>]) -> Vec<Pick> {
+        let mut ids: Vec<(&String, At)> =
+            self.newest.iter().map(|(id, (_, at))| (id, *at)).collect();
+        ids.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let mut out: Vec<(i64, Pick)> = ids
+            .into_iter()
+            .map(|(id, at)| {
+                (
+                    chunks[at.0][at.1].logged.asked_at,
+                    Pick {
+                        row: at,
+                        prs: self.prs.get(id).cloned(),
+                        review: self.reviews.get(id).map(|(_, _, r, why)| (*r, why.clone())),
+                    },
+                )
+            })
+            .collect();
+        out.sort_by_key(|(asked, _)| std::cmp::Reverse(*asked));
+        out.into_iter().map(|(_, p)| p).collect()
+    }
 }
 
 /// The QA log's reads and writes on a [`Store`] (an inherent impl until the store moved to memstore-core).
