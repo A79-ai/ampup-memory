@@ -2298,6 +2298,23 @@ pub async fn trail(
             v["evidence"] = e;
         }
     }
+    // Whether its lessons stop coming back where it is served ([`crate::advice_recur`]).
+    let recurrence = crate::advice_recur::read(store, scope)
+        .await
+        .unwrap_or_default();
+    for (k, v) in notes.iter_mut() {
+        if let Some(r) = recurrence.get(k) {
+            v["recurrence"] = crate::advice_recur::view(r);
+            // Each item with its own counts, by its id.
+            if let Some(items) = v["items"].as_array_mut() {
+                for item in items {
+                    if let Some(l) = item["id"].as_str().and_then(|id| r.lessons.get(id)) {
+                        item["recurrence"] = json!({"served": l.served, "withheld": l.withheld});
+                    }
+                }
+            }
+        }
+    }
     for (k, v) in notes.iter_mut() {
         for list in ["learned_from", "served_in", "validated_in", "withheld_in"] {
             if let Some(a) = v[list].as_array_mut() {
@@ -2713,6 +2730,24 @@ pub(crate) fn note_items(note: &str) -> Vec<(String, String)> {
         let text = item_text(&first).unwrap_or(&first).trim().to_string();
         if !text.is_empty() {
             items.borrow_mut().push((section.to_string(), text));
+        }
+        Some(item.to_string())
+    });
+    items.into_inner()
+}
+
+/// A note's lessons ([`note_items`]) by the id each item carries across the note's versions, or, for an item
+/// written before ids, by its text.
+pub(crate) fn note_lessons(note: &str) -> Vec<(String, String)> {
+    let items = std::cell::RefCell::new(vec![]);
+    map_items(note, |_, item| {
+        let first = item.lines().next().unwrap_or_default();
+        let shown = curate::without_ids(first);
+        let text = item_text(&shown).unwrap_or(&shown).trim().to_string();
+        if !text.is_empty() {
+            let id = curate::item_id(first)
+                .map_or_else(|| curate::mint_id("", &text, 0), str::to_string);
+            items.borrow_mut().push((id, text));
         }
         Some(item.to_string())
     });
