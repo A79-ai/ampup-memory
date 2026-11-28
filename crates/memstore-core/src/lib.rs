@@ -39,6 +39,7 @@ pub mod recent_readers;
 pub mod retention;
 pub mod retry;
 pub mod running;
+pub mod scripts;
 pub mod search;
 pub mod usage;
 pub mod workspace;
@@ -8392,6 +8393,7 @@ impl Store {
             AGG_REQUESTS,
             QA_LOG,
             FEEDBACK,
+            scripts::SCRIPTS,
             governance::TABLE,
         ]
         .map(|name| (ns.as_str(), name));

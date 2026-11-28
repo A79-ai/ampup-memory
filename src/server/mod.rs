@@ -8813,7 +8813,22 @@ async fn handle(
             "/sessions/prs" => crate::sessions::pr_event(&store, &scope, &who, &args).await,
             _ => match start_session(&state, &session, &store, &who, &via, &args, false).await {
                 Ok((l, served)) => {
-                    let mut v = served_json(&served);
+                    // The scripts its task's API has (`crate::advice_scripts`), after its advice.
+                    let context = args["context"].as_str().unwrap_or_default();
+                    let extra = Addenda {
+                        scripts: crate::advice_scripts::served(
+                            &session,
+                            &store,
+                            &who,
+                            context,
+                            None,
+                            Some(&l.answer_id),
+                        )
+                        .await,
+                        ..Default::default()
+                    };
+                    let mut v =
+                        with_leads(served_json(&served), &extra, args["max_chars"].as_u64());
                     v["session_id"] = json!(l.answer_id);
                     let recent =
                         crate::sessions::recent(&store, &scope, who.user(), &l.answer_id).await;
@@ -9148,7 +9163,14 @@ async fn handle(
                         also.clone(),
                     )
                 ),
-                error_leads(&session, &store, &who, &question, &also),
+                addenda(
+                    &session,
+                    &store,
+                    &who,
+                    &question,
+                    (conversation, Some(id)),
+                    &also
+                ),
             );
             let served = served.map(|s| served_json(&s));
             logged(served.as_ref().map_err(|_| ()), Some(id));
@@ -9159,7 +9181,7 @@ async fn handle(
                     reply(
                         StatusCode::OK,
                         crate::public_capabilities::append_json(
-                            with_leads(served, &leads),
+                            with_leads(served, &leads, args["max_chars"].as_u64()),
                             suggestions,
                             &args,
                         ),
@@ -9191,7 +9213,15 @@ async fn handle(
                 }
                 found
             }),
-            error_leads(&session, &store, &who, &question, &also),
+            async {
+                // No scripts where the caller asked for no notes (an ablation, a holdout).
+                let mut extra =
+                    addenda(&session, &store, &who, &question, (None, None), &also).await;
+                if !notes {
+                    extra.scripts.clear();
+                }
+                extra
+            },
         );
         let found = found.map(crate::advice::served);
         logged(found.as_ref().map_err(|_| ()), None);
@@ -9201,7 +9231,7 @@ async fn handle(
                 reply(
                     StatusCode::OK,
                     crate::public_capabilities::append_json(
-                        with_leads(found, &leads),
+                        with_leads(found, &leads, args["max_chars"].as_u64()),
                         suggestions,
                         &args,
                     ),
@@ -10601,6 +10631,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "write_advice",
     "learn_advice",
     "advice_status",
+    "advice_scripts",
     "set_entity_owner",
     "remove_entity_owner",
     "entity_owners",
@@ -11830,6 +11861,37 @@ async fn directory_change(
         };
         v["org"] = json!(org);
         v["scope"] = json!(scope.to_string());
+        return Ok(v);
+    }
+    if req["op"] == "advice_scripts" {
+        // The scripts advice learned (`crate::advice_scripts`), the team's and each person's, with the transcripts
+        // each rests on and its Freshness: they quote people's code, so the org's admins alone (and the operator),
+        // and only where the org shows people's activity, as for the advice trail.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not read org {org}'s advice scripts (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        if !dir.shows_activity(org) {
+            return Err(Refused(format!(
+                "org {org} keeps each person's activity to themselves (its activity setting is off)"
+            ))
+            .into());
+        }
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Invalid(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
+        };
+        let mut v = crate::advice_scripts::list(&store, &scope).await?;
+        v["org"] = json!(org);
         return Ok(v);
     }
     if req["op"] == "advice_status" {
@@ -15297,10 +15359,39 @@ async fn mcp(
                         .map_err(runs_error);
                     // What the person did lately, after the start: the log is read (cached) once the session is in it.
                     match started {
-                        Ok((id, out)) => Ok(crate::sessions::with_recent(
-                            out,
-                            crate::sessions::recent(&store, scope, who.user(), &id).await,
-                        )),
+                        Ok((id, out)) => {
+                            // The scripts its task's API has (`crate::advice_scripts`), after the rest.
+                            let scripts = match context {
+                                Some(c) => {
+                                    crate::advice_scripts::served(
+                                        session,
+                                        &store,
+                                        who,
+                                        c,
+                                        None,
+                                        Some(&id),
+                                    )
+                                    .await
+                                }
+                                None => vec![],
+                            };
+                            let out = match serde_json::from_str::<Value>(&out) {
+                                Ok(v) if !scripts.is_empty() => with_leads(
+                                    v,
+                                    &Addenda {
+                                        scripts,
+                                        ..Default::default()
+                                    },
+                                    args["max_chars"].as_u64(),
+                                )
+                                .to_string(),
+                                _ => out,
+                            };
+                            Ok(crate::sessions::with_recent(
+                                out,
+                                crate::sessions::recent(&store, scope, who.user(), &id).await,
+                            ))
+                        }
                         Err(e) => Err(e),
                     }
                 }
@@ -16281,28 +16372,74 @@ async fn error_leads(
     crate::error_leads::leads(session, store, who, question, also).await
 }
 
-/// An advice answer with its error leads, when there are any (`"leads"`).
-fn with_leads(mut answer: Value, leads: &[crate::error_leads::Lead]) -> Value {
-    if !leads.is_empty() {
-        answer["leads"] = json!(leads);
+/// What an advice answer carries after its advice: the error leads ([`error_leads`]) and the learned scripts that
+/// fit the question (`crate::advice_scripts`), where the scope serves either.
+#[derive(Default)]
+struct Addenda {
+    leads: Vec<crate::error_leads::Lead>,
+    scripts: Vec<crate::advice_scripts::Script>,
+}
+
+/// The [`Addenda`] for `question` (and `conversation`, what the agent did lately) in session `id`, if one.
+async fn addenda(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    question: &str,
+    (conversation, id): (Option<&str>, Option<&str>),
+    also: &[Session],
+) -> Addenda {
+    let (leads, scripts) = tokio::join!(
+        error_leads(session, store, who, question, also),
+        crate::advice_scripts::served(session, store, who, question, conversation, id),
+    );
+    Addenda { leads, scripts }
+}
+
+/// An advice answer with its error leads (`"leads"`) and scripts (`"scripts"`, and their text after `"advice"`),
+/// when there are any: the scripts that fit what `max_chars` (the caller's) leaves of the advice.
+fn with_leads(mut answer: Value, extra: &Addenda, max_chars: Option<u64>) -> Value {
+    if !extra.leads.is_empty() {
+        answer["leads"] = json!(extra.leads);
+    }
+    let left = max_chars.map(|m| {
+        (m as usize).saturating_sub(
+            answer["advice"]
+                .as_str()
+                .map_or(0, |a| a.chars().count() + 2),
+        )
+    });
+    let text = crate::advice_scripts::render(&extra.scripts, left);
+    if !text.is_empty() {
+        answer["scripts"] = crate::advice_scripts::json_fitted(&extra.scripts, left);
+        answer["advice"] = match answer["advice"].as_str() {
+            Some(a) => json!(format!("{a}\n\n{text}")),
+            None => json!(text),
+        };
     }
     answer
 }
 
 /// `get_advice`'s text with its error leads after it, when there are any: as many as fit in `max_chars`, where a
-/// hook caps the text.
-fn with_leads_text(
-    text: String,
-    leads: &[crate::error_leads::Lead],
-    max_chars: Option<usize>,
-) -> String {
+/// hook caps the text; then the scripts that fit what is left.
+fn with_leads_text(text: String, extra: &Addenda, max_chars: Option<usize>) -> String {
+    let leads = &extra.leads;
+    let mut text = text;
     for n in (1..=leads.len()).rev() {
         let led = format!("{text}\n\n{}", crate::error_leads::render(&leads[..n]));
         if max_chars.is_none_or(|m| led.chars().count() <= m) {
-            return led;
+            text = led;
+            break;
         }
     }
-    text
+    let left = max_chars.map(|m| m.saturating_sub(text.chars().count() + 2));
+    let scripts = crate::advice_scripts::render(&extra.scripts, left);
+    match scripts.is_empty() {
+        true => text,
+        // Scripts where nothing else was served stand alone.
+        false if text == NO_NEW_ADVICE || text.starts_with("No advice for this kind") => scripts,
+        false => format!("{text}\n\n{scripts}"),
+    }
 }
 
 /// What's wrong with a `POST /advice {files}` call: a 400.
@@ -17929,7 +18066,14 @@ async fn get_advice_step(
                     ),
                     also.clone(),
                 ),
-                error_leads(session, store, who, question, &also),
+                addenda(
+                    session,
+                    store,
+                    who,
+                    question,
+                    (args["conversation_so_far"].as_str(), Some(id)),
+                    &also
+                ),
             );
             // Routed afresh: a hook's step doesn't route the same question again. The session's first request, which
             // its prompt hook routed, came back with the step after it and was routed a second time.
@@ -17972,7 +18116,7 @@ async fn get_advice_step(
                 &opening,
                 args["max_chars"].is_null(),
             ),
-            error_leads(session, store, who, question, &also),
+            addenda(session, store, who, question, (None, None), &also),
         );
         started
             .map(|(l, served)| {
@@ -17995,7 +18139,7 @@ async fn get_advice_step(
         crate::phases::mark("advice reads");
         let (found, leads) = tokio::join!(
             advice(session, store, who, question, asked, true, &also, None),
-            error_leads(session, store, who, question, &also),
+            addenda(session, store, who, question, (None, None), &also),
         );
         found.map(|found| {
             crate::advice_lookups::outside(found.as_ref());

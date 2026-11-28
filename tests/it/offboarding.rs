@@ -2193,6 +2193,38 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .find(|r| r.user == "carol@acme.com")
         .expect("carol written down as a reader of a1");
     *write_late.lock().unwrap() = Some((a1.clone(), hers));
+    // Scripts advice learned (`memstore::advice_scripts`) quote the transcripts they rest on: a team script resting
+    // on her note and Bob's, and one of her own space resting on Bob's alone, go with her; a team script resting on
+    // Bob's alone stays.
+    let script = |id: &str, owner: &str, eps: &[&String]| memstore::scripts::ScriptRow {
+        script_id: id.to_string(),
+        owner: owner.to_string(),
+        generation: 0,
+        episodes: eps.iter().map(|e| e.to_string()).collect(),
+        body: format!("{{\"code\": \"def {id}(): pass\"}}"),
+    };
+    store
+        .write_scripts(
+            &acme,
+            "",
+            &[
+                script("xqscriptmixed", "", &[&carol_org, &bob_org]),
+                script("xqscriptbobkeeps", "", &[&bob_org]),
+            ],
+        )
+        .await
+        .unwrap();
+    store
+        .write_scripts(
+            &acme,
+            "carol@acme.com",
+            &[script("xqscriptcarols", "carol@acme.com", &[&bob_org])],
+        )
+        .await
+        .unwrap();
+    for t in ["xqscriptmixed", "xqscriptbobkeeps", "xqscriptcarols"] {
+        assert!(!in_files(t).is_empty(), "{t} never stored");
+    }
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,
@@ -2410,16 +2442,36 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // And from every file: tables, old snapshots, bodies, the search index. Her held session row too: the flush
     // after the forget doesn't bring it back. The two live pins keep none of it.
     memstore::sessions::flush().await.unwrap();
-    for t in carol_tags.iter().chain(&["xqcarolsession", "xqcarolconvo"]) {
+    for t in carol_tags.iter().chain(&[
+        "xqcarolsession",
+        "xqcarolconvo",
+        "xqscriptmixed",
+        "xqscriptcarols",
+    ]) {
         assert!(
             in_files(t).is_empty(),
             "{t} still stored: {:?}",
             in_files(t)
         );
     }
-    for t in acme_tags.iter().chain(&globex_tags) {
+    for t in acme_tags
+        .iter()
+        .chain(&globex_tags)
+        .chain(&["xqscriptbobkeeps"])
+    {
         assert!(!in_files(t).is_empty(), "{t} lost by forgetting carol");
     }
+    assert_eq!(
+        store
+            .scripts(&acme, "")
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.script_id.as_str())
+            .collect::<Vec<_>>(),
+        ["xqscriptbobkeeps"],
+        "the team's scripts after forgetting carol"
+    );
     // The feedback she gave is gone (her flag on Bob's fact, the check's flag in her session), and so is Bob's vote
     // on the fact her note backed; his vote on the org's fact stays and is all its tally counts.
     let t = Instant::now();

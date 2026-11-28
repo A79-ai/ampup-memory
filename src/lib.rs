@@ -42,6 +42,7 @@ pub mod advice_recur;
 pub mod advice_regressions;
 pub mod advice_requests;
 pub mod advice_route;
+pub mod advice_scripts;
 pub mod advice_traces;
 pub mod agent;
 pub mod aggregate;

@@ -5200,6 +5200,8 @@ enum Named {
     No,
     Key,
     Value,
+    /// Its value next, after an `=`: code may assign a secret's name something that isn't one.
+    ValueEq,
     Scheme,
 }
 
@@ -5222,6 +5224,57 @@ fn auth_scheme(w: &str) -> bool {
     w.eq_ignore_ascii_case("bearer") || w.eq_ignore_ascii_case("basic")
 }
 
+/// A name or a dotted path of names (`login`, `apis.vault.show_passwords`): code, where a value would be.
+fn identifier_path(w: &str) -> bool {
+    !w.is_empty()
+        && w.split('.').all(|p| {
+            p.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// A name code calls or indexes: a dotted path (`apis.vault.show_passwords`), or a lower-case snake_case name with
+/// no digit (`login`, `auth_reply`).
+fn code_name(w: &str) -> bool {
+    identifier_path(w) && (w.contains('.') || w.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+}
+
+/// The names code gives a variable holding a secret: assigned one (`access_token=token`), it holds none itself.
+const SECRET_VARIABLES: [&str; 16] = [
+    "token",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "id_token",
+    "session_token",
+    "bearer_token",
+    "api_key",
+    "apikey",
+    "client_secret",
+    "secret",
+    "password",
+    "passwd",
+    "cookie",
+    "credentials",
+    "credential",
+];
+
+/// Whether `w` is one of [`SECRET_VARIABLES`] (any case), or one qualified by what it is for (`phone_password`,
+/// `github_access_token`: lowercase words joined by `_`, no digits).
+fn variable_name(w: &str) -> bool {
+    let low = w.to_ascii_lowercase();
+    SECRET_VARIABLES.contains(&low.as_str())
+        || (w.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+            && !w.starts_with('_')
+            && !w.contains("__")
+            && SECRET_VARIABLES.iter().any(|v| {
+                w.strip_suffix(v)
+                    .is_some_and(|q| q.len() > 1 && q.ends_with('_'))
+            }))
+}
+
 fn secret_key(k: &str) -> bool {
     let k = k.to_ascii_lowercase();
     SECRET_KEYS.iter().any(|s| k.contains(s))
@@ -5241,14 +5294,18 @@ fn redact_word(w: &str, named: &mut Named) -> String {
         let (p, r) = rest.split_at(end);
         rest = r;
         if split {
+            // A quoted value is a literal, never code: `password="team_password"` is masked like any other.
+            if *named == Named::ValueEq && p.contains(['"', '\'', '`']) {
+                *named = Named::Value;
+            }
             out.push_str(p);
             continue;
         }
         if p == ":" || p == "=" {
-            *named = if *named == Named::Key {
-                Named::Value
-            } else {
-                Named::No
+            *named = match (*named, p) {
+                (Named::Key, "=") => Named::ValueEq,
+                (Named::Key, _) => Named::Value,
+                _ => Named::No,
             };
             out.push_str(p);
             continue;
@@ -5257,7 +5314,7 @@ fn redact_word(w: &str, named: &mut Named) -> String {
         // <token>` in code) names one only when what follows is long enough to be one, not "Basic idea".
         if auth_scheme(p) {
             *named = match *named {
-                Named::Value => Named::Value,
+                Named::Value | Named::ValueEq => Named::Value,
                 _ => Named::Scheme,
             };
             out.push_str(p);
@@ -5268,9 +5325,13 @@ fn redact_word(w: &str, named: &mut Named) -> String {
             out.push_str("[redacted]");
             continue;
         }
-        if *named == Named::Value && p.len() >= 4 {
+        if matches!(*named, Named::Value | Named::ValueEq) && p.len() >= 4 {
+            // Code, not a credential, and only after an `=`: a name called or indexed (`token = login["access_token"]`,
+            // `passwords = apis.vault.show_passwords()`), or a variable named for what it holds (`access_token=token`).
+            let code = *named == Named::ValueEq
+                && ((rest.starts_with(['(', '[']) && code_name(p)) || variable_name(p));
             *named = Named::No;
-            out.push_str("[redacted]");
+            out.push_str(if code { p } else { "[redacted]" });
             continue;
         }
         let (r, n) = redact_piece(p);
@@ -5302,8 +5363,12 @@ fn redact_piece(w: &str) -> (String, Named) {
     if let Some(i) = named_at.or_else(|| w.find(['=', ':'])) {
         let value = &w[i + 1..];
         if secret_key(&w[..i]) {
+            let eq = w[i..].starts_with('=');
             return match value.len() {
+                0 if eq => (w.to_string(), Named::ValueEq),
                 0 => (w.to_string(), Named::Value),
+                // A variable named for what it holds (`access_token=token`), not a credential: after `=` alone.
+                _ if eq && variable_name(value) => (w.to_string(), Named::No),
                 n if n >= 4 => (format!("{}[redacted]", &w[..=i]), Named::No),
                 _ => (w.to_string(), Named::No),
             };
