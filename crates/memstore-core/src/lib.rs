@@ -7204,6 +7204,8 @@ impl Store {
     async fn lead_commits(&self) {
         // Listed while it leads, so a stall or a memory jump it causes names it ([`running`]).
         let running = running::running("group commit");
+        // Heavy background work waits while it leads ([`priority::heavy_turn`]).
+        let _committing = priority::Committing::begin();
         let mut guard = LeaderGuard {
             group: self.group.clone(),
             armed: true,
@@ -10331,6 +10333,10 @@ impl Store {
         let store = self.clone();
         let build = async move {
             let _done = FullBuildDone(store.vis_refresh.clone(), key.clone());
+            // A full state of a large org beside the one held: a turn of its own among the heavy background jobs,
+            // and named in a memory jump's line while it builds.
+            let _turn = priority::heavy_turn().await;
+            let _running = running::running(format!("visibility full build {} {}", key.0, key.1));
             let started = Instant::now();
             let (fresh, steps) = match tokio::task::spawn_blocking(full).await {
                 Ok(Ok(built)) => built,

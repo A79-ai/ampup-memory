@@ -1391,11 +1391,17 @@ pub(crate) fn session() -> Arc<lance::session::Session> {
 static SESSION: std::sync::LazyLock<std::sync::RwLock<Arc<lance::session::Session>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(new_session()));
 
+/// The shared session's index cache, for the memory log ([`memory_report`]).
+static INDEX_CACHE: std::sync::RwLock<Option<Arc<cache::IndexCache>>> =
+    std::sync::RwLock::new(None);
+
 fn new_session() -> Arc<lance::session::Session> {
     let (cache, metadata) = session_budget();
     let hot = index_knob("CACHE_HOT", 50).min(100) as f64 / 100.0;
+    let index = Arc::new(cache::IndexCache::new(cache, hot));
+    *INDEX_CACHE.write().unwrap() = Some(index.clone());
     Arc::new(lance::session::Session::with_index_cache_backend(
-        Arc::new(cache::IndexCache::new(cache, hot)),
+        index,
         metadata,
         Default::default(),
     ))
@@ -1579,8 +1585,25 @@ pub fn memory_report() -> String {
         let bytes: usize = t.iter().map(|(k, v)| k.len() + v.len() * 4).sum();
         (t.len(), bytes)
     };
+    // The index cache's own count beside the session's measured size (index and metadata caches together): the
+    // weight it holds against its capacity, and of it what vector partitions reserve that Lance doesn't count.
+    let index = INDEX_CACHE
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.held())
+        .map_or(String::new(), |h| {
+            format!(
+                " (index {} of {} MB in {} entries, {} vector partitions reserving {} MB of it)",
+                h.weight >> 20,
+                h.capacity >> 20,
+                h.entries,
+                h.partitions,
+                h.partitions_unseen >> 20
+            )
+        });
     format!(
-        "lance caches {} MB, open indexes {} fact + {passage_open} passage, index rows {} fact + {} keyed + \
+        "lance caches {} MB{index}, open indexes {} fact + {passage_open} passage, index rows {} fact + {} keyed + \
          {passage_rows} passage, held whole {} fact rows {} MB, flat vectors {flat_parts} parts {} MB, tail vectors \
          {tail_vecs} ({} MB), tail chunks {tail_eps} episodes ({} MB), tail stems {stems} ({} MB), titles {titles}, \
          query vectors {}",

@@ -1023,6 +1023,8 @@ async fn reads_ahead(state: Arc<State>, scope: Scope, every: Duration) {
             }
             continue;
         }
+        // One heavy background job at a time (`crate::priority::heavy_turn`).
+        let _turn = crate::priority::heavy_turn().await;
         let t = Instant::now();
         match crate::kept_answers::ahead(make_ahead(&state, &scope)).await {
             Ok((readers, made, asked)) => eprintln!(

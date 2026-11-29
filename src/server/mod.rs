@@ -5296,6 +5296,9 @@ async fn keep_warm(st: Arc<State>) {
             // Each step waits while a Studio page or an agent's read is under way, a while at most
             // (`crate::priority`): touched a little later, never skipped.
             crate::priority::pause_for_reads().await;
+            // One heavy background job at a time (`crate::priority::heavy_turn`): a touch of a large org reads its
+            // passages and episode files, a GB for a few seconds.
+            let _turn = crate::priority::heavy_turn().await;
             let t = Instant::now();
             let running = crate::running::running(format!("keep-warm {scope}: search"));
             let touched = async {
