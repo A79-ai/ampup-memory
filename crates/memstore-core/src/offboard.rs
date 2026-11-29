@@ -2716,16 +2716,20 @@ impl Store {
             .await
     }
 
-    /// Delete the bodies of the episodes `ids` of `ns`, those still there.
+    /// Delete the bodies of the episodes `ids` of `ns`, those still there. One gone already, or deleted between a
+    /// look and the delete, is what this wants: another erasure of the same episode (a profile fold or notes dream
+    /// erasing a version it wrote as a note it names was forgotten, a scheduled purge) may delete it first. Only a
+    /// body still there after its delete failed fails the erasure.
     async fn delete_bodies(&self, ns: &str, ids: &HashSet<String>) -> Result<()> {
         let episodes = self.table(ns, EPISODES).await?;
         let io = episodes.file_io();
         for id in ids {
             let path = body_path(&episodes, id);
-            if io.exists(&path).await? {
-                io.delete(&path)
-                    .await
-                    .with_context(|| format!("delete the body of episode {id}"))?;
+            if let Err(e) = io.delete(&path).await
+                && io.exists(&path).await?
+            {
+                return Err(anyhow::Error::from(e))
+                    .with_context(|| format!("delete the body of episode {id}"));
             }
         }
         Ok(())
@@ -3112,11 +3116,13 @@ fn filter_files<'a>(
 /// is gone too.
 async fn delete_table_files(table: &iceberg::table::Table) -> Result<()> {
     let io = table.file_io();
+    // Gone already, or deleted by another process between a look and the delete, is fine: only a file still there
+    // after its delete failed fails this.
     let gone = |path: String| async move {
-        if io.exists(&path).await? {
-            io.delete(&path)
-                .await
-                .with_context(|| format!("delete {path}"))?;
+        if let Err(e) = io.delete(&path).await
+            && io.exists(&path).await?
+        {
+            return Err(anyhow::Error::from(e)).with_context(|| format!("delete {path}"));
         }
         anyhow::Ok(())
     };
