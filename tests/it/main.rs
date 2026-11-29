@@ -23,6 +23,7 @@ mod classic_ranking;
 mod compile_settings;
 mod dream_jobs;
 mod error_leads;
+mod facts_generation;
 mod governance;
 mod hooked_sessions;
 mod hooks_never_block;

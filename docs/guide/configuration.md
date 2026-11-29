@@ -180,6 +180,7 @@ Opting out:
 | `AMPUP_MEMORY_LEDGER_COMPACT=off`, `AMPUP_MEMORY_LEDGER_COMPACT_FILES` (500), `AMPUP_MEMORY_LEDGER_COMPACT_EVERY` (`24h`), `AMPUP_MEMORY_LEDGER_COMPACT_MAX_FILES` (2000) | Ledger compaction. |
 | `AMPUP_MEMORY_COMPACT=off`, `AMPUP_MEMORY_COMPACT_FILES` (200), `AMPUP_MEMORY_COMPACT_MAX_FILES` (20000), `AMPUP_MEMORY_COMPACT_MAX_BYTES` (1 GiB) | Table compaction. |
 | `AMPUP_MEMORY_DIRECTORY_COMPACT=off`, `AMPUP_MEMORY_DIRECTORY_COMPACT_FILES` (100), `AMPUP_MEMORY_DIRECTORY_COMPACT_SECS` (60) | The directory's compaction during the day, outside the window. |
+| `AMPUP_MEMORY_FACTS_TAIL_SECS` (900; 0 is off), `AMPUP_MEMORY_FACTS_TAIL_FILES` (100), `AMPUP_MEMORY_FACTS_TAIL_BASE_BYTES` (1 MiB) | Each scope's facts merged during the day, outside the window: past the file count, the files under the base size go into one and the larger ones are kept as they are. |
 | `AMPUP_MEMORY_PURGE_GRACE` (`7d`) | How long a deleted or aged-out episode stays hidden before a scheduled purge. |
 | `AMPUP_MEMORY_DREAM_ON`, `AMPUP_MEMORY_DREAM_SECS`, `AMPUP_MEMORY_DREAM_FACTS` (200), `AMPUP_MEMORY_DREAM_CALLS` (100), `AMPUP_MEMORY_DREAM_PARALLEL` (8), `AMPUP_MEMORY_DREAM_BUDGET` (`10m`) | Dreaming. |
 

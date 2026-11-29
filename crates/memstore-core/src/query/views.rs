@@ -152,12 +152,19 @@ impl Key {
 
 /// `scope`'s facts generation, for a read of its facts table's data `files` as of snapshot `seq`: the same
 /// while the table only gains files, a new one once a file it held is gone (facts rewritten without some:
-/// an erasure or a forget run by any process, compaction). Lasting answers are kept under it as well as
-/// `Vis::removals`: an erasure deletes facts before the episodes that would show it to a `Vis`, and may
+/// an erasure or a forget run by any process, compaction), unless the table says it lost no row since
+/// `kept_since` and the last read was at it or later: files merged by a compaction that dropped nothing
+/// ([`crate::offboard::rows_kept_since`]), which a cross-process reader can't tell from an erasure otherwise.
+/// Lasting answers are kept under it as well as `Vis::removals`: an erasure deletes facts before the episodes that would show it to a `Vis`, and may
 /// stop between the two. A read of an older snapshot than one already seen may still hold what was
 /// erased since: it gets a generation of its own, which no other read shares, so what it builds is never
 /// served to anyone else.
-pub(super) fn facts_generation(scope: &str, seq: i64, files: Vec<String>) -> u64 {
+pub(super) fn facts_generation(
+    scope: &str,
+    seq: i64,
+    files: Vec<String>,
+    kept_since: Option<i64>,
+) -> u64 {
     struct Seen {
         seq: i64,
         files: BTreeSet<String>,
@@ -173,7 +180,8 @@ pub(super) fn facts_generation(scope: &str, seq: i64, files: Vec<String>) -> u64
         Some(s) if seq == s.seq && files == s.files => s.generation,
         Some(s) => {
             let gone = s.files.difference(&files).count();
-            if gone > 0 {
+            let merged = kept_since.is_some_and(|k| k <= s.seq);
+            if gone > 0 && !merged {
                 eprintln!(
                     "memstore: {scope}'s facts table lost {gone} data files (rewritten): its kept metric answers go"
                 );

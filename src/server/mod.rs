@@ -1917,7 +1917,7 @@ pub async fn serve_with(
     // holds twice that. Each round also reads the ledger's status for its metrics. Nothing is rewritten here: the
     // ledger's and each scope's summaries' compaction run in the nightly maintenance window (`maintenance`,
     // `AMPUP_MEMORY_MAINTAIN_WINDOW`), which this timer's rounds open; the directory's also during the day
-    // (`compaction::watch_directory`).
+    // (`compaction::watch_directory`), and each scope's facts' tail (`compaction::watch_facts_tail`).
     let compact = compaction::Config::from_env()?;
     let window = maintenance::Config::from_env()?;
     let every = std::env::var("AMPUP_MEMORY_MAINTAIN_SECS")
@@ -1992,6 +1992,7 @@ pub async fn serve_with(
                 compaction::observe(&st, &compact).await;
             }
         }));
+        compaction::watch_facts_tail(&state, window.window.clone())?;
         // The window is looked at as often as the rounds run, at least every minute.
         maintenance::start(&state, window, Duration::from_secs(every.min(60)));
         compaction::watch_directory(&state, compaction::Config::directory_from_env()?)?;

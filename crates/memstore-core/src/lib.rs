@@ -3885,6 +3885,18 @@ impl Plan {
 type DecodedFiles = HashMap<String, Arc<Vec<RecordBatch>>>;
 /// The tables a visibility state was built from (see `Store::visibility_at`).
 type VisStamp = [Arc<Vec<RecordBatch>>; 8];
+/// Those tables by name, as [`Store::vis_tables`] reads them: a rewrite of any other table (facts, summaries)
+/// leaves every visibility state as it was.
+pub(crate) const VIS_TABLES: [&str; 8] = [
+    LEDGER,
+    EPISODES,
+    QUOTES,
+    SCHEMAS,
+    CLOSURES,
+    RETRACTIONS,
+    RETENTION,
+    governance::TABLE,
+];
 /// Those tables as read ([`Store::vis_tables`]): ledger, episodes, quotes, schemas, closures, retractions,
 /// retention, governance.
 type VisTables = (
@@ -11141,8 +11153,11 @@ impl Store {
     /// generation (the same while the table only gains files, a new one once a file it held is gone: an erasure,
     /// a forget or a compaction, by any process). An answer read from the table is the same at the same two.
     pub async fn facts_mark(&self, scope: &Scope) -> Result<(i64, u64)> {
-        let (seq, files) = self.fact_files_at(scope).await?;
-        Ok((seq, query::facts_generation(&scope.namespace(), seq, files)))
+        let (seq, files, kept_since) = self.fact_files_at(scope).await?;
+        Ok((
+            seq,
+            query::facts_generation(&scope.namespace(), seq, files, kept_since),
+        ))
     }
 
     /// The Iceberg snapshot id of table `name` in namespace `ns`, as this server's next read would read it: the
@@ -11231,14 +11246,21 @@ impl Store {
 
     /// The facts table's data files for `scope` by file key, with the sequence number of the snapshot
     /// they're from (0 for none), as one plan holds them: what a later snapshot no longer holds was
-    /// rewritten away.
-    pub async fn fact_files_at(&self, scope: &Scope) -> Result<(i64, Vec<String>)> {
+    /// rewritten away. And since which sequence number the table lost no row, as its newest rewrite records it
+    /// ([`offboard::rows_kept_since`]; none while a file carries a delete file): files gone since a read at it or
+    /// later were merged, not erased.
+    pub async fn fact_files_at(&self, scope: &Scope) -> Result<(i64, Vec<String>, Option<i64>)> {
         let (table, tasks) = self.facts_plan(&scope.namespace()).await?;
         let seq = table
             .metadata()
             .current_snapshot()
             .map_or(0, |s| s.sequence_number());
-        Ok((seq, tasks.iter().map(file_key).collect()))
+        let kept_since = tasks
+            .iter()
+            .all(|t| t.deletes.is_empty())
+            .then(|| offboard::rows_kept_since(&table))
+            .flatten();
+        Ok((seq, tasks.iter().map(file_key).collect(), kept_since))
     }
 
     /// Rows of each of the facts table's current data files, by file key, as its metadata counts them (before
@@ -14253,15 +14275,19 @@ impl History {
         *FROM_ENV
     }
 
-    /// The snapshots of `table` past the newest `keep` on the current snapshot's line.
+    /// The snapshots of `table` past the newest `keep` on the current snapshot's line, but its newest rewrite's
+    /// ([`offboard::newest_rewrite`]): a reader tells a merge from an erasure by it ([`offboard::rows_kept_since`]),
+    /// however many commits came since. The next rewrite's sweep expires it.
     fn expirable(&self, table: &Table) -> Vec<i64> {
         if self.keep == 0 {
             return vec![];
         }
+        let rewrite = offboard::newest_rewrite(table).map(|s| s.snapshot_id());
         line(table)
             .iter()
             .skip(self.keep)
             .map(|s| s.snapshot_id())
+            .filter(|id| Some(*id) != rewrite)
             .collect()
     }
 }
