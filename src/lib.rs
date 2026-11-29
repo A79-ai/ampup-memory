@@ -91,6 +91,7 @@ pub mod profile;
 pub mod provision;
 pub mod public_capabilities;
 pub mod qa_log;
+pub mod recall_judge;
 pub mod repo_advice;
 pub mod report;
 pub mod runs;

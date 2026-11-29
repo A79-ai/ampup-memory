@@ -13742,6 +13742,7 @@ async fn search_rows(
                 false,
                 &[],
                 None,
+                false,
             )
             .await?;
             match page {
@@ -14109,12 +14110,20 @@ async fn facts(
     explain: bool,
     tags: &[String],
     filter: Option<&search::Filter>,
+    judge: bool,
 ) -> Result<(
     Vec<Value>,
     Option<String>,
     Vec<(String, Vec<String>)>,
     Vec<Value>,
 )> {
+    let started = std::time::Instant::now();
+    // Judged (a first prompt's recall, [`crate::recall_judge`]): a wider pool, judged down to `k` before the hits
+    // are filled in, as one page.
+    let wide = match judge {
+        true => k.max(crate::recall_judge::POOL),
+        false => k,
+    };
     // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pins>`) that reads what its first page read.
     let fingerprint = {
         use sha2::Digest;
@@ -14195,7 +14204,7 @@ async fn facts(
             store,
             who,
             query,
-            offset + k + 1,
+            offset + wide + 1,
             valid_at,
             only.as_ref(),
             rank,
@@ -14223,8 +14232,32 @@ async fn facts(
         .map(|f| f.fact_id.clone())
         .collect();
     missed.retain(|(_, m)| !shown_before.contains(&m.hit.fact.fact_id));
-    let found: Vec<_> = found.drain(..).skip(offset).take(k).collect();
-    let next = match (more, pin) {
+    let found: Vec<_> = found.drain(..).skip(offset).take(wide).collect();
+    let found = match judge {
+        true => {
+            let lines = |h: &search::Hit| {
+                std::iter::once(&h.fact)
+                    .chain(&h.group)
+                    .map(crate::recall_judge::line)
+                    .collect()
+            };
+            // A moved hit keeps only its facts the model is sure of.
+            let narrow = |h: &mut search::Hit, keep: &[bool]| {
+                let mut i = 0;
+                h.group.retain(|_| {
+                    i += 1;
+                    keep.get(i - 1).copied().unwrap_or(false)
+                });
+            };
+            let kept =
+                crate::recall_judge::judged(query, found, k, started.elapsed(), lines, narrow)
+                    .await;
+            crate::phases::mark("recall judged");
+            kept
+        }
+        false => found,
+    };
+    let next = match (more && !judge, pin) {
         (false, _) => None,
         (true, Some(p)) => Some(format!(
             "{}.{fingerprint}.{}",
@@ -15013,6 +15046,9 @@ async fn mcp(
                     } else {
                         // The first page's source text is searched while the facts are.
                         let first = matches!(page, Value::Null);
+                        // A first prompt's recall (`judge`, as the prompt hook asks it): a wider pool, judged and
+                        // cut to `k` ([`crate::recall_judge`]).
+                        let judge = first && args["judge"].as_bool() == Some(true);
                         // And what arrived in the window, from the episodes' rows: a dated search's first page says so.
                         let arrived = async {
                             match first && dated {
@@ -15044,6 +15080,7 @@ async fn mcp(
                                 explain,
                                 &tags,
                                 only.as_ref(),
+                                judge,
                             ),
                             async {
                                 match first {
@@ -20112,6 +20149,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         false,
         &[],
         None,
+        false,
     )
     .await?;
     let mut sources = String::new();

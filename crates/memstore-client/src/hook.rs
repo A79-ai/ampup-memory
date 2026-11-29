@@ -1814,7 +1814,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 },
                 async {
                     match &repo {
-                        Some(r) => recall(&client, r, &about, START_FACTS).await,
+                        Some(r) => recall(&client, r, &about, START_FACTS, false).await,
                         None => Ok(None),
                     }
                 },
@@ -1890,6 +1890,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                                 &query_of(prompt),
                                 "that may bear on this",
                                 RECALL_CHARS,
+                                true,
                             )
                             .await
                         }
@@ -4729,12 +4730,14 @@ fn query_of(prompt: &str) -> String {
 
 /// The results best matching `query`, as context, in at most `max` characters: each fact with what the server says
 /// beside it ([`beside`]); and the same without the claims of absence among them, for the repo's recall cache
-/// ([`absence_claim`]).
+/// ([`absence_claim`]). `judge`: a prompt's recall, which the server judges for what the answer needs, not only what
+/// the prompt's words match (a server from before it searches as it did).
 async fn recall(
     client: &Client,
     query: &str,
     what: &str,
     max: usize,
+    judge: bool,
 ) -> Result<Option<(String, Option<String>)>> {
     // Facts as JSON, never the compact text: that quotes what others wrote, and a hook's context goes into
     // every prompt unasked. The facts alone, or {hits, passages, note}; a server that answers something else
@@ -4742,7 +4745,8 @@ async fn recall(
     let text = client
         .tool(
             "search_memory",
-            json!({"query": query, "k": RECALL, "max_chars": max.max(1_000), "format": "json"}),
+            json!({"query": query, "k": RECALL, "max_chars": max.max(1_000), "format": "json",
+                   "judge": judge}),
         )
         .await?;
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
