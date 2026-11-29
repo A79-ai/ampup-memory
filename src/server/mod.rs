@@ -5018,6 +5018,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     // readers are primed. Which those are, from each one's file of recent readers, read [`warm_concurrency`] at a
     // time: a catalog read each, only for the cell's own org and teams.
     let written = &written;
+    let listed = scopes.clone();
     let scopes: Vec<Scope> = futures::stream::iter(scopes)
         .map(|s| async move {
             let warm = written.contains(&s.namespace())
@@ -5032,6 +5033,13 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
         .filter_map(futures::future::ready)
         .collect()
         .await;
+    // The own org's teams warmed below for none of those reasons: served only, at the end ([`LIGHT_MOST`]).
+    let light: Vec<Scope> = listed
+        .into_iter()
+        .filter(|s| matches!(s, Scope::Team(_)) && s.org_name().is_some_and(own_org))
+        .filter(|s| !scopes.contains(s))
+        .take(LIGHT_MOST)
+        .collect();
     // Kept warm for a while after (`keep_warm`), as if read `warm_grace` before `keep_warm_idle` runs out.
     let kept_until = Instant::now()
         .checked_sub(keep_warm_idle().saturating_sub(warm_grace()))
@@ -5085,7 +5093,34 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             }
         })
         .await;
+    // The cell's own org's other teams (nothing written lately, no one read them in Studio lately) are served and
+    // their main pinned, with its facts plan, but nothing more is loaded: a page of the org reads every team's
+    // counts at once, and each team's first read after a start waited about 2 s for its tables' checks, its
+    // visibility and its plan, though most such teams hold little or nothing.
+    futures::stream::iter(light)
+        .for_each_concurrent(warm_concurrency(), |scope| async move {
+            let t = Instant::now();
+            let warmed = async {
+                state.serve(store, &scope).await?;
+                store.pin(&scope, crate::MAIN).await?;
+                store.fact_files_at(&scope).await
+            };
+            match warmed.await {
+                Ok(_) => eprintln!(
+                    "served {scope} (its main and facts plan only) in {} ms",
+                    t.elapsed().as_millis()
+                ),
+                Err(e) => eprintln!(
+                    "serving {scope} failed (reads load it): {}",
+                    writer::redacted(&e)
+                ),
+            }
+        })
+        .await;
 }
+
+/// The most of the own org's teams the start serves without warming them ([`warm_up`]).
+const LIGHT_MOST: usize = 32;
 
 /// Whether `org` is one an org's own cell is for: mapped to this cell, which isn't the default one (which serves every
 /// org mapped nowhere).
