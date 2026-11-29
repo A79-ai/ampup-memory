@@ -17638,6 +17638,19 @@ fn before_final_answer(args: &Value) -> bool {
             .is_some_and(crate::sessions::final_answer)
 }
 
+tokio::task_local! {
+    /// Where a hook's stop step tells its call that its session is checked ([`stop_checked`]).
+    static STOP_CHECKED: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>;
+}
+
+/// Tells a hook's call waiting on this stop step (if any) that the session is the caller's, open, and theirs to
+/// write to: a stop answers an op of none from then on whatever keeping its conversation does (a commit, seconds on
+/// a busy deployment), so the call answers at once and the keep goes on on the step's task, as a keep past the
+/// call's wait always did. Only a hook's call waits for it: an agent's or the REST API's answers once the keep lands.
+fn stop_checked() {
+    let _ = STOP_CHECKED.try_with(|c| c.lock().unwrap().take().map(|t| t.send(())));
+}
+
 /// What a hook's call answers when its step found nothing in its wait: an event's op of none, or no new advice.
 fn nothing_yet(args: &Value) -> String {
     match args["event"].is_null() {
@@ -17920,7 +17933,11 @@ async fn advise_tool(
             };
             let (tx, mut rx) = tokio::sync::oneshot::channel();
             let began = Instant::now();
+            // A stop is answered once its session is checked ([`stop_checked`]), its conversation kept after.
+            let stop = args["event"]["kind"] == "stop";
+            let (checked_tx, checked) = tokio::sync::oneshot::channel();
             let step = crate::phases::carry("step: ", crate::advice_route::carry_repo(step));
+            let step = STOP_CHECKED.scope(std::sync::Mutex::new(stop.then_some(checked_tx)), step);
             crate::log_org::spawn(crate::advice_lookups::carry(async move {
                 let out = step.await;
                 if let Err((text, resolved, (store, session, who, args))) = tx.send(out) {
@@ -17931,11 +17948,19 @@ async fn advise_tool(
                             .filter(|i| !i.is_empty())
                             .map(String::from)
                     });
-                    eprintln!(
-                        "get_advice: a hook's step took {} ms, past its wait{}",
-                        began.elapsed().as_millis(),
-                        if text.is_ok() { "" } else { " (and failed)" }
-                    );
+                    match (&text, stop) {
+                        // Answered when its session was checked: the conversation is kept now.
+                        (Ok(_), true) => {}
+                        (Err(e), true) => eprintln!(
+                            "get_advice: a hook's stop was answered, and keeping its conversation failed after {} ms: {e:#}",
+                            began.elapsed().as_millis()
+                        ),
+                        _ => eprintln!(
+                            "get_advice: a hook's step took {} ms, past its wait{}",
+                            began.elapsed().as_millis(),
+                            if text.is_ok() { "" } else { " (and failed)" }
+                        ),
+                    }
                     if let (Ok(text), Some(id)) = (text, id) {
                         hand_late(
                             &store,
@@ -17950,12 +17975,30 @@ async fn advise_tool(
                 }
             }));
             let stepped = async {
-                match tokio::time::timeout_at(u.into(), &mut rx).await {
-                    Ok(Ok((text, r, _))) => {
+                // Never, unless this is a stop and its session was checked.
+                let checked = async {
+                    if checked.await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let first = async {
+                    tokio::select! {
+                        biased;
+                        out = &mut rx => Some(out),
+                        () = checked => None,
+                    }
+                };
+                match tokio::time::timeout_at(u.into(), first).await {
+                    Ok(Some(Ok((text, r, _)))) => {
                         resolved = r;
                         text
                     }
-                    Ok(Err(_)) => Ok(nothing_yet(args)),
+                    Ok(Some(Err(_))) => Ok(nothing_yet(args)),
+                    // What the stop answers once its session is checked ([`crate::sessions::stopped`]).
+                    Ok(None) => {
+                        crate::phases::mark("stop checked");
+                        Ok(nothing_yet(args))
+                    }
                     Err(_) => {
                         // Closed first, so an answer that comes now is kept for the next call rather than lost.
                         rx.close();
@@ -18277,6 +18320,9 @@ async fn session_fire(
     let mut l = crate::sessions::active(store, session.scope(), who, id).await?;
     crate::phases::mark("session read");
     recorder_writes(via, &l)?;
+    if event.kind == "stop" {
+        stop_checked();
+    }
     // The conversation so far, with the event (a harness's Stop sends it every few minutes): kept, with no model
     // call, and the row read again so steps that landed while it was kept aren't lost.
     if let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) {
