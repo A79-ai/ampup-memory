@@ -59,9 +59,9 @@
 //! the one kept (a change here dropped it, memory lost something, the facts or the log were rewritten) or it is
 //! [`idle_renew`] old, so a visit hours or days after the last is answered at once, at any age of the server. An ask
 //! that finds none kept says why at once ([`crate::kept_answers::Kept::may_peek`]), without reading main's state. A
-//! run works out at most [`PER_RUN`] readers' answers, those worked out longest ago first (after a run that worked out
-//! one none was kept of, the next may follow [`COLD_EVERY`] after), and an org has at most one run every
-//! `AMPUP_MEMORY_HOME_AHEAD_SECS` ([`run_every`], 60 s by default), with [`AT_ONCE`] memories worked out at a time across
+//! run works out at most [`PER_RUN`] readers' answers, those with none kept an ask could be answered from first, then
+//! those worked out longest ago, and an org has at most one run every `AMPUP_MEMORY_HOME_AHEAD_SECS` ([`run_every`],
+//! 60 s by default; [`COLD_EVERY`] when a reader has none kept), with [`AT_ONCE`] memories worked out at a time across
 //! the server. Its parts are read as an ask reads them: a kept part from an earlier state memory lost nothing since
 //! may answer while that part's next answer is worked out in the background ([`crate::kept_answers`]), so an answer
 //! composed of such parts is worked out once more at the next run, from the parts worked out meanwhile. An ask
@@ -174,9 +174,8 @@ fn idle_renew() -> Duration {
 /// How often a listed reader's kept answer is checked against main's state once [`WATCHED_FOR`] is up: what reads no
 /// state (a change here, a loss counted, its age) is told at every look.
 const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60);
-/// How soon after a run that worked out an answer none was kept to answer from (a reader's first, or one dropped)
-/// the org's next run may be, rather than [`run_every`]: a change here drops every reader's answer at once, and each
-/// visit until theirs is worked out again works its parts out itself.
+/// How soon after the org's last run a reader with none kept an ask could be answered from (their first, or one a
+/// change here dropped) is worked out, rather than [`run_every`] ([`cold`]).
 const COLD_EVERY: Duration = Duration::from_secs(5);
 /// How often a watched memory is looked at: whether a run is due, and whose answer it works out.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
@@ -1664,18 +1663,25 @@ async fn ahead_loop(ns: String) {
                 .map(|(k, w)| (k.clone(), w.clone()))
                 .collect()
         };
-        // Never worked out first, then the longest ago: every reader has their turn however many are watched.
-        readers.sort_by_key(|(_, w)| w.worked.as_ref().map(|d| d.when));
+        // Those with none kept an ask could be answered from first ([`cold`]), then never worked out, then the
+        // longest ago: every reader has their turn however many are watched.
+        readers.sort_by_key(|(k, w)| (!cold(&ns, k, w), w.worked.as_ref().map(|d| d.when)));
         let org = readers[0]
             .1
             .scope
             .org_name()
             .map_or_else(|| ns.clone(), String::from);
-        let Some(before) = run_due(&org) else {
+        // A reader with none kept is worked out within [`COLD_EVERY`] of the org's last run, not [`run_every`]: a
+        // change here drops every reader's answer at once, and each visit until theirs is worked out again works
+        // its parts out itself.
+        let gap = match cold(&ns, &readers[0].0, &readers[0].1) {
+            true => COLD_EVERY,
+            false => run_every(),
+        };
+        let Some(before) = run_due(&org, gap) else {
             continue;
         };
         let mut ran = 0;
-        let mut cold = false;
         for (key, w) in readers {
             if ran == PER_RUN {
                 break;
@@ -1685,10 +1691,7 @@ async fn ahead_loop(ns: String) {
             };
             let worked = match work_ahead(&ns, &key, &w).await {
                 Ok(None) => continue,
-                Ok(Some((worked, none_kept))) => {
-                    cold |= none_kept;
-                    worked
-                }
+                Ok(Some(worked)) => worked,
                 // A failure is a run too (it is tried again at the next, not at the next look).
                 Err(e) => {
                     eprintln!(
@@ -1714,26 +1717,26 @@ async fn ahead_loop(ns: String) {
         }
         if ran == 0 {
             run_not_made(&org, before);
-        } else if cold {
-            run_soon(&org);
         }
     }
 }
 
-/// The run just made worked out an answer none was kept to answer from: the org's next may be [`COLD_EVERY`] after
-/// it, so every reader's answer a change here dropped is worked out again within seconds of each other.
-fn run_soon(org: &str) {
-    if let Some(t) = std::time::Instant::now().checked_sub(run_every().saturating_sub(COLD_EVERY)) {
-        RAN.lock().unwrap().insert(org.to_string(), t);
-    }
+/// Whether `w`'s ask under `key` in `ns` would find none kept to answer from (told from what is held alone:
+/// [`crate::kept_answers::Kept::may_peek`]), and their answer wasn't just tried and failed: one that failed waits
+/// for the org's next run as any other.
+fn cold(ns: &str, key: &str, w: &Watched) -> bool {
+    AHEAD.may_peek(ns, key, KEPT_FOR).is_err()
+        && w.worked
+            .as_ref()
+            .is_none_or(|d| d.main.is_some() || d.when.elapsed() >= run_every())
 }
 
-/// Whether a run of `org`'s answers is due ([`run_every`] since its last began): if so it begins now, and with it
-/// when the last began, for [`run_not_made`].
-fn run_due(org: &str) -> Option<Option<std::time::Instant>> {
+/// Whether a run of `org`'s answers is due (`gap` since its last began): if so it begins now, and with it when the
+/// last began, for [`run_not_made`].
+fn run_due(org: &str, gap: Duration) -> Option<Option<std::time::Instant>> {
     let mut ran = RAN.lock().unwrap();
     let last = ran.get(org).copied();
-    if last.is_some_and(|t| t.elapsed() < run_every()) {
+    if last.is_some_and(|t| t.elapsed() < gap) {
         return None;
     }
     ran.insert(org.to_string(), std::time::Instant::now());
@@ -1751,10 +1754,9 @@ fn run_not_made(org: &str, last: Option<std::time::Instant>) {
 
 /// Works out `w`'s answer at main's state now, unless the one kept may still be answered and was worked out at main's
 /// state as it is now (the answer log aside), less than [`RENEW`] ago, in this hour, with every part, and needn't be
-/// worked out once more: what it worked out, if it did, and whether none was kept that an ask could have been
-/// answered from. A reader watched only as listed ([`listed`]) is worked out only once their ask couldn't be answered
+/// worked out once more: what it worked out, if it did. A reader watched only as listed ([`listed`]) is worked out only once their ask couldn't be answered
 /// from the answer kept, or it is [`idle_renew`] old: an ask finds it as checked here.
-async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<(Worked, bool)>> {
+async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<Worked>> {
     let store = w.state.store.read().unwrap().clone();
     let none_kept = AHEAD.may_peek(ns, key, KEPT_FOR).err();
     if !w.lively() {
@@ -1821,7 +1823,7 @@ async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<(Worked, 
             began.elapsed().as_millis()
         );
     }
-    Ok(Some((worked, none_kept.is_some())))
+    Ok(Some(worked))
 }
 
 /// The shared store's view for `w`'s next answer, read before its state is pinned: looked in for its parts only for
