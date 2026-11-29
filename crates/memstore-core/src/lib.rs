@@ -11703,14 +11703,37 @@ impl Store {
         scope: &Scope,
         actor: &str,
         episode_id: &str,
-        is_author: impl Fn(&str) -> bool,
+        is_author: impl Fn(&str) -> bool + Sync,
     ) -> Result<bool> {
+        Ok(self
+            .forget_with(scope, actor, episode_id, &is_author, &[])
+            .await?
+            .is_some())
+    }
+
+    /// [`Store::forget`] of `episode_id`, and with it each of `also` (other versions of the same thing, records of
+    /// it) whose own `is_author` accepts every committed row of it, in the same commit: one owner check and one
+    /// ledger append for all of them, not one each. Only when `episode_id` itself is forgotten: else `None`, and
+    /// nothing is. For each of `also`, whether it was forgotten.
+    pub async fn forget_with(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        episode_id: &str,
+        is_author: &IsAuthor<'_>,
+        also: &[(String, &IsAuthor<'_>)],
+    ) -> Result<Option<Vec<bool>>> {
         let _losing = Losing::of(scope.namespace());
         let ns = scope.namespace();
         self.invalidate(SYSTEM_NS, LEDGER);
         self.invalidate(&ns, EPISODES);
         let vis = self.visibility(scope, MAIN).await?;
-        let (mut rows, mut theirs) = (0, true);
+        // Each id's committed rows, and whether its author predicate accepts every one.
+        let mut wanted: HashMap<&str, (&IsAuthor<'_>, usize, bool)> = HashMap::new();
+        for (id, f) in also {
+            wanted.entry(id.as_str()).or_insert((*f, 0, true));
+        }
+        wanted.insert(episode_id, (is_author, 0, true));
         for b in self.rows(&ns, EPISODES).await?.rows.iter() {
             let (commit, id, src) = (
                 strings(b, "commit_id"),
@@ -11718,23 +11741,36 @@ impl Store {
                 strings(b, "source"),
             );
             for i in 0..b.num_rows() {
-                if id[i] == episode_id && vis.committed.contains(&commit[i]) {
-                    rows += 1;
-                    theirs &= is_author(&src[i]);
+                if let Some((f, rows, theirs)) = wanted.get_mut(id[i].as_str())
+                    && vis.committed.contains(&commit[i])
+                {
+                    *rows += 1;
+                    *theirs &= f(&src[i]);
                 }
             }
         }
-        if rows == 0 || !theirs {
-            return Ok(false);
+        let ok = |id: &str| {
+            wanted
+                .get(id)
+                .is_some_and(|(_, rows, theirs)| *rows > 0 && *theirs)
+        };
+        if !ok(episode_id) {
+            return Ok(None);
         }
-        self.change_acl(
-            scope,
-            actor,
-            &AclTarget::Episode(episode_id.to_string()),
-            &[FORGOTTEN.to_string()],
-        )
-        .await?;
-        Ok(true)
+        let flags: Vec<bool> = also
+            .iter()
+            .map(|(id, _)| id != episode_id && ok(id))
+            .collect();
+        let mut targets = vec![AclTarget::Episode(episode_id.to_string())];
+        targets.extend(
+            also.iter()
+                .zip(&flags)
+                .filter(|(_, f)| **f)
+                .map(|((id, _), _)| AclTarget::Episode(id.clone())),
+        );
+        self.change_acl_all(scope, actor, &targets, &[FORGOTTEN.to_string()])
+            .await?;
+        Ok(Some(flags))
     }
 
     /// The version of document `key` that `who` sees on main at `at` (microseconds since the epoch;
@@ -14714,6 +14750,9 @@ fn note_ledger_wait(started: Instant) {
         std::sync::atomic::Ordering::Relaxed,
     );
 }
+
+/// Whether an episode's source says the one forgetting it wrote it ([`Store::forget_with`]).
+pub type IsAuthor<'a> = dyn Fn(&str) -> bool + Sync + 'a;
 
 /// The longest ledger append of this process since the last call, and start counting again.
 pub fn take_ledger_wait() -> Duration {

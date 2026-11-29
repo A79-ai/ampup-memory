@@ -148,30 +148,19 @@ pub async fn served(store: &Store, scope: &Scope, ep: &Episode) -> Result<HashSe
         .collect())
 }
 
-/// After `author` forgot their note `id` (`forget_memory`): the record of what they were served before writing it
-/// is forgotten too, every version of it. How many it forgot.
-pub async fn forgotten(store: &Store, scope: &Scope, author: &str, id: &str) -> Result<usize> {
+/// When `author` forgets their note `id` (`forget_memory`): the record of what they were served before writing it goes
+/// with it, every version of it, in the same commit ([`Store::forget_with`]). Those versions as `vis` holds them;
+/// [`is_theirs`] says which are the author's to forget.
+pub fn versions(vis: &crate::Vis, id: &str) -> Vec<String> {
     let key = format!("{PREFIX}{id}");
-    let versions: Vec<String> = {
-        let session = store.pin(scope, crate::MAIN).await?;
-        session
-            .vis()
-            .document_versions(&key)
-            .into_iter()
-            .filter(|(k, _)| *k == key)
-            .flat_map(|(_, v)| v.into_iter().map(String::from))
-            .collect()
-    };
-    let mut n = 0;
-    for v in versions {
-        if store
-            .forget(scope, author, &v, |s| {
-                is_record(s) && crate::remembered_by(s, author)
-            })
-            .await?
-        {
-            n += 1;
-        }
-    }
-    Ok(n)
+    vis.document_versions(&key)
+        .into_iter()
+        .filter(|(k, _)| *k == key)
+        .flat_map(|(_, v)| v.into_iter().map(String::from))
+        .collect()
+}
+
+/// Whether `source` is that of a record ([`record`]) `author` wrote.
+pub fn is_theirs(source: &str, author: &str) -> bool {
+    is_record(source) && crate::remembered_by(source, author)
 }

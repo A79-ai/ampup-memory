@@ -19773,24 +19773,50 @@ async fn forget(
         return Err(ToolError("episode_id is required".into()).into());
     }
     let me = who.user();
-    if store
-        .forget(scope, me, episode_id, |source| {
-            remembered_by(source) == Some(me)
-        })
+    // A part of a session's transcript goes in every version, so no earlier send of it is read again; and the record
+    // of what they were served just before writing a note (`crate::echo`) goes with the note. All in the note's own
+    // commit: each forget is an owner check and a ledger append, and a state of the scope built again before the next.
+    let (parts, records) = {
+        store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
+        store.invalidate(&scope.namespace(), crate::EPISODES);
+        let session = store.pin(scope, MAIN).await?;
+        (
+            crate::transcripts::other_versions(session.vis(), episode_id),
+            crate::echo::versions(session.vis(), episode_id),
+        )
+    };
+    crate::phases::mark("forget: versions");
+    let (part, record) = (
+        |s: &str| crate::transcripts::is_theirs(s, me),
+        |s: &str| crate::echo::is_theirs(s, me),
+    );
+    let also: Vec<(String, &crate::IsAuthor<'_>)> = parts
+        .iter()
+        .map(|v| (v.clone(), &part as &crate::IsAuthor<'_>))
+        .chain(
+            records
+                .iter()
+                .map(|v| (v.clone(), &record as &crate::IsAuthor<'_>)),
+        )
+        .collect();
+    let mine = |source: &str| remembered_by(source) == Some(me);
+    if let Some(forgot) = store
+        .forget_with(scope, me, episode_id, &mine, &also)
         .await?
     {
+        crate::phases::mark("forget: committed");
+        let more = forgot[..parts.len()].iter().filter(|f| **f).count();
         // The calls the training log kept that read it go with it, not at the next sweep.
         if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", episode_id).await {
             eprintln!("training log: not purged of episode {episode_id}: {e:#}");
         }
+        crate::phases::mark("forget: training log");
         // And what it gave their profile: no version of it keeps what the note said.
         crate::profile::forgotten(store, scope, me, state.fixed(), episode_id).await?;
-        // A part of a session's transcript goes in every version, so no earlier send of it is read again.
-        let more = crate::transcripts::forgotten(store, scope, me, episode_id).await?;
+        crate::phases::mark("forget: profile");
         // Nor any record their notes dream rests on it (or on another version of the same part).
         crate::notes_dream::forgotten(store, scope, me, state.fixed(), episode_id).await?;
-        // Nor the record of what they were served just before writing it (`crate::echo`).
-        crate::echo::forgotten(store, scope, me, episode_id).await?;
+        crate::phases::mark("forget: notes dream");
         if more > 0 {
             return Ok(format!(
                 "forgot episode {episode_id}, and {more} other version{} of the same transcript part",
