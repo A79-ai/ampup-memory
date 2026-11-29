@@ -977,10 +977,12 @@ pub const JUDGE: &str = "advice:judge";
 
 /// Whether row `l`, written by `actor`, may take something away from what this server kept of the pages that read
 /// the log (activity, advice usage, lessons, list_advice, Home's counts), so they are worked out again on their next
-/// read ([`crate::kept_answers::changed`]) rather than answered while the next is worked out:
+/// read ([`crate::kept_answers::changed`]) rather than answered while the next is worked out. `shown` says whether the
+/// log as this server holds it, before `l` is appended, has a row of `l`'s entry that counts ([`shown_before`]):
 /// - every row ending a session as one that doesn't count ([`crate::sessions::discarded`]: discarded, or empty as an
-///   admin's clear ends it) once anything shows of it (a task, an outcome, a transcript): the session leaves the
-///   activity, the day's count and advice, and what was asked in it is never read after its end;
+///   admin's clear ends it) once anything shows of it (a task, an outcome, a transcript) and a row of it that counts
+///   was logged before: the session leaves the activity and the day's count, and what was asked in it is never read
+///   after its end;
 /// - every row one person writes for another's entry (an admin's clear ending their empty sessions, an admin naming
 ///   their tasks or marking them automated, a reviewer's grade replacing a reward, an admin's or operator's import of
 ///   runs), but
@@ -990,13 +992,20 @@ pub const JUDGE: &str = "advice:judge";
 /// A row its own asker writes otherwise (an ask, a step, an end that counts, a rating, a reward, a name) only adds
 /// to what the pages show, or replaces what the asker said with what they say now. So does their own end that
 /// doesn't count of a session that shows nothing ([`shows_nothing`]: a harness's hook opened it and closed it before
-/// anything was asked): it takes away only a number, of a session nobody asked anything in. Such ends come every few
-/// minutes from every harness with hooks, and each dropped every kept answer of the scope (Home's parts, the review
-/// lists, the Studio pages), so a visit after one waited on all of them. The kept answers that read the log now see
-/// it grow, as for any row, and are answered while the next is worked out ([`crate::kept_answers::Kept::get`]),
-/// never past a loss.
-pub fn narrows(l: &Logged, actor: &str) -> bool {
-    if crate::sessions::discarded(l) && !(l.asker == actor && shows_nothing(l)) {
+/// anything was asked): it takes away only a number, of a session nobody asked anything in. And so does their own
+/// such end of a session no row of which that counts was logged before (`!shown`): a harness's subprocess (a
+/// summarizer's or a review hook's `claude -p`, opened and discarded within seconds) whose rows the session buffer
+/// held until both its start and its discarded end were written in the same flush. The pages that leave such a
+/// session out (the activity, Home's chart of the month: the only reads that filter discarded sessions) read the
+/// log as committed, never the buffer, so none of them ever showed it; the reads that do see the buffer (lessons,
+/// advice usage and evidence) never filter a discarded session, so its end takes nothing from them either. It is
+/// the same row, the same ACL (an end never changes who reads its session), the same reader: nothing any kept
+/// answer read is gone. Such ends came every minute or two from every harness with hooks, and each dropped every
+/// kept answer of the scope (Home's parts, the review lists, the Studio pages), so a visit after one waited on all
+/// of them. The kept answers that read the log now see it grow, as for any row, and are answered while the next is
+/// worked out ([`crate::kept_answers::Kept::get`]), never past a loss.
+pub fn narrows(l: &Logged, actor: &str, shown: bool) -> bool {
+    if crate::sessions::discarded(l) && !(l.asker == actor && (shows_nothing(l) || !shown)) {
         return true;
     }
     let judgement = actor == JUDGE
@@ -1005,6 +1014,44 @@ pub fn narrows(l: &Logged, actor: &str) -> bool {
             .as_deref()
             .is_some_and(|r| r.starts_with(JUDGED));
     l.asker != actor && !judgement
+}
+
+/// Of entries `ids`, those with a row that counts in `log` (the answer log's batches as this server holds them): a
+/// row not ended as one that doesn't count ([`Ended::counts`]: open, idle, an agent's end, or an end a newer engine
+/// named), which the pages that leave out sessions that don't count would have shown. Reads only two columns, and
+/// copies only the ids it finds.
+pub fn shown_before(
+    log: &[arrow_array::RecordBatch],
+    ids: &std::collections::HashSet<&str>,
+) -> std::collections::HashSet<String> {
+    use arrow_array::Array as _;
+    use arrow_array::cast::AsArray as _;
+    let mut shown = std::collections::HashSet::new();
+    if ids.is_empty() {
+        return shown;
+    }
+    for b in log {
+        let Some(answer) = b.column_by_name("answer_id") else {
+            continue;
+        };
+        let answer = answer.as_string::<i32>();
+        // A batch from before sessions had an end has no such column: none of its rows ended.
+        let ended = b.column_by_name("ended_by").map(|c| c.as_string::<i32>());
+        for i in 0..answer.len() {
+            let id = answer.value(i);
+            if !ids.contains(id) || shown.contains(id) {
+                continue;
+            }
+            let counts = match ended {
+                Some(e) if !e.is_null(i) => Ended::parse(e.value(i)).is_none_or(Ended::counts),
+                _ => true,
+            };
+            if counts {
+                shown.insert(id.to_string());
+            }
+        }
+    }
+    shown
 }
 
 /// Whether session row `l` shows nothing anyone asked or kept: no task, no outcome, no transcript or other episode.
@@ -1705,6 +1752,21 @@ impl StoreQaLog for Store {
         let sp =
             |l: &Logged, f: &dyn Fn(&SessionPart) -> Option<String>| l.session.as_ref().and_then(f);
         let before = self.generation(&ns, QA_LOG);
+        // Own ends that don't count of sessions that show something: whether a row of each that counts was logged
+        // before this append ([`narrows`]), from the log as this server holds it now, before the rows are added.
+        let ending: std::collections::HashSet<&str> = rows
+            .iter()
+            .filter(|l| crate::sessions::discarded(l) && l.asker == actor && !shows_nothing(l))
+            .map(|l| l.answer_id.as_str())
+            .collect();
+        // A log that can't be read here says nothing: each is taken for shown, and its end drops what was kept.
+        let shown = match ending.is_empty() {
+            true => Default::default(),
+            false => match self.side_rows(&ns, QA_LOG).await {
+                Ok(log) => shown_before(&log, &ending),
+                Err(_) => ending.iter().map(|id| id.to_string()).collect(),
+            },
+        };
         // Rows that only add (`crate::ADDS_ONLY_PROP`): each starts an entry of its own (`new`, its id minted for it),
         // is the asker's own, and is no session's. A later row of an entry is read in its place, and may take from
         // what Home shows: a session's end that doesn't count (discarded, empty) drops it from the activity, a
@@ -1826,16 +1888,24 @@ impl StoreQaLog for Store {
         }
         // Rows that may take something away from what the activity, advice and lessons pages showed ([`narrows`]):
         // what was kept of those pages is worked out again on their next read here.
-        if rows.iter().any(|l| narrows(l, actor)) {
+        let narrowing = |l: &Logged| narrows(l, actor, shown.contains(&l.answer_id));
+        if rows.iter().any(narrowing) {
             // What took something away, as a kind of row: never whose.
             let why = match rows
                 .iter()
-                .any(|l| narrows(l, actor) && crate::sessions::discarded(l))
+                .any(|l| narrowing(l) && crate::sessions::discarded(l))
             {
                 true => "a session ended that doesn't count, with something shown of it",
                 false => "log rows written for another's entry",
             };
             crate::kept_answers::changed(&ns, why);
+        }
+        // Said, so the ends that no longer drop anything can be told from the ones that still do: what, never whose.
+        let unseen = ending.iter().filter(|id| !shown.contains(**id)).count();
+        if unseen > 0 {
+            eprintln!(
+                "kept answers of {ns} kept: {unseen} session(s) ended that don't count, never logged as counting before"
+            );
         }
         self.append_ledger(
             &id,
