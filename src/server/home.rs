@@ -53,8 +53,14 @@
 //!
 //! Worked out ahead: whoever asks for Home is watched for [`WATCHED_FOR`] after, and their whole answer is worked out
 //! again in the background once main's state moved (the answer log growing alone doesn't count: the parts that read
-//! it lag it as their kept answers do), and every [`RENEW`] while it doesn't. A run works out at most [`PER_RUN`]
-//! readers' answers, those worked out longest ago first, and an org has at most one run every
+//! it lag it as their kept answers do), and every [`RENEW`] while it doesn't. After that, while the readers' file
+//! lists them ([`listed`], [`super::home_readers`]: who opened Home in the last week and still reads it as they did),
+//! they stay watched at an idle pace: their answer is worked out again only once their ask couldn't be answered from
+//! the one kept (a change here dropped it, memory lost something, the facts or the log were rewritten) or it is
+//! [`idle_renew`] old, so a visit hours or days after the last is answered at once, at any age of the server. An ask
+//! that finds none kept says why at once ([`crate::kept_answers::Kept::may_peek`]), without reading main's state. A
+//! run works out at most [`PER_RUN`] readers' answers, those worked out longest ago first (after a run that worked out
+//! one none was kept of, the next may follow [`COLD_EVERY`] after), and an org has at most one run every
 //! `AMPUP_MEMORY_HOME_AHEAD_SECS` ([`run_every`], 60 s by default), with [`AT_ONCE`] memories worked out at a time across
 //! the server. Its parts are read as an ask reads them: a kept part from an earlier state memory lost nothing since
 //! may answer while that part's next answer is worked out in the background ([`crate::kept_answers`]), so an answer
@@ -134,8 +140,44 @@ const AGAIN: Duration = Duration::from_secs(15);
 const COUNTS_EVERY: Duration = Duration::from_millis(250);
 /// How long the proposals are waited for once every other part asked for has answered.
 const BESIDE: Duration = Duration::from_millis(300);
-/// How long a reader is watched (their Home worked out ahead) after they last asked for it.
-const WATCHED_FOR: Duration = Duration::from_secs(1800);
+/// How long a reader is watched (their Home worked out ahead) after they last asked for it, at the loop's pace: their
+/// answer worked out again once main's state moved, or every [`RENEW`] (`AMPUP_MEMORY_HOME_WATCHED_SECS`, default 30
+/// minutes).
+static WATCHED_FOR: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+    Duration::from_secs(
+        std::env::var("AMPUP_MEMORY_HOME_WATCHED_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|s| *s > 0)
+            .unwrap_or(1800),
+    )
+});
+/// How long the readers' file listing a reader keeps them watched once [`WATCHED_FOR`] is up ([`listed`]): three of
+/// its looks ([`super::home_readers`]), so one late look doesn't let them go.
+fn listed_for() -> Duration {
+    super::home_readers::keep_warm_every() * 3
+}
+/// How old a listed reader's answer gets, once [`WATCHED_FOR`] is up, before it is worked out again
+/// (`AMPUP_MEMORY_HOME_IDLE_RENEW_SECS`, default 40 minutes): well within [`KEPT_FOR`], so their next visit, hours or
+/// days after the last, is answered from it at once. Sooner when it couldn't answer at all (dropped by a change here,
+/// a loss, a rewrite of the facts or the log): then it is worked out at the next run.
+fn idle_renew() -> Duration {
+    Duration::from_secs(
+        std::env::var("AMPUP_MEMORY_HOME_IDLE_RENEW_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|s| *s > 0)
+            .unwrap_or(2400),
+    )
+    .min(KEPT_FOR * 3 / 4)
+}
+/// How often a listed reader's kept answer is checked against main's state once [`WATCHED_FOR`] is up: what reads no
+/// state (a change here, a loss counted, its age) is told at every look.
+const IDLE_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// How soon after a run that worked out an answer none was kept to answer from (a reader's first, or one dropped)
+/// the org's next run may be, rather than [`run_every`]: a change here drops every reader's answer at once, and each
+/// visit until theirs is worked out again works its parts out itself.
+const COLD_EVERY: Duration = Duration::from_secs(5);
 /// How often a watched memory is looked at: whether a run is due, and whose answer it works out.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// How often a reader's answer is worked out again while the memory's state doesn't move: the activity and the week
@@ -218,7 +260,23 @@ struct Watched {
     superuser: bool,
     every_session: bool,
     asked: std::time::Instant,
+    /// When the readers' file last listed them ([`listed`]): none when it hasn't since they asked.
+    listed: Option<std::time::Instant>,
+    /// When their kept answer was last checked against main's state at the idle pace ([`work_ahead`]).
+    checked: Option<std::time::Instant>,
     worked: Option<Worked>,
+}
+
+impl Watched {
+    /// Asked for their Home (or primed) within [`WATCHED_FOR`]: worked out at the loop's pace.
+    fn lively(&self) -> bool {
+        self.asked.elapsed() < *WATCHED_FOR
+    }
+
+    /// Still watched: lively, or listed in the readers' file within [`listed_for`].
+    fn watched(&self) -> bool {
+        self.lively() || self.listed.is_some_and(|t| t.elapsed() < listed_for())
+    }
 }
 
 /// A watched reader's last answer worked out ahead.
@@ -333,6 +391,12 @@ async fn first_found<T>(
 /// The `wanted` parts of `key`'s kept answer, when memory lost nothing since it was worked out (see [`at_once`]).
 async fn kept(store: &Store, scope: &Scope, key: &str, wanted: &[&str]) -> Option<Value> {
     let ns = scope.namespace();
+    // None kept that could answer: said at once, without reading main's state (the answer log's read alone may wait
+    // on the catalog), so the ask goes on to its parts with no time lost.
+    if let Err(why) = AHEAD.may_peek(&ns, key, KEPT_FOR) {
+        crate::phases::mark(kept_none(why));
+        return None;
+    }
     let at = match crate::behind_own_writes(true, checked_now(store, scope)).await {
         Ok(Ok(at)) => at,
         Ok(Err(why)) => {
@@ -346,7 +410,7 @@ async fn kept(store: &Store, scope: &Scope, key: &str, wanted: &[&str]) -> Optio
         }
     };
     let Some((kept, exact, age)) = AHEAD.peek_within(&ns, key, &at, KEPT_FOR) else {
-        crate::phases::mark("home kept none");
+        crate::phases::mark("home kept none: lost since");
         return None;
     };
     let out = parts_of(&kept, wanted, age)?;
@@ -354,6 +418,17 @@ async fn kept(store: &Store, scope: &Scope, key: &str, wanted: &[&str]) -> Optio
         refresh(&ns, key);
     }
     Some(out)
+}
+
+/// The step an ask with no kept answer to answer from names ([`crate::kept_answers::Kept::may_peek`]'s why).
+fn kept_none(why: &str) -> &'static str {
+    match why {
+        "none kept" => "home kept none: none kept",
+        "changed here since" => "home kept none: changed here since",
+        "a loss counted" => "home kept none: a loss counted",
+        "too old" => "home kept none: too old",
+        _ => "home kept none",
+    }
 }
 
 /// Main's state as it is now, as a kept answer is checked against: the loss count and the facts table read first,
@@ -1299,7 +1374,8 @@ async fn shared_whole(shared: &Shared, wanted: &[&str]) -> Option<Value> {
     Some(out)
 }
 
-/// Watch the asking reader: their answer is worked out ahead from now on, until [`WATCHED_FOR`] after their last ask.
+/// Watch the asking reader: their answer is worked out ahead from now on, at the loop's pace until [`WATCHED_FOR`]
+/// after their last ask, and then while the readers' file lists them ([`listed`]).
 fn watch(
     state: &Arc<State>,
     scope: &Scope,
@@ -1308,12 +1384,41 @@ fn watch(
     superuser: bool,
     key: &str,
 ) {
+    watch_as(
+        state,
+        scope,
+        reader,
+        via,
+        superuser,
+        key,
+        std::time::Instant::now(),
+        false,
+    );
+    // Their other Studio reads too, ahead of their next visit.
+    super::home_readers::start_reads_ahead(state, scope);
+}
+
+/// `reader` watched under `key`: asked at `asked` (when new; an ask moves it on), and with `listed`, listed in the
+/// readers' file now. Starts the memory's loop when it is the first watched there.
+#[allow(clippy::too_many_arguments)]
+fn watch_as(
+    state: &Arc<State>,
+    scope: &Scope,
+    reader: crate::browse::Reader<'_>,
+    via: &SignIn,
+    superuser: bool,
+    key: &str,
+    asked: std::time::Instant,
+    listed: bool,
+) {
     let ns = scope.namespace();
+    let now = std::time::Instant::now();
     let mut all = WATCHED.lock().unwrap();
     let first = !all.contains_key(&ns);
     let readers = all.entry(ns.clone()).or_default();
     match readers.get_mut(key) {
-        Some(w) => w.asked = std::time::Instant::now(),
+        Some(w) if listed => w.listed = Some(now),
+        Some(w) => w.asked = asked,
         None => {
             readers.insert(
                 key.to_string(),
@@ -1324,7 +1429,9 @@ fn watch(
                     via: via.clone(),
                     superuser,
                     every_session: reader.every_session,
-                    asked: std::time::Instant::now(),
+                    asked,
+                    listed: listed.then_some(now),
+                    checked: None,
                     worked: None,
                 },
             );
@@ -1333,13 +1440,56 @@ fn watch(
     if first {
         tokio::spawn(crate::loads::by("home_ahead", ahead_loop(ns)));
     }
-    drop(all);
-    // Their other Studio reads too, ahead of their next visit.
-    super::home_readers::start_reads_ahead(state, scope);
 }
 
-/// Who of `ns`'s readers is watched now (asked for their Home, or was primed, less than [`WATCHED_FOR`] ago): their
-/// user ids, for the loop that makes their other Studio reads again ahead ([`super::home_readers`]).
+/// A reader the readers' file lists for `scope` ([`super::home_readers`]: who opened its Home lately, and still reads
+/// it as they did), as a warm-up would read them: watched while it lists them, so their answer is worked out ahead
+/// however long since they last asked, at the idle pace ([`idle_renew`]) once [`WATCHED_FOR`] is up. Kept under their
+/// key ([`ahead_key`]) with their standing as the directory says now, as their own ask's would be: only an ask whose
+/// key is the same is answered from it. Their key.
+pub(super) async fn listed(
+    state: &Arc<State>,
+    scope: &Scope,
+    reader: crate::browse::Reader<'_>,
+    via: &SignIn,
+    superuser: bool,
+) -> String {
+    let store = state.store.read().unwrap().clone();
+    let standing = standing(&store, scope, reader, via, superuser).await;
+    let key = ahead_key(reader, &standing);
+    // Not asked here: watched at the idle pace from the start, unless they ask.
+    let asked = std::time::Instant::now()
+        .checked_sub(*WATCHED_FOR)
+        .unwrap_or_else(std::time::Instant::now);
+    watch_as(state, scope, reader, via, superuser, &key, asked, true);
+    key
+}
+
+/// Those of `ns`'s readers watched only because the readers' file listed them, who it no longer lists under any of
+/// `keys` (they left, were disabled or forgotten, or read otherwise now): no longer listed, and let go once
+/// [`WATCHED_FOR`] after their last ask is up.
+pub(super) fn unlisted(ns: &str, keys: &HashSet<String>) {
+    if let Some(readers) = WATCHED.lock().unwrap().get_mut(ns) {
+        for (key, w) in readers.iter_mut() {
+            if !keys.contains(key) {
+                w.listed = None;
+            }
+        }
+    }
+}
+
+/// Whether anyone of `ns` is watched.
+pub(super) fn any_watched(ns: &str) -> bool {
+    WATCHED
+        .lock()
+        .unwrap()
+        .get(ns)
+        .is_some_and(|r| r.values().any(Watched::watched))
+}
+
+/// Who of `ns`'s readers is watched at the loop's pace now (asked for their Home, or was primed, less than
+/// [`WATCHED_FOR`] ago): their user ids, for the loop that makes their other Studio reads again ahead
+/// ([`super::home_readers`]).
 pub(super) fn watched_users(ns: &str) -> HashSet<String> {
     WATCHED
         .lock()
@@ -1347,7 +1497,7 @@ pub(super) fn watched_users(ns: &str) -> HashSet<String> {
         .get(ns)
         .map(|r| {
             r.values()
-                .filter(|w| w.asked.elapsed() < WATCHED_FOR)
+                .filter(|w| w.lively())
                 .map(|w| w.who.user().to_string())
                 .collect()
         })
@@ -1378,6 +1528,8 @@ async fn state_now(
 /// module's doc): none when there isn't, or it has a part asked for again still pending.
 async fn ahead(store: &Store, session: &Session, key: &str, wanted: &[&str]) -> Option<Value> {
     let ns = session.scope().namespace();
+    // None that could answer: main's state isn't read for nothing ([`kept`]).
+    AHEAD.may_peek(&ns, key, KEPT_FOR).ok()?;
     // Read behind this server's own writes, as behind another's: the mark's loss count, compared below, refuses an
     // answer from before any removal.
     let (at, _, _) = crate::behind_own_writes(true, state_now(store, session.scope()))
@@ -1502,7 +1654,7 @@ async fn ahead_loop(ns: String) {
             let Some(readers) = all.get_mut(&ns) else {
                 return;
             };
-            readers.retain(|_, w| w.asked.elapsed() < WATCHED_FOR);
+            readers.retain(|_, w| w.watched());
             if readers.is_empty() {
                 all.remove(&ns);
                 return;
@@ -1523,6 +1675,7 @@ async fn ahead_loop(ns: String) {
             continue;
         };
         let mut ran = 0;
+        let mut cold = false;
         for (key, w) in readers {
             if ran == PER_RUN {
                 break;
@@ -1532,7 +1685,10 @@ async fn ahead_loop(ns: String) {
             };
             let worked = match work_ahead(&ns, &key, &w).await {
                 Ok(None) => continue,
-                Ok(Some(worked)) => worked,
+                Ok(Some((worked, none_kept))) => {
+                    cold |= none_kept;
+                    worked
+                }
                 // A failure is a run too (it is tried again at the next, not at the next look).
                 Err(e) => {
                     eprintln!(
@@ -1558,7 +1714,17 @@ async fn ahead_loop(ns: String) {
         }
         if ran == 0 {
             run_not_made(&org, before);
+        } else if cold {
+            run_soon(&org);
         }
+    }
+}
+
+/// The run just made worked out an answer none was kept to answer from: the org's next may be [`COLD_EVERY`] after
+/// it, so every reader's answer a change here dropped is worked out again within seconds of each other.
+fn run_soon(org: &str) {
+    if let Some(t) = std::time::Instant::now().checked_sub(run_every().saturating_sub(COLD_EVERY)) {
+        RAN.lock().unwrap().insert(org.to_string(), t);
     }
 }
 
@@ -1585,15 +1751,48 @@ fn run_not_made(org: &str, last: Option<std::time::Instant>) {
 
 /// Works out `w`'s answer at main's state now, unless the one kept may still be answered and was worked out at main's
 /// state as it is now (the answer log aside), less than [`RENEW`] ago, in this hour, with every part, and needn't be
-/// worked out once more: what it worked out, if it did.
-async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<Worked>> {
+/// worked out once more: what it worked out, if it did, and whether none was kept that an ask could have been
+/// answered from. A reader watched only as listed ([`listed`]) is worked out only once their ask couldn't be answered
+/// from the answer kept, or it is [`idle_renew`] old: an ask finds it as checked here.
+async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<(Worked, bool)>> {
     let store = w.state.store.read().unwrap().clone();
+    let none_kept = AHEAD.may_peek(ns, key, KEPT_FOR).err();
+    if !w.lively() {
+        // Kept, young enough, and checked against main's state lately: nothing to read.
+        let young = none_kept.is_none() && AHEAD.may_peek(ns, key, idle_renew()).is_ok();
+        if young && w.checked.is_some_and(|t| t.elapsed() < IDLE_CHECK_EVERY) {
+            return Ok(None);
+        }
+        // As their ask checks it ([`kept`]), without pinning main or reading the shared store.
+        let answers = young
+            && match crate::behind_own_writes(true, checked_now(&store, &w.scope)).await {
+                Ok(Ok(at)) => AHEAD
+                    .peek_within(ns, key, &at, KEPT_FOR)
+                    .is_some_and(|(kept, _, _)| settled(&kept)),
+                _ => false,
+            };
+        if let Some(w) = WATCHED
+            .lock()
+            .unwrap()
+            .get_mut(ns)
+            .and_then(|r| r.get_mut(key))
+        {
+            w.checked = Some(std::time::Instant::now());
+        }
+        if answers {
+            return Ok(None);
+        }
+        // Behind the reads someone waits on: no one is waiting on this one.
+        crate::priority::pause_for_reads().await;
+    }
+    let began = std::time::Instant::now();
     let shared = shared_of(&store, w).await;
     let (at, main, session) = state_now(&store, &w.scope).await?;
     let since = week_since();
     let last = w.worked.as_ref();
     let moved = last.is_none_or(|l| l.main.as_ref() != Some(&main));
-    if !moved
+    if w.lively()
+        && !moved
         && last.is_some_and(|l| !l.again)
         && let Some((kept, _, age)) = AHEAD.peek(ns, key, &at)
         && age < RENEW
@@ -1604,7 +1803,7 @@ async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<Worked>> 
     }
     // Once more after this at the next run, unless this is that once more.
     let again = moved || last.is_none_or(|l| !l.again);
-    work_on(
+    let worked = work_on(
         ns,
         key,
         w,
@@ -1613,8 +1812,16 @@ async fn work_ahead(ns: &str, key: &str, w: &Watched) -> Result<Option<Worked>> 
         AHEAD_WAIT,
         again,
     )
-    .await
-    .map(Some)
+    .await?;
+    // One a visit couldn't have been answered from: said, never who.
+    if let Some(why) = none_kept {
+        eprintln!(
+            "home: an answer of {} worked out ahead ({why} before) in {} ms",
+            w.scope,
+            began.elapsed().as_millis()
+        );
+    }
+    Ok(Some((worked, none_kept.is_some())))
 }
 
 /// The shared store's view for `w`'s next answer, read before its state is pinned: looked in for its parts only for

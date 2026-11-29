@@ -25,8 +25,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{FACTS, Scope, Store, now_micros};
 
-/// How long a reader is kept after they last read: one who didn't read Home in a day isn't worked out for.
-pub const KEPT_FOR: Duration = Duration::from_secs(24 * 3600);
+/// How long a reader is kept after they last read: one who didn't read Home in a week isn't worked out for. A week, not
+/// a day: a reader back after a weekend, or a few days away, is still one whose Home is kept for their visit.
+pub const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// How many readers a scope keeps, the most recently seen first.
 pub const MAX_READERS: usize = 20;

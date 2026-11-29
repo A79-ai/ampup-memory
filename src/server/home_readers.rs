@@ -34,6 +34,10 @@
 //!   someone waits on, and kept as worked out ahead ([`crate::kept_answers::ahead`]): a visit is answered from them
 //!   without starting any work in the background. Their numbers then lag what was added since by at most the loop's
 //!   round (a few minutes); nothing taken away is ever answered.
+//! - **Kept watched.** While the file lists a reader who still reads the scope as they did, their Home is kept
+//!   watched ([`keep_warm`], [`home::listed`]): past the half hour above, it is worked out again only when their ask
+//!   couldn't be answered from the one kept, or it grew old, not every few minutes; their other reads are left to
+//!   their kept answers. One the file no longer lists is let go.
 //! - **Never another's.** A Home worked out here is kept under its reader's key (who they are, every group they read
 //!   as now, how they signed in, and their standing as the directory says now), as every Home worked out ahead is:
 //!   only an ask whose own key is the same is answered from it. Their other reads are made as the reader, through
@@ -220,6 +224,8 @@ pub(super) fn seen(
     superuser: bool,
 ) {
     note(state, scope, who, via, superuser, None);
+    // Kept watched from the file after this ask's watch is up.
+    start_keep_warm(state, scope);
 }
 
 /// Another Studio read `req` on `scope`'s main by `who`: noted beside them when it answers from a kept answer and
@@ -895,6 +901,84 @@ fn reads_ahead_every() -> Option<Duration> {
     (secs > 0).then(|| Duration::from_secs(secs).min(most))
 }
 
+/// How often a scope's readers' file is read to keep its readers watched ([`keep_warm`]):
+/// `AMPUP_MEMORY_HOME_KEEP_WARM_SECS`, default 300.
+pub(super) fn keep_warm_every() -> Duration {
+    Duration::from_secs(
+        std::env::var("AMPUP_MEMORY_HOME_KEEP_WARM_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|s| *s > 0)
+            .unwrap_or(300),
+    )
+}
+
+/// The scopes whose loop ([`keep_warm`]) runs, by namespace.
+static KEEPING_WARM: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Starts `scope`'s loop that keeps the readers its file lists watched ([`keep_warm`]), unless it runs.
+pub(super) fn start_keep_warm(state: &Arc<State>, scope: &Scope) {
+    if !KEEPING_WARM.lock().unwrap().insert(scope.namespace()) {
+        return;
+    }
+    let (state, scope) = (state.clone(), scope.clone());
+    tokio::spawn(crate::loads::by("home_keep_warm", keep_warm(state, scope)));
+}
+
+/// Keeps the readers `scope`'s file lists ([`crate::recent_readers`]: who opened its Home lately) watched, so their
+/// Home is worked out ahead whenever an ask of theirs couldn't be answered from the one kept (memory lost something,
+/// a change here dropped it, or it grew old), however long since they last asked ([`home::listed`]): every
+/// [`keep_warm_every`], from the file as it is then, only those who still read the scope as they did
+/// ([`reader_of`], as the warm-up reads them), each as the warm-up would ask as them. Those it no longer lists are let
+/// go ([`home::unlisted`]). Ends once the file lists no one and no one is watched; the next ask starts it again.
+/// Logs how many when that changes, never who.
+async fn keep_warm(state: Arc<State>, scope: Scope) {
+    let ns = scope.namespace();
+    let mut said = None;
+    loop {
+        match list_readers(&state, &scope).await {
+            Ok(n) => {
+                if said != Some(n) {
+                    eprintln!("home readers of {scope}: {n} kept watched as the file lists them");
+                    said = Some(n);
+                }
+                if n == 0 && !home::any_watched(&ns) {
+                    KEEPING_WARM.lock().unwrap().remove(&ns);
+                    return;
+                }
+            }
+            Err(e) => eprintln!("home readers of {scope} not read to keep them watched: {e:#}"),
+        }
+        tokio::time::sleep(keep_warm_every()).await;
+    }
+}
+
+/// One look of [`keep_warm`]: how many readers the file lists who still read `scope` as they did.
+async fn list_readers(state: &Arc<State>, scope: &Scope) -> Result<usize> {
+    let store = state.store.read().unwrap().clone();
+    let written = store.recent_readers_held(scope).await?;
+    sync_closures(state).await?;
+    let dir = match state.fixed() {
+        true => None,
+        false => Some(crate::people::directory::Directory::behind(&store).await?),
+    };
+    let mut keys = HashSet::new();
+    for r in &written {
+        let Some((who, via)) = reader_of(state, dir.as_ref(), scope, r) else {
+            continue;
+        };
+        // No one written down reads as a superuser.
+        let every_session = every_session(&store, scope, &who, &via, false).await;
+        let reader = crate::browse::Reader {
+            who: &who,
+            every_session,
+        };
+        keys.insert(home::listed(state, scope, reader, &via, false).await);
+    }
+    home::unlisted(&scope.namespace(), &keys);
+    Ok(keys.len())
+}
+
 /// One reader's reads made again ahead at a time across the server ([`reads_ahead`]), whatever the scopes.
 static AHEAD_TURN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
@@ -1030,6 +1114,8 @@ pub(super) async fn prime_readers(
             return;
         }
     };
+    // Kept watched from the file once primed, whether or not the warm-up has time to prime them.
+    start_keep_warm(state, scope);
     // The closures as the directory holds them now, which the readers' groups are worked out from.
     if let Err(e) = sync_closures(state).await {
         eprintln!("warm-up: the closures not read to prime {scope}'s Home readers with: {e:#}");
