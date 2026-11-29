@@ -11278,7 +11278,45 @@ impl Store {
     /// deletes gets a new key, so anything derived from its old rows reads as stale. Metadata
     /// is reused within the staleness window and decoded files are cached until they leave the
     /// current snapshot or get indexed.
+    ///
+    /// A held plan may name a file another process has deleted since: a rewrite (an erasure, a forget, a purge, a
+    /// compaction) deletes the files it replaced at once, and this server serves its plan for up to the hard
+    /// staleness limit while a newer one is read in the background. A read that meets such a file drops the plan
+    /// and reads once more from a plan of the table as it is now, rather than failing every search of the scope
+    /// until the background refresh lands.
     pub async fn fact_files(
+        &self,
+        scope: &Scope,
+        skip: &HashSet<String>,
+    ) -> Result<(HashSet<String>, Vec<(String, Arc<Vec<RecordBatch>>)>)> {
+        match self.fact_files_once(scope, skip).await {
+            Err(e) if missing_data_file(&e) => {
+                let ns = scope.namespace();
+                eprintln!(
+                    "memstore: {ns}: a data file of the facts plan is gone ({}): planning the table again",
+                    e.root_cause()
+                );
+                self.drop_facts_plan(&ns);
+                self.fact_files_once(scope, skip).await
+            }
+            r => r,
+        }
+    }
+
+    /// Forget the facts plan held for `ns`, so the next read plans the table as the catalog has it now. A
+    /// background plan refresh under way doesn't put back the plan it started from.
+    fn drop_facts_plan(&self, ns: &str) {
+        *self
+            .plan_generation
+            .lock()
+            .unwrap()
+            .entry(ns.into())
+            .or_default() += 1;
+        self.plans.lock().unwrap().remove(ns);
+    }
+
+    /// [`Store::fact_files`], from the plan held now.
+    async fn fact_files_once(
         &self,
         scope: &Scope,
         skip: &HashSet<String>,
@@ -14980,6 +15018,16 @@ impl Catalog for PinnedCatalog<'_> {
     async fn update_table(&self, commit: iceberg::TableCommit) -> iceberg::Result<Table> {
         self.inner.update_table(commit).await
     }
+}
+
+/// A read failed on a table data file that is no longer there (another process's rewrite deleted it).
+fn missing_data_file(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<opendal::Error>()
+            .is_some_and(|o| o.kind() == opendal::ErrorKind::NotFound)
+            || c.downcast_ref::<std::io::Error>()
+                .is_some_and(|i| i.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// A commit lost a race on the table's snapshot (the catalog rejected its requirements).
