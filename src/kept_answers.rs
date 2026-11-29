@@ -405,6 +405,19 @@ pub fn changed(ns: &str, why: &str) {
         .entry(ns.to_string())
         .or_default() += 1;
     eprintln!("kept answers of {ns} worked out again on their next read: {why}");
+    // No one listening is no one to tell.
+    let _ = CHANGES.send(ns.to_string());
+}
+
+/// The namespaces [`changed`] dropped the kept answers of, as it drops them.
+static CHANGES: LazyLock<tokio::sync::broadcast::Sender<String>> =
+    LazyLock::new(|| tokio::sync::broadcast::channel(64).0);
+
+/// The namespaces whose kept answers [`changed`] drops from now on, as it drops them: for what works some of them out
+/// again in the background before their readers come back ([`crate::lessons::again_after_changes`]). A receiver that
+/// falls behind is told it lagged, not given every namespace.
+pub fn changes() -> tokio::sync::broadcast::Receiver<String> {
+    CHANGES.subscribe()
 }
 
 /// An answer being worked out, for the reads that want the same.

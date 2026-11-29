@@ -2041,6 +2041,14 @@ pub async fn serve_with(
                 "keep_fresh",
                 keep_tables_fresh(st.clone()),
             ));
+            // The lessons its readers asked for, worked out again after a change drops them (`lessons`).
+            let lessons_st = st.clone();
+            tokio::spawn(crate::loads::by(
+                "kept_refresh",
+                crate::lessons::again_after_changes(move || {
+                    lessons_st.store.read().unwrap().clone()
+                }),
+            ));
             tokio::spawn(crate::loads::by("keep_warm", keep_warm(st)));
         });
     }
