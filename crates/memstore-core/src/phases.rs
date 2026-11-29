@@ -3,10 +3,16 @@
 //! line lists them as milliseconds since the request began. Outside a timed request a mark does nothing.
 
 use std::cell::RefCell;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// A request's marks: when it began, and each step as (prefix, step, ms since). Shared, so a task the request spawns
+/// for part of its work ([`carry`]) marks the same list.
+type Marks = Arc<Mutex<(Instant, Vec<(&'static str, &'static str, u128)>)>>;
+
 tokio::task_local! {
-    static MARKS: RefCell<(Instant, Vec<(&'static str, u128)>)>;
+    /// The request's marks, and the prefix this task's marks take ("" in the request's own task).
+    static MARKS: (Marks, &'static str);
     static STUDIO_READ: RefCell<Option<StudioRead>>;
 }
 
@@ -25,16 +31,18 @@ pub struct StudioRead {
 
 /// Runs `f` with marks recorded, and returns its output with what was seen of it.
 pub async fn timed<F: std::future::Future>(f: F) -> (F::Output, Timed) {
+    let marks: Marks = Arc::new(Mutex::new((Instant::now(), vec![])));
     MARKS
-        .scope(RefCell::new((Instant::now(), vec![])), async move {
+        .scope((marks, ""), async move {
             STUDIO_READ
                 .scope(RefCell::new(None), async move {
                     let out = f.await;
-                    let marks = MARKS.with(|m| {
-                        m.borrow()
+                    let marks = MARKS.with(|(m, _)| {
+                        m.lock()
+                            .unwrap()
                             .1
                             .iter()
-                            .map(|(what, ms)| format!("{what} {ms}"))
+                            .map(|(prefix, what, ms)| format!("{prefix}{what} {ms}"))
                             .collect::<Vec<_>>()
                             .join(", ")
                     });
@@ -60,14 +68,30 @@ pub fn studio_read(op: &'static str, org: &str) {
 /// Notes that the timed request (if any) reached `what`.
 pub fn mark(what: &'static str) {
     crate::running::at(what);
-    let _ = MARKS.try_with(|m| {
-        let mut m = m.borrow_mut();
+    let _ = MARKS.try_with(|(m, prefix)| {
+        let mut m = m.lock().unwrap();
         let ms = m.0.elapsed().as_millis();
-        m.1.push((what, ms));
+        m.1.push((prefix, what, ms));
     });
 }
 
 /// How long ago the timed request (if any) began: none outside one.
 pub fn elapsed() -> Option<std::time::Duration> {
-    MARKS.try_with(|m| m.borrow().0.elapsed()).ok()
+    MARKS.try_with(|(m, _)| m.lock().unwrap().0.elapsed()).ok()
+}
+
+/// `f`, to run on a task of its own for the timed request this is called in (if any): its marks go to the
+/// request's line, each starting `prefix` (a hook's advice step, which the request waits for only so long, marks
+/// as `step: `). A mark made after the line is written is dropped.
+pub fn carry<F: std::future::Future>(
+    prefix: &'static str,
+    f: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let marks = MARKS.try_with(|(m, _)| m.clone()).ok();
+    async move {
+        match marks {
+            Some(m) => MARKS.scope((m, prefix), f).await,
+            None => f.await,
+        }
+    }
 }

@@ -17917,7 +17917,7 @@ async fn advise_tool(
             };
             let (tx, mut rx) = tokio::sync::oneshot::channel();
             let began = Instant::now();
-            let step = crate::advice_route::carry_repo(step);
+            let step = crate::phases::carry("step: ", crate::advice_route::carry_repo(step));
             crate::log_org::spawn(crate::advice_lookups::carry(async move {
                 let out = step.await;
                 if let Err((text, resolved, (store, session, who, args))) = tx.send(out) {
@@ -17983,6 +17983,7 @@ async fn advise_tool(
         (Some(_), Some(sid)) => late_or(store, scope, who, sid, args, text).await,
         _ => text,
     };
+    crate::phases::mark("late checked");
     let suggestions = public_suggestions(
         store,
         scope,
@@ -17991,6 +17992,7 @@ async fn advise_tool(
         args,
     )
     .await;
+    crate::phases::mark("suggestions");
     let text = crate::public_capabilities::append_text(text, &suggestions, args);
     // A session this call opened (the agent skipped start_session) named its task: none are owed in it.
     if id.is_none()
@@ -18270,6 +18272,7 @@ async fn session_fire(
     }
     // The session first: a stranger to it is told no more than that, whatever the server runs.
     let mut l = crate::sessions::active(store, session.scope(), who, id).await?;
+    crate::phases::mark("session read");
     recorder_writes(via, &l)?;
     // The conversation so far, with the event (a harness's Stop sends it every few minutes): kept, with no model
     // call, and the row read again so steps that landed while it was kept aren't lost.
@@ -18296,7 +18299,9 @@ async fn session_fire(
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError(NO_ROUTER.into()).into());
     };
-    crate::sessions::fire(store, session.scope(), who, &router, l, event).await
+    let fired = crate::sessions::fire(store, session.scope(), who, &router, l, event).await;
+    crate::phases::mark("fired");
+    fired
 }
 
 /// Ends session `args.session_id` of the caller (`crate::sessions::end`), opening it first if the caller named

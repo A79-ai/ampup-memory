@@ -3731,6 +3731,7 @@ pub async fn fire(
 ) -> Result<Fired> {
     let id = l.answer_id.clone();
     let fired = fire_now(store, scope, who, cx, l, event).await?;
+    crate::phases::mark("fired now");
     if fired.op != Op::None {
         return Ok(fired);
     }
@@ -3768,7 +3769,9 @@ async fn fire_now(
     let Some(k) = s.served.last().cloned() else {
         return Ok(none);
     };
-    let Some(note) = served_note(store, scope, who, &k).await? else {
+    let note = served_note(store, scope, who, &k).await?;
+    crate::phases::mark("served note read");
+    let Some(note) = note else {
         return Ok(none);
     };
     let triggers = crate::advice::triggers(&note);
