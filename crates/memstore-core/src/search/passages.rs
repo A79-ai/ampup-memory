@@ -769,6 +769,11 @@ pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, u
     if merged > 0 || compacted || dropped > 0 {
         DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         OPEN.lock().unwrap().remove(&p_uri);
+        // Other servers open the new version once the manifest says so (`search::record_tidied`).
+        if let Some(d) = open(&p_uri).await? {
+            let versions = [("passages".to_string(), d.version().version)].into();
+            search::record_tidied(&dir_uri(store, scope), versions).await?;
+        }
     }
     Ok((merged, usize::from(compacted), dropped))
 }
@@ -793,7 +798,11 @@ async fn record_coverage(
 /// the store's staleness window.
 struct OpenIndex {
     checked: std::time::Instant,
+    /// When these handles were opened (`checked` moves on each re-check that finds them current).
+    loaded: std::time::Instant,
     files_version: Option<u64>,
+    /// The version of the index manifest when the handles were last found current (see `search::recheck`).
+    manifest_version: Option<u64>,
     passages: Option<Dataset>,
     held: Arc<HashSet<String>>,
 }
@@ -832,6 +841,30 @@ async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
     recheck(store, scope, cached).await
 }
 
+/// After a read of the scope's current passage index failed with `e`: when a file it read is no longer there, the
+/// held handle is dropped (unless opened in the last 30 s) and the next read opens the index as it is now, as for
+/// the facts index (`search::reload_if_missing`). Returns whether the read is worth trying again (no handle
+/// opened in the last 30 s is held).
+pub(crate) fn reload_if_missing(store: &Store, scope: &Scope, e: &anyhow::Error) -> bool {
+    if !search::missing_file(e) {
+        return false;
+    }
+    let p_uri = uri(store, scope, "passages");
+    let mut open = OPEN.lock().unwrap();
+    let stale = open
+        .get(&p_uri)
+        .is_some_and(|o| o.loaded.elapsed() >= std::time::Duration::from_secs(30));
+    if stale {
+        open.remove(&p_uri);
+        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        eprintln!(
+            "memstore: {scope}: {}: opening the passage index again",
+            e.root_cause()
+        );
+    }
+    !open.contains_key(&p_uri)
+}
+
 /// Passage indexes whose re-check is under way.
 static RECHECKING: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
@@ -844,7 +877,8 @@ static DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static TURNS: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// The passage index as it is now: `cached`'s handles when `files` hasn't changed, else opened again. One at a
+/// The passage index as it is now: `cached`'s handles when neither `files` nor `passages` has changed (the latter
+/// looked at when the index manifest moved, as for the facts index: `search::recheck`), else opened again. One at a
 /// time per index, as for the facts index (`search::recheck`): one that waited for its turn takes what the one
 /// before it opened, if that one finished after it asked, rather than open and load the same version again (its
 /// keyword postings take a second or two, and every search of the scope after an idle spell asks at once).
@@ -870,18 +904,32 @@ async fn recheck(
     }
     let cached = current.or(cached);
     let dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
+    // The manifest before the parts: a record that lands after them is seen as a change at the next check.
+    let manifest_version = search::manifest_version(&dir_uri(store, scope)).await?;
     let files = open(&f_uri).await?;
     let version = files.as_ref().map(|f| f.version().version);
+    let same = match &cached {
+        Some(o) if o.files_version == version => {
+            o.manifest_version == manifest_version
+                || open(&p_uri).await?.map(|d| d.version().version)
+                    == o.passages.as_ref().map(|d| d.version().version)
+        }
+        _ => false,
+    };
     let fresh = match cached {
-        Some(o) if o.files_version == version => OpenIndex {
+        Some(o) if same => OpenIndex {
             checked: std::time::Instant::now(),
+            loaded: o.loaded,
             files_version: version,
+            manifest_version,
             passages: o.passages.clone(),
             held: o.held.clone(),
         },
         _ => OpenIndex {
             checked: std::time::Instant::now(),
+            loaded: std::time::Instant::now(),
             files_version: version,
+            manifest_version,
             // `files` is written last, so without it the first build (of a new scope, or after a forget or a purge
             // dropped the index) is still under way: `passages` may exist with no full-text index yet, and a keyword
             // query on it fails. Nothing is trusted from it until `files` lands; episodes are read directly.
@@ -1008,7 +1056,9 @@ async fn index_for(
     let Some(c) = &pin.passages else {
         return Ok(Arc::new(OpenIndex {
             checked: std::time::Instant::now(),
+            loaded: std::time::Instant::now(),
             files_version: None,
+            manifest_version: None,
             passages: None,
             held: Arc::default(),
         }));
@@ -1022,7 +1072,9 @@ async fn index_for(
     let files = search::checkout(&dir, c, "files").await?;
     let o = Arc::new(OpenIndex {
         checked: std::time::Instant::now(),
+        loaded: std::time::Instant::now(),
         files_version: files.as_ref().map(|f| f.version().version),
+        manifest_version: None,
         passages: search::checkout(&dir, c, "passages").await?,
         held: Arc::new(match &files {
             Some(f) => search::covered(f).await?,
@@ -1103,6 +1155,27 @@ pub fn query_terms(text: &str, extra: &[String]) -> HashSet<String> {
 /// without text.
 #[allow(clippy::too_many_arguments)]
 pub async fn search(
+    store: &Store,
+    scope: &Scope,
+    vis: &Vis,
+    pin: Option<&search::IndexPin>,
+    who: &Principal,
+    text: Option<&str>,
+    extra: &[String],
+    filter: &PassageFilter,
+    k: usize,
+    rank: search::Rank,
+) -> Result<Vec<PassageHit>> {
+    let once = || search_once(store, scope, vis, pin, who, text, extra, filter, k, rank);
+    match once().await {
+        // A handle to a version since dropped is opened again, and the search run once more.
+        Err(e) if pin.is_none() && reload_if_missing(store, scope, &e) => once().await,
+        r => r,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_once(
     store: &Store,
     scope: &Scope,
     vis: &Vis,
