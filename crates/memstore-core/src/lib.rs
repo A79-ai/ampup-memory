@@ -13672,6 +13672,8 @@ fn qa_log_schema() -> Result<Schema> {
         // The skills its agent loaded itself (a Claude Code `Skill` call), as a JSON array of their names, read from
         // its transcript as it ended: what a repository's skills are graded by.
         ("skills", false, PrimitiveType::String),
+        // The repository it ran in, by name (its hook's `repo`): what advice learned from it applies to.
+        ("repo", false, PrimitiveType::String),
     ])
 }
 

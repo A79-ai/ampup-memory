@@ -10669,6 +10669,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "clear_empty_sessions",
     "mark_automated_sessions",
     "name_session_tasks",
+    "tag_session_repos",
     "hold_advice",
     "ratify_advice",
     "write_advice",
@@ -12042,6 +12043,7 @@ async fn directory_change(
     if req["op"] == "clear_empty_sessions"
         || req["op"] == "mark_automated_sessions"
         || req["op"] == "name_session_tasks"
+        || req["op"] == "tag_session_repos"
     {
         // Sessions that ended with nothing asked and nothing kept, ended `empty` as they would end now
         // (`crate::sessions::clear_empty`), the sessions `ids` names marked automated, out of advice
@@ -12083,6 +12085,17 @@ async fn directory_change(
             crate::sessions::clear_empty(&store, &scope, who.user(), dry_run).await?
         } else if req["op"] == "name_session_tasks" {
             crate::sessions::name_tasks(&store, &scope, who.user(), dry_run).await?
+        } else if req["op"] == "tag_session_repos" && !superuser {
+            // It reads every person's remembered sources (`crate::sessions::tag_repos`): the operator's alone.
+            return Err(Refused(format!(
+                "{} may not tag org {org}'s sessions with their repositories (only the platform's operators may)",
+                who.user()
+            ))
+            .into());
+        } else if req["op"] == "tag_session_repos" {
+            // Ended sessions given the repository their hook remembered them under
+            // (`crate::sessions::tag_repos`), so advice learned from them is served in that repository.
+            crate::sessions::tag_repos(&store, &scope, who.user(), dry_run).await?
         } else {
             let ids: std::collections::BTreeSet<String> =
                 serde_json::from_value(req["ids"].clone())

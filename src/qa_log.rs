@@ -146,6 +146,10 @@ pub struct SessionPart {
     /// gives, or `test`, which reads advice and teaches nothing ([`crate::sessions::split`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<String>,
+    /// The repository it ran in, by name, lowercased (`start_session`'s `repo`, [`crate::advice::repo_key`]): a
+    /// line of advice learned only from sessions in one repository is served only in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     /// The skills its agent loaded itself (a Claude Code `Skill` call), by name, read from its transcript as it
     /// ended ([`crate::skill_review::uses_in`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1366,6 +1370,7 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
         let (ended_by, fires, branch) = (oo("ended_by"), oo("fires"), oo("branch"));
         let (served_versions, lookups, prs) = (oo("served_versions"), oo("lookups"), oo("prs"));
         let (thread, split, skills) = (oo("thread"), oo("split"), oo("skills"));
+        let repo = oo("repo");
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -1432,6 +1437,7 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
                             .unwrap_or_default(),
                         thread: thread[i].clone(),
                         split: split[i].clone(),
+                        repo: repo[i].clone(),
                         skills: skills[i]
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok())
@@ -1788,6 +1794,7 @@ impl StoreQaLog for Store {
                 ),
                 ("thread", opt(&|l| sp(l, &|s| s.thread.clone()))),
                 ("split", opt(&|l| sp(l, &|s| s.split.clone()))),
+                ("repo", opt(&|l| sp(l, &|s| s.repo.clone()))),
                 (
                     "skills",
                     opt(&|l| {

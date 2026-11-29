@@ -335,6 +335,10 @@ pub(crate) struct BasisMeta {
     pub because: String,
     /// Full run IDs the item cited, comma-joined (empty when it cites only the procedures).
     pub runs: String,
+    /// The repository every run it cites ran in, when they all ran in the same one ([`crate::advice::repo_key`]):
+    /// a line learned in one repository alone, served only to sessions in it. Empty when its runs span several, one
+    /// ran in none, or it cites only the procedures.
+    pub repo: String,
 }
 
 /// Escapes `-->` in a string for safe embedding inside an HTML comment.
@@ -372,6 +376,7 @@ pub(crate) fn extract_basis_meta(text: &str) -> Option<BasisMeta> {
             basis: v["b"].as_str().unwrap_or("observed").to_string(),
             because: v["c"].as_str().unwrap_or("").to_string(),
             runs: v["r"].as_str().unwrap_or("").to_string(),
+            repo: v["p"].as_str().unwrap_or("").to_string(),
         });
     }
     found
@@ -383,7 +388,10 @@ pub(crate) fn with_meta_id(text: &str, id: &str, meta: Option<&BasisMeta>) -> St
     let t = without_ids(text);
     let comment = match meta.filter(|m| !m.basis.is_empty()) {
         Some(m) => {
-            let json = serde_json::json!({"b": m.basis, "c": m.because, "r": m.runs});
+            let mut json = serde_json::json!({"b": m.basis, "c": m.because, "r": m.runs});
+            if !m.repo.is_empty() {
+                json["p"] = serde_json::json!(m.repo);
+            }
             let json_str = serde_json::to_string(&json)
                 .unwrap_or_default()
                 .replace("-->", "—>");

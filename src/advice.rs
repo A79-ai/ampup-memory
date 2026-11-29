@@ -1158,6 +1158,32 @@ struct Run {
     /// The version of each note its session was served (note key → the note document's episode id): which of a
     /// note's two versions on trial it had ([`Trial`]).
     versions: BTreeMap<String, String>,
+    /// The repository its session ran in, as its record names it ([`repo_in`]), by [`repo_key`].
+    repo: Option<String>,
+}
+
+/// The key a repository is matched by: its name, lowercased, without its owner (`acme/API` is `api`). A session's
+/// hook names its repository by name at one call (`crate::advice_route::repo_arg`) and as `owner/name` at another,
+/// and a session record keeps the latter ([`repo_in`]). None for a name of anything but letters, digits, `.`, `_` and
+/// `-` (at most 100): it is written into the notes a whole team is served ([`curate::BasisMeta::repo`]), and comes
+/// from what a caller sent.
+pub(crate) fn repo_key(repo: &str) -> Option<String> {
+    let name = repo.trim().rsplit('/').next()?.trim().to_lowercase();
+    let fine = !name.is_empty()
+        && name.len() <= 100
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    fine.then_some(name)
+}
+
+/// The repository a session record's body names (its `Repo: ` line, before its task: `crate::sessions`), by
+/// [`repo_key`].
+fn repo_in(body: &str) -> Option<String> {
+    let (head, _) = body.split_once("\nTrace:\n").unwrap_or((body, ""));
+    head.lines()
+        .find_map(|l| l.strip_prefix("Repo: "))
+        .and_then(repo_key)
 }
 
 /// A rewarded run's reward and the advice it was served, for what later came of a note
@@ -1696,6 +1722,12 @@ async fn runs_and_overrides(
                 given,
                 train,
                 versions,
+                repo: l.session.as_ref().and_then(|s| s.repo.clone()).or_else(|| {
+                    l.episodes
+                        .last()
+                        .and_then(|e| bodies.get(e))
+                        .and_then(|b| repo_in(&String::from_utf8_lossy(b)))
+                }),
             }]
         })
         .collect();
@@ -1850,6 +1882,11 @@ fn task_runs(l: &crate::qa_log::Logged, body: &str, graded: &[(usize, usize, boo
                     .as_ref()
                     .map(|s| s.served_versions.clone())
                     .unwrap_or_default(),
+                repo: l
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.repo.clone())
+                    .or_else(|| repo_in(body)),
             })
         })
         .collect()
@@ -3718,8 +3755,24 @@ fn names_mechanism(cause: &str) -> bool {
 /// permanent id. `item_id` returns `None` for placeholders (the space after `<!--i:` means the first token
 /// is empty), so they don't collide with real ids and are stripped cleanly by `without_ids`.
 fn basis_placeholder(meta: &curate::BasisMeta) -> String {
-    let json = serde_json::json!({"b": meta.basis, "c": meta.because, "r": meta.runs});
-    format!(" <!--i: {}-->", json)
+    let mut json = serde_json::json!({"b": meta.basis, "c": meta.because, "r": meta.runs});
+    if !meta.repo.is_empty() {
+        json["p"] = json!(meta.repo);
+    }
+    format!(" <!--i: {}-->", json.to_string().replace("-->", "—>"))
+}
+
+/// The repository every one of `runs` ran in, when there are some and all ran in the same one; else empty. An item
+/// they back was learned there alone ([`curate::BasisMeta::repo`]).
+fn one_repo<'a>(runs: impl IntoIterator<Item = &'a Run>) -> String {
+    let mut repos = runs.into_iter().map(|r| r.repo.as_deref());
+    let Some(Some(first)) = repos.next() else {
+        return String::new();
+    };
+    match repos.all(|r| r == Some(first)) {
+        true => first.to_string(),
+        false => String::new(),
+    }
 }
 
 /// `note`'s items of [`GATED`] sections, each without what it cites ([`cited`]), kept only where it rests on runs
@@ -3759,19 +3812,28 @@ fn gated(
         };
         if min_people <= 1 {
             // For a person's own note, still embed basis metadata so the reason is recorded.
-            let run_ids = cites
+            let from: Vec<&Run> = cites
                 .as_ref()
                 .map(|(rs, _)| {
                     rs.iter()
-                        .filter_map(|n| shown.get(n.checked_sub(1)?).map(|r| r.id.as_str()))
-                        .collect::<Vec<_>>()
-                        .join(",")
+                        .filter_map(|n| shown.get(n.checked_sub(1)?))
+                        .copied()
+                        .collect()
                 })
                 .unwrap_or_default();
+            let run_ids = from
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
             let meta = curate::BasisMeta {
                 basis: basis.to_string(),
                 because: curate::escape_comment(because_text.as_deref().unwrap_or("")),
                 runs: run_ids,
+                repo: match cites.as_ref().is_some_and(|(_, procedures)| *procedures) {
+                    true => String::new(),
+                    false => one_repo(from.iter().copied()),
+                },
             };
             let placeholder = basis_placeholder(&meta);
             if section == "Steps" {
@@ -3813,6 +3875,11 @@ fn gated(
             basis: basis.to_string(),
             because: curate::escape_comment(because_text.as_deref().unwrap_or("")),
             runs: run_ids,
+            // Taken from the procedures too, it was learned in more than one repository's work.
+            repo: match procedures {
+                true => String::new(),
+                false => one_repo(from.iter().copied()),
+            },
         };
         let placeholder = basis_placeholder(&meta);
         Some(format!("{text}{placeholder}"))
@@ -4419,7 +4486,7 @@ const UNSERVED: [&str; 2] = ["Evidence", "Freshness"];
 /// A note as an agent is served it on `today`: [`fresh`], without its items' ids ([`curate::item_id`]), the
 /// sections kept for its trail ([`UNSERVED`]) or any line that is no part of an item ([`strays`]).
 pub(crate) fn served_text(note: &str, today: chrono::NaiveDate) -> String {
-    let note = fresh(note, today);
+    let note = fresh(&in_session_repo(note), today);
     let stray: BTreeSet<usize> = strays(&note).into_iter().map(|(i, _)| i).collect();
     let kept: Vec<&str> = note
         .lines()
@@ -4550,6 +4617,32 @@ fn stamp_ids(note: &str, key: &str) -> String {
     .0
 }
 
+/// `note` with each item that names no repository ([`curate::BasisMeta::repo`]) but whose cited runs are all in
+/// `runs` tagged with the one they all ran in, if they did: notes written before items named one get it as their
+/// situation is next learned, with no model call.
+fn tag_repos(note: &str, runs: &HashMap<&str, &Run>) -> String {
+    map_items(note, |_, item| {
+        let (Some(id), Some(mut meta)) = (curate::item_id(item), curate::extract_basis_meta(item))
+        else {
+            return Some(item.to_string());
+        };
+        if !meta.repo.is_empty() || meta.runs.is_empty() {
+            return Some(item.to_string());
+        }
+        let from: Option<Vec<&Run>> = meta
+            .runs
+            .split(',')
+            .map(|r| runs.get(r.trim()).copied())
+            .collect();
+        meta.repo = from.map(one_repo).unwrap_or_default();
+        Some(match meta.repo.is_empty() {
+            true => item.to_string(),
+            false => curate::with_meta_id(item, id, Some(&meta)),
+        })
+    })
+    .0
+}
+
 /// Whether some item of a [`KINDED`] section of `note` has no id yet.
 fn unstamped(note: &str) -> bool {
     let any = std::cell::Cell::new(false);
@@ -4560,6 +4653,48 @@ fn unstamped(note: &str) -> bool {
         Some(item.to_string())
     });
     any.get()
+}
+
+/// `note` without the items learned in another repository alone ([`curate::BasisMeta::repo`]) than `repo`, the one
+/// the session it is served to runs in. A broad kind of task (opening a pull request, running the checks) gathers
+/// runs from every repository a team works in, and its note's steps name each one's commands, files and services:
+/// served whole, an agent in one repository was handed another's. An item learned across repositories, or naming
+/// none, stays.
+pub(crate) fn for_repo(note: &str, repo: &str) -> String {
+    let Some(here) = repo_key(repo) else {
+        return note.to_string();
+    };
+    map_items(note, |_, item| {
+        match curate::extract_basis_meta(item).filter(|m| !m.repo.is_empty()) {
+            Some(m) if m.repo != here => None,
+            _ => Some(item.to_string()),
+        }
+    })
+    .0
+}
+
+/// [`for_repo`] for the repository the session being served runs in, when its hook said
+/// ([`crate::advice_route::session_repo`]); `note` as it is otherwise.
+pub(crate) fn in_session_repo(note: &str) -> String {
+    let Some(repo) = crate::advice_route::session_repo() else {
+        return note.to_string();
+    };
+    let kept = for_repo(note, &repo);
+    let (before, after) = (note_items(note).len(), note_items(&kept).len());
+    if after < before {
+        eprintln!(
+            "advice: {} of {before} items learned in other repositories left out for {repo}",
+            before - after
+        );
+    }
+    kept
+}
+
+/// Whether `note` has items and every one was learned in another repository than the session's ([`in_session_repo`]).
+fn all_elsewhere(note: &str) -> bool {
+    crate::advice_route::session_repo().is_some_and(|repo| {
+        !note_items(note).is_empty() && note_items(&for_repo(note, &repo)).is_empty()
+    })
 }
 
 /// A note as served on `today`: without its `[state]` items older than [`state_days`], its items' ids kept.
@@ -5771,7 +5906,7 @@ async fn learn_space(
                     && !pass.rewrite.contains(&k)
                     && !pass.written_now.contains(&k) =>
             {
-                let text = stamp_ids(&text, &k);
+                let text = tag_repos(&stamp_ids(&text, &k), &by_id);
                 let (text, _) = curb(&text, &format!("{}{k}", space.tag()), &tally, today, true);
                 docs.push(
                     Episode::sourced(&space.source, text.as_bytes(), &entries)
@@ -5795,7 +5930,7 @@ async fn learn_space(
             Ok(Some((text, edits, backed_step))) => {
                 let whole = edits.is_none();
                 // Each item keeps its id, and a new one gets its own.
-                let text = stamp_ids(&text, &k);
+                let text = tag_repos(&stamp_ids(&text, &k), &by_id);
                 // Within its budget, without the items agents kept doing anyway ([`curb`]).
                 let (text, cut) = curb(&text, &format!("{}{k}", space.tag()), &tally, today, true);
                 if cut.redundant + cut.over_budget > 0 {
@@ -5886,6 +6021,7 @@ async fn learn_space(
             text = stamp_ids(&text, k);
             done.stamped += 1;
         }
+        text = tag_repos(&text, &by_id);
         if !map.held.contains(k) && !map.admin.contains_key(k) {
             let (curbed, cut) = curb(&text, &format!("{}{k}", space.tag()), &tally, today, false);
             if cut.redundant + cut.over_budget > 0 {
@@ -6877,12 +7013,15 @@ async fn route(
                 if found.is_none() {
                     found = session.document(store, who, &space.note(key), None).await?;
                 }
-                found.map(|(id, _, b)| {
+                found.and_then(|(id, _, b)| {
+                    let note = String::from_utf8_lossy(&b);
+                    // Every lesson of it learned in another repository: not this session's note.
+                    if all_elsewhere(&note) {
+                        eprintln!("advice: {key}'s every item is another repository's: not served");
+                        return None;
+                    }
                     version = Some(id);
-                    served_text(
-                        &String::from_utf8_lossy(&b),
-                        chrono::Utc::now().date_naive(),
-                    )
+                    Some(served_text(&note, chrono::Utc::now().date_naive()))
                 })
             } else {
                 None

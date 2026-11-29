@@ -602,6 +602,7 @@ pub async fn start(
             acl: acl.to_vec(),
             thread,
             split: split.map(String::from),
+            repo: crate::advice_route::repo_arg(args).and_then(|r| crate::advice::repo_key(&r)),
             ..Default::default()
         }),
         ..Default::default()
@@ -1147,6 +1148,93 @@ pub async fn name_tasks(
         *counts.entry(l.asker.clone()).or_insert(0) += 1;
         if !dry_run {
             l.question = crate::hook::redact(&head(&ask, MAX_CONTEXT));
+            hold(&mut buffer, store, scope, actor, l);
+        }
+    }
+    drop(buffer);
+    drop(settling);
+    Ok(counts)
+}
+
+/// Ended sessions that name no repository ([`SessionPart::repo`]: started before sessions kept one, or by a client
+/// that sent none), given the one their conversation ran in, as its hook remembered it: a harness's hook remembers
+/// the conversation under `<harness>:<repo>:<conversation id>`, signed by its person, and the session's `thread` is
+/// that conversation id. Only a remembered episode its own person signed names a session's repository. Per person,
+/// how many were given one; a dry run counts them. It reads every person's remembered sources (never their bodies),
+/// so only the platform's operators run it.
+pub async fn tag_repos(
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    dry_run: bool,
+) -> Result<BTreeMap<String, usize>> {
+    let untagged = |l: &Logged| {
+        l.session
+            .as_ref()
+            .is_some_and(|s| s.ended_at.is_some() && s.repo.is_none() && s.thread.is_some())
+            && !discarded(l)
+    };
+    // With the rows this server holds still: a session ended a moment ago is tagged too.
+    let logged: Vec<Logged> = list(store, scope)
+        .await?
+        .into_iter()
+        .filter(untagged)
+        .collect();
+    let settling = SETTLING.read().await;
+    // (person, conversation id) → repository, from the sources alone: no body is read.
+    let prefix = format!("{}:", crate::REMEMBER_SOURCE);
+    let all = Principal::new(actor, &[]).reading_all();
+    let pinned = store.pin(scope, MAIN).await?;
+    let mut repos: BTreeMap<(&str, String), String> = BTreeMap::new();
+    let sources = pinned.sourced(store, &all, &[&prefix]).await?;
+    for l in &logged {
+        let Some(thread) = l.session.as_ref().and_then(|s| s.thread.as_deref()) else {
+            continue;
+        };
+        let signed = format!("{prefix}{}:", l.asker);
+        let tail = format!(":{thread}");
+        // A hook's own note on the conversation, not a session's record or anything else it remembered.
+        for (_, source, _) in sources
+            .iter()
+            .filter(|(_, s, _)| crate::keep::hook_session_note(s))
+        {
+            let Some(rest) = source
+                .strip_prefix(signed.as_str())
+                .and_then(|r| r.strip_suffix(tail.as_str()))
+            else {
+                continue;
+            };
+            // `<harness>:<repo>`, a harness's name holding no `:`.
+            if let Some(repo) = rest
+                .split_once(':')
+                .and_then(|(_, r)| crate::advice::repo_key(r))
+            {
+                repos.insert((l.asker.as_str(), thread.to_string()), repo);
+                break;
+            }
+        }
+    }
+    let mut counts = BTreeMap::new();
+    let mut buffer = BUFFER.lock().unwrap();
+    for l in &logged {
+        let Some(thread) = l.session.as_ref().and_then(|s| s.thread.clone()) else {
+            continue;
+        };
+        let Some(repo) = repos.get(&(l.asker.as_str(), thread)) else {
+            continue;
+        };
+        let mut l = match buffer.get(&key(store, scope, &l.answer_id)) {
+            Some(h) => h.l.clone(),
+            None => l.clone(),
+        };
+        if !untagged(&l) {
+            continue;
+        }
+        *counts.entry(l.asker.clone()).or_insert(0) += 1;
+        if !dry_run {
+            if let Some(s) = l.session.as_mut() {
+                s.repo = Some(repo.clone());
+            }
             hold(&mut buffer, store, scope, actor, l);
         }
     }
@@ -3211,6 +3299,8 @@ pub async fn step_advice(
         let Some(note) = Box::pin(served_note(store, scope, who, k)).await? else {
             continue;
         };
+        // Lines learned in another repository alone are that repository's, not this session's.
+        let note = crate::advice::in_session_repo(&note);
         if let Some(w) = crate::advice_route::When::of(&note) {
             whens.insert(k.clone(), w);
         }
