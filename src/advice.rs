@@ -4632,7 +4632,11 @@ fn tag_repos(note: &str, runs: &HashMap<&str, &Run>) -> String {
         let from: Option<Vec<&Run>> = meta
             .runs
             .split(',')
-            .map(|r| runs.get(r.trim()).copied())
+            // A step's citation is its run's id and `#` the step's.
+            .map(|r| {
+                runs.get(r.trim().split('#').next().unwrap_or_default())
+                    .copied()
+            })
             .collect();
         meta.repo = from.map(one_repo).unwrap_or_default();
         Some(match meta.repo.is_empty() {
