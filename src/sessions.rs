@@ -890,6 +890,11 @@ async fn hold_transcript(
     }
 }
 
+/// The ids of the transcripts this server holds for `scope` until its next flush: not on main yet, and not gone.
+pub(crate) fn held_in(store: &Store, scope: &Scope) -> std::collections::HashSet<String> {
+    held_transcripts(store.server_id(), &scope.namespace())
+}
+
 /// The ids of the transcripts held for `server`'s `ns`.
 fn held_transcripts(server: usize, ns: &str) -> std::collections::HashSet<String> {
     TRANSCRIPTS

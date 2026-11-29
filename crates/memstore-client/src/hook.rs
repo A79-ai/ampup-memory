@@ -1814,7 +1814,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 },
                 async {
                     match &repo {
-                        Some(r) => recall(&client, r, &about, START_FACTS).await,
+                        Some(r) => recall(&client, r, &about, START_FACTS, false).await,
                         None => Ok(None),
                     }
                 },
@@ -1890,6 +1890,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                                 &query_of(prompt),
                                 "that may bear on this",
                                 RECALL_CHARS,
+                                true,
                             )
                             .await
                         }
@@ -3394,6 +3395,7 @@ async fn open_session(
             args["split"] = json!(split);
         }
     }
+    with_repo(&mut args, input);
     let text = client.tool("start_session", kept_unless_off(args)).await?;
     let v: Value = serde_json::from_str(&text).context("start_session answered no JSON")?;
     let id = v["session_id"]
@@ -3794,7 +3796,8 @@ const HOOK_MCP: &str = "/mcp/hook";
 
 /// `get_advice` in the session this harness opened. A session the server says has ended, or isn't
 /// this caller's, is dropped: its markers go, so the next hook opens a new one instead of asking a dead id.
-async fn in_session(client: &Client, input: &Value, args: Value) -> Result<String> {
+async fn in_session(client: &Client, input: &Value, mut args: Value) -> Result<String> {
+    with_repo(&mut args, input);
     let answered = client.hook_advice(kept_unless_off(args)).await;
     if let Err(e) = &answered
         && session_gone(e)
@@ -3802,6 +3805,14 @@ async fn in_session(client: &Client, input: &Value, args: Value) -> Result<Strin
         forget_session(input);
     }
     answered
+}
+
+/// `args` with the git repository the session runs in (`repo`), when it runs in one: the server routes to that
+/// repository's note for a kind of task, not another repository's note for the same kind.
+fn with_repo(args: &mut Value, input: &Value) {
+    if let Some(repo) = git_repo(input) {
+        args["repo"] = json!(repo);
+    }
 }
 
 /// A session call's `args`, with `keep: false` under AMPUP_MEMORY_CAPTURE=off: the server then keeps nothing the user
@@ -4719,12 +4730,14 @@ fn query_of(prompt: &str) -> String {
 
 /// The results best matching `query`, as context, in at most `max` characters: each fact with what the server says
 /// beside it ([`beside`]); and the same without the claims of absence among them, for the repo's recall cache
-/// ([`absence_claim`]).
+/// ([`absence_claim`]). `judge`: a prompt's recall, which the server judges for what the answer needs, not only what
+/// the prompt's words match (a server from before it searches as it did).
 async fn recall(
     client: &Client,
     query: &str,
     what: &str,
     max: usize,
+    judge: bool,
 ) -> Result<Option<(String, Option<String>)>> {
     // Facts as JSON, never the compact text: that quotes what others wrote, and a hook's context goes into
     // every prompt unasked. The facts alone, or {hits, passages, note}; a server that answers something else
@@ -4732,7 +4745,8 @@ async fn recall(
     let text = client
         .tool(
             "search_memory",
-            json!({"query": query, "k": RECALL, "max_chars": max.max(1_000), "format": "json"}),
+            json!({"query": query, "k": RECALL, "max_chars": max.max(1_000), "format": "json",
+                   "judge": judge}),
         )
         .await?;
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -5190,6 +5204,8 @@ enum Named {
     No,
     Key,
     Value,
+    /// Its value next, after an `=`: code may assign a secret's name something that isn't one.
+    ValueEq,
     Scheme,
 }
 
@@ -5212,6 +5228,57 @@ fn auth_scheme(w: &str) -> bool {
     w.eq_ignore_ascii_case("bearer") || w.eq_ignore_ascii_case("basic")
 }
 
+/// A name or a dotted path of names (`login`, `apis.vault.show_passwords`): code, where a value would be.
+fn identifier_path(w: &str) -> bool {
+    !w.is_empty()
+        && w.split('.').all(|p| {
+            p.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// A name code calls or indexes: a dotted path (`apis.vault.show_passwords`), or a lower-case snake_case name with
+/// no digit (`login`, `auth_reply`).
+fn code_name(w: &str) -> bool {
+    identifier_path(w) && (w.contains('.') || w.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+}
+
+/// The names code gives a variable holding a secret: assigned one (`access_token=token`), it holds none itself.
+const SECRET_VARIABLES: [&str; 16] = [
+    "token",
+    "access_token",
+    "refresh_token",
+    "auth_token",
+    "id_token",
+    "session_token",
+    "bearer_token",
+    "api_key",
+    "apikey",
+    "client_secret",
+    "secret",
+    "password",
+    "passwd",
+    "cookie",
+    "credentials",
+    "credential",
+];
+
+/// Whether `w` is one of [`SECRET_VARIABLES`] (any case), or one qualified by what it is for (`phone_password`,
+/// `github_access_token`: lowercase words joined by `_`, no digits).
+fn variable_name(w: &str) -> bool {
+    let low = w.to_ascii_lowercase();
+    SECRET_VARIABLES.contains(&low.as_str())
+        || (w.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+            && !w.starts_with('_')
+            && !w.contains("__")
+            && SECRET_VARIABLES.iter().any(|v| {
+                w.strip_suffix(v)
+                    .is_some_and(|q| q.len() > 1 && q.ends_with('_'))
+            }))
+}
+
 fn secret_key(k: &str) -> bool {
     let k = k.to_ascii_lowercase();
     SECRET_KEYS.iter().any(|s| k.contains(s))
@@ -5231,14 +5298,18 @@ fn redact_word(w: &str, named: &mut Named) -> String {
         let (p, r) = rest.split_at(end);
         rest = r;
         if split {
+            // A quoted value is a literal, never code: `password="team_password"` is masked like any other.
+            if *named == Named::ValueEq && p.contains(['"', '\'', '`']) {
+                *named = Named::Value;
+            }
             out.push_str(p);
             continue;
         }
         if p == ":" || p == "=" {
-            *named = if *named == Named::Key {
-                Named::Value
-            } else {
-                Named::No
+            *named = match (*named, p) {
+                (Named::Key, "=") => Named::ValueEq,
+                (Named::Key, _) => Named::Value,
+                _ => Named::No,
             };
             out.push_str(p);
             continue;
@@ -5247,7 +5318,7 @@ fn redact_word(w: &str, named: &mut Named) -> String {
         // <token>` in code) names one only when what follows is long enough to be one, not "Basic idea".
         if auth_scheme(p) {
             *named = match *named {
-                Named::Value => Named::Value,
+                Named::Value | Named::ValueEq => Named::Value,
                 _ => Named::Scheme,
             };
             out.push_str(p);
@@ -5258,9 +5329,13 @@ fn redact_word(w: &str, named: &mut Named) -> String {
             out.push_str("[redacted]");
             continue;
         }
-        if *named == Named::Value && p.len() >= 4 {
+        if matches!(*named, Named::Value | Named::ValueEq) && p.len() >= 4 {
+            // Code, not a credential, and only after an `=`: a name called or indexed (`token = login["access_token"]`,
+            // `passwords = apis.vault.show_passwords()`), or a variable named for what it holds (`access_token=token`).
+            let code = *named == Named::ValueEq
+                && ((rest.starts_with(['(', '[']) && code_name(p)) || variable_name(p));
             *named = Named::No;
-            out.push_str("[redacted]");
+            out.push_str(if code { p } else { "[redacted]" });
             continue;
         }
         let (r, n) = redact_piece(p);
@@ -5292,8 +5367,12 @@ fn redact_piece(w: &str) -> (String, Named) {
     if let Some(i) = named_at.or_else(|| w.find(['=', ':'])) {
         let value = &w[i + 1..];
         if secret_key(&w[..i]) {
+            let eq = w[i..].starts_with('=');
             return match value.len() {
+                0 if eq => (w.to_string(), Named::ValueEq),
                 0 => (w.to_string(), Named::Value),
+                // A variable named for what it holds (`access_token=token`), not a credential: after `=` alone.
+                _ if eq && variable_name(value) => (w.to_string(), Named::No),
                 n if n >= 4 => (format!("{}[redacted]", &w[..=i]), Named::No),
                 _ => (w.to_string(), Named::No),
             };

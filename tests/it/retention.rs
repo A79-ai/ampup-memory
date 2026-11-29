@@ -739,6 +739,27 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     )
     .await;
 
+    // Scripts advice learned (`memstore::advice_scripts`) quote the episodes they rest on: one resting on the old
+    // message goes with it, one resting on the young one alone stays.
+    let script = |id: &str, eps: &[&String]| memstore::scripts::ScriptRow {
+        script_id: id.to_string(),
+        owner: String::new(),
+        generation: 0,
+        episodes: eps.iter().map(|e| e.to_string()).collect(),
+        body: format!("{{\"code\": \"def {id}(): pass\"}}"),
+    };
+    store
+        .write_scripts(
+            &acme,
+            "",
+            &[
+                script("xqscriptold", &[&old, &young]),
+                script("xqscriptyoung", &[&young]),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(!in_files("xqscriptold").is_empty() && !in_files("xqscriptyoung").is_empty());
     // Until a purge the aged-out messages are still stored; the purge removes them from every file, the record of
     // the conflict the old one's fact was in with them, and nothing else.
     assert!(!in_files("xqoldslack").is_empty());
@@ -753,7 +774,13 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     assert_eq!(done["purged"]["facts"], 3, "{out}");
     // The proposal built on the old message went with it: its quoted value is in no file, and the inbox
     // doesn't list it.
-    for t in ["xqoldslack", "xqcuspslack", "xqgovvalue", &old_fact] {
+    for t in [
+        "xqoldslack",
+        "xqcuspslack",
+        "xqgovvalue",
+        "xqscriptold",
+        &old_fact,
+    ] {
         assert_eq!(in_files(t), Vec::<PathBuf>::new(), "{t}");
     }
     // Every record naming the old message or its fact went with them; the record of what Bob's agent was served
@@ -772,7 +799,13 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     let (status, body) = admin_as(s, &bob, json!({"op": "list_proposals", "org": "acme"})).await;
     assert_eq!(status, 200, "{body}");
     assert!(!body.contains("xqgov"), "{body}");
-    for t in ["xqyoungslack", "xqlegalslack", "xqoldnote", "xqteamslack"] {
+    for t in [
+        "xqyoungslack",
+        "xqlegalslack",
+        "xqoldnote",
+        "xqteamslack",
+        "xqscriptyoung",
+    ] {
         assert!(!in_files(t).is_empty(), "{t} went with the purge");
     }
     // Bob's pin, live all along, kept none of it: through it he reads what is left, and nothing purged.

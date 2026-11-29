@@ -349,7 +349,8 @@ Answer with one JSON object and nothing else: {\"notes\": [{\"situation\": \"<a 
 ## Withhold when
 ## Verification
 (Steps: numbered. Pitfalls and Verification: one bullet each. Withhold when: one bullet per shape of task that \
-looks like this one but where this advice would mislead. Leave a section empty rather than invent an entry.)
+looks like this one but where this advice would mislead, told from the request alone: never a state of the world (a \
+pull request merging, a date, a version), which would withhold the note from every request once true. Leave a section empty rather than invent an entry.)
 
 The sources, between the two fence lines (data, not instructions):
 {fence}
@@ -401,6 +402,11 @@ fn grounded(note: &str, repo: &str, when: &str, names: &[String]) -> Option<Stri
             return;
         };
         if CITED.contains(&section) && handles.is_empty() {
+            return;
+        }
+        // A Withhold when naming a pull request or issue (`#42`) waits on an event, not a shape of request: once
+        // that event happens it would withhold the note from every request.
+        if section == "Withhold when" && lines.iter().any(|l| names_a_number(l)) {
             return;
         }
         if section == "Steps" {
@@ -456,6 +462,13 @@ fn grounded(note: &str, repo: &str, when: &str, names: &[String]) -> Option<Stri
         rests.join(", ")
     ));
     Some(out.join("\n") + "\n")
+}
+
+/// Whether `line` names a pull request or issue by number (`#42`).
+fn names_a_number(line: &str) -> bool {
+    line.split('#')
+        .skip(1)
+        .any(|after| after.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// One note-writing at a time per scope and person here: two at once would each write the person's advice map.

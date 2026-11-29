@@ -6,7 +6,7 @@ import { call } from "../memory/api";
 import { ago, when } from "../memory/format";
 import { useOption } from "../memory/hashOptions";
 import type { Selection } from "../memory/types";
-import { RangeSeg, scopeText, useAdviceScope } from "./adviceScope";
+import { EVERYONE, RangeSeg, scopeText, useAdviceScope } from "./adviceScope";
 
 // Studio's Learned page: each lesson AmpUp Memory learned from how runs went (memstore's `/lessons`, through
 // `Transport.call(sel, "lessons")`), its text first, then the runs it was learned from and the sessions it was
@@ -14,7 +14,8 @@ import { RangeSeg, scopeText, useAdviceScope } from "./adviceScope";
 // admin, everyone's (memstore decides). The Advice page is the other side of the team's lessons: how often each is
 // served, to whom, and ratifying it; a team lesson links there, and Advice links back here. Both count the same
 // notes over the same window (adviceScope.tsx): the team's and the reader's own (an admin may pick a person's own in
-// their place), and the runs and sessions asked in the window the link names.
+// their place), and the runs and sessions asked in the window the link names. An admin who picks no one reads every
+// person's own here (memstore's `as_usage` for a reader of everyone's), where Serving counts the team's and theirs.
 
 /** How a run or a session went (`/lessons`). */
 type Outcome = "right" | "wrong" | "good" | "bad" | "unclear" | "open";
@@ -896,7 +897,7 @@ export function Learned({
           {/* As the server says it counted: an engine that predates counting as Advice does counts every lesson
               the reader may read, over all time. */}
           {v.as_usage
-            ? scopeText(person, v.days ?? null, "runs and sessions")
+            ? scopeText(person || (v.reader.everyone ? EVERYONE : ""), v.days ?? null, "runs and sessions")
             : `Counting every lesson you may read${v.reader.everyone ? " (as an admin, everyone's)" : ""}, over all time`}
         </p>
       )}

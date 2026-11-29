@@ -56,6 +56,20 @@ replaces it. `by` is taken on the route alone: the `reward_run` MCP tool, whose 
 - `AMPUP_MEMORY_ADVICE_HOLDOUT` (0 to 1, default 0): that share of new sessions is routed but served nothing.
   Comparing served against withheld outcomes measures lift.
 
+### Recurrence
+
+A note is learned from what people had to tell an agent. If it works, they stop having to say it. Each learning
+round reads the later messages (every request after the first) of the newest ended sessions a note was served in or
+withheld from, and the decisions model says, lesson by lesson, whether the person had to tell the agent that lesson
+again. The advice trail and lessons show the counts as `recurrence`: sessions and how many had a lesson said again,
+on each side, per note and per item. `value` (withheld rate less served rate) appears once each side has
+`AMPUP_MEMORY_ADVICE_PROOF_SESSIONS` sessions. Personal notes are never withheld, so they have the served side
+only: an item said again in two sessions it was served in is one to rewrite. A person's own sessions are read only
+on the extraction's route. Reported only: serving doesn't follow it.
+
+- `AMPUP_MEMORY_ADVICE_RECUR_SESSIONS` (default 40, 0 turns it off): sessions checked per round, each once.
+- `AMPUP_MEMORY_ADVICE_RECUR_MIN` (default 0.7): how sure the model must be that a lesson was said again.
+
 ### Ratified
 
 Every note learning writes is served to everyone it is learned for; there is no trial arm and no gate. Whether a
@@ -204,6 +218,46 @@ With `error_leads: true` on an org or team, a question that carries an error (a 
 exception and message, or stack frames) also gets up to three leads: similar past errors from the caller's
 `sentry:` episodes and the merged `github:` pull requests that name them. Matching is by exception, culprit,
 message, shared frames and files, fused with BM25. No model is called. Answers carry `leads`.
+
+### Scripts (opt-in)
+
+With `advice_scripts: true` on an org or team (`set_settings`, or `memstore org settings <org> --advice-scripts
+true`), each learn also keeps **scripts**: code the agents' right runs ran cleanly and then used, keyed by the API
+calls it makes (the same functions in the same order), so a task with another goal on the same API gets it too.
+
+- **What counts.** A fenced code block in an agent's turn (```` ```python ```` or a bare fence; a bare fence right
+  after an `Output:` or `Result:` line is what came back) with the text after it, or a tool call's input (`  tool
+  <name>: <code or JSON with a code field>`) with its `    -> ` result lines. The block calls the API (dotted
+  calls such as `apis.music.login(...)`, not the language's own modules), what came back holds no traceback or
+  `...Error:` line, a later block reads a name it assigned (or a value it printed), it makes two calls or more (or
+  one in a loop; a run of consecutive single-call blocks, such as looking up a password and then signing in, reads
+  as one block, blocks that call no API between them aside), calls that read the API's docs (`api_docs`, `help`) don't
+  count as calls, and it names no process, file, network or code-loading module, builtin or attribute, no private (`_`) or non-ASCII name,
+  imports nothing, and calls bare only builtins or what it defines (f-strings' expressions included).
+- **Evidence.** At least three runs of three different tasks, from as many people as the scope's notes need
+  (`advice_learn_people`; one where every run is an eval's training run). Fewer is no script.
+- **The script.** One run's block as a function, comments left out: strings it passes the API become
+  parameters, and so does every other literal unless the same value is in two blocks or more from as many people
+  as the space needs; names it reads that an earlier block set are parameters too. It ends with the last statement
+  that calls the API (what one task did with the result stays out), and returns what it gathers: the collections it
+  fills, the values the runs went on to use and what its last call gave, never a loop's item or a page cursor. A script
+  that a better-proven one holds whole is dropped. A body whose brackets don't
+  close is no script. No model is called.
+- **Cards.** Each learn also keeps a card per function that right runs of three different tasks or more called
+  cleanly: the argument names they passed and the keys of what came back (names two runs or more used, from as many
+  people as the space needs, and a third or more of the runs that showed any; no value
+  either way), so an agent calls it without reading its docs again. A task gets the cards of the APIs it names
+  first (1,500 characters at most), then the scripts.
+- **Freshness.** A later run that called one of its functions and was told it doesn't exist (no such API, no
+  attribute, not found) withholds it, with a `Freshness` line saying why; so does such an error in the step's own
+  text.
+- **Serving.** A session's task or step (`start_session`, `get_advice`, `POST /advice`, `POST /sessions`) that
+  names one of its APIs or calls one of its functions gets up to fifteen cards and three scripts, after the advice,
+  within 4,500 characters and what the caller's `max_chars` leaves, each once per session. JSON answers carry `scripts` and add their text to
+  `advice`; `notes: false` serves none.
+- **Erasure.** Scripts live in the scope's `advice_scripts` table and cite the transcripts they rest on: a forget,
+  an offboarding, a retention purge or a delete of any of them deletes the script. Admins list them with
+  `{"op": "advice_scripts", "org": ...}`.
 
 ### Public capabilities
 

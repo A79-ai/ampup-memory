@@ -67,7 +67,7 @@ pub const MAINTAINED_AT_PROP: &str = "memstore.maintained-at";
 /// Every table of a scope, in the order `serve`'s nightly window rewrites them: what cites an episode (facts and
 /// what hangs off them, summaries, logged answers, feedback) before the episodes themselves, so a pass that stops
 /// halfway finds the same episodes again the next night, as an erasure does ([`Store::erase_in`]).
-pub const SCOPE_TABLES: [&str; 15] = [
+pub const SCOPE_TABLES: [&str; 16] = [
     FACTS,
     QUOTES,
     CLOSURES,
@@ -75,6 +75,7 @@ pub const SCOPE_TABLES: [&str; 15] = [
     AGG_REQUESTS,
     QA_LOG,
     FEEDBACK,
+    crate::scripts::SCRIPTS,
     EXTRACTIONS,
     SCHEMAS,
     RETENTION,
@@ -2012,6 +2013,14 @@ impl Store {
                     .collect())
             })
             .await?;
+        // And the scripts of their own advice space: drawn from their transcripts alone.
+        self.rewrite_table(ns, crate::scripts::SCRIPTS, &mut |b| {
+            Ok(strings(b, "owner")
+                .iter()
+                .map(|o| Some(o.is_empty() || !crate::people::directory::forgets(o, user)))
+                .collect())
+        })
+        .await?;
         // The sentences they forgot before any fact held them (`crate::sentence_key`): their words, kept only so no
         // other record of them is served, which go with the rest.
         let me = crate::auth::acl::norm_id(user.trim());
@@ -2529,7 +2538,7 @@ impl Store {
         // A logged answer or feedback citing an episode no longer stored at all (logged while an earlier erasure
         // ran) goes too: what is stored is read once the tables before them are rewritten.
         if erasing
-            && (name == QA_LOG || name == FEEDBACK)
+            && (name == QA_LOG || name == FEEDBACK || name == crate::scripts::SCRIPTS)
             && let Some(e) = erasure.as_mut()
             && e.stored.is_none()
         {
@@ -2638,13 +2647,14 @@ impl Store {
 type RowsGone<'a> = dyn Fn(&str, &str) -> bool + Send + Sync + 'a;
 
 /// The tables an erasure rewrites, in its order: what cites an episode first, the episodes last.
-pub const ERASED_TABLES: [&str; 9] = [
+pub const ERASED_TABLES: [&str; 10] = [
     FACTS,
     QUOTES,
     CLOSURES,
     AGGREGATES,
     QA_LOG,
     FEEDBACK,
+    crate::scripts::SCRIPTS,
     EXTRACTIONS,
     crate::governance::TABLE,
     EPISODES,
@@ -2764,8 +2774,9 @@ impl<'a> Erasure<'a> {
                     .collect())
             })),
             // A logged answer cited facts of its episodes, and feedback is on a fact of its episodes: each goes
-            // with them, as does one citing an episode no longer stored at all.
-            QA_LOG | FEEDBACK => {
+            // with them, as does one citing an episode no longer stored at all. So does a learned script, which
+            // quotes the code of the transcripts it was drawn from.
+            QA_LOG | FEEDBACK | crate::scripts::SCRIPTS => {
                 let stored = self.stored.as_ref();
                 Some(Box::new(move |b| {
                     Ok(strings(b, "episodes")

@@ -1,13 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { call } from "./api";
 import { Markdown } from "./markdown";
 import type { Focus, Selection } from "./types";
 import { transport } from "../transport";
-import { Icon } from "./ui";
+import { Icon, Logo } from "./ui";
 
-// Repo skills: a connected repository's own SKILL.md files (memstore's `/skills/review`), how the sessions that loaded
-// each one went (what became of their pull requests, the person's next moves) and the votes people gave it, and the
-// revision the learning model proposes from that. Nothing is written to the repository from here.
+// Skills (memstore's `/skills/review`): a connected repository's own SKILL.md files and the ones the memory compiled,
+// how the sessions that loaded each one went (what became of their pull requests, the person's next moves), the
+// votes people gave it, its versions, and the revision the learning model proposes from that. Nothing is written to
+// a repository from here: a revision reaches one as a pull request an admin approves.
 
 type Tally = { positive: number; negative: number; very_negative: number };
 type Graded = {
@@ -17,6 +18,8 @@ type Graded = {
   failed: number;
   unknown: number;
   last_used: number | null;
+  /** Sessions in the last 7 days. */
+  recent?: number;
 };
 type Change = { what?: string; why?: string };
 type Proposal = {
@@ -28,6 +31,20 @@ type Proposal = {
   skill_md?: string | null;
   evidence?: { reviewed?: number; excerpts?: boolean };
   model?: string;
+  /** The pull request opened for it (an org's connector opens them), and what became of it. */
+  pr?: Pr | null;
+  /** An admin approved it for a pull request, which the connector opens next. */
+  approved?: { by: string; at: number } | null;
+};
+type Pr = {
+  number?: number;
+  url?: string;
+  state: "open" | "merged" | "closed";
+  reason?: string;
+  /** When it was last opened or updated (µs). */
+  at?: number;
+  /** The revision written to it: its proposal's `proposed_at`. */
+  holds?: { proposed_at?: number };
 };
 type Summary = {
   key: string;
@@ -37,27 +54,64 @@ type Summary = {
   title?: string | null;
   repo: string | null;
   path: string | null;
-  read_at: number;
+  /** When the version read was written (µs). */
+  at?: number;
   graded: Graded;
   feedback: Tally;
   proposal: Pick<
     Proposal,
-    "verdict" | "summary" | "stale" | "proposed_at"
+    "verdict" | "summary" | "stale" | "proposed_at" | "pr" | "approved"
   > | null;
 };
 /** A skill's row in a list: what the row shows, the rest read when it is opened ([`Detail`]). */
 type Row = Pick<
   Summary,
-  "key" | "name" | "origin" | "title" | "repo" | "path" | "feedback"
+  | "key"
+  | "name"
+  | "origin"
+  | "title"
+  | "repo"
+  | "path"
+  | "feedback"
+  | "description"
 > & {
-  graded: Pick<Graded, "uses" | "succeeded" | "failed" | "last_used">;
-  proposal: Pick<Proposal, "verdict" | "stale"> | null;
+  graded: Pick<
+    Graded,
+    "uses" | "succeeded" | "failed" | "last_used" | "recent"
+  >;
+  proposal: Pick<Proposal, "verdict" | "stale" | "pr" | "approved"> | null;
 };
+/** A session that used a skill. Who ran it and its task are absent where the reader may not see them. */
+type Use = {
+  id: string;
+  at: number;
+  outcome: "succeeded" | "failed" | "unknown";
+  graded_by?: string | null;
+  person?: string | null;
+  task?: string | null;
+  mine?: boolean;
+};
+type Day = { day: number; succeeded: number; failed: number; unknown: number };
+type Version = { episode_id: string; at: number; body: string; live: boolean };
 type Detail = Omit<Summary, "proposal"> & {
   body: string;
   proposal: Proposal | null;
   may_review: boolean;
+  uses?: { sessions: Use[]; daily: Day[] };
+  versions?: Version[];
 };
+
+/** A page of the list, and the counts the tabs show (an engine before paging sends every skill and no counts). */
+type Paged = {
+  skills: Row[];
+  may_review?: boolean;
+  total?: number;
+  attention_total?: number;
+  repo_total?: number;
+  next_offset?: number | null;
+};
+/** Skills a page reads. */
+const PAGE = 50;
 
 const ago = (micros?: number | null) => {
   if (!micros) return "never";
@@ -67,22 +121,103 @@ const ago = (micros?: number | null) => {
   if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
   return `${Math.floor(s / 86400)}d ago`;
 };
+const when = (micros: number) =>
+  new Date(micros / 1000).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+
+/** GitHub's mark: a skill read from a repository. */
+function GitHubMark({ size = 14 }: { size?: number }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={size}
+      height={size}
+      aria-hidden
+      className="rs-mark"
+    >
+      <path
+        fill="currentColor"
+        d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"
+      />
+    </svg>
+  );
+}
+
+/** The mark of where a skill comes from: GitHub's for a repository's, the host's brand (else the Studio's) for one
+ * the memory compiled. */
+function SourceMark({
+  origin,
+  size = 14,
+}: {
+  origin: "repo" | "compiled";
+  size?: number;
+}) {
+  if (origin === "repo") return <GitHubMark size={size} />;
+  const host = transport().compiledMark?.();
+  return host ? (
+    <span className="rs-mark rs-host-mark">{host}</span>
+  ) : (
+    <Logo size={size + 2} />
+  );
+}
 
 /** Where the list groups compiled skills: they belong to no repository. */
 const COMPILED = "Compiled by the memory";
 
 const down = (t: Tally) => t.negative + t.very_negative;
 
-/** The badge a skill's latest proposal shows on the list. */
+/** A skill whose newest review proposes a change nobody has acted on yet: what "Needs attention" lists. */
+const needsAttention = (p: Row["proposal"]) =>
+  !!p && p.verdict === "revise" && !p.stale && p.pr?.state !== "merged";
+
+/** A proposal's pull request, as a chip linking to it on GitHub. */
+function PrChip({
+  pr,
+  approved,
+}: {
+  pr?: Pr | null;
+  approved?: Proposal["approved"];
+}) {
+  if (!pr) {
+    return approved ? (
+      <span className="rs-badge is-revise">
+        Approved · opening a pull request…
+      </span>
+    ) : null;
+  }
+  const label =
+    pr.state === "open"
+      ? "open"
+      : pr.state === "merged"
+        ? "merged"
+        : "closed without merging";
+  const chip = (
+    <span
+      className={`rs-badge ${pr.state === "merged" ? "is-keep" : pr.state === "open" ? "is-revise" : ""}`}
+    >
+      PR {pr.number ? `#${pr.number}` : ""} {label}
+    </span>
+  );
+  return pr.url ? (
+    <a href={pr.url} target="_blank" rel="noreferrer">
+      {chip}
+    </a>
+  ) : (
+    chip
+  );
+}
+
+/** The badge a skill's latest proposal shows beside its name. */
 function badge(p: Row["proposal"]) {
   if (!p) return null;
-  if (p.stale)
-    return <span className="rs-badge">Skill changed since review</span>;
-  return p.verdict === "revise" ? (
-    <span className="rs-badge is-revise">Revision proposed</span>
-  ) : (
-    <span className="rs-badge is-keep">Stands</span>
-  );
+  if (p.pr || p.approved) return <PrChip pr={p.pr} approved={p.approved} />;
+  if (p.stale) return <span className="rs-badge">Changed since review</span>;
+  return needsAttention(p) ? (
+    <span className="rs-badge is-attention">Needs attention</span>
+  ) : null;
 }
 
 /** Lines of `a` and `b` as a unified diff: each line kept, removed or added (a longest-common-subsequence walk). */
@@ -119,6 +254,15 @@ function diffLines(
   while (i < n) out.push({ kind: "-", text: x[i++]! });
   while (j < m) out.push({ kind: "+", text: y[j++]! });
   return out;
+}
+
+/** How many lines a change adds and removes. */
+function counted(before: string, after: string) {
+  const lines = diffLines(before, after);
+  return {
+    added: lines.filter((l) => l.kind === "+").length,
+    removed: lines.filter((l) => l.kind === "-").length,
+  };
 }
 
 /** The diff, with long runs of unchanged lines folded to a few on each side of a change. */
@@ -161,25 +305,838 @@ function Diff({ before, after }: { before: string; after: string }) {
         ⋯ {folded} unchanged {folded === 1 ? "line" : "lines"}
       </div>,
     );
+  if (!lines.some((l) => l.kind !== " "))
+    return <div className="rs-diff rs-fold">No changes.</div>;
   return <div className="rs-diff">{rows}</div>;
 }
 
-function Stat({
-  n,
-  label,
-  tone,
+/** A dialog over the page: closed by its ×, Escape, or a click outside it. */
+function Modal({
+  title,
+  sub,
+  onClose,
+  onBack,
+  footer,
+  children,
 }: {
-  n: number;
-  label: string;
-  tone?: "ok" | "bad";
+  title: React.ReactNode;
+  sub?: React.ReactNode;
+  onClose: () => void;
+  onBack?: () => void;
+  footer?: React.ReactNode;
+  children: React.ReactNode;
 }) {
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [onClose]);
   return (
-    <div className={`rs-stat ${tone ? `is-${tone}` : ""}`}>
-      <strong>{n}</strong>
-      <span className="muted">{label}</span>
+    <div className="rs-backdrop" onMouseDown={onClose}>
+      <div
+        className="rs-modal"
+        role="dialog"
+        aria-modal="true"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <div className="rs-modal-head">
+          {onBack && (
+            <button
+              type="button"
+              className="rs-icon-btn"
+              aria-label="Back"
+              onClick={onBack}
+            >
+              ←
+            </button>
+          )}
+          <div className="rs-modal-title">
+            <h3>{title}</h3>
+            {sub && <div className="muted">{sub}</div>}
+          </div>
+          <button
+            type="button"
+            className="rs-icon-btn"
+            aria-label="Close"
+            onClick={onClose}
+          >
+            <Icon name="close" size={14} />
+          </button>
+        </div>
+        <div className="rs-modal-body">{children}</div>
+        {footer && <div className="rs-modal-foot">{footer}</div>}
+      </div>
     </div>
   );
 }
+
+/** A SKILL.md's frontmatter (`---` … `---`), apart from the rest: shown as it is written, not as prose. */
+function frontmatter(body: string): { front: string | null; rest: string } {
+  // A compiled skill's first line is the compiler's own record of it (its sources, its compiler): not the skill.
+  body = body.replace(/^<!-- memstore skill [^\n]*-->\n?/, "");
+  const m = /^---\n([\s\S]*?)\n---\n?/.exec(body);
+  return m
+    ? { front: m[1]!, rest: body.slice(m[0].length) }
+    : { front: null, rest: body };
+}
+
+/** A source a compiled skill rests on, in words: an upload by its file's name, a repository by its name. */
+function sourceInWords(id: string): string {
+  const upload = /:upload:(.+)$/.exec(id);
+  if (upload) return `Uploaded · ${upload[1]}`;
+  const gh = /^github:([^#\s]+)/.exec(id);
+  if (gh) return `GitHub · ${gh[1]}`;
+  const web = /^(?:web:)?(https?:\/\/\S+)/.exec(id);
+  if (web) return web[1]!;
+  const kind = id.split(":")[0] ?? id;
+  return kind ? `${kind[0]!.toUpperCase()}${kind.slice(1)}` : id;
+}
+
+/** A compiled skill's own lines, as a reader reads them: its sources in words, and not the compiler's AIP pointer. */
+function readable(body: string): string {
+  return body
+    .replace(/^\*\*Sources:\*\*\s*(.+)$/m, (_, list: string) => {
+      const named = [
+        ...new Set(
+          list
+            .split(/,\s*/)
+            .map((x) => sourceInWords(x.trim()))
+            .filter(Boolean),
+        ),
+      ];
+      return `**Sources:** ${named.join(", ")}`;
+    })
+    .replace(/^\(AIP graph: `[^`]*`\)\s*$/m, "");
+}
+
+/** A SKILL.md as a file shows it: its frontmatter as written, then the rest rendered. */
+function SkillFile({ body }: { body: string }) {
+  const { front, rest: raw } = frontmatter(body);
+  const rest = readable(raw);
+  return (
+    <>
+      {front && <pre className="rs-front">{front}</pre>}
+      <Markdown text={rest} />
+    </>
+  );
+}
+
+/** A SKILL.md's `## ` sections, each with its text: the parts its Overview folds open one at a time. */
+function sections(
+  body: string,
+): { title: string; text: string; items: number }[] {
+  const out: { title: string; text: string; items: number }[] = [];
+  // The frontmatter is the skill's name and description, said in the header already; a compiled skill's first
+  // line, the compiler's record of it.
+  const text = body
+    .replace(/^<!-- memstore skill [^\n]*-->\n?/, "")
+    .replace(/^---\n[\s\S]*?\n---\n?/, "");
+  let cur: { title: string; lines: string[] } | null = null;
+  for (const line of text.split("\n")) {
+    const h = /^##\s+(.+)$/.exec(line);
+    if (h) {
+      if (cur) out.push(done(cur));
+      cur = { title: h[1]!.trim(), lines: [] };
+    } else if (cur) cur.lines.push(line);
+  }
+  if (cur) out.push(done(cur));
+  return out;
+  function done(c: { title: string; lines: string[] }) {
+    const t = c.lines.join("\n").trim();
+    return {
+      title: c.title,
+      text: t,
+      items: c.lines.filter((l) => /^\s*(?:[-*]|\d+\.)\s+/.test(l)).length,
+    };
+  }
+}
+
+function Overview({
+  d,
+  onReview,
+  onReviewNow,
+  reviewing,
+}: {
+  d: Detail;
+  onReview: () => void;
+  onReviewNow: () => void;
+  reviewing: boolean;
+}) {
+  const parts = useMemo(() => sections(d.body), [d.body]);
+  const [version, setVersion] = useState<number | null>(null);
+  const [open, setOpen] = useState<number | null>(parts.length ? 0 : null);
+  return (
+    <div className="rs-grid">
+      <div className="rs-col">
+        {parts.length > 0 ? (
+          <div className="card rs-acc">
+            {parts.map((s, i) => (
+              <div
+                key={i}
+                className={`rs-acc-item ${open === i ? "is-open" : ""}`}
+              >
+                <button
+                  type="button"
+                  className="rs-acc-head"
+                  aria-expanded={open === i}
+                  onClick={() => setOpen(open === i ? null : i)}
+                >
+                  <span>{s.title}</span>
+                  <span className="muted rs-acc-n">
+                    {s.items > 0 && s.items}
+                    <Icon name={open === i ? "up" : "down"} size={12} />
+                  </span>
+                </button>
+                {open === i && (
+                  <div className="rs-acc-body rs-md">
+                    <Markdown
+                      text={s.text || "_Nothing under this heading._"}
+                    />
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="card rs-md rs-pad">
+            <SkillFile body={d.body} />
+          </div>
+        )}
+        <Activity d={d} />
+      </div>
+      <div className="rs-col">
+        <LatestReview
+          d={d}
+          onReview={onReview}
+          onReviewNow={onReviewNow}
+          reviewing={reviewing}
+        />
+        <Versions d={d} onOpen={setVersion} />
+      </div>
+      {version !== null && (
+        <VersionModal d={d} at={version} onClose={() => setVersion(null)} />
+      )}
+    </div>
+  );
+}
+
+/** An empty part of a skill's page: what will show there, and what brings it. */
+function Empty({
+  icon,
+  title,
+  children,
+  action,
+}: {
+  icon: string;
+  title: string;
+  children: React.ReactNode;
+  action?: React.ReactNode;
+}) {
+  return (
+    <div className="rs-blank">
+      <span className="rs-blank-icon">
+        <Icon name={icon} size={16} />
+      </span>
+      <strong>{title}</strong>
+      <span className="muted">{children}</span>
+      {action}
+    </div>
+  );
+}
+
+/** What counts as a session using a skill: loading it, for a repository's; being served it, for a compiled one. */
+function howUsed(d: Pick<Detail, "origin">) {
+  return d.origin === "repo"
+    ? "A session counts once an agent loads this skill (Claude Code's Skill tool) in a session AmpUp Memory records through its hooks."
+    : "A session counts once the memory serves this skill to an agent as advice, in a session AmpUp Memory records through its hooks.";
+}
+
+/** How the sessions that used it went: the totals, and the last 30 days, day by day. */
+function Activity({ d }: { d: Detail }) {
+  const g = d.graded;
+  const days = d.uses?.daily ?? [];
+  const most = Math.max(
+    1,
+    ...days.map((x) => x.succeeded + x.failed + x.unknown),
+  );
+  const label = (micros: number) =>
+    new Date(micros / 1000).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+  if (g.uses === 0)
+    return (
+      <section className="card rs-activity">
+        <div className="rs-card-head">
+          <h4>Activity</h4>
+        </div>
+        <Empty icon="clock" title="No sessions have used it yet">
+          {howUsed(d)} Each one is graded by what became of its pull requests,
+          else by what the person did next, and shows here day by day.
+        </Empty>
+      </section>
+    );
+  return (
+    <section className="card rs-activity">
+      <div className="rs-card-head">
+        <h4>Activity</h4>
+        <span className="muted">Last 30 days</span>
+      </div>
+      <div className="rs-kpis">
+        <Kpi n={g.uses} label="Sessions" />
+        <Kpi n={g.people} label="People" />
+        <Kpi n={g.succeeded} label="Succeeded" dot="ok" />
+        <Kpi n={g.failed} label="Failed" dot="bad" />
+        <Kpi n={g.unknown} label="Not graded" dot="none" />
+        <Kpi n={d.feedback.positive} label="👍 votes" />
+        <Kpi n={down(d.feedback)} label="👎 votes" />
+      </div>
+      {days.length > 0 && (
+        <>
+          <div
+            className="rs-bars"
+            role="img"
+            aria-label="Sessions a day over the last 30 days"
+          >
+            {days.map((x) => {
+              const total = x.succeeded + x.failed + x.unknown;
+              return (
+                <div
+                  key={x.day}
+                  className="rs-bar"
+                  title={`${label(x.day)}: ${total} ${total === 1 ? "session" : "sessions"} · ${x.succeeded} succeeded · ${x.failed} failed · ${x.unknown} not graded`}
+                >
+                  <span
+                    className="is-none"
+                    style={{ height: `${(x.unknown / most) * 100}%` }}
+                  />
+                  <span
+                    className="is-bad"
+                    style={{ height: `${(x.failed / most) * 100}%` }}
+                  />
+                  <span
+                    className="is-ok"
+                    style={{ height: `${(x.succeeded / most) * 100}%` }}
+                  />
+                </div>
+              );
+            })}
+          </div>
+          <div className="rs-bar-axis muted">
+            <span>{label(days[0]!.day)}</span>
+            <span>{label(days[Math.floor(days.length / 2)]!.day)}</span>
+            <span>Today</span>
+          </div>
+        </>
+      )}
+      <p className="muted rs-note">
+        A session succeeded or failed by what became of its pull requests, else
+        by what the person did next. Agents vote with{" "}
+        <code>feedback_memory</code> on <code>skill:{d.name}</code>.
+      </p>
+    </section>
+  );
+}
+
+function Kpi({
+  n,
+  label,
+  dot,
+}: {
+  n: number;
+  label: string;
+  dot?: "ok" | "bad" | "none";
+}) {
+  return (
+    <div className="rs-kpi">
+      <strong>{n}</strong>
+      <span className="muted">
+        {dot && <i className={`rs-dot is-${dot}`} />}
+        {label}
+      </span>
+    </div>
+  );
+}
+
+/** Its newest review: what it found, and the way into its changes. */
+function LatestReview({
+  d,
+  onReview,
+  onReviewNow,
+  reviewing,
+}: {
+  d: Detail;
+  onReview: () => void;
+  /** An admin asks for a review now. */
+  onReviewNow?: () => void;
+  reviewing?: boolean;
+}) {
+  const p = d.proposal;
+  if (!p)
+    return (
+      <section className="card rs-side">
+        <div className="rs-card-head">
+          <h4>Latest review</h4>
+        </div>
+        <Empty
+          icon="compare"
+          title="Not reviewed yet"
+          action={
+            d.may_review && onReviewNow && d.graded.uses > 0 ? (
+              <button
+                type="button"
+                className="btn"
+                disabled={reviewing}
+                onClick={onReviewNow}
+              >
+                <Icon name="refresh" size={13} />{" "}
+                {reviewing ? "Reviewing…" : "Review now"}
+              </button>
+            ) : null
+          }
+        >
+          {d.graded.uses === 0
+            ? "A review reads how the sessions that used it went, so it waits for the first ones."
+            : "It is reviewed on its own after 5 new sessions, a failed one or a 👎 vote, and proposes a revision when the evidence calls for one."}
+        </Empty>
+      </section>
+    );
+  const n = p.changes?.length ?? 0;
+  return (
+    <section className="card rs-side">
+      <div className="rs-card-head">
+        <h4>Latest review</h4>
+        {p.stale ? (
+          <span className="rs-badge">Changed since review</span>
+        ) : p.verdict === "revise" ? (
+          <span className="rs-badge is-attention">
+            {needsAttention(p) ? "Revision proposed" : "Revised"}
+          </span>
+        ) : (
+          <span className="rs-badge is-keep">Stands as it is</span>
+        )}
+      </div>
+      <div className="muted rs-small">
+        {ago(p.proposed_at)} · {p.evidence?.reviewed ?? 0}{" "}
+        {(p.evidence?.reviewed ?? 0) === 1 ? "session" : "sessions"}
+      </div>
+      {p.verdict === "revise" && n > 0 && (
+        <strong className="rs-side-title">
+          Proposes {n} {n === 1 ? "change" : "changes"} to{" "}
+          {d.origin === "repo" ? "SKILL.md" : "the skill"}
+        </strong>
+      )}
+      <p className="rs-side-text">{p.summary}</p>
+      <div className="rs-side-actions">
+        {p.verdict === "revise" && p.skill_md && (
+          <button type="button" className="btn btn-primary" onClick={onReview}>
+            Review changes
+          </button>
+        )}
+        <PrChip pr={p.pr} approved={p.approved} />
+      </div>
+    </section>
+  );
+}
+
+/** Its versions, newest first: what each changed, opened in [`VersionModal`]. */
+function Versions({ d, onOpen }: { d: Detail; onOpen: (i: number) => void }) {
+  const vs = d.versions ?? [];
+  if (!vs.length) return null;
+  return (
+    <section className="card rs-side">
+      <div className="rs-card-head">
+        <h4>Versions &amp; history</h4>
+        <span className="muted">{vs.length}</span>
+      </div>
+      <ol className="rs-versions">
+        {vs.map((v, i) => (
+          <li key={v.episode_id}>
+            <button
+              type="button"
+              className="rs-version"
+              onClick={() => onOpen(i)}
+            >
+              <i className={`rs-vdot ${v.live ? "is-live" : ""}`} />
+              <span>
+                <span className="rs-version-what">
+                  {i === vs.length - 1
+                    ? d.origin === "repo"
+                      ? "Read from GitHub"
+                      : "Compiled"
+                    : d.origin === "repo"
+                      ? "Changed on GitHub"
+                      : "Compiled again"}{" "}
+                  <code>{short(v.episode_id)}</code>
+                  {v.live && <span className="rs-badge is-keep">Live</span>}
+                </span>
+                <span className="muted rs-small">{when(v.at)}</span>
+              </span>
+            </button>
+          </li>
+        ))}
+      </ol>
+      {vs.length === 1 && (
+        <p className="muted rs-small rs-note">
+          {d.origin === "repo"
+            ? "Each change to the file on the repository's default branch shows here as a new version, with what it changed."
+            : "Each time the memory compiles it again, the new version shows here with what it changed."}
+        </p>
+      )}
+    </section>
+  );
+}
+
+const short = (id: string) => id.replace(/[^a-z0-9]/gi, "").slice(-7);
+
+/** One version: what it changed from the one before it, or how it differs from the live one. */
+function VersionModal({
+  d,
+  at,
+  onClose,
+}: {
+  d: Detail;
+  at: number;
+  onClose: () => void;
+}) {
+  const vs = d.versions ?? [];
+  const v = vs[at]!;
+  const before = vs[at + 1];
+  const live = vs.find((x) => x.live) ?? vs[0]!;
+  const [against, setAgainst] = useState<"previous" | "live">(
+    before ? "previous" : "live",
+  );
+  const from = against === "previous" ? (before?.body ?? "") : live.body;
+  const { added, removed } = counted(before?.body ?? "", v.body);
+  return (
+    <Modal
+      title={
+        at === vs.length - 1
+          ? d.origin === "repo"
+            ? "Read from GitHub"
+            : "Compiled"
+          : "Changed SKILL.md"
+      }
+      sub={
+        <>
+          <code>{short(v.episode_id)}</code> · {when(v.at)}
+          {before && (
+            <>
+              {" "}
+              · <span className="rs-plus">+{added}</span>{" "}
+              <span className="rs-minus">−{removed}</span>
+            </>
+          )}
+          {v.live && <span className="rs-badge is-keep">Live</span>}
+        </>
+      }
+      onClose={onClose}
+      footer={
+        <span className="muted rs-small">
+          {d.origin === "repo"
+            ? "Agents load what's on the repository's default branch: to go back to a version, change the file there."
+            : "Every version is kept: the live one is what agents are served."}
+        </span>
+      }
+    >
+      {!v.live && (
+        <div className="rs-tabs">
+          {before && (
+            <button
+              type="button"
+              className={`rs-tab ${against === "previous" ? "is-on" : ""}`}
+              onClick={() => setAgainst("previous")}
+            >
+              What it changed
+            </button>
+          )}
+          <button
+            type="button"
+            className={`rs-tab ${against === "live" ? "is-on" : ""}`}
+            onClick={() => setAgainst("live")}
+          >
+            Against the live version
+          </button>
+        </div>
+      )}
+      {before || !v.live ? (
+        <Diff before={from} after={v.body} />
+      ) : (
+        <div className="rs-md">
+          <SkillFile body={v.body} />
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+/** The revision its newest review proposes: why, each change, the diff, and the way to a pull request. */
+function ReviewModal({
+  d,
+  onClose,
+  approve,
+  opening,
+}: {
+  d: Detail;
+  onClose: () => void;
+  approve: () => void;
+  opening: boolean;
+}) {
+  const p = d.proposal!;
+  const revised = p.skill_md ?? "";
+  const [tab, setTab] = useState<"diff" | "proposed" | "current">("diff");
+  const [copied, setCopied] = useState(false);
+  const { added, removed } = counted(d.body, revised);
+  const prs = transport().capabilities.skillPrs === true;
+  const holds =
+    p.pr?.state === "open" && p.pr.holds?.proposed_at === p.proposed_at;
+  return (
+    <Modal
+      title="Review changes"
+      sub={`${d.name} · ${d.origin === "repo" ? "SKILL.md" : "skill"}`}
+      onClose={onClose}
+      footer={
+        <>
+          <span className="muted rs-small rs-grow">
+            {d.origin === "repo" ? (
+              prs ? (
+                <>
+                  A pull request changes <code>{d.path}</code> in {d.repo} and
+                  nothing else; a person merges it on GitHub. Closing it
+                  unmerged tells the next review not to propose it again.
+                </>
+              ) : (
+                <>
+                  Nothing is written to {d.repo}: copy it into{" "}
+                  <code>{d.path}</code> and open a pull request, or leave it.
+                </>
+              )
+            ) : (
+              <>
+                The compiled skill stays as its compile wrote it: what it
+                proposes points at what its sources should say.
+              </>
+            )}
+          </span>
+          <button
+            type="button"
+            className="btn"
+            onClick={() =>
+              navigator.clipboard.writeText(revised).then(() => {
+                setCopied(true);
+                setTimeout(() => setCopied(false), 1500);
+              })
+            }
+          >
+            <Icon name={copied ? "check" : "copy"} size={13} />{" "}
+            {copied ? "Copied" : "Copy SKILL.md"}
+          </button>
+          {/* Its pull request already holds this revision: nothing to update, only to see. */}
+          {holds && p.pr?.url && (
+            <a
+              className="btn btn-primary"
+              href={p.pr.url}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <Icon name="branch" size={13} /> View pull request
+            </a>
+          )}
+          {d.may_review && d.origin === "repo" && !p.stale && !holds && prs && (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={opening || (Boolean(p.approved) && !p.pr)}
+              onClick={approve}
+              title={
+                p.pr?.state === "closed"
+                  ? "Its pull request was closed without merging: the reviewers rejected it. Open it again anyway?"
+                  : "Approve this revision: a pull request changing this SKILL.md is opened on GitHub"
+              }
+            >
+              <Icon name="branch" size={13} />{" "}
+              {opening
+                ? "Approving…"
+                : p.approved && !p.pr
+                  ? "Opening a pull request…"
+                  : p.pr?.state === "open"
+                    ? "Update pull request"
+                    : p.pr?.state === "closed"
+                      ? "Open again anyway"
+                      : "Open pull request"}
+            </button>
+          )}
+        </>
+      }
+    >
+      <p className="rs-review-summary">{p.summary}</p>
+      {p.changes && p.changes.length > 0 && (
+        <ol className="rs-numbered">
+          {p.changes.map((c, i) => (
+            <li key={i}>
+              <span className="rs-num">{i + 1}</span>
+              <div>
+                <strong>{c.what}</strong>
+                {c.why && <div className="muted rs-small">{c.why}</div>}
+              </div>
+            </li>
+          ))}
+        </ol>
+      )}
+      <div className="rs-tabs">
+        {(["diff", "proposed", "current"] as const).map((t) => (
+          <button
+            key={t}
+            type="button"
+            className={`rs-tab ${tab === t ? "is-on" : ""}`}
+            onClick={() => setTab(t)}
+          >
+            {t === "diff" ? (
+              <>
+                Changes <span className="rs-plus">+{added}</span>{" "}
+                <span className="rs-minus">−{removed}</span>
+              </>
+            ) : t === "proposed" ? (
+              "Proposed"
+            ) : (
+              "Current"
+            )}
+          </button>
+        ))}
+        <span className="rs-grow" />
+        <PrChip pr={p.pr} approved={p.approved} />
+      </div>
+      {tab === "diff" ? (
+        <Diff before={d.body} after={revised} />
+      ) : (
+        <div className="rs-md rs-file">
+          <SkillFile body={tab === "proposed" ? revised : d.body} />
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function Files({
+  d,
+  onReview,
+  onReviewNow,
+  reviewing,
+}: {
+  d: Detail;
+  onReview: () => void;
+  onReviewNow: () => void;
+  reviewing: boolean;
+}) {
+  const [version, setVersion] = useState<number | null>(null);
+  return (
+    <div className="rs-grid">
+      <div className="card rs-files">
+        <div className="rs-tree">
+          <div className="muted rs-small">1 file</div>
+          <div className="rs-tree-item is-on">
+            <Icon name="doc" size={13} /> SKILL.md
+          </div>
+        </div>
+        <div className="rs-viewer">
+          <div className="rs-viewer-head">
+            <Icon name="doc" size={13} />{" "}
+            <code>
+              {d.origin === "repo" ? (d.path ?? "SKILL.md") : `skill:${d.name}`}
+            </code>
+            <span className="muted rs-small">
+              {(new Blob([d.body]).size / 1024).toFixed(1)} KB
+            </span>
+          </div>
+          <div className="rs-md rs-file">
+            <SkillFile body={d.body} />
+          </div>
+        </div>
+      </div>
+      <div className="rs-col">
+        <LatestReview
+          d={d}
+          onReview={onReview}
+          onReviewNow={onReviewNow}
+          reviewing={reviewing}
+        />
+        <Versions d={d} onOpen={setVersion} />
+      </div>
+      {version !== null && (
+        <VersionModal d={d} at={version} onClose={() => setVersion(null)} />
+      )}
+    </div>
+  );
+}
+
+/** The sessions that used it, newest first. */
+function Sessions({ d }: { d: Detail }) {
+  const rows = d.uses?.sessions ?? [];
+  if (!rows.length)
+    return (
+      <div className="card rs-pad">
+        <Empty icon="clock" title="No sessions have used it yet">
+          {howUsed(d)} Each one shows here: who ran it, what it was for, and how
+          it went.
+        </Empty>
+      </div>
+    );
+  return (
+    <div className="card rs-table-wrap">
+      <table className="rs-table">
+        <thead>
+          <tr>
+            <th>Person</th>
+            <th>Session</th>
+            <th>Outcome</th>
+            <th>Graded by</th>
+            <th className="rs-right">When</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((u) => (
+            <tr key={u.id}>
+              <td>
+                {u.person ? (
+                  <span className="rs-person">
+                    <i className="rs-avatar">{initials(u.person)}</i>
+                    {u.mine ? "You" : u.person}
+                  </span>
+                ) : (
+                  <span className="muted">Someone in the org</span>
+                )}
+              </td>
+              <td className="rs-task">
+                {u.task ?? <span className="muted">Not shown to you</span>}
+              </td>
+              <td>
+                <span
+                  className={`rs-badge ${u.outcome === "succeeded" ? "is-keep" : u.outcome === "failed" ? "is-bad" : ""}`}
+                >
+                  {u.outcome === "succeeded"
+                    ? "Succeeded"
+                    : u.outcome === "failed"
+                      ? "Failed"
+                      : "Not graded"}
+                </span>
+              </td>
+              <td className="muted">{u.graded_by ?? "Nothing yet"}</td>
+              <td className="muted rs-right">{ago(u.at)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+const initials = (who: string) =>
+  (who.split("@")[0] ?? who)
+    .split(/[._-]+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]!.toUpperCase())
+    .join("") || "?";
 
 function SkillPage({
   sel,
@@ -193,8 +1150,8 @@ function SkillPage({
   const [d, setD] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reviewing, setReviewing] = useState(false);
-  const [tab, setTab] = useState<"diff" | "proposed" | "current">("diff");
-  const [copied, setCopied] = useState(false);
+  const [tab, setTab] = useState<"overview" | "files" | "sessions">("overview");
+  const [showReview, setShowReview] = useState(false);
   const load = () =>
     call<Detail>(sel, "skills", { op: "get", skill })
       .then((v) => {
@@ -208,6 +1165,34 @@ function SkillPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sel.org, sel.team, sel.branch, skill]);
 
+  const [opening, setOpening] = useState(false);
+  // Approving asks the host's connector to open (or update) the pull request; it says on the proposal once it has.
+  const approve = () => {
+    setOpening(true);
+    setError(null);
+    call<{ proposal: Proposal }>(sel, "skills", { op: "approve", skill })
+      .then((r) => {
+        setD((was) => (was ? { ...was, proposal: r.proposal } : was));
+        // The connector opens it in a few seconds: read again every 3 s until the proposal says it has (a minute at
+        // most), so "opening a pull request…" turns into its link without a reload.
+        const approvedAt = r.proposal.approved?.at ?? 0;
+        let tries = 0;
+        const poll = () =>
+          call<Detail>(sel, "skills", { op: "get", skill })
+            .then((v) => {
+              setD(v);
+              const pr = v.proposal?.pr;
+              if (!(pr && (pr.at ?? 0) >= approvedAt) && ++tries < 20)
+                setTimeout(poll, 3000);
+            })
+            .catch(() => {
+              if (++tries < 20) setTimeout(poll, 3000);
+            });
+        setTimeout(poll, 3000);
+      })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setOpening(false));
+  };
   const review = () => {
     setReviewing(true);
     setError(null);
@@ -226,8 +1211,8 @@ function SkillPage({
   if (!d)
     return (
       <div className="rs-page">
-        <button type="button" className="btn rs-back" onClick={onBack}>
-          ← Back
+        <button type="button" className="rs-crumb" onClick={onBack}>
+          ← Skills
         </button>
         {error ? (
           <p className="rs-error">{error}</p>
@@ -236,32 +1221,41 @@ function SkillPage({
         )}
       </div>
     );
-  const g = d.graded;
   const p = d.proposal;
-  const revised = p?.verdict === "revise" && p.skill_md ? p.skill_md : null;
+  const sessions = d.uses?.sessions.length ?? d.graded.uses;
   return (
     <div className="rs-page">
-      <button type="button" className="btn rs-back" onClick={onBack}>
-        ← {d.origin === "repo" ? "Repo skills" : "The skill"}
+      <button type="button" className="rs-crumb" onClick={onBack}>
+        ← Skills
       </button>
       <div className="rs-head">
-        <div>
+        <div className="rs-head-main">
           <h2>{d.title ?? d.name}</h2>
-          <div className="muted rs-where">
+          <div className="rs-where">
+            <span className="rs-chip">
+              <SourceMark origin={d.origin} size={12} />
+              {d.origin === "repo" ? "From GitHub" : COMPILED}
+            </span>
             {d.origin === "repo" ? (
-              <>
-                <Icon name="code" size={12} /> {d.repo} · {d.path}
-              </>
+              <code>
+                {d.repo} · {d.path}
+              </code>
             ) : (
-              <>
-                <Icon name="skill" size={12} /> Compiled by the memory · skill:
-                {d.name}
-              </>
+              <code>skill:{d.name}</code>
             )}
+            {d.at ? (
+              <span className="muted">
+                ·{" "}
+                {d.origin === "repo"
+                  ? "read from the default branch"
+                  : "compiled"}{" "}
+                {ago(d.at)}
+              </span>
+            ) : null}
           </div>
           {d.description && <p className="rs-desc">{d.description}</p>}
         </div>
-        {d.may_review && (
+        {d.may_review && (d.graded.uses > 0 || p) && (
           <button
             type="button"
             className="btn btn-primary"
@@ -280,124 +1274,61 @@ function SkillPage({
         </p>
       )}
       {error && <p className="rs-error">{error}</p>}
-
-      <div className="rs-stats">
-        <Stat n={g.uses} label={g.uses === 1 ? "use" : "uses"} />
-        <Stat n={g.people} label={g.people === 1 ? "person" : "people"} />
-        <Stat n={g.succeeded} label="succeeded" tone="ok" />
-        <Stat n={g.failed} label="failed" tone="bad" />
-        <Stat n={g.unknown} label="not graded yet" />
-        <Stat n={d.feedback.positive} label="👍 votes" tone="ok" />
-        <Stat n={down(d.feedback)} label="👎 votes" tone="bad" />
+      <div className="rs-tabs rs-page-tabs" role="tablist">
+        {(
+          [
+            ["overview", "Overview", null],
+            ["files", "Files", needsAttention(p) ? "dot" : null],
+            ["sessions", "Sessions", sessions],
+          ] as const
+        ).map(([id, label, extra]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={tab === id}
+            className={`rs-tab ${tab === id ? "is-on" : ""}`}
+            onClick={() => setTab(id)}
+          >
+            {label}
+            {extra === "dot" ? (
+              <i className="rs-tab-dot" aria-label="A revision is proposed" />
+            ) : extra !== null ? (
+              <span className="muted rs-tab-n">{extra}</span>
+            ) : null}
+          </button>
+        ))}
       </div>
-      <p className="muted rs-note">
-        Last used {ago(g.last_used)}. A session succeeded or failed by what
-        became of its pull requests, else by what the person did next. Agents
-        vote with <code>feedback_memory</code> on <code>skill:{d.name}</code>.
-      </p>
-
-      {p ? (
-        <section className="card rs-proposal">
-          <div className="rs-proposal-head">
-            {p.verdict === "revise" ? (
-              <span className="rs-badge is-revise">Revision proposed</span>
-            ) : (
-              <span className="rs-badge is-keep">Stands as it is</span>
-            )}
-            {p.stale && (
-              <span className="rs-badge">
-                The skill changed since this review
-              </span>
-            )}
-            <span className="muted">
-              {ago(p.proposed_at)} · read {p.evidence?.reviewed ?? 0} sessions
-              {p.evidence?.excerpts ? " and what happened in them" : ""}
-            </span>
-          </div>
-          <p>{p.summary}</p>
-          {p.changes && p.changes.length > 0 && (
-            <ol className="rs-changes">
-              {p.changes.map((c, i) => (
-                <li key={i}>
-                  <strong>{c.what}</strong>
-                  {c.why && <div className="muted">{c.why}</div>}
-                </li>
-              ))}
-            </ol>
-          )}
-          {revised && (
-            <>
-              <div className="rs-tabs">
-                {(["diff", "proposed", "current"] as const).map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    className={`rs-tab ${tab === t ? "is-on" : ""}`}
-                    onClick={() => setTab(t)}
-                  >
-                    {t === "diff"
-                      ? "Changes"
-                      : t === "proposed"
-                        ? "Proposed SKILL.md"
-                        : "Current SKILL.md"}
-                  </button>
-                ))}
-                <span className="rs-grow" />
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() =>
-                    navigator.clipboard.writeText(revised).then(() => {
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1500);
-                    })
-                  }
-                >
-                  <Icon name={copied ? "check" : "copy"} size={13} />{" "}
-                  {copied ? "Copied" : "Copy SKILL.md"}
-                </button>
-              </div>
-              {tab === "diff" ? (
-                <Diff before={d.body} after={revised} />
-              ) : (
-                <div className="rs-md">
-                  <Markdown text={tab === "proposed" ? revised : d.body} />
-                </div>
-              )}
-              <p className="muted rs-note">
-                {d.origin === "repo" ? (
-                  <>
-                    Nothing is written to {d.repo}: copy it into{" "}
-                    <code>{d.path}</code> and open a pull request, or leave it.
-                  </>
-                ) : (
-                  <>
-                    The compiled skill stays as its compile wrote it: what it
-                    proposes points at what its sources should say.
-                  </>
-                )}
-              </p>
-            </>
-          )}
-        </section>
-      ) : (
-        <section className="card rs-proposal">
-          <p className="muted">
-            No review yet.{" "}
-            {d.may_review
-              ? "Review it to have the learning model propose a revision from how its sessions went."
-              : "The memory's admins can review it."}
-          </p>
-          <div className="rs-md">
-            <Markdown text={d.body} />
-          </div>
-        </section>
+      {tab === "overview" && (
+        <Overview
+          d={d}
+          onReview={() => setShowReview(true)}
+          onReviewNow={review}
+          reviewing={reviewing}
+        />
+      )}
+      {tab === "files" && (
+        <Files
+          d={d}
+          onReview={() => setShowReview(true)}
+          onReviewNow={review}
+          reviewing={reviewing}
+        />
+      )}
+      {tab === "sessions" && <Sessions d={d} />}
+      {showReview && p?.skill_md && (
+        <ReviewModal
+          d={d}
+          onClose={() => setShowReview(false)}
+          approve={approve}
+          opening={opening}
+        />
       )}
     </div>
   );
 }
 
-/** The page: every connected skill, or one of them. */
+/** The page: every skill (a connected repository's and the compiled ones), or one of them. */
 export function RepoSkills({
   sel,
   skill,
@@ -407,31 +1338,78 @@ export function RepoSkills({
   sel: Selection;
   skill?: string;
   onOpen: (f: Focus) => void;
-  /** Revisions proposed: every skill, a repository's or a compiled one, whose newest review proposes a change. */
+  /** Needs attention: the skills whose newest review proposes a change nobody has acted on. */
   proposed?: boolean;
 }) {
   const [list, setList] = useState<Row[] | null>(null);
+  const [mayReview, setMayReview] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [q, setQ] = useState("");
+  // What the engine pages through (`limit`), and its counts: every skill `q` names, those needing attention, and
+  // how many are a repository's. An engine before paging answers every skill at once, and these stay unknown.
+  const [counts, setCounts] = useState<{
+    total: number;
+    attention: number;
+    repo: number;
+  } | null>(null);
+  const [next, setNext] = useState<number | null>(null);
+  const [loading, setLoading] = useState(false);
+  const words = q.trim().toLowerCase();
+  // The search, once typing pauses: each one reads the first page again.
+  const [asked, setAsked] = useState("");
   useEffect(() => {
-    if (skill) return;
-    call<{ skills: Row[] }>(
-      sel,
-      "skills",
-      // Revisions proposed: only the skills with a proposal are read, not the whole library.
-      proposed
-        ? { op: "list", proposed: true }
-        : { op: "list", origin: "repo" },
-    )
+    const t = setTimeout(() => setAsked(words), 250);
+    return () => clearTimeout(t);
+  }, [words]);
+  const read = (offset: number) => {
+    setLoading(true);
+    return call<Paged>(sel, "skills", {
+      op: "list",
+      limit: PAGE,
+      offset,
+      ...(asked ? { q: asked } : {}),
+      ...(proposed ? { attention: true } : {}),
+    })
       .then((r) => {
-        setList(
-          proposed
-            ? r.skills.filter((s) => s.proposal?.verdict === "revise")
-            : r.skills,
+        setList((was) =>
+          offset === 0 ? r.skills : [...(was ?? []), ...r.skills],
         );
+        setMayReview(r.may_review === true);
+        setCounts(
+          typeof r.total === "number"
+            ? {
+                total: r.total,
+                attention: r.attention_total ?? 0,
+                repo: r.repo_total ?? 0,
+              }
+            : null,
+        );
+        setNext(r.next_offset ?? null);
         setError(null);
       })
-      .catch((e: Error) => setError(e.message));
-  }, [sel.org, sel.team, sel.branch, skill, proposed]);
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setLoading(false));
+  };
+  useEffect(() => {
+    if (skill) return;
+    setList(null);
+    setNext(null);
+    void read(0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sel.org, sel.team, sel.branch, skill, proposed, asked]);
+  // The next page as the end of the list comes into view.
+  const end = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el = end.current;
+    if (!el || next === null || loading) return;
+    const seen = new IntersectionObserver(
+      (es) => es.some((e) => e.isIntersecting) && void read(next),
+      { rootMargin: "400px" },
+    );
+    seen.observe(el);
+    return () => seen.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [next, loading, list]);
 
   if (skill)
     return (
@@ -440,93 +1418,191 @@ export function RepoSkills({
         skill={skill}
         onBack={() =>
           onOpen(
-            proposed
-              ? { kind: "skill-proposals" }
-              : skill.startsWith("skills/")
-                ? { kind: "skill", path: skill.split("/") }
-                : { kind: "repo-skills" },
+            proposed ? { kind: "skill-proposals" } : { kind: "repo-skills" },
           )
         }
       />
     );
 
-  const repos = new Map<string, Row[]>();
-  for (const s of list ?? [])
-    repos.set(s.repo ?? COMPILED, [
-      ...(repos.get(s.repo ?? COMPILED) ?? []),
+  const all = list ?? [];
+  const paged = counts !== null;
+  // An engine before paging answered every skill: filtered and counted here, as before.
+  const attention = paged ? [] : all.filter((s) => needsAttention(s.proposal));
+  const shown = paged
+    ? all
+    : (proposed ? attention : all).filter(
+        (s) =>
+          !words ||
+          [s.name, s.title, s.description, s.repo].some((t) =>
+            t?.toLowerCase().includes(words),
+          ),
+      );
+  const allCount = paged ? counts.total : all.length;
+  const attentionCount = paged ? counts.attention : attention.length;
+  // Grouped by where each comes from: a repository's own, then what the memory compiled (the engine pages them in
+  // that order).
+  const groups = new Map<string, Row[]>();
+  for (const s of shown)
+    groups.set(s.repo ?? COMPILED, [
+      ...(groups.get(s.repo ?? COMPILED) ?? []),
       s,
     ]);
+  const ordered = [...groups].sort(([a], [b]) =>
+    a === COMPILED ? 1 : b === COMPILED ? -1 : a.localeCompare(b),
+  );
+  const repoSkills = paged
+    ? counts.repo
+    : all.filter((s) => s.origin === "repo").length;
+  // Skills, but none a repository's: connecting GitHub is offered beside the list, not above it.
+  const sideCard = !proposed && repoSkills === 0 && allCount > 0;
   return (
     <div className="rs-page">
-      <h2>{proposed ? "Revisions proposed" : "Repo skills"}</h2>
-      <p className="muted">
-        {proposed
-          ? "Skills whose latest review proposes a change, from how the sessions that used them went. Open one to see the change and the evidence for it."
-          : "The SKILL.md files in your connected repositories, graded by how the sessions that loaded them went. Review one to get a proposed revision."}
-      </p>
+      <div className="rs-head">
+        <div className="rs-head-main">
+          <h2>Skills</h2>
+          <p className="muted rs-lede">
+            Instructions your agents follow to do a task the same way every
+            time, graded by how their sessions went.
+          </p>
+        </div>
+      </div>
+      <div className="rs-toolbar">
+        <div className="rs-pills" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!proposed}
+            className={`rs-pill ${!proposed ? "is-on" : ""}`}
+            onClick={() => onOpen({ kind: "repo-skills" })}
+          >
+            All <span className="rs-pill-n">{allCount}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={proposed}
+            className={`rs-pill ${proposed ? "is-on" : ""}`}
+            onClick={() => onOpen({ kind: "skill-proposals" })}
+          >
+            Needs attention <span className="rs-pill-n">{attentionCount}</span>
+          </button>
+        </div>
+        <label className="rs-search">
+          <Icon name="search" size={13} />
+          <input
+            type="search"
+            placeholder="Search skills"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            aria-label="Search skills"
+          />
+        </label>
+      </div>
       {error && <p className="rs-error">{error}</p>}
-      {proposed && list && list.length === 0 && (
+      {!list && !error && <p className="muted">Reading…</p>}
+      {list && !proposed && !words && allCount === 0 && (
+        <NoRepos sel={sel} admin={mayReview} />
+      )}
+      {list && shown.length === 0 && proposed && !words && (
         <div className="card rs-empty">
           <Icon name="check" size={18} />
-          <strong>No revisions proposed</strong>
+          <strong>Nothing needs attention</strong>
           <span className="muted">
-            Skills are reviewed as sessions use them; a revision shows here when
-            the evidence calls for one.
+            Skills are reviewed as sessions use them; one shows here when its
+            review proposes a change.
           </span>
         </div>
       )}
-      {!proposed && list && list.length === 0 && <NoRepos sel={sel} />}
-      {!list && !error && <p className="muted">Reading…</p>}
-      {[...repos].map(([repo, skills]) => (
-        <section key={repo} className="rs-repo">
-          <div className="rs-repo-name">
-            <Icon name={repo === COMPILED ? "skill" : "code"} size={13} />{" "}
-            {repo}
+      {list && shown.length === 0 && words && (
+        <p className="muted">No skill matches “{q}”.</p>
+      )}
+      {shown.length > 0 && (
+        <div className={sideCard ? "rs-list-grid" : undefined}>
+          <div className="rs-table-wrap">
+            <table className="rs-table rs-skills">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th className="rs-right">
+                    Uses <span className="muted">(last 7 days)</span>
+                  </th>
+                  <th className="rs-right">Last used</th>
+                </tr>
+              </thead>
+              {ordered.map(([group, skills]) => (
+                <tbody key={group}>
+                  <tr className="rs-group">
+                    <td colSpan={3}>
+                      <SourceMark
+                        origin={group === COMPILED ? "compiled" : "repo"}
+                        size={13}
+                      />{" "}
+                      {group} <span className="muted">{skills.length}</span>
+                    </td>
+                  </tr>
+                  {skills.map((s) => (
+                    <tr
+                      key={s.key}
+                      className="rs-skill-row"
+                      tabIndex={0}
+                      onClick={() =>
+                        onOpen({
+                          kind: proposed ? "skill-proposals" : "repo-skills",
+                          skill: s.key,
+                        })
+                      }
+                      onKeyDown={(e) =>
+                        e.key === "Enter" &&
+                        onOpen({
+                          kind: proposed ? "skill-proposals" : "repo-skills",
+                          skill: s.key,
+                        })
+                      }
+                    >
+                      <td>
+                        <div className="rs-name-cell">
+                          <span className="rs-src">
+                            <SourceMark origin={s.origin} size={16} />
+                          </span>
+                          <div>
+                            <div className="rs-row-name">
+                              {s.title ?? s.name} {badge(s.proposal)}
+                            </div>
+                            <div className="muted rs-row-desc">
+                              {s.description ?? s.path ?? `skill:${s.name}`}
+                            </div>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="rs-right rs-nums">
+                        {s.graded.uses > 0 ? (
+                          <>
+                            {s.graded.uses}{" "}
+                            <span className="muted">
+                              ({s.graded.recent ?? 0})
+                            </span>
+                          </>
+                        ) : (
+                          <span className="muted">—</span>
+                        )}
+                      </td>
+                      <td className="rs-right muted">
+                        {s.graded.last_used
+                          ? ago(s.graded.last_used)
+                          : "Not used yet"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              ))}
+            </table>
           </div>
-          <ul className="rs-list">
-            {skills.map((s) => (
-              <li key={s.key}>
-                <button
-                  type="button"
-                  className="card rs-row"
-                  onClick={() =>
-                    onOpen({
-                      kind: proposed ? "skill-proposals" : "repo-skills",
-                      skill: s.key,
-                    })
-                  }
-                >
-                  <div className="rs-row-main">
-                    <div className="rs-row-name">
-                      {s.title ?? s.name} {badge(s.proposal)}
-                    </div>
-                    <div className="muted rs-row-path">
-                      {s.path ?? `skill:${s.name}`}
-                    </div>
-                  </div>
-                  <div className="rs-row-nums">
-                    <span title="Sessions that loaded it">
-                      {s.graded.uses} uses
-                    </span>
-                    <span className="is-ok" title="Succeeded">
-                      ✓ {s.graded.succeeded}
-                    </span>
-                    <span className="is-bad" title="Failed">
-                      ✗ {s.graded.failed}
-                    </span>
-                    <span title="Votes">
-                      👍 {s.feedback.positive} · 👎 {down(s.feedback)}
-                    </span>
-                    <span className="muted">
-                      used {ago(s.graded.last_used)}
-                    </span>
-                  </div>
-                </button>
-              </li>
-            ))}
-          </ul>
-        </section>
-      ))}
+          {sideCard && <NoRepos sel={sel} admin={mayReview} compact />}
+        </div>
+      )}
+      {/* Reaching it reads the next page. */}
+      <div ref={end} aria-hidden />
+      {loading && list && <p className="muted rs-small">Reading more…</p>}
     </div>
   );
 }
@@ -565,12 +1641,7 @@ export function SkillReviewCard({
         <span>
           👍 {d.feedback.positive} · 👎 {down(d.feedback)}
         </span>
-        {p &&
-          (p.stale ? (
-            <span className="rs-badge">Changed since review</span>
-          ) : (
-            badge(p)
-          ))}
+        {p && badge(p)}
       </div>
       <button
         type="button"
@@ -583,43 +1654,40 @@ export function SkillReviewCard({
   );
 }
 
-/** How many skills have a revision proposed, for Skills' tab; none until it is read, or where it can't be. */
-export function useProposedCount(sel: Selection, on: boolean): number {
-  const [n, setN] = useState(0);
-  useEffect(() => {
-    if (!on) return;
-    call<{ skills: Row[] }>(sel, "skills", {
-      op: "list",
-      proposed: true,
-    }).then(
-      (r) =>
-        setN(r.skills.filter((s) => s.proposal?.verdict === "revise").length),
-      () => setN(0),
-    );
-  }, [sel.org, sel.team, sel.branch, on]);
-  return n;
-}
-
 /**
- * From repos with nothing in it: connect GitHub where the host has a connector for it (a console), else how a
- * local server reads a repository's skills.
+ * No repository skills yet: an admin connects GitHub where the host has a connector for it (a console); anyone else
+ * is told who can. A local server reads a repository's skills from the command line.
  */
-function NoRepos({ sel }: { sel: Selection }) {
+function NoRepos({
+  sel,
+  admin,
+  compact = false,
+}: {
+  sel: Selection;
+  admin: boolean;
+  /** Beside a list of skills, rather than in place of one. */
+  compact?: boolean;
+}) {
   const href = transport().connectRepos?.(sel);
   return (
-    <div className="card rs-empty">
-      <Icon name="code" size={18} />
+    <div className={`card ${compact ? "rs-side rs-connect" : "rs-empty"}`}>
+      <GitHubMark size={20} />
       <strong>No repository skills yet</strong>
-      {href ? (
+      {href && admin ? (
         <>
           <span className="muted">
             Connect GitHub and the SKILL.md files in your repos show here,
             graded by how the sessions that loaded them went.
           </span>
           <a className="btn btn-primary" href={href}>
-            <Icon name="code" size={13} /> Connect GitHub
+            <GitHubMark size={13} /> Connect GitHub
           </a>
         </>
+      ) : href ? (
+        <span className="muted">
+          Once an admin of {sel.org} connects GitHub, the SKILL.md files in its
+          repos show here. Ask one of them.
+        </span>
       ) : (
         <span className="muted">
           Read a repository's SKILL.md files with{" "}

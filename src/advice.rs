@@ -545,7 +545,8 @@ Answer in markdown with exactly these sections:
 `tool: <tool name> — <what to check before calling it>` or `error: <words a tool's result holds> — <what to do \
 then>`; these are matched against the agent's tool calls as it works, so name the tool as the agent calls it. \
 Withhold when: one bullet per shape of task that looks like this situation but isn't, where this advice would \
-mislead. Freshness: one bullet per thing that must still be true for the advice to hold (a tool, a field, a \
+mislead, told from the request alone: never a state of the world (a pull request merging, a date, a version), which \
+the fit check can't see and which, once true, would withhold the note from every request. Freshness: one bullet per thing that must still be true for the advice to hold (a tool, a field, a \
 procedure); an agent that finds one false sets the advice aside. Verification: one bullet, the check people here \
 use to confirm the rewarded outcome (a command, a query, a page), only where the runs show one. Leave a section \
 empty rather than invent an entry. Evidence: one or two sentences giving how many runs went right and how many \
@@ -1142,6 +1143,9 @@ struct Run {
     /// Where its whole trace is, when it is longer than `trace`: the episode, and for a graded request the span of
     /// the transcript it took ([`trace_in`]). What [`reflect`] reads.
     whole: Option<(String, Option<(usize, usize)>)>,
+    /// Its transcript's episode, and the span of it a graded request took, whatever its length: what scripts are
+    /// learned from ([`crate::advice_scripts`]).
+    episode: Option<(String, Option<(usize, usize)>)>,
     /// The situations `get_advice` named for it, as `record_run` was told: one key, or several separated by `; `.
     advice: Option<String>,
     /// When it was first logged (µs).
@@ -1204,6 +1208,9 @@ pub struct Learned {
     pub situations: usize,
     /// Situations linked to at least one procedure.
     pub linked: usize,
+    /// Scripts kept, where the scope learns them ([`crate::advice_scripts`]): served or not.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub scripts: usize,
     /// Notes written or rewritten.
     pub notes: usize,
     /// Which notes those were, by key, and what each cost. A note not here was left as it was, unread by the
@@ -1680,6 +1687,10 @@ async fn runs_and_overrides(
                 trace,
                 next: None,
                 whole,
+                episode: match l.kind.as_deref() {
+                    Some("run" | "session") => l.episodes.last().map(|e| (e.clone(), None)),
+                    _ => None,
+                },
                 advice,
                 at: l.asked_at,
                 given,
@@ -1824,6 +1835,7 @@ fn task_runs(l: &crate::qa_log::Logged, body: &str, graded: &[(usize, usize, boo
                 trace,
                 next: next.map(|n| cut(&n.said, NOTE_TASK).to_string()),
                 whole,
+                episode: l.episodes.last().map(|e| (e.clone(), Some((at, to)))),
                 advice: l
                     .session
                     .as_ref()
@@ -1895,7 +1907,7 @@ pub async fn hold(
     }
     write_admin_map(store, scope, &mut map, "advice:hold", vec![]).await?;
     // What the advice page kept shows each note held or ratified as it was: worked out again on its next read here.
-    crate::kept_answers::changed(&scope.namespace());
+    crate::kept_answers::changed(&scope.namespace(), "team notes held or released");
     Ok(map.held)
 }
 
@@ -1923,7 +1935,7 @@ pub async fn ratify(
     }
     write_admin_map(store, scope, &mut map, "advice:ratify", vec![]).await?;
     // What the advice page kept shows each note held or ratified as it was: worked out again on its next read here.
-    crate::kept_answers::changed(&scope.namespace());
+    crate::kept_answers::changed(&scope.namespace(), "team notes ratified or withdrawn");
     Ok(map.ratified.into_keys().collect())
 }
 
@@ -2298,6 +2310,23 @@ pub async fn trail(
             v["evidence"] = e;
         }
     }
+    // Whether its lessons stop coming back where it is served ([`crate::advice_recur`]).
+    let recurrence = crate::advice_recur::read(store, scope)
+        .await
+        .unwrap_or_default();
+    for (k, v) in notes.iter_mut() {
+        if let Some(r) = recurrence.get(k) {
+            v["recurrence"] = crate::advice_recur::view(r);
+            // Each item with its own counts, by its id.
+            if let Some(items) = v["items"].as_array_mut() {
+                for item in items {
+                    if let Some(l) = item["id"].as_str().and_then(|id| r.lessons.get(id)) {
+                        item["recurrence"] = json!({"served": l.served, "withheld": l.withheld});
+                    }
+                }
+            }
+        }
+    }
     for (k, v) in notes.iter_mut() {
         for list in ["learned_from", "served_in", "validated_in", "withheld_in"] {
             if let Some(a) = v[list].as_array_mut() {
@@ -2372,7 +2401,12 @@ pub async fn usage(
     let session = store.pin_lagging(scope, crate::MAIN).await?;
     let bar = crate::sessions::evidence_bar(store, scope).await?;
     let tallies = crate::sessions::evidence(store, scope).await?;
-    let log = crate::qa_log::list(store, scope, None).await?;
+    // Only the sessions counted below are copied out of the log (the whole log is a GB in a large org): those asked
+    // since `since` by a person, not a program.
+    let log = crate::qa_log::list_where(store, scope, None, |l| {
+        l.session.is_some() && l.asked_at >= since && !crate::sessions::automated(l)
+    })
+    .await?;
     let everyone = person == Some(EVERYONE);
     // Whose own notes are read beside the team's, each as its `owner` is said: the reader's, the person's named, or
     // every person's whose own space the scope holds ([`own_spaces`]).
@@ -2713,6 +2747,24 @@ pub(crate) fn note_items(note: &str) -> Vec<(String, String)> {
         let text = item_text(&first).unwrap_or(&first).trim().to_string();
         if !text.is_empty() {
             items.borrow_mut().push((section.to_string(), text));
+        }
+        Some(item.to_string())
+    });
+    items.into_inner()
+}
+
+/// A note's lessons ([`note_items`]) by the id each item carries across the note's versions, or, for an item
+/// written before ids, by its text.
+pub(crate) fn note_lessons(note: &str) -> Vec<(String, String)> {
+    let items = std::cell::RefCell::new(vec![]);
+    map_items(note, |_, item| {
+        let first = item.lines().next().unwrap_or_default();
+        let shown = curate::without_ids(first);
+        let text = item_text(&shown).unwrap_or(&shown).trim().to_string();
+        if !text.is_empty() {
+            let id = curate::item_id(first)
+                .map_or_else(|| curate::mint_id("", &text, 0), str::to_string);
+            items.borrow_mut().push((id, text));
         }
         Some(item.to_string())
     });
@@ -4945,7 +4997,7 @@ pub async fn write_admin(
     if !dry_run {
         write_admin_map(store, scope, &mut map, "advice:admin", docs).await?;
         // What the advice page kept shows each note as it was: worked out again on its next read here.
-        crate::kept_answers::changed(&scope.namespace());
+        crate::kept_answers::changed(&scope.namespace(), "a team note written by an admin");
     }
     Ok(AdminWrote {
         key: k,
@@ -5050,6 +5102,44 @@ async fn learn_space(
         .map(|r| r.id.clone())
         .collect();
     runs.retain(|r| !apart.contains(&r.id));
+    let mut scripts = 0;
+    // The scripts the space's right runs proved, where the scope learns them ([`crate::advice_scripts`]): from the
+    // same runs and the same people as its notes, before any model call. One failing leaves the notes to learn.
+    if crate::advice_scripts::on(store, scope).await {
+        let scripts_people = match space.owner {
+            Some(_) => 1,
+            None => crate::sessions::learn_people_bar(store, scope).await?,
+        };
+        let proofs = runs
+            .iter()
+            .filter_map(|r| {
+                let (episode, span) = r.episode.clone()?;
+                Some(crate::advice_scripts::Proof {
+                    id: r.id.clone(),
+                    task: r.task.clone(),
+                    asker: r.asker.clone(),
+                    right: r.right,
+                    train: r.train,
+                    at: r.at,
+                    episode,
+                    span,
+                })
+            })
+            .collect();
+        match crate::advice_scripts::learn(
+            store,
+            scope,
+            space.owner.as_deref(),
+            proofs,
+            scripts_people,
+            evals(store, scope).await,
+        )
+        .await
+        {
+            Ok(n) => scripts = n,
+            Err(e) => eprintln!("advice {scope}: learning scripts failed: {e:#}"),
+        }
+    }
     let session = store.pin(scope, crate::MAIN).await?;
     let who = reader(acl);
     let mut map = read_map(&session, store, &who, space)
@@ -5114,6 +5204,7 @@ async fn learn_space(
         overridden,
         excluded: apart.len(),
         curation: curating.then(curate::Curated::default),
+        scripts,
         ..Default::default()
     };
     let todo: Vec<&Run> = runs
@@ -6468,6 +6559,41 @@ async fn offered(
     Ok((map, candidates))
 }
 
+/// Takes off `candidates` another repository's note for a kind of task that `repo`, the repository the session runs
+/// in, has a note of its own for. Notes written from a repository are filed under `<repo> repository`
+/// ([`crate::repo_advice`]), so a person working in two has two "open a pull request" notes, each with its own
+/// repository's commands; read without the repository, a request ("merge it when able") fits both, and on one
+/// production person's replayed sessions the router served the other repository's merge procedure. Another
+/// repository's note for a kind of task this one has none for stays on the list.
+fn other_repos_left_out(candidates: &mut Vec<(usize, Candidate)>, repo: &str) {
+    let here = format!("{}/", slug(&format!("{repo} repository")));
+    let in_a_repo = |key: &str| {
+        key.split_once('/')
+            .filter(|(c, _)| c.ends_with("-repository"))
+            .map(|(_, s)| s.to_string())
+    };
+    let ours: BTreeSet<String> = candidates
+        .iter()
+        .filter_map(|(_, c)| match c {
+            Candidate::Situation { key, .. } if key.starts_with(&here) => in_a_repo(key),
+            _ => None,
+        })
+        .collect();
+    let before = candidates.len();
+    candidates.retain(|(_, c)| match c {
+        Candidate::Situation { key, .. } if !key.starts_with(&here) => {
+            in_a_repo(key).is_none_or(|s| !ours.contains(&s))
+        }
+        _ => true,
+    });
+    if candidates.len() < before {
+        eprintln!(
+            "advice: {} note(s) of other repositories left out for {repo}'s own",
+            before - candidates.len()
+        );
+    }
+}
+
 /// [`get_in`] over `space` in the caller's scope and over `also` ([`get_across`]).
 #[allow(clippy::too_many_arguments)]
 async fn route(
@@ -6516,6 +6642,9 @@ async fn route(
     }
     if weigh_skills == Skills::Off {
         candidates.retain(|(_, c)| !matches!(c, Candidate::Skill(_)));
+    }
+    if let Some(repo) = crate::advice_route::session_repo() {
+        other_repos_left_out(&mut candidates, &repo);
     }
     if candidates.is_empty() {
         // A person with no advice of their own yet has nothing to note: the team's lines answer.

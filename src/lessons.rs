@@ -36,9 +36,10 @@
 //! Counted as the Advice page counts (`/browse {op: "advice_usage"}`): `"days"?: <1 to 3650>` counts only the runs
 //! and sessions asked in the last that many days (all of them when absent), by the same cut `advice_usage` makes, so
 //! a lesson's runs, sessions served and helped, its trails and the `groups` summed from them are that window's.
-//! `"as_usage": true` reads the notes `advice_usage` lists: the team's and the reader's own, or `person`'s own in
-//! their place (an admin's view of someone), leaving out conversation situations' notes and merged situations'
-//! (neither is served as advice). The answer echoes `days` and `as_usage` as it applied them.
+//! `"as_usage": true` reads the notes `advice_usage` lists: the team's and the reader's own (for a reader of
+//! everyone's, every person's own, so an org's admins and the platform's operator see what the org learned without
+//! naming anyone), or `person`'s own in their place (an admin's view of someone), leaving out conversation
+//! situations' notes and merged situations' (neither is served as advice). The answer echoes `days` and `as_usage` as it applied them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -201,7 +202,8 @@ fn cut_trails(v: &Value, n: usize) -> Value {
 }
 
 /// Whose lessons a request reads: `space`, `person`'s (only an admin names someone else), and whether as
-/// `advice_usage` lists them (`as_usage`: the team's and the reader's own or `person`'s, served situations only).
+/// `advice_usage` lists them (`as_usage`: the team's and the reader's own, everyone's for a reader of everyone's,
+/// or `person`'s; served situations only).
 struct Want {
     space: String,
     person: Option<String>,
@@ -404,6 +406,10 @@ async fn full(
 ) -> Result<Full> {
     let me = norm_id(reader.who.user());
     let scope = session.scope();
+    // Whether each lesson stops coming back where it is served ([`crate::advice_recur`]).
+    let recurrence = crate::advice_recur::read(store, scope)
+        .await
+        .unwrap_or_default();
     let by_id: BTreeMap<&str, &Logged> = log.iter().map(|l| (l.answer_id.as_str(), l)).collect();
     let people = people_of(log, &me, reader.every_session, want);
     let build_started = std::time::Instant::now();
@@ -432,7 +438,7 @@ async fn full(
         let (owner, listed, assigned, times, took) = r?;
         read.add(&owner, times, took);
         for l in listed.iter().filter(|l| want.holds(l)) {
-            if let Some(v) = lesson(
+            if let Some(mut v) = lesson(
                 l,
                 Some(&owner),
                 &assigned,
@@ -443,6 +449,11 @@ async fn full(
                 limit,
                 since,
             ) {
+                if let Some(r) =
+                    recurrence.get(&crate::advice_recur::note_ref(Some(&owner), &l.key))
+                {
+                    v["recurrence"] = crate::advice_recur::view(r);
+                }
                 owners.insert(owner.clone());
                 out.push(v);
             }
@@ -492,6 +503,9 @@ async fn full(
                         let mut e = json!(t);
                         e["ratified"] = json!(ratified);
                         v["evidence"] = e;
+                    }
+                    if let Some(r) = recurrence.get(&l.key) {
+                        v["recurrence"] = crate::advice_recur::view(r);
                     }
                     out.push(v);
                 }
@@ -565,15 +579,15 @@ impl PeopleRead {
 }
 
 /// Whose own lessons a reader reads: their own, or for a reader of everyone's, everyone who ran or asked something
-/// here; only `person`'s where one is named; none for the team's (`space` `team`). As `advice_usage` reads them,
-/// only the reader's own or `person`'s.
+/// here; only `person`'s where one is named; none for the team's (`space` `team`). The same as `advice_usage` reads
+/// them (`as_usage`): a reader of everyone's who names no one reads every person's own.
 fn people_of(log: &[Logged], me: &str, every_session: bool, want: &Want) -> BTreeSet<String> {
     let person = want.person.as_deref();
     let mut people: BTreeSet<String> = BTreeSet::new();
     if want.space != "team" {
         people.insert(me.to_string());
         // An import source ([`crate::runs::import`]) is no one: it has no lessons of its own.
-        if every_session && !want.as_usage {
+        if every_session {
             people.extend(
                 log.iter()
                     .filter(|l| !crate::runs::is_import(&l.asker))
@@ -997,4 +1011,59 @@ fn cut(s: &str) -> String {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn asked(by: &str) -> Logged {
+        Logged {
+            asker: by.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn want(person: Option<&str>, as_usage: bool) -> Want {
+        Want {
+            space: "all".into(),
+            person: person.map(str::to_string),
+            as_usage,
+        }
+    }
+
+    fn names(s: BTreeSet<String>) -> Vec<String> {
+        s.into_iter().collect()
+    }
+
+    #[test]
+    fn a_reader_of_everyones_reads_every_persons_own_as_the_advice_page_does() {
+        let log = [asked("ann@acme.com"), asked("Bob@acme.com ")];
+        let me = "admin@acme.com";
+        // An org's admin or the operator, naming no one: the Advice page lists everyone's, as a bare read does.
+        for as_usage in [false, true] {
+            assert_eq!(
+                names(people_of(&log, me, true, &want(None, as_usage))),
+                ["admin@acme.com", "ann@acme.com", "bob@acme.com"],
+                "as_usage {as_usage}"
+            );
+        }
+        // Naming someone narrows it to them.
+        assert_eq!(
+            names(people_of(&log, me, true, &want(Some("ann@acme.com"), true))),
+            ["ann@acme.com"]
+        );
+        // A reader of only their own reads only their own, however they ask.
+        assert_eq!(
+            names(people_of(&log, me, false, &want(None, true))),
+            ["admin@acme.com"]
+        );
+        // The team's alone reads no one's own.
+        let team = Want {
+            space: "team".into(),
+            person: None,
+            as_usage: true,
+        };
+        assert!(people_of(&log, me, true, &team).is_empty());
+    }
 }

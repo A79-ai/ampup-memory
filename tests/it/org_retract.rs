@@ -1198,6 +1198,73 @@ async fn a_skill_s_proposal_goes_with_its_skill() {
         let v = list(who).await;
         assert!(v.to_string().contains(key), "{v}");
     }
+    // A pull request for it: an admin approves it, a member can't; the org's connector (its ingest key, and nobody
+    // else) lists what to open, with the revised text, and says what came of it, which the proposal then shows.
+    let ask = |who: &str, body: Value| {
+        let (s, who) = (s.clone(), who.to_string());
+        async move {
+            post(
+                &format!("{s}/skills/review"),
+                &who,
+                &[("x-memstore-org", "acme")],
+                &body,
+            )
+            .await
+        }
+    };
+    let (status, v) = ask(&bob, json!({"op": "approve", "skill": "ship"})).await;
+    assert_eq!(status, 400, "{v}");
+    let (status, v) = ask(&alice, json!({"op": "approve", "skill": "ship"})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["proposal"]["approved"]["by"], "alice@acme.com", "{v}");
+    for who in [&alice, &bob] {
+        let (status, v) = ask(who, json!({"op": "connector_list"})).await;
+        assert_eq!(status, 400, "{v}");
+        assert!(!v.to_string().contains(tag), "{v}");
+    }
+    let (status, v) = post(
+        &format!("{s}/skills/review"),
+        &feed,
+        &[],
+        &json!({"op": "connector_list"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let listed = v["proposals"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{v}");
+    assert!(listed[0]["skill_md"].as_str().unwrap().contains(tag), "{v}");
+    assert_eq!(listed[0]["approved"]["by"], "alice@acme.com", "{v}");
+    // The key reads nothing else here: an ingest key reads no memory.
+    for op in ["get", "list"] {
+        let (status, v) = post(
+            &format!("{s}/skills/review"),
+            &feed,
+            &[],
+            &json!({"op": op, "skill": "ship"}),
+        )
+        .await;
+        assert_eq!(status, 403, "{op}: {v}");
+        assert!(!v.to_string().contains(tag), "{v}");
+    }
+    let (status, v) = post(
+        &format!("{s}/skills/review"),
+        &feed,
+        &[],
+        &json!({"op": "pr", "skill": key, "pr": {"state": "open", "number": 7,
+                "url": "https://github.com/acme/app/pull/7", "branch": "memstore/skill-ship"}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    let t = Instant::now();
+    loop {
+        let (status, v) = get(&alice).await;
+        assert_eq!(status, 200, "{v}");
+        if v["proposal"]["pr"]["number"] == 7 {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(15), "{v}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     // The repository's readers narrowed to Alice: Bob loses the proposal with the skill.
     let (status, v) = post(
         &format!("{s}/acl"),
@@ -1235,6 +1302,15 @@ async fn a_skill_s_proposal_goes_with_its_skill() {
         !v.to_string().contains(tag) && !v.to_string().contains(key),
         "{v}"
     );
+    // Nor is it the connector's to open any more.
+    let (status, v) = post(
+        &format!("{s}/skills/review"),
+        &feed,
+        &[],
+        &json!({"op": "connector_list"}),
+    )
+    .await;
+    assert_eq!((status, v["proposals"].clone()), (200, json!([])), "{v}");
     // The purge erases the skill and the proposal resting on it: nothing of either is left on disk.
     let ns = Scope::org("acme").unwrap().namespace();
     assert!(

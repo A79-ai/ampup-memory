@@ -83,7 +83,7 @@ pub(super) async fn handle(
     };
     // What a review changed shows on the next list, its maker's first of all: also one that failed part way.
     if req["op"] != "dream_decisions" {
-        crate::kept_answers::changed(&scope.namespace());
+        crate::kept_answers::changed(&scope.namespace(), "a dream decision reviewed");
     }
     Ok(json!({"org": org, "scope": scope.to_string(), "result": result?}))
 }
@@ -1073,7 +1073,7 @@ async fn now(state: &Arc<State>, store: &Store, scope: &Scope, who: &Principal) 
                     .insert(key.clone(), (crate::now_micros(), writer::redacted(&e)));
             }
         }
-        crate::kept_answers::changed(&scope.namespace());
+        crate::kept_answers::changed(&scope.namespace(), "a dream pass asked for ran");
         RUNNING.lock().unwrap().remove(&key);
     });
     Ok(json!({"started": true, "running": true}))

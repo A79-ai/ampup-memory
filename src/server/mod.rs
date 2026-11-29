@@ -1869,7 +1869,12 @@ pub async fn serve_with(
             );
             let lst = state.clone();
             lst.background("skill_review", async move {
-                let mut walk = ScopeWalk::default();
+                // What makes a skill due comes with time (sessions end, votes are given), not only with a scope's
+                // writes: a scope is gone over until it has stood a day (each 10 minutes while nothing is due), and
+                // one whose review failed (the model's API down) is gone over again the next round.
+                let mut walk = ScopeWalk::waiting(Duration::from_secs(26 * 3600))
+                    .every(Duration::from_secs(600))
+                    .rechecked(Duration::from_secs(3600));
                 loop {
                     tokio::time::sleep(every).await;
                     if !st.writer.holds() {
@@ -4948,7 +4953,9 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
         }
         warm_advice(&store, &st.scope).await;
         warm_home(&st, &store, &st.scope, false).await;
-        // Its readers primed as soon as its Home is, beside the rest of its warming.
+        // Its QA log decoded once before its readers' Homes read it (as every other scope's, below).
+        warm_qa_log(&store, &st.scope).await;
+        // Its readers primed as soon as its Home and its log are, beside the rest of its warming.
         tokio::join!(
             home_readers::prime_readers(&st, &store, &st.scope, served_until),
             warm_extractions(&store, &st.scope),
@@ -5041,13 +5048,13 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
                     );
                     warm_advice(store, &scope).await;
                     warm_home(state, store, &scope, true).await;
-                    // Its readers primed as soon as its Home is, beside the rest of its warming.
+                    // The QA log loaded and decoded once before its readers are primed: their Homes' parts each read
+                    // it, and four readers' parts at once waiting on its load all decoded it as it came.
+                    warm_qa_log(store, &scope).await;
+                    // Its readers primed as soon as its Home and its log are, beside the rest of its warming.
                     tokio::join!(
                         home_readers::prime_readers(shared_state, store, &scope, deadline(&scope)),
-                        async {
-                            warm_qa_log(store, &scope).await;
-                            warm_extractions(store, &scope).await;
-                        },
+                        warm_extractions(store, &scope),
                     );
                     // An org's episodes, as `show` counts them for a plan's page.
                     if matches!(scope, Scope::NamedOrg(_))
@@ -8386,8 +8393,14 @@ async fn handle(
             None => reply(StatusCode::ACCEPTED, json!({})), // a notification: nothing to answer
         });
     }
-    // `/search`, `/query`, `/episode` and `/browse` all read: an ingest key gets none of them.
-    if !via.may_read() {
+    // `/search`, `/query`, `/episode` and `/browse` all read: an ingest key gets none of them. The one exception is
+    // the org's connector's own work on `/skills/review` (the revisions it opens pull requests for, and what came of
+    // them), which that route checks is the org's own ingest key's.
+    let connector_op = skill_review_route
+        && serde_json::from_slice::<Value>(&body)
+            .ok()
+            .is_some_and(|v| matches!(v["op"].as_str(), Some("connector_list" | "pr")));
+    if !via.may_read() && !connector_op {
         let who = who.as_ref().map_or("-", |w| w.user());
         eprintln!("refused {path} for {who}: an ingest key (app {app})");
         let mine = member_org(&state, None, &via, None).await;
@@ -8800,7 +8813,22 @@ async fn handle(
             "/sessions/prs" => crate::sessions::pr_event(&store, &scope, &who, &args).await,
             _ => match start_session(&state, &session, &store, &who, &via, &args, false).await {
                 Ok((l, served)) => {
-                    let mut v = served_json(&served);
+                    // The scripts its task's API has (`crate::advice_scripts`), after its advice.
+                    let context = args["context"].as_str().unwrap_or_default();
+                    let extra = Addenda {
+                        scripts: crate::advice_scripts::served(
+                            &session,
+                            &store,
+                            &who,
+                            context,
+                            None,
+                            Some(&l.answer_id),
+                        )
+                        .await,
+                        ..Default::default()
+                    };
+                    let mut v =
+                        with_leads(served_json(&served), &extra, args["max_chars"].as_u64());
                     v["session_id"] = json!(l.answer_id);
                     let recent =
                         crate::sessions::recent(&store, &scope, who.user(), &l.answer_id).await;
@@ -9135,7 +9163,14 @@ async fn handle(
                         also.clone(),
                     )
                 ),
-                error_leads(&session, &store, &who, &question, &also),
+                addenda(
+                    &session,
+                    &store,
+                    &who,
+                    &question,
+                    (conversation, Some(id)),
+                    &also
+                ),
             );
             let served = served.map(|s| served_json(&s));
             logged(served.as_ref().map_err(|_| ()), Some(id));
@@ -9146,7 +9181,7 @@ async fn handle(
                     reply(
                         StatusCode::OK,
                         crate::public_capabilities::append_json(
-                            with_leads(served, &leads),
+                            with_leads(served, &leads, args["max_chars"].as_u64()),
                             suggestions,
                             &args,
                         ),
@@ -9178,7 +9213,15 @@ async fn handle(
                 }
                 found
             }),
-            error_leads(&session, &store, &who, &question, &also),
+            async {
+                // No scripts where the caller asked for no notes (an ablation, a holdout).
+                let mut extra =
+                    addenda(&session, &store, &who, &question, (None, None), &also).await;
+                if !notes {
+                    extra.scripts.clear();
+                }
+                extra
+            },
         );
         let found = found.map(crate::advice::served);
         logged(found.as_ref().map_err(|_| ()), None);
@@ -9188,7 +9231,7 @@ async fn handle(
                 reply(
                     StatusCode::OK,
                     crate::public_capabilities::append_json(
-                        with_leads(found, &leads),
+                        with_leads(found, &leads, args["max_chars"].as_u64()),
                         suggestions,
                         &args,
                     ),
@@ -9242,7 +9285,24 @@ async fn handle(
             let q = json!({"op": "skills_list", "origin": args["origin"], "proposed": args["proposed"]});
             home_readers::read(&state, &scope, &who, &via, superuser, &q, None);
         }
-        let done = skill_review_op(&store, &session, &scope, &who, &args, may_review, learns).await;
+        // The org's connector (its own ingest key, the org's and no team's): it opens the pull requests, so it lists
+        // what is to be opened and says what came of each; it reads nothing else here.
+        let connector = via.key.as_ref().is_some_and(|k| {
+            k.role == crate::people::directory::KeyRole::Ingest
+                && k.team.is_none()
+                && scope.org_name() == Some(k.org.as_str())
+        });
+        // A skill's page lists the sessions that used it: each person's, and everyone's to whoever reads every
+        // session's on the advice page.
+        let sees_all =
+            args["op"] == "get" && every_session(&store, &scope, &who, &via, superuser).await;
+        let caller = SkillCaller {
+            may_review,
+            learns,
+            connector,
+            sees_all,
+        };
+        let done = skill_review_op(&store, &session, &scope, &who, &args, caller).await;
         return Ok(match done {
             Ok(v) => {
                 crate::usage::METER.op(crate::usage::Op::Read, who.user());
@@ -9980,16 +10040,69 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
 /// `/skills/review`: the skills (a connected repository's and the compiled ones) with how the sessions that used them
 /// went (`list`), one with its newest proposal (`get`), and a review that proposes its next revision (`review`, an
 /// admin's).
+/// What a `/skills/review` caller may do there.
+#[derive(Clone, Copy)]
+struct SkillCaller {
+    /// Ask for a review, and approve one for a pull request: the memory's admins.
+    may_review: bool,
+    /// Reviews read what happened in sessions: where the scope learns advice from them.
+    learns: bool,
+    /// The org's own ingest key: its connector, which lists what to open pull requests for and says what came of
+    /// them.
+    connector: bool,
+    /// Reads who ran each session that used a skill, and its task, not only their own ([`every_session`]).
+    sees_all: bool,
+}
+
 async fn skill_review_op(
     store: &Store,
     session: &Session,
     scope: &Scope,
     who: &Principal,
     args: &Value,
-    may_review: bool,
-    learns: bool,
+    caller: SkillCaller,
 ) -> Result<Value> {
     use crate::skill_review as rs;
+    let SkillCaller {
+        may_review,
+        learns,
+        connector,
+        sees_all,
+    } = caller;
+    let refused = |e: anyhow::Error| -> anyhow::Error {
+        match e.downcast_ref::<rs::Refused>() {
+            Some(r) => ToolError(r.0.clone()).into(),
+            None => e,
+        }
+    };
+    let op = args["op"].as_str().unwrap_or("list");
+    // The connector's ops, and only the connector's: what it lists is the engine's to read, not a reader's.
+    if connector || matches!(op, "connector_list" | "pr") {
+        if !connector {
+            return Err(
+                ToolError(format!("{op} is the org's connector's (its ingest key)")).into(),
+            );
+        }
+        return match op {
+            "connector_list" => Ok(json!({"proposals": rs::for_connector(store, scope).await?})),
+            "pr" => {
+                let key = args["skill"].as_str().unwrap_or_default();
+                let Some(skill) = rs::by_key(store, scope, key).await.map_err(refused)? else {
+                    return Err(ToolError(format!("no repository skill {key:?}")).into());
+                };
+                let pr = rs::pr_reported(store, scope, &skill, &args["pr"])
+                    .await
+                    .map_err(refused)?;
+                // The Skills lists (kept answers) show the pull request at once.
+                crate::kept_answers::changed(&scope.namespace(), "a skill's pull request reported");
+                Ok(json!({ "pr": pr }))
+            }
+            _ => Err(ToolError(format!(
+                "the connector's ops are connector_list and pr, not {op:?}"
+            ))
+            .into()),
+        };
+    }
     let bad = |m: &str| -> anyhow::Error { ToolError(m.to_string()).into() };
     let one = || async {
         let wanted = args["skill"].as_str().unwrap_or_default().trim();
@@ -10023,7 +10136,7 @@ async fn skill_review_op(
         }
         anyhow::Ok(all)
     };
-    match args["op"].as_str().unwrap_or("list") {
+    match op {
         "list" => {
             let origin = match args["origin"].as_str() {
                 Some("repo") => Some(rs::Origin::Repo),
@@ -10033,15 +10146,30 @@ async fn skill_review_op(
             // Only those with a proposal (`proposed`): the Studio's count of revisions proposed, and their list.
             let proposed_only = args["proposed"].as_bool().unwrap_or(false);
             let out = rs::list(store, session, who, origin, proposed_only).await?;
-            Ok(json!({"skills": *out, "may_review": may_review}))
+            // A page of it (`limit`, from `offset`), where the caller asks for one: those that `q` names (in their
+            // name, title, description or repository) and, with `attention`, those whose newest review proposes a
+            // change nobody has acted on, grouped as the page shows them. Without `limit`, all of them as before.
+            let Some(limit) = args["limit"].as_u64() else {
+                return Ok(json!({"skills": *out, "may_review": may_review}));
+            };
+            Ok(rs::page(
+                &out,
+                args["q"].as_str().unwrap_or_default(),
+                args["attention"].as_bool().unwrap_or(false),
+                args["offset"].as_u64().unwrap_or(0) as usize,
+                limit.min(200) as usize,
+                may_review,
+            ))
         }
         "get" => {
             let s = one().await?;
             let all = sessions().await?;
-            let (g, _) = rs::grade(store, scope, who, &s, &all).await?;
+            let (g, used) = rs::grade(store, scope, who, &s, &all).await?;
             let p = rs::proposal(session, store, &s).await?;
             let mut v = rs::summary(&s, &g, &p);
             v["body"] = json!(s.body);
+            v["uses"] = rs::uses_of(&used, who, sees_all);
+            v["versions"] = json!(rs::versions(session, store, who, &s).await?);
             v["proposal"] = p.unwrap_or(Value::Null);
             v["may_review"] = json!(may_review);
             Ok(v)
@@ -10058,12 +10186,24 @@ async fn skill_review_op(
             let mut p = rs::review(store, scope, who, &cx, &s, &all, learns).await?;
             // The scope's kept answers (its Skills lists among them) are worked out again on their next read, so
             // the proposal shows there at once.
-            crate::kept_answers::changed(&scope.namespace());
+            crate::kept_answers::changed(&scope.namespace(), "a skill's revision proposed");
             // What it rests on is the engine's to check, as `get` serves it.
             p.as_object_mut().map(|o| o.remove("rests_on"));
             Ok(json!({"proposal": p}))
         }
-        op => Err(bad(&format!("op is list, get or review, not {op:?}"))),
+        "approve" => {
+            if !may_review {
+                return Err(bad("a pull request is approved by the memory's admins"));
+            }
+            let s = one().await?;
+            let p = rs::approve(store, scope, who, &s).await.map_err(refused)?;
+            // The Skills lists (kept answers) show it approved at once.
+            crate::kept_answers::changed(&scope.namespace(), "a skill's pull request approved");
+            Ok(json!({"proposal": p}))
+        }
+        op => Err(bad(&format!(
+            "op is list, get, review or approve, not {op:?}"
+        ))),
     }
 }
 
@@ -10491,6 +10631,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "write_advice",
     "learn_advice",
     "advice_status",
+    "advice_scripts",
     "set_entity_owner",
     "remove_entity_owner",
     "entity_owners",
@@ -11720,6 +11861,37 @@ async fn directory_change(
         };
         v["org"] = json!(org);
         v["scope"] = json!(scope.to_string());
+        return Ok(v);
+    }
+    if req["op"] == "advice_scripts" {
+        // The scripts advice learned (`crate::advice_scripts`), the team's and each person's, with the transcripts
+        // each rests on and its Freshness: they quote people's code, so the org's admins alone (and the operator),
+        // and only where the org shows people's activity, as for the advice trail.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        let dir = Directory::load(&store).await?;
+        if !superuser && !dir.is_admin(who.user(), via, org) {
+            return Err(Refused(format!(
+                "{} may not read org {org}'s advice scripts (only its admins may)",
+                who.user()
+            ))
+            .into());
+        }
+        if !dir.shows_activity(org) {
+            return Err(Refused(format!(
+                "org {org} keeps each person's activity to themselves (its activity setting is off)"
+            ))
+            .into());
+        }
+        let scope = match req["team"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) if superuser => Scope::team(org, t).map_err(|e| Invalid(e.to_string()))?,
+            Some(t) => dir
+                .resolve(who.user(), via, Some(org), Some(t))
+                .map_err(|e| Refused(format!("{e:#}")))?,
+            None => Scope::org(org).map_err(|e| Invalid(e.to_string()))?,
+        };
+        let mut v = crate::advice_scripts::list(&store, &scope).await?;
+        v["org"] = json!(org);
         return Ok(v);
     }
     if req["op"] == "advice_status" {
@@ -13570,6 +13742,7 @@ async fn search_rows(
                 false,
                 &[],
                 None,
+                false,
             )
             .await?;
             match page {
@@ -13937,12 +14110,20 @@ async fn facts(
     explain: bool,
     tags: &[String],
     filter: Option<&search::Filter>,
+    judge: bool,
 ) -> Result<(
     Vec<Value>,
     Option<String>,
     Vec<(String, Vec<String>)>,
     Vec<Value>,
 )> {
+    let started = std::time::Instant::now();
+    // Judged (a first prompt's recall, [`crate::recall_judge`]): a wider pool, judged down to `k` before the hits
+    // are filled in, as one page.
+    let wide = match judge {
+        true => k.max(crate::recall_judge::POOL),
+        false => k,
+    };
     // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pins>`) that reads what its first page read.
     let fingerprint = {
         use sha2::Digest;
@@ -14023,7 +14204,7 @@ async fn facts(
             store,
             who,
             query,
-            offset + k + 1,
+            offset + wide + 1,
             valid_at,
             only.as_ref(),
             rank,
@@ -14051,8 +14232,32 @@ async fn facts(
         .map(|f| f.fact_id.clone())
         .collect();
     missed.retain(|(_, m)| !shown_before.contains(&m.hit.fact.fact_id));
-    let found: Vec<_> = found.drain(..).skip(offset).take(k).collect();
-    let next = match (more, pin) {
+    let found: Vec<_> = found.drain(..).skip(offset).take(wide).collect();
+    let found = match judge {
+        true => {
+            let lines = |h: &search::Hit| {
+                std::iter::once(&h.fact)
+                    .chain(&h.group)
+                    .map(crate::recall_judge::line)
+                    .collect()
+            };
+            // A moved hit keeps only its facts the model is sure of.
+            let narrow = |h: &mut search::Hit, keep: &[bool]| {
+                let mut i = 0;
+                h.group.retain(|_| {
+                    i += 1;
+                    keep.get(i - 1).copied().unwrap_or(false)
+                });
+            };
+            let kept =
+                crate::recall_judge::judged(query, found, k, started.elapsed(), lines, narrow)
+                    .await;
+            crate::phases::mark("recall judged");
+            kept
+        }
+        false => found,
+    };
+    let next = match (more && !judge, pin) {
         (false, _) => None,
         (true, Some(p)) => Some(format!(
             "{}.{fingerprint}.{}",
@@ -14841,6 +15046,9 @@ async fn mcp(
                     } else {
                         // The first page's source text is searched while the facts are.
                         let first = matches!(page, Value::Null);
+                        // A first prompt's recall (`judge`, as the prompt hook asks it): a wider pool, judged and
+                        // cut to `k` ([`crate::recall_judge`]).
+                        let judge = first && args["judge"].as_bool() == Some(true);
                         // And what arrived in the window, from the episodes' rows: a dated search's first page says so.
                         let arrived = async {
                             match first && dated {
@@ -14872,6 +15080,7 @@ async fn mcp(
                                 explain,
                                 &tags,
                                 only.as_ref(),
+                                judge,
                             ),
                             async {
                                 match first {
@@ -15109,7 +15318,11 @@ async fn mcp(
                     let agent = args["max_chars"].is_null();
                     // A start refused (at the day's most, say) answers at once: the notes are not waited for.
                     let started = tokio::try_join!(
-                        Box::pin(start_session(state, session, &store, who, via, args, agent)),
+                        // Its opening ask routes to the note of the repository it runs in, when its hook said.
+                        Box::pin(crate::advice_route::in_repo(
+                            crate::advice_route::repo_arg(args),
+                            start_session(state, session, &store, who, via, args, agent)
+                        )),
                         Box::pin(async {
                             let remembered = crate::keep::for_session(session, &store, who, state.fixed())
                                 .await
@@ -15183,10 +15396,39 @@ async fn mcp(
                         .map_err(runs_error);
                     // What the person did lately, after the start: the log is read (cached) once the session is in it.
                     match started {
-                        Ok((id, out)) => Ok(crate::sessions::with_recent(
-                            out,
-                            crate::sessions::recent(&store, scope, who.user(), &id).await,
-                        )),
+                        Ok((id, out)) => {
+                            // The scripts its task's API has (`crate::advice_scripts`), after the rest.
+                            let scripts = match context {
+                                Some(c) => {
+                                    crate::advice_scripts::served(
+                                        session,
+                                        &store,
+                                        who,
+                                        c,
+                                        None,
+                                        Some(&id),
+                                    )
+                                    .await
+                                }
+                                None => vec![],
+                            };
+                            let out = match serde_json::from_str::<Value>(&out) {
+                                Ok(v) if !scripts.is_empty() => with_leads(
+                                    v,
+                                    &Addenda {
+                                        scripts,
+                                        ..Default::default()
+                                    },
+                                    args["max_chars"].as_u64(),
+                                )
+                                .to_string(),
+                                _ => out,
+                            };
+                            Ok(crate::sessions::with_recent(
+                                out,
+                                crate::sessions::recent(&store, scope, who.user(), &id).await,
+                            ))
+                        }
                         Err(e) => Err(e),
                     }
                 }
@@ -15200,8 +15442,12 @@ async fn mcp(
                         .map_err(runs_error)
                 }
                 "get_advice" => {
-                    Box::pin(get_advice_tool(
-                        state, session, &store, scope, who, via, writes, args, hook,
+                    // Routed to the note of the repository the session runs in, when its hook said.
+                    Box::pin(crate::advice_route::in_repo(
+                        crate::advice_route::repo_arg(args),
+                        get_advice_tool(
+                            state, session, &store, scope, who, via, writes, args, hook,
+                        ),
                     ))
                     .await
                 }
@@ -16163,28 +16409,74 @@ async fn error_leads(
     crate::error_leads::leads(session, store, who, question, also).await
 }
 
-/// An advice answer with its error leads, when there are any (`"leads"`).
-fn with_leads(mut answer: Value, leads: &[crate::error_leads::Lead]) -> Value {
-    if !leads.is_empty() {
-        answer["leads"] = json!(leads);
+/// What an advice answer carries after its advice: the error leads ([`error_leads`]) and the learned scripts that
+/// fit the question (`crate::advice_scripts`), where the scope serves either.
+#[derive(Default)]
+struct Addenda {
+    leads: Vec<crate::error_leads::Lead>,
+    scripts: Vec<crate::advice_scripts::Script>,
+}
+
+/// The [`Addenda`] for `question` (and `conversation`, what the agent did lately) in session `id`, if one.
+async fn addenda(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    question: &str,
+    (conversation, id): (Option<&str>, Option<&str>),
+    also: &[Session],
+) -> Addenda {
+    let (leads, scripts) = tokio::join!(
+        error_leads(session, store, who, question, also),
+        crate::advice_scripts::served(session, store, who, question, conversation, id),
+    );
+    Addenda { leads, scripts }
+}
+
+/// An advice answer with its error leads (`"leads"`) and scripts (`"scripts"`, and their text after `"advice"`),
+/// when there are any: the scripts that fit what `max_chars` (the caller's) leaves of the advice.
+fn with_leads(mut answer: Value, extra: &Addenda, max_chars: Option<u64>) -> Value {
+    if !extra.leads.is_empty() {
+        answer["leads"] = json!(extra.leads);
+    }
+    let left = max_chars.map(|m| {
+        (m as usize).saturating_sub(
+            answer["advice"]
+                .as_str()
+                .map_or(0, |a| a.chars().count() + 2),
+        )
+    });
+    let text = crate::advice_scripts::render(&extra.scripts, left);
+    if !text.is_empty() {
+        answer["scripts"] = crate::advice_scripts::json_fitted(&extra.scripts, left);
+        answer["advice"] = match answer["advice"].as_str() {
+            Some(a) => json!(format!("{a}\n\n{text}")),
+            None => json!(text),
+        };
     }
     answer
 }
 
 /// `get_advice`'s text with its error leads after it, when there are any: as many as fit in `max_chars`, where a
-/// hook caps the text.
-fn with_leads_text(
-    text: String,
-    leads: &[crate::error_leads::Lead],
-    max_chars: Option<usize>,
-) -> String {
+/// hook caps the text; then the scripts that fit what is left.
+fn with_leads_text(text: String, extra: &Addenda, max_chars: Option<usize>) -> String {
+    let leads = &extra.leads;
+    let mut text = text;
     for n in (1..=leads.len()).rev() {
         let led = format!("{text}\n\n{}", crate::error_leads::render(&leads[..n]));
         if max_chars.is_none_or(|m| led.chars().count() <= m) {
-            return led;
+            text = led;
+            break;
         }
     }
-    text
+    let left = max_chars.map(|m| m.saturating_sub(text.chars().count() + 2));
+    let scripts = crate::advice_scripts::render(&extra.scripts, left);
+    match scripts.is_empty() {
+        true => text,
+        // Scripts where nothing else was served stand alone.
+        false if text == NO_NEW_ADVICE || text.starts_with("No advice for this kind") => scripts,
+        false => format!("{text}\n\n{scripts}"),
+    }
 }
 
 /// What's wrong with a `POST /advice {files}` call: a 400.
@@ -17568,6 +17860,7 @@ async fn advise_tool(
             };
             let (tx, mut rx) = tokio::sync::oneshot::channel();
             let began = Instant::now();
+            let step = crate::advice_route::carry_repo(step);
             crate::log_org::spawn(crate::advice_lookups::carry(async move {
                 let out = step.await;
                 if let Err((text, resolved, (store, session, who, args))) = tx.send(out) {
@@ -17810,7 +18103,14 @@ async fn get_advice_step(
                     ),
                     also.clone(),
                 ),
-                error_leads(session, store, who, question, &also),
+                addenda(
+                    session,
+                    store,
+                    who,
+                    question,
+                    (args["conversation_so_far"].as_str(), Some(id)),
+                    &also
+                ),
             );
             // Routed afresh: a hook's step doesn't route the same question again. The session's first request, which
             // its prompt hook routed, came back with the step after it and was routed a second time.
@@ -17853,7 +18153,7 @@ async fn get_advice_step(
                 &opening,
                 args["max_chars"].is_null(),
             ),
-            error_leads(session, store, who, question, &also),
+            addenda(session, store, who, question, (None, None), &also),
         );
         started
             .map(|(l, served)| {
@@ -17876,7 +18176,7 @@ async fn get_advice_step(
         crate::phases::mark("advice reads");
         let (found, leads) = tokio::join!(
             advice(session, store, who, question, asked, true, &also, None),
-            error_leads(session, store, who, question, &also),
+            addenda(session, store, who, question, (None, None), &also),
         );
         found.map(|found| {
             crate::advice_lookups::outside(found.as_ref());
@@ -19849,6 +20149,7 @@ async fn ask(session: &Session, store: &Store, who: &Principal, args: &Value) ->
         false,
         &[],
         None,
+        false,
     )
     .await?;
     let mut sources = String::new();
