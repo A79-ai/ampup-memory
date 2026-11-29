@@ -683,6 +683,28 @@ impl<T: Send + Sync + 'static> Kept<T> {
         found.then(|| (e.answer.clone(), exact, made))
     }
 
+    /// Whether [`Kept::peek_within`] with `age` could find an answer for `reader` in scope namespace `ns`, told from
+    /// what is held here alone, before any state is read: one kept under the scope's [`generation`], at its loss count
+    /// as it is now, younger than `age`. Why not, otherwise, as a read's step names it. Passing it is no answer:
+    /// [`Kept::peek_within`] still checks the state it was worked out at against main's as it is now.
+    pub fn may_peek(&self, ns: &str, reader: &str, age: Duration) -> Result<(), &'static str> {
+        let key = format!("{ns}\n{reader}");
+        let kept = self.entries.lock().unwrap();
+        let Some(e) = kept.get(&key) else {
+            return Err("none kept");
+        };
+        if e.generation != generation(ns) {
+            return Err("changed here since");
+        }
+        if e.at.mark.losses != crate::losses(ns) {
+            return Err("a loss counted");
+        }
+        if e.made.elapsed() >= age {
+            return Err("too old");
+        }
+        Ok(())
+    }
+
     /// Keeps `answer` for `reader`, worked out at `at` (its mark read before the state it read was pinned) under the
     /// scope's [`generation`] read before it was worked out: as an answer [`Kept::get`] worked out is kept (not when
     /// the scope changed here or lost something since).
