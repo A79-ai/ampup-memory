@@ -288,6 +288,18 @@ type Section =
   | "goals";
 /** The sections only the org's admins see. Advice is everyone's: a member sees the counts and their own sessions. */
 const ADMIN: Section[] = ["people", "gaps", "branches", "owners"];
+/**
+ * The sections that show the org's schema (its types, on an entity or a proposal), so open only there: anywhere else it
+ * is read only for the Studio's own sidebar's count beside Schema, which a host drawing the sections doesn't show.
+ */
+const SHOWS_SCHEMA: ReadonlySet<Section> = new Set([
+  "explorer",
+  "search",
+  "review",
+  "schema",
+  "skills",
+  "sessions",
+]);
 
 /** The sections that need more of the transport than reading the memory: each hidden where it lacks it. */
 const NEEDS: Partial<Record<Section, keyof Resolved>> = {
@@ -764,9 +776,13 @@ export function MemoryStudio({
   } | null>(null);
   const onHome = section === "home";
   const said = homeSaid?.key === selKey ? homeSaid.h : undefined;
+  // Read where the page shows it, or for the Studio's own sidebar's count; a host drawing the sections isn't told
+  // the count unless the page read it anyway.
   const [schema, retrySchema] = useOrgSchema(
     sel,
-    canBrowse && !(onHome && said !== null),
+    canBrowse &&
+      (SHOWS_SCHEMA.has(section) || !hostNav) &&
+      !(onHome && said !== null),
   );
   const onSummary = useCallback(
     (h: HomeSummary | null) => setHomeSaid({ key: selKey, h }),
