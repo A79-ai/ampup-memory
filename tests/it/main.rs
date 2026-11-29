@@ -45,6 +45,47 @@ mod security_review;
 mod session_end_keeps_everything;
 mod train_log;
 
+/// The settings of the shell `cargo test` runs in never reach a test: before any test starts (and in each process
+/// [`own_process`] starts, which runs this binary again), every `AMPUP_MEMORY_*` and `MEMSTORE_*` variable is
+/// removed, and every provider's key (`*_API_KEY`: OpenAI, OpenRouter, Anthropic and the rest). With a key there the
+/// server picks that provider's API over the stand-ins the tests set up (an `OPENAI_API_KEY` turns on OpenAI's
+/// decisions model, say), calls it with the caller's key and answers differently from CI. Embeddings stay on the local
+/// model (`AMPUP_MEMORY_EMBED=local`, as `.cargo/config.toml` sets it). Kept: what a test reads as its own fixture
+/// (`AMPUP_MEMORY_TEST_*`, `AMPUP_MEMORY_E2E_*`), where the local embedding model is cached
+/// (`AMPUP_MEMORY_MODEL_DIR`) and the plan check CI turns on (`AMPUP_MEMORY_CHECK_PLAN`). A test that wants a setting
+/// sets it itself (after [`own_process`]).
+extern "C" fn clean_environment() {
+    const KEEP: [&str; 2] = ["AMPUP_MEMORY_MODEL_DIR", "AMPUP_MEMORY_CHECK_PLAN"];
+    const KEEP_UNDER: [&str; 2] = ["AMPUP_MEMORY_TEST_", "AMPUP_MEMORY_E2E_"];
+    let gone: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(k, _)| k)
+        .filter(|k| {
+            let k = k.to_string_lossy();
+            (k.starts_with("AMPUP_MEMORY_")
+                || k.starts_with("MEMSTORE_")
+                || k.ends_with("_API_KEY"))
+                && !KEEP.contains(&&*k)
+                && !KEEP_UNDER.iter().any(|p| k.starts_with(p))
+        })
+        .collect();
+    // SAFETY: this runs before `main`, while the process has a single thread.
+    unsafe {
+        for k in gone {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("AMPUP_MEMORY_EMBED", "local");
+    }
+}
+
+/// Runs [`clean_environment`] as the binary loads, before the test harness reads its arguments or starts a test.
+#[used]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(
+    target_vendor = "apple",
+    unsafe(link_section = "__DATA,__mod_init_func")
+)]
+static CLEAN_ENVIRONMENT: extern "C" fn() = clean_environment;
+
 /// Whether the calling test goes on in this process. `cargo test` runs every test of this binary in one
 /// process, so a test that sets process-wide settings (environment variables the server reads, such as
 /// `AMPUP_MEMORY_INDEX_URI` or `AMPUP_MEMORY_IAP_AUDIENCE`) would hand them to every other test. Such a test calls
