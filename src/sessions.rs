@@ -197,7 +197,12 @@ const RECENT: usize = 3;
 /// ago, so an agent picks up where they left off from their second session on, with no advice learned yet, on a host
 /// with no hooks too. Only the caller's own: the log is read by asker, never another person's work.
 pub async fn recent(store: &Store, scope: &Scope, user: &str, except: &str) -> Vec<Value> {
-    let all = match list(store, scope).await {
+    // Only their sessions are copied out of the log, not every row of it (83k on a busy deployment).
+    let all = match list_where(store, scope, |l| {
+        l.kind.as_deref() == Some(KIND) && l.asker == user
+    })
+    .await
+    {
         Ok(a) => a,
         Err(e) => {
             eprintln!("start_session: reading {user}'s recent sessions failed: {e:#}");
