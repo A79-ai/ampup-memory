@@ -3676,26 +3676,10 @@ fn term_rows_budget() -> f64 {
     f64::from(knob("TERM_ROWS", 1.5).max(0.0))
 }
 
-/// The most rows a fact search's keyword term may be in and still be searched, as a share of the facts its index
-/// holds (`AMPUP_MEMORY_RANK_TERM_SHARE`; the rarest term is always searched): a word a fifth of the facts hold
-/// weighs little in BM25 and costs its list as much as all the rare words together ([`fewest`]). Lance scores every
-/// row holding a term whatever the limit (no WAND or block-max pruning for a combined-fields query), so a list's
-/// time is the rows its terms are in. On the search bench (`harness/evals/search/bench.py`), 0.2 changed no metric
-/// for the worse (long prompts R@8 0.323 to 0.325, MRR 0.400 to 0.401; short queries R@30 0.614 to 0.617, nDCG@10
-/// 0.692 to 0.695); 0.15 and 0.1 lowered MRR (0.400 to 0.397 and 0.392 on long prompts, 0.567 to 0.558 and 0.552
-/// on short queries), and 0.05 R@8 to 0.291. On a synthetic 530k-fact index whose words follow Zipf's law, a
-/// 55-word query's list took 592 ms with every term the row budget allows and 443 ms at 0.2.
-fn term_share() -> f64 {
-    f64::from(knob("TERM_SHARE", 0.2).max(0.0))
-}
-
-/// The rows a fact search's keyword term may always be in, whatever its share ([`term_share`]).
-const SHARE_FLOOR: f64 = 1000.0;
-
 /// The keyword terms a list over `cols` of `ds` searches, of `terms`: the rarest first by the rows holding them
 /// ([`term_rows`]), at most `max`, and past the rarest only while the rows they reach together stay within
-/// `budget` times the rows `ds` holds and each is in at most `share` of them (or [`SHARE_FLOOR`] rows); None when
-/// that is every one of them. A fact search's keyword list scores every row holding any of its terms (Lance's combined-fields search prunes none), so its time is in
+/// `budget` times the rows `ds` holds; None when that is every one of them. A fact search's keyword list
+/// scores every row holding any of its terms (Lance's combined-fields search prunes none), so its time is in
 /// the rows its terms reach, about half a second per index's worth on a production deployment's facts (441k) on an idle
 /// machine: a session's whole first prompt, which the memstore plugin's hook searched for (95 distinct words
 /// at the median in a production qa_log, cut at 256), took 6-10 s a list there, and a burst of agent sessions held
@@ -3712,12 +3696,11 @@ pub(crate) async fn fewest(
     terms: &[String],
     max: usize,
     budget: f64,
-    share: f64,
 ) -> Option<HashSet<String>> {
     let mut seen = HashSet::new();
     let distinct: Vec<String> = terms.iter().filter(|t| seen.insert(*t)).cloned().collect();
     let first = || (distinct.len() > max).then(|| distinct.iter().take(max).cloned().collect());
-    if distinct.len() <= max && budget.is_infinite() && share.is_infinite() {
+    if distinct.len() <= max && budget.is_infinite() {
         return None;
     }
     let Some(ds) = ds else {
@@ -3747,16 +3730,14 @@ pub(crate) async fn fewest(
         .map(|(i, n)| (n, i))
         .collect();
     by_rows.sort_unstable();
-    // A term in fewer rows than SHARE_FLOOR costs little whatever its share (in a small memory, most words are in a
-    // fifth of it).
-    let (budget, share) = (budget * held as f64, (share * held as f64).max(SHARE_FLOOR));
+    let budget = budget * held as f64;
     let mut reached = 0;
     let kept: HashSet<String> = by_rows
         .into_iter()
         .take(max)
         .take_while(|(n, _)| {
             reached += n;
-            (reached as f64 <= budget && *n as f64 <= share) || reached == *n
+            reached as f64 <= budget || reached == *n
         })
         .map(|(_, i)| distinct[i].clone())
         .collect();
@@ -4606,7 +4587,6 @@ async fn ranked(
                 &ordered,
                 max_terms(),
                 term_rows_budget(),
-                term_share(),
             )
             .await;
             if let Some(k) = &keep {

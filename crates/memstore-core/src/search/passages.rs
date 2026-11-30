@@ -1285,15 +1285,7 @@ async fn search_once(
     // rows reached, as a fact search has: a passage list costs little a row (a trimmed prompt's words, in 4
     // times a production deployment's passages, 20 ms), and one changed which passages it found more than it saved.
     let max = (search::knob("PASSAGE_MAX_TERMS", 256.0) as usize).max(1);
-    let keep = search::fewest(
-        index.passages.as_ref(),
-        &["text"],
-        &fts,
-        max,
-        f64::INFINITY,
-        f64::INFINITY,
-    )
-    .await;
+    let keep = search::fewest(index.passages.as_ref(), &["text"], &fts, max, f64::INFINITY).await;
     let searched = keep.as_ref().map_or(fts.len(), HashSet::len);
     fts.retain(|t| keep.as_ref().is_none_or(|k| k.contains(t)));
     let fts = fts.join(" ");
