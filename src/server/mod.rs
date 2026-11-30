@@ -12963,13 +12963,17 @@ fn renew_store(state: &State) {
 /// Each admin's activity page (`/admin {op: "activity"}`), by memory state and answer log: Home's week and the
 /// Advice page's serving, whose numbers lag what was added since by an hour at most.
 static ACTIVITY: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200).leaves_out_uncounted());
 
 /// [`ACTIVITY`] as Studio's Traces and Not answered list it (`light: true`, a page at a time): answered from its kept
 /// answer however old while memory lost nothing since, the next worked out in the background
 /// ([`crate::kept_answers::Kept::however_old`]), as the sidebar's other reads are.
 static ACTIVITY_LISTED: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200).however_old());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(200)
+            .however_old()
+            .leaves_out_uncounted()
+    });
 
 /// `/admin {op: "activity"}` in `scope` for `who`, already let read it: every person's sessions and asks in the
 /// window, kept by memory state and the scope's answer log ([`crate::kept_answers`]), as it reads the whole log. Kept

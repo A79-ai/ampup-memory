@@ -450,8 +450,8 @@ fn asked(scope: &crate::Scope, reader: Reader<'_>, want: &Want, limit: usize, da
 /// sessions ended) are one.
 const AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// For as long as the server runs: each time this server drops a scope's kept answers ([`crate::kept_answers::changed`],
-/// a session ended that doesn't count, say: on a busy org, every half hour or so), works out again the lessons its
+/// For as long as the server runs: each time this server drops a scope's kept answers ([`crate::kept_answers::changed`]:
+/// a review decided, a row written for another's entry, say), works out again the lessons its
 /// readers asked for in the last [`ASKED_FOR`], as they asked for them, so their next visit is answered from a kept
 /// answer rather than waiting seconds for every person's lessons to be read again. One at a time, each after the
 /// reads someone waits on ([`crate::priority::pause_for_reads`]). Each is worked out from main as it is then, with

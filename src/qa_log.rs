@@ -982,7 +982,10 @@ pub const JUDGE: &str = "advice:judge";
 /// - every row ending a session as one that doesn't count ([`crate::sessions::discarded`]: discarded, or empty as an
 ///   admin's clear ends it) once anything shows of it (a task, an outcome, a transcript) and a row of it that counts
 ///   was logged before: the session leaves the activity and the day's count, and what was asked in it is never read
-///   after its end;
+///   after its end. Of the kept answers, only the activity's and Home's leave such sessions out, so its asker's own
+///   such end drops only those ([`crate::kept_answers::ended_not_counting`]): every other kept answer reads the
+///   session as it read it before (lessons, advice usage and evidence never filter a discarded session), ended now,
+///   and is answered while the next is worked out, as for any row the log grows by;
 /// - every row one person writes for another's entry (an admin's clear ending their empty sessions, an admin naming
 ///   their tasks or marking them automated, a reviewer's grade replacing a reward, an admin's or operator's import of
 ///   runs), but
@@ -1889,7 +1892,10 @@ impl StoreQaLog for Store {
         // Rows that may take something away from what the activity, advice and lessons pages showed ([`narrows`]):
         // what was kept of those pages is worked out again on their next read here.
         let narrowing = |l: &Logged| narrows(l, actor, shown.contains(&l.answer_id));
-        if rows.iter().any(narrowing) {
+        // An asker's own end that doesn't count takes their session only from the reads that leave such sessions out
+        // ([`crate::kept_answers::ended_not_counting`]); a row written for another's entry may take anything.
+        let own_end = |l: &Logged| crate::sessions::discarded(l) && l.asker == actor;
+        if rows.iter().any(|l| narrowing(l) && !own_end(l)) {
             // What took something away, as a kind of row: never whose.
             let why = match rows
                 .iter()
@@ -1899,6 +1905,11 @@ impl StoreQaLog for Store {
                 false => "log rows written for another's entry",
             };
             crate::kept_answers::changed(&ns, why);
+        } else if rows.iter().any(|l| narrowing(l) && own_end(l)) {
+            crate::kept_answers::ended_not_counting(
+                &ns,
+                "a session ended that doesn't count, with something shown of it",
+            );
         }
         // Said, so the ends that no longer drop anything can be told from the ones that still do: what, never whose.
         let unseen = ending.iter().filter(|id| !shown.contains(**id)).count();

@@ -214,8 +214,10 @@ const SHARED_GET: Duration = Duration::from_millis(400);
 const SHARED_AFTER: Duration = Duration::from_millis(100);
 
 /// Each watched reader's last answer, worked out ahead, by memory and reader ([`ahead_key`]).
+/// Home shows the activity, which leaves out the sessions that don't count: an end that doesn't count of a session it
+/// may have shown drops these too ([`crate::kept_answers::ended_not_counting`]).
 static AHEAD: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).leaves_out_uncounted());
 
 /// The readers whose answers are worked out ahead: by scope namespace, then by [`ahead_key`].
 static WATCHED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashMap<String, Watched>>>> =
@@ -531,7 +533,7 @@ pub(super) async fn run(
             }
             // A first ask waits for the pin within `FIRST` too: past it every part is pending, worked out in the
             // background meanwhile for the ask again. Pinned with what the answer is kept by, read before it.
-            let generation = crate::kept_answers::generation(&ns);
+            let generation = crate::kept_answers::generation_leaving_out(&ns);
             // The shared store's ids are read before the pin too ([`Shared::read`]).
             let pin = async {
                 let shared =
@@ -1125,7 +1127,8 @@ fn guard_of(scope: &Scope) -> (crate::shared_answers::Losses, u64) {
     let ns = scope.namespace();
     (
         crate::shared_answers::Losses::read(&ns),
-        crate::kept_answers::generation(&ns),
+        // Home's activity part leaves out the sessions that don't count.
+        crate::kept_answers::generation_leaving_out(&ns),
     )
 }
 
