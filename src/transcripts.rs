@@ -42,7 +42,7 @@ pub const SOURCE: &str = crate::TRANSCRIPT_SOURCE;
 /// Where a transcript's parts are kept in versions: `transcripts/<harness>/<session>/<from>`.
 pub const PREFIX: &str = "transcripts/";
 /// The harnesses whose transcripts the hooks read tool calls from.
-const HARNESSES: [&str; 10] = [
+pub(crate) const HARNESSES: [&str; 10] = [
     "claude-code",
     "codex",
     "gemini",

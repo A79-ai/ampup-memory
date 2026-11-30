@@ -374,6 +374,10 @@ enum Cmd {
         /// With --notes, only this person (their user id), weighed whatever is new
         #[arg(long, requires = "notes")]
         person: Option<String>,
+        /// Plan the prune instead: what memory holds twice and is no one's content (older versions of a session's
+        /// note that a newer one holds whole), as JSON, with sizes and ids and no text. Needs --dry-run
+        #[arg(long, conflicts_with = "notes", requires = "dry_run")]
+        prune: bool,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -2214,6 +2218,16 @@ async fn dream_notes(
     Ok(())
 }
 
+/// `dream --prune --dry-run`: what a prune would take out, each candidate a JSON line, then the plan's counts.
+async fn prune_plan(store: &Store, scope: &str) -> Result<()> {
+    let p = memstore::prune::plan(store, &Scope::parse(scope)?).await?;
+    for c in &p.candidates {
+        println!("{}", serde_json::to_string(c)?);
+    }
+    eprintln!("{}", p.summary());
+    Ok(())
+}
+
 async fn dream(store: &Store, scope: &str, dry_run: bool, calls: Option<usize>) -> Result<()> {
     let ex =
         memstore::extract::Extractor::dream_from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
@@ -2373,9 +2387,13 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             calls,
             notes,
             person,
+            prune,
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
+            if *prune {
+                return prune_plan(&store, scope).await;
+            }
             if *notes {
                 return dream_notes(&store, scope, *dry_run, *calls, person.as_deref(), true).await;
             }
@@ -3292,6 +3310,9 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             branch,
             ..
         } => extract(&store, &scope, &branch, limit, dry_run).await?,
+        Cmd::Dream {
+            scope, prune: true, ..
+        } => prune_plan(&store, &scope).await?,
         Cmd::Dream {
             scope,
             dry_run,

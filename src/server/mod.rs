@@ -1029,6 +1029,8 @@ pub async fn serve_with(
                     }
                     // People's notes due a dream (`crate::notes_dream`): looked at hourly, a pass in the background.
                     crate::notes_dream::sweep(&store, &scope, st.fixed());
+                    // What the scope holds twice and is no one's content (`crate::prune`): planned once a day.
+                    crate::prune::sweep(&store, &scope);
                     drop(_org);
                     if settled {
                         walk.settled(&scope);
