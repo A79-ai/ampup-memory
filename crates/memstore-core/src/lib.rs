@@ -531,6 +531,20 @@ fn claims_note(f: &Fact) -> bool {
 /// domain), so no one reads it.
 pub const FORGOTTEN: &str = "user:forgotten@memstore.invalid";
 
+/// The document keys the engine queues work for its own writer under (an admin's advice request): each record a
+/// version of a document under one of them, written under entries no reader holds ([`auth::no_reader`]), and read
+/// only by the engine, by its key, as it is now (never through a reader's ACL, nor by an answer kept past a loss).
+/// Taking one off its queue once done ([`Store::settle_queued`]) takes nothing from any reader: no loss.
+pub const ENGINE_QUEUES: [&str; 1] = ["advice-requests/"];
+
+/// Whether a version of document `doc` under `acl` is a record of an engine queue ([`ENGINE_QUEUES`]): its key under
+/// one, and every entry of its ACL one no reader holds, not even a reader of everything.
+fn queued_record(doc: Option<&str>, acl: &[String]) -> bool {
+    doc.is_some_and(|d| ENGINE_QUEUES.iter().any(|q| d.starts_with(q)))
+        && !acl.is_empty()
+        && acl.iter().all(|a| auth::no_reader(a))
+}
+
 /// [`Extraction::facts`] of a failed try.
 pub const FAILED_TRY: i64 = -1;
 /// Failed tries after which an extractor gives up on an episode.
@@ -3069,6 +3083,9 @@ impl Vis {
     ///
     /// What was kept may hold a replaced version's text, so it goes when that version is deleted, forgotten,
     /// narrowed or aged out later.
+    ///
+    /// A record of an engine queue taken off it ([`Store::settle_queued`]: from entries no reader holds to others
+    /// no reader holds) is no loss either: it took nothing from any reader.
     fn lost_since(&self, prev: &Vis) -> Option<&'static str> {
         let replaced = |e: &str, old: Option<&Vec<String>>| {
             let (Some(source), Some(old)) = (self.superseded.get(e), old) else {
@@ -3117,8 +3134,14 @@ impl Vis {
         if prev.committed.iter().any(|c| !self.committed.contains(c)) {
             return Some("a commit withdrawn");
         }
+        // A record of an engine queue taken off it ([`Store::settle_queued`]) is no loss: no reader held an entry of
+        // its ACL before, nor holds one after.
+        let queued = |e: &str, was: &[String], now: &[String]| {
+            queued_record(prev.documents.of.get(e).map(String::as_str), was)
+                && queued_record(self.documents.of.get(e).map(String::as_str), now)
+        };
         if prev.acls.iter().any(|(e, acl)| match self.acls.get(e) {
-            Some(now) => now != acl,
+            Some(now) => now != acl && !queued(e, acl, now),
             None => !replaced(e, Some(acl)),
         }) {
             return Some("an ACL changed");
@@ -12093,6 +12116,46 @@ impl Store {
         acl: &[String],
     ) -> Result<(usize, Vec<Episode>)> {
         let _losing = Losing::of(scope.namespace());
+        self.change_acl_where(scope, actor, targets, acl, &|_| true)
+            .await
+    }
+
+    /// Takes the records of the engine's queues ([`ENGINE_QUEUES`]) that `targets` name off their queue once done:
+    /// each is given to no one ([`FORGOTTEN`]), as [`Store::change_acl_all`] gives an episode, and leaves the
+    /// documents the engine lists. No reader held an entry of its ACL, so no loss is counted, here or by a build
+    /// ([`Vis::lost_since`]). An episode a target names that isn't such a record (one a reader may read, though
+    /// its key is under a queue's) is left as it is: taking it from its readers is a loss, made only through
+    /// [`Store::change_acl_all`]. How many were taken off.
+    pub async fn settle_queued(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        targets: &[AclTarget],
+    ) -> Result<usize> {
+        let queued = |e: &Episode| queued_record(e.document.as_deref(), &e.acl);
+        let (changed, held) = self
+            .change_acl_where(scope, actor, targets, &[FORGOTTEN.to_string()], &queued)
+            .await?;
+        // Given to no one, nothing waits for an owner's approval: one that did is no queued record.
+        anyhow::ensure!(
+            held.is_empty(),
+            "{} queued records of {scope} wait for an owner",
+            held.len()
+        );
+        Ok(changed)
+    }
+
+    /// [`Store::change_acl_or_hold`] of the episodes `targets` name that `keep` passes (as they are now), counting
+    /// no loss: the caller counts the loss of what it takes away ([`Losing`]), or takes away nothing a reader
+    /// reads ([`Store::settle_queued`]).
+    async fn change_acl_where(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        targets: &[AclTarget],
+        acl: &[String],
+        keep: &(dyn Fn(&Episode) -> bool + Sync),
+    ) -> Result<(usize, Vec<Episode>)> {
         // What this store wrote lately and this change may take away is no longer held as written here
         // ([`SentHere`]): the episodes it names, or, naming a source, all of the scope's.
         {
@@ -12129,6 +12192,7 @@ impl Store {
                 ids.contains(e.episode_id.as_str())
                     || others.iter().any(|t| t.matches(&e.episode_id, &e.source))
             })
+            .filter(|e| keep(e))
             .filter(|e| {
                 e.acl
                     .iter()

@@ -39,6 +39,7 @@ mod offboarding;
 mod ontology;
 mod org_retract;
 mod personal_advice;
+mod queued_records;
 mod rest_catalog;
 mod retention;
 mod security_review;
