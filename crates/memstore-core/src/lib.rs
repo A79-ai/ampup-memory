@@ -11856,6 +11856,64 @@ impl Store {
         Ok(self.pin(scope, MAIN).await?.documents(who, prefix, at))
     }
 
+    /// Of `ids`, each one a newer version only superseded ([`Vis::superseded`]: not deleted, forgotten or aged out
+    /// since), as its newest committed row on main has it (no body), read fresh: what writing it again brings back
+    /// as it was. Others are left out.
+    pub async fn superseded_episodes(
+        &self,
+        scope: &Scope,
+        ids: &HashSet<String>,
+    ) -> Result<HashMap<String, Episode>> {
+        let ns = scope.namespace();
+        self.invalidate(&ns, EPISODES);
+        let vis = self.fresh_visibility(scope, MAIN).await?;
+        let wanted: HashSet<&String> = ids
+            .iter()
+            .filter(|id| vis.superseded().contains_key(*id))
+            .collect();
+        let mut newest: HashMap<String, Episode> = HashMap::new();
+        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+            let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
+            let rows: Vec<usize> = (0..b.num_rows())
+                .filter(|i| wanted.contains(&id[*i]) && vis.committed.contains(&commit[*i]))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let (source, have) = (strings(b, "source"), strings(b, "acl"));
+            let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
+            let (about, indexed, document) = (
+                optional_strings(b, "about"),
+                optional_bools(b, "index_text"),
+                optional_strings(b, "document"),
+            );
+            for i in rows {
+                let at = at[i].unwrap_or(i64::MIN);
+                if newest
+                    .get(&id[i])
+                    .is_some_and(|e| e.recorded_at.unwrap_or(i64::MIN) >= at)
+                {
+                    continue;
+                }
+                newest.insert(
+                    id[i].clone(),
+                    Episode {
+                        episode_id: id[i].clone(),
+                        source: source[i].clone(),
+                        occurred_at: occurred[i].unwrap_or_default(),
+                        acl: split_list(&have[i]),
+                        about: about[i].as_deref().map(split_list).unwrap_or_default(),
+                        index_text: indexed[i].unwrap_or(true),
+                        body: vec![],
+                        recorded_at: Some(at),
+                        document: document[i].clone(),
+                    },
+                );
+            }
+        }
+        Ok(newest)
+    }
+
     /// Each committed, unretracted episode's newest row on main (its current source, time, subjects and
     /// ACL; no body), read fresh: a change sent right after another must see it, or it could skip an
     /// episode that needs it. An older row that matches a target must not stand in for a newer one

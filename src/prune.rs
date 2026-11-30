@@ -17,9 +17,17 @@
 //! Never pruned: facts, notes people wrote or asked to be remembered, documents' versions (the engine keeps those
 //! itself), the engine's own records, anything cited, and content whose only copy a reader could read would go.
 //!
-//! This module plans: [`plan`] says what a pass would prune, by class, with sizes and ids and no text of the memory.
-//! The server's sweep ([`sweep`]) runs a plan once a day per scope and logs it (`AMPUP_MEMORY_PRUNE`: `dry-run`,
-//! the default, or `off`); `memstore dream <scope> --prune --dry-run` prints one.
+//! [`plan`] says what a pass would prune, by class, with sizes and ids and no text of the memory; `memstore dream
+//! <scope> --prune --dry-run` prints one. The server's sweep ([`sweep`]) plans each scope once a day, and where pruning
+//! is on ([`Mode`], the scope's `prune` setting) applies the plan ([`apply`]):
+//!
+//! - Each pruned version is retired as a newer version retires an older one ([`Store::supersede`]): hidden from every
+//!   reader (search, `get_episode`, Home), its facts none (nothing cites it), and its passages taken out of the index
+//!   at once ([`crate::search::passages::drop_episodes`]). Its body stays where nothing serves it from, for
+//!   [`undo_window`]: written again it is current as before ([`undo`]).
+//! - Each pass records what it pruned for one set of readers as a dream decision (`dream/prune/…`, its body ids and
+//!   sizes only, read by no reader: [`crate::dream::WEIGHED_ACL`]), listed with the dream's other decisions for the
+//!   org's admins, who can undo it within the window. A version an undone decision named is never pruned again.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -31,7 +39,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    AGGREGATES, CLOSURES, EPISODES, Episode, FACTS, FEEDBACK, FORGOTTEN, MAIN, QA_LOG,
+    AGGREGATES, AclTarget, CLOSURES, EPISODES, Episode, FACTS, FEEDBACK, FORGOTTEN, MAIN, QA_LOG,
     REMEMBER_SOURCE, Scope, Store,
 };
 
@@ -49,11 +57,21 @@ const SAMPLES: usize = 10;
 /// How often the server's sweep plans a scope.
 const PLAN_EVERY: Duration = Duration::from_secs(24 * 3600);
 
-/// What the server's sweep does: `AMPUP_MEMORY_PRUNE`, `dry-run` (the default: plan and log) or `off`.
+/// Where a prune records what it retired for one set of readers: `dream/prune/<key>`, a hash of the versions and
+/// when (never an episode's id: a key naming one counts as citing it, [`cited`]).
+pub const PRUNED: &str = "dream/prune/";
+/// The source of a prune's records (an engine source, [`crate::dream::SOURCE`]'s).
+pub const RECORD_SOURCE: &str = "dream:prune";
+/// Versions one record names at most.
+const PER_RECORD: usize = 500;
+
+/// What the server's sweep does: `AMPUP_MEMORY_PRUNE`, `on` (plan and prune), `dry-run` (the default: plan and log)
+/// or `off`. A scope's `prune` setting turns pruning on or off for it whatever this says, but for `off`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Off,
     DryRun,
+    On,
 }
 
 impl Mode {
@@ -64,9 +82,20 @@ impl Mode {
         {
             Err(_) | Ok("") | Ok("dry-run") => Ok(Mode::DryRun),
             Ok("off") => Ok(Mode::Off),
-            Ok(other) => anyhow::bail!("AMPUP_MEMORY_PRUNE is dry-run or off, not {other:?}"),
+            Ok("on") => Ok(Mode::On),
+            Ok(other) => anyhow::bail!("AMPUP_MEMORY_PRUNE is on, dry-run or off, not {other:?}"),
         }
     }
+}
+
+/// How long a pruned version can be brought back (`AMPUP_MEMORY_PRUNE_UNDO_SECS`, 30 days): its body is kept, read
+/// by nothing, until then.
+pub fn undo_window() -> Duration {
+    let secs = std::env::var("AMPUP_MEMORY_PRUNE_UNDO_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(30 * 86_400);
+    Duration::from_secs(secs)
 }
 
 /// One thing a pass would prune.
@@ -79,6 +108,9 @@ pub struct Candidate {
     pub bytes: usize,
     /// The passages the index holds of it.
     pub passages: usize,
+    /// Who reads it (and its keeper): never printed.
+    #[serde(skip)]
+    pub readers: Vec<String>,
 }
 
 /// What a pass would prune, and why it leaves the rest.
@@ -336,6 +368,7 @@ async fn weigh(
                     true => crate::search::passages::chunks_with(&text, chunking).len(),
                     false => 0,
                 },
+                readers: readers.iter().map(|r| r.to_string()).collect(),
             }),
             None => {
                 kept.push("not_held".to_string());
@@ -365,20 +398,211 @@ fn sorted(acl: &[String]) -> Vec<&str> {
     v
 }
 
+/// What [`apply`] retired: records written, versions retired, and the index rows that went with them.
+#[derive(Debug, Default, Serialize)]
+pub struct Applied {
+    pub records: usize,
+    pub episodes: usize,
+    pub rows: usize,
+}
+
+/// Prune what `plan` found in `scope`, under the scope's index turn: each candidate still current, read by the same
+/// people as its keeper, cited by nothing and never named by an undone prune, read again now. Per set of readers, a
+/// record first (so nothing is pruned without the decision that undoes it), then the versions retired and their
+/// passages out of the index.
+pub async fn apply(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied> {
+    if plan.candidates.is_empty() {
+        return Ok(Applied::default());
+    }
+    let turn = crate::server::writer::Turn::acquire(
+        store,
+        &format!("index:{scope}"),
+        chrono::Utc::now() + chrono::Duration::seconds(90),
+    )
+    .await?;
+    let writing = turn.store(store);
+    let done = apply_held(&writing, scope, plan).await;
+    turn.finish(&writing).await;
+    done
+}
+
+async fn apply_held(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied> {
+    let ns = scope.namespace();
+    for t in [
+        EPISODES,
+        FACTS,
+        CLOSURES,
+        AGGREGATES,
+        QA_LOG,
+        FEEDBACK,
+        crate::scripts::SCRIPTS,
+    ] {
+        store.invalidate(&ns, t);
+    }
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    let blocked = undone(store, scope, &vis).await?;
+    let current = store
+        .current_episodes_seen_where(scope, &vis, |source, document| {
+            document.is_none() && hook_note(source)
+        })
+        .await?;
+    let ids: HashSet<String> = plan.candidates.iter().map(|c| c.episode.clone()).collect();
+    let cited = cited(store, scope, &ids).await?;
+    let read_by =
+        |id: &str, readers: &[&str]| current.get(id).is_some_and(|e| sorted(&e.acl) == readers);
+    let mut groups: BTreeMap<Vec<&str>, Vec<&Candidate>> = BTreeMap::new();
+    for c in &plan.candidates {
+        let readers = sorted(&c.readers);
+        if blocked.contains(&c.episode)
+            || cited.contains_key(&c.episode)
+            || !read_by(&c.episode, &readers)
+            || !read_by(&c.held_by, &readers)
+        {
+            continue;
+        }
+        groups.entry(readers).or_default().push(c);
+    }
+    let mut out = Applied::default();
+    for (readers, all) in groups {
+        for part in all.chunks(PER_RECORD) {
+            let at = crate::now_micros();
+            let ids: Vec<String> = part.iter().map(|c| c.episode.clone()).collect();
+            let body = json!({
+                "kind": "prune", "class": SUPERSEDED, "readers": readers, "episodes": ids,
+                "held_by": part.iter().map(|c| c.held_by.as_str()).collect::<Vec<_>>(),
+                "bytes": part.iter().map(|c| c.bytes).sum::<usize>(),
+                "passages": part.iter().map(|c| c.passages).sum::<usize>(),
+                "at": at, "until": at + undo_window().as_micros() as i64,
+            });
+            let mut record = Episode::sourced(
+                RECORD_SOURCE,
+                body.to_string().as_bytes(),
+                &[crate::dream::WEIGHED_ACL],
+            )
+            .without_text_index()
+            .version_of(&format!("{PRUNED}{}", record_key(&ids, at)));
+            record.occurred_at = at;
+            store
+                .commit_derived(scope, RECORD_SOURCE, &[record], &[], &[], &[])
+                .await?;
+            let targets: Vec<AclTarget> = ids.iter().cloned().map(AclTarget::Episode).collect();
+            store.supersede(scope, RECORD_SOURCE, &targets).await?;
+            out.rows += crate::search::passages::drop_episodes(store, scope, &ids).await?;
+            out.records += 1;
+            out.episodes += ids.len();
+        }
+    }
+    if out.episodes > 0 {
+        // What was kept of them goes too (a newer version, read by the same people, holds it all).
+        crate::count_lost(&ns);
+        crate::kept_answers::changed(&ns, "a prune");
+    }
+    Ok(out)
+}
+
+/// A record's key: 32 hex characters of a hash of the versions it names and when.
+fn record_key(ids: &[String], at: i64) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(format!("{}@{at}", ids.join(",")).as_bytes())
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The versions an undone prune named: no pass prunes them again. A prune is undone once a person's review says so
+/// (written first) or its record applies to no one.
+async fn undone(store: &Store, scope: &Scope, vis: &crate::Vis) -> Result<HashSet<String>> {
+    let reviewed = format!("{}{PRUNED}", crate::dream::REVIEWED);
+    let eps = store
+        .current_episodes_seen_where(scope, vis, |source, document| {
+            let d = document.unwrap_or_default();
+            (source == RECORD_SOURCE && d.starts_with(PRUNED))
+                || (source == crate::dream::REVIEW_SOURCE && d.starts_with(&reviewed))
+        })
+        .await?;
+    let reviews: Vec<String> = eps
+        .values()
+        .filter(|e| e.source == crate::dream::REVIEW_SOURCE)
+        .map(|e| e.episode_id.clone())
+        .collect();
+    let mut gone: HashSet<String> = eps
+        .values()
+        .filter(|e| e.source == RECORD_SOURCE)
+        .filter(|e| !e.acl.is_empty() && e.acl.iter().all(|a| a == FORGOTTEN))
+        .map(|e| e.episode_id.clone())
+        .collect();
+    for b in store.episode_bodies(scope, reviews).await?.into_values() {
+        let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+        if v["action"] == "undo"
+            && let Some(d) = v["decision"].as_str()
+        {
+            gone.insert(d.to_string());
+        }
+    }
+    let gone: Vec<String> = gone.into_iter().collect();
+    let mut out = HashSet::new();
+    for part in gone.chunks(256) {
+        for b in store
+            .episode_bodies(scope, part.to_vec())
+            .await?
+            .into_values()
+        {
+            let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+            out.extend(
+                v["episodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Bring back the versions `ids` a prune retired, each exactly as it was (its row and body written again, as `actor`):
+/// those still only retired; one deleted or forgotten since stays gone. Fails when the text of one is gone (past
+/// [`undo_window`]). Returns how many came back. The next index update indexes them again.
+pub async fn restore(store: &Store, scope: &Scope, actor: &str, ids: &[String]) -> Result<usize> {
+    let wanted: HashSet<String> = ids.iter().cloned().collect();
+    let rows = store.superseded_episodes(scope, &wanted).await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut bodies = store
+        .episode_bodies(scope, rows.keys().cloned().collect())
+        .await?;
+    let mut back = vec![];
+    for (id, mut e) in rows {
+        let Some(b) = bodies.remove(&id) else {
+            anyhow::bail!("the text of a pruned version is gone: it is past its undo window");
+        };
+        e.body = b;
+        e.recorded_at = None;
+        back.push(e);
+    }
+    store.commit(scope, actor, &back, &[]).await?;
+    crate::kept_answers::changed(&scope.namespace(), "a prune undone");
+    Ok(back.len())
+}
+
 static LOOKED: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> = LazyLock::new(Default::default);
 
-/// The server's step for `scope` (its session sweep, every minute): at most once a day a scope, a plan in the
-/// background, logged as counts and ids. Never fails the sweep.
+/// The server's step for `scope` (its session sweep, every minute, on the writer): at most once a day a scope, a
+/// plan in the background, logged as counts and ids, and applied where pruning is on ([`Mode`], the scope's
+/// `prune` setting). Never fails the sweep.
 pub fn sweep(store: &Store, scope: &Scope) {
-    match Mode::from_env() {
-        Ok(Mode::DryRun) => {}
+    let mode = match Mode::from_env() {
         Ok(Mode::Off) => return,
+        Ok(m) => m,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| eprintln!("prune is off: {e:#}"));
             return;
         }
-    }
+    };
     let key = scope.to_string();
     {
         let mut looked = LOOKED.lock().unwrap();
@@ -393,14 +617,29 @@ pub fn sweep(store: &Store, scope: &Scope) {
     let org = scope.org_name().map(str::to_string);
     tokio::spawn(crate::log_org::with(org.as_deref(), async move {
         let run = async {
+            let on = crate::people::directory::Directory::behind(&store)
+                .await?
+                .prunes(&scope, mode == Mode::On);
             // A plan reads every older version of a scope's notes: one heavy job at a time.
             let _turn = crate::priority::heavy_turn().await;
-            plan(&store, &scope).await
+            let p = plan(&store, &scope).await?;
+            if p.versioned > 0 {
+                let what = if on { "plan" } else { "dry run" };
+                eprintln!("prune {what} {scope}: {}", p.summary());
+            }
+            if on {
+                let a = apply(&store, &scope, &p).await?;
+                if a.episodes > 0 {
+                    eprintln!(
+                        "prune {scope}: retired {} versions in {} records, {} index rows dropped",
+                        a.episodes, a.records, a.rows
+                    );
+                }
+            }
+            anyhow::Ok(())
         };
-        match run.await {
-            Ok(p) if p.versioned > 0 => eprintln!("prune dry run {scope}: {}", p.summary()),
-            Ok(_) => {}
-            Err(e) => eprintln!("prune dry run {scope}: failed: {e:#}"),
+        if let Err(e) = run.await {
+            eprintln!("prune {scope}: failed: {e:#}");
         }
         if let Some(l) = LOOKED.lock().unwrap().get_mut(&key) {
             l.1 = false;
