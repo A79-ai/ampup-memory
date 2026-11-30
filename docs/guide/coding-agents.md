@@ -56,8 +56,6 @@ Factory Droid, Qwen Code, Hermes, Kiro, Devin, Cline, OpenCode, Kilo Code and Am
    In the Claude desktop app, `/plugin` opens its plugin settings instead: there, **Add** → **Add marketplace**,
    paste `https://github.com/A79-ai/ampup-memory`, and install **AmpUp Memory** from the list.
 
-   ![The Claude app's plugin settings: Plugins, then Add](images/claude-app-add-marketplace.png)
-
 4. Check it: `/ampup-memory:status` in Claude Code, or `ampup-memory-client doctor` in a terminal.
 
 The plugin's launcher (`plugins/ampup-memory/bin/ampup-memory-client`) downloads a client from a releases repository when
