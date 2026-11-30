@@ -22,6 +22,7 @@ mod cells;
 mod classic_ranking;
 mod compile_settings;
 mod dream_jobs;
+mod dream_prune;
 mod error_leads;
 mod facts_generation;
 mod governance;

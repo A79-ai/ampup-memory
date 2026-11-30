@@ -631,6 +631,11 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     // next ones), so a resumed update writes from the same rows.
     let keep: HashMap<&String, HashSet<usize>> =
         fresh.iter().map(|(k, b)| (*k, passage_rows(b))).collect();
+    // A version a newer one retired (`Store::supersede`, a prune's) is hidden from every reader until written again,
+    // and written again it is a row of a newer file: a rewritten file (compaction) that still holds its old row
+    // doesn't bring its passages back ([`drop_episodes`] took them out).
+    let vis = store.visibility(scope, crate::MAIN).await?;
+    let retired = vis.superseded();
     let mut at: HashMap<&String, usize> = fresh
         .iter()
         .map(|(k, _)| (*k, progress.written(k)))
@@ -650,7 +655,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             rows.extend(
                 rows_at(b, false)
                     .into_iter()
-                    .filter(|(i, _)| kept.contains(&(start + i)))
+                    .filter(|(i, r)| kept.contains(&(start + i)) && !retired.contains_key(&r.id))
                     .map(|(_, r)| (k.clone(), r)),
             );
         }
@@ -2148,6 +2153,58 @@ pub fn tail_held() -> ((usize, usize), (usize, usize), usize) {
 pub fn held() -> (usize, usize) {
     let (texts, occurrences) = v2::held();
     (OPEN.lock().unwrap().len(), ROWS.len() + texts + occurrences)
+}
+
+/// Take every passage of `ids` out of `scope`'s index now: versions a newer one holds whole that a prune retired
+/// (`memstore::prune`). Searches stop finding them at once; their files are rewritten without them by the nightly
+/// tidy, which compacts a file a tenth of whose rows are gone, and the versions before go with old versions. The
+/// update leaves them out of any file it writes again ([`update`]), and one written again is indexed as any new row
+/// is. Other servers open the new version once the manifest says so. Returns the rows deleted. The caller holds the
+/// scope's index turn.
+pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Result<usize> {
+    store.check_fence()?;
+    let p_uri = uri(store, scope, "passages");
+    let Some(ds) = open(&p_uri).await? else {
+        return Ok(0);
+    };
+    let before = ds.count_rows(None).await?;
+    let mut last = None;
+    for keys in ids.chunks(500) {
+        let filter = format!(
+            "episode_id IN ({})",
+            keys.iter().map(|k| lit(k)).collect::<Vec<_>>().join(", ")
+        );
+        last = Some(
+            search::retrying(&format!("drop episodes from {p_uri}"), || {
+                let (d, filter) = (ds.clone(), filter.clone());
+                async move {
+                    let mut d = search::at_newest(d).await?;
+                    d.delete(&filter).await?;
+                    Ok(d)
+                }
+            })
+            .await?,
+        );
+    }
+    let Some(d) = last else {
+        return Ok(0);
+    };
+    let dropped = before.saturating_sub(d.count_rows(None).await?);
+    // What this process holds of them (rows read, unindexed chunks, titles) goes with them.
+    {
+        let mut open = OPEN.lock().unwrap();
+        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        open.remove(&p_uri);
+    }
+    ROWS.clear();
+    let gone: HashSet<&String> = ids.iter().collect();
+    TAIL.lock().unwrap().retain(|k, _| !gone.contains(k));
+    TITLES.lock().unwrap().retain(|k, _| !gone.contains(k));
+    if dropped > 0 {
+        let versions = [("passages".to_string(), d.version().version)].into();
+        search::record_tidied(&dir_uri(store, scope), versions).await?;
+    }
+    Ok(dropped)
 }
 
 pub fn forget_open(prefix: &str) {
