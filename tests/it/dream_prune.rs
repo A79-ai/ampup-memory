@@ -56,6 +56,24 @@ async fn a_retired_versions_passages_leave_the_index_and_its_files() {
     {
         return;
     }
+    retired_versions_leave_the_index().await;
+}
+
+/// As above, read from the passage layout that holds each text once: the version's occurrences go, and its text
+/// with them once no other occurrence names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retired_versions_passages_leave_the_deduplicated_index_and_its_files() {
+    if !crate::own_process(
+        "dream_prune::a_retired_versions_passages_leave_the_deduplicated_index_and_its_files",
+    ) {
+        return;
+    }
+    // SAFETY: alone in its process.
+    unsafe { std::env::set_var("AMPUP_MEMORY_PASSAGE_DEDUPE", "on") };
+    retired_versions_leave_the_index().await;
+}
+
+async fn retired_versions_leave_the_index() {
     // Old versions of the index go as soon as no reader may be on them. SAFETY: alone in its process.
     unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_KEEP_VERSIONS_SECS", "0") };
     let dir = tempfile::tempdir().unwrap();

@@ -2185,13 +2185,14 @@ pub fn held() -> (usize, usize) {
 /// (`memstore::prune`). Searches stop finding them at once; their files are rewritten without them by the nightly
 /// tidy, which compacts a file a tenth of whose rows are gone, and the versions before go with old versions. The
 /// update leaves them out of any file it writes again ([`update`]), and one written again is indexed as any new row
-/// is. Other servers open the new version once the manifest says so. Returns the rows deleted. The caller holds the
-/// scope's index turn.
+/// is. Other servers open the new version once the manifest says so. Returns the rows deleted, of both layouts
+/// (the deduplicated one's occurrences, [`v2::drop_episodes`]). The caller holds the scope's index turn.
 pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Result<usize> {
     store.check_fence()?;
+    let occurrences = v2::drop_episodes(store, scope, ids).await?;
     let p_uri = uri(store, scope, "passages");
     let Some(ds) = open(&p_uri).await? else {
-        return Ok(0);
+        return Ok(occurrences);
     };
     let before = ds.count_rows(None).await?;
     let mut last = None;
@@ -2213,7 +2214,7 @@ pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Resu
         );
     }
     let Some(d) = last else {
-        return Ok(0);
+        return Ok(occurrences);
     };
     let dropped = before.saturating_sub(d.count_rows(None).await?);
     // What this process holds of them (rows read, unindexed chunks, titles) goes with them.
@@ -2230,7 +2231,7 @@ pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Resu
         let versions = [("passages".to_string(), d.version().version)].into();
         search::record_tidied(&dir_uri(store, scope), versions).await?;
     }
-    Ok(dropped)
+    Ok(dropped + occurrences)
 }
 
 pub fn forget_open(prefix: &str) {

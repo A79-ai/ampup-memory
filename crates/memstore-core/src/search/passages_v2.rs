@@ -23,6 +23,10 @@
 use super::*;
 
 const LAYOUT_V2: &str = "passages-v2";
+/// An update of this layout writes for at most this long (`AMPUP_MEMORY_INDEX_PASSAGE_DEDUPE_BUDGET_SECS`), then
+/// leaves the rest to the next: the scope's index turn is held meanwhile, and the first layout's update waits for
+/// it, so a first build of a large scope goes a part at a time between them.
+const BUDGET_SECS: usize = 120;
 
 /// Whether this layout is built, and read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -486,11 +490,17 @@ async fn keys_held(texts: Option<&Dataset>, keys: &[String]) -> Result<HashSet<S
 /// Bring the scope's index of this layout up to date, as [`super::update`] does the first's: clear the occurrences
 /// of files no longer current, write those of files it doesn't hold (each text it doesn't hold yet written first,
 /// with the first layout's vector for it when that has one), drop the texts no occurrence names any more, rebuild
-/// the indexes, then mark the files. Returns (occurrences written, files marked, texts embedded).
+/// the indexes, then mark the files. Writes for at most [`BUDGET_SECS`] and leaves the rest to the next update
+/// (nothing marked meanwhile, so reads keep to the first layout until the first build is done). Returns
+/// (occurrences written, files marked, texts embedded).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
     store.check_fence()?;
     crate::workspace::check_index(store, scope).await?;
     let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(search::index_knob(
+        "PASSAGE_DEDUPE_BUDGET_SECS",
+        BUDGET_SECS,
+    ) as u64);
     let heads = store.branch_heads(scope).await?;
     let (t_uri, o_uri, f_uri) = (
         uri(store, scope, "texts"),
@@ -584,7 +594,19 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         |k| progress.written(k),
         (search::chunk_rows() / 4).max(1),
     );
-    for chunk in chunks {
+    // A version a newer one retired is left out, as the first layout leaves it ([`super::drop_episodes`]).
+    let vis = store.visibility(scope, crate::MAIN).await?;
+    let retired = vis.superseded();
+    let n_chunks = chunks.len();
+    for (n, chunk) in chunks.into_iter().enumerate() {
+        if n > 0 && started.elapsed() >= budget {
+            eprintln!(
+                "memstore: deduplicated passage index of {}: {} of {n_chunks} chunks left for the next update",
+                scope.namespace(),
+                n_chunks - n
+            );
+            return Ok((n_out, 0, n_embedded));
+        }
         store.check_fence()?;
         let mut rows: Vec<(String, EpisodeRow)> = vec![];
         for (k, b) in &chunk {
@@ -595,7 +617,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             rows.extend(
                 rows_at(b, false)
                     .into_iter()
-                    .filter(|(i, _)| kept.contains(&(start + i)))
+                    .filter(|(i, r)| kept.contains(&(start + i)) && !retired.contains_key(&r.id))
                     .map(|(_, r)| (k.clone(), r)),
             );
         }
@@ -773,6 +795,59 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         started.elapsed().as_secs()
     );
     Ok((n_out, fresh.len(), n_embedded))
+}
+
+/// Take every occurrence of `ids` out of the scope's index of this layout now, and each text no occurrence names
+/// any more with its vector, as [`super::drop_episodes`] does the first layout's rows. Returns the occurrences
+/// deleted. The caller holds the scope's index turn.
+pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Result<usize> {
+    let (t_uri, o_uri) = (uri(store, scope, "texts"), uri(store, scope, "occurrences"));
+    let Some(o) = open(&o_uri).await? else {
+        return Ok(0);
+    };
+    let before = o.count_rows(None).await?;
+    let mut keys = HashSet::new();
+    let mut last = None;
+    for part in ids.chunks(500) {
+        let filter = format!(
+            "episode_id IN ({})",
+            part.iter().map(|k| lit(k)).collect::<Vec<_>>().join(", ")
+        );
+        let mut scan = o.scan();
+        scan.filter(&filter)?.project(&["key"])?;
+        let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+        keys.extend(batches.iter().flat_map(|b| crate::strings(b, "key")));
+        last = Some(
+            search::retrying(&format!("drop episodes from {o_uri}"), || {
+                let (d, filter) = (o.clone(), filter.clone());
+                async move {
+                    let mut d = search::at_newest(d).await?;
+                    d.delete(&filter).await?;
+                    Ok(d)
+                }
+            })
+            .await?,
+        );
+    }
+    let Some(d) = last else {
+        return Ok(0);
+    };
+    let dropped = before.saturating_sub(d.count_rows(None).await?);
+    if dropped == 0 {
+        return Ok(0);
+    }
+    // Occurrences first, then their texts: a reader between the two only misses a hit.
+    drop_orphans(&t_uri, &o_uri, keys).await?;
+    clear_rows();
+    super::drop_open_of(store, scope);
+    let mut versions = std::collections::BTreeMap::new();
+    for (u, name) in [(&t_uri, "texts"), (&o_uri, "occurrences")] {
+        if let Some(d) = open(u).await? {
+            versions.insert(name.to_string(), d.version().version);
+        }
+    }
+    search::record_tidied(&dir_uri(store, scope), versions).await?;
+    Ok(dropped)
 }
 
 /// The nightly tidy of this layout's index: copies dropped, texts no occurrence names dropped, both parts tidied.
