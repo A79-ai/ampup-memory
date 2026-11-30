@@ -39,9 +39,11 @@ const NAMES: usize = 200;
 /// Episodes read to place items, and per result to name it.
 const ITEM_EPISODES: usize = 32;
 const EPISODES_PER_RESULT: usize = 3;
-/// Passages searched, and at most this many shown, from episodes no result cites (first page only).
-const PASSAGE_POOL: usize = 8;
+/// Passages shown at least, from episodes no result cites (first page only): the page's `k` slots its results
+/// leave free go to passages too, so a search over source text with no facts shows as many as it asked for.
 const PASSAGES: usize = 3;
+/// Passages searched per one shown: an episode's chunks often rank together, and one is shown per episode.
+const PASSAGE_POOL_PER: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Order {
@@ -361,7 +363,7 @@ pub(super) async fn search(
                         who,
                         Some(ask.query),
                         &passage_filter,
-                        PASSAGE_POOL,
+                        ask.k.max(PASSAGES) * PASSAGE_POOL_PER,
                         rank,
                     )
                     .await
@@ -562,7 +564,7 @@ pub(super) async fn search(
             })
             .filter(|p| words.content.is_empty() || words.in_text(&p.passage.text))
             .filter(|p| seen.insert(p.passage.episode_id.clone()))
-            .take(PASSAGES)
+            .take(ask.k.saturating_sub(window.len()).max(PASSAGES))
             .collect();
     }
 
