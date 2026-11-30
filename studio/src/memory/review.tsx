@@ -1069,7 +1069,7 @@ export function DreamCard({
               By the dream ·{" "}
               {d.can_undo
                 ? `can be undone until ${when(d.undo_until)}`
-                : d.prune_class === "copied_passage"
+                : d.prune_class && d.prune_class !== "superseded_version"
                   ? "it can no longer be undone"
                   : "its text is gone for good"}
             </span>

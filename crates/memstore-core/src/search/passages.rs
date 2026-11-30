@@ -653,8 +653,8 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     // doesn't bring its passages back ([`drop_episodes`] took them out).
     let vis = store.visibility(scope, crate::MAIN).await?;
     let retired = vis.superseded();
-    // Chunks a prune took out as copies of what another source holds for the same readers ([`pruned_copies`]) stay
-    // out of any file written again, as long as the prune stands.
+    // Chunks a prune took out as copies of what another row holds for the same readers ([`pruned_copies`]: another
+    // source's, or another of the same source's) stay out of any file written again, as long as the prune stands.
     let copies = pruned_copies(store, scope, &vis).await?;
     let mut at: HashMap<&String, usize> = fresh
         .iter()
@@ -2266,11 +2266,24 @@ pub const PRUNE_SOURCE: &str = "dream:prune";
 pub const PRUNE_KEY: &str = "dream/prune/";
 /// A prune's class for passages a source holds word for word that another source holds for the same readers.
 pub const COPIES: &str = "copied_passage";
+/// A prune's class for passages a source holds word for word more than once (in two of its episodes, or twice in
+/// one), for the same readers.
+pub const REPEATS: &str = "repeated_passage";
+/// The prune classes that take passage rows out of the index and leave their episodes whole: their records name
+/// rows ([`copy_rows`]), not episodes.
+pub const PASSAGE_CLASSES: &[&str] = &[COPIES, REPEATS];
 
-/// The rows a `copied_passage` prune's record names: `(episode, chunk, text key)`, the key 32 hex characters of the
-/// text's hash ([`search::text_hash`]). Empty for a record of another class.
+/// Whether a prune record's class takes passage rows out (one of [`PASSAGE_CLASSES`]).
+pub fn passage_class(body: &serde_json::Value) -> bool {
+    body["class"]
+        .as_str()
+        .is_some_and(|c| PASSAGE_CLASSES.contains(&c))
+}
+
+/// The rows a passage prune's record names ([`PASSAGE_CLASSES`]): `(episode, chunk, text key)`, the key 32 hex
+/// characters of the text's hash ([`search::text_hash`]). Empty for a record of another class.
 pub fn copy_rows(body: &serde_json::Value) -> Vec<(String, i32, String)> {
-    if body["class"] != COPIES {
+    if !passage_class(body) {
         return vec![];
     }
     body["rows"]
@@ -2298,9 +2311,9 @@ type Chunks = Arc<Vec<(String, i32)>>;
 static COPY_RECORDS: std::sync::LazyLock<Mutex<HashMap<String, Chunks>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// The chunks standing `copied_passage` prunes took out of `scope`'s passage index, by episode: the newest version of
-/// each prune record (source [`PRUNE_SOURCE`], document under [`PRUNE_KEY`]) while it applies to anyone (an undo
-/// takes it from everyone). An update leaves them out of every file it writes again; a chunk the prune gives back
+/// The chunks standing passage prunes ([`PASSAGE_CLASSES`]) took out of `scope`'s passage index, by episode: the
+/// newest version of each prune record (source [`PRUNE_SOURCE`], document under [`PRUNE_KEY`]) while it applies to
+/// anyone (an undo takes it from everyone). An update leaves them out of every file it writes again; a chunk the prune gives back
 /// ([`restore_rows`]) leaves the record's next version first.
 pub async fn pruned_copies(
     store: &Store,
@@ -2531,7 +2544,7 @@ pub async fn restore_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) 
             .acls
             .get(e)
             .is_some_and(|a| !a.is_empty() && !a.iter().all(|a| a == crate::FORGOTTEN));
-        if readable && !vis.superseded().contains_key(e) {
+        if readable && !vis.is_retracted(e) && !vis.superseded().contains_key(e) {
             wanted.entry(e.as_str()).or_default().insert(*c);
         }
     }

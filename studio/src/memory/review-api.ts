@@ -235,7 +235,8 @@ export interface DreamDecision {
   can_dismiss: boolean;
   /** A prune: until when it can be undone (µs); null for any other kind. */
   undo_until?: number | null;
-  /** A prune's class: `superseded_version` (older versions retired) or `copied_passage` (copies taken out of search). */
+  /** A prune's class: `superseded_version` (older versions retired), or `copied_passage` or `repeated_passage`
+   * (copies of what another source, or the same one, holds, taken out of search). */
   prune_class?: string | null;
 }
 

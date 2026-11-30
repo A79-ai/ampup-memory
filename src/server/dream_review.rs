@@ -724,14 +724,18 @@ fn summary(d: &Decision) -> String {
             ),
             _ => "Gave a thing another name it goes by.".into(),
         },
-        "prune" if d.pruned["class"] == crate::prune::COPIED => {
+        "prune" if crate::search::passages::passage_class(&d.pruned) => {
             let n = d.pruned["passages"].as_u64().unwrap_or(0);
             let texts = d.pruned["texts"].as_u64().unwrap_or(0);
             let mb = d.pruned["bytes"].as_u64().unwrap_or(0) as f64 / 1_048_576.0;
+            let what = if d.pruned["class"] == crate::prune::REPEATED {
+                "word-for-word repeats of what the same source holds elsewhere for the same people"
+            } else {
+                "word-for-word copies of what another source holds for the same people"
+            };
             format!(
-                "Took {n} passage{} out of search ({mb:.1} MB, {texts} distinct text{}): word-for-word copies of what \
-                 another source holds for the same people, which search still finds there. The episodes holding them \
-                 are unchanged.",
+                "Took {n} passage{} out of search ({mb:.1} MB, {texts} distinct text{}): {what}, which search still \
+                 finds there. The episodes holding them are unchanged.",
                 if n == 1 { "" } else { "s" },
                 if texts == 1 { "" } else { "s" }
             )

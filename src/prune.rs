@@ -25,6 +25,12 @@
 //!   back from its own episode ([`crate::search::passages::restore_rows`]); a chunk whose own episode is gone never
 //!   comes back.
 //!
+//! - `repeated_passage`: the same, within one source: a passage the source holds word for word in another of its
+//!   episodes, or twice in one, for exactly the same readers, source kind and subjects. A note sent again and again
+//!   (a session note a newer version holds, kept because a fact cites it), or a document re-sent whole each time it
+//!   grows, holds most of its text once per send. Of each text only the newest episode's first row stays; the
+//!   episodes are left whole, and the rows go and come back exactly as copies do.
+//!
 //! Never pruned: facts, notes people wrote or asked to be remembered, documents' versions (the engine keeps those
 //! itself), the engine's own records, anything cited, and content whose only copy a reader could read would go.
 //!
@@ -79,6 +85,9 @@ const PER_RECORD: usize = 500;
 const COPIES_PER_RECORD: usize = 5_000;
 /// The class of a passage another source holds word for word for the same readers ([`copies`]).
 pub const COPIED: &str = crate::search::passages::COPIES;
+/// The class of a passage its own source holds word for word again (in another of its episodes, or twice in one),
+/// for the same readers ([`copies`]).
+pub const REPEATED: &str = crate::search::passages::REPEATS;
 
 /// What the server's sweep does: `AMPUP_MEMORY_PRUNE`, `on` (the default: plan and prune), `dry-run` (plan and log
 /// only) or `off`. A scope's `prune` setting turns pruning on or off for it whatever this says, but for `off`.
@@ -139,20 +148,20 @@ pub struct Plan {
     /// Older versions kept, by why: `cited_<what cites it>`, `readers_differ` (no newer version is read by exactly its readers),
     /// `not_held` (no newer version holds all of it), `unreadable` (a body that couldn't be read).
     pub kept: BTreeMap<String, usize>,
-    /// Passages another source holds word for word for the same readers ([`copies`]).
+    /// Passages another row holds word for word for the same readers ([`copies`]): another source's
+    /// (`copied_passage`) or its own source's (`repeated_passage`).
     pub copies: Vec<Copy>,
     /// Pruned passages to write back: no current row holds their text for their readers any more.
     pub restore: Vec<Restore>,
     /// Passages a standing prune names that the index still holds (an apply stopped between its record and its
     /// drop): dropped again, under the record that names them.
     pub redrop: Vec<(String, i32)>,
-    /// Rows of copied texts left in the index, by why: `same_source` (another row of the kept row's own source),
-    /// `undone` (named by an undone prune).
+    /// Rows of copied texts left in the index, by why: `undone` (named by an undone prune).
     pub copies_kept: BTreeMap<String, usize>,
     pub elapsed_ms: u128,
 }
 
-/// A passage another source holds word for word for the same readers.
+/// A passage another row holds word for word for the same readers.
 #[derive(Clone, Debug, Serialize)]
 pub struct Copy {
     pub class: &'static str,
@@ -203,13 +212,17 @@ impl Plan {
             .map(|c| format!("{}<{}", short(&c.episode), short(&c.held_by)))
             .collect();
         let mut classes = classes;
-        if !self.copies.is_empty() {
-            let episodes: HashSet<&str> = self.copies.iter().map(|c| c.episode.as_str()).collect();
-            let texts: HashSet<&[u8; 16]> = self.copies.iter().map(|c| &c.key).collect();
+        let mut by: BTreeMap<&str, Vec<&Copy>> = BTreeMap::new();
+        for c in &self.copies {
+            by.entry(c.class).or_default().push(c);
+        }
+        for (class, copies) in by {
+            let episodes: HashSet<&str> = copies.iter().map(|c| c.episode.as_str()).collect();
+            let texts: HashSet<&[u8; 16]> = copies.iter().map(|c| &c.key).collect();
             classes.insert(
-                COPIED.to_string(),
-                json!({"passages": self.copies.len(), "episodes": episodes.len(), "texts": texts.len(),
-                       "bytes": self.copies.iter().map(|c| c.bytes).sum::<usize>()}),
+                class.to_string(),
+                json!({"passages": copies.len(), "episodes": episodes.len(), "texts": texts.len(),
+                       "bytes": copies.iter().map(|c| c.bytes).sum::<usize>()}),
             );
         }
         let copy_samples: Vec<String> = self
@@ -403,6 +416,7 @@ fn copy_readers<'a>(vis: &'a crate::Vis, id: &str) -> Option<Vec<&'a str>> {
     let acl = vis.acls.get(id)?;
     if acl.is_empty()
         || acl.iter().all(|a| a == FORGOTTEN)
+        || vis.is_retracted(id)
         || vis.document_of(id).is_some()
         || vis.superseded().contains_key(id)
     {
@@ -411,10 +425,11 @@ fn copy_readers<'a>(vis: &'a crate::Vis, id: &str) -> Option<Vec<&'a str>> {
     Some(sorted(acl))
 }
 
-/// The `copied_passage` part of a plan: from every row of the passage index by its text's key, each text a source
-/// holds that another holds too for exactly the same readers, source kind and subjects keeps the newest source's
-/// rows; the others' rows are copies. A text no current row holds any more for the readers of a chunk a standing
-/// prune took out gets that chunk back (one per text and readers).
+/// The `copied_passage` and `repeated_passage` part of a plan: from every row of the passage index by its text's
+/// key, each text held more than once for exactly the same readers, source kind and subjects keeps one row, the
+/// newest episode's first; every other row of it is a copy (another source's) or a repeat (the kept row's own
+/// source's, in another of its episodes or in the same one). A text no current row holds any more for the readers
+/// of a chunk a standing prune took out gets that chunk back (one per text and readers).
 async fn copies(
     store: &Store,
     scope: &Scope,
@@ -496,9 +511,7 @@ async fn copies(
         })
         .collect();
     for ((key, _), rows) in &groups {
-        let source = |i: &usize| t.episodes[t.rows[*i].episode as usize].source.as_str();
-        let sources: HashSet<&str> = rows.iter().map(source).collect();
-        if sources.len() < 2 {
+        if rows.len() < 2 {
             continue;
         }
         let keeper = *rows
@@ -518,16 +531,16 @@ async fn copies(
             if *i == keeper {
                 continue;
             }
-            if e.source == k.source {
-                *plan.copies_kept.entry("same_source".into()).or_default() += 1;
-                continue;
-            }
             if blocked.contains(&(e.id.clone(), r.chunk)) {
                 *plan.copies_kept.entry("undone".into()).or_default() += 1;
                 continue;
             }
             plan.copies.push(Copy {
-                class: COPIED,
+                class: if e.source == k.source {
+                    REPEATED
+                } else {
+                    COPIED
+                },
                 episode: e.id.clone(),
                 chunk: r.chunk,
                 held_by: k.id.clone(),
@@ -701,10 +714,12 @@ pub struct Applied {
     pub records: usize,
     pub episodes: usize,
     pub rows: usize,
-    /// Copied passages taken out, in how many records, and the index rows that went with them.
+    /// Copied and repeated passages taken out, in how many records, and the index rows that went with them.
     pub copy_records: usize,
     pub copies: usize,
     pub copy_rows: usize,
+    /// The same, by class (`copied_passage`, `repeated_passage`): (records, passages, index rows).
+    pub by_class: BTreeMap<&'static str, (usize, usize, usize)>,
     /// Pruned passages written back: no current row held their text for their readers any more.
     pub restored: usize,
 }
@@ -887,9 +902,9 @@ async fn restore_copies(
     Ok(())
 }
 
-/// Take out the copied passages `plan` found, each read again now: its episode and the one kept for it still current
-/// and read by exactly the same people, and never named by an undone prune. Per set of readers, a record first, then
-/// the rows out of the index.
+/// Take out the copied and repeated passages `plan` found, each read again now: its episode and the one kept for it
+/// still current and read by exactly the same people, and never named by an undone prune. Per class and set of
+/// readers, a record first, then the rows out of the index.
 async fn apply_copies(
     store: &Store,
     scope: &Scope,
@@ -901,7 +916,7 @@ async fn apply_copies(
         return Ok(());
     }
     let vis = store.fresh_visibility(scope, MAIN).await?;
-    let mut groups: BTreeMap<Vec<&str>, Vec<&Copy>> = BTreeMap::new();
+    let mut groups: BTreeMap<(&'static str, Vec<&str>), Vec<&Copy>> = BTreeMap::new();
     for c in &plan.copies {
         let readers = sorted(&c.readers);
         let same = |id: &str| copy_readers(&vis, id).is_some_and(|r| r == readers);
@@ -909,9 +924,9 @@ async fn apply_copies(
         {
             continue;
         }
-        groups.entry(readers).or_default().push(c);
+        groups.entry((c.class, readers)).or_default().push(c);
     }
-    for (readers, all) in groups {
+    for ((class, readers), all) in groups {
         for part in all.chunks(COPIES_PER_RECORD) {
             let at = crate::now_micros();
             let rows: Vec<String> = part
@@ -921,7 +936,7 @@ async fn apply_copies(
             let texts: HashSet<&[u8; 16]> = part.iter().map(|c| &c.key).collect();
             let episodes: HashSet<&str> = part.iter().map(|c| c.episode.as_str()).collect();
             let body = json!({
-                "kind": "prune", "class": COPIED, "readers": readers, "rows": rows,
+                "kind": "prune", "class": class, "readers": readers, "rows": rows,
                 "texts": texts.len(), "episodes_holding": episodes.len(),
                 "bytes": part.iter().map(|c| c.bytes).sum::<usize>(),
                 "passages": part.len(),
@@ -940,19 +955,24 @@ async fn apply_copies(
                 .await?;
             let pairs: Vec<(String, i32)> =
                 part.iter().map(|c| (c.episode.clone(), c.chunk)).collect();
-            out.copy_rows += crate::search::passages::drop_rows(store, scope, &pairs).await?;
+            let dropped = crate::search::passages::drop_rows(store, scope, &pairs).await?;
+            out.copy_rows += dropped;
             out.copy_records += 1;
             out.copies += part.len();
+            let e = out.by_class.entry(class).or_default();
+            e.0 += 1;
+            e.1 += part.len();
+            e.2 += dropped;
         }
     }
     Ok(())
 }
 
-/// Undo a prune by its record's body: each version written back exactly as it was ([`restore`]), or each copied
-/// passage written back into the index from its own episode, under the scope's index turn. Returns how many came
-/// back.
+/// Undo a prune by its record's body: each version written back exactly as it was ([`restore`]), or each copied or
+/// repeated passage written back into the index from its own episode, under the scope's index turn. Returns how many
+/// came back.
 pub async fn undo(store: &Store, scope: &Scope, actor: &str, record: &Value) -> Result<usize> {
-    if record["class"] != COPIED {
+    if !crate::search::passages::passage_class(record) {
         let ids: Vec<String> = record["episodes"]
             .as_array()
             .into_iter()
@@ -1222,9 +1242,16 @@ pub fn sweep(store: &Store, scope: &Scope) {
                         a.episodes, a.records, a.rows
                     );
                 }
+                for (class, (records, passages, rows)) in &a.by_class {
+                    eprintln!(
+                        "prune {scope}: {class}: took out {passages} passages in {records} records, {rows} index rows \
+                         dropped"
+                    );
+                }
                 if a.copies > 0 || a.restored > 0 {
                     eprintln!(
-                        "prune {scope}: took out {} copied passages in {} records, {} index rows dropped; {} written back",
+                        "prune {scope}: took out {} copied or repeated passages in {} records, {} index rows dropped; {} \
+                         written back",
                         a.copies, a.copy_records, a.copy_rows, a.restored
                     );
                 }

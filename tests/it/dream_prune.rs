@@ -825,3 +825,237 @@ async fn a_kept_copy_stands_in_only_for_its_own_readers_and_goes_with_its_source
         "carol lost her copy: {found}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_repeat_stands_in_only_for_its_own_readers_and_goes_with_its_episode() {
+    if !crate::own_process(
+        "dream_prune::a_kept_repeat_stands_in_only_for_its_own_readers_and_goes_with_its_episode",
+    ) {
+        return;
+    }
+    let (dir, store, s, issuer) = serve_acme().await;
+    let s = s.as_str();
+    let [alice, bob, carol] =
+        ["alice", "bob", "carol"].map(|p| id_token(&issuer, &format!("{p}@acme.com")));
+    let acme = Scope::org("acme").unwrap();
+    let (b, bc) = (
+        ["user:bob@acme.com"],
+        ["user:bob@acme.com", "user:carol@acme.com"],
+    );
+
+    // Bob's runbook note re-sent whole as it grows: each send its own episode of one source, its first passage (the
+    // part that didn't change) the same words each time. One send he shared with carol too. A second runbook of his,
+    // sent twice.
+    let shared = format!(
+        "xqrepeatrunbook {}",
+        "the invoice export runs nightly and retries the failed rows ".repeat(23)
+    );
+    let other = format!(
+        "xqrepeatother {}",
+        "convert the reported time to UTC before reading any metric ".repeat(23)
+    );
+    let send = |source: &str, head: &str, tail: &str, acl: &[&str], at: i64| {
+        let body = format!("{head}\n\n{tail} {}", "and then some more steps ".repeat(8));
+        let mut e = Episode::sourced(source, body.as_bytes(), acl);
+        e.occurred_at = at;
+        e
+    };
+    let (runbook, runbook2) = (
+        "mcp:remember_memory:bob@acme.com:notes:billing-runbook",
+        "mcp:remember_memory:bob@acme.com:notes:metrics-runbook",
+    );
+    let t0 = 1_700_000_000_000_000;
+    let first = send(runbook, &shared, "xqrepbobfirst", &b, t0);
+    let kept = send(runbook, &shared, "xqrepbobsecond", &b, t0 + 1_000_000);
+    let carols = send(runbook, &shared, "xqrepcarols", &bc, t0 + 2_000_000);
+    let doomed = send(runbook2, &other, "xqrepdoomed", &b, t0);
+    let other_kept = send(runbook2, &other, "xqrepotherkept", &b, t0 + 1_000_000);
+    let all = [&first, &kept, &carols, &doomed, &other_kept].map(|e| (*e).clone());
+    store.commit(&acme, "test", &all, &[]).await.unwrap();
+    passages::update(&store, &acme).await.unwrap();
+    let short = |id: &str| id[..16].to_string();
+    let chunks = async |id: &str| {
+        let mut c = indexed(&store, &acme, id).await;
+        c.sort();
+        c
+    };
+    assert_eq!(chunks(&first.episode_id).await, vec![0, 1]);
+
+    // Bob's older sends lose their repeated passage, held by his newer one; the send carol reads too is read by
+    // other people, so it stands for no one but them and keeps its own.
+    let plan = memstore::prune::plan(&store, &acme).await.unwrap();
+    let mut planned: Vec<(&str, i32, &str, &str)> = plan
+        .copies
+        .iter()
+        .map(|c| (c.episode.as_str(), c.chunk, c.held_by.as_str(), c.class))
+        .collect();
+    planned.sort();
+    let mut want = vec![
+        (
+            first.episode_id.as_str(),
+            0,
+            kept.episode_id.as_str(),
+            memstore::prune::REPEATED,
+        ),
+        (
+            doomed.episode_id.as_str(),
+            0,
+            other_kept.episode_id.as_str(),
+            memstore::prune::REPEATED,
+        ),
+    ];
+    want.sort();
+    assert_eq!(planned, want, "{}", plan.summary());
+    let applied = memstore::prune::apply(&store, &acme, &plan).await.unwrap();
+    assert_eq!(
+        applied.by_class.get(memstore::prune::REPEATED),
+        Some(&(1, 2, 2)),
+        "{applied:?}"
+    );
+    assert_eq!(chunks(&first.episode_id).await, vec![1]);
+    // An update writing the scope's files leaves it out.
+    passages::update(&store, &acme).await.unwrap();
+    assert_eq!(chunks(&first.episode_id).await, vec![1]);
+
+    // No one finds through the kept repeat what they couldn't read.
+    eventually!("carol finds her send", {
+        let found = search(s, &carol, "xqrepeatrunbook invoice export nightly").await;
+        (found.contains(&short(&carols.episode_id)), found)
+    });
+    let found = search(s, &carol, "xqrepeatrunbook invoice export nightly").await;
+    for id in [&first.episode_id, &kept.episode_id] {
+        assert!(
+            !found.contains(&short(id)),
+            "carol found bob's send: {found}"
+        );
+    }
+    let found = search(s, &alice, "xqrepeatrunbook invoice export nightly").await;
+    for id in [&first.episode_id, &kept.episode_id, &carols.episode_id] {
+        assert!(
+            !found.contains(&short(id)),
+            "alice found a send she can't read: {found}"
+        );
+    }
+    let found = search(s, &bob, "xqrepeatrunbook invoice export nightly").await;
+    assert!(
+        found.contains(&short(&kept.episode_id)),
+        "bob lost the runbook: {found}"
+    );
+    // The decision, for acme's admin: counts only, no words of the memory.
+    let listed = admin_op(
+        s,
+        &alice,
+        json!({"op": "dream_decisions", "org": "acme", "kind": "prune"}),
+    )
+    .await;
+    assert!(!listed.to_string().contains("xqrep"), "{listed}");
+
+    // The kept send deleted at its source: no one finds it, and the next pass gives bob's older send its passage
+    // back, from its own text, for him alone.
+    let retract = |id: String| async move {
+        let (status, body) = post(
+            &format!("{s}/retract?org=acme"),
+            ADMIN_KEY,
+            &json!({"episode_id": id}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+    };
+    retract(kept.episode_id.clone()).await;
+    eventually!("the deleted send leaves bob's search", {
+        let found = search(s, &bob, "xqrepeatrunbook invoice export nightly").await;
+        (!found.contains(&short(&kept.episode_id)), found)
+    });
+    let plan = memstore::prune::plan(&store, &acme).await.unwrap();
+    assert_eq!(plan.restore.len(), 1, "{}", plan.summary());
+    assert!(plan.copies.is_empty(), "{}", plan.summary());
+    let applied = memstore::prune::apply(&store, &acme, &plan).await.unwrap();
+    assert_eq!(applied.restored, 1, "{applied:?}");
+    assert_eq!(chunks(&first.episode_id).await, vec![0, 1]);
+    eventually!("bob finds the runbook through his older send", {
+        let found = search(s, &bob, "xqrepeatrunbook invoice export nightly").await;
+        (
+            found.contains(&short(&first.episode_id)) && !found.contains(&short(&kept.episode_id)),
+            found,
+        )
+    });
+    for (who, bearer) in [("carol", &carol), ("alice", &alice)] {
+        let found = search(s, bearer, "xqrepeatrunbook invoice export nightly").await;
+        assert!(
+            !found.contains(&short(&first.episode_id)),
+            "{who} found bob's send: {found}"
+        );
+    }
+
+    // A pruned send deleted at its source, then the prune undone: none of it comes back.
+    retract(doomed.episode_id.clone()).await;
+    let listed = admin_op(
+        s,
+        &alice,
+        json!({"op": "dream_decisions", "org": "acme", "kind": "prune"}),
+    )
+    .await;
+    let decisions = listed["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 1, "{listed}");
+    let undone = admin_op(
+        s,
+        &alice,
+        json!({"op": "undo_dream_decision", "org": "acme", "id": decisions[0]["id"]}),
+    )
+    .await;
+    assert_eq!(undone["status"], "undone", "{undone}");
+    // (Its own passage stays where a delete leaves it, served to no one; the one the prune took out stays out.)
+    assert!(
+        !chunks(&doomed.episode_id).await.contains(&0),
+        "an undo wrote a deleted send's passage back"
+    );
+    passages::update(&store, &acme).await.unwrap();
+    let plan = memstore::prune::plan(&store, &acme).await.unwrap();
+    assert!(
+        plan.restore.is_empty() && plan.copies.is_empty(),
+        "{}",
+        plan.summary()
+    );
+    let found = search(s, &bob, "xqrepeatother reported time UTC metric").await;
+    assert!(
+        !found.contains(&short(&doomed.episode_id)),
+        "a deleted send came back: {found}"
+    );
+    assert!(
+        found.contains(&short(&other_kept.episode_id)),
+        "bob lost the other runbook: {found}"
+    );
+
+    // Forgetting bob deletes his sends' text, the passage written back among it, from every file.
+    admin_op(
+        s,
+        ADMIN_KEY,
+        json!({"op": "forget_user", "user": "bob@acme.com", "org": "acme"}),
+    )
+    .await;
+    for tag in [
+        "xqrepeatrunbook",
+        "xqrepeatother",
+        "xqrepbobfirst",
+        "xqrepbobsecond",
+    ] {
+        assert_eq!(files_with(dir.path(), tag), Vec::<PathBuf>::new(), "{tag}");
+    }
+    for id in [
+        &first.episode_id,
+        &kept.episode_id,
+        &carols.episode_id,
+        &doomed.episode_id,
+        &other_kept.episode_id,
+    ] {
+        assert!(
+            indexed(&store, &acme, id).await.is_empty(),
+            "a row of bob's outlived him"
+        );
+    }
+    let found = search(s, &carol, "xqrepeatrunbook invoice export nightly").await;
+    assert!(
+        !found.contains(&short(&carols.episode_id)),
+        "carol still finds bob's forgotten send: {found}"
+    );
+}
