@@ -89,9 +89,9 @@ pub struct Plan {
     pub notes: usize,
     pub versioned: usize,
     pub candidates: Vec<Candidate>,
-    /// Older versions kept, by why: `cited`, `readers_differ` (no newer version is read by exactly its readers),
+    /// Older versions kept, by why: `cited_<what cites it>`, `readers_differ` (no newer version is read by exactly its readers),
     /// `not_held` (no newer version holds all of it), `unreadable` (a body that couldn't be read).
-    pub kept: BTreeMap<&'static str, usize>,
+    pub kept: BTreeMap<String, usize>,
     pub elapsed_ms: u128,
 }
 
@@ -185,17 +185,14 @@ pub fn held_in(older: &str, newer: &str) -> bool {
 /// Of `ids`, those something in `scope` cites, on any branch, committed or not: a fact (`source_episodes`), a
 /// closure, a summary, a logged answer, feedback, a learned script, or an episode whose document key names it (a
 /// record kept about it, as a restatement's is).
-pub async fn cited(store: &Store, scope: &Scope, ids: &HashSet<String>) -> Result<HashSet<String>> {
+/// Each cited id with the first table that cites it (`document` for a record's key).
+pub async fn cited(
+    store: &Store,
+    scope: &Scope,
+    ids: &HashSet<String>,
+) -> Result<HashMap<String, String>> {
     let ns = scope.namespace();
-    let mut out = HashSet::new();
-    let mut note = |list: &str| {
-        for e in list.split(',') {
-            let e = e.trim();
-            if ids.contains(e) {
-                out.insert(e.to_string());
-            }
-        }
-    };
+    let mut out: HashMap<String, String> = HashMap::new();
     for (table, col) in [
         (FACTS, "source_episodes"),
         (CLOSURES, "episode_id"),
@@ -208,8 +205,21 @@ pub async fn cited(store: &Store, scope: &Scope, ids: &HashSet<String>) -> Resul
             if b.column_by_name(col).is_none() {
                 continue;
             }
-            for v in crate::strings(b, col) {
-                note(&v);
+            // A logged answer's kind says what cited it (a session, a search, a decision's reason).
+            let kinds = match b.column_by_name("kind") {
+                Some(_) if table == QA_LOG => crate::optional_strings(b, "kind"),
+                _ => vec![None; b.num_rows()],
+            };
+            for (v, kind) in crate::strings(b, col).into_iter().zip(kinds) {
+                for e in v.split(',') {
+                    let e = e.trim();
+                    if ids.contains(e) {
+                        out.entry(e.to_string()).or_insert_with(|| match &kind {
+                            Some(k) => format!("cited_{table}_{k}"),
+                            None => format!("cited_{table}"),
+                        });
+                    }
+                }
             }
         }
     }
@@ -217,7 +227,8 @@ pub async fn cited(store: &Store, scope: &Scope, ids: &HashSet<String>) -> Resul
         for d in crate::optional_strings(b, "document").into_iter().flatten() {
             for w in d.split(|c: char| !c.is_ascii_hexdigit()) {
                 if w.len() == 64 && ids.contains(w) {
-                    out.insert(w.to_string());
+                    out.entry(w.to_string())
+                        .or_insert_with(|| "cited_record".to_string());
                 }
             }
         }
@@ -265,7 +276,7 @@ pub async fn plan(store: &Store, scope: &Scope) -> Result<Plan> {
         .collect();
     let cited = cited(store, scope, &older).await?;
     let chunking = store.chunking();
-    let results: Vec<(Vec<Candidate>, Vec<&'static str>)> = futures::stream::iter(groups)
+    let results: Vec<(Vec<Candidate>, Vec<String>)> = futures::stream::iter(groups)
         .map(|g| weigh(store, scope, g, &cited, chunking))
         .buffer_unordered(READS)
         .collect()
@@ -287,19 +298,19 @@ async fn weigh(
     store: &Store,
     scope: &Scope,
     versions: Vec<Episode>,
-    cited: &HashSet<String>,
+    cited: &HashMap<String, String>,
     chunking: (usize, usize),
-) -> (Vec<Candidate>, Vec<&'static str>) {
+) -> (Vec<Candidate>, Vec<String>) {
     let (mut out, mut kept) = (vec![], vec![]);
     let newest = &versions[0];
     let Some(text) = body(store, scope, &newest.episode_id).await else {
-        kept.extend(versions[1..].iter().map(|_| "unreadable"));
+        kept.extend(versions[1..].iter().map(|_| "unreadable".to_string()));
         return (out, kept);
     };
     let mut keepers: Vec<(&Episode, String)> = vec![(newest, text)];
     for e in versions.iter().skip(1) {
-        if cited.contains(&e.episode_id) {
-            kept.push("cited");
+        if let Some(by) = cited.get(&e.episode_id) {
+            kept.push(by.clone());
             continue;
         }
         let readers = sorted(&e.acl);
@@ -308,11 +319,11 @@ async fn weigh(
             .filter(|(k, _)| sorted(&k.acl) == readers)
             .collect();
         if same.is_empty() {
-            kept.push("readers_differ");
+            kept.push("readers_differ".to_string());
             continue;
         }
         let Some(text) = body(store, scope, &e.episode_id).await else {
-            kept.push("unreadable");
+            kept.push("unreadable".to_string());
             continue;
         };
         match same.iter().find(|(_, newer)| held_in(&text, newer)) {
@@ -327,7 +338,7 @@ async fn weigh(
                 },
             }),
             None => {
-                kept.push("not_held");
+                kept.push("not_held".to_string());
                 if keepers.len() < KEEPERS {
                     keepers.push((e, text));
                 }
