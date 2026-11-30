@@ -634,7 +634,28 @@ pub async fn expire(store: &Store, scope: &Scope) -> Result<usize> {
             .filter(|id| !undone.contains(*id))
             .map(str::to_string)
             .collect();
+        // Their passages go again too: an apply stopped between retiring them and dropping their rows left those
+        // rows in the index (served to no one, as a retired version is not), and nothing else would drop them.
+        let retired: Vec<String> = store
+            .superseded_episodes(scope, &ids)
+            .await?
+            .into_keys()
+            .collect();
         deleted += store.drop_superseded_bodies(scope, &ids).await?;
+        if !retired.is_empty() {
+            let turn = crate::server::writer::Turn::acquire(
+                store,
+                &format!("index:{scope}"),
+                chrono::Utc::now() + chrono::Duration::seconds(90),
+            )
+            .await?;
+            let writing = turn.store(store);
+            let dropped = crate::search::passages::drop_episodes(&writing, scope, &retired).await;
+            turn.finish(&writing).await;
+            if dropped? > 0 {
+                eprintln!("prune {scope}: index rows an earlier prune left behind dropped");
+            }
+        }
         body["expired"] = json!(now);
         let mut again = Episode::sourced(
             RECORD_SOURCE,
