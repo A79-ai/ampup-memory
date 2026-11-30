@@ -427,8 +427,16 @@
 }
 
 /* With the host drawing the sections, Advice opens as its other pages do: the title at page size, the line
-   saying what it is under it, the window on the right, no bar, no inset. */
+   saying what it is under it, the window on the right, no bar, no inset, and on the host's own page background,
+   not Studio's paper. */
 .memory-studio[data-navigation="host"] .ap {
+  background: none;
+  > .ap-scope,
+  > .ap-tiles,
+  > .lr-list {
+    padding-left: 0;
+    padding-right: 0;
+  }
   .ap-head {
     padding: 0 0 20px;
     border-bottom: 0;
