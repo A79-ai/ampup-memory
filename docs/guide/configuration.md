@@ -178,7 +178,7 @@ Opting out:
 | `AMPUP_MEMORY_MAINTAIN_KEEP` (10), `AMPUP_MEMORY_MAINTAIN_SECS` (600), `AMPUP_MEMORY_MAINTAIN_GRACE_SECS` (120) | Snapshot expiry. |
 | `AMPUP_MEMORY_MAINTAIN_PACE` (`2s`), `AMPUP_MEMORY_MAINTAIN_BUDGET` | Pace and budget of the window. |
 | `AMPUP_MEMORY_LEDGER_COMPACT=off`, `AMPUP_MEMORY_LEDGER_COMPACT_FILES` (500), `AMPUP_MEMORY_LEDGER_COMPACT_EVERY` (`24h`), `AMPUP_MEMORY_LEDGER_COMPACT_MAX_FILES` (2000) | Ledger compaction. |
-| `AMPUP_MEMORY_COMPACT=off`, `AMPUP_MEMORY_COMPACT_FILES` (200), `AMPUP_MEMORY_COMPACT_MAX_FILES` (20000), `AMPUP_MEMORY_COMPACT_MAX_BYTES` (1 GiB) | Table compaction. |
+| `AMPUP_MEMORY_COMPACT=off`, `AMPUP_MEMORY_COMPACT_FILES` (200), `AMPUP_MEMORY_COMPACT_MAX_FILES` (20000), `AMPUP_MEMORY_COMPACT_MAX_BYTES` (256 MiB) | Table compaction. |
 | `AMPUP_MEMORY_DIRECTORY_COMPACT=off`, `AMPUP_MEMORY_DIRECTORY_COMPACT_FILES` (100), `AMPUP_MEMORY_DIRECTORY_COMPACT_SECS` (60) | The directory's compaction during the day, outside the window. |
 | `AMPUP_MEMORY_FACTS_TAIL_SECS` (900; 0 is off), `AMPUP_MEMORY_FACTS_TAIL_FILES` (100), `AMPUP_MEMORY_FACTS_TAIL_BASE_BYTES` (1 MiB) | Each scope's facts merged during the day, outside the window: past the file count, the files under the base size go into one and the larger ones are kept as they are. |
 | `AMPUP_MEMORY_DAY_COMPACT=off`, `AMPUP_MEMORY_DAY_COMPACT_FILES` (200), `AMPUP_MEMORY_DAY_COMPACT_SECS` (900), `AMPUP_MEMORY_DAY_COMPACT_MAX_BYTES` (64 MiB), `AMPUP_MEMORY_DAY_COMPACT_TABLES` (`extractions,aggregate_requests,feedback`; `none`) | A scope's compaction during the day, outside the window, of the tables no read's state is made from. |

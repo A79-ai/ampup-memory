@@ -20,14 +20,14 @@
 //! - when a table holds more data files than its threshold, or (the ledger and the summaries) its last compaction
 //!   is older than a day (read as of the window's close) and there are files to merge:
 //!   - the ledger: `AMPUP_MEMORY_LEDGER_COMPACT_FILES` (500), `_EVERY` (24h), up to `_MAX_FILES` (100,000) and
-//!     `_MAX_BYTES` (1 GiB);
+//!     `_MAX_BYTES` (256 MiB, [`MAX_BYTES`]);
 //!   - each scope's summaries: `AMPUP_MEMORY_AGGREGATES_COMPACT_FILES` (200), `_EVERY` (24h), up to `_MAX_FILES` (20,000);
 //!   - every other table (facts, episodes, quotes, closures, extractions, schemas, retention, retractions, the
 //!     answer log, feedback, summary requests, workspace snapshots; the directory and its snapshots, installations,
 //!     key usage, the audit log and the usage book): `AMPUP_MEMORY_COMPACT_FILES` (200), by files alone unless
 //!     `AMPUP_MEMORY_COMPACT_EVERY` is set, up to `AMPUP_MEMORY_COMPACT_MAX_FILES` (20,000) and `AMPUP_MEMORY_COMPACT_MAX_BYTES`
-//!     (1 GiB: a rewrite holds the table's rows in memory). The audit log's rows are kept whole: merged, never
-//!     dropped;
+//!     (256 MiB of data files, [`MAX_BYTES`]: a rewrite holds the table's rows in memory). The audit log's rows are
+//!     kept whole: merged, never dropped;
 //!   - past a ceiling it is left alone and logged (`"result":"needs_cli"`; the ledger's sets
 //!     `memstore_ledger_compaction_cli_needed`): `memstore compact-ledger [--aggregates <scope>]` once;
 //! - a run interrupted (the server killed, the lease lost) after its swap is finished by the next night's look at
@@ -66,19 +66,25 @@ pub struct Config {
     pub max_bytes: Option<u64>,
 }
 
+/// The most bytes of data files a compaction rewrites, unless `_MAX_BYTES` says otherwise: 256 MiB. A rewrite holds
+/// the table's rows in memory, and the bytes are counted on disk: data files are written with zstd now, about
+/// 4.5x smaller than the rows they hold, so 256 MiB of them is about the 1 GiB of rows in memory this ceiling allowed
+/// when files were written uncompressed. A file written before then counts at its full size, so it is held to less.
+const MAX_BYTES: u64 = 256 << 20;
+
 impl Config {
     /// The ledger's: `AMPUP_MEMORY_LEDGER_COMPACT*`. Its ceiling is a day's commits and more: every write is a ledger
     /// commit and a file, a busy deployment's day is thousands (dev: 1,200 to 6,000), and a ceiling under that
     /// (2,000, set when it was compacted hourly) had the window leave it alone every night from then on, 37,000
-    /// files that a server's start took minutes to read. A rewrite holds its rows in memory, so 1 GiB at most, as
-    /// every other table (dev's 69,000 rows are 105 MB).
+    /// files that a server's start took minutes to read. A rewrite holds its rows in memory, so [`MAX_BYTES`] at most,
+    /// as every other table (dev's 69,000 rows are 105 MB).
     pub fn from_env() -> Result<Self> {
         Self::read(
             "AMPUP_MEMORY_LEDGER_COMPACT",
             500,
             Some(24 * 3600),
             100_000,
-            Some(1 << 30),
+            Some(MAX_BYTES),
         )
     }
 
@@ -98,9 +104,9 @@ impl Config {
     /// Every other table's, a scope's or the system's: `AMPUP_MEMORY_COMPACT*`. By files alone unless
     /// `AMPUP_MEMORY_COMPACT_EVERY` is set: a rewrite of a scope's facts or episodes makes every file new to its search
     /// indexes, which are then rebuilt, so it isn't done every night for a few files. At most
-    /// `AMPUP_MEMORY_COMPACT_MAX_BYTES` (1 GiB) of data files: a rewrite holds the table's rows in memory.
+    /// `AMPUP_MEMORY_COMPACT_MAX_BYTES` ([`MAX_BYTES`]) of data files: a rewrite holds the table's rows in memory.
     pub fn tables_from_env() -> Result<Self> {
-        Self::read("AMPUP_MEMORY_COMPACT", 200, None, 20_000, Some(1 << 30))
+        Self::read("AMPUP_MEMORY_COMPACT", 200, None, 20_000, Some(MAX_BYTES))
     }
 
     fn read(
@@ -233,7 +239,7 @@ impl Config {
             100,
             None,
             20_000,
-            Some(1 << 30),
+            Some(MAX_BYTES),
         )?;
         c.on &= Self::tables_from_env()?.on;
         Ok(c)
