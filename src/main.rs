@@ -1667,9 +1667,10 @@ async fn compile(
         }
         let verb = if how.apply { "retired" } else { "would retire" };
         println!(
-            "{scope}: {verb} {} skills an older prompt compiled ({} more wait for the current compile to read their sources) and {} versions of documents compiled under goals/",
+            "{scope}: {verb} {} skills an older prompt compiled ({} more wait for the current compile to read their sources), {} skill candidates no compile reads again and {} versions of documents compiled under goals/",
             r.skills.len(),
             r.waiting,
+            r.candidates,
             r.goal_versions
         );
         if r.held_for_owners {
@@ -1681,7 +1682,7 @@ async fn compile(
                 "{} episodes retired (kept in the ledger), {} audience indexes written again",
                 r.retired, r.indexes
             );
-        } else if !r.skills.is_empty() || r.goal_versions > 0 {
+        } else if !r.skills.is_empty() || r.candidates > 0 || r.goal_versions > 0 {
             println!("run again with --apply to retire them");
         }
         return Ok(());
