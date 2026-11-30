@@ -15412,6 +15412,7 @@ async fn mcp(
                                     Some((remembered.0.len(), remembered.1.len())),
                                 ),
                             };
+                            crate::phases::mark("notes: picked");
                             Ok::<_, anyhow::Error>(notes)
                         }),
                     );

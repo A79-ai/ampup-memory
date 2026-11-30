@@ -1197,6 +1197,8 @@ pub async fn for_session(
     let snap = store
         .rows(&session.scope().namespace(), crate::EPISODES)
         .await?;
+    // Each step, for a slow start's line.
+    crate::phases::mark("notes: rows");
     let (mut mine, mut team): (HashMap<String, i64>, HashMap<String, i64>) = Default::default();
     // Their profile's newest version (`crate::profile`): by the server, under their own source, theirs alone.
     let mut profile: Option<(String, i64)> = None;
@@ -1284,12 +1286,14 @@ pub async fn for_session(
             }
         }
     }
+    crate::phases::mark("notes: scanned");
     let folded = match &profile {
         Some((id, _)) if crate::profile::on(store, session.scope()).await => {
             crate::profile::handed(session, store, &mine, id).await?
         }
         _ => None,
     };
+    crate::phases::mark("notes: profile");
     let said = mine.clone();
     // A few more than are handed, so the ones a newer note repeats leave room for others.
     let newest = |m: HashMap<String, i64>| {
@@ -1310,6 +1314,7 @@ pub async fn for_session(
             raw.iter().chain(&team).map(|(id, _)| id.clone()).collect(),
         )
         .await?;
+    crate::phases::mark("notes: bodies");
     let day = |at: i64| {
         chrono::DateTime::from_timestamp_micros(at)
             .map(|d| d.format("%Y-%m-%d").to_string())
@@ -1387,6 +1392,7 @@ pub async fn for_session(
                 .await?
         }
     };
+    crate::phases::mark("notes: dreamed");
     // Each as search serves the same words (`crate::absence::handed`): a claim that nothing arrived, or that
     // ingestion stalled, is checked against what the user may read that arrived since, and isn't handed where that
     // contradicts it, else carries search's mark; one only an agent wrote says so. An hourly agent's wrong "ingestion
@@ -1410,6 +1416,7 @@ pub async fn for_session(
             .collect::<Vec<_>>()
     };
     let (noted, mut mine): (Vec<Said>, Vec<String>) = checked(entries).await.into_iter().unzip();
+    crate::phases::mark("notes: checked");
     // The preferences their own advice learned from how they reacted to the work, where no note says them already.
     let mut learned: Vec<Said> = vec![];
     for p in crate::advice::own_preferences(session, store, who).await? {
@@ -1419,6 +1426,7 @@ pub async fn for_session(
             learned.push(read);
         }
     }
+    crate::phases::mark("notes: learned");
     // What the user's own notes say already (theirs may be one the team's sentence was made from) isn't handed again.
     let team: Vec<Handed> = texts(&team, true)
         .into_iter()
@@ -1428,6 +1436,7 @@ pub async fn for_session(
         })
         .collect();
     let team = checked(team).await.into_iter().map(|(_, t)| t).collect();
+    crate::phases::mark("notes: team checked");
     Ok((mine, team))
 }
 
