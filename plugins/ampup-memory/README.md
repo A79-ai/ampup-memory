@@ -62,6 +62,10 @@ the `client-v*` tags (the server's are `v*`):
 /ampup-memory:login https://memory.example.com --org acme
 ```
 
+In the Claude desktop app, `/plugin` opens its plugin settings instead: there, **Add** → **Add marketplace**, paste
+`https://github.com/A79-ai/ampup-memory`, and install **AmpUp Memory** from the list; then run the rest in a Code
+session on your machine.
+
 With no team server, skip the sign-in: the plugin uses a local server, `http://127.0.0.1:8080`, when nothing else is
 set, and starts it when a session starts (below).
 

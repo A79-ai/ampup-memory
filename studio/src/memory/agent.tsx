@@ -817,7 +817,10 @@ function EmptyPlayground({
             </a>
           ) : (
             <p className="pg-muted pg-small">
-              Point it at this memory's <span className="mono">/mcp</span> endpoint.
+              Point it at this memory's <span className="mono">/mcp</span> endpoint, or add the Claude
+              Code plugin: <span className="mono">/plugin marketplace add A79-ai/ampup-memory</span>, or
+              in the Claude app <b>Add</b> → <b>Add marketplace</b> with{" "}
+              <span className="mono">https://github.com/A79-ai/ampup-memory</span>.
             </p>
           )}
         </li>
