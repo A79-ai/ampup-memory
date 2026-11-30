@@ -539,6 +539,16 @@ fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
 /// index is written (see `search::Progress`), rebuild the indexes, then mark those files (the
 /// commit point of an update). Returns (passages written, files, chunks embedded).
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
+    let r = update_first(store, scope).await?;
+    // The deduplicated layout after the first, whose vectors it takes for texts new to it (`v2`).
+    if v2::mode() != v2::Mode::Off {
+        v2::update(store, scope).await?;
+    }
+    Ok(r)
+}
+
+/// [`update`] of the first layout.
+async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
     store.check_fence()?;
     crate::workspace::check_index(store, scope).await?;
     // The heads before the files are read: every commit reachable from them has its rows in those files.
@@ -780,6 +790,15 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
 /// The nightly window's tidy of a scope's passage index, as [`search::tidy_night`] tidies its facts index.
 /// Returns (indexes merged, parts compacted, rows dropped).
 pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
+    let r = tidy_night_first(store, scope).await?;
+    if v2::mode() != v2::Mode::Off {
+        let (m, c, d) = v2::tidy_night(store, scope).await?;
+        return Ok((r.0 + m, r.1 + c, r.2 + d));
+    }
+    Ok(r)
+}
+
+async fn tidy_night_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
     store.check_fence()?;
     if !search::Progress::load(&dir_uri(store, scope))
         .await?
@@ -838,6 +857,13 @@ struct OpenIndex {
     /// Whether this is the deduplicated layout.
     v2: bool,
     held: Arc<HashSet<String>>,
+}
+
+/// Drop this process's open passage index of the scope (an update moved it on).
+pub(crate) fn drop_open_of(store: &Store, scope: &Scope) {
+    let mut open = OPEN.lock().unwrap();
+    DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    open.remove(&uri(store, scope, "passages"));
 }
 
 static OPEN: std::sync::LazyLock<Mutex<HashMap<String, Arc<OpenIndex>>>> =

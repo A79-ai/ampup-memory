@@ -16,8 +16,9 @@
 //! one (and, for one an interrupted update left, the nightly tidy). Texts are written before the occurrences that
 //! name them.
 //!
-//! Kept beside the first layout (`AMPUP_MEMORY_PASSAGE_DEDUPE`): `on` reads this one for each scope once its
-//! first build is done (its `files` part is written), and the first until then; otherwise the first is read.
+//! Built beside the first layout (`AMPUP_MEMORY_PASSAGE_DEDUPE`): `build` keeps both up to date and reads the
+//! first, `on` reads this one for each scope once its first build is done (its `files` part is written), and the
+//! first until then.
 
 use super::*;
 
@@ -67,6 +68,38 @@ pub fn config(store: &Store) -> search::IndexConfig {
 
 pub(super) fn uri(store: &Store, scope: &Scope, part: &str) -> String {
     format!("{}/{part}.lance", dir_uri(store, scope))
+}
+
+/// A text's key: the first 16 bytes of its SHA-256, in hex.
+pub(super) fn key(text: &str) -> String {
+    crate::auth::hex(&search::text_hash(text))
+}
+
+fn texts_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Utf8, false),
+        Field::new("text", DataType::Utf8, false),
+        search::vec_field(),
+    ]))
+}
+
+fn occ_schema() -> Arc<Schema> {
+    let s = |n: &str| Field::new(n, DataType::Utf8, false);
+    Arc::new(Schema::new(vec![
+        s("data_file"),
+        s("commit_id"),
+        s("episode_id"),
+        Field::new("chunk", DataType::Int32, false),
+        s("source"),
+        s("source_kind"),
+        Field::new("occurred_at", DataType::Int64, false),
+        Field::new(
+            "about",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        ),
+        s("key"),
+    ]))
 }
 
 /// `key IN (...)`; keys are hex.
@@ -257,7 +290,567 @@ pub(super) async fn keys_where(
     ))
 }
 
+/// The keys `occ`'s rows of these data files name.
+async fn keys_of_files(occ: &Dataset, files: &[String]) -> Result<HashSet<String>> {
+    let mut out = HashSet::new();
+    for part in files.chunks(500) {
+        let mut scan = occ.scan();
+        scan.filter(&search::in_list(part))?.project(&["key"])?;
+        let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+        out.extend(batches.iter().flat_map(|b| crate::strings(b, "key")));
+    }
+    Ok(out)
+}
+
+/// Delete the texts of `keys` that no occurrence names any more (written or staged). Returns how many went.
+async fn drop_orphans(t_uri: &str, o_uri: &str, keys: HashSet<String>) -> Result<usize> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let Some(texts) = open(t_uri).await? else {
+        return Ok(0);
+    };
+    let keys: Vec<String> = keys.into_iter().collect();
+    let mut named: HashSet<String> = HashSet::new();
+    if let Some(o) = open(o_uri).await? {
+        for part in keys.chunks(500) {
+            let mut scan = o.scan();
+            scan.filter(&key_list(part))?.project(&["key"])?;
+            let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+            named.extend(batches.iter().flat_map(|b| crate::strings(b, "key")));
+        }
+    }
+    let orphans: Vec<String> = keys.into_iter().filter(|k| !named.contains(k)).collect();
+    delete_texts(&texts, t_uri, &orphans).await?;
+    Ok(orphans.len())
+}
+
+async fn delete_texts(texts: &Dataset, t_uri: &str, keys: &[String]) -> Result<()> {
+    for part in keys.chunks(500) {
+        search::retrying(&format!("drop texts of {t_uri}"), || {
+            let d = texts.clone();
+            let filter = key_list(part);
+            async move { Ok(search::at_newest(d).await?.delete(&filter).await?) }
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// Delete every text no occurrence names (left by an update interrupted between clearing occurrences and dropping
+/// their texts). Returns how many went.
+async fn drop_all_orphans(t_uri: &str, o_uri: &str) -> Result<usize> {
+    let Some(texts) = open(t_uri).await? else {
+        return Ok(0);
+    };
+    let keys = |d: Dataset| async move {
+        let batches: Vec<RecordBatch> = d
+            .scan()
+            .project(&["key"])?
+            .try_into_stream()
+            .await?
+            .try_collect()
+            .await?;
+        anyhow::Ok(
+            batches
+                .iter()
+                .flat_map(|b| crate::strings(b, "key"))
+                .collect::<HashSet<String>>(),
+        )
+    };
+    let named = match open(o_uri).await? {
+        Some(o) => keys(o).await?,
+        None => HashSet::new(),
+    };
+    let orphans: Vec<String> = keys(texts.clone())
+        .await?
+        .into_iter()
+        .filter(|k| !named.contains(k))
+        .collect();
+    delete_texts(&texts, t_uri, &orphans).await?;
+    Ok(orphans.len())
+}
+
+/// The vectors the first layout's index holds of `wanted` texts, read from its rows of `episodes`: the first
+/// layout is updated before this one, so a text new here was mostly embedded there already.
+async fn first_layout_vectors(
+    first: Option<&Dataset>,
+    episodes: &[String],
+    wanted: &HashSet<&String>,
+) -> HashMap<String, Vec<f32>> {
+    let mut out = HashMap::new();
+    let Some(d) = first else {
+        return out;
+    };
+    for part in episodes.chunks(500) {
+        let list: Vec<String> = part.iter().map(|e| lit(e)).collect();
+        let read = async {
+            let mut scan = d.scan();
+            scan.filter(&format!("`episode_id` IN ({})", list.join(", ")))?
+                .project(&["text", "vec"])?;
+            let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+            anyhow::Ok(batches)
+        };
+        let batches = match read.await {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "memstore: {}: known vectors not read ({e:#}); embedding those texts",
+                    d.uri()
+                );
+                return out;
+            }
+        };
+        for b in &batches {
+            let t = b.column(0).as_string::<i32>();
+            let v = b.column(1).as_fixed_size_list();
+            for i in 0..b.num_rows() {
+                let text = t.value(i);
+                if wanted.contains(&text.to_string()) && !out.contains_key(text) {
+                    let row = v.value(i);
+                    let f = row.as_primitive::<arrow_array::types::Float32Type>();
+                    out.insert(text.to_string(), f.values().to_vec());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn texts_batch(rows: &[(String, String, Vec<f32>)]) -> Result<RecordBatch> {
+    let vec: ArrayRef = Arc::new(FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", DataType::Float32, true)),
+        search::dims(),
+        Arc::new(Float32Array::from(
+            rows.iter()
+                .flat_map(|r| r.2.iter().copied())
+                .collect::<Vec<f32>>(),
+        )),
+        None,
+    )?);
+    Ok(RecordBatch::try_new(
+        texts_schema(),
+        vec![
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| &r.0))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| &r.1))),
+            vec,
+        ],
+    )?)
+}
+
+/// Occurrence rows: (data file, commit, passage, key).
+fn occ_batch(rows: &[(String, String, Passage, String)]) -> Result<RecordBatch> {
+    let col = |f: fn(&(String, String, Passage, String)) -> &str| -> ArrayRef {
+        Arc::new(StringArray::from_iter_values(rows.iter().map(f)))
+    };
+    let mut about = ListBuilder::new(StringBuilder::new());
+    for (_, _, p, _) in rows {
+        for a in &p.about {
+            about.values().append_value(a);
+        }
+        about.append(true);
+    }
+    Ok(RecordBatch::try_new(
+        occ_schema(),
+        vec![
+            col(|r| &r.0),
+            col(|r| &r.1),
+            col(|r| &r.2.episode_id),
+            Arc::new(Int32Array::from_iter_values(rows.iter().map(|r| r.2.chunk))),
+            col(|r| &r.2.source),
+            col(|r| &r.2.source_kind),
+            Arc::new(Int64Array::from_iter_values(
+                rows.iter().map(|r| r.2.occurred_at),
+            )),
+            Arc::new(about.finish()),
+            col(|r| &r.3),
+        ],
+    )?)
+}
+
+/// The keys `texts` holds of these.
+async fn keys_held(texts: Option<&Dataset>, keys: &[String]) -> Result<HashSet<String>> {
+    let mut out = HashSet::new();
+    let Some(t) = texts else {
+        return Ok(out);
+    };
+    for part in keys.chunks(500) {
+        let mut scan = t.scan();
+        scan.filter(&key_list(part))?.project(&["key"])?;
+        let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+        out.extend(batches.iter().flat_map(|b| crate::strings(b, "key")));
+    }
+    Ok(out)
+}
+
+/// Bring the scope's index of this layout up to date, as [`super::update`] does the first's: clear the occurrences
+/// of files no longer current, write those of files it doesn't hold (each text it doesn't hold yet written first,
+/// with the first layout's vector for it when that has one), drop the texts no occurrence names any more, rebuild
+/// the indexes, then mark the files. Returns (occurrences written, files marked, texts embedded).
+pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
+    store.check_fence()?;
+    crate::workspace::check_index(store, scope).await?;
+    let started = std::time::Instant::now();
+    let heads = store.branch_heads(scope).await?;
+    let (t_uri, o_uri, f_uri) = (
+        uri(store, scope, "texts"),
+        uri(store, scope, "occurrences"),
+        uri(store, scope, "files"),
+    );
+    let dir = dir_uri(store, scope);
+    let held = match open(&f_uri).await? {
+        Some(f) => search::covered(&f).await?,
+        None => HashSet::new(),
+    };
+    let files = store.episode_files(scope).await?;
+    let current: HashSet<&String> = files.keys().collect();
+    let fresh: Vec<(&String, &Arc<Vec<RecordBatch>>)> =
+        files.iter().filter(|(k, _)| !held.contains(*k)).collect();
+    let parts = [("texts", t_uri.clone()), ("occurrences", o_uri.clone())];
+    let mut progress = search::Progress::load(&dir).await?;
+    progress.roll_back(&parts).await?;
+    let resumed: usize = fresh.iter().map(|(k, _)| progress.written(k)).sum();
+    let mut clear: Vec<String> = held
+        .iter()
+        .chain(&progress.files())
+        .filter(|k| !current.contains(k))
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let stale = clear.len();
+    // Rows of files about to be added are cleared too when no recorded chunk wrote any (rows of a chunk not recorded
+    // since one was are undone by the roll back above), so a crashed update is redone cleanly.
+    if progress.files().is_empty() {
+        clear.extend(fresh.iter().map(|(k, _)| (*k).clone()));
+    }
+    // The texts the cleared occurrences name: those no occurrence names once this update has written go.
+    let mut gone: HashSet<String> = HashSet::new();
+    if let Some(o) = open(&o_uri).await?
+        && !clear.is_empty()
+    {
+        gone = keys_of_files(&o, &clear).await?;
+        for u in [&o_uri, &f_uri] {
+            if let Some(d) = open(u).await? {
+                for keys in clear.chunks(500) {
+                    search::retrying(&format!("clear {u}"), || {
+                        let d = d.clone();
+                        let filter = search::in_list(keys);
+                        async move { Ok(search::at_newest(d).await?.delete(&filter).await?) }
+                    })
+                    .await?;
+                }
+            }
+        }
+    }
+    static CHECKED: std::sync::LazyLock<Mutex<HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    if CHECKED.lock().unwrap().insert(o_uri.clone()) {
+        for (u, key) in [(&o_uri, search::PASSAGE_KEY), (&t_uri, &["key"][..])] {
+            if let Some(mut d) = open(u).await? {
+                store.check_fence()?;
+                search::drop_duplicates(&mut d, key).await?;
+            }
+        }
+    }
+    if fresh.is_empty() && stale == 0 {
+        record_coverage(store, scope, heads).await?;
+        for (part, name) in [
+            (&t_uri, "texts"),
+            (&o_uri, "occurrences"),
+            (&f_uri, "files"),
+        ] {
+            if let Some(ds) = open(part).await? {
+                search::drop_old_versions_idle(&ds, &dir, name).await;
+            }
+        }
+        return Ok((0, 0, 0));
+    }
+    let total: usize = fresh
+        .iter()
+        .flat_map(|(_, b)| b.iter())
+        .map(|b| b.num_rows())
+        .sum();
+    let first = open(&super::uri(store, scope, "passages")).await?;
+    let (mut n_out, mut n_embedded, mut n_reused, mut n_episodes) = (0, 0, 0, 0);
+    let keep: HashMap<&String, HashSet<usize>> =
+        fresh.iter().map(|(k, b)| (*k, passage_rows(b))).collect();
+    let mut at: HashMap<&String, usize> = fresh
+        .iter()
+        .map(|(k, _)| (*k, progress.written(k)))
+        .collect();
+    let chunks = search::chunks(
+        fresh.iter().map(|(k, b)| (*k, b.as_slice())),
+        |k| progress.written(k),
+        (search::chunk_rows() / 4).max(1),
+    );
+    for chunk in chunks {
+        store.check_fence()?;
+        let mut rows: Vec<(String, EpisodeRow)> = vec![];
+        for (k, b) in &chunk {
+            let start = at
+                .get_mut(k)
+                .map_or(0, |n| std::mem::replace(n, *n + b.num_rows()));
+            let kept = &keep[k];
+            rows.extend(
+                rows_at(b, false)
+                    .into_iter()
+                    .filter(|(i, _)| kept.contains(&(start + i)))
+                    .map(|(_, r)| (k.clone(), r)),
+            );
+        }
+        let ids: Vec<String> = rows
+            .iter()
+            .map(|(_, r)| r.id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let bodies = store.episode_bodies(scope, ids).await?;
+        let mut out: Vec<(String, String, Passage, String)> = vec![];
+        for (file, r) in &rows {
+            let Some(body) = bodies.get(&r.id) else {
+                continue;
+            };
+            for (i, text) in chunks_with(&String::from_utf8_lossy(body), store.chunking())
+                .into_iter()
+                .enumerate()
+            {
+                let k = key(&text);
+                out.push((
+                    file.clone(),
+                    r.commit.clone(),
+                    passage(r, i as i32, text),
+                    k,
+                ));
+            }
+        }
+        // The texts not held yet, once each.
+        let mut new: HashMap<String, &String> = HashMap::new();
+        {
+            let keys: Vec<String> = out
+                .iter()
+                .map(|r| r.3.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let have = keys_held(open(&t_uri).await?.as_ref(), &keys).await?;
+            for r in &out {
+                if !have.contains(&r.3) {
+                    new.entry(r.3.clone()).or_insert(&r.2.text);
+                }
+            }
+        }
+        let wanted: HashSet<&String> = new.values().copied().collect();
+        let episodes: Vec<String> = out
+            .iter()
+            .filter(|r| new.contains_key(&r.3))
+            .map(|r| r.2.episode_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let known = first_layout_vectors(first.as_ref(), &episodes, &wanted).await;
+        let missing: Vec<String> = wanted
+            .iter()
+            .filter(|t| !known.contains_key(**t))
+            .map(|t| (*t).clone())
+            .collect();
+        let mut embedded: HashMap<String, Vec<f32>> = HashMap::new();
+        for part in missing.chunks(4096) {
+            embedded.extend(
+                part.iter()
+                    .cloned()
+                    .zip(search::embed_cache::embed_cached(part.to_vec()).await?),
+            );
+        }
+        let new_rows: Vec<(String, String, Vec<f32>)> = new
+            .iter()
+            .map(|(k, t)| {
+                let v = known.get(*t).or_else(|| embedded.get(*t)).unwrap().clone();
+                (k.clone(), (*t).clone(), v)
+            })
+            .collect();
+        // Texts first: an occurrence never names a text that isn't there.
+        let mut batches = vec![];
+        for part in new_rows.chunks(2048) {
+            batches.push(texts_batch(part)?);
+        }
+        append(&t_uri, batches, texts_schema()).await?;
+        let mut batches = vec![];
+        for part in out.chunks(4096) {
+            batches.push(occ_batch(part)?);
+        }
+        append(&o_uri, batches, occ_schema()).await?;
+        let through = search::through(&chunk, |k| progress.written(k));
+        progress.record(&through, &parts).await?;
+        n_out += out.len();
+        n_embedded += missing.len();
+        n_reused += known.len();
+        n_episodes += chunk.iter().map(|(_, b)| b.num_rows()).sum::<usize>();
+        eprintln!(
+            "memstore: deduplicated passage index of {}: wrote {} of {total} episodes ({n_out} occurrences, \
+             {} new texts: {n_reused} vectors from the first layout, {n_embedded} embedded)",
+            scope.namespace(),
+            resumed + n_episodes,
+            n_reused + n_embedded,
+        );
+    }
+    if let Some(mut ds) = open(&t_uri).await? {
+        search::build_index(
+            &mut ds,
+            &["text"],
+            IndexType::Inverted,
+            "passages_text",
+            &search::fts_build(InvertedIndexParams::default()),
+        )
+        .await?;
+        let rows = ds.count_rows(None).await?;
+        if rows >= search::VEC_INDEX_ROWS {
+            search::build_index(
+                &mut ds,
+                &["vec"],
+                IndexType::Vector,
+                "vec",
+                &search::vec_index(rows),
+            )
+            .await?;
+        }
+        search::build_index(
+            &mut ds,
+            &["key"],
+            IndexType::BTree,
+            "key",
+            &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
+        )
+        .await?;
+        search::tidy(&mut ds, search::Tidy::Update).await?;
+    }
+    if let Some(mut ds) = open(&o_uri).await? {
+        for (col, kind, index_type) in [
+            ("data_file", BuiltinIndexType::BTree, IndexType::BTree),
+            ("episode_id", BuiltinIndexType::BTree, IndexType::BTree),
+            ("occurred_at", BuiltinIndexType::BTree, IndexType::BTree),
+            ("key", BuiltinIndexType::BTree, IndexType::BTree),
+            ("source_kind", BuiltinIndexType::Bitmap, IndexType::Bitmap),
+            ("about", BuiltinIndexType::LabelList, IndexType::LabelList),
+        ] {
+            search::build_index(
+                &mut ds,
+                &[col],
+                index_type,
+                col,
+                &ScalarIndexParams::for_builtin(kind),
+            )
+            .await?;
+        }
+        search::tidy(&mut ds, search::Tidy::Update).await?;
+    }
+    // Occurrences are all written: the texts the cleared ones named and no other does go.
+    let dropped = drop_orphans(&t_uri, &o_uri, gone).await?;
+    let marks = RecordBatch::try_new(
+        search::files_schema(),
+        vec![Arc::new(StringArray::from_iter_values(
+            fresh.iter().map(|(k, _)| k.as_str()),
+        ))],
+    )?;
+    append(&f_uri, vec![marks], search::files_schema()).await?;
+    progress.clear().await?;
+    super::drop_open_of(store, scope);
+    record_coverage(store, scope, heads).await?;
+    for (part, name) in [
+        (&t_uri, "texts"),
+        (&o_uri, "occurrences"),
+        (&f_uri, "files"),
+    ] {
+        if let Some(ds) = open(part).await? {
+            search::drop_old_versions(&ds, &dir, name).await;
+        }
+    }
+    eprintln!(
+        "memstore: deduplicated passage index of {}: {} files marked, {n_out} occurrences written, {dropped} texts \
+         no occurrence names dropped, in {} s",
+        scope.namespace(),
+        fresh.len(),
+        started.elapsed().as_secs()
+    );
+    Ok((n_out, fresh.len(), n_embedded))
+}
+
+/// The nightly tidy of this layout's index: copies dropped, texts no occurrence names dropped, both parts tidied.
+pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
+    store.check_fence()?;
+    let dir = dir_uri(store, scope);
+    if !search::Progress::load(&dir).await?.files().is_empty() {
+        return Ok((0, 0, 0));
+    }
+    let (t_uri, o_uri) = (uri(store, scope, "texts"), uri(store, scope, "occurrences"));
+    let (mut merged, mut compacted, mut dropped) = (0, 0, 0);
+    if let Some(mut o) = open(&o_uri).await? {
+        dropped += search::drop_duplicates(&mut o, search::PASSAGE_KEY).await?;
+    }
+    if let Some(mut t) = open(&t_uri).await? {
+        dropped += search::drop_duplicates(&mut t, &["key"]).await?;
+    }
+    dropped += drop_all_orphans(&t_uri, &o_uri).await?;
+    let mut versions = std::collections::BTreeMap::new();
+    for (u, name) in [(&t_uri, "texts"), (&o_uri, "occurrences")] {
+        if let Some(mut ds) = open(u).await? {
+            let (m, c) = search::tidy(&mut ds, search::Tidy::Night).await?;
+            merged += m;
+            compacted += usize::from(c);
+        }
+        if let Some(d) = open(u).await? {
+            versions.insert(name.to_string(), d.version().version);
+        }
+    }
+    if merged + compacted + dropped > 0 {
+        super::drop_open_of(store, scope);
+        search::record_tidied(&dir, versions).await?;
+    }
+    Ok((merged, compacted, dropped))
+}
+
+async fn record_coverage(
+    store: &Store,
+    scope: &Scope,
+    heads: std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    let mut versions = std::collections::BTreeMap::new();
+    for part in ["texts", "occurrences", "files"] {
+        if let Some(d) = open(&uri(store, scope, part)).await? {
+            versions.insert(part.to_string(), d.version().version);
+        }
+    }
+    search::record_coverage(&dir_uri(store, scope), heads, versions, config(store)).await
+}
+
 /// Whether reads of the scope use this layout: it is on, and its first build is done.
 pub async fn reads(store: &Store, scope: &Scope) -> Result<bool> {
     Ok(mode() == Mode::On && open(&uri(store, scope, "files")).await?.is_some())
+}
+
+/// How many rows of the scope's index of this layout hold `needle` (letters and digits): (texts holding it,
+/// occurrences naming those texts). For checks that a text is held once, and gone with its last occurrence.
+pub async fn holding(store: &Store, scope: &Scope, needle: &str) -> Result<(usize, usize)> {
+    anyhow::ensure!(
+        needle.chars().all(|c| c.is_ascii_alphanumeric()),
+        "a needle is letters and digits"
+    );
+    let Some(t) = open(&uri(store, scope, "texts")).await? else {
+        return Ok((0, 0));
+    };
+    let mut scan = t.scan();
+    scan.filter(&format!("`text` LIKE '%{needle}%'"))?
+        .project(&["key"])?;
+    let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+    let keys: Vec<String> = batches
+        .iter()
+        .flat_map(|b| crate::strings(b, "key"))
+        .collect();
+    let mut occurrences = 0;
+    if let Some(o) = open(&uri(store, scope, "occurrences")).await? {
+        for part in keys.chunks(500) {
+            occurrences += o.count_rows(Some(key_list(part))).await?;
+        }
+    }
+    Ok((keys.len(), occurrences))
 }

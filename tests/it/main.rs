@@ -39,6 +39,7 @@ mod merge_subjects;
 mod offboarding;
 mod ontology;
 mod org_retract;
+mod passage_dedupe;
 mod personal_advice;
 mod queued_records;
 mod rest_catalog;

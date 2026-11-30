@@ -142,6 +142,7 @@ pub async fn rebuild(fresh: &Store, scope: &Scope) -> Result<String> {
     for dir in [
         super::dir_uri(fresh, scope),
         super::passages::dir_uri(fresh, scope),
+        super::passages::v2::dir_uri(fresh, scope),
     ] {
         anyhow::ensure!(
             super::bytes_under(&dir).await? == 0,
@@ -195,6 +196,78 @@ async fn rows_by_file(ds: Option<&Dataset>, tag: &str, cols: &[&str]) -> Result<
         }
     }
     Ok(out)
+}
+
+/// Every occurrence of the deduplicated passage index in `dir`, by the data file it came from, as `verify` compares
+/// them (episode, chunk, commit and text, and the text's vector), and how many texts no occurrence names.
+async fn occurrences_by_file(dir: &str) -> Result<(Rows, usize)> {
+    let open = |u: String| async move {
+        match crate::search::open_ds(&u).await {
+            Ok(d) => Ok::<_, anyhow::Error>(Some(d)),
+            Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let mut texts: HashMap<String, (String, Vec<f32>)> = HashMap::new();
+    if let Some(t) = open(format!("{dir}/texts.lance")).await? {
+        let batches: Vec<RecordBatch> = t
+            .scan()
+            .project(&["key", "text", "vec"])?
+            .try_into_stream()
+            .await?
+            .try_collect()
+            .await?;
+        for b in &batches {
+            let (k, x) = (crate::strings(b, "key"), crate::strings(b, "text"));
+            let v = b.column_by_name("vec").context("vec")?.as_fixed_size_list();
+            for i in 0..b.num_rows() {
+                let row = v.value(i);
+                let vec = row
+                    .as_primitive::<arrow_array::types::Float32Type>()
+                    .values()
+                    .to_vec();
+                texts.insert(k[i].clone(), (x[i].clone(), vec));
+            }
+        }
+    }
+    let mut out: Rows = HashMap::new();
+    let mut named: HashSet<String> = HashSet::new();
+    if let Some(o) = open(format!("{dir}/occurrences.lance")).await? {
+        let batches: Vec<RecordBatch> = o
+            .scan()
+            .project(&["data_file", "episode_id", "chunk", "commit_id", "key"])?
+            .try_into_stream()
+            .await?
+            .try_collect()
+            .await?;
+        for b in &batches {
+            let (file, ep, commit, key) = (
+                crate::strings(b, "data_file"),
+                crate::strings(b, "episode_id"),
+                crate::strings(b, "commit_id"),
+                crate::strings(b, "key"),
+            );
+            let chunk = b.column_by_name("chunk").context("chunk")?;
+            for i in 0..b.num_rows() {
+                named.insert(key[i].clone());
+                let (text, vec) = texts
+                    .get(&key[i])
+                    .cloned()
+                    .unwrap_or_else(|| ("<no text>".into(), vec![]));
+                out.entry(file[i].clone()).or_default().push((
+                    format!(
+                        "p|{}|{}|{}|{text}",
+                        ep[i],
+                        cell(chunk.as_ref(), i),
+                        commit[i]
+                    ),
+                    vec,
+                ));
+            }
+        }
+    }
+    let orphans = texts.keys().filter(|k| !named.contains(*k)).count();
+    Ok((out, orphans))
 }
 
 /// One value of a column `verify` compares, as text.
@@ -352,6 +425,34 @@ pub async fn verify(inc: &Store, full: &Store, scope: &Scope) -> Result<String> 
         )
         .await?;
         compare("passages", &pa, &pb, &held, &mut diffs);
+        let held_now = held.intersection(&current).count();
+        held_n += held_now;
+        tail_n += current.len() - held_now;
+    }
+    // The deduplicated passages, by file, when built.
+    if super::passages::v2::mode() != super::passages::v2::Mode::Off {
+        let (da, db) = (
+            super::passages::v2::dir_uri(inc, scope),
+            super::passages::v2::dir_uri(full, scope),
+        );
+        let held = match crate::search::open_ds(&format!("{da}/files.lance")).await {
+            Ok(f) => super::covered(&f).await?,
+            Err(_) => HashSet::new(),
+        };
+        let current: HashSet<String> = inc.episode_files(scope).await?.into_keys().collect();
+        for f in held.difference(&current) {
+            diffs.push(format!(
+                "deduplicated passages: holds {f}, which the table no longer has"
+            ));
+        }
+        let (pa, orphans_a) = occurrences_by_file(&da).await?;
+        let (pb, _) = occurrences_by_file(&db).await?;
+        compare("deduplicated passages", &pa, &pb, &held, &mut diffs);
+        if orphans_a > 0 {
+            diffs.push(format!(
+                "deduplicated passages: {orphans_a} texts no occurrence names"
+            ));
+        }
         let held_now = held.intersection(&current).count();
         held_n += held_now;
         tail_n += current.len() - held_now;

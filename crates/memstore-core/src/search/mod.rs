@@ -1544,7 +1544,7 @@ impl Reuse {
     }
 }
 
-fn text_hash(text: &str) -> [u8; 16] {
+pub(crate) fn text_hash(text: &str) -> [u8; 16] {
     use sha2::{Digest, Sha256};
     Sha256::digest(text.as_bytes())[..16].try_into().unwrap()
 }
