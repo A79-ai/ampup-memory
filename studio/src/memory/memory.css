@@ -833,6 +833,10 @@
     grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
     gap: var(--s3);
   }
+  /* The memory's top-level folders: a few tiles that share the page's width rather than leave it empty. */
+  .grid-roots {
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
   .tile {
     display: flex;
     flex-direction: column;
@@ -2234,13 +2238,38 @@
   .search-open[hidden] {
     display: none;
   }
-  /* The bar: one line, the crumbs then the folders' toggle and the views, over a hairline rule. */
+  /* The bar: one line, the folders' toggle, the crumbs, then the views; no rule under it. */
   .bar {
     height: auto;
     gap: var(--s2);
     padding: 0 0 var(--s3);
     margin-bottom: var(--s5);
+    border-bottom: 0;
     background: none;
+  }
+  /* "Show/Hide folder view": a plain bordered button, filled while the tree shows. */
+  .folder-view-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--r);
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    font-size: var(--t-sm);
+    font-weight: 500;
+    cursor: pointer;
+    flex: none;
+  }
+  .folder-view-btn:hover {
+    border-color: var(--line-strong);
+  }
+  .folder-view-btn.on {
+    background: var(--sunken);
+    border-color: var(--line-strong);
   }
   .menu-btn {
     height: 28px;
@@ -2323,6 +2352,17 @@
     padding-left: 0;
     padding-right: 0;
   }
+  /* One background: the host's page shows through, the tree's column included, with no rule beside it. */
+  .memory {
+    background: none;
+  }
+  /* Wide, where the tree is a column beside the page (narrow, it is a drawer over it and keeps its own). */
+  @media (min-width: 901px) {
+    .memory .main > .side {
+      background: none;
+      border-right: 0;
+    }
+  }
   .memory .pane {
     overflow: visible;
   }
@@ -2375,10 +2415,11 @@
   }
 }
 
-/* Above the graph: the Explorer's tabs, on a line of their own. */
+/* Above the graph: the Explorer's tabs, on a line of their own, at its right as they are in the context tree's bar. */
 .memory.rv-shell > .explorer-tabs {
   display: flex;
   width: max-content;
+  margin-left: auto;
   margin-bottom: var(--s4);
 }
 

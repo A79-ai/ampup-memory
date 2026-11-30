@@ -550,11 +550,11 @@ export function Home({
   }, [one, admin]);
   const withAsks = admin && !!one?.activity?.by_day;
 
-  // The memory's totals, one figure each: the four folders a reader fills first.
+  // The memory's totals, one figure each: the folders a reader fills first (notes are left out: Advice is
+  // what the reader acts on).
   const totals = [
     { name: "sources", label: "Episodes" },
     { name: "entities", label: "Entities" },
-    { name: "notes", label: "Notes" },
     { name: "advice", label: "Advice" },
   ] as const;
 
