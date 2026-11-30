@@ -311,19 +311,37 @@ fn env_count(k: &str, default: u64) -> Result<u64> {
     }
 }
 
+/// How long after the server's warm-up a daytime round runs first ([`watch_facts_tail`], [`watch_scopes`]):
+/// `AMPUP_MEMORY_DAY_COMPACT_FIRST_SECS` (90), at most `every`; then every `every` seconds. A first round only a whole
+/// `every` after the start never ran on a worker restarted more often than that (staging deployed about every 10
+/// minutes on a busy evening; a pod that keeps restarting would be the same): its tables grew all day.
+fn first_round(every: u64) -> Result<Duration> {
+    Ok(Duration::from_secs(
+        env_count("AMPUP_MEMORY_DAY_COMPACT_FIRST_SECS", 90)?.min(every),
+    ))
+}
+
+/// Until the server's warm-up is done: the same gate as the maintenance rounds' first one, so a round doesn't
+/// read the tables the warm-up is reading.
+async fn warmed_up(st: &State) {
+    while !st.ready.load(std::sync::atomic::Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
 /// A scope's facts compacted during the day too, the tail only. Each extraction commit appends a small data file to
 /// the scope's facts, a busy scope some fifty an hour, and a cold read plans every one; the nightly window compacts
 /// them all again, but by evening a read planned hundreds. A whole rewrite by day would make every file new to the
 /// search index, the large ones included, so this merges only the files appended since: every
-/// `AMPUP_MEMORY_FACTS_TAIL_SECS` (default 900; 0: never), outside the maintenance window, the writer lease's holder
-/// goes over the scopes written since it last looked and, in each whose facts hold more than
+/// `AMPUP_MEMORY_FACTS_TAIL_SECS` (default 900; 0: never), the first time [`first_round`] after the warm-up, outside
+/// the maintenance window, the writer lease's holder goes over the scopes written since it last looked and, in each whose facts hold more than
 /// `AMPUP_MEMORY_FACTS_TAIL_FILES` (100) data files, merges those under `AMPUP_MEMORY_FACTS_TAIL_BASE_BYTES` (1 MiB)
 /// into one ([`crate::Store::compact_tail`]: the files at or over it are left as they are, never read), then
 /// updates the scope's fact index, which writes only the merged rows (their vectors reused). The base size is small
 /// on purpose: a merged file grows past it after a few passes and is left alone from then on, so a pass re-merges
 /// and re-indexes a few hours' rows at most, never a mid-size scope's whole table; the night folds those files
 /// back into one. It holds the server's
-/// index turn throughout, as the window's reindex does: an index update never reads a file the swap deletes.
+/// index turn and a heavy job's turn (`crate::priority::heavy_turn`) throughout, as the window's reindex does: an index update never reads a file the swap deletes.
 /// Scopes are taken 2 s apart, and a throttled catalog ends the round. Off with `AMPUP_MEMORY_COMPACT=off` or
 /// `AMPUP_MEMORY_MAINTAIN_SECS=0`; a `serve`-role server leaves it to its cell's worker. Each run logs a `table
 /// compaction: {...}` line with `"trigger":"tail"` and appends an audit row.
@@ -334,13 +352,17 @@ pub(super) fn watch_facts_tail(st: &Arc<State>, window: super::maintenance::Wind
     if every == 0 || !Config::tables_from_env()?.on {
         return Ok(());
     }
+    let first_wait = first_round(every)?;
     let st2 = st.clone();
     st.background("facts_tail_compaction", async move {
         let st = st2;
         let mut walk = super::ScopeWalk::default();
         let open = || window.open_at(chrono::Utc::now(), None).is_some();
+        warmed_up(&st).await;
+        let mut wait = first_wait;
         loop {
-            tokio::time::sleep(Duration::from_secs(every)).await;
+            tokio::time::sleep(wait).await;
+            wait = Duration::from_secs(every);
             if !st.writer.holds() || open() {
                 continue;
             }
@@ -409,6 +431,9 @@ async fn facts_tail(store: &Store, scope: &Scope, files: u64, base_bytes: u64) -
         .await
         .map_err(failed)?;
     let indexed = turn.store(store);
+    // One heavy background job at a time (`crate::priority::heavy_turn`): the merge holds the tail's rows and the
+    // index update their vectors, beside a full visibility build or a keep-warm touch otherwise.
+    let _heavy = crate::priority::heavy_turn().await;
     // The wait for the turns is logged apart: a server killed holding the scope's lease is waited out.
     let wait = waited.elapsed();
     let started = Instant::now();
@@ -553,10 +578,12 @@ fn day_tables() -> Result<Vec<&'static str>> {
 /// A scope's tables compacted during the day too, not only in the nightly window. Every commit adds a data file to
 /// each table it writes, and a cold read plans them all: by the afternoon a busy org's extraction records were back
 /// at hundreds of files (1,392 one night), read cold at each server's start. Every `AMPUP_MEMORY_DAY_COMPACT_SECS`
-/// (default 900; 0: never) the writer lease's holder goes over its cell's scopes written since it last found them
-/// settled ([`super::ScopeWalk`]), one at a time and [`DAY_PACE`] apart, and compacts each of [`day_tables`] past
+/// (default 900; 0: never), the first time [`first_round`] after the warm-up, the writer lease's holder goes over its
+/// cell's scopes written since it last found them settled ([`super::ScopeWalk`]), one at a time and [`DAY_PACE`]
+/// apart, and compacts each of [`day_tables`] past
 /// `AMPUP_MEMORY_DAY_COMPACT_FILES` (200) data files, as the window would: one compare-and-set swap, writes landing
-/// meanwhile carried over, every row kept, and the same log line and audit row. Never while the window is open
+/// meanwhile carried over, every row kept, and the same log line and audit row; each rewrite takes a heavy job's
+/// turn (`crate::priority::heavy_turn`). Never while the window is open
 /// (the window does it), never past `AMPUP_MEMORY_DAY_COMPACT_MAX_BYTES` (64 MiB), and a refusal for load (429, 503)
 /// ends the round. Off with `AMPUP_MEMORY_DAY_COMPACT=off`, `AMPUP_MEMORY_COMPACT=off` or
 /// `AMPUP_MEMORY_DAY_COMPACT_TABLES=none`; a `serve`-role server leaves it to its cell's worker, as every background
@@ -571,12 +598,16 @@ pub(super) fn watch_scopes(
     if !c.on || every == 0 || tables.is_empty() {
         return Ok(());
     }
+    let first_wait = first_round(every)?;
     let st2 = st.clone();
     st.background("day_compaction", async move {
         let st = st2;
         let mut walk = super::ScopeWalk::default();
+        warmed_up(&st).await;
+        let mut wait = first_wait;
         loop {
-            tokio::time::sleep(Duration::from_secs(every)).await;
+            tokio::time::sleep(wait).await;
+            wait = Duration::from_secs(every);
             if !st.writer.holds() || window.open_at(chrono::Utc::now(), None).is_some() {
                 continue;
             }
@@ -623,8 +654,29 @@ async fn day_turn(store: &Store, scope: &Scope, c: &Config, tables: &[&str]) -> 
             scope: Some(scope),
             table,
         };
-        // A run logs its own line and audit row; not due, it says nothing.
-        if let Err(e) = run(store, t, c, chrono::Utc::now().timestamp_millis(), None).await {
+        // Only a table due takes a heavy job's turn (`crate::priority::heavy_turn`): a rewrite holds the table's rows.
+        let now = chrono::Utc::now().timestamp_millis();
+        let due = match store.status_listed(t.scope, t.table).await {
+            Ok(status) => !matches!(plan(c, &status, now), Plan::Nothing),
+            Err(e) => {
+                eprintln!(
+                    "day compaction: {}: {}",
+                    t.name(),
+                    super::writer::redacted(&e)
+                );
+                if crate::is_transient(&e) {
+                    return (false, true);
+                }
+                settled = false;
+                continue;
+            }
+        };
+        if !due {
+            continue;
+        }
+        let _heavy = crate::priority::heavy_turn().await;
+        // A run logs its own line and audit row.
+        if let Err(e) = run(store, t, c, now, None).await {
             eprintln!(
                 "day compaction: {}: {}",
                 t.name(),
