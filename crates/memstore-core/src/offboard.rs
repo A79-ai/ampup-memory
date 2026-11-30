@@ -2716,6 +2716,35 @@ impl Store {
             .await
     }
 
+    /// Delete the bodies of those of `ids` in `scope` that a newer version only superseded ([`crate::Vis::superseded`],
+    /// read fresh), and nothing else of them: the text a prune kept for its undo, once the undo is over. Their rows
+    /// stay (ids, sources, times: no text), hidden as they were; one written again is current again with its body.
+    /// Returns how many bodies were deleted (those still there).
+    pub async fn drop_superseded_bodies(
+        &self,
+        scope: &crate::Scope,
+        ids: &HashSet<String>,
+    ) -> Result<usize> {
+        let ns = scope.namespace();
+        self.invalidate(&ns, EPISODES);
+        let vis = self.fresh_visibility(scope, crate::MAIN).await?;
+        let retired: HashSet<String> = ids
+            .iter()
+            .filter(|id| vis.superseded().contains_key(*id))
+            .cloned()
+            .collect();
+        let episodes = self.table(&ns, EPISODES).await?;
+        let io = episodes.file_io();
+        let mut there = HashSet::new();
+        for id in &retired {
+            if io.exists(&body_path(&episodes, id)).await? {
+                there.insert(id.clone());
+            }
+        }
+        self.delete_bodies(&ns, &there).await?;
+        Ok(there.len())
+    }
+
     /// Delete the bodies of the episodes `ids` of `ns`, those still there. One gone already, or deleted between a
     /// look and the delete, is what this wants: another erasure of the same episode (a profile fold or notes dream
     /// erasing a version it wrote as a note it names was forgotten, a scheduled purge) may delete it first. Only a

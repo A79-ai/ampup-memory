@@ -588,21 +588,85 @@ pub async fn restore(store: &Store, scope: &Scope, actor: &str, ids: &[String]) 
     Ok(back.len())
 }
 
+/// Delete the text a prune kept for its undo once [`undo_window`] is over: of each applied record past its window, the
+/// bodies of the versions still retired (one an undo brought back, or a forget took, is left as it is). The record is
+/// written again saying so (`expired`), and stays listed, no longer undoable. Returns the bodies deleted.
+pub async fn expire(store: &Store, scope: &Scope) -> Result<usize> {
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    let records = store
+        .current_episodes_seen_where(scope, &vis, |source, document| {
+            source == RECORD_SOURCE && document.is_some_and(|d| d.starts_with(PRUNED))
+        })
+        .await?;
+    // Each record's newest version, applied (read by no reader, not by no one).
+    let mut newest: HashMap<&str, &Episode> = HashMap::new();
+    for e in records.values() {
+        let d = e.document.as_deref().unwrap_or_default();
+        if newest.get(d).is_none_or(|n| n.recorded_at < e.recorded_at) {
+            newest.insert(d, e);
+        }
+    }
+    let applied: Vec<&Episode> = newest
+        .into_values()
+        .filter(|e| e.acl.iter().all(|a| a == crate::dream::WEIGHED_ACL) && !e.acl.is_empty())
+        .collect();
+    let undone = undone(store, scope, &vis).await?;
+    let now = crate::now_micros();
+    let mut deleted = 0;
+    for e in applied {
+        let bodies = store
+            .episode_bodies(scope, vec![e.episode_id.clone()])
+            .await?;
+        let Some(mut body) = bodies
+            .get(&e.episode_id)
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        else {
+            continue;
+        };
+        if body["expired"].is_i64() || body["until"].as_i64().is_none_or(|t| t > now) {
+            continue;
+        }
+        let ids: HashSet<String> = body["episodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| !undone.contains(*id))
+            .map(str::to_string)
+            .collect();
+        deleted += store.drop_superseded_bodies(scope, &ids).await?;
+        body["expired"] = json!(now);
+        let mut again = Episode::sourced(
+            RECORD_SOURCE,
+            body.to_string().as_bytes(),
+            &[crate::dream::WEIGHED_ACL],
+        )
+        .without_text_index()
+        .version_of(e.document.as_deref().unwrap_or_default());
+        again.occurred_at = now;
+        store
+            .commit_derived(scope, RECORD_SOURCE, &[again], &[], &[], &[])
+            .await?;
+    }
+    if deleted > 0 {
+        crate::count_lost(&scope.namespace());
+        crate::kept_answers::changed(&scope.namespace(), "a prune's undo window closed");
+    }
+    Ok(deleted)
+}
+
 static LOOKED: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> = LazyLock::new(Default::default);
 
 /// The server's step for `scope` (its session sweep, every minute, on the writer): at most once a day a scope, a
 /// plan in the background, logged as counts and ids, and applied where pruning is on ([`Mode`], the scope's
 /// `prune` setting). Never fails the sweep.
 pub fn sweep(store: &Store, scope: &Scope) {
-    let mode = match Mode::from_env() {
-        Ok(Mode::Off) => return,
-        Ok(m) => m,
-        Err(e) => {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| eprintln!("prune is off: {e:#}"));
-            return;
-        }
-    };
+    // Off plans nothing, but what an earlier prune kept for its undo is still deleted when its window closes.
+    let mode = Mode::from_env().unwrap_or_else(|e| {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("prune is off: {e:#}"));
+        Mode::Off
+    });
     let key = scope.to_string();
     {
         let mut looked = LOOKED.lock().unwrap();
@@ -617,6 +681,15 @@ pub fn sweep(store: &Store, scope: &Scope) {
     let org = scope.org_name().map(str::to_string);
     tokio::spawn(crate::log_org::with(org.as_deref(), async move {
         let run = async {
+            let expired = expire(&store, &scope).await?;
+            if expired > 0 {
+                eprintln!(
+                    "prune {scope}: the undo window closed on {expired} versions: their text is deleted"
+                );
+            }
+            if mode == Mode::Off {
+                return Ok(());
+            }
             let on = crate::people::directory::Directory::behind(&store)
                 .await?
                 .prunes(&scope, mode == Mode::On);

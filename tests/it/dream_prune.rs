@@ -549,3 +549,39 @@ async fn a_pruned_version_is_served_to_no_one_undone_exactly_and_its_copy_goes_w
         Vec::<PathBuf>::new()
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prunes_kept_text_is_deleted_when_its_undo_window_closes() {
+    if !crate::own_process("dream_prune::a_prunes_kept_text_is_deleted_when_its_undo_window_closes")
+    {
+        return;
+    }
+    // No window: a prune can't be undone, and what it kept goes at the next sweep. SAFETY: alone in its process.
+    unsafe { std::env::set_var("AMPUP_MEMORY_PRUNE_UNDO_SECS", "0") };
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::local_store(dir.path()).await;
+    let scope = Scope::Org;
+    store.ensure_scope(&scope).await.unwrap();
+    let b = ["user:bob@acme.com"];
+    let versions = note(
+        "bob@acme.com",
+        "sess-0007",
+        &[("xqexpired one", &b), ("xqexpired one\n\ntwo", &b)],
+    );
+    store.commit(&scope, "test", &versions, &[]).await.unwrap();
+    let old = versions[0].episode_id.clone();
+    let plan = memstore::prune::plan(&store, &scope).await.unwrap();
+    let applied = memstore::prune::apply(&store, &scope, &plan).await.unwrap();
+    assert_eq!(applied.episodes, 1, "{:?}", plan.summary());
+    assert_eq!(files_named(dir.path(), &old).len(), 1);
+
+    assert_eq!(memstore::prune::expire(&store, &scope).await.unwrap(), 1);
+    assert_eq!(files_named(dir.path(), &old), Vec::<PathBuf>::new());
+    let refused =
+        memstore::prune::restore(&store, &scope, "test", std::slice::from_ref(&old)).await;
+    assert!(refused.is_err(), "brought back with its text gone");
+    // Still served to no one, and nothing left to delete.
+    let vis = store.visibility(&scope, MAIN).await.unwrap();
+    assert!(!vis.can_see_episode(&old, &Principal::new("bob@acme.com", &[])));
+    assert_eq!(memstore::prune::expire(&store, &scope).await.unwrap(), 0);
+}
