@@ -1211,9 +1211,42 @@ pub async fn for_session(
     // busy deployment, 0.7 s and more a start).
     use arrow_array::Array as _;
     use arrow_array::cast::AsArray as _;
-    for b in snap.rows.iter() {
-        let column = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
-        let (ids, sources, commits) = (column("episode_id"), column("source"), column("commit_id"));
+    let batches: Vec<_> = snap
+        .rows
+        .iter()
+        .map(|b| {
+            let column = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+            (column("episode_id"), column("source"), column("commit_id"))
+        })
+        .collect();
+    let theirs = |acl: Option<&Vec<String>>| {
+        let acl = acl.map(Vec::as_slice).unwrap_or_default();
+        acl == alone.as_slice() || (one_caller && acl == ["*"])
+    };
+    // Whether a row of their own is one they may read: what a notes dream's record rests on must be.
+    let own_readable = |id: &str, source: &str, commit: &str| {
+        // A session of the one caller of a server that identifies no one is kept to its groups.
+        let one_callers = || {
+            one_caller
+                && source
+                    .strip_prefix(&own)
+                    .and_then(crate::notes_dream::session_of)
+                    .is_some()
+                && vis
+                    .acls
+                    .get(id)
+                    .is_some_and(|a| !crate::notes_dream::one_callers(a).is_empty())
+        };
+        (theirs(vis.acls.get(id)) || one_callers())
+            && vis.committed.contains(commit)
+            && vis.can_see_episode(id, who)
+    };
+    // Their rows that are neither a note, nor their profile, nor a dream's record (their sessions, transcripts and
+    // runs: most of a busy person's rows), by batch and row: they matter only as what a record may rest on, so they
+    // are looked at only for the ids a record names, not each one here.
+    let mut others: Vec<(usize, usize)> = vec![];
+    for (bi, b) in snap.rows.iter().enumerate() {
+        let (ids, sources, commits) = batches[bi];
         let at = b
             .column_by_name("occurred_at")
             .expect("occurred_at")
@@ -1224,31 +1257,21 @@ pub async fn for_session(
             if !source.starts_with(&own) && source != shared_source {
                 continue;
             }
+            if source != shared_source
+                && source.strip_prefix(&own).is_some_and(|rest| {
+                    rest != crate::notes_dream::SOURCE_TAIL
+                        && rest != crate::profile::SOURCE_TAIL
+                        && !crate::profile::is_note(rest)
+                })
+            {
+                others.push((bi, i));
+                continue;
+            }
             let id = &ids.value(i).to_string();
             let commit = commits.value(i);
             let at = (!at.is_null(i)).then(|| at.value(i));
             let document = documents.filter(|d| !d.is_null(i)).map(|d| d.value(i));
-            let theirs = |acl: Option<&Vec<String>>| {
-                let acl = acl.map(Vec::as_slice).unwrap_or_default();
-                acl == alone.as_slice() || (one_caller && acl == ["*"])
-            };
-            // A session of the one caller of a server that identifies no one is kept to its groups.
-            let one_callers = || {
-                one_caller
-                    && source
-                        .strip_prefix(&own)
-                        .and_then(crate::notes_dream::session_of)
-                        .is_some()
-                    && vis
-                        .acls
-                        .get(id)
-                        .is_some_and(|a| !crate::notes_dream::one_callers(a).is_empty())
-            };
-            if source.starts_with(&own)
-                && (theirs(vis.acls.get(id)) || one_callers())
-                && vis.committed.contains(commit)
-                && vis.can_see_episode(id, who)
-            {
+            if source.starts_with(&own) && own_readable(id, source, commit) {
                 readable.insert(id.clone());
                 if source.strip_prefix(&own) == Some(crate::notes_dream::SOURCE_TAIL)
                     && document.is_some_and(crate::notes_dream::is_decision)
@@ -1295,6 +1318,14 @@ pub async fn for_session(
             }
         }
     }
+    // Every episode of theirs they may read, asked of an id: the rows checked above, else their other rows.
+    let readable = |id: &str| {
+        readable.contains(id)
+            || others.iter().any(|&(bi, i)| {
+                let (ids, sources, commits) = batches[bi];
+                ids.value(i) == id && own_readable(id, sources.value(i), commits.value(i))
+            })
+    };
     crate::phases::mark("notes: scanned");
     let folded = match &profile {
         Some((id, _)) if crate::profile::on(store, session.scope()).await => {
@@ -1397,7 +1428,7 @@ pub async fn for_session(
     let entries = match dreamed.is_empty() {
         true => entries,
         false => {
-            crate::notes_dream::current(store, session.scope(), entries, &dreamed, &said, &readable)
+            crate::notes_dream::current(store, session.scope(), entries, &dreamed, &said, readable)
                 .await?
         }
     };

@@ -435,21 +435,21 @@ fn readable(theirs: &Theirs) -> HashSet<&str> {
 }
 
 /// What a person is handed of their own (`entries`, newest first, from their notes or their profile) as the records
-/// of theirs that stand make it (`dreamed`; `said`: when each note they may read was said; `readable`: every
-/// episode of theirs they may read). A record stands while every episode it names is readable.
+/// of theirs that stand make it (`dreamed`; `said`: when each note they may read was said; `readable`: whether an
+/// episode is one of theirs they may read). A record stands while every episode it names is readable.
 pub(crate) async fn current(
     store: &Store,
     scope: &Scope,
     entries: Vec<Handed>,
     dreamed: &[String],
     said: &HashMap<String, i64>,
-    readable: &HashSet<String>,
+    readable: impl Fn(&str) -> bool,
 ) -> Result<Vec<Handed>> {
     let standing: Vec<Decision> = decisions(store, scope, dreamed.to_vec())
         .await?
         .into_iter()
         .map(|(_, d)| d)
-        .filter(|d| d.rests_on().iter().all(|id| readable.contains(*id)))
+        .filter(|d| d.rests_on().iter().all(|id| readable(id)))
         .collect();
     if standing.is_empty() {
         return Ok(entries);

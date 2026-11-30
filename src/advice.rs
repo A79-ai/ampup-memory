@@ -4566,9 +4566,10 @@ async fn own_preferences_keyed(
         .into_iter()
         .filter(|k| *k != map && *k != index)
         .collect();
-    // Their notes read a few at once, not one after another (each a read from storage: 0.2 s of a session's start
-    // on a busy deployment), and gone over in order as before: once enough are found, the rest aren't read.
-    for chunk in keys.chunks(16) {
+    // Their notes read many at once, not one after another (each a read from storage: 0.2-1 s of a session's start
+    // on a busy deployment, for a person with many), and gone over in order as before: once enough are found, the
+    // rest aren't read.
+    for chunk in keys.chunks(64) {
         let found = futures::future::join_all(
             chunk
                 .iter()

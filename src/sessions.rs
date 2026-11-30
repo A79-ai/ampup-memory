@@ -197,12 +197,46 @@ const RECENT: usize = 3;
 /// ago, so an agent picks up where they left off from their second session on, with no advice learned yet, on a host
 /// with no hooks too. Only the caller's own: the log is read by asker, never another person's work.
 pub async fn recent(store: &Store, scope: &Scope, user: &str, except: &str) -> Vec<Value> {
-    // Only their sessions are copied out of the log, not every row of it (83k on a busy deployment).
-    let all = match list_where(store, scope, |l| {
-        l.kind.as_deref() == Some(KIND) && l.asker == user
+    // What a session must be to be listed, as its newest row says.
+    let listed = |l: &Logged| {
+        l.answer_id != except
+            && l.session.as_ref().is_some_and(|s| s.ended_at.is_some())
+            && !l.question.trim().is_empty()
+            && !automated(l)
+            && !discarded(l)
+    };
+    // Their sessions held for the next flush: a held row stands over the log's, so the log's row of one is read
+    // whatever it says.
+    let (server, ns) = (store.server_id(), scope.namespace());
+    let held = || -> std::collections::HashSet<String> {
+        BUFFER
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((s, n, _), h)| *s == server && *n == ns && h.l.asker == user)
+            .map(|((_, _, id), _)| id.clone())
+            .collect()
+    };
+    // Only their sessions are copied out of the log, not every row of it (83k on a busy deployment), and of those
+    // only the ones it would list (a busy person's every session was copied, 0.2-0.4 s a start), but for the held.
+    // One held only since is read again whatever it says: all of theirs, as rarely as one lands meanwhile.
+    let before = held();
+    let read = list_where(store, scope, |l| {
+        l.kind.as_deref() == Some(KIND)
+            && l.asker == user
+            && (listed(l) || before.contains(&l.answer_id))
     })
-    .await
-    {
+    .await;
+    let read = match read {
+        Ok(_) if !held().is_subset(&before) => {
+            list_where(store, scope, |l| {
+                l.kind.as_deref() == Some(KIND) && l.asker == user
+            })
+            .await
+        }
+        read => read,
+    };
+    let all = match read {
         Ok(a) => a,
         Err(e) => {
             eprintln!("start_session: reading {user}'s recent sessions failed: {e:#}");
@@ -212,15 +246,7 @@ pub async fn recent(store: &Store, scope: &Scope, user: &str, except: &str) -> V
     let now = crate::now_micros();
     let mut mine: Vec<&Logged> = all
         .iter()
-        .filter(|l| {
-            l.kind.as_deref() == Some(KIND)
-                && l.asker == user
-                && l.answer_id != except
-                && l.session.as_ref().is_some_and(|s| s.ended_at.is_some())
-                && !l.question.trim().is_empty()
-                && !automated(l)
-                && !discarded(l)
-        })
+        .filter(|l| l.kind.as_deref() == Some(KIND) && l.asker == user && listed(l))
         .collect();
     mine.sort_by_key(|l| std::cmp::Reverse(l.session.as_ref().and_then(|s| s.ended_at)));
     mine.into_iter()
@@ -538,10 +564,12 @@ pub async fn start(
     }
     crate::phases::mark("daily cap");
     let since = now_micros() - 86_400_000_000;
-    // Only the named id's entry and this person's sessions are read ([`crate::qa_log::list_where`]).
+    // Only the named id's entry and this person's sessions of the last day are read ([`crate::qa_log::list_where`]):
+    // no other is counted below, and every row of a session holds when it started. A busy person's every session was
+    // copied out of the log, 0.2-0.4 s a start.
     let all = crate::qa_log::list_where(store, scope, None, |l| {
         named == Some(l.answer_id.as_str())
-            || (l.kind.as_deref() == Some(KIND) && l.asker == who.user())
+            || (l.kind.as_deref() == Some(KIND) && l.asker == who.user() && l.asked_at >= since)
     })
     .await?;
     // A named id is new: one the log has (anyone's, of any kind) is never taken over.
