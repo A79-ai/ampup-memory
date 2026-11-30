@@ -496,9 +496,7 @@ of, reusing that skill's slug and adding or correcting the steps, values and che
 only when no skill in the library is that procedure, named for the procedure (`deploy-a-service-to-staging`, \
 `add-a-database-migration`), never for the change (`add-dark-mode-to-settings-page`), with a `when` that names the \
 task as someone starting it would put it. Changes that are instances of one procedure give one skill citing all of \
-them. A change that is no instance of a procedure anyone will repeat gives no skill. A procedure that only a few \
-changes, or changes made within days of each other, show yet is kept back until more do over weeks: still name it for \
-the procedure, and fold each later change that is an instance of it into it;\n";
+them. A change that is no instance of a procedure anyone will repeat gives no skill;\n";
 
 /// What [`Kind::Conversations`] adds to the C2S prompt, after its `when` line.
 const CONVERSATIONS_LINE: &str = "- the sources are conversations (meetings, chat threads, email). A skill is a procedure \
@@ -1586,6 +1584,10 @@ pub struct Retired {
     /// Candidates ([`CANDIDATES`]) no compile reads again: one an older prompt wrote whose every source the current
     /// compiler has read, or one since served as a skill under the same prompt.
     pub candidates: usize,
+    /// With a keep list: the skills it kept.
+    pub kept: usize,
+    /// With a keep list: the slugs it names that no skill has (a typo keeps nothing).
+    pub unknown: Vec<String>,
     /// Versions of the documents a compile wrote under `goals/` before skills were compiled per scope: nothing reads
     /// them since.
     pub goal_versions: usize,
@@ -1611,10 +1613,15 @@ pub struct Retired {
 /// under the same slug is current again. Each audience whose skills were retired gets its routing index written
 /// again without them. Nothing calls a model. A retirement that facts on owned entities would lose needs their
 /// owners' approval and is refused whole ([`Retired::held_for_owners`]).
+///
+/// With `keep` (slugs, with or without their audience suffix), the skills are chosen by hand instead: every skill it
+/// doesn't name is retired, whatever prompt wrote it and whether or not its sources were read, and every skill it
+/// names stays. Candidates are retired as without it.
 pub async fn retire(
     store: &Store,
     scope: &Scope,
     groups: &[(Vec<String>, String)],
+    keep: Option<&BTreeSet<String>>,
     apply: bool,
 ) -> Result<Retired> {
     let mut out = Retired::default();
@@ -1642,22 +1649,43 @@ pub async fn retire(
     let mut read: HashMap<&str, std::collections::HashSet<String>> = HashMap::new();
     let mut targets: Vec<crate::AclTarget> = vec![];
     let mut audiences: BTreeSet<Vec<String>> = BTreeSet::new();
-    for (_, m) in &skills {
-        let Some((_, id)) = groups.iter().find(|(srcs, id)| rebuilt(m, id, srcs)) else {
-            continue;
-        };
-        if !read.contains_key(id.as_str()) {
-            let r = store.extracted_on(scope, crate::MAIN, id).await?;
-            read.insert(id.as_str(), r);
-        }
-        let done = &read[id.as_str()];
-        if !m
-            .sources
+    let named = |k: &BTreeSet<String>, slug: &str| {
+        k.contains(slug) || k.contains(slug.split('~').next().unwrap_or(slug))
+    };
+    if let Some(k) = keep {
+        out.unknown = k
             .iter()
-            .all(|e| done.contains(e) || session.vis().is_gone(e))
-        {
-            out.waiting += 1;
-            continue;
+            .filter(|s| {
+                !skills
+                    .iter()
+                    .any(|(_, m)| m.slug == **s || m.slug.split('~').next() == Some(s.as_str()))
+            })
+            .cloned()
+            .collect();
+    }
+    for (_, m) in &skills {
+        if let Some(k) = keep {
+            if named(k, &m.slug) {
+                out.kept += 1;
+                continue;
+            }
+        } else {
+            let Some((_, id)) = groups.iter().find(|(srcs, id)| rebuilt(m, id, srcs)) else {
+                continue;
+            };
+            if !read.contains_key(id.as_str()) {
+                let r = store.extracted_on(scope, crate::MAIN, id).await?;
+                read.insert(id.as_str(), r);
+            }
+            let done = &read[id.as_str()];
+            if !m
+                .sources
+                .iter()
+                .all(|e| done.contains(e) || session.vis().is_gone(e))
+            {
+                out.waiting += 1;
+                continue;
+            }
         }
         let mut into: Vec<String> = m
             .sources
@@ -1666,7 +1694,8 @@ pub async fn retire(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        into.retain(|s| *s != m.slug);
+        // With a keep list, where its sources went is a skill that stays.
+        into.retain(|s| *s != m.slug && keep.is_none_or(|k| named(k, s)));
         out.skills.push((m.slug.clone(), into));
         audiences.insert(m.acl.clone());
         for key in [skill_key(&m.slug), aip_key(&m.slug)] {
