@@ -4561,30 +4561,42 @@ async fn own_preferences_keyed(
     let (map, index) = (space.map(), space.index());
     let today = chrono::Utc::now().date_naive();
     let mut out: Vec<(String, String)> = vec![];
-    for key in session.documents(who, &prefix, None) {
-        if key == map || key == index {
-            continue;
-        }
-        let Some((_, _, body)) = session.document(store, who, &key, None).await? else {
-            continue;
-        };
-        let note = served_text(&String::from_utf8_lossy(&body), today);
-        for line in note.lines() {
-            let Some((_, rest)) = line.split_once("[preference]") else {
+    let keys: Vec<String> = session
+        .documents(who, &prefix, None)
+        .into_iter()
+        .filter(|k| *k != map && *k != index)
+        .collect();
+    // Their notes read a few at once, not one after another (each a read from storage: 0.2 s of a session's start
+    // on a busy deployment), and gone over in order as before: once enough are found, the rest aren't read.
+    for chunk in keys.chunks(16) {
+        let found = futures::future::join_all(
+            chunk
+                .iter()
+                .map(|key| session.document(store, who, key, None)),
+        )
+        .await;
+        for (key, found) in chunk.iter().zip(found) {
+            let Some((_, _, body)) = found? else {
                 continue;
             };
-            let text = rest.rfind("(runs:").map_or(rest, |at| &rest[..at]).trim();
-            if text.is_empty() || out.iter().any(|(_, o)| crate::keep::says_same(o, text)) {
-                continue;
-            }
-            let situation = key.strip_prefix(&prefix).unwrap_or(&key);
-            let situation = situation
-                .strip_suffix(TRIAL_SUFFIX)
-                .unwrap_or(situation)
-                .to_string();
-            out.push((situation, text.to_string()));
-            if out.len() == OWN_PREFERENCES {
-                return Ok(out);
+            let note = served_text(&String::from_utf8_lossy(&body), today);
+            for line in note.lines() {
+                let Some((_, rest)) = line.split_once("[preference]") else {
+                    continue;
+                };
+                let text = rest.rfind("(runs:").map_or(rest, |at| &rest[..at]).trim();
+                if text.is_empty() || out.iter().any(|(_, o)| crate::keep::says_same(o, text)) {
+                    continue;
+                }
+                let situation = key.strip_prefix(&prefix).unwrap_or(key);
+                let situation = situation
+                    .strip_suffix(TRIAL_SUFFIX)
+                    .unwrap_or(situation)
+                    .to_string();
+                out.push((situation, text.to_string()));
+                if out.len() == OWN_PREFERENCES {
+                    return Ok(out);
+                }
             }
         }
     }

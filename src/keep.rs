@@ -1206,15 +1206,28 @@ pub async fn for_session(
     // record rests on must be one).
     let mut dreamed: Vec<String> = vec![];
     let mut readable: HashSet<String> = HashSet::new();
+    // Only their own rows and the share pass's are read: every one this keeps has one of those sources. Each row's
+    // source is compared where it lies, and only those rows' other columns are copied, not every row's (251k on a
+    // busy deployment, 0.7 s and more a start).
+    use arrow_array::Array as _;
+    use arrow_array::cast::AsArray as _;
     for b in snap.rows.iter() {
-        let (ids, sources) = (crate::strings(b, "episode_id"), crate::strings(b, "source"));
-        let (commits, at) = (
-            crate::strings(b, "commit_id"),
-            crate::timestamps(b, "occurred_at"),
-        );
-        let documents = crate::optional_strings(b, "document");
-        for i in 0..ids.len() {
-            let (id, source) = (&ids[i], &sources[i]);
+        let column = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+        let (ids, sources, commits) = (column("episode_id"), column("source"), column("commit_id"));
+        let at = b
+            .column_by_name("occurred_at")
+            .expect("occurred_at")
+            .as_primitive::<arrow_array::types::TimestampMicrosecondType>();
+        let documents = b.column_by_name("document").map(|d| d.as_string::<i32>());
+        for i in 0..b.num_rows() {
+            let source = sources.value(i);
+            if !source.starts_with(&own) && source != shared_source {
+                continue;
+            }
+            let id = &ids.value(i).to_string();
+            let commit = commits.value(i);
+            let at = (!at.is_null(i)).then(|| at.value(i));
+            let document = documents.filter(|d| !d.is_null(i)).map(|d| d.value(i));
             let theirs = |acl: Option<&Vec<String>>| {
                 let acl = acl.map(Vec::as_slice).unwrap_or_default();
                 acl == alone.as_slice() || (one_caller && acl == ["*"])
@@ -1233,34 +1246,30 @@ pub async fn for_session(
             };
             if source.starts_with(&own)
                 && (theirs(vis.acls.get(id)) || one_callers())
-                && vis.committed.contains(&commits[i])
+                && vis.committed.contains(commit)
                 && vis.can_see_episode(id, who)
             {
                 readable.insert(id.clone());
                 if source.strip_prefix(&own) == Some(crate::notes_dream::SOURCE_TAIL)
-                    && documents[i]
-                        .as_deref()
-                        .is_some_and(crate::notes_dream::is_decision)
-                    && crate::notes_dream::by_dreamer(vis.actor(&commits[i]))
+                    && document.is_some_and(crate::notes_dream::is_decision)
+                    && crate::notes_dream::by_dreamer(vis.actor(commit))
                 {
                     dreamed.push(id.clone());
                     continue;
                 }
             }
             // What the share pass wrote: under its own author, which no caller is ([`SHARER`]), for everyone.
-            let to = if *source == shared_source {
+            let to = if source == shared_source {
                 if vis.acls.get(id).map(Vec::as_slice) != Some(&["*".to_string()][..]) {
                     continue;
                 }
                 &mut team
             } else if source.strip_prefix(&own) == Some(crate::profile::SOURCE_TAIL) {
-                let t = at[i].unwrap_or_default();
-                if documents[i]
-                    .as_deref()
-                    .is_some_and(|d| d.starts_with(crate::profile::PREFIX))
-                    && vis.actor(&commits[i]) == Some(SHARER)
+                let t = at.unwrap_or_default();
+                if document.is_some_and(|d| d.starts_with(crate::profile::PREFIX))
+                    && vis.actor(commit) == Some(SHARER)
                     && theirs(vis.acls.get(id))
-                    && vis.committed.contains(&commits[i])
+                    && vis.committed.contains(commit)
                     && vis.can_see_episode(id, who)
                     && profile.as_ref().is_none_or(|(_, p)| t > *p)
                 {
@@ -1281,8 +1290,8 @@ pub async fn for_session(
             } else {
                 continue;
             };
-            if vis.committed.contains(&commits[i]) && vis.can_see_episode(id, who) {
-                to.insert(id.clone(), at[i].unwrap_or_default());
+            if vis.committed.contains(commit) && vis.can_see_episode(id, who) {
+                to.insert(id.clone(), at.unwrap_or_default());
             }
         }
     }

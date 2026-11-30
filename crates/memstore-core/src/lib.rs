@@ -338,6 +338,9 @@ pub struct Principal {
 /// A visibility snapshot id and the episodes readable at it.
 type SeenAt = (u64, Arc<roaring::RoaringBitmap>);
 
+/// The episodes of each type, by their ordinals in a state's ACL index ([`Vis::kind_ordinals`]).
+type KindOrdinals = BTreeMap<&'static str, roaring::RoaringBitmap>;
+
 impl Principal {
     pub fn new(user: &str, groups: &[&str]) -> Self {
         Self::from_parts(user.into(), groups.iter().map(|g| g.to_string()).collect())
@@ -1292,6 +1295,9 @@ pub struct Vis {
     /// Each committed episode's type (`sales_call`, `slack_thread`, …), origin ([`origin::Origin::of_source`]) and
     /// who said it (a hash of [`origin::sayer`]), as its source names them.
     kinds: Arc<HashMap<String, (&'static str, origin::Origin, u64)>>,
+    /// The episodes of each type, as ordinals of `index` ([`Vis::episode_type_counts`]): made the first time a
+    /// reader's counts are asked of this state, and carried into the next one with its new episodes added.
+    kind_ordinals: Arc<std::sync::OnceLock<KindOrdinals>>,
     /// The episodes that stated each fact again where reconcile kept no fact of theirs ([`corroboration::PREFIX`]),
     /// each with when it happened, whoever reads: a read counts one only for a reader who may read it.
     restated: Arc<HashMap<String, Vec<(i64, String)>>>,
@@ -2823,6 +2829,21 @@ impl Vis {
             false => Arc::new(self.index.extended(new_acls.iter())),
         };
         step("index");
+        // Shared with this state unless an episode was added; else this state's (where they were made) with the
+        // added ones: `index` keeps every ordinal it had and numbers the added after them.
+        let kind_ordinals = match (new_acls.is_empty(), self.kind_ordinals.get()) {
+            (true, _) => self.kind_ordinals.clone(),
+            (false, None) => Arc::default(),
+            (false, Some(before)) => {
+                let mut next = before.clone();
+                for e in new_acls.keys() {
+                    if let (Some((t, ..)), Some(o)) = (kinds.get(e), index.ordinal(e)) {
+                        next.entry(*t).or_default().insert(o);
+                    }
+                }
+                Arc::new(std::sync::OnceLock::from(next))
+            }
+        };
         let acls = match new_acls.is_empty() {
             true => self.acls.clone(),
             false => {
@@ -2853,6 +2874,7 @@ impl Vis {
             restated,
             documents,
             kinds,
+            kind_ordinals,
             retracted,
             superseded: self.superseded.clone(),
             revived: self.revived.clone(),
@@ -3386,14 +3408,24 @@ impl Vis {
     }
 
     /// How many episodes of each type `who` may read.
+    /// Counted from each type's episodes ([`Vis::kind_ordinals`]) and the reader's, not episode by episode (251k
+    /// lookups on a busy deployment, every session's start).
     pub fn episode_type_counts(&self, who: &Principal) -> BTreeMap<&'static str, usize> {
-        let mut n = BTreeMap::new();
-        for (e, (t, _, _)) in self.kinds.iter() {
-            if self.can_see_episode(e, who) {
-                *n.entry(*t).or_default() += 1;
+        let by_kind = self.kind_ordinals.get_or_init(|| {
+            let mut by_kind = KindOrdinals::new();
+            for (e, (t, _, _)) in self.kinds.iter() {
+                if let Some(o) = self.index.ordinal(e) {
+                    by_kind.entry(*t).or_default().insert(o);
+                }
             }
-        }
-        n
+            by_kind
+        });
+        let seen = self.seen(who);
+        by_kind
+            .iter()
+            .map(|(t, b)| (*t, b.intersection_len(&seen) as usize))
+            .filter(|(_, n)| *n > 0)
+            .collect()
     }
 
     pub fn can_see_episode(&self, episode: &str, who: &Principal) -> bool {
@@ -10856,6 +10888,7 @@ impl Store {
                 restated: Arc::new(restated),
                 documents: Arc::new(documents),
                 kinds: Arc::new(kinds),
+                kind_ordinals: Arc::default(),
                 retracted,
                 superseded,
                 revived,

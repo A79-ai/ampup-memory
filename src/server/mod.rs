@@ -15453,6 +15453,7 @@ async fn mcp(
                                 &served,
                                 session.vis().episode_type_counts(who),
                             );
+                            crate::phases::mark("answer built");
                             (
                                 l.answer_id.clone(),
                                 crate::keep::with_remembered(out, remembered, later),
