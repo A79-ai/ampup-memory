@@ -26,6 +26,8 @@ export {
   type Capabilities,
   type Capability,
   type KeptAnswers,
+  readEvents,
+  type RunEvent,
   type Transport,
 } from "./transport";
 export { LocalTransport } from "./local-transport";

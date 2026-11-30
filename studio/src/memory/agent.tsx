@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { retryable, transport, type Arm } from "../transport";
-import { browse, call } from "./api";
+import { browse, streamRun } from "./api";
 import { AddToMemoryDialog, RememberThis } from "./addToMemory";
 import { advice, Marked, SESSION, tool } from "./ask";
 import { entityName, humanize, short, when } from "./format";
@@ -125,8 +125,14 @@ interface Run {
   cost: number | null;
   ms: number;
 }
+/** What a streamed run told so far: the calls it ended, the one under way, and the answer's text as written. */
+interface Live {
+  steps: Step[];
+  going?: { tool: string; args: Record<string, unknown> };
+  text: string;
+}
 type Result =
-  | { status: "loading" }
+  | { status: "loading"; live?: Live }
   | { status: "ok"; run: Run }
   /** `retry`: the server or a gateway gave up, or the connection dropped; asking again may well work. */
   | { status: "error"; message: string; retry: boolean };
@@ -255,13 +261,31 @@ export function Agent({
       const r = t.results[key];
       return r?.status === "ok" ? [{ question: t.question, answer: r.run.answer }] : [];
     });
-    call<Run>(sel, "agent", {
-      question,
-      tools: arm.tools,
-      model: arm.model,
-      maxToolCalls: arm.maxToolCalls,
-      ...(history.length ? { history: history.slice(-10) } : {}),
-    })
+    // Told as it goes where the host streams: each call as it starts and ends, the answer as it is written.
+    let live: Live = { steps: [], text: "" };
+    streamRun<Run>(
+      sel,
+      {
+        question,
+        tools: arm.tools,
+        model: arm.model,
+        maxToolCalls: arm.maxToolCalls,
+        ...(history.length ? { history: history.slice(-10) } : {}),
+      },
+      (e) => {
+        if (e.event === "tool")
+          live = {
+            ...live,
+            going: { tool: String(e.tool), args: (e.args as Record<string, unknown>) ?? {} },
+          };
+        else if (e.event === "step")
+          live = { ...live, steps: [...live.steps, e.step as Step], going: undefined };
+        else if (e.event === "text") live = { ...live, text: live.text + String(e.text ?? "") };
+        else if (e.event === "reset") live = { ...live, text: "" };
+        else return;
+        set({ status: "loading", live });
+      },
+    )
       .then((run) => ({ status: "ok", run }) as Result)
       .catch(
         (e: Error) =>
@@ -1077,16 +1101,49 @@ function Answer({
   retry: () => void;
   withoutMemory?: () => void;
 }) {
-  if (result.status === "loading")
+  if (result.status === "loading") {
+    const live = result.live;
+    const told = live && (live.steps.length > 0 || live.going || live.text);
     return (
       <div className="pg-answer" aria-busy="true">
-        <div className="pg-thinking">
-          <span className="pg-pulse" aria-hidden="true" />
-          {arm.tools.length ? "Looking it up in memory…" : "Answering…"}
-        </div>
-        <Skeleton rows={3} title={false} />
+        {live && (live.steps.length > 0 || live.going) && (
+          <div className="pg-steps">
+            {live.steps.map((s, i) => (
+              <StepRow key={i} step={s} onFocus={onFocus} />
+            ))}
+            {live.going && (
+              <div className="pg-step pg-step-going">
+                <div className="pg-step-head">
+                  <span className="pg-pulse" aria-hidden="true" />
+                  <span className="mono pg-step-tool">{live.going.tool}</span>
+                  <span className="pg-step-args">{argsText(live.going.args)}</span>
+                  <span className="pg-step-meta pg-muted">running…</span>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+        {live?.text ? (
+          // Its citations read as written until the run ends and says what each one cites.
+          <div className="pg-md pg-writing">
+            <Markdown text={live.text} cite={() => null} />
+          </div>
+        ) : (
+          <div className="pg-thinking">
+            <span className="pg-pulse" aria-hidden="true" />
+            {!arm.tools.length
+              ? "Answering…"
+              : live?.going
+                ? "Looking it up in memory…"
+                : live?.steps.length
+                  ? "Writing the answer…"
+                  : "Looking it up in memory…"}
+          </div>
+        )}
+        {!told && <Skeleton rows={3} title={false} />}
       </div>
     );
+  }
   if (result.status === "error")
     return (
       <div className="pg-answer">

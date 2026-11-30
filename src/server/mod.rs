@@ -2442,7 +2442,7 @@ async fn listen(
             let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
                 let state = state.clone();
                 let answering = answering.clone();
-                async move {
+                let answered = async move {
                     // Past the cap a request is answered at once, unread; the probes always are, so a busy
                     // server isn't restarted as a dead one.
                     let probe = matches!(req.uri().path(), "/ready" | "/health" | "/healthz");
@@ -2591,6 +2591,19 @@ async fn listen(
                         r
                     })
                     .await
+                };
+                // A streamed agent run's reply (`agent_run::Streamed`): its events are the body, as they come.
+                async move {
+                    answered.await.map(|r| {
+                        let lines = r
+                            .extensions()
+                            .get::<agent_run::Streamed>()
+                            .and_then(agent_run::Streamed::take);
+                        match lines {
+                            Some(lines) => r.map(|_| http_body_util::Either::Right(lines)),
+                            None => r.map(http_body_util::Either::Left),
+                        }
+                    })
                 }
             });
             let conn = hyper::server::conn::http1::Builder::new()
@@ -8496,9 +8509,24 @@ async fn handle(
         crate::usage::METER.op(crate::usage::Op::Ask { byok: state.byok }, who.user());
         // Its tools read the scopes this one's `reads` setting names, as search_memory and get_episode do.
         let reads = Reads::of(&state, &store, session).await;
+        // Streamed: the reply starts now, and the run's events are its body (`agent_run::Streamed`).
+        if ask.stream {
+            let events = agent_run::start(state.clone(), reads, who.clone(), via.clone(), ask);
+            let mut r = Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/x-ndjson")
+                // A proxy in front passes each line on as it comes: nginx doesn't buffer it, a CDN doesn't
+                // compress it whole.
+                .header("cache-control", "no-cache, no-transform")
+                .header("x-accel-buffering", "no")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            r.extensions_mut().insert(events);
+            return Ok(r);
+        }
         // Boxed: the run's future is large, and inline it would grow the handler's for every request.
         return Ok(
-            match Box::pin(agent_run::run(&state, &reads, &who, &via, ask)).await {
+            match Box::pin(agent_run::run(&state, &reads, &who, &via, ask, None)).await {
                 Ok(v) => reply(StatusCode::OK, v),
                 Err(e) => match e.downcast_ref::<ToolError>() {
                     Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),

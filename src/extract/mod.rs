@@ -996,6 +996,105 @@ impl Extractor {
         Ok(v)
     }
 
+    /// [`Extractor::chat`], streamed: the reply's text goes to `on_text` as the model writes it, and the reply is
+    /// put back together as `chat` answers it (its message's content and tool calls, and its usage).
+    pub(crate) async fn chat_stream(
+        &self,
+        mut body: Value,
+        mut on_text: impl FnMut(&str) + Send,
+    ) -> Result<Value> {
+        if !matches!(self.api, Api::OpenAi | Api::Ollama) || self.batch {
+            return Err(Refused(format!(
+                "{} takes no tool calls here: an agent runs on an OpenAI-compatible backend (openrouter)",
+                self.backend
+            ))
+            .into());
+        }
+        let base = match self.api {
+            Api::Ollama => format!("{}/v1", self.url),
+            _ => self.url.clone(),
+        };
+        body["model"] = json!(self.model);
+        body["stream"] = json!(true);
+        // The usage comes in a last chunk of its own.
+        body["stream_options"] = json!({"include_usage": true});
+        model_gate()?;
+        let key = match &self.auth {
+            Auth::Key(k) => k.clone(),
+            Auth::Google => Some(google_token().await?),
+        };
+        let url = format!("{base}/chat/completions");
+        let mut res = self
+            .post(&url, &body, key.as_deref())
+            .send()
+            .await
+            .map_err(|e| anyhow::Error::new(e).context(format!("POST {url}")))?;
+        let status = res.status();
+        if !status.is_success() {
+            let text = res.text().await.unwrap_or_default();
+            return Err(Self::failed(&url, status, &text));
+        }
+        // Server-sent events: `data: {chunk}` lines (and comments, which keep the connection alive), `[DONE]` last.
+        let (mut buf, mut text) = (Vec::<u8>::new(), String::new());
+        let (mut calls, mut usage) = (Vec::<Value>::new(), Value::Null);
+        while let Some(chunk) = res
+            .chunk()
+            .await
+            .map_err(|e| anyhow::Error::new(e).context(format!("reading {url}")))?
+        {
+            buf.extend_from_slice(&chunk);
+            while let Some(end) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&line);
+                let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                // A failure part way (the provider's), in the stream itself.
+                if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+                    return Err(anyhow::anyhow!("{url}: {}", e));
+                }
+                if !v["usage"].is_null() {
+                    usage = v["usage"].clone();
+                }
+                let delta = &v["choices"][0]["delta"];
+                if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
+                    text.push_str(t);
+                    on_text(t);
+                }
+                // A tool call comes in pieces, by its index: its id and name first, its arguments in parts.
+                for c in delta["tool_calls"].as_array().into_iter().flatten() {
+                    let i = c["index"].as_u64().unwrap_or(0) as usize;
+                    while calls.len() <= i {
+                        calls.push(json!({"id": "", "type": "function", "function": {"name": "", "arguments": ""}}));
+                    }
+                    let call = &mut calls[i];
+                    if let Some(id) = c["id"].as_str() {
+                        call["id"] = json!(id);
+                    }
+                    for part in ["name", "arguments"] {
+                        if let Some(more) = c["function"][part].as_str() {
+                            let had = call["function"][part]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string();
+                            call["function"][part] = json!(had + more);
+                        }
+                    }
+                }
+            }
+        }
+        let mut message = json!({"role": "assistant", "content": text});
+        if !calls.is_empty() {
+            message["tool_calls"] = json!(calls);
+        }
+        let v = json!({"choices": [{"message": message}], "usage": usage});
+        self.count(&v, false);
+        Ok(v)
+    }
+
     /// The model's reply to one prompt.
     pub(crate) async fn complete(&self, prompt: &str) -> Result<String> {
         self.complete_with(prompt, 16000).await
@@ -1449,8 +1548,8 @@ impl Extractor {
         matches!(stop.as_str(), Some("stop" | "end_turn" | "stop_sequence"))
     }
 
-    /// One synchronous call: the reply's JSON, and its body as the API sent it.
-    async fn send(&self, url: &str, body: &Value, key: Option<&str>) -> Result<(Value, String)> {
+    /// A request to the API: `body` as JSON, with the headers this API and key take.
+    fn post(&self, url: &str, body: &Value, key: Option<&str>) -> reqwest::RequestBuilder {
         let mut req = HTTP
             .post(url)
             .header("content-type", "application/json")
@@ -1469,6 +1568,28 @@ impl Extractor {
                     .header("anthropic-version", "2023-06-01"),
             };
         }
+        req
+    }
+
+    /// A reply that isn't a success, as an error: down (the API failing or busy, or refusing our key, account or
+    /// model's name: for whoever runs memstore to fix) or refused (this request's fault).
+    fn failed(url: &str, status: reqwest::StatusCode, text: &str) -> anyhow::Error {
+        let msg = format!(
+            "{url}: {status}: {}",
+            text.chars().take(300).collect::<String>()
+        );
+        let down = status.is_server_error()
+            || matches!(status.as_u16(), 401 | 402 | 403 | 404 | 408 | 429);
+        if down {
+            anyhow::anyhow!(msg)
+        } else {
+            Refused(msg).into()
+        }
+    }
+
+    /// One synchronous call: the reply's JSON, and its body as the API sent it.
+    async fn send(&self, url: &str, body: &Value, key: Option<&str>) -> Result<(Value, String)> {
+        let req = self.post(url, body, key);
         let down = |e: reqwest::Error| anyhow::Error::new(e).context(format!("POST {url}"));
         let res = match req.try_clone().expect("a string body clones").send().await {
             Ok(r) => r,
@@ -1495,20 +1616,10 @@ impl Extractor {
         let status = res.status();
         let text = res.text().await?;
         if !status.is_success() {
-            let msg = format!(
-                "{url}: {status}: {}",
-                text.chars().take(300).collect::<String>()
-            );
             // Down, not the episode's fault: the API failing or busy, and also refusing our key, our account
             // (out of credit) or the model's name. Those are fixed by whoever runs memstore; counted against
             // the episodes, every episode would be given up on within a few rounds.
-            let down = status.is_server_error()
-                || matches!(status.as_u16(), 401 | 402 | 403 | 404 | 408 | 429);
-            return Err(if down {
-                anyhow::anyhow!(msg)
-            } else {
-                Refused(msg).into()
-            });
+            return Err(Self::failed(url, status, &text));
         }
         let v = serde_json::from_str(&text)
             .map_err(|_| Refused(format!("{url}: the reply is not JSON")))?;

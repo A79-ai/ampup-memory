@@ -8,12 +8,24 @@
 //! its ACLs, metering and limits are those of `/mcp`. The model is the server's own (`AMPUP_MEMORY_EXTRACT`, an
 //! OpenAI-compatible backend), one of [`MODELS`]; a run stops at its tool-call cap or its time budget
 //! (`AMPUP_MEMORY_AGENT_BUDGET_SECS`, default 45: under the console's 60 s proxy) with what it has.
+//!
+//! Asked with `stream: true`, the run is told as it goes, one JSON object a line ([`Event`]s): each tool call as it
+//! starts and when it ends, the answer's text as the model writes it, then the reply a run answers otherwise.
 
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{Value, json};
+
+use std::convert::Infallible;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::task::{Context, Poll};
+
+use bytes::Bytes;
+use hyper::body::{Body, Frame};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use super::{Reads, State, Writes, mcp};
 use crate::Principal;
@@ -77,7 +89,18 @@ pub(super) struct Ask {
     max_calls: usize,
     /// Earlier turns of the same chat: (question, answer).
     history: Vec<(String, String)>,
+    /// Told as it goes (`stream: true`), not answered once at the end.
+    pub stream: bool,
 }
+
+/// What a streamed run tells as it goes, a JSON object a line, each named by its `event`:
+/// - `tool` `{tool, args}`: a tool call starts;
+/// - `step` `{step}`: it ended, as the reply's `steps` has it;
+/// - `text` `{text}`: more of the model's text, as it writes it;
+/// - `reset`: the text so far wasn't the answer (the model went on to call tools): start it again;
+/// - `ping`: nothing new yet (a long tool call), sent so the gateways in front don't give up on a quiet reply;
+/// - `done` `{..the reply}`: the run's reply, as a run answers it unstreamed; or `error` `{error, status}`.
+pub(super) type Events = UnboundedSender<Value>;
 
 impl Ask {
     /// Reads a request body: `{question, tools: [name], model?: a name in [`MODELS`], max_tool_calls?, history?:
@@ -144,6 +167,7 @@ impl Ask {
             ));
         }
         Ok(Ask {
+            stream: v["stream"].as_bool().unwrap_or(false),
             question,
             tools,
             model,
@@ -153,14 +177,22 @@ impl Ask {
     }
 }
 
-/// Runs `ask` as `who` and answers `{answer, stopped, model, steps, tokens, cost, ms}`.
+/// Runs `ask` as `who` and answers `{answer, stopped, model, steps, tokens, cost, ms}`, telling `events` (a
+/// streamed run's) of each tool call and the answer's text as they come.
 pub(super) async fn run(
     state: &Arc<State>,
     reads: &Reads,
     who: &Principal,
     via: &SignIn,
     ask: Ask,
+    events: Option<&Events>,
 ) -> Result<Value> {
+    // A listener gone (the caller hung up) is no reason to stop here: the handler stops the run.
+    let tell = |v: Value| {
+        if let Some(e) = events {
+            let _ = e.send(v);
+        }
+    };
     let started = Instant::now();
     let Some(cx) = Extractor::from_env()? else {
         return Err(super::ToolError("no model is configured on this server".into()).into());
@@ -222,7 +254,16 @@ pub(super) async fn run(
                 body["tool_choice"] = json!("none");
             }
         }
-        let v = match tokio::time::timeout(left, cx.chat(body)).await {
+        let asked = async {
+            match events {
+                Some(_) => {
+                    cx.chat_stream(body, |t| tell(json!({"event": "text", "text": t})))
+                        .await
+                }
+                None => cx.chat(body).await,
+            }
+        };
+        let v = match tokio::time::timeout(left, asked).await {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 eprintln!("agent run: the model failed: {e:#}");
@@ -249,6 +290,10 @@ pub(super) async fn run(
                 .to_string();
             break;
         }
+        // What it wrote before calling tools wasn't the answer.
+        if msg["content"].as_str().is_some_and(|t| !t.is_empty()) {
+            tell(json!({"event": "reset"}));
+        }
         messages
             .push(json!({"role": "assistant", "content": msg["content"], "tool_calls": wanted}));
         for c in &wanted {
@@ -262,6 +307,7 @@ pub(super) async fn run(
                 a.remove("refresh");
             }
             let t0 = Instant::now();
+            tell(json!({"event": "tool", "tool": name, "args": args}));
             let (text, error, ran) = if !offers(name) {
                 (format!("{name} isn't available in this run"), true, false)
             } else if calls >= ask.max_calls {
@@ -306,11 +352,13 @@ pub(super) async fn run(
                 };
                 (text, error, true)
             };
-            steps.push(json!({
+            let step = json!({
                 "tool": name, "args": args, "ran": ran, "error": error,
                 "ms": t0.elapsed().as_millis() as u64, "chars": text.chars().count(),
                 "text": cut(&text, TRACE_CHARS),
-            }));
+            });
+            tell(json!({"event": "step", "step": step}));
+            steps.push(step);
             messages.push(json!({"role": "tool", "tool_call_id": c["id"], "content": cut(&text, RESULT_CHARS)}));
         }
         if turn == ask.max_calls + 1 {
@@ -354,4 +402,90 @@ fn cut(s: &str, n: usize) -> String {
         Some((i, _)) => format!("{}… [cut at {n} characters]", &s[..i]),
         None => s.to_string(),
     }
+}
+
+/// How often a streamed run says it is still going while nothing else is said.
+const PING: Duration = Duration::from_secs(10);
+
+/// A streamed run's events, on the reply that carries them (an extension of it): the public port's service sends
+/// them as the reply's body ([`Lines`]) in place of the empty one the handler answered.
+#[derive(Clone)]
+pub(super) struct Streamed(Arc<Mutex<Option<UnboundedReceiver<Value>>>>);
+
+impl Streamed {
+    /// The events, once: the first caller takes them.
+    pub(super) fn take(&self) -> Option<Lines> {
+        self.0.lock().unwrap().take().map(Lines)
+    }
+}
+
+/// A reply's body of events, one JSON object a line, as they come.
+pub(super) struct Lines(UnboundedReceiver<Value>);
+
+impl Body for Lines {
+    type Data = Bytes;
+    type Error = Infallible;
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|v| v.map(|v| Ok(Frame::data(Bytes::from(format!("{v}\n"))))))
+    }
+}
+
+/// Starts `ask` (asked with `stream: true`) as `who`, and the events to send as it goes: its tool calls and text,
+/// a ping while it is quiet, then `done` with the reply a run answers otherwise, or `error`. It runs as the request
+/// it came in would have (its org, for counting its model tokens and its limits, and one state of each scope it
+/// reads), and stops when the caller hangs up.
+pub(super) fn start(
+    state: Arc<State>,
+    reads: Reads,
+    who: Principal,
+    via: SignIn,
+    ask: Ask,
+) -> Streamed {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let org = crate::log_org::current();
+    tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+        let (out, limit) = crate::limits::watching(crate::one_state_per_request(async {
+            let mut run = Box::pin(run(&state, &reads, &who, &via, ask, Some(&tx)));
+            let mut tick = tokio::time::interval(PING);
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    r = &mut run => break Some(r),
+                    _ = tick.tick() => if tx.send(json!({"event": "ping"})).is_err() {
+                        break None;
+                    },
+                }
+            }
+        }))
+        .await;
+        let last = match out {
+            // The caller hung up: nobody to tell.
+            None => return,
+            Some(Ok(mut v)) => {
+                v["event"] = json!("done");
+                v
+            }
+            Some(Err(e)) => match (limit, e.downcast_ref::<super::ToolError>()) {
+                (Some(l), _) => {
+                    let mut body = l.body();
+                    body["event"] = json!("error");
+                    body["status"] = json!(super::limit_status(&l).as_u16());
+                    body
+                }
+                (None, Some(m)) => json!({"event": "error", "error": m.0, "status": 503}),
+                (None, None) => {
+                    eprintln!("agent run failed: {e:#}");
+                    crate::report::failure("agent run", &e);
+                    json!({"event": "error", "error": "agent run failed", "status": 500})
+                }
+            },
+        };
+        let _ = tx.send(last);
+    }));
+    Streamed(Arc::new(Mutex::new(Some(rx))))
 }
