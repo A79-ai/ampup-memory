@@ -1692,12 +1692,13 @@ async fn compile(
         let r = memstore::compile::run_with(store, &scope_, branch, &sources, &cx, &opts, limit)
             .await?;
         println!(
-            "{scope} on {branch}: {} as {}: {} sources compiled ({} not compile sources), {} skills and {} AIP graphs written, {} dropped, {} failed ({} with the API down); {}",
+            "{scope} on {branch}: {} as {}: {} sources compiled ({} not compile sources), {} skills ({} candidates) and {} AIP graphs written, {} dropped, {} failed ({} with the API down); {}",
             sources.join(","),
             id,
             r.episodes,
             r.skipped,
             r.skills,
+            r.candidates,
             r.aip,
             r.dropped,
             r.failed,

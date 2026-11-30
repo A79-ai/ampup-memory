@@ -1617,10 +1617,11 @@ pub async fn serve_with(
                                 if r.episodes + r.failed > 0 {
                                     quiet = false;
                                     eprintln!(
-                                        "compiled {scope} ({} as {id}): {} sources, {} skills, {} AIP graphs ({} dropped), {} failed ({} with the API down)",
+                                        "compiled {scope} ({} as {id}): {} sources, {} skills ({} candidates), {} AIP graphs ({} dropped), {} failed ({} with the API down)",
                                         sources.join(","),
                                         r.episodes,
                                         r.skills,
+                                        r.candidates,
                                         r.aip,
                                         r.dropped,
                                         r.failed,
@@ -4662,15 +4663,16 @@ const RESERVED_SOURCES: [&str; 5] = [
 ];
 
 /// Document keys the server writes itself: goals (`goals/`, from before they were retired), compiled skills and their AIP graphs
-/// ([`crate::compile::SKILLS`], [`crate::compile::AIP`]), learned advice ([`crate::advice::PREFIX`]), which
+/// ([`crate::compile::SKILLS`], [`crate::compile::AIP`]) and the candidates not served yet ([`crate::compile::CANDIDATES`]), learned advice ([`crate::advice::PREFIX`]), which
 /// `get_advice` serves as the scope's own, people's profiles and notes dream records ([`crate::profile::PREFIX`],
 /// [`crate::notes_dream::PREFIX`]), sessions' transcripts ([`crate::transcripts::PREFIX`]), and what extraction met that
 /// the schema has no type for ([`crate::schema_growth::DOC`]), and the revisions proposed for a repository's skills
 /// ([`crate::skill_review::PROPOSALS`]).
-const RESERVED_DOCUMENTS: [&str; 10] = [
+const RESERVED_DOCUMENTS: [&str; 11] = [
     "goals/",
     crate::skill_review::PROPOSALS,
     crate::compile::SKILLS,
+    crate::compile::CANDIDATES,
     crate::compile::AIP,
     crate::advice::PREFIX,
     crate::advice::MINE,
