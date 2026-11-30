@@ -1161,7 +1161,10 @@ pub async fn run_with(
                     Ok(lib) => match ahead.take() {
                         Some((guess, r)) if guess == lib => r,
                         _ => {
-                            c2s_round(&template, &acl, batch, lib, cx, &id, rebuilds, recurs, shown).await
+                            c2s_round(
+                                &template, &acl, batch, lib, cx, &id, rebuilds, recurs, shown,
+                            )
+                            .await
                         }
                     },
                     Err(e) => Err(e),
@@ -1194,7 +1197,8 @@ pub async fn run_with(
                         let (b, guess) = next?;
                         Some((
                             guess.clone(),
-                            c2s_round(&template, &acl, b, guess, cx, &id, rebuilds, recurs, shown).await,
+                            c2s_round(&template, &acl, b, guess, cx, &id, rebuilds, recurs, shown)
+                                .await,
                         ))
                     }
                 );
