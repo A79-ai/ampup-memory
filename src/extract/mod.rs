@@ -2754,8 +2754,27 @@ fn extract_sessions() -> Sessions {
 
 /// How old a session's record may be and still be read for facts: turning [`Sessions::Ended`] on reads the last week's
 /// sessions, not every one a scope ever kept (older ones carry what hooks added before they were kept out, and
-/// would cost a model call each).
+/// would cost a model call each). A record the store first took in that week counts whenever its session ran
+/// ([`arrived_records`]): a person indexing their past sessions (`ampup-memory-client index`) sends each dated when
+/// it happened, and those are read as they land.
 const SESSION_RECORD_DAYS: i64 = 7;
+
+/// The records of sessions `scope` first took in the last [`SESSION_RECORD_DAYS`], whenever the sessions ran: what
+/// [`ended_record`] reads beside the week's own. By when the store first recorded each, so an old record written
+/// again (its readers changed, a note kept on it) is not among them. Empty where sessions aren't read as the
+/// default reads them, and where the store can't say (nothing more is read then, never more).
+async fn arrived_records(store: &Store, scope: &Scope) -> HashSet<String> {
+    if extract_sessions() != Sessions::Ended {
+        return HashSet::new();
+    }
+    let since = crate::now_micros() - SESSION_RECORD_DAYS * 86_400_000_000;
+    store
+        .first_recorded_since(scope, MAIN, since, &|source| {
+            session_record(source) && !crate::transcripts::is_transcript(source)
+        })
+        .await
+        .unwrap_or_default()
+}
 
 /// Whether `source` is a session's record, the one [`Sessions::Ended`] reads: a session's, not its conversation so far.
 /// (It matches a transcript's part too: only [`ended_record`], which keeps those out, reads with it.)
@@ -2764,12 +2783,14 @@ fn session_record(source: &str) -> bool {
 }
 
 /// Whether goal-blind extraction reads `ep` as the default reads sessions ([`Sessions::Ended`]): the record of one
-/// that ended in the last [`SESSION_RECORD_DAYS`], never a transcript, which [`typed`] would otherwise turn away.
-fn ended_record(ep: &Episode) -> bool {
+/// that ended in the last [`SESSION_RECORD_DAYS`], or that the scope first took then (`arrived`,
+/// [`arrived_records`]), never a transcript, which [`typed`] would otherwise turn away.
+fn ended_record(ep: &Episode, arrived: &HashSet<String>) -> bool {
     extract_sessions() == Sessions::Ended
         && session_record(&ep.source)
         && !crate::transcripts::is_transcript(&ep.source)
-        && crate::now_micros() - ep.occurred_at < SESSION_RECORD_DAYS * 86_400_000_000
+        && (crate::now_micros() - ep.occurred_at < SESSION_RECORD_DAYS * 86_400_000_000
+            || arrived.contains(&ep.episode_id))
         && crate::episode_types::of(ep).is_some()
 }
 
@@ -2823,7 +2844,7 @@ pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
     // ([`ended_record`]), never by a schema's contract nor where the scope's admins turned extraction off.
     if session_source(&ep.source) && extract_sessions() != Sessions::All {
         static SAID: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
-        if !ended_record(ep) && SAID.lock().unwrap().insert(scope.namespace()) {
+        if !ended_record(ep, &HashSet::new()) && SAID.lock().unwrap().insert(scope.namespace()) {
             eprintln!(
                 "extract {scope}: this session episode isn't extracted (the first: source {:?}; \
                  AMPUP_MEMORY_EXTRACT_SESSIONS={:?})",
@@ -2917,13 +2938,14 @@ pub async fn reads(store: &Store, scope: &Scope, eps: &[Episode]) -> Result<Hash
     if out.len() < eps.len()
         && let Some(only) = unclaimed(store, scope).await?
     {
+        let arrived = arrived_records(store, scope).await;
         out.extend(
             eps.iter()
                 .filter(|e| {
                     !claimed(e)
                         && !e.source.starts_with("goal:")
                         && (only.as_ref().is_none_or(|ids| starter(e, ids)) && typed(scope, e)
-                            || ended_record(e))
+                            || ended_record(e, &arrived))
                 })
                 .map(|e| e.episode_id.clone()),
         );
@@ -3159,11 +3181,16 @@ async fn run_with(
     // Episodes the schema's `extract` section names are its to extract. A goal's old document is about the
     // memory, not memory: nothing reads it for facts. `only` narrows it further (to the starter documents, where
     // nothing else is extracted), and `records` adds the records of sessions that ended.
+    let arrived = match records {
+        true => arrived_records(store, scope).await,
+        false => HashSet::new(),
+    };
+    let arrived = &arrived;
     let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| {
         !goals::claimed(active.first(), e)
             && !e.source.starts_with("goal:")
             && (only.is_none_or(|ids| starter(e, ids)) && typed(scope, e)
-                || records && ended_record(e))
+                || records && ended_record(e, arrived))
     };
     // The facts the engine extracted (any model), for reconcile's repeat check, grown as this run commits, and
     // whether reconcile may record facts that disagree as in conflict ([`crate::conflicts`]): read once there is
@@ -3267,7 +3294,9 @@ async fn run_with(
                 // Told what memory holds where it helps most: what records of what happened go under, and a
                 // session's record, which says again what its sessions were told and served.
                 let known = match offer {
-                    None if what_happened() || ended_record(&ep) => known(store, scope, &ep).await,
+                    None if what_happened() || ended_record(&ep, arrived) => {
+                        known(store, scope, &ep).await
+                    }
                     _ => Known::default(),
                 };
                 let r = log.run(ex.found(schema, offer, listing, &ep, &known)).await;

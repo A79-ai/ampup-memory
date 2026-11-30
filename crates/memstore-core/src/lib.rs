@@ -6711,6 +6711,54 @@ impl Store {
         Ok((heads, snap))
     }
 
+    /// The committed, unretracted episodes of the scope on `branch` whose source `of` takes and that the store
+    /// first recorded at or after `since` (microseconds): what arrived lately, whenever it says it happened. An
+    /// episode written again since (a changed ACL, a note kept on it) keeps its first row's time, so rewriting
+    /// an old one never makes it new.
+    pub async fn first_recorded_since(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        since: i64,
+        of: &(dyn Fn(&str) -> bool + Send + Sync),
+    ) -> Result<HashSet<String>> {
+        let ns = scope.namespace();
+        let vis = self.visibility(scope, branch).await?;
+        let snap = self.rows(&ns, EPISODES).await?;
+        // A pass over every episode row, as `episode_heads`' is: off the async workers when large.
+        let rows = snap.rows.iter().map(RecordBatch::num_rows).sum::<usize>();
+        Ok(running::cpu(rows >= running::CPU_ROWS, || {
+            let mut first: HashMap<String, i64> = HashMap::new();
+            for b in snap.rows.iter() {
+                let (commit, id, source) = (
+                    strings(b, "commit_id"),
+                    strings(b, "episode_id"),
+                    strings(b, "source"),
+                );
+                let recorded = timestamps(b, "recorded_at");
+                for i in 0..b.num_rows() {
+                    if !of(&source[i])
+                        || !vis.committed.contains(&commit[i])
+                        || vis.is_retracted(&id[i])
+                    {
+                        continue;
+                    }
+                    // A row with no time recorded is from before rows carried one: old, never lately arrived.
+                    let at = recorded[i].unwrap_or(i64::MIN);
+                    first
+                        .entry(id[i].clone())
+                        .and_modify(|t| *t = (*t).min(at))
+                        .or_insert(at);
+                }
+            }
+            first
+                .into_iter()
+                .filter(|(_, at)| *at >= since)
+                .map(|(id, _)| id)
+                .collect()
+        }))
+    }
+
     /// How far `extractor` has read the episodes `keep` takes on `branch`: how many it has read, and how many
     /// are still to read. Counted from the episodes' heads alone, no body is read.
     pub async fn extraction_progress_on(
