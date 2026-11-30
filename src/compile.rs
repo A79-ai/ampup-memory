@@ -43,7 +43,8 @@
 //! another kind compiles none of another group's again.
 //!
 //! **Candidates.** In a `changes` group a skill is served once it rests on [`SHOWN`] distinct changes (a pull request
-//! with its reviews and threads, or a ticket in all its versions, is one). Until then it is a candidate, kept under
+//! with its reviews and threads, or a ticket in all its versions, is one) made at least [`SPREAD_DAYS`] days apart,
+//! first to last: a feature built over a few pull requests in one week isn't a procedure people repeat. Until then it is a candidate, kept under
 //! `skill-candidates/<slug>` ([`CANDIDATES`]): the model sees it with the library and folds later changes into it,
 //! across rounds, and nothing else reads it (no graph, no index line). A skill once served stays served.
 //!
@@ -231,12 +232,51 @@ impl Kind {
 /// people repeat. A later conversation folds into a skill the library has with one source.
 const RECURS: usize = 2;
 
-/// The fewest distinct changes a [`Kind::Changes`] skill rests on before it is served: a procedure two changes show
-/// may still be a coincidence. Until then it is a candidate ([`CANDIDATES`]): the model sees it and folds later
-/// changes into it, and nothing else reads it. Counted across rounds, since one batch rarely holds three instances.
-const SHOWN: usize = 3;
+/// The fewest distinct changes a [`Kind::Changes`] skill rests on before it is served: a procedure three changes show
+/// may still be one feature's pull requests. Until then it is a candidate ([`CANDIDATES`]): the model sees it and folds
+/// later changes into it, and nothing else reads it. Counted across rounds, since one batch rarely holds four
+/// instances.
+const SHOWN: usize = 4;
 
-/// Where a skill that doesn't rest on [`SHOWN`] changes yet waits: `skill-candidates/<slug>`. Outside [`SKILLS`], so
+/// How far apart, in days, the first and the last of a [`Kind::Changes`] skill's changes must be (each change dated by
+/// its earliest source) before it is served: a feature lands within days, a procedure repeats across weeks.
+const SPREAD_DAYS: i64 = 14;
+
+/// What a candidate needs before it is served: [`SHOWN`] changes over [`SPREAD_DAYS`] days in a changes group; no bar
+/// elsewhere.
+#[derive(Clone, Copy)]
+struct Bar {
+    changes: usize,
+    spread_us: i64,
+}
+
+impl Bar {
+    const NONE: Bar = Bar {
+        changes: 1,
+        spread_us: 0,
+    };
+    const CHANGES: Bar = Bar {
+        changes: SHOWN,
+        spread_us: SPREAD_DAYS * 86_400_000_000,
+    };
+
+    /// Whether a skill resting on `names`, which happened at `at` (`i64::MAX`: not known), clears the bar.
+    fn cleared(self, names: &[String], at: &[i64]) -> bool {
+        let mut first: BTreeMap<&str, i64> = BTreeMap::new();
+        for (n, t) in names.iter().zip(at) {
+            let e = first.entry(record(n)).or_insert(*t);
+            *e = (*e).min(*t);
+        }
+        let known: Vec<i64> = first.values().copied().filter(|t| *t != i64::MAX).collect();
+        let spread = match (known.iter().min(), known.iter().max()) {
+            (Some(a), Some(b)) => b - a,
+            _ => 0,
+        };
+        records(names) >= self.changes && spread >= self.spread_us
+    }
+}
+
+/// Where a skill that doesn't clear [`Bar`] yet waits: `skill-candidates/<slug>`. Outside [`SKILLS`], so
 /// routing, advice, the skills tool, Studio and `compile --retire` never see it; once it rests on enough changes it
 /// is written under [`SKILLS`] and served.
 pub const CANDIDATES: &str = "skill-candidates/";
@@ -456,9 +496,9 @@ of, reusing that skill's slug and adding or correcting the steps, values and che
 only when no skill in the library is that procedure, named for the procedure (`deploy-a-service-to-staging`, \
 `add-a-database-migration`), never for the change (`add-dark-mode-to-settings-page`), with a `when` that names the \
 task as someone starting it would put it. Changes that are instances of one procedure give one skill citing all of \
-them. A change that is no instance of a procedure anyone will repeat gives no skill. A procedure only one or two \
-changes show yet is kept back until more do: still name it for the procedure, and fold each later change that is an \
-instance of it into it;\n";
+them. A change that is no instance of a procedure anyone will repeat gives no skill. A procedure that only a few \
+changes, or changes made within days of each other, show yet is kept back until more do over weeks: still name it for \
+the procedure, and fold each later change that is an instance of it into it;\n";
 
 /// What [`Kind::Conversations`] adds to the C2S prompt, after its `when` line.
 const CONVERSATIONS_LINE: &str = "- the sources are conversations (meetings, chat threads, email). A skill is a procedure \
@@ -522,10 +562,13 @@ pub(crate) struct Meta {
     #[serde(default)]
     pub(crate) names: Vec<String>,
     compiler: String,
-    /// Kept under [`CANDIDATES`], not served: it rests on fewer than [`SHOWN`] changes. Absent from served skills'
-    /// meta lines, as before candidates existed.
+    /// Kept under [`CANDIDATES`], not served: it doesn't clear [`Bar`] yet. Absent from served skills' meta lines, as
+    /// before candidates existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     candidate: bool,
+    /// A candidate's: when each source happened (`occurred_at`), as `sources` orders them, for [`Bar`]'s spread.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    at: Vec<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1086,11 +1129,11 @@ pub async fn run_with(
     } else {
         1
     };
-    // A skill of a changes group is served once enough changes show it, till then a candidate.
-    let shown = if opts.kind == Some(Kind::Changes) {
-        SHOWN
+    // A skill of a changes group is served once enough changes over enough time show it, till then a candidate.
+    let bar = if opts.kind == Some(Kind::Changes) {
+        Bar::CHANGES
     } else {
-        1
+        Bar::NONE
     };
     let actor = SOURCE;
     let mut tried = std::collections::HashSet::new();
@@ -1161,10 +1204,8 @@ pub async fn run_with(
                     Ok(lib) => match ahead.take() {
                         Some((guess, r)) if guess == lib => r,
                         _ => {
-                            c2s_round(
-                                &template, &acl, batch, lib, cx, &id, rebuilds, recurs, shown,
-                            )
-                            .await
+                            c2s_round(&template, &acl, batch, lib, cx, &id, rebuilds, recurs, bar)
+                                .await
                         }
                     },
                     Err(e) => Err(e),
@@ -1197,7 +1238,7 @@ pub async fn run_with(
                         let (b, guess) = next?;
                         Some((
                             guess.clone(),
-                            c2s_round(&template, &acl, b, guess, cx, &id, rebuilds, recurs, shown)
+                            c2s_round(&template, &acl, b, guess, cx, &id, rebuilds, recurs, bar)
                                 .await,
                         ))
                     }
@@ -1262,7 +1303,7 @@ impl Round {
 
 /// One batch's C2S round on the library `lib`, with the C2S prompt `template`: the skills it creates or changes,
 /// as documents. A skill the library doesn't have yet must cite at least `recurs` of the batch's records ([`record`]).
-/// One resting on fewer than `shown` records is a candidate ([`CANDIDATES`]) until later rounds fold enough into it; a
+/// One that doesn't clear `bar` ([`Bar`]) is a candidate ([`CANDIDATES`]) until later rounds fold enough into it; a
 /// skill already served stays served.
 #[allow(clippy::too_many_arguments)]
 async fn c2s_round(
@@ -1274,7 +1315,7 @@ async fn c2s_round(
     compiler: &str,
     rebuilds: Option<&[String]>,
     recurs: usize,
-    shown: usize,
+    bar: Bar,
 ) -> Result<Round> {
     // What the model sees of the library, and what an update builds on: not the skills this compiler rebuilds.
     let seen: Library = lib
@@ -1330,6 +1371,10 @@ async fn c2s_round(
         .iter()
         .map(|e| (e.episode_id.clone(), e.source.clone()))
         .collect();
+    let times: HashMap<&str, i64> = batch
+        .iter()
+        .map(|e| (e.episode_id.as_str(), e.occurred_at))
+        .collect();
     let suffix = audience_suffix(acl);
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
     let (mut docs, mut written, mut dropped) = (vec![], vec![], 0);
@@ -1375,15 +1420,22 @@ async fn c2s_round(
             Some((m, _)) => (m.sources.clone(), m.sources.clone()),
             None => (vec![], vec![]),
         };
+        // When each source happened, where the candidate recorded it; not known (`i64::MAX`) otherwise.
+        let mut all_at: Vec<i64> = match seen.get(&slug) {
+            Some((m, _)) if m.at.len() == m.sources.len() => m.at.clone(),
+            Some((m, _)) => vec![i64::MAX; m.sources.len()],
+            None => vec![],
+        };
         for c in cited {
             if !all.contains(&c) {
                 all_names.push(names.get(&c).cloned().unwrap_or_else(|| c.clone()));
+                all_at.push(times.get(c.as_str()).copied().unwrap_or(i64::MAX));
                 all.push(c);
             }
         }
         let candidate = match seen.get(&slug) {
             Some((m, _)) if !m.candidate => false,
-            _ => records(&all_names) < shown,
+            _ => !bar.cleared(&all_names, &all_at),
         };
         let meta = Meta {
             slug: slug.clone(),
@@ -1392,6 +1444,7 @@ async fn c2s_round(
             names: all_names,
             compiler: compiler.into(),
             candidate,
+            at: if candidate { all_at } else { vec![] },
         };
         let text = markdown(&meta, &s);
         let key = if candidate {
