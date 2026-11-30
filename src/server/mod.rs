@@ -6386,7 +6386,13 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
                 .await;
                 match r {
                     // Up to date with what it holds: nothing to index until something is committed there.
-                    Ok(_) if st.role == Role::Worker => WALK.lock().await.settled(&scope),
+                    // (Unless a first build of the deduplicated passage layout stopped at its budget: more to do.)
+                    Ok(_)
+                        if st.role == Role::Worker
+                            && !crate::search::passages::v2::unfinished(&scope) =>
+                    {
+                        WALK.lock().await.settled(&scope)
+                    }
                     Ok(_) => {}
                     Err(e) => {
                         all = false;

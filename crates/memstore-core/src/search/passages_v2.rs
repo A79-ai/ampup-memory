@@ -138,6 +138,16 @@ static OCC_ROWS: std::sync::LazyLock<search::rows::RowCache<Occ>> =
 
 /// Texts read from the index, by row id, as (key, text): as many as the first layout's rows
 /// (`AMPUP_MEMORY_INDEX_PASSAGE_ROWS`), which a server reading this layout no longer fills.
+/// Scopes whose last update of this layout stopped at its budget with chunks left (see [`unfinished`]).
+static UNFINISHED: std::sync::LazyLock<Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether this process's last update of the scope's index of this layout left chunks for the next: the scope has
+/// work left though nothing new was committed to it, so a worker goes over it again rather than leaving it settled.
+pub fn unfinished(scope: &Scope) -> bool {
+    UNFINISHED.lock().unwrap().contains(&scope.namespace())
+}
+
 static TEXT_ROWS: std::sync::LazyLock<search::rows::RowCache<(String, String)>> =
     std::sync::LazyLock::new(|| {
         search::rows::RowCache::new(search::index_knob("PASSAGE_ROWS", ROWS_MAX))
@@ -496,6 +506,7 @@ async fn keys_held(texts: Option<&Dataset>, keys: &[String]) -> Result<HashSet<S
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
     store.check_fence()?;
     crate::workspace::check_index(store, scope).await?;
+    UNFINISHED.lock().unwrap().remove(&scope.namespace());
     let started = std::time::Instant::now();
     let budget = std::time::Duration::from_secs(search::index_knob(
         "PASSAGE_DEDUPE_BUDGET_SECS",
@@ -605,6 +616,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
                 scope.namespace(),
                 n_chunks - n
             );
+            UNFINISHED.lock().unwrap().insert(scope.namespace());
             return Ok((n_out, 0, n_embedded));
         }
         store.check_fence()?;

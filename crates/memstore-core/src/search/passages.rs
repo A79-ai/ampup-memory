@@ -542,7 +542,14 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     let r = update_first(store, scope).await?;
     // The deduplicated layout after the first, whose vectors it takes for texts new to it (`v2`).
     if v2::mode() != v2::Mode::Off {
-        v2::update(store, scope).await?;
+        // Built but not read yet, it never holds up the first: a failure is only logged (and tried again next time).
+        match v2::update(store, scope).await {
+            Ok(_) => {}
+            Err(e) if v2::mode() == v2::Mode::Build => {
+                eprintln!("memstore: deduplicated passage index of {scope} not updated: {e:#}")
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(r)
 }
@@ -792,8 +799,13 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
 pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
     let r = tidy_night_first(store, scope).await?;
     if v2::mode() != v2::Mode::Off {
-        let (m, c, d) = v2::tidy_night(store, scope).await?;
-        return Ok((r.0 + m, r.1 + c, r.2 + d));
+        match v2::tidy_night(store, scope).await {
+            Ok((m, c, d)) => return Ok((r.0 + m, r.1 + c, r.2 + d)),
+            Err(e) if v2::mode() == v2::Mode::Build => {
+                eprintln!("memstore: deduplicated passage index of {scope} not tidied: {e:#}")
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(r)
 }
