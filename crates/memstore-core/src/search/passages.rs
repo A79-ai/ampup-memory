@@ -28,6 +28,9 @@ use lance_index::scalar::{
 use crate::search::{self, informative, terms};
 use crate::{Principal, Scope, Store, Vis};
 
+#[path = "passages_v2.rs"]
+pub mod v2;
+
 const LAYOUT: &str = "passages-v1";
 /// Chunks are about this many bytes, cut at a paragraph, sentence or word boundary.
 const CHUNK_BYTES: usize = 1500;
@@ -257,6 +260,26 @@ pub fn dir_name(store: &Store) -> String {
         format!("-c{bytes}-{overlap}")
     };
     format!("{LAYOUT}{emb}{chunk}")
+}
+
+/// The configuration of the layout an index pin's `versions` are of.
+pub fn config_of(
+    store: &Store,
+    versions: &std::collections::BTreeMap<String, u64>,
+) -> search::IndexConfig {
+    match versions.contains_key("texts") {
+        true => v2::config(store),
+        false => config(store),
+    }
+}
+
+/// The directory of the passage index reads of the scope use now: the deduplicated layout's once it is on and
+/// built, else the first's.
+pub async fn read_dir_uri(store: &Store, scope: &Scope) -> Result<String> {
+    Ok(match v2::reads(store, scope).await? {
+        true => v2::dir_uri(store, scope),
+        false => dir_uri(store, scope),
+    })
 }
 
 /// Where the scope's passage index lives in the store's index location.
@@ -803,7 +826,12 @@ struct OpenIndex {
     files_version: Option<u64>,
     /// The version of the index manifest when the handles were last found current (see `search::recheck`).
     manifest_version: Option<u64>,
+    /// The part searched by keyword and vector: the first layout's passages, or the deduplicated layout's texts.
     passages: Option<Dataset>,
+    /// The deduplicated layout's occurrences (`v2`); none for the first layout.
+    occurrences: Option<Dataset>,
+    /// Whether this is the deduplicated layout.
+    v2: bool,
     held: Arc<HashSet<String>>,
 }
 
@@ -904,15 +932,30 @@ async fn recheck(
     }
     let cached = current.or(cached);
     let dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
+    // The deduplicated layout once it is on and built for the scope, else the first.
+    let v2 = v2::reads(store, scope).await?;
+    let (dir, r_uri, f_uri, o_uri) = match v2 {
+        true => (
+            v2::dir_uri(store, scope),
+            v2::uri(store, scope, "texts"),
+            v2::uri(store, scope, "files"),
+            Some(v2::uri(store, scope, "occurrences")),
+        ),
+        false => (dir_uri(store, scope), p_uri.clone(), f_uri, None),
+    };
     // The manifest before the parts: a record that lands after them is seen as a change at the next check.
-    let manifest_version = search::manifest_version(&dir_uri(store, scope)).await?;
+    let manifest_version = search::manifest_version(&dir).await?;
     let files = open(&f_uri).await?;
     let version = files.as_ref().map(|f| f.version().version);
+    let version_of = |d: &Option<Dataset>| d.as_ref().map(|d| d.version().version);
     let same = match &cached {
-        Some(o) if o.files_version == version => {
+        Some(o) if o.v2 == v2 && o.files_version == version => {
             o.manifest_version == manifest_version
-                || open(&p_uri).await?.map(|d| d.version().version)
-                    == o.passages.as_ref().map(|d| d.version().version)
+                || (version_of(&open(&r_uri).await?) == version_of(&o.passages)
+                    && match &o_uri {
+                        Some(u) => version_of(&open(u).await?) == version_of(&o.occurrences),
+                        None => true,
+                    })
         }
         _ => false,
     };
@@ -923,6 +966,8 @@ async fn recheck(
             files_version: version,
             manifest_version,
             passages: o.passages.clone(),
+            occurrences: o.occurrences.clone(),
+            v2,
             held: o.held.clone(),
         },
         _ => OpenIndex {
@@ -935,7 +980,7 @@ async fn recheck(
             // query on it fails. Nothing is trusted from it until `files` lands; episodes are read directly.
             passages: match &files {
                 Some(_) => {
-                    let ds = open(&p_uri).await?;
+                    let ds = open(&r_uri).await?;
                     // Its keyword postings first, as for the facts index (`search::warm_keywords`): left to the
                     // searches, a cold keyword list read them a term at a time from object storage, 0.6 s at the
                     // median and up to 5.7 s for a trimmed prompt on a production deployment's passages, against 25 ms loaded.
@@ -953,6 +998,11 @@ async fn recheck(
                 }
                 None => None,
             },
+            occurrences: match (&files, &o_uri) {
+                (Some(_), Some(u)) => open(u).await?,
+                _ => None,
+            },
+            v2,
             held: Arc::new(match &files {
                 Some(f) => search::covered(f).await?,
                 None => HashSet::new(),
@@ -1037,8 +1087,14 @@ pub async fn current_versions(
     if let Some(v) = o.files_version {
         out.insert("files".to_string(), v);
     }
-    if let Some(d) = &o.passages {
-        out.insert("passages".to_string(), d.version().version);
+    let names = match o.v2 {
+        true => ["texts", "occurrences"],
+        false => ["passages", ""],
+    };
+    for (name, d) in names.iter().zip([&o.passages, &o.occurrences]) {
+        if let Some(d) = d {
+            out.insert(name.to_string(), d.version().version);
+        }
     }
     Ok(out)
 }
@@ -1060,11 +1116,23 @@ async fn index_for(
             files_version: None,
             manifest_version: None,
             passages: None,
+            occurrences: None,
+            v2: false,
             held: Arc::default(),
         }));
     };
-    search::check_config(c, &config(store))?;
-    let dir = dir_uri(store, scope);
+    // Pinned to the layout its versions are of.
+    let v2 = c.versions.contains_key("texts");
+    let (dir, ranked) = match v2 {
+        true => {
+            search::check_config(c, &v2::config(store))?;
+            (v2::dir_uri(store, scope), "texts")
+        }
+        false => {
+            search::check_config(c, &config(store))?;
+            (dir_uri(store, scope), "passages")
+        }
+    };
     let key = format!("{dir}/@{}", serde_json::to_string(&c.versions)?);
     if let Some(o) = OPEN.lock().unwrap().get(&key).cloned() {
         return Ok(o);
@@ -1075,7 +1143,12 @@ async fn index_for(
         loaded: std::time::Instant::now(),
         files_version: files.as_ref().map(|f| f.version().version),
         manifest_version: None,
-        passages: search::checkout(&dir, c, "passages").await?,
+        passages: search::checkout(&dir, c, ranked).await?,
+        occurrences: match v2 {
+            true => search::checkout(&dir, c, "occurrences").await?,
+            false => None,
+        },
+        v2,
         held: Arc::new(match &files {
             Some(f) => search::covered(f).await?,
             None => HashSet::new(),
@@ -1201,12 +1274,18 @@ async fn search_once(
     // Index rows are used only for current files the index marks: an update in progress (or interrupted)
     // writes rows before it marks their files, and those files are read directly, in the tail.
     let held = |file: &String| files.contains_key(file) && index.held.contains(file);
-    // Of a document kept in versions, only the one current by the filter's end shows.
-    let visible = |p: &Passage| {
+    // Of a document kept in versions, only the one current by the filter's end shows. Each check is of one
+    // place a text occurs: its episode, source, time and subjects, with that text.
+    let seen = |p: &Passage, text: &str| {
         vis.can_see_episode(&p.episode_id, who)
             && filter.matches(p)
             && vis.is_current(&p.episode_id, who, filter.occurred_to)
-            && !vis.holds_forgotten(&p.source, &p.text)
+            && !vis.holds_forgotten(&p.source, text)
+    };
+    let visible = |p: &Passage| seen(p, &p.text);
+    // An index row's place: its file current and held, and the reader sees it there.
+    let shown = |file: &str, p: &Passage, text: &str| {
+        files.contains_key(file) && index.held.contains(file) && seen(p, text)
     };
     let tail = tail(store, scope, &files, &index.held).await?;
     mark!("tail");
@@ -1232,12 +1311,35 @@ async fn search_once(
         });
     }
     // They may see nothing indexed at all: the index has nothing to give them.
-    let nothing = narrow.as_ref().is_some_and(Vec::is_empty);
+    let mut nothing = narrow.as_ref().is_some_and(Vec::is_empty);
     let text = text.map(str::trim).filter(|t| !t.is_empty());
+    // The deduplicated layout's filter is on its occurrences: the texts searched are those of the occurrences it
+    // keeps, when they are few enough to list, else every text, filtered after.
+    let rsql = match (index.v2, &sql, index.occurrences.as_ref()) {
+        (false, _, _) => sql.clone(),
+        (true, Some(f), Some(o)) if !nothing && text.is_some() => {
+            match v2::keys_where(o, f, PREFILTER_SHARE * MAX_PREFILTER_IDS).await? {
+                Some(keys) if keys.is_empty() => {
+                    nothing = true;
+                    None
+                }
+                Some(keys) => Some(v2::key_list(&keys.into_iter().collect::<Vec<_>>())),
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    mark!("prefilter");
 
     let Some(text) = text else {
         let mut out: HashMap<(String, i32), Passage> = HashMap::new();
-        if let Some(ds) = index.passages.as_ref().filter(|_| !nothing) {
+        if index.v2 {
+            if let (Some(t), Some(o)) = (index.passages.as_ref(), index.occurrences.as_ref())
+                && !nothing
+            {
+                newest_occurrences(t, o, sql.as_deref(), k, &shown, &mut out).await?;
+            }
+        } else if let Some(ds) = index.passages.as_ref().filter(|_| !nothing) {
             let mut scan = ds.scan();
             if let Some(f) = &sql {
                 scan.filter(f)?;
@@ -1307,6 +1409,8 @@ async fn search_once(
     // The first round's lists and their rows (into the row cache, where the round takes them from), each read as
     // soon as it can be: the keyword one while the query is embedded, the vector one when the embedding is in.
     // On a production deployment the embedding took 0.3-1 s of a search.
+    let sql = rsql;
+    let index_ref = &index;
     let first_list = async |q: Option<&Float32Array>| {
         let Some(ds) = ds.filter(|_| q.is_some() || !fts.is_empty()) else {
             return anyhow::Ok(None);
@@ -1338,8 +1442,8 @@ async fn search_once(
         };
         let ms = q_t.elapsed().as_millis();
         let wanted: Vec<u64> = ids.iter().map(|(id, _)| *id).collect();
-        ROWS.get(ds, &wanted, COLUMNS, |b| Ok(decode(b))).await?;
-        anyhow::Ok(Some((ids, ms)))
+        let rows = candidates(index_ref, ds, &wanted).await?;
+        anyhow::Ok(Some((ids, ms, rows)))
     };
     let embedded_at = std::sync::Mutex::new(None);
     let first_vector = async {
@@ -1356,6 +1460,13 @@ async fn search_once(
         tokio::join!(first_vector, tail_embedded, first_list(None));
     let (q_vec, first_vector) = first_vector?;
     let (mut first_keyword, mut first_vector) = (first_keyword?, first_vector);
+    // What each row id of the ranked part stands for, as read so far.
+    let mut known: HashMap<u64, Cand> = HashMap::new();
+    for first in [&mut first_keyword, &mut first_vector] {
+        if let Some((_, _, rows)) = first.as_mut() {
+            known.extend(std::mem::take(rows));
+        }
+    }
     if let Some(at) = embedded_at.into_inner().unwrap() {
         took.push(("embed", at));
     }
@@ -1395,7 +1506,7 @@ async fn search_once(
                     first_keyword.take()
                 };
                 queries.push(async move {
-                    if let Some((ids, ms)) = read {
+                    if let Some((ids, ms, _)) = read {
                         return anyhow::Ok((by_vector, ids, ms));
                     }
                     let q_t = std::time::Instant::now();
@@ -1425,20 +1536,24 @@ async fn search_once(
                 .iter()
                 .flat_map(|(_, l)| l.iter().map(|(id, _)| *id))
                 .collect();
-            let rows: HashMap<u64, Arc<(String, Passage)>> = ids
+            let unread: Vec<u64> = ids
                 .iter()
                 .copied()
-                .zip(ROWS.get(ds, &ids, COLUMNS, |b| Ok(decode(b))).await?)
+                .filter(|id| !known.contains_key(id))
+                .collect::<HashSet<_>>()
+                .into_iter()
                 .collect();
+            known.extend(candidates(&index, ds, &unread).await?);
             let fetched = round_t.elapsed().as_millis() - queried;
             let mut seen = 0;
             for (by_vector, list) in lists {
                 saturated |= list.len() >= fetch;
                 for (id, x) in list {
-                    let (file, p) = &*rows[&id];
-                    if !held(file) || !visible(p) {
+                    // The place of its text the reader sees, the newest of them.
+                    let Some(p) = known.get(&id).and_then(|c| c.pick(&shown)) else {
                         continue;
-                    }
+                    };
+                    let p = &p;
                     seen += 1;
                     let x = x.unwrap_or(0.0);
                     let e = hits.entry((p.episode_id.clone(), p.chunk)).or_insert((
@@ -1509,6 +1624,132 @@ async fn search_once(
         );
     }
     Ok(out)
+}
+
+/// What a row of the part searched by keyword and vector stands for: a passage of the first layout (its data
+/// file and the passage), or a text of the deduplicated one with every place it occurs, newest first.
+enum Cand {
+    One(Arc<(String, Passage)>),
+    Many(Arc<(String, String)>, Arc<Vec<Arc<v2::Occ>>>),
+}
+
+impl Cand {
+    /// The passage to show for it: the newest place it occurs that `shown` (data file, passage, text) keeps, with
+    /// its text. Each place is checked alone; none stands in for another.
+    fn pick(&self, shown: &impl Fn(&str, &Passage, &str) -> bool) -> Option<Passage> {
+        match self {
+            Cand::One(r) => shown(&r.0, &r.1, &r.1.text).then(|| r.1.clone()),
+            Cand::Many(t, occs) => {
+                occs.iter()
+                    .find(|o| shown(&o.file, &o.passage, &t.1))
+                    .map(|o| Passage {
+                        text: t.1.clone(),
+                        ..o.passage.clone()
+                    })
+            }
+        }
+    }
+}
+
+/// What the rows `ids` of `ds` (the index's part searched by keyword and vector) stand for.
+async fn candidates(index: &OpenIndex, ds: &Dataset, ids: &[u64]) -> Result<HashMap<u64, Cand>> {
+    if !index.v2 {
+        let rows = ROWS.get(ds, ids, COLUMNS, |b| Ok(decode(b))).await?;
+        return Ok(ids
+            .iter()
+            .copied()
+            .zip(rows.into_iter().map(Cand::One))
+            .collect());
+    }
+    let texts = v2::text_rows(ds, ids).await?;
+    let keys: Vec<String> = texts
+        .iter()
+        .map(|t| t.0.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let occs: HashMap<String, Arc<Vec<Arc<v2::Occ>>>> = match &index.occurrences {
+        Some(o) => v2::occurrences_of(o, &keys)
+            .await?
+            .into_iter()
+            .map(|(k, v)| (k, Arc::new(v)))
+            .collect(),
+        None => HashMap::new(),
+    };
+    Ok(ids
+        .iter()
+        .copied()
+        .zip(texts)
+        .map(|(id, t)| {
+            let o = occs.get(&t.0).cloned().unwrap_or_default();
+            (id, Cand::Many(t, o))
+        })
+        .collect())
+}
+
+/// A search without text of the deduplicated layout: the occurrences `sql` keeps (at most [`MAX_SCAN_ROWS`]) that
+/// `shown` keeps, newest first, the first of each episode, until `k` episodes; into `out` by (episode, chunk).
+async fn newest_occurrences(
+    texts: &Dataset,
+    occ: &Dataset,
+    sql: Option<&str>,
+    k: usize,
+    shown: &impl Fn(&str, &Passage, &str) -> bool,
+    out: &mut HashMap<(String, i32), Passage>,
+) -> Result<()> {
+    let mut scan = occ.scan();
+    if let Some(f) = sql {
+        scan.filter(f)?;
+    }
+    scan.project(v2::OCC_COLUMNS)?
+        .limit(Some(MAX_SCAN_ROWS as i64), None)?;
+    let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
+    // Every check but the text's own (a forgotten sentence of its source), which needs the text.
+    let mut rows: Vec<v2::Occ> = batches
+        .iter()
+        .flat_map(v2::decode_occ)
+        .filter(|o| shown(&o.file, &o.passage, ""))
+        .collect();
+    rows.sort_by(|a, b| {
+        b.passage
+            .occurred_at
+            .cmp(&a.passage.occurred_at)
+            .then(a.passage.episode_id.cmp(&b.passage.episode_id))
+            .then(a.passage.chunk.cmp(&b.passage.chunk))
+    });
+    let mut settled: HashSet<String> = HashSet::new();
+    for window in rows.chunks(256) {
+        if settled.len() >= k {
+            break;
+        }
+        let keys: Vec<String> = window
+            .iter()
+            .filter(|o| !settled.contains(&o.passage.episode_id))
+            .map(|o| o.key.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let text = v2::texts_of(texts, &keys).await?;
+        for o in window {
+            if settled.contains(&o.passage.episode_id) {
+                continue;
+            }
+            let Some(t) = text.get(&o.key) else {
+                continue;
+            };
+            if shown(&o.file, &o.passage, t) {
+                settled.insert(o.passage.episode_id.clone());
+                out.insert(
+                    (o.passage.episode_id.clone(), o.passage.chunk),
+                    Passage {
+                        text: t.clone(),
+                        ..o.passage.clone()
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reciprocal-rank fusion of the keyword and vector rankings, as for facts, over episodes: each
@@ -1905,7 +2146,8 @@ pub fn tail_held() -> ((usize, usize), (usize, usize), usize) {
 }
 
 pub fn held() -> (usize, usize) {
-    (OPEN.lock().unwrap().len(), ROWS.len())
+    let (texts, occurrences) = v2::held();
+    (OPEN.lock().unwrap().len(), ROWS.len() + texts + occurrences)
 }
 
 pub fn forget_open(prefix: &str) {
@@ -1914,4 +2156,5 @@ pub fn forget_open(prefix: &str) {
     open.retain(|k, _| !k.starts_with(prefix));
     // Their rows (forgotten source text among them) leave memory with them.
     ROWS.clear();
+    v2::clear_rows();
 }

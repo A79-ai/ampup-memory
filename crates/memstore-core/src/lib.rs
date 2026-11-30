@@ -4119,7 +4119,7 @@ impl Session {
             };
             search::IndexPin {
                 facts: pinned(&i.facts, search::config()),
-                passages: pinned(&i.passages, search::passages::config(store)),
+                passages: pinned(&i.passages, search::passages::config_of(store, &i.passages)),
             }
         });
         if pin.heads == self.vis.heads {

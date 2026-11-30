@@ -42,7 +42,7 @@ pub async fn status(store: &Store, scope: &Scope) -> Result<Value> {
     let heads = store.branch_heads(scope).await?;
     let (fdir, pdir) = (
         super::dir_uri(store, scope),
-        super::passages::dir_uri(store, scope),
+        super::passages::read_dir_uri(store, scope).await?,
     );
     let (fcov, pcov) = (super::coverage(&fdir).await?, super::coverage(&pdir).await?);
 
@@ -93,7 +93,7 @@ pub async fn status(store: &Store, scope: &Scope) -> Result<Value> {
         "up_to_date": up,
         "facts": part(super::config(), &fdir, fcov.last(), fc,
                       json!({"files": tail.len(), "rows": fact_rows})),
-        "passages": part(super::passages::config(store), &pdir, pcov.last(), pc,
+        "passages": part(pcov.last().map_or_else(|| super::passages::config(store), |c| c.config.clone()), &pdir, pcov.last(), pc,
                          json!({"files": ptail.len(), "episodes": episode_rows})),
     }))
 }
@@ -376,7 +376,10 @@ pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Value>> {
         store.index_base().trim_end_matches('/'),
         scope.namespace()
     );
-    let current = [super::dir_name(), super::passages::dir_name(store)];
+    let mut current = vec![super::dir_name(), super::passages::dir_name(store)];
+    if super::passages::v2::mode() != super::passages::v2::Mode::Off {
+        current.push(super::passages::v2::dir_name(store));
+    }
     let mut out = vec![];
     for name in super::subdirs(&root).await? {
         let dir = format!("{root}/{name}");
@@ -400,7 +403,10 @@ pub async fn drop_dir(store: &Store, scope: &Scope, name: &str) -> Result<()> {
         "bad index directory {name:?}"
     );
     anyhow::ensure!(
-        name != super::dir_name() && name != super::passages::dir_name(store),
+        name != super::dir_name()
+            && name != super::passages::dir_name(store)
+            && (super::passages::v2::mode() == super::passages::v2::Mode::Off
+                || name != super::passages::v2::dir_name(store)),
         "{name} is the index this configuration reads: change the configuration before dropping it"
     );
     let root = format!(
