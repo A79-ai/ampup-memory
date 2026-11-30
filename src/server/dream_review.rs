@@ -612,8 +612,15 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
             facts: fs,
             readable: all_read,
             text: None,
+            // A copies prune's rows (thousands of ids) aren't held for a list: an undo reads them again.
             pruned: match kind {
-                "prune" => b.clone(),
+                "prune" => {
+                    let mut b = b.clone();
+                    if let Some(o) = b.as_object_mut() {
+                        o.remove("rows");
+                    }
+                    b
+                }
                 _ => Value::Null,
             },
             review,
@@ -717,6 +724,18 @@ fn summary(d: &Decision) -> String {
             ),
             _ => "Gave a thing another name it goes by.".into(),
         },
+        "prune" if d.pruned["class"] == crate::prune::COPIED => {
+            let n = d.pruned["passages"].as_u64().unwrap_or(0);
+            let texts = d.pruned["texts"].as_u64().unwrap_or(0);
+            let mb = d.pruned["bytes"].as_u64().unwrap_or(0) as f64 / 1_048_576.0;
+            format!(
+                "Took {n} passage{} out of search ({mb:.1} MB, {texts} distinct text{}): word-for-word copies of what \
+                 another source holds for the same people, which search still finds there. The episodes holding them \
+                 are unchanged.",
+                if n == 1 { "" } else { "s" },
+                if texts == 1 { "" } else { "s" }
+            )
+        }
         "prune" => {
             let n = d.pruned["episodes"].as_array().map_or(0, Vec::len);
             let mb = d.pruned["bytes"].as_u64().unwrap_or(0) as f64 / 1_048_576.0;
@@ -764,6 +783,7 @@ fn view(d: &Decision, why: Option<&String>, shared_at: usize) -> Value {
         "facts": facts,
         "reviewed": d.review.as_ref().map(|r| json!({"action": r["action"], "by": r["by"], "at": r["at"]})),
         "undo_until": d.pruned["until"],
+        "prune_class": d.pruned["class"],
         "can_undo": d.allows(Action::Undo),
         "can_apply": d.allows(Action::Apply),
         "can_dismiss": d.allows(Action::Dismiss),
@@ -1050,19 +1070,19 @@ async fn review(
             .context("the decision applies, but who applied it wasn't recorded")?;
     } else {
         reviewed.await?;
-        // A prune undone brings its versions back before its record says so: one failing between them leaves the
-        // record standing, to be undone again (and the review keeps the next pass from pruning them again).
+        // A prune undone brings its versions (or its passages) back before its record says so: one failing between
+        // them leaves the record standing, to be undone again (and the review keeps the next pass from pruning them
+        // again).
         if d.kind == "prune" {
-            let ids: Vec<String> = d.pruned["episodes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect();
-            crate::prune::restore(store, scope, who.user(), &ids)
+            let record = store
+                .episode_bodies(scope, vec![d.id.clone()])
+                .await?
+                .remove(&d.id)
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .context("the prune's record couldn't be read: undo it again")?;
+            crate::prune::undo(store, scope, who.user(), &record)
                 .await
-                .context("the pruned versions are not back: undo it again")?;
+                .context("what it pruned is not back: undo it again")?;
         }
         changed.await.with_context(|| {
             format!(

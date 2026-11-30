@@ -653,6 +653,9 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     // doesn't bring its passages back ([`drop_episodes`] took them out).
     let vis = store.visibility(scope, crate::MAIN).await?;
     let retired = vis.superseded();
+    // Chunks a prune took out as copies of what another source holds for the same readers ([`pruned_copies`]) stay
+    // out of any file written again, as long as the prune stands.
+    let copies = pruned_copies(store, scope, &vis).await?;
     let mut at: HashMap<&String, usize> = fresh
         .iter()
         .map(|(k, _)| (*k, progress.written(k)))
@@ -688,10 +691,14 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             let Some(body) = bodies.get(&r.id) else {
                 continue;
             };
+            let pruned = copies.get(&r.id);
             for (i, text) in chunks_with(&String::from_utf8_lossy(body), store.chunking())
                 .into_iter()
                 .enumerate()
             {
+                if pruned.is_some_and(|c| c.contains(&(i as i32))) {
+                    continue;
+                }
                 out.push((file.clone(), r.commit.clone(), passage(r, i as i32, text)));
             }
         }
@@ -735,7 +742,33 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             resumed + n_episodes
         );
     }
-    if let Some(mut ds) = open(&p_uri).await? {
+    index_rows(&p_uri).await?;
+    let marks = RecordBatch::try_new(
+        search::files_schema(),
+        vec![Arc::new(StringArray::from_iter_values(
+            fresh.iter().map(|(k, _)| k.as_str()),
+        ))],
+    )?;
+    append(&f_uri, vec![marks], search::files_schema()).await?;
+    progress.clear().await?;
+    {
+        let mut open = OPEN.lock().unwrap();
+        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        open.remove(&p_uri);
+    }
+    record_coverage(store, scope, heads).await?;
+    for (part, name) in [(&p_uri, "passages"), (&f_uri, "files")] {
+        if let Some(ds) = open(part).await? {
+            search::drop_old_versions(&ds, &dir_uri(store, scope), name).await;
+        }
+    }
+    Ok((n_out, fresh.len(), n_missing))
+}
+
+/// Index the rows a part's files hold that its indexes don't yet: keyword, vector (once there are enough rows) and
+/// the scalar indexes, each a delta beside the one before.
+async fn index_rows(p_uri: &str) -> Result<()> {
+    if let Some(mut ds) = open(p_uri).await? {
         search::build_index(
             &mut ds,
             &["text"],
@@ -772,26 +805,7 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         }
         search::tidy(&mut ds, search::Tidy::Update).await?;
     }
-    let marks = RecordBatch::try_new(
-        search::files_schema(),
-        vec![Arc::new(StringArray::from_iter_values(
-            fresh.iter().map(|(k, _)| k.as_str()),
-        ))],
-    )?;
-    append(&f_uri, vec![marks], search::files_schema()).await?;
-    progress.clear().await?;
-    {
-        let mut open = OPEN.lock().unwrap();
-        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        open.remove(&p_uri);
-    }
-    record_coverage(store, scope, heads).await?;
-    for (part, name) in [(&p_uri, "passages"), (&f_uri, "files")] {
-        if let Some(ds) = open(part).await? {
-            search::drop_old_versions(&ds, &dir_uri(store, scope), name).await;
-        }
-    }
-    Ok((n_out, fresh.len(), n_missing))
+    Ok(())
 }
 
 /// The nightly window's tidy of a scope's passage index, as [`search::tidy_night`] tidies its facts index.
@@ -2244,6 +2258,350 @@ pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Resu
         search::record_tidied(&dir_uri(store, scope), versions).await?;
     }
     Ok(dropped + occurrences)
+}
+
+/// The source of dreaming's prune records (`memstore::prune`).
+pub const PRUNE_SOURCE: &str = "dream:prune";
+/// Where a prune records what it took out, for one set of readers: `dream/prune/<key>`.
+pub const PRUNE_KEY: &str = "dream/prune/";
+/// A prune's class for passages a source holds word for word that another source holds for the same readers.
+pub const COPIES: &str = "copied_passage";
+
+/// The rows a `copied_passage` prune's record names: `(episode, chunk, text key)`, the key 32 hex characters of the
+/// text's hash ([`search::text_hash`]). Empty for a record of another class.
+pub fn copy_rows(body: &serde_json::Value) -> Vec<(String, i32, String)> {
+    if body["class"] != COPIES {
+        return vec![];
+    }
+    body["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .filter_map(|r| {
+            let mut p = r.split(':');
+            let (e, c, k) = (p.next()?, p.next()?.parse().ok()?, p.next()?);
+            Some((e.to_string(), c, k.to_string()))
+        })
+        .collect()
+}
+
+/// A row as a prune's record names it.
+pub fn copy_row(episode: &str, chunk: i32, key: &[u8; 16]) -> String {
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{episode}:{chunk}:{hex}")
+}
+
+/// A prune record's chunks, (episode, chunk).
+type Chunks = Arc<Vec<(String, i32)>>;
+/// The rows each standing prune record names, by record (records are written once: a new version is another id).
+static COPY_RECORDS: std::sync::LazyLock<Mutex<HashMap<String, Chunks>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The chunks standing `copied_passage` prunes took out of `scope`'s passage index, by episode: the newest version of
+/// each prune record (source [`PRUNE_SOURCE`], document under [`PRUNE_KEY`]) while it applies to anyone (an undo
+/// takes it from everyone). An update leaves them out of every file it writes again; a chunk the prune gives back
+/// ([`restore_rows`]) leaves the record's next version first.
+pub async fn pruned_copies(
+    store: &Store,
+    scope: &Scope,
+    vis: &Vis,
+) -> Result<HashMap<String, HashSet<i32>>> {
+    let records = store
+        .current_episodes_seen_where(scope, vis, |source, document| {
+            source == PRUNE_SOURCE && document.is_some_and(|d| d.starts_with(PRUNE_KEY))
+        })
+        .await?;
+    let mut newest: HashMap<&str, &crate::Episode> = HashMap::new();
+    for e in records.values() {
+        let d = e.document.as_deref().unwrap_or_default();
+        if newest
+            .get(d)
+            .is_none_or(|n| (n.occurred_at, n.recorded_at) < (e.occurred_at, e.recorded_at))
+        {
+            newest.insert(d, e);
+        }
+    }
+    let standing: Vec<String> = newest
+        .into_values()
+        .filter(|e| !e.acl.is_empty() && !e.acl.iter().all(|a| a == crate::FORGOTTEN))
+        .map(|e| e.episode_id.clone())
+        .collect();
+    let missing: Vec<String> = {
+        let held = COPY_RECORDS.lock().unwrap();
+        standing
+            .iter()
+            .filter(|id| !held.contains_key(*id))
+            .cloned()
+            .collect()
+    };
+    if !missing.is_empty() {
+        let bodies = store.episode_bodies(scope, missing).await?;
+        let mut held = COPY_RECORDS.lock().unwrap();
+        for (id, b) in bodies {
+            let v: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+            let rows = copy_rows(&v).into_iter().map(|(e, c, _)| (e, c)).collect();
+            held.insert(id, Arc::new(rows));
+        }
+    }
+    let held = COPY_RECORDS.lock().unwrap();
+    let mut out: HashMap<String, HashSet<i32>> = HashMap::new();
+    for id in &standing {
+        // One not read yet is read again next time: until then its chunks are only indexed as any other's.
+        let Some(rows) = held.get(id) else {
+            eprintln!("memstore: a prune record of {scope} couldn't be read");
+            continue;
+        };
+        for (e, c) in rows.iter() {
+            out.entry(e.clone()).or_default().insert(*c);
+        }
+    }
+    Ok(out)
+}
+
+/// An episode whose rows a scope's passage index holds, as [`text_rows`] reads them.
+#[derive(Clone, Debug)]
+pub struct TextEpisode {
+    pub id: String,
+    pub source: String,
+    pub source_kind: String,
+    pub about: Vec<String>,
+    pub occurred_at: i64,
+}
+
+/// A passage row by its text's key ([`search::text_hash`]), its episode an index into [`TextRows::episodes`].
+#[derive(Clone, Copy, Debug)]
+pub struct TextRow {
+    pub episode: u32,
+    pub chunk: i32,
+    pub key: [u8; 16],
+    pub bytes: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct TextRows {
+    pub episodes: Vec<TextEpisode>,
+    pub rows: Vec<TextRow>,
+}
+
+/// Every row of `scope`'s passage index (the first layout, which every server writes), by its text's key and not
+/// its text: what a prune weighs copies with. A row written twice counts once.
+pub async fn text_rows(store: &Store, scope: &Scope) -> Result<TextRows> {
+    let mut out = TextRows::default();
+    let Some(ds) = open(&uri(store, scope, "passages")).await? else {
+        return Ok(out);
+    };
+    let mut scan = ds.scan();
+    scan.project(&[
+        "data_file",
+        "episode_id",
+        "chunk",
+        "source",
+        "source_kind",
+        "occurred_at",
+        "about",
+        "text",
+    ])?;
+    let mut batches = scan.try_into_stream().await?;
+    let mut ids: HashMap<String, u32> = HashMap::new();
+    let mut seen: HashSet<(u32, i32)> = HashSet::new();
+    while let Some(b) = batches.try_next().await? {
+        for (_, p) in decode(&b) {
+            let n = ids.len() as u32;
+            let e = *ids.entry(p.episode_id.clone()).or_insert_with(|| {
+                out.episodes.push(TextEpisode {
+                    id: p.episode_id.clone(),
+                    source: p.source.clone(),
+                    source_kind: p.source_kind.clone(),
+                    about: p.about.clone(),
+                    occurred_at: p.occurred_at,
+                });
+                n
+            });
+            if seen.insert((e, p.chunk)) {
+                out.rows.push(TextRow {
+                    episode: e,
+                    chunk: p.chunk,
+                    key: search::text_hash(&p.text),
+                    bytes: p.text.len() as u32,
+                });
+            }
+        }
+        crate::priority::pause_for_reads().await;
+    }
+    Ok(out)
+}
+
+/// The source kind and subjects of each of `ids` its passage rows are written with, from the episodes table (the
+/// rows of one with none in the index).
+pub async fn episode_meta(
+    store: &Store,
+    scope: &Scope,
+    ids: &HashSet<&str>,
+) -> Result<HashMap<String, (String, Vec<String>)>> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    for bs in store.episode_files(scope).await?.values() {
+        for r in bs.iter().flat_map(episode_rows) {
+            if ids.contains(r.id.as_str()) {
+                out.insert(r.id, (source_kind(&r.source), r.about));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Take these chunks (episode, chunk) out of `scope`'s passage index now (the first layout's: the deduplicated
+/// one holds each text once already): copies of what another source holds for the same readers, which a prune
+/// took out (`memstore::prune`). The update leaves them out of any file it writes again while the prune stands
+/// ([`pruned_copies`]). Returns the rows deleted. The caller holds the scope's index turn.
+pub async fn drop_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) -> Result<usize> {
+    store.check_fence()?;
+    let p_uri = uri(store, scope, "passages");
+    let Some(ds) = open(&p_uri).await? else {
+        return Ok(0);
+    };
+    let mut by: std::collections::BTreeMap<&str, BTreeSet<i32>> = Default::default();
+    for (e, c) in rows {
+        by.entry(e.as_str()).or_default().insert(*c);
+    }
+    let by: Vec<(&str, BTreeSet<i32>)> = by.into_iter().collect();
+    let before = ds.count_rows(None).await?;
+    let mut last = None;
+    for part in by.chunks(200) {
+        // The episodes first, which their index finds, then each one's chunks.
+        let ids: Vec<String> = part.iter().map(|(e, _)| lit(e)).collect();
+        let each = part
+            .iter()
+            .map(|(e, cs)| {
+                let cs: Vec<String> = cs.iter().map(i32::to_string).collect();
+                format!("(episode_id = {} AND chunk IN ({}))", lit(e), cs.join(", "))
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let filter = format!("episode_id IN ({}) AND ({each})", ids.join(", "));
+        last = Some(
+            search::retrying(&format!("drop copies from {p_uri}"), || {
+                let (d, filter) = (ds.clone(), filter.clone());
+                async move {
+                    let mut d = search::at_newest(d).await?;
+                    d.delete(&filter).await?;
+                    Ok(d)
+                }
+            })
+            .await?,
+        );
+    }
+    let Some(d) = last else {
+        return Ok(0);
+    };
+    let dropped = before.saturating_sub(d.count_rows(None).await?);
+    {
+        let mut open = OPEN.lock().unwrap();
+        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        open.remove(&p_uri);
+    }
+    ROWS.clear();
+    if dropped > 0 {
+        let versions = [("passages".to_string(), d.version().version)].into();
+        search::record_tidied(&dir_uri(store, scope), versions).await?;
+    }
+    Ok(dropped)
+}
+
+/// Write these chunks (episode, chunk) into `scope`'s passage index again, from their episodes' text as it is now:
+/// copies a prune took out whose prune was undone, or whose text no other row holds for their readers any more
+/// (the one that did was forgotten, deleted, retired or read by others since). Only an episode current and read by
+/// someone, in a file the index covers, is written (one in a file it doesn't is written by the next update); its
+/// chunks already there are written once. Returns the rows written. The caller holds the scope's index turn.
+pub async fn restore_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) -> Result<usize> {
+    store.check_fence()?;
+    let (p_uri, f_uri) = (uri(store, scope, "passages"), uri(store, scope, "files"));
+    let Some(f) = open(&f_uri).await? else {
+        return Ok(0);
+    };
+    let held = search::covered(&f).await?;
+    let vis = store.visibility(scope, crate::MAIN).await?;
+    let mut wanted: HashMap<&str, BTreeSet<i32>> = HashMap::new();
+    for (e, c) in rows {
+        // Never the text of one forgotten, deleted or retired: only what its readers read now.
+        let readable = vis
+            .acls
+            .get(e)
+            .is_some_and(|a| !a.is_empty() && !a.iter().all(|a| a == crate::FORGOTTEN));
+        if readable && !vis.superseded().contains_key(e) {
+            wanted.entry(e.as_str()).or_default().insert(*c);
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(0);
+    }
+    // Each episode's newest row in a file the index covers, and that file.
+    let mut found: HashMap<String, (i64, String, EpisodeRow)> = HashMap::new();
+    for (k, bs) in store.episode_files(scope).await?.iter() {
+        if !held.contains(k) {
+            continue;
+        }
+        for b in bs.iter() {
+            let recorded = crate::timestamps(b, "recorded_at");
+            for (i, r) in rows_at(b, false) {
+                if !wanted.contains_key(r.id.as_str()) {
+                    continue;
+                }
+                let at = recorded[i].unwrap_or(i64::MIN);
+                if found.get(&r.id).is_none_or(|(t, _, _)| *t <= at) {
+                    found.insert(r.id.clone(), (at, k.clone(), r));
+                }
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(0);
+    }
+    let pairs: Vec<(String, i32)> = found
+        .keys()
+        .flat_map(|e| wanted[e.as_str()].iter().map(|c| (e.clone(), *c)))
+        .collect();
+    drop_rows(store, scope, &pairs).await?;
+    let bodies = store
+        .episode_bodies(scope, found.keys().cloned().collect())
+        .await?;
+    let mut out: Vec<(String, String, Passage)> = vec![];
+    for (id, (_, file, r)) in &found {
+        let Some(body) = bodies.get(id) else {
+            continue;
+        };
+        let chunks = chunks_with(&String::from_utf8_lossy(body), store.chunking());
+        for c in &wanted[id.as_str()] {
+            if let Some(text) = chunks.get(*c as usize) {
+                out.push((file.clone(), r.commit.clone(), passage(r, *c, text.clone())));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Ok(0);
+    }
+    let texts: Vec<String> = out.iter().map(|r| r.2.text.clone()).collect();
+    let mut batches = vec![];
+    for (part, texts) in out.chunks(4096).zip(texts.chunks(4096)) {
+        let vecs = search::embed_cache::embed_cached(texts.to_vec()).await?;
+        batches.push(to_batch(part, vecs)?);
+    }
+    append(&p_uri, batches, schema()).await?;
+    index_rows(&p_uri).await?;
+    {
+        let mut open = OPEN.lock().unwrap();
+        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        open.remove(&p_uri);
+    }
+    ROWS.clear();
+    if let Some(d) = open(&p_uri).await? {
+        let versions = [("passages".to_string(), d.version().version)].into();
+        search::record_tidied(&dir_uri(store, scope), versions).await?;
+    }
+    Ok(out.len())
 }
 
 pub fn forget_open(prefix: &str) {

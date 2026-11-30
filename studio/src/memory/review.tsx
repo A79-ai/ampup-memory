@@ -1066,7 +1066,12 @@ export function DreamCard({
             "Let go by the dream: what it rested on was forgotten or no longer stands."
           ) : d.kind === "prune" && d.undo_until ? (
             <span title={d.by}>
-              By the dream · {d.can_undo ? `can be undone until ${when(d.undo_until)}` : "its text is gone for good"}
+              By the dream ·{" "}
+              {d.can_undo
+                ? `can be undone until ${when(d.undo_until)}`
+                : d.prune_class === "copied_passage"
+                  ? "it can no longer be undone"
+                  : "its text is gone for good"}
             </span>
           ) : (
             <span title={d.by}>{d.kind === "share" ? "By the memory" : "By the dream"}</span>

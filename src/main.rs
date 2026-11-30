@@ -375,7 +375,8 @@ enum Cmd {
         #[arg(long, requires = "notes")]
         person: Option<String>,
         /// Plan the prune instead: what memory holds twice and is no one's content (older versions of a session's
-        /// note that a newer one holds whole), as JSON, with sizes and ids and no text. Needs --dry-run
+        /// note that a newer one holds whole, and passages another source holds word for word for the same readers),
+        /// as JSON, with sizes and ids and no text. Needs --dry-run
         #[arg(long, conflicts_with = "notes", requires = "dry_run")]
         prune: bool,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
@@ -2262,6 +2263,15 @@ async fn prune_plan(store: &Store, scope: &str) -> Result<()> {
     let p = memstore::prune::plan(store, &Scope::parse(scope)?).await?;
     for c in &p.candidates {
         println!("{}", serde_json::to_string(c)?);
+    }
+    for c in &p.copies {
+        println!("{}", serde_json::to_string(c)?);
+    }
+    for r in &p.restore {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({"restore": r}))?
+        );
     }
     eprintln!("{}", p.summary());
     Ok(())

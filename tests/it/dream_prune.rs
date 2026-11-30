@@ -275,15 +275,11 @@ async fn admin_op(s: &str, bearer: &str, req: Value) -> Value {
     serde_json::from_str::<Value>(&body).unwrap()["result"].clone()
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_pruned_version_is_served_to_no_one_undone_exactly_and_its_copy_goes_with_its_person_and_org()
- {
-    if !crate::own_process(
-        "dream_prune::a_pruned_version_is_served_to_no_one_undone_exactly_and_its_copy_goes_with_its_person_and_org",
-    ) {
-        return;
-    }
-    // The server's own sweep only plans here: the test prunes when it means to.
+/// A real `memstore serve` on a local catalog, with org acme (alice its admin; bob, carol, dan and erin members): the
+/// store's directory, the store, the server's address and the identity provider. The server's own sweep only plans
+/// (`AMPUP_MEMORY_PRUNE=dry-run`): a test prunes when it means to. Call it alone in its process.
+async fn serve_acme() -> (tempfile::TempDir, Store, String, String) {
+    // SAFETY: alone in its process.
     unsafe { std::env::set_var("AMPUP_MEMORY_PRUNE", "dry-run") };
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
@@ -318,9 +314,8 @@ async fn a_pruned_version_is_served_to_no_one_undone_exactly_and_its_copy_goes_w
         },
     ));
     let s = format!("http://127.0.0.1:{port}");
-    let s = s.as_str();
     let up = Instant::now();
-    while reqwest::Client::new().get(s).send().await.is_err() {
+    while reqwest::Client::new().get(&s).send().await.is_err() {
         assert!(
             up.elapsed() < Duration::from_secs(30),
             "server never came up"
@@ -328,7 +323,7 @@ async fn a_pruned_version_is_served_to_no_one_undone_exactly_and_its_copy_goes_w
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     admin(
-        s,
+        &s,
         json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
     )
     .await;
@@ -337,14 +332,30 @@ async fn a_pruned_version_is_served_to_no_one_undone_exactly_and_its_copy_goes_w
         .map(|m| json!({"user": format!("{m}@acme.com")}))
         .collect();
     admin(
-        s,
+        &s,
         json!({"op": "invite", "org": "acme", "members": members}),
     )
     .await;
+    store
+        .ensure_scope(&Scope::org("acme").unwrap())
+        .await
+        .unwrap();
+    (dir, store, s, issuer)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pruned_version_is_served_to_no_one_undone_exactly_and_its_copy_goes_with_its_person_and_org()
+ {
+    if !crate::own_process(
+        "dream_prune::a_pruned_version_is_served_to_no_one_undone_exactly_and_its_copy_goes_with_its_person_and_org",
+    ) {
+        return;
+    }
+    let (dir, store, s, issuer) = serve_acme().await;
+    let s = s.as_str();
     let [alice, bob, carol, erin] =
         ["alice", "bob", "carol", "erin"].map(|p| id_token(&issuer, &format!("{p}@acme.com")));
     let acme = Scope::org("acme").unwrap();
-    store.ensure_scope(&acme).await.unwrap();
     let (b, c, d, e) = (
         ["user:bob@acme.com"],
         ["user:carol@acme.com"],
@@ -586,4 +597,231 @@ async fn a_prunes_kept_text_is_deleted_when_its_undo_window_closes() {
     let vis = store.visibility(&scope, MAIN).await.unwrap();
     assert!(!vis.can_see_episode(&old, &Principal::new("bob@acme.com", &[])));
     assert_eq!(memstore::prune::expire(&store, &scope).await.unwrap(), 0);
+}
+
+/// The rows of `id` the passage index holds (its chunks), whoever may read them.
+async fn indexed(store: &Store, scope: &Scope, id: &str) -> Vec<i32> {
+    let t = passages::text_rows(store, scope).await.unwrap();
+    t.rows
+        .iter()
+        .filter(|r| t.episodes[r.episode as usize].id == id)
+        .map(|r| r.chunk)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_copy_stands_in_only_for_its_own_readers_and_goes_with_its_source() {
+    if !crate::own_process(
+        "dream_prune::a_kept_copy_stands_in_only_for_its_own_readers_and_goes_with_its_source",
+    ) {
+        return;
+    }
+    let (dir, store, s, issuer) = serve_acme().await;
+    let s = s.as_str();
+    let [alice, bob, carol] =
+        ["alice", "bob", "carol"].map(|p| id_token(&issuer, &format!("{p}@acme.com")));
+    let acme = Scope::org("acme").unwrap();
+    let (b, c) = (["user:bob@acme.com"], ["user:carol@acme.com"]);
+
+    // One skill's text copied whole into two of bob's sessions and one of carol's; another copied into two of bob's.
+    let skill = "xqcopiedskill when a checkout fails, trace it to the flag change that caused it";
+    let other = "xqcopiedother convert the reported time to UTC before reading any metric";
+    // Each its own episode, as a source's write is (the same words from two sources are two episodes).
+    let one = |person: &str, session: &str, body: &str, acl: &[&str], at: i64| {
+        let source = format!("mcp:remember_memory:{person}:claude-code:billing:{session}");
+        let mut e = Episode::sourced(&source, body.as_bytes(), acl);
+        e.occurred_at = at;
+        e
+    };
+    let t0 = 1_700_000_000_000_000;
+    let copy = one("bob@acme.com", "sess-0201", skill, &b, t0);
+    let kept = one("bob@acme.com", "sess-0202", skill, &b, t0 + 1_000_000);
+    let carols = one("carol@acme.com", "sess-0203", skill, &c, t0 + 2_000_000);
+    let doomed = one("bob@acme.com", "sess-0204", other, &b, t0);
+    let other_kept = one("bob@acme.com", "sess-0205", other, &b, t0 + 1_000_000);
+    let all = [&copy, &kept, &carols, &doomed, &other_kept].map(|e| (*e).clone());
+    store.commit(&acme, "test", &all, &[]).await.unwrap();
+    passages::update(&store, &acme).await.unwrap();
+    let short = |id: &str| id[..16].to_string();
+
+    // Bob's older copies go, each held by his newer one; carol's copy is read by someone else, so it stands for no
+    // one but her and stays.
+    let plan = memstore::prune::plan(&store, &acme).await.unwrap();
+    let mut planned: Vec<(&str, &str)> = plan
+        .copies
+        .iter()
+        .map(|c| (c.episode.as_str(), c.held_by.as_str()))
+        .collect();
+    planned.sort();
+    let mut want = vec![
+        (copy.episode_id.as_str(), kept.episode_id.as_str()),
+        (doomed.episode_id.as_str(), other_kept.episode_id.as_str()),
+    ];
+    want.sort();
+    assert_eq!(planned, want, "{}", plan.summary());
+    let applied = memstore::prune::apply(&store, &acme, &plan).await.unwrap();
+    assert_eq!(
+        (applied.copy_records, applied.copies),
+        (1, 2),
+        "{applied:?}"
+    );
+    assert_eq!(
+        indexed(&store, &acme, &copy.episode_id).await,
+        Vec::<i32>::new()
+    );
+
+    // No one finds through the kept copy what they couldn't read: carol finds her own, alice none, bob his kept one.
+    eventually!("carol finds her copy", {
+        let found = search(s, &carol, "xqcopiedskill checkout flag change").await;
+        (found.contains(&short(&carols.episode_id)), found)
+    });
+    let found = search(s, &carol, "xqcopiedskill checkout flag change").await;
+    for id in [&copy.episode_id, &kept.episode_id] {
+        assert!(
+            !found.contains(&short(id)),
+            "carol found bob's copy: {found}"
+        );
+    }
+    let found = search(s, &alice, "xqcopiedskill checkout flag change").await;
+    for id in [&copy.episode_id, &kept.episode_id, &carols.episode_id] {
+        assert!(
+            !found.contains(&short(id)),
+            "alice found a copy she can't read: {found}"
+        );
+    }
+    let found = search(s, &bob, "xqcopiedskill checkout flag change").await;
+    assert!(
+        found.contains(&short(&kept.episode_id)),
+        "bob lost the skill: {found}"
+    );
+    assert!(
+        !found.contains(&short(&carols.episode_id)),
+        "bob found carol's copy: {found}"
+    );
+    // The pruned copy is whole for its reader: only search stopped serving it twice.
+    assert!(
+        episode(s, &bob, &copy.episode_id)
+            .await
+            .contains("xqcopiedskill")
+    );
+
+    // Bob forgets the copy kept: no one finds it any more, and the next pass gives his other copy its row back, from
+    // its own text, for him alone.
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &bob,
+        "forget_memory",
+        json!({"episode_id": kept.episode_id}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    eventually!("the forgotten copy leaves bob's search", {
+        let found = search(s, &bob, "xqcopiedskill checkout flag change").await;
+        (!found.contains(&short(&kept.episode_id)), found)
+    });
+    let plan = memstore::prune::plan(&store, &acme).await.unwrap();
+    assert_eq!(plan.restore.len(), 1, "{}", plan.summary());
+    assert!(plan.copies.is_empty(), "{}", plan.summary());
+    let applied = memstore::prune::apply(&store, &acme, &plan).await.unwrap();
+    assert_eq!(applied.restored, 1, "{applied:?}");
+    assert_eq!(indexed(&store, &acme, &copy.episode_id).await, vec![0]);
+    // Written again whole, it stays: an update writing its file again keeps it.
+    passages::update(&store, &acme).await.unwrap();
+    eventually!("bob finds the skill through his other copy", {
+        let found = search(s, &bob, "xqcopiedskill checkout flag change").await;
+        (
+            found.contains(&short(&copy.episode_id)) && !found.contains(&short(&kept.episode_id)),
+            found,
+        )
+    });
+    for (who, bearer) in [("carol", &carol), ("alice", &alice)] {
+        let found = search(s, bearer, "xqcopiedskill checkout flag change").await;
+        for id in [&copy.episode_id, &kept.episode_id] {
+            assert!(
+                !found.contains(&short(id)),
+                "{who} found bob's copy: {found}"
+            );
+        }
+    }
+
+    // Bob forgets a copy the prune took out; undoing the prune then brings none of it back.
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &bob,
+        "forget_memory",
+        json!({"episode_id": doomed.episode_id}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    let listed = admin_op(
+        s,
+        &alice,
+        json!({"op": "dream_decisions", "org": "acme", "kind": "prune"}),
+    )
+    .await;
+    let decisions = listed["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 1, "{listed}");
+    assert!(!listed.to_string().contains("xqcopied"), "{listed}");
+    let undone = admin_op(
+        s,
+        &alice,
+        json!({"op": "undo_dream_decision", "org": "acme", "id": decisions[0]["id"]}),
+    )
+    .await;
+    assert_eq!(undone["status"], "undone", "{undone}");
+    assert_eq!(
+        indexed(&store, &acme, &doomed.episode_id).await,
+        Vec::<i32>::new()
+    );
+    passages::update(&store, &acme).await.unwrap();
+    let plan = memstore::prune::plan(&store, &acme).await.unwrap();
+    assert!(
+        plan.restore.is_empty() && plan.copies.is_empty(),
+        "{}",
+        plan.summary()
+    );
+    assert_eq!(
+        indexed(&store, &acme, &doomed.episode_id).await,
+        Vec::<i32>::new()
+    );
+    let found = search(s, &bob, "xqcopiedother reported time UTC metric").await;
+    assert!(
+        !found.contains(&short(&doomed.episode_id)),
+        "a forgotten copy came back: {found}"
+    );
+    assert!(
+        found.contains(&short(&other_kept.episode_id)),
+        "bob lost the other text: {found}"
+    );
+
+    // Forgetting bob deletes his copies' text, the rows written back among them, from every file.
+    assert!(!files_with(dir.path(), "xqcopiedother").is_empty());
+    admin_op(
+        s,
+        ADMIN_KEY,
+        json!({"op": "forget_user", "user": "bob@acme.com", "org": "acme"}),
+    )
+    .await;
+    assert_eq!(
+        files_with(dir.path(), "xqcopiedother"),
+        Vec::<PathBuf>::new()
+    );
+    for id in [
+        &copy.episode_id,
+        &kept.episode_id,
+        &doomed.episode_id,
+        &other_kept.episode_id,
+    ] {
+        assert!(
+            indexed(&store, &acme, id).await.is_empty(),
+            "a row of bob's outlived him"
+        );
+    }
+    let found = search(s, &carol, "xqcopiedskill checkout flag change").await;
+    assert!(
+        found.contains(&short(&carols.episode_id)),
+        "carol lost her copy: {found}"
+    );
 }
