@@ -413,6 +413,11 @@ const PING: Duration = Duration::from_secs(10);
 pub(super) struct Streamed(Arc<Mutex<Option<UnboundedReceiver<Value>>>>);
 
 impl Streamed {
+    /// Events sent on `rx` as they come: a run's here ([`start`]), or another cell's passed on (`cell::forward`).
+    pub(super) fn new(rx: UnboundedReceiver<Value>) -> Self {
+        Streamed(Arc::new(Mutex::new(Some(rx))))
+    }
+
     /// The events, once: the first caller takes them.
     pub(super) fn take(&self) -> Option<Lines> {
         self.0.lock().unwrap().take().map(Lines)
@@ -487,5 +492,5 @@ pub(super) fn start(
         };
         let _ = tx.send(last);
     }));
-    Streamed(Arc::new(Mutex::new(Some(rx))))
+    Streamed::new(rx)
 }
