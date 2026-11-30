@@ -3102,6 +3102,7 @@ async fn run_with(
                 [
                     "goals/",
                     crate::compile::SKILLS,
+                    crate::compile::CANDIDATES,
                     crate::compile::AIP,
                     crate::profile::PREFIX,
                     crate::notes_dream::PREFIX,
