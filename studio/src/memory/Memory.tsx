@@ -572,6 +572,11 @@ export interface MemoryStudioProps {
   transport: Transport;
   /** The org whose memory is read, as the pages name it (the local server serves one, named as it likes). */
   org: string;
+  /**
+   * What the pages call the org to people (Home's title, the memory picker's "All of …"): a host's display name
+   * for it. Never used to reach the memory, which is always `org`. The org's name unless given.
+   */
+  orgLabel?: string;
   /** Who may read the memory: false shows only the sections that don't (Goals, Handover). */
   canBrowse?: boolean;
   /** The section a link without a view opens on: Home unless given. */
@@ -653,6 +658,7 @@ function Frame({
 export function MemoryStudio({
   transport,
   org,
+  orgLabel,
   canBrowse = true,
   start = "home",
   goals,
@@ -889,7 +895,7 @@ export function MemoryStudio({
             choose({ team: e.target.value || undefined, branch: sel.branch })
           }
         >
-          <option value="">All of {org}</option>
+          <option value="">All of {orgLabel || org}</option>
           {sel.team && !teams.includes(sel.team) && (
             <option value={sel.team}>{sel.team}</option>
           )}
@@ -1329,7 +1335,7 @@ export function MemoryStudio({
               <Home
                 key={selKey}
                 sel={sel}
-                scope={sel.team ? `Team ${sel.team}` : org}
+                scope={sel.team ? `Team ${sel.team}` : orgLabel || org}
                 me={me?.user}
                 admin={admin}
                 can={can}
