@@ -397,7 +397,7 @@ pub enum OrgCmd {
         #[arg(long)]
         notes_dream: Option<bool>,
         /// Prune what memory holds twice: an older version of a coding agent's session note that a newer one holds
-        /// whole, retired with undo for 30 days (default: the server's AMPUP_MEMORY_PRUNE, dry-run)
+        /// whole, retired with undo for 30 days (default: the server's AMPUP_MEMORY_PRUNE, on)
         #[arg(long)]
         prune: Option<bool>,
         /// Pick the notes a session is handed with the decisions model on the extraction's route; false keeps

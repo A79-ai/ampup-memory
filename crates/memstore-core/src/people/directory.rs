@@ -1438,7 +1438,7 @@ pub struct Settings {
     pub notes_dream: Option<bool>,
     /// Whether the dream prunes what the scope holds twice (`memstore::prune`: an older version of a coding agent's
     /// session note that a newer version holds whole, retired with undo): true prunes, false leaves the scope as
-    /// it is. Unset, the server's `AMPUP_MEMORY_PRUNE` decides (`on` prunes; `dry-run` only plans and logs).
+    /// it is. Unset, the server's `AMPUP_MEMORY_PRUNE` decides (`on`, the default, prunes; `dry-run` only plans and logs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prune: Option<bool>,
     /// Whether a fact served in a session that the conversation shows wrong is flagged as its person's negative

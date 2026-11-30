@@ -65,8 +65,8 @@ pub const RECORD_SOURCE: &str = "dream:prune";
 /// Versions one record names at most.
 const PER_RECORD: usize = 500;
 
-/// What the server's sweep does: `AMPUP_MEMORY_PRUNE`, `on` (plan and prune), `dry-run` (the default: plan and log)
-/// or `off`. A scope's `prune` setting turns pruning on or off for it whatever this says, but for `off`.
+/// What the server's sweep does: `AMPUP_MEMORY_PRUNE`, `on` (the default: plan and prune), `dry-run` (plan and log
+/// only) or `off`. A scope's `prune` setting turns pruning on or off for it whatever this says, but for `off`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Off,
@@ -80,9 +80,9 @@ impl Mode {
             .as_deref()
             .map(str::trim)
         {
-            Err(_) | Ok("") | Ok("dry-run") => Ok(Mode::DryRun),
+            Err(_) | Ok("") | Ok("on") => Ok(Mode::On),
+            Ok("dry-run") => Ok(Mode::DryRun),
             Ok("off") => Ok(Mode::Off),
-            Ok("on") => Ok(Mode::On),
             Ok(other) => anyhow::bail!("AMPUP_MEMORY_PRUNE is on, dry-run or off, not {other:?}"),
         }
     }

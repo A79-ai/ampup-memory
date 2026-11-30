@@ -283,6 +283,8 @@ async fn a_pruned_version_is_served_to_no_one_undone_exactly_and_its_copy_goes_w
     ) {
         return;
     }
+    // The server's own sweep only plans here: the test prunes when it means to.
+    unsafe { std::env::set_var("AMPUP_MEMORY_PRUNE", "dry-run") };
     let issuer = start_idp().await;
     let dir = tempfile::tempdir().unwrap();
     let catalog = platform::local(&format!("file://{}", dir.path().display()))
