@@ -1,0 +1,31 @@
+identity:
+  name: start_session
+  author: ampup
+  label:
+    en_US: "Start session"
+description:
+  human:
+    en_US: "Start a session for a task and get its opening advice."
+  llm: "Start a memory session for a task; returns a session id and any opening advice. End it with End session so the memory learns how it went."
+parameters:
+  - name: task
+    type: string
+    required: true
+    label:
+      en_US: "Task"
+    human_description:
+      en_US: "The task this session is for."
+    llm_description: "The task, in the user's words."
+    form: llm
+  - name: harness
+    type: string
+    required: false
+    label:
+      en_US: "Harness"
+    human_description:
+      en_US: "What runs the session (default dify)."
+    llm_description: "Leave empty."
+    form: form
+extra:
+  python:
+    source: tools/start_session.py

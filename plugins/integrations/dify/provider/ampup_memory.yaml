@@ -1,0 +1,54 @@
+identity:
+  author: ampup
+  name: ampup_memory
+  label:
+    en_US: "AmpUp Memory"
+  description:
+    en_US: "Remember notes, search them and get advice from AmpUp Memory."
+  icon: icon.svg
+  tags:
+    - productivity
+    - utilities
+credentials_for_provider:
+  server_url:
+    type: text-input
+    required: true
+    default: http://127.0.0.1:8080
+    label:
+      en_US: "Server URL"
+    placeholder:
+      en_US: "https://memory-api.ampup.ai"
+    help:
+      en_US: "The AmpUp Memory server - one on this machine, your personal server, or https://memory-api.ampup.ai."
+  api_key:
+    type: secret-input
+    required: false
+    label:
+      en_US: "API key"
+    placeholder:
+      en_US: "msk_..."
+    help:
+      en_US: "An API key. Leave it empty for a server on this machine, which takes no credentials."
+  org:
+    type: text-input
+    required: false
+    label:
+      en_US: "Org"
+    help:
+      en_US: "The org whose memory to use, when the key reaches more than one."
+  team:
+    type: text-input
+    required: false
+    label:
+      en_US: "Team"
+    help:
+      en_US: "A team within the org, to use the team's memory."
+tools:
+  - tools/remember.yaml
+  - tools/search.yaml
+  - tools/get_advice.yaml
+  - tools/start_session.yaml
+  - tools/end_session.yaml
+extra:
+  python:
+    source: provider/ampup_memory.py

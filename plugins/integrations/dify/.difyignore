@@ -1,0 +1,7 @@
+# Left out of the .difypkg.
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.gitignore
+*.difypkg

@@ -1,0 +1,31 @@
+identity:
+  name: search
+  author: ampup
+  label:
+    en_US: "Search"
+description:
+  human:
+    en_US: "Search AmpUp Memory for facts and source text."
+  llm: "Search the team memory for facts and saved notes that match a query. Use it before answering a question about what the team knows, decided or does."
+parameters:
+  - name: query
+    type: string
+    required: true
+    label:
+      en_US: "Query"
+    human_description:
+      en_US: "What to look for."
+    llm_description: "Words to search for."
+    form: llm
+  - name: max_results
+    type: number
+    required: false
+    label:
+      en_US: "Max results"
+    human_description:
+      en_US: "How many facts, and how many passages of source text, at most (default 10)."
+    llm_description: "How many results, 1 to 50."
+    form: form
+extra:
+  python:
+    source: tools/search.py
