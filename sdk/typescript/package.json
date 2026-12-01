@@ -10,6 +10,18 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./integrations/ai-sdk": {
+      "types": "./dist/integrations/ai-sdk.d.ts",
+      "default": "./dist/integrations/ai-sdk.js"
+    },
+    "./integrations/claude-agent-sdk": {
+      "types": "./dist/integrations/claude-agent-sdk.d.ts",
+      "default": "./dist/integrations/claude-agent-sdk.js"
+    },
+    "./integrations/openai-agents": {
+      "types": "./dist/integrations/openai-agents.d.ts",
+      "default": "./dist/integrations/openai-agents.js"
     }
   },
   "files": ["dist", "LICENSE", "NOTICE"],
@@ -31,8 +43,24 @@
     "build": "tsc",
     "prepare": "tsc"
   },
+  "peerDependencies": {
+    "@anthropic-ai/claude-agent-sdk": ">=0.3.0",
+    "@openai/agents": ">=0.23.0",
+    "ai": ">=7.0.0",
+    "zod": "^4.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@anthropic-ai/claude-agent-sdk": { "optional": true },
+    "@openai/agents": { "optional": true },
+    "ai": { "optional": true },
+    "zod": { "optional": true }
+  },
   "devDependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.333",
+    "@openai/agents": "^0.23.0",
     "@types/node": "^20.14.0",
-    "typescript": "^5.5.0"
+    "ai": "^7.0.186",
+    "typescript": "^5.5.0",
+    "zod": "^4.6.7"
   }
 }

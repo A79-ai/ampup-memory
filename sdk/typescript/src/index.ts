@@ -1,7 +1,8 @@
 // A thin client for an AmpUp Memory server's HTTP API.
-import { loadProfile } from "./credentials.js";
+import { endpoint, loadProfile } from "./credentials.js";
 
-export { loadProfile, type Profile } from "./credentials.js";
+export { endpoint, loadProfile, localUrl, personal, type Endpoint, type Profile } from "./credentials.js";
+
 
 export const INGEST_BATCH = 500;
 
@@ -105,6 +106,17 @@ export class AmpUpMemory {
     return new AmpUpMemory(p.server, p.token, { org: p.org, team: p.team, ...opts });
   }
 
+  /**
+   * The memory this machine's agents use, found as the plugin finds it: AMPUP_MEMORY_URL (with AMPUP_MEMORY_TOKEN,
+   * AMPUP_MEMORY_ORG and AMPUP_MEMORY_TEAM if set); else, in personal mode, the local server (port
+   * AMPUP_MEMORY_LOCAL_PORT, else personal.json's, else 8080; with AMPUP_MEMORY_TOKEN as its key if set, for an
+   * engine's keyed port); else the CLI's current context.
+   */
+  static async connect(opts: { timeoutMs?: number } = {}): Promise<AmpUpMemory> {
+    const e = await endpoint();
+    return new AmpUpMemory(e.server, e.token, { org: e.org, team: e.team, ...opts });
+  }
+
   /** A copy of this client for another tenant, as the tenant itself (no user). `name` labels it when created. */
   forTenant(tenant: string, opts: { name?: string } = {}): AmpUpMemory {
     return new AmpUpMemory(this.server, this.token, { tenant, tenantName: opts.name, timeoutMs: this.timeoutMs });
@@ -125,7 +137,11 @@ export class AmpUpMemory {
 
   /** One request. `scoped: false` leaves out the org, team, tenant and user headers. */
   private async call(method: Method, path: string, body?: unknown, scoped = true): Promise<any> {
-    const headers: Record<string, string> = { "content-type": "application/json" };
+    // The server's logs name the app a call came from by its User-Agent.
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "user-agent": "ampup-memory-typescript",
+    };
     if (this.token) headers.authorization = `Bearer ${this.token}`;
     if (scoped) Object.assign(headers, this.headers);
     const r = await fetch(this.server + path, {
@@ -194,6 +210,29 @@ export class AmpUpMemory {
   /** An episode's text, or null if it doesn't exist or you can't read it. */
   episode(episodeId: string): Promise<string | null> {
     return this.row("/episode", episodeId);
+  }
+
+  /**
+   * Call one of the server's MCP tools (start_session, get_advice, end_session, search_memory, remember_memory,
+   * ...) over `POST /mcp`, as an agent connected to it would: its text answer. A tool's own error throws
+   * `AmpUpMemoryError` with status 200.
+   */
+  async callTool(name: string, args: Json): Promise<string> {
+    const out = await this.call("POST", "/mcp", {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name, arguments: args },
+    });
+    if (!out || typeof out !== "object") throw new AmpUpMemoryError(200, `${name}: not a JSON-RPC answer`);
+    if (out.error) throw new AmpUpMemoryError(200, `${name}: ${out.error.message ?? JSON.stringify(out.error)}`);
+    const result = out.result ?? {};
+    const text = (result.content ?? [])
+      .filter((c: Json) => c.type === "text")
+      .map((c: Json) => c.text ?? "")
+      .join("\n");
+    if (result.isError) throw new AmpUpMemoryError(200, `${name}: ${text}`);
+    return text;
   }
 
   // The learning loop: a session per task, advice as it goes, and how it went at the end. Advice is learned from

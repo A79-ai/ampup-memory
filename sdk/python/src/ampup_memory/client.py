@@ -87,7 +87,8 @@ class AmpUpMemory:
     ) -> None:
         """A client for `server`. A platform key names a `tenant` (its own id for one of its customers) and,
         optionally, the `user` acting in it; see `for_tenant` and `for_user`."""
-        headers = {}
+        # The server's logs name the app a call came from by its User-Agent.
+        headers = {"user-agent": f"ampup-memory-python/{_version()}"}
         if token:
             headers["authorization"] = f"Bearer {token}"
         self._http = httpx.Client(base_url=server.rstrip("/"), headers=headers, timeout=timeout)
@@ -101,6 +102,15 @@ class AmpUpMemory:
         """The server, org, team and sign-in that `ampup-memory-client join` saved for a context."""
         p = credentials.load_profile(context)
         return cls(p.server, p.token, org=p.org, team=p.team, timeout=timeout)
+
+    @classmethod
+    def connect(cls, *, timeout: float = 60) -> AmpUpMemory:
+        """The memory this machine's agents use, found as the plugin finds it: `AMPUP_MEMORY_URL` (with
+        `AMPUP_MEMORY_TOKEN`, `AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM` if set); else, in personal mode, the local
+        server (port `AMPUP_MEMORY_LOCAL_PORT`, else personal.json's, else 8080; with `AMPUP_MEMORY_TOKEN` as its key if
+        set, for an engine's keyed port); else the CLI's current context."""
+        e = credentials.endpoint()
+        return cls(e.server, e.token, org=e.org, team=e.team, timeout=timeout)
 
     def for_tenant(self, tenant: str, *, name: str | None = None) -> AmpUpMemory:
         """A copy of this client for another tenant, as the tenant itself (no user). `name` labels the tenant
@@ -195,6 +205,22 @@ class AmpUpMemory:
         """An episode's text, or None if it doesn't exist or you can't read it."""
         return cast("str | None", self._row("/episode", episode_id))
 
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
+        """Call one of the server's MCP tools (`start_session`, `get_advice`, `end_session`, `search_memory`,
+        `remember_memory`, ...) over `POST /mcp`, as an agent connected to it would: its text answer. A tool's own
+        error raises `AmpUpMemoryError` with status 200."""
+        params = {"name": name, "arguments": arguments}
+        out = self._call("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+        if not isinstance(out, dict):
+            raise AmpUpMemoryError(200, f"{name}: not a JSON-RPC answer")
+        if out.get("error"):
+            raise AmpUpMemoryError(200, f"{name}: {out['error'].get('message', out['error'])}")
+        result = out.get("result") or {}
+        text = "\n".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
+        if result.get("isError"):
+            raise AmpUpMemoryError(200, f"{name}: {text}")
+        return text
+
     # The learning loop: a session per task, advice as it goes, and how it went at the end. Advice is learned from
     # sessions that ended with a reward.
 
@@ -224,6 +250,15 @@ class AmpUpMemory:
         if reason is not None:
             req["reason"] = reason
         return cast(str, self._call("POST", "/runs/reward", req)["run_id"])
+
+
+def _version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("ampup-memory")
+    except Exception:  # noqa: BLE001 (not installed as a package)
+        return "0"
 
 
 def _identity(

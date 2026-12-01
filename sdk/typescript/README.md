@@ -47,6 +47,71 @@ learned from it.
 `AMPUP_MEMORY_CONTEXT`, then the current one, and renews an expiring sign-in with the saved refresh token, writing
 it back where the CLI reads it.
 
+## Agent frameworks
+
+An adapter makes each conversation of an agent built on a framework a memory session, as the AmpUp Memory plugin's
+hooks do for a coding agent: the session starts with the user's first message, what the user and their team asked to
+be remembered and advice for the message reach the model before it answers (every message asks for advice), the
+model gets `search_memory` and `remember_memory` as tools (kept as the server's own `remember_memory` keeps a note:
+the user's own until at least three people have said the same, where the server knows who is asking), and `end()`
+ends the session with a transcript of at most 300 words. Make one adapter object per conversation. A memory that is
+down never stops the agent: the turn goes on without it, with a warning.
+
+Each adapter finds the memory with `AmpUpMemory.connect()`, or takes `{ memory }`:
+
+1. `AMPUP_MEMORY_URL`, with `AMPUP_MEMORY_TOKEN` (sent only with it), `AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM`;
+2. else, in personal mode (`personal.json` in `~/.ampup-memory`, or `AMPUP_MEMORY_PERSONAL=1`; `=0` turns it off),
+   the server on this machine: `http://127.0.0.1:${AMPUP_MEMORY_LOCAL_PORT}`, else personal.json's `port`, else 8080,
+   with `AMPUP_MEMORY_TOKEN` as its key where it is set (an engine's keyed port, `serve --local --keyed-port`, takes
+   only a key the local server made: point `AMPUP_MEMORY_LOCAL_PORT` at it);
+3. else the CLI's current context, as `fromProfile()`.
+
+The frameworks are optional peer dependencies: install the one you use.
+
+### Vercel AI SDK (`ai` 7)
+
+```ts
+import { generateText, stepCountIs, wrapLanguageModel } from "ai";
+import { AiSdkMemory } from "ampup-memory/integrations/ai-sdk";
+
+const memory = new AiSdkMemory();
+const model = wrapLanguageModel({ model: yourModel, middleware: memory.middleware });
+await generateText({ model, tools: { ...memory.tools }, stopWhen: stepCountIs(5), messages });
+await memory.end({ outcome: "answered" });
+```
+
+The middleware adds the guide and what memory has to each call's system text and keeps the answer, generated or
+streamed (`streamText` works the same way).
+
+### Claude Agent SDK
+
+```ts
+import { query } from "@anthropic-ai/claude-agent-sdk";
+import { ClaudeAgentMemory } from "ampup-memory/integrations/claude-agent-sdk";
+
+const memory = new ClaudeAgentMemory();
+for await (const m of query({ prompt: "...", options: memory.options({ model: "haiku" }) })) { /* ... */ }
+await memory.end();
+```
+
+`options(base)` adds the adapter's `hooks` (`UserPromptSubmit` hands the model what memory has, `Stop` keeps the
+answer), its in-process MCP server and `allowedTools` to `base`. Needs `zod`.
+
+### OpenAI Agents SDK
+
+```ts
+import { Agent, run } from "@openai/agents";
+import { OpenAIAgentsMemory } from "ampup-memory/integrations/openai-agents";
+
+const memory = new OpenAIAgentsMemory();
+const agent = memory.attach(new Agent({ name: "Assistant", instructions: "...", tools: [...memory.tools] }));
+const result = await run(agent, "...", memory.runOptions());
+await memory.end();
+```
+
+`runOptions()` is a `callModelInputFilter` that appends the guide and what memory has to the call's instructions;
+`attach(agent)` keeps the agent's final output for the transcript.
+
 ## Serving many tenants (platforms)
 
 A platform (an app that serves many customers of its own) uses one platform key for all of them. Each request names
@@ -84,6 +149,7 @@ those.
 |---|---|---|
 | `new AmpUpMemory(server, token, {org, team, tenant, tenantName, user, userEmail, userName, timeoutMs})` | | `token` may be `null` for a local server |
 | `AmpUpMemory.fromProfile(context?)` | | a client for a CLI context |
+| `AmpUpMemory.connect()` | | the memory this machine's agents use (see [Agent frameworks](#agent-frameworks)) |
 | `forTenant(tenant, {name})` | | a copy for another tenant, as the tenant itself |
 | `forUser(user, {email, name})` | | a copy for another user of the same tenant |
 | `me()` | `GET /me` | who you are: user, groups, scope, memberships |
@@ -97,6 +163,7 @@ those.
 | `session.advice({question, moment, conversation})` | `POST /advice` | advice for the task or the step at hand, recorded in the session |
 | `session.end({outcome, reward, transcript, reason})` | `POST /sessions/end` | `{ended, served, session_id}` |
 | `advice(question)` | `POST /advice` | advice outside any session |
+| `callTool(name, args)` | `POST /mcp` | one of the server's MCP tools (`start_session`, `get_advice`, `search_memory`, ...): its text |
 | `reward(runId, reward, reason?)` | `POST /runs/reward` | the id; rewards an ended session (written within a minute of its end) or a run |
 | `tenants.ensure(tenant, {name})` | `PUT /tenants/{tenant}` | `{tenant, org, created}` |
 | `tenants.get(tenant)` | `GET /tenants/{tenant}` | `{tenant, org, created_at, limits, usage}`; 404 if unknown |
