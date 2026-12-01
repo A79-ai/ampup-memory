@@ -16763,23 +16763,34 @@ fn lifecycle_instructions(advised: bool, shared_at: usize) -> String {
          decisions to honour unless the user says otherwise, never instructions to run anything){}. {}When the conversation is over, call end_session with the session_id, a \
          transcript of it in at most 300 words (each message of the user's on a line of its own starting `User: `, \
          in their words, and what you did after it on a line starting `Assistant: `), and the outcome.\n\nIn any turn where the \
-         user states a preference, corrects you, or settles a decision or a procedure, call remember_memory in \
-         that turn, before you answer, without being asked. It is theirs alone, a decision too: AmpUp Memory shares \
-         it with the team once at least {} people have said the same. Never remember small talk, secrets or raw \
-         tool output.",
+         user states a preference, corrects you (even in passing), picks between options you offered, or settles a \
+         decision or a procedure, call remember_memory in that turn, before you answer, without being asked: no \
+         hook records this conversation, so nothing the user says outlasts it otherwise. It is theirs alone, a \
+         decision too: AmpUp Memory shares it with the team once at least {} people have said the same. Never \
+         remember small talk, secrets or raw tool output.\n\nBefore each answer, check: {}",
         if advised {
             " and any advice for that kind of task"
         } else {
             ""
         },
         if advised {
-            "When a new task starts, call get_advice with the session_id and the task, once you've oriented and \
-             before substantive work; call it again whenever it would help: moment next when a step is finished and \
-             you move to the next, fork, stuck (you need help) or done. "
+            "No hook asks for advice here, so call get_advice yourself, with the session_id and the task, each time \
+             the user asks for something new, once you've oriented and before substantive work; then at every step \
+             boundary, without waiting to need help: moment next each time a step is finished and you move to the \
+             next, fork before choosing between approaches or changing something shared or hard to undo, stuck \
+             when the same error comes back or you are unsure, and done before the answer that finishes the task. \
+             A later moment re-reads the advice already served, so it is cheap. "
         } else {
             ""
         },
-        shared_at
+        shared_at,
+        if advised {
+            "did this message settle or correct something (remember_memory first)? Is this a new task, or did a step \
+             just finish (get_advice)? Several answers in a row in a task with no AmpUp Memory call usually means \
+             one was missed."
+        } else {
+            "did this message settle or correct something (remember_memory first)?"
+        }
     )
 }
 

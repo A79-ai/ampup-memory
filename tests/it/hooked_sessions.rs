@@ -128,6 +128,10 @@ async fn a_hooked_client_is_never_asked_to_open_or_close_a_session() {
             instructions.contains("your last message is always your answer"),
             "{instructions}"
         );
+        assert!(
+            !instructions.contains("Before each answer"),
+            "{file} is given the hookless per-turn check: {instructions}"
+        );
     }
 
     // Without hooks (Claude Desktop, ChatGPT, an IDE without memstore's hooks), the agent runs the session itself.
@@ -142,6 +146,12 @@ async fn a_hooked_client_is_never_asked_to_open_or_close_a_session() {
             "a hookless client isn't told to call {call}"
         );
     }
+    // With no hook to fall back on, it is told to check for remember_memory before every answer.
+    assert!(
+        instructions.contains("Before each answer, check:")
+            && instructions.contains("remember_memory first"),
+        "a hookless client isn't given the per-turn check: {instructions}"
+    );
 
     // The hooks' own calls still open and close the session.
     let started = hook_call(

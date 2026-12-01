@@ -1,6 +1,6 @@
 ---
 name: ampup-memory-advice
-description: Run each conversation as an AmpUp Memory session so the team memory can advise on the task and learn whether its advice helped. Use whenever the AmpUp Memory tools start_session, get_advice or end_session are available, at the start of a task-oriented conversation, when you need help, when a step finishes and you move to the next, and when the conversation ends.
+description: Run each conversation as an AmpUp Memory session so the team memory can advise on the task, keep what the user said, and learn whether its advice helped. Use on every turn whenever the AmpUp Memory tools start_session, get_advice, remember_memory or end_session are available, and above all where no AmpUp Memory hooks run (claude.ai, ChatGPT, Claude Desktop, cloud agents) - there, nothing reaches the memory unless you call these tools yourself. Use at the start of every conversation, every time the user asks for something new, after each step, when you need help, before you say a task is done, whenever the user states a preference, corrects you or settles a decision, and when the conversation ends.
 ---
 
 # AmpUp Memory advice, over a session
@@ -15,6 +15,32 @@ piece of advice it gave, whether you applied it and whether it helped.
 Look in your context for a line starting `AmpUp Memory session:` (`memstore session:` from a client older than
 the rename). If it is there, the AmpUp Memory hooks opened the session and will end it. Use the `session_id` it
 gives, skip step 1, and leave step 4 to the hooks.
+
+If it isn't there, no hook runs here (claude.ai, ChatGPT, Claude Desktop, a cloud agent). Nothing reaches the
+memory except the calls you make: no hook asks for advice at the first prompt, none records what the user said,
+and none ends the session. You make every call below yourself, and the checklist that follows says when.
+
+## Every turn, without hooks
+
+Before you send each answer, run through this. Each check costs one call, and a call that finds nothing is cheap.
+Skipping one loses that turn for good.
+
+1. **No session yet?** Call `start_session` (step 1) before anything else.
+2. **Did the user state a preference, correct you, or settle a decision or a procedure in this message?** Call
+   `remember_memory` now, before you answer (the `ampup-memory-remember` skill says what to write). This includes
+   small corrections ("no, use the other table") and choices the user makes between options you offered. Don't
+   save it for later in the conversation: without hooks there is no later.
+3. **Is this a new task, or a different kind of task from the last one?** Call `get_advice` with `moment`
+   `start` once you've oriented, before you write, edit or answer.
+4. **Did you finish a step this turn and are you moving to the next?** Call `get_advice` with `moment` `next`.
+5. **Are you about to choose between approaches, or change something shared or hard to undo?** `moment` `fork`.
+6. **Did the same error come back, or are you unsure?** `moment` `stuck`.
+7. **Is this the answer that finishes the task?** Call `get_advice` with `moment` `done` before you send it.
+8. **Is the conversation over?** Call `end_session` (step 4).
+
+A turn in a task-oriented conversation usually makes at least one of these calls. If you have answered several
+turns in a row without one, you have most likely missed a step boundary or something the user settled. Go back
+and make that call.
 
 ## The calls
 
