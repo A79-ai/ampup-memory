@@ -1622,13 +1622,15 @@ pub fn as_loaded(skill: &Skill) -> String {
 }
 
 /// Imports `files` (each a `SKILL.md`'s path where it was, and its text) as skills everyone who reads `scope` reads,
-/// by `who`, an admin of it: each the newest version of `imported-skills/<name>` ([`import_name`]), unless it is
+/// by `who`, who reads it (`admin` when they are an admin of it): each the newest version of `imported-skills/<name>` ([`import_name`]), unless it is
 /// the version there already. Answers what became of each: `imported` (new), `updated` (a new version),
-/// `unchanged`, and `refused` with why. Nothing is written where nothing is new.
+/// `unchanged`, and `refused` with why. Nothing is written where nothing is new. A skill someone else imported last
+/// is updated by an admin alone: a member's import reaches everyone's agents, so it never replaces another's.
 pub async fn import(
     store: &Store,
     scope: &Scope,
     who: &Principal,
+    admin: bool,
     files: &[(String, String)],
 ) -> Result<Value> {
     if files.is_empty() || files.len() > MAX_IMPORT {
@@ -1676,7 +1678,22 @@ pub async fn import(
                 unchanged.push(done);
                 continue;
             }
-            Some(_) => updated.push(done),
+            Some((id, _, _)) => {
+                let mine = format!("{IMPORT_SOURCE}{}:", who.user());
+                let theirs = !admin
+                    && !session
+                        .episode_sources(store, who, std::slice::from_ref(&id))
+                        .await?
+                        .get(&id)
+                        .is_some_and(|(src, _)| src.starts_with(&mine));
+                if theirs {
+                    refused.push(refuse(&format!(
+                        "{name} was imported by someone else: an admin of the memory updates it"
+                    )));
+                    continue;
+                }
+                updated.push(done)
+            }
             None => imported.push(done),
         }
         let mut ep = Episode::sourced(

@@ -2724,17 +2724,22 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     .await;
     assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("server's own"), "{body}");
-    // Importing a skill, which everyone who reads the memory then reads, is an admin's too: Bob is refused and nothing
-    // of his is written. Nor can the org's ingest key write an imported skill, by its document or its source.
-    let import = |name: &str| {
+    // A skill is imported by the memory's people, never by a key: the org's ingest key neither calls `import` nor
+    // writes an imported skill by its document or its source.
+    let import = |name: &str, how: &str| {
         json!({"op": "import", "skills": [{
             "path": format!("{name}/SKILL.md"),
-            "body": format!("---\nname: {name}\ndescription: How to {name}.\n---\n\n# {name}\n"),
+            "body": format!("---\nname: {name}\ndescription: How to {name}.\n---\n\n# {name} {how}\n"),
         }]})
     };
-    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &import("zzbobskill")).await;
-    assert_eq!(status, 400, "{body}");
-    assert!(body.to_string().contains("admins"), "{body}");
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        feed,
+        &import("zzfeedskill", ""),
+    )
+    .await;
+    assert!(status != 200, "{status} {body}");
     for ep in [
         json!({"source": "doc:fake", "document": "imported-skills/ship-release"}),
         json!({"source": "skill-import:alice@acme.com:ship-release"}),
@@ -2747,19 +2752,63 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
         assert_eq!(status, 400, "{body}");
         assert!(body.to_string().contains("server's own"), "{body}");
     }
-    // Alice imports one: Bob, who reads the memory, reads it; neither reads Bob's or the forged one.
-    let (status, body) = post(&s, "/skills/review?org=acme", &alice, &import("zzimported")).await;
+    // Alice (an admin) and Bob (a member) each import one, and each reads both; neither reads the forged one. A
+    // member's import reaches everyone's agents, so Bob can't replace Alice's skill; Alice may update his.
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &alice,
+        &import("zzimported", ""),
+    )
+    .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(
         body["imported"][0]["key"], "imported-skills/zzimported",
         "{body}"
     );
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &import("zzbobskill", ""),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["imported"][0]["name"], "zzbobskill", "{body}");
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &import("zzimported", "zzbobs"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["refused"][0]["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("someone else")),
+        "{body}"
+    );
+    assert_eq!(body["updated"], json!([]), "{body}");
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &alice,
+        &import("zzbobskill", "v2"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["updated"][0]["name"], "zzbobskill", "{body}");
     for who in [&alice, &bob] {
         let (status, body) = post(&s, "/skills/review?org=acme", who, &list).await;
         assert_eq!(status, 200, "{body}");
-        assert!(names(&body).contains(&"zzimported".to_string()), "{body}");
+        let names = names(&body);
         assert!(
-            !body.to_string().contains("zzbobskill") && !body.to_string().contains("zzforged"),
+            names.contains(&"zzimported".to_string()) && names.contains(&"zzbobskill".to_string()),
+            "{body}"
+        );
+        assert!(
+            !body.to_string().contains("zzforged") && !body.to_string().contains("zzfeedskill"),
             "{body}"
         );
     }
@@ -2774,11 +2823,16 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["skills"][0]["name"], "zzimported", "{body}");
+    let alices = body["skills"]
+        .as_array()
+        .and_then(|a| a.iter().find(|k| k["name"] == "zzimported"))
+        .unwrap_or_else(|| panic!("{body}"));
     assert!(
-        body["skills"][0]["skill_md"]
+        alices["skill_md"]
             .as_str()
-            .is_some_and(|t| t.contains("name: zzimported") && t.contains("How to zzimported")),
+            .is_some_and(|t| t.contains("name: zzimported")
+                && t.contains("How to zzimported")
+                && !t.contains("zzbobs")),
         "{body}"
     );
     let gary = id_token(&issuer, "gary@globex.com");

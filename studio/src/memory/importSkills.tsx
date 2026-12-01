@@ -5,7 +5,7 @@ import type { Selection } from "./types";
 import { transport } from "../transport";
 import { Icon } from "./ui";
 
-// Import skills (Skills' "Import skills", an admin's): SKILL.md files uploaded here, or sent from a project with
+// Import skills (Skills' "Import skills", anyone who reads the memory): SKILL.md files uploaded here, or sent from a project with
 // `ampup-memory-client skills push`, become the team's skills (memstore's `/skills/review` `import`). Each is named by
 // its frontmatter's `name`, else its folder (`<name>/SKILL.md`); the same words as the version there change nothing.
 
@@ -305,8 +305,8 @@ function Cli({ sel }: { sel: Selection }) {
   return (
     <div className="is-pane">
       <p className="muted">
-        Choose what to import, then let your coding agent handle setup or run the command yourself. Importing skills is
-        an admin's: connect as one.
+        Choose what to import, then let your coding agent handle setup or run the command yourself. A skill someone
+        else imported is updated by an admin.
       </p>
       <Fold title="First-time CLI setup">
         <p className="muted rs-small">

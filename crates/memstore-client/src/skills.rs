@@ -1,5 +1,5 @@
 //! `ampup-memory-client skills push <PATH>...`: imports the `SKILL.md` files under each path into the team memory
-//! as its skills (memstore's `/skills/review` `import`, an admin's). A skill is named by its frontmatter's `name`,
+//! as its skills (memstore's `/skills/review` `import`). A skill is named by its frontmatter's `name`,
 //! else by its folder (`<name>/SKILL.md`); one the memory holds already in the same words is left as it is, so
 //! running it again sends only what changed. The memory's agents then load them by name, and Skills grades each by
 //! how the sessions that loaded it went.
@@ -145,7 +145,8 @@ pub(crate) struct Imported {
 }
 
 /// Imports `files` (each its path as shown and its text) into the memory as its skills, a request at a time
-/// ([`PER_REQUEST`] skills, [`REQUEST_BYTES`]): the memory's `/skills/review` `import`, which only its admins may call.
+/// ([`PER_REQUEST`] skills, [`REQUEST_BYTES`]): the memory's `/skills/review` `import`; a skill someone else imported is
+/// refused unless the caller is an admin.
 pub(crate) async fn import(client: &Client, files: Vec<(String, String)>) -> Result<Imported> {
     let mut done = Imported::default();
     let mut batch: Vec<Value> = vec![];

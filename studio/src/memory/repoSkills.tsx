@@ -1522,15 +1522,13 @@ export function RepoSkills({
             time, graded by how their sessions went.
           </p>
         </div>
-        {mayReview && (
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => setImporting(true)}
-          >
-            <Icon name="upload" size={13} /> Import skills
-          </button>
-        )}
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={() => setImporting(true)}
+        >
+          <Icon name="upload" size={13} /> Import skills
+        </button>
       </div>
       {importing && (
         <ImportSkills

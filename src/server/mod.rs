@@ -4713,7 +4713,7 @@ const RESERVED_SOURCES: [&str; 6] = [
 /// `get_advice` serves as the scope's own, people's profiles and notes dream records ([`crate::profile::PREFIX`],
 /// [`crate::notes_dream::PREFIX`]), sessions' transcripts ([`crate::transcripts::PREFIX`]), and what extraction met that
 /// the schema has no type for ([`crate::schema_growth::DOC`]), the revisions proposed for a repository's skills
-/// ([`crate::skill_review::PROPOSALS`]), and the skills an admin imported ([`crate::skill_review::IMPORTED`]: only
+/// ([`crate::skill_review::PROPOSALS`]), and the skills its people imported ([`crate::skill_review::IMPORTED`]: only
 /// `/skills/review`'s `import` writes one).
 const RESERVED_DOCUMENTS: [&str; 12] = [
     "goals/",
@@ -9543,6 +9543,7 @@ async fn handle(
             args["op"] == "get" && every_session(&store, &scope, &who, &via, superuser).await;
         let caller = SkillCaller {
             may_review,
+            keyed: via.key.is_some(),
             learns,
             connector,
             sees_all,
@@ -10290,6 +10291,8 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
 struct SkillCaller {
     /// Ask for a review, and approve one for a pull request: the memory's admins.
     may_review: bool,
+    /// Signed in with a key (an ingest feed, a file key), not as a person: imports no skill.
+    keyed: bool,
     /// Reviews read what happened in sessions: where the scope learns advice from them.
     learns: bool,
     /// The org's own ingest key: its connector, which lists what to open pull requests for and says what came of
@@ -10310,6 +10313,7 @@ async fn skill_review_op(
     use crate::skill_review as rs;
     let SkillCaller {
         may_review,
+        keyed,
         learns,
         connector,
         sees_all,
@@ -10432,11 +10436,12 @@ async fn skill_review_op(
                 "skill_md": rs::as_loaded(s),
             })).collect::<Vec<_>>()}))
         }
-        // An admin adds skills: each `{path, body}` a SKILL.md (Studio's upload, `ampup-memory-client skills push`),
-        // read by everyone who reads the memory.
+        // A person who reads the memory adds skills: each `{path, body}` a SKILL.md (Studio's upload,
+        // `ampup-memory-client skills push`), read by everyone who reads it. A key (an ingest feed) imports none, and a
+        // member updates only the skills they imported; an admin updates any.
         "import" => {
-            if !may_review {
-                return Err(bad("skills are imported by the memory's admins"));
+            if keyed && !may_review {
+                return Err(bad("skills are imported by the memory's people, not a key"));
             }
             let files: Vec<(String, String)> = args["skills"]
                 .as_array()
@@ -10450,7 +10455,9 @@ async fn skill_review_op(
                 })
                 .collect::<Option<_>>()
                 .ok_or_else(|| bad("each skill is {path, body}, both strings"))?;
-            rs::import(store, scope, who, &files).await.map_err(refused)
+            rs::import(store, scope, who, may_review, &files)
+                .await
+                .map_err(refused)
         }
         "review" => {
             if !may_review {
