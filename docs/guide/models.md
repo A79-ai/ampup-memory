@@ -33,6 +33,13 @@ Only the backend you chose is called. Another key in the environment is never re
 (a cheap yes/no judge) follows the choice: OpenAI's with an OpenAI key, OpenRouter's with an OpenRouter key, and
 none with any other choice, where memory matches by shared words instead.
 
+Which of a session's facts are worth keeping is judged with every choice. A session's record says much that is true
+for an hour (a pull request is open, a commit isn't pushed yet); those statuses, what was looked up about other
+companies, and private money matters are dropped, and what will still matter in a month is kept. With OpenAI or
+OpenRouter the decisions model judges. With any other choice the model you chose is asked about the sessions read
+together, up to 80 facts in one short prompt, so a CLI runs once more for a batch of sessions, not once a session. If
+it fails, everything is kept. `AMPUP_MEMORY_EXTRACT_JUDGE=off` keeps everything.
+
 A Gemini key set alone (`GEMINI_API_KEY`, with no other key) is adopted as an OpenRouter or Anthropic key is.
 `GOOGLE_API_KEY` is read only where `AMPUP_MEMORY_LLM=gemini` asks for Gemini, since other Google tools set it too.
 
