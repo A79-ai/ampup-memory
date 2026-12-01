@@ -1,0 +1,52 @@
+{
+  "id": "ampup-memory",
+  "name": "AmpUp Memory",
+  "description": "AmpUp Memory as OpenClaw's memory: each conversation a session, with recall and advice before each turn, kept across your agents",
+  "kind": "memory",
+  "categories": ["memory"],
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "tools": ["search_memory", "remember_memory"]
+  },
+  "toolMetadata": {
+    "remember_memory": { "sideEffecting": true }
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "url": { "type": "string" },
+      "org": { "type": "string" },
+      "audience": { "type": "string", "enum": ["owner", "all"] },
+      "recall": { "type": "boolean" },
+      "capture": { "type": "boolean" }
+    }
+  },
+  "uiHints": {
+    "url": {
+      "label": "Server",
+      "placeholder": "http://127.0.0.1:8080",
+      "help": "The AmpUp Memory server (AMPUP_MEMORY_URL wins). Leave it out to use personal mode's local server, else the AmpUp Memory client's sign-in"
+    },
+    "org": {
+      "label": "Org",
+      "help": "The org whose memory it reaches on that server (AMPUP_MEMORY_ORG with AMPUP_MEMORY_URL)",
+      "advanced": true
+    },
+    "audience": {
+      "label": "Conversations",
+      "help": "owner (default): only your own direct conversations reach the memory; all: every conversation, a messaging channel's too (the owner's and other senders')",
+      "advanced": true
+    },
+    "recall": {
+      "label": "Recall before each turn",
+      "help": "Open a session and add what the memory holds for the message before each turn (default on)"
+    },
+    "capture": {
+      "label": "Keep conversations",
+      "help": "Remember each conversation as yours and end its session with its transcript (default on)"
+    }
+  }
+}

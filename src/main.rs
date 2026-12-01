@@ -229,6 +229,11 @@ enum Cmd {
     /// `logs [-f] [-n lines]`
     #[command(subcommand)]
     Service(ServiceCmd),
+    /// What the local server's held keys (apps paired to it from elsewhere) wrote, waiting for your approval before it
+    /// joins the memory: `list`, `approve ID`, `reject ID`. Unapproved, each is dropped after AMPUP_MEMORY_HELD_DAYS
+    /// (default 14) days
+    #[command(subcommand)]
+    Held(HeldCmd),
     /// Open the Studio, the web page for looking at your memory, in a browser: the local server's
     /// (`serve --local` or the service) at http://127.0.0.1:<port>/studio/
     Studio {
@@ -265,8 +270,8 @@ enum Cmd {
         local: Option<PathBuf>,
     },
     /// Register memstore's hooks and MCP server in a coding agent: `ampup-memory hooks install --harness codex`
-    /// (codex, gemini, cursor, copilot, droid, qwen, hermes, kiro, devin, cline, opencode, amp or kilo; Claude Code
-    /// and Grok Bot install a plugin). `uninstall` takes them out. `ampup-memory-client hooks` is the same
+    /// (codex, gemini, cursor, copilot, droid, qwen, hermes, kiro, devin, cline, opencode, amp, kilo or openhands;
+    /// continue, zed and goose get the MCP server and skills alone; Claude Code and Grok Bot install a plugin; Aider runs through `ampup-memory aider`). `uninstall` takes them out. `ampup-memory-client hooks` is the same
     Hooks {
         /// install or uninstall
         action: String,
@@ -307,7 +312,7 @@ enum Cmd {
         /// outcome: good or bad, then why
         args: Vec<String>,
         /// The agent it runs in: claude-code, codex, gemini, cursor, copilot, grok, droid, qwen, hermes, kiro,
-        /// devin, cline, opencode, amp or kilo
+        /// devin, cline, opencode, amp, kilo or openhands
         #[arg(long, default_value = "claude-code")]
         harness: String,
         /// outcome: the session to rate (else CLAUDE_CODE_SESSION_ID, else the one last active in this repo)
@@ -317,6 +322,21 @@ enum Cmd {
     /// The server's MCP endpoint over stdio, signed in as the CLI is (`ampup-memory join`): for MCP clients
     /// that start a command, such as the Claude Code plugin. AMPUP_MEMORY_URL and AMPUP_MEMORY_TOKEN override
     Mcp,
+    /// Aider with the team memory: `ampup-memory aider [Aider's arguments]` opens a session and recalls (for
+    /// `--message`, the advice and facts for the task) into a file Aider reads, runs `aider` (AMPUP_MEMORY_AIDER
+    /// names another command), then ends the session with what Aider added to its chat history
+    Aider {
+        /// Aider's own arguments, passed on as they are
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Write the memory out, as the CLI reads it (the server and sign-in the hooks use): `export obsidian <DIR>`, an
+    /// Obsidian vault of a note per entity with its facts and the source episodes they cite, linked. Run again into
+    /// the same DIR to bring it up to date: only its own notes are rewritten or removed
+    Export {
+        #[command(subcommand)]
+        what: memstore::hook::obsidian::ExportCmd,
+    },
     /// Whether this machine's memory works: the server and whether it's up, who is signed in and until when, the
     /// org, what the memory runs there (extraction, compiling, advice and its evidence bar), and how the last hook
     /// went. Exits non-zero when the server can't be used
@@ -908,6 +928,32 @@ struct AgentArgs {
     /// One round, then exit
     #[arg(long)]
     once: bool,
+}
+
+#[derive(Subcommand)]
+enum HeldCmd {
+    /// What waits for approval, oldest first
+    List {
+        /// The local server, on its own port (default: this machine's, http://127.0.0.1:8080 or
+        /// AMPUP_MEMORY_LOCAL_PORT)
+        #[arg(long, value_name = "URL")]
+        local_server: Option<String>,
+        /// As JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write it into the memory, as if you had, dated when the app sent it and naming the app
+    Approve {
+        id: String,
+        #[arg(long, value_name = "URL")]
+        local_server: Option<String>,
+    },
+    /// Drop it unwritten
+    Reject {
+        id: String,
+        #[arg(long, value_name = "URL")]
+        local_server: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2421,6 +2467,19 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             };
         }
         Cmd::Studio { port } => return memstore::service::studio(*port).await,
+        Cmd::Held(c) => {
+            return match c {
+                HeldCmd::List { local_server, json } => {
+                    memstore::held_cli::list(local_server.as_deref(), *json).await
+                }
+                HeldCmd::Approve { id, local_server } => {
+                    memstore::held_cli::decide(local_server.as_deref(), id, true).await
+                }
+                HeldCmd::Reject { id, local_server } => {
+                    memstore::held_cli::decide(local_server.as_deref(), id, false).await
+                }
+            };
+        }
         Cmd::Index(IndexArgs {
             cmd: None,
             scope: Some(scope),
@@ -2689,6 +2748,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             return Ok(());
         }
         Cmd::Mcp => return memstore::hook::bridge().await,
+        Cmd::Aider { args } => std::process::exit(memstore::hook::aider::run(args)?),
+        Cmd::Export { what } => return memstore::hook::obsidian::run(what).await,
         Cmd::Doctor => return memstore::hook::doctor().await,
         Cmd::FactChecksEval { cases } => return fact_checks_eval(cases).await,
         Cmd::SupportBundle {
@@ -3486,6 +3547,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::FactChecksEval { .. }
         | Cmd::Hook { .. }
         | Cmd::Mcp
+        | Cmd::Aider { .. }
+        | Cmd::Export { .. }
         | Cmd::Doctor
         | Cmd::Preflight(_)
         | Cmd::SupportBundle { .. }
@@ -3494,6 +3557,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Service(_)
         | Cmd::Sources(_)
         | Cmd::Studio { .. }
+        | Cmd::Held(_)
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)

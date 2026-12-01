@@ -91,6 +91,24 @@ pub fn port() -> u16 {
 pub fn url() -> String {
     format!("http://127.0.0.1:{}", port())
 }
+
+/// Whether `url` is a server on this machine's loopback (`127.0.0.1`, `localhost`, `::1`), by its host as parsed:
+/// `http://127.0.0.1.example.com` is not one. In personal mode such a server is the person's own, which serves its
+/// one org: an org, team or scope from the environment is dropped for it, as for the local server by default.
+pub fn loopback(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
 /// Names a file a process writes its output (stdout and stderr) to, capped: set by the service's unit and by
 /// `serve --local --background`.
 pub const LOG_VAR: &str = "AMPUP_MEMORY_LOG_FILE";

@@ -19,6 +19,8 @@ import type { Focus, Me, Selection } from "./types";
 import { Icon } from "./ui";
 import { ReviewSection } from "./review";
 import { GraphSection } from "./graph";
+import { Held, useHeld } from "./held";
+import { OrgLabel } from "./orgLabel";
 import { Home, type HomeSummary } from "./home";
 import { AddToMemory, AddToMemoryDialog } from "./addToMemory";
 import { ImportActivity } from "./importActivity";
@@ -75,6 +77,7 @@ import "../theme.css";
 //   #/not-answered              Not answered  #/conversation/<entry>/<view>  a conversation's trace, its filter
 //   #/review/<proposal>         Review (owner review: the inbox, or one proposal)
 //   #/graph/<entity>            Graph (the entities and their links, one picked)
+//   #/held                      Waiting (what paired apps asked a local memory to remember, held for approval)
 //                               (People onwards: the org's admins')
 // After the view, its options as a query (`#/not-answered?days=7&open=<entry>`: hashOptions.ts): its window, the
 // tab, the row opened, the filters, so every one of them can be linked to.
@@ -168,6 +171,8 @@ function toHash(f: Focus | null): string {
       return at("review", encodeURIComponent(f.proposal ?? ""));
     case "graph":
       return at("graph", encodeURIComponent(f.entity ?? ""));
+    case "held":
+      return at("held");
   }
 }
 
@@ -231,6 +236,8 @@ function fromHash(hash: string): Focus | null {
       };
     case "graph":
       return { kind: "graph", entity: decodeURIComponent(rest) || undefined };
+    case "held":
+      return { kind: "held" };
     case "ask": {
       const i = rest.indexOf("/");
       return i < 0
@@ -265,6 +272,7 @@ function navigate(url: string) {
  */
 type Section =
   | "home"
+  | "held"
   | "import"
   | "handover"
   | "people"
@@ -313,12 +321,16 @@ const NEEDS: Partial<Record<Section, keyof Resolved>> = {
   learned: "lessons",
   "repo-skills": "repoSkills",
   "skill-proposals": "repoSkills",
+  // A local server's own caller's, on its local port (never a keyed port's, nor a console's).
+  held: "held",
 };
 function sectionOf(f: Focus | null, start: Section): Section {
   if (!f) return start;
   switch (f.kind) {
     case "home":
       return "home";
+    case "held":
+      return "held";
     case "import":
       return "import";
     case "repo-skills":
@@ -386,6 +398,14 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         label: "Home",
         icon: "home",
         to: { kind: "home" },
+        reads: true,
+      },
+      // What paired apps asked to remember, waiting for the person's approval: a local memory's.
+      {
+        id: "held",
+        label: "Waiting",
+        icon: "clock",
+        to: { kind: "held" },
         reads: true,
       },
     ],
@@ -636,15 +656,20 @@ export interface StudioNavigation {
 function Frame({
   root,
   write,
+  label,
   children,
 }: {
   root: React.HTMLAttributes<HTMLDivElement> & Record<string, unknown>;
   write: boolean;
+  /** What the pages call the org to people (see `OrgLabel`). */
+  label?: string;
   children: React.ReactNode;
 }) {
   return (
     <CanWrite.Provider value={write}>
-      <div {...root}>{children}</div>
+      <OrgLabel.Provider value={label}>
+        <div {...root}>{children}</div>
+      </OrgLabel.Provider>
     </CanWrite.Provider>
   );
 }
@@ -767,6 +792,9 @@ export function MemoryStudio({
     // Studio reads main only: it names no branch, and a link's `branch` is not followed.
     return { org, team: q.get("team") ?? undefined };
   }, [org, search]);
+  // What paired apps wrote, waiting for approval (a local server's own caller's): its count beside Waiting and on Home.
+  const held = useHeld(sel, canBrowse && can.held);
+  const waiting = held.items?.length;
   const [who, setWho] = useState<{
     key: string;
     me?: Me;
@@ -921,6 +949,7 @@ export function MemoryStudio({
     listed.map((g) => [g.group, g.items.map((i) => [i.id, toHash(i.to)])]),
     lit,
     typeCount,
+    waiting,
   ]);
   useEffect(() => {
     if (!onNavigation) return;
@@ -932,7 +961,12 @@ export function MemoryStudio({
           label: i.label,
           hash: toHash(i.to),
           current: lit === i.id,
-          count: i.id === "schema" && typeCount ? typeCount : undefined,
+          count:
+            i.id === "schema" && typeCount
+              ? typeCount
+              : i.id === "held" && waiting
+                ? waiting
+                : undefined,
         })),
       })),
     });
@@ -980,6 +1014,14 @@ export function MemoryStudio({
               {i.id === "schema" && typeCount !== undefined && (
                 <span className="studio-count">{typeCount}</span>
               )}
+              {i.id === "held" && !!waiting && (
+                <span
+                  className="studio-count studio-count-due"
+                  aria-label={`${waiting} waiting for your approval`}
+                >
+                  {waiting}
+                </span>
+              )}
             </button>
           ))}
         </div>
@@ -989,7 +1031,7 @@ export function MemoryStudio({
 
   if (section === "handover") {
     return (
-      <Frame root={root} write={can.write}>
+      <Frame root={root} write={can.write} label={orgLabel}>
         {nav}
         <section className="studio-goals">{handover}</section>
       </Frame>
@@ -999,7 +1041,7 @@ export function MemoryStudio({
   // Owner review and the graph: any member's, read as them (memstore decides who may decide).
   if (section === "review" || section === "graph") {
     return (
-      <Frame root={root} write={can.write}>
+      <Frame root={root} write={can.write} label={orgLabel}>
         {nav}
         <section className="memory studio-goals rv-shell">
           {section === "review" ? (
@@ -1055,7 +1097,7 @@ export function MemoryStudio({
       setOptions({ ...scope, ...keep });
     };
     return (
-      <Frame root={root} write={can.write}>
+      <Frame root={root} write={can.write} label={orgLabel}>
         {nav}
         <section className="studio-goals">
           {focus?.kind === "conversation" ? (
@@ -1138,9 +1180,26 @@ export function MemoryStudio({
     );
   }
 
+  if (section === "held") {
+    return (
+      <Frame root={root} write={can.write} label={orgLabel}>
+        {nav}
+        <section className="studio-goals">
+          <Held
+            sel={sel}
+            items={held.items}
+            days={held.days}
+            error={held.error}
+            reload={held.reload}
+          />
+        </section>
+      </Frame>
+    );
+  }
+
   if (section === "goals") {
     return (
-      <Frame root={root} write={can.write}>
+      <Frame root={root} write={can.write} label={orgLabel}>
         {nav}
         <section className="panel studio-goals">{goals}</section>
       </Frame>
@@ -1345,6 +1404,7 @@ export function MemoryStudio({
                 }}
                 connect={connect}
                 onSummary={onSummary}
+                waiting={waiting}
                 // The "Add to memory" control, where the transport can learn and the reader may write. The dream's
                 // summary is Home's own read (an admin's).
                 addToMemory={
@@ -1529,7 +1589,7 @@ export function MemoryStudio({
   }
 
   return (
-    <Frame root={root} write={can.write}>
+    <Frame root={root} write={can.write} label={orgLabel}>
       {nav}
       <div className="memory">{body}</div>
     </Frame>

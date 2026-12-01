@@ -46,7 +46,9 @@
 //! (`AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM` name the org and team there), and with neither, or in personal mode
 //! whatever sign-in is saved, the memory is the local server (`http://127.0.0.1:8080`, or the port
 //! `AMPUP_MEMORY_LOCAL_PORT` or personal mode names: [`crate::local::port`]). `AMPUP_MEMORY_SCOPE=mine` keeps sessions in the caller's own memory rather than their
-//! team's; `AMPUP_MEMORY_CAPTURE=off` stops sessions being remembered.
+//! team's (not on personal mode's local server, nor on a server on this machine `AMPUP_MEMORY_URL` names in
+//! personal mode, which take no org, team or scope from the environment);
+//! `AMPUP_MEMORY_CAPTURE=off` stops sessions being remembered.
 
 use std::io::Read;
 use std::path::Path;
@@ -100,8 +102,12 @@ const DETACHED: &str = "AMPUP_MEMORY_HOOK_DETACHED";
 
 #[path = "advice_traces.rs"]
 mod advice_traces;
+#[path = "aider.rs"]
+pub mod aider;
 #[path = "index.rs"]
 pub mod index;
+#[path = "obsidian.rs"]
+pub mod obsidian;
 #[path = "repo_advice.rs"]
 mod repo_advice;
 #[path = "transcripts.rs"]
@@ -253,11 +259,15 @@ impl Client {
             (None, true) => (ctx_get("org"), ctx_get("team")),
             (None, false) => (None, None),
         };
-        // Personal mode's memory, where nothing named a server, is the local server: it serves its one org and
-        // refuses any selection, so an org or team inherited from the environment (a team's setup) is dropped.
-        let (org, team) = match personal && var("AMPUP_MEMORY_URL").is_none() {
-            true => (None, None),
-            false => (org, team),
+        // Personal mode's memory, where nothing named a server or `AMPUP_MEMORY_URL` names one on this machine, is
+        // the person's local server: it serves its one org, so an org, team or scope inherited from the environment
+        // (a team's setup) is dropped. It refuses an org or team it doesn't serve, and `scope=mine` would keep what
+        // this machine sends in a memory of its own beside the org's, which nothing else here reads. A server
+        // elsewhere keeps all three.
+        let own_server = var("AMPUP_MEMORY_URL").is_none_or(|u| crate::local::loopback(&u));
+        let (org, team, scope) = match personal && own_server {
+            true => (None, None, None),
+            false => (org, team, var("AMPUP_MEMORY_SCOPE")),
         };
         let from = match var("AMPUP_MEMORY_URL") {
             Some(_) => "AMPUP_MEMORY_URL".to_string(),
@@ -295,7 +305,7 @@ impl Client {
             auth,
             org,
             team,
-            scope: var("AMPUP_MEMORY_SCOPE"),
+            scope,
             hooks: var("AMPUP_MEMORY_HOOKS"),
             from,
             by_default,
@@ -1081,10 +1091,24 @@ pub enum Harness {
     OpenCode,
     Amp,
     Kilo,
+    /// Google's Antigravity (its CLI, `agy`): named hooks in `~/.gemini/config/hooks.json`, camelCase input, its
+    /// conversation's steps as a transcript, context added as a system message step.
+    Antigravity,
+    /// OpenHands: Claude Code's hooks in `~/.openhands/hooks.json`, its own input (`event_type`, `working_dir`,
+    /// `message`) and output (`additionalContext`); the conversation in its own event files, no transcript.
+    OpenHands,
+    /// Continue, Zed and Goose: the memory's MCP server and its rules, and no hooks (Continue's CLI defines hooks it
+    /// never runs, Zed has none, Goose's can't add to the context): the agent opens and ends its sessions itself.
+    Continue,
+    Zed,
+    Goose,
+    /// Aider: no hooks and no MCP; `ampup-memory-client aider` runs it with the hooks around it ([`aider`]), its
+    /// chat history the transcript and what the memory recalls a file it reads.
+    Aider,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 15] = [
+    pub const ALL: [Harness; 21] = [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Gemini,
@@ -1100,6 +1124,12 @@ impl Harness {
         Harness::OpenCode,
         Harness::Amp,
         Harness::Kilo,
+        Harness::Antigravity,
+        Harness::OpenHands,
+        Harness::Continue,
+        Harness::Zed,
+        Harness::Goose,
+        Harness::Aider,
     ];
 
     pub fn parse(s: &str) -> Result<Self> {
@@ -1119,6 +1149,12 @@ impl Harness {
             "opencode" => Harness::OpenCode,
             "amp" => Harness::Amp,
             "kilo" | "kilocode" | "kilo-code" => Harness::Kilo,
+            "antigravity" | "agy" => Harness::Antigravity,
+            "openhands" | "open-hands" => Harness::OpenHands,
+            "continue" | "cn" => Harness::Continue,
+            "zed" => Harness::Zed,
+            "goose" => Harness::Goose,
+            "aider" => Harness::Aider,
             other => bail!("no harness {other:?}: {}", Harness::names()),
         })
     }
@@ -1146,6 +1182,12 @@ impl Harness {
             Harness::OpenCode => "opencode",
             Harness::Amp => "amp",
             Harness::Kilo => "kilo",
+            Harness::Antigravity => "antigravity",
+            Harness::OpenHands => "openhands",
+            Harness::Continue => "continue",
+            Harness::Zed => "zed",
+            Harness::Goose => "goose",
+            Harness::Aider => "aider",
         }
     }
 
@@ -1179,6 +1221,12 @@ impl Harness {
             Harness::OpenCode => "OpenCode",
             Harness::Amp => "Amp",
             Harness::Kilo => "Kilo Code",
+            Harness::Antigravity => "Antigravity",
+            Harness::OpenHands => "OpenHands",
+            Harness::Continue => "Continue",
+            Harness::Zed => "Zed",
+            Harness::Goose => "Goose",
+            Harness::Aider => "Aider",
         }
     }
 
@@ -1186,11 +1234,17 @@ impl Harness {
     fn context(self, event: &str, context: &str) -> String {
         match self {
             Harness::Cursor | Harness::Grok => json!({"additional_context": context}).to_string(),
-            Harness::Copilot => json!({"additionalContext": context}).to_string(),
+            Harness::Copilot | Harness::OpenHands => {
+                json!({"additionalContext": context}).to_string()
+            }
             Harness::Hermes => json!({"context": context}).to_string(),
-            // Kiro adds a hook's stdout to the context as it is.
-            Harness::Kiro => context.to_string(),
+            // Kiro adds a hook's stdout to the context as it is; Aider's launcher writes it into a file it reads.
+            Harness::Kiro | Harness::Aider => context.to_string(),
             Harness::Cline => json!({"cancel": false, "contextModification": context}).to_string(),
+            // A step it adds to the conversation, which stays in it for the turns after.
+            Harness::Antigravity => {
+                json!({"injectSteps": [{"systemMessage": {"systemMessage": context}}]}).to_string()
+            }
             Harness::ClaudeCode
             | Harness::Codex
             | Harness::Gemini
@@ -1199,7 +1253,10 @@ impl Harness {
             | Harness::Devin
             | Harness::OpenCode
             | Harness::Amp
-            | Harness::Kilo => {
+            | Harness::Kilo
+            | Harness::Continue
+            | Harness::Zed
+            | Harness::Goose => {
                 json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}})
                     .to_string()
             }
@@ -1227,6 +1284,9 @@ impl Harness {
                 | Harness::OpenCode
                 | Harness::Amp
                 | Harness::Kilo
+                | Harness::Antigravity
+                | Harness::OpenHands
+                | Harness::Aider
         )
     }
 
@@ -1269,6 +1329,9 @@ impl Harness {
 pub(crate) fn as_claude(v: Value, harness: Harness) -> Value {
     if !harness.claude_lines() || harness == Harness::ClaudeCode {
         return v;
+    }
+    if harness == Harness::Antigravity && v["step_index"].is_u64() {
+        return antigravity_step(&v);
     }
     let (role, message) = match (v["type"].as_str(), &v["message"]) {
         // Droid's.
@@ -1364,12 +1427,72 @@ pub(crate) fn as_claude(v: Value, harness: Harness) -> Value {
     json!({"type": role, "message": {"role": role, "content": blocks}})
 }
 
+/// One step of Antigravity's transcript (`transcript_full.jsonl`, `{step_index, source, type, content, tool_calls}`)
+/// as Claude Code's line: the person's request out of its `<USER_REQUEST>` wrapper, the model's answer and its
+/// calls, and a tool's output as the result of a call made just before it (a step names no call: the `n`th call of
+/// step `s` is taken for the call step `s + 1 + n` answers). What the system or a hook added is no turn.
+fn antigravity_step(v: &Value) -> Value {
+    let step = v["step_index"].as_u64().unwrap_or_default();
+    let content = v["content"].as_str().unwrap_or_default();
+    let line = |role: &str, blocks: Vec<Value>| match blocks.is_empty() {
+        true => Value::Null,
+        false => json!({"type": role, "message": {"role": role, "content": blocks}}),
+    };
+    match v["type"].as_str() {
+        Some("USER_INPUT") => {
+            let typed = content
+                .split_once("<USER_REQUEST>")
+                .and_then(|(_, r)| r.split_once("</USER_REQUEST>"))
+                .map_or(content, |(t, _)| t)
+                .trim();
+            let blocks = match typed.is_empty() {
+                true => vec![],
+                false => vec![json!({"type": "text", "text": typed})],
+            };
+            line("user", blocks)
+        }
+        Some("PLANNER_RESPONSE") => {
+            let mut blocks = vec![];
+            if !content.trim().is_empty() {
+                blocks.push(json!({"type": "text", "text": content}));
+            }
+            for (n, c) in v["tool_calls"].as_array().into_iter().flatten().enumerate() {
+                // An MCP server's tool comes as `call_mcp_tool {ServerName, ToolName, Arguments}`: named as Claude
+                // Code names one (`mcp__<server>__<tool>`), so the memory's own tools read as its own.
+                let a = &c["args"];
+                let (name, input) = match (a["ServerName"].as_str(), a["ToolName"].as_str()) {
+                    (Some(server), Some(tool)) if c["name"] == "call_mcp_tool" => (
+                        json!(format!("mcp__{server}__{tool}")),
+                        a["Arguments"].clone(),
+                    ),
+                    _ => (c["name"].clone(), a.clone()),
+                };
+                blocks.push(
+                    json!({"type": "tool_use", "id": format!("step-{}", step + 1 + n as u64),
+                                   "name": name, "input": input}),
+                );
+            }
+            line("assistant", blocks)
+        }
+        Some("GENERIC") => line(
+            "user",
+            vec![
+                json!({"type": "tool_result", "tool_use_id": format!("step-{step}"), "content": content}),
+            ],
+        ),
+        _ => Value::Null,
+    }
+}
+
 /// A hook's input with Claude Code's fields (`session_id`, `prompt`, `cwd`, `transcript_path`) set from where the
 /// agent keeps them, for the agents that name them otherwise: Qwen Code's typed prompt (`submitted_prompt`;
 /// `prompt` may hold what it expanded), Cline's camelCase (`taskId`, `userPromptSubmit.prompt`, `workspaceRoots`,
-/// its session's messages file), Hermes' `extra` (the prompt, and the conversation, written to a file the hooks
-/// read as a transcript; at its end, the one written last), Devin's project in `DEVIN_PROJECT_DIR`. Fields already set are kept, so running it again
-/// (in a copy) changes nothing.
+/// its session's messages file), Antigravity's camelCase (`conversationId`, `transcriptPath`, and `lastUserInput` at
+/// a turn's first model call alone: its later calls ask nothing again, they hand on what the memory found), Hermes'
+/// `extra` (the prompt, and the conversation, written to a file the hooks read as a transcript; at its end, the one
+/// written last), Devin's project in `DEVIN_PROJECT_DIR`, OpenHands' `event_type`, `working_dir` and its
+/// conversation's event files (written as a transcript). Fields already set are kept, so running it again (in a copy)
+/// changes nothing.
 fn claude_input(mut input: Value, harness: Harness) -> Value {
     let Some(o) = input.as_object_mut() else {
         return input;
@@ -1433,6 +1556,23 @@ fn claude_input(mut input: Value, harness: Harness) -> Value {
         }
         Harness::Devin => {
             set("cwd", std::env::var("DEVIN_PROJECT_DIR").ok());
+        }
+        Harness::Antigravity => {
+            set("session_id", text(&original["conversationId"]));
+            set("transcript_path", text(&original["transcriptPath"]));
+            set("hook_event_name", text(&original["hookEventName"]));
+            set("cwd", text(&original["workspacePaths"][0]));
+            let first_call = original["hookEventName"] == "PreInvocation"
+                && original["invocationNum"].as_u64() == Some(0);
+            if first_call {
+                set("prompt", text(&original["lastUserInput"]));
+            }
+        }
+        Harness::OpenHands => {
+            set("hook_event_name", text(&original["event_type"]));
+            set("cwd", text(&original["working_dir"]));
+            let session = text(&original["session_id"]).unwrap_or_default();
+            set("transcript_path", openhands_transcript(&session));
         }
         _ => {}
     }
@@ -1519,6 +1659,112 @@ fn hermes_transcript(session: &str, extra: &Value) -> Option<String> {
     {
         lines.push(json!({"role": "assistant", "content": answer}).to_string());
     }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    write_whole(&path, &text).ok()?;
+    Some(path.display().to_string())
+}
+
+/// OpenHands keeps a conversation as one JSON file an event (`<conversations>/<id, no dashes>/events/`), not a
+/// transcript: its messages, tool calls and their results written as Claude Code's lines beside the markers, a
+/// transcript for the hooks that read one. Its final answer (the `finish` tool's message) is the agent's text; its
+/// own events (the system prompt, hook runs) and the context a hook added are left out. None where it keeps none.
+fn openhands_transcript(session: &str) -> Option<String> {
+    let id: String = session.chars().filter(|c| *c != '-').collect();
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let var = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    };
+    let conversations = var("OPENHANDS_CONVERSATIONS_DIR").or_else(|| {
+        var("OPENHANDS_PERSISTENCE_DIR")
+            .or_else(|| var("HOME").map(|h| h.join(".openhands")))
+            .map(|d| d.join("conversations"))
+    })?;
+    let mut files: Vec<std::path::PathBuf> =
+        std::fs::read_dir(conversations.join(&id).join("events"))
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+    // `event-00012-<uuid>.json`: in order by name.
+    files.sort();
+    let texts = |content: &Value| -> String {
+        content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let line = |role: &str, blocks: Vec<Value>| {
+        json!({"type": role, "message": {"role": role, "content": blocks}}).to_string()
+    };
+    let mut lines = vec![];
+    for f in files {
+        let Some(e) = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        else {
+            continue;
+        };
+        match e["kind"].as_str().unwrap_or_default() {
+            "MessageEvent" => {
+                let role = match e["source"].as_str() {
+                    Some("user") => "user",
+                    Some("agent") => "assistant",
+                    // What a hook added (the memory's own recall, among others).
+                    _ => continue,
+                };
+                let text = texts(&e["llm_message"]["content"]);
+                if !text.trim().is_empty() {
+                    lines.push(line(role, vec![json!({"type": "text", "text": text})]));
+                }
+            }
+            "ActionEvent" => {
+                let mut blocks = vec![];
+                let thought = texts(&e["thought"]);
+                if !thought.trim().is_empty() {
+                    blocks.push(json!({"type": "text", "text": thought}));
+                }
+                let tool = e["tool_name"].as_str().unwrap_or_default();
+                match tool {
+                    "finish" => {
+                        // Its message, unless the model said it already as it called the tool.
+                        if let Some(m) = e["action"]["message"]
+                            .as_str()
+                            .filter(|m| !m.trim().is_empty() && m.trim() != thought.trim())
+                        {
+                            blocks.push(json!({"type": "text", "text": m}));
+                        }
+                    }
+                    _ => {
+                        let input = e["tool_call"]["arguments"]
+                            .as_str()
+                            .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                            .unwrap_or_else(|| e["action"].clone());
+                        blocks.push(json!({"type": "tool_use", "id": e["tool_call_id"], "name": tool, "input": input}));
+                    }
+                }
+                if !blocks.is_empty() {
+                    lines.push(line("assistant", blocks));
+                }
+            }
+            "ObservationEvent" if e["tool_name"] != "finish" => {
+                let o = &e["observation"];
+                let result = json!({"type": "tool_result", "tool_use_id": e["tool_call_id"],
+                                    "content": texts(&o["content"]), "is_error": o["is_error"].as_bool() == Some(true)});
+                lines.push(line("user", vec![result]));
+            }
+            _ => {}
+        }
+    }
+    let path = marker("openhands", session)?;
     let mut text = lines.join("\n");
     text.push('\n');
     write_whole(&path, &text).ok()?;

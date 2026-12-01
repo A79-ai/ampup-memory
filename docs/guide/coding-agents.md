@@ -2,7 +2,8 @@
 
 The plugin in [`plugins/ampup-memory`](../../plugins/ampup-memory) closes the learning loop in Claude Code with hooks, so
 it never depends on the model choosing to call a tool. The same hooks install into Codex, Gemini CLI, Cursor, Copilot,
-Factory Droid, Qwen Code, Hermes, Kiro, Devin, Cline, OpenCode, Kilo Code and Amp with one command.
+Factory Droid, Qwen Code, Hermes, Kiro, Devin, Cline, OpenCode, Kilo Code, Amp, Antigravity and OpenHands with one
+command; Continue, Zed and Goose get the MCP server and the skills, and Aider runs through `ampup-memory-client aider`.
 
 ## Claude Code
 
@@ -177,12 +178,32 @@ config.
 | opencode | the plugin `~/.config/opencode/plugins/ampup-memory.ts`, `mcp` in `~/.config/opencode/opencode.json` | session start; advice and facts at the first prompt, in the system prompt |
 | kilo (Kilo Code) | the same plugin as `~/.config/kilo/plugin/ampup-memory.ts`, `mcp` in `~/.config/kilo/kilo.json` | the same |
 | amp | the plugin `~/.config/amp/plugins/ampup-memory.ts`, `amp.mcpServers` in `~/.config/amp/settings.json` | session start; advice and facts at the first prompt, as a hidden message |
+| antigravity (`agy`) | the named hook `ampup-memory` in `~/.gemini/config/hooks.json`, `~/.gemini/config/mcp_config.json`, skills in `~/.gemini/config/skills/` | session start; advice and facts at the first prompt, as a system message |
+| openhands | `~/.openhands/hooks.json`, `mcpServers` in `~/.openhands/mcp.json` (`OPENHANDS_PERSISTENCE_DIR` moves both) | session start; advice and facts at the first prompt. A project's own `.openhands/hooks.json` replaces these |
 
 Grok Bot runs no hooks that see the conversation (only those around its shell commands), so there is no
 `--harness grok` install: it takes the MCP server and the skills of `plugins/ampup-memory-grok`, which open and close
 each task's session from the agent. OpenCode, Kilo Code and Amp get the plugins in
 `plugins/integrations/`, which the client carries (a build without them says so); they find the client as
 `AMPUP_MEMORY_CLIENT`, else `~/.local/bin/ampup-memory-client`, else on the PATH.
+
+Continue, Zed and Goose get the MCP server and the skills, and no hooks: Continue's CLI defines hooks it never runs, Zed
+has none, and Goose's can't add to the context. Their skills have the agent open and end its sessions itself
+(`start_session`, `get_advice`, `end_session`), so a model that skips them leaves the session unrecorded.
+
+| agent | MCP server | skills |
+|---|---|---|
+| continue | an item in `mcpServers` of `~/.continue/config.yaml` where it exists (none is created: one would replace the CLI's hub assistant), else `~/.continue/mcpServers/ampup-memory.json` (`CONTINUE_GLOBAL_DIR` moves both) | the rule `~/.continue/rules/ampup-memory.md`, always applied |
+| zed | `context_servers` in `~/.config/zed/settings.json`, its comments kept | a block in `~/.config/zed/AGENTS.md` |
+| goose | `extensions` in `~/.config/goose/config.yaml` | a block in `~/.config/goose/.goosehints` |
+
+Aider has no hooks and no MCP, so the client runs it instead: `ampup-memory-client aider [Aider's arguments]` (alias
+`aider` to it to make it the default). Before Aider starts it opens a session and writes what the memory recalls (facts
+about the repository; with `--message` or `--message-file`, the advice and facts for that task too) into a file passed
+to Aider as `--read`. When Aider exits, what it added to its chat history in that run (`.aider.chat.history.md` at the
+repository's root, else `--chat-history-file` or `AIDER_CHAT_HISTORY_FILE`) becomes the session's transcript and ends
+the session. In a chat, only the start recalls: Aider asks nothing between prompts. `AMPUP_MEMORY_AIDER` names the
+command to run if it isn't `aider`.
 
 The installer keeps everything else in those files, backs each up before its first change
 (`<file>.ampup-memory-backup`), and changes nothing when run twice. Codex's and Gemini CLI's transcripts are read for

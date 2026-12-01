@@ -13,6 +13,13 @@
 //!   for the hooks' `AmpUp Memory session:` line; without it, it makes every call itself, every turn.
 //! - **per task**: an agent that never runs hooks and holds one conversation for days (Grok Bot): a session is one
 //!   task, opened and closed by the agent.
+//!
+//! A cloud chat app (claude.ai, ChatGPT, the Gemini app, ...) connected as a remote MCP connector is **chat**: it
+//! never runs hooks, takes standing instructions in a short settings field rather than skills, and what its key
+//! writes waits for the person's approval (a held key; on a server before those, the key may only read).
+//! `skills export --app chatgpt` writes `skills/chat.md`, the same calls in a paragraph that fits
+//! those fields, and claude.ai also gets the three skills as one uploadable skill. Keep `chat.md` in step with the
+//! session, recall and remember skills when they change.
 
 use std::path::{Path, PathBuf};
 
@@ -23,6 +30,7 @@ use crate::hook::Harness;
 const SESSION: &str = include_str!("skills/session.md");
 const RECALL: &str = include_str!("skills/recall.md");
 const REMEMBER: &str = include_str!("skills/remember.md");
+const CHAT: &str = include_str!("skills/chat.md");
 
 /// Whether the AmpUp Memory hooks open and close the session where the skill runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +59,8 @@ pub struct Vars {
     pub prompt_hook: bool,
     /// `hooks install` can set up its hooks (else it is an app that never runs them, or no app in particular).
     pub hookable: bool,
+    /// A cloud chat app reaching the memory as a connector: no hooks ever, and a key whose writes wait for approval.
+    pub chat: bool,
 }
 
 impl Vars {
@@ -64,6 +74,7 @@ impl Vars {
             rules: false,
             prompt_hook: !matches!(harness, "cursor" | "copilot"),
             hookable: true,
+            chat: false,
         }
     }
 
@@ -113,6 +124,7 @@ impl Vars {
             "per_task" => flag(self.hooks == Hooks::PerTask),
             "rules" => flag(self.rules),
             "prompt_hook" => flag(self.prompt_hook),
+            "chat" => flag(self.chat),
             other => bail!("the skills template names no variable {other:?}"),
         })
     }
@@ -259,6 +271,34 @@ pub fn rules(vars: &Vars) -> Result<String> {
     Ok(out)
 }
 
+/// What a cloud chat app takes in its standing-instructions field: the session, recall and remember skills' calls in
+/// one short text (`chat.md`).
+pub fn chat(vars: &Vars) -> Result<String> {
+    render(CHAT, vars)
+}
+
+/// The skill a cloud chat app that takes uploaded skills (claude.ai) gets: the three skills as one, so it is one
+/// upload.
+pub const CHAT_SKILL: &str = "ampup-memory";
+/// The file `skills export` writes a chat app's instructions to.
+pub const CHAT_INSTRUCTIONS: &str = "ampup-memory-instructions.md";
+
+/// The three skills as one Agent Skill (`ampup-memory`), for an app that takes skills as uploaded folders.
+pub fn chat_skill(vars: &Vars) -> Result<String> {
+    let vars = Vars {
+        chat: true,
+        ..vars.clone()
+    };
+    // claude.ai's help takes a description of at most 200 characters (the Agent Skills spec, 1,024).
+    // No `: ` in it, which would end a YAML plain scalar.
+    let description = "Use the user's AmpUp Memory connector in every conversation. Call start_session first, \
+        search_memory before guessing, remember_memory for what they settle, and end_session when done.";
+    Ok(format!(
+        "---\nname: {CHAT_SKILL}\ndescription: {description}\n---\n\n{}",
+        rules(&vars)?
+    ))
+}
+
 /// Where an agent reads the skills, and in what form.
 #[derive(Clone, Debug)]
 pub enum Place {
@@ -268,6 +308,9 @@ pub enum Place {
     File(PathBuf, &'static str),
     /// A marked block in an instructions file the user writes in too (AGENTS.md, GEMINI.md).
     Block(PathBuf),
+    /// A cloud chat app's, in this directory: its instructions ([`CHAT_INSTRUCTIONS`]), and with `skill` the
+    /// skill to upload ([`CHAT_SKILL`]).
+    Chat(PathBuf, bool),
 }
 
 /// The lines that mark our block in a shared instructions file.
@@ -365,8 +408,30 @@ pub fn apply(place: &Place, vars: &Vars, remove: bool, dry: bool) -> Result<Vec<
             };
             done(path.clone(), changed, format!("rules {verb}"));
         }
+        Place::Chat(dir, skill) => {
+            for (path, text) in chat_files(dir, *skill, vars)? {
+                let changed = match remove {
+                    true => super::remove_file(&path, dry)?,
+                    false => own(&path, &text, dry)?,
+                };
+                let what = match path.ends_with("SKILL.md") {
+                    true => "skill",
+                    false => "instructions",
+                };
+                done(path, changed, format!("{what} {verb}"));
+            }
+        }
     }
     Ok(out)
+}
+
+/// A chat app's files under `dir`: its instructions, and with `skill` its skill.
+fn chat_files(dir: &Path, skill: bool, vars: &Vars) -> Result<Vec<(PathBuf, String)>> {
+    let mut files = vec![(dir.join(CHAT_INSTRUCTIONS), chat(vars)?)];
+    if skill {
+        files.push((dir.join(CHAT_SKILL).join("SKILL.md"), chat_skill(vars)?));
+    }
+    Ok(files)
 }
 
 /// Writes a file of ours alone (a skill, a rules file): no backup, since nothing of the user's was in it. Whether it
@@ -499,10 +564,12 @@ impl Form {
     }
 }
 
-/// The project skills directory most agents read (Codex, Amp and Hermes only that one).
+/// The project skills directory most agents read (Codex, Amp, Hermes and Antigravity only that one).
 const SHARED: &str = ".agents/skills";
 /// Kiro's for a steering file it always includes.
 const KIRO_STEERING: &str = "---\ninclusion: always\n---\n\n";
+/// Continue's for a rule always applied.
+const CONTINUE_RULE: &str = "---\nname: AmpUp Memory\nalwaysApply: true\n---\n\n";
 /// Windsurf's (and Devin Desktop's) for a rule always on.
 const WINDSURF_RULE: &str = "---\ntrigger: always_on\n---\n\n";
 
@@ -510,7 +577,7 @@ const WINDSURF_RULE: &str = "---\ntrigger: always_on\n---\n\n";
 /// project, the prefix it puts on the MCP server's tool names where its docs or source say). The `harness` is
 /// empty for no app in particular; an app no `hooks install` covers runs no hooks.
 #[rustfmt::skip]
-const APPS: [(&str, &str, &str, Form, &str); 19] = [
+const APPS: [(&str, &str, &str, Form, &str); 23] = [
     ("claude-code", "Claude Code", "claude-code", Form::Skills(".claude/skills"), ""),
     ("codex", "Codex", "codex", Form::Skills(SHARED), "mcp__ampup_memory__"),
     ("gemini", "Gemini CLI", "gemini", Form::Skills(".gemini/skills"), "mcp_ampup-memory_"),
@@ -526,16 +593,39 @@ const APPS: [(&str, &str, &str, Form, &str); 19] = [
     ("opencode", "OpenCode", "opencode", Form::Skills(".opencode/skills"), ""),
     ("amp", "Amp", "amp", Form::Skills(SHARED), ""),
     ("kilo", "Kilo Code", "kilo", Form::Skills(".kilo/skills"), ""),
+    ("antigravity", "Antigravity", "antigravity", Form::Skills(SHARED), ""),
     ("goose", "Goose", "goose", Form::Block(".goosehints"), "ampup-memory__"),
+    ("openhands", "OpenHands", "openhands", Form::Skills(".openhands/skills"), ""),
+    ("continue", "Continue", "continue", Form::File(".continue/rules/ampup-memory.md", CONTINUE_RULE), ""),
+    ("zed", "Zed", "zed", Form::Block("AGENTS.md"), ""),
     ("grok", "Grok Bot", "grok", Form::Skills("skills"), ""),
     // Any agent that reads AGENTS.md, and any app that takes skills as uploaded folders (claude.ai, Claude Desktop).
     ("agents", "the agent", "", Form::Block("AGENTS.md"), ""),
     ("skills", "the app", "", Form::Skills("skills"), ""),
 ];
 
+/// The cloud chat apps `skills export` writes for: (its name, its label, the harness it passes, whether it takes an
+/// uploaded skill). Each reaches the memory as a remote MCP connector and runs no hooks.
+#[rustfmt::skip]
+const CHAT_APPS: [(&str, &str, &str, bool); 6] = [
+    ("claude-ai", "claude.ai", "claude-ai", true),
+    ("chatgpt", "ChatGPT", "chatgpt", false),
+    ("gemini-app", "the Gemini app", "gemini-app", false),
+    ("muse", "Muse", "muse", false),
+    ("perplexity", "Perplexity", "perplexity", false),
+    // Any other app that adds a remote MCP server.
+    ("chat", "this app", "chat-app", false),
+];
+
 /// The app `name` names: its vars (the hooks-vs-no-hooks rule left to the agent, Grok Bot's a session a task) and
 /// where it reads them under `base`.
 fn app(name: &str, base: &Path) -> Result<(Vars, Place)> {
+    if let Some((_, label, harness, skill)) = CHAT_APPS.iter().find(|(n, ..)| *n == name) {
+        let mut vars = Vars::new(label, harness, Hooks::Detect);
+        vars.chat = true;
+        vars.hookable = false;
+        return Ok((vars, Place::Chat(base.to_path_buf(), *skill)));
+    }
     // By its name, else by another name its harness goes by (`claude`, `kilocode`).
     let (_, label, harness, form, prefix) = APPS
         .iter()
@@ -544,7 +634,14 @@ fn app(name: &str, base: &Path) -> Result<(Vars, Place)> {
             let h = Harness::parse(name).ok()?;
             APPS.iter().find(|(n, ..)| *n == h.name())
         })
-        .with_context(|| format!("no app {name:?}: {}", APPS.map(|a| a.0).join(", ")))?;
+        .with_context(|| {
+            let names: Vec<&str> = APPS
+                .iter()
+                .map(|a| a.0)
+                .chain(CHAT_APPS.iter().map(|a| a.0))
+                .collect();
+            format!("no app {name:?}: {}", names.join(", "))
+        })?;
     let hooks = match *harness {
         "grok" => Hooks::PerTask,
         _ => Hooks::Detect,
@@ -557,7 +654,8 @@ fn app(name: &str, base: &Path) -> Result<(Vars, Place)> {
     };
     let mut vars = Vars::new(label, harness, hooks);
     vars.prefix = prefix.to_string();
-    vars.hookable = Harness::parse(harness).is_ok_and(|h| !matches!(h, Harness::Grok));
+    vars.hookable =
+        Harness::parse(harness).is_ok_and(|h| !matches!(h, Harness::Grok) && !no_hooks(h));
     vars.rules = !matches!(form, Form::Skills(_));
     Ok((vars, form.at(base)))
 }
@@ -569,7 +667,7 @@ fn app(name: &str, base: &Path) -> Result<(Vars, Place)> {
 pub fn user_place(harness: Harness, home: &Path) -> Option<Place> {
     let config = super::xdg_config(home);
     Some(match harness {
-        Harness::ClaudeCode | Harness::Grok => return None,
+        Harness::ClaudeCode | Harness::Grok | Harness::Aider => return None,
         // Codex's only user skills directory is the shared one.
         Harness::Codex => Place::Block(home.join(".codex/AGENTS.md")),
         Harness::Gemini => Place::Skills(home.join(".gemini/skills")),
@@ -587,11 +685,25 @@ pub fn user_place(harness: Harness, home: &Path) -> Option<Place> {
         Harness::OpenCode => Place::Skills(config.join("opencode/skills")),
         Harness::Amp => Place::Skills(config.join("amp/skills")),
         Harness::Kilo => Place::Skills(home.join(".kilo/skills")),
+        // Its global customizations, beside its hooks and MCP servers.
+        Harness::Antigravity => Place::Skills(home.join(".gemini/config/skills")),
+        // Its user skills directory of its own (it reads ~/.agents/skills first, which other agents read too).
+        Harness::OpenHands => Place::Skills(home.join(".openhands/skills")),
+        // Global rules, always on, which its CLI and IDE extensions read.
+        Harness::Continue => Place::File(
+            super::continue_home(home).join("rules/ampup-memory.md"),
+            CONTINUE_RULE,
+        ),
+        // Its personal instructions (its skills are ~/.agents/skills alone, which other agents read too).
+        Harness::Zed => Place::Block(config.join("zed/AGENTS.md")),
+        // Its global hints.
+        Harness::Goose => Place::Block(config.join("goose/.goosehints")),
     })
 }
 
 /// The skills `hooks install` puts in `harness`'s user config (or, with `remove`, takes out): the session skill
-/// covers advice alone, since its hooks open and end the session.
+/// covers advice alone, since its hooks open and end the session; for an agent that runs no hooks of ours
+/// (Continue, Zed, Goose), the agent opens and ends it itself, every turn, unless it sees a session line.
 pub fn install(
     harness: Harness,
     home: &Path,
@@ -601,7 +713,16 @@ pub fn install(
     let Some(place) = user_place(harness, home) else {
         return Ok(vec![]);
     };
-    let mut vars = Vars::new(harness.label(), harness.name(), Hooks::Hooked);
+    let hooked = !no_hooks(harness);
+    let mut vars = Vars::new(
+        harness.label(),
+        harness.name(),
+        match hooked {
+            true => Hooks::Hooked,
+            false => Hooks::Detect,
+        },
+    );
+    vars.hookable = hooked;
     vars.prefix = APPS
         .iter()
         .find(|a| a.2 == harness.name())
@@ -609,6 +730,12 @@ pub fn install(
         .to_string();
     vars.rules = !matches!(place, Place::Skills(_));
     apply(&place, &vars, remove, dry)
+}
+
+/// Whether `hooks install` sets up no hooks for `harness`, only its MCP server and skills: its CLI defines hooks
+/// it never runs (Continue), it has none (Zed), or they can't add to the context (Goose).
+fn no_hooks(harness: Harness) -> bool {
+    matches!(harness, Harness::Continue | Harness::Zed | Harness::Goose)
 }
 
 /// `skills export|list|generate`, as `bin`.
@@ -628,6 +755,7 @@ pub fn cli(
                     Place::Skills(p) => ("skills", p),
                     Place::File(p, _) => ("rules", p),
                     Place::Block(p) => ("a block in", p),
+                    Place::Chat(p, _) => ("instructions in", p),
                 };
                 let path = path.strip_prefix(".").unwrap_or(path);
                 let rule = match (vars.hooks, vars.harness.is_empty()) {
@@ -636,6 +764,15 @@ pub fn cli(
                     (_, false) => "sessions unless its hooks run",
                 };
                 println!("{name:<12} {label:<12} {form} {} ({rule})", path.display());
+            }
+            for (name, label, _, skill) in CHAT_APPS {
+                let what = match skill {
+                    true => format!("{CHAT_INSTRUCTIONS} and the skill {CHAT_SKILL}/ to upload"),
+                    false => CHAT_INSTRUCTIONS.to_string(),
+                };
+                println!(
+                    "{name:<12} {label:<12} {what} (a chat app's connector: no hooks, writes wait for approval)"
+                );
             }
             Ok(())
         }
@@ -655,6 +792,7 @@ pub fn cli(
                         vec![(p.clone(), format!("{header}{}", rules(&vars)?))]
                     }
                     Place::Block(p) => vec![(p.clone(), with_block("", Some(&rules(&vars)?))?)],
+                    Place::Chat(d, skill) => chat_files(d, *skill, &vars)?,
                 };
                 for (i, (path, text)) in files.iter().enumerate() {
                     let path = path.strip_prefix(".").unwrap_or(path);

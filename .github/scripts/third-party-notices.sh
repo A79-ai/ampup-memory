@@ -51,8 +51,11 @@ cargo_about() {
   if [ -n "$triple" ]; then
     local name="cargo-about-$ABOUT_VERSION-$triple" tmp
     tmp=$(mktemp -d)
-    curl -fsSL --retry 3 -o "$tmp/$name.tar.gz" \
-      "https://github.com/EmbarkStudios/cargo-about/releases/download/$ABOUT_VERSION/$name.tar.gz"
+    # GitHub's release downloads fail now and then with a status curl's --retry alone doesn't retry (a 618 from its
+    # CDN has failed CI): retry on any error, backing off 1, 2, 4, 8, 16 and 32 seconds.
+    curl -fsSL --retry 6 --retry-all-errors --connect-timeout 20 -o "$tmp/$name.tar.gz" \
+      "https://github.com/EmbarkStudios/cargo-about/releases/download/$ABOUT_VERSION/$name.tar.gz" \
+      || { echo "cargo-about $ABOUT_VERSION for $triple couldn't be downloaded" >&2; exit 1; }
     [ "$(sha256 "$tmp/$name.tar.gz")" = "$(about_sha256 "$triple")" ] \
       || { echo "cargo-about $ABOUT_VERSION for $triple doesn't match its pinned checksum" >&2; exit 1; }
     tar -xzf "$tmp/$name.tar.gz" -C "$tmp"

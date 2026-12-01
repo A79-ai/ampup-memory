@@ -5,6 +5,7 @@ import { ApiError, browse, call, keptBrowse, keptSearch, search } from "./api";
 import { ago, day, entityName, humanize, named, short, sourceKind, sourceTitle, when } from "./format";
 import { EntityLink, entityRef, FactText, Layout } from "./layouts";
 import { Markdown } from "./markdown";
+import { useOrgLabel } from "./orgLabel";
 import { offSchemaOrigin, type OrgType } from "./schema";
 import { shapeOf } from "./shape";
 import { mcp } from "./tools";
@@ -235,6 +236,7 @@ const ROOTS: Record<
 
 /** The memory at a glance: its top-level trees, and where to start. */
 function Overview({ sel, onFocus }: { sel: Selection; onFocus: (f: Focus) => void }) {
+  const orgName = useOrgLabel(sel.org);
   const [s, retry] = useLoad(
     () => browse<Listing>({ op: "ls", path: [] }, sel),
     [sel],
@@ -248,7 +250,7 @@ function Overview({ sel, onFocus }: { sel: Selection; onFocus: (f: Focus) => voi
         </span>
         <div className="head-text">
           <div className="eyebrow">Memory</div>
-          <h1 className="title">{sel.team ? `${sel.org} / ${sel.team}` : sel.org}</h1>
+          <h1 className="title">{sel.team ? `${orgName} / ${sel.team}` : orgName}</h1>
           <div className="subtitle">
             What this memory holds, with the evidence behind every fact.
           </div>

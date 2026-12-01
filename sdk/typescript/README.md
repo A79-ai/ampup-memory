@@ -112,6 +112,29 @@ await memory.end();
 `runOptions()` is a `callModelInputFilter` that appends the guide and what memory has to the call's instructions;
 `attach(agent)` keeps the agent's final output for the transcript.
 
+### Mastra
+
+```ts
+import { Agent } from "@mastra/core/agent";
+import { MastraAgentMemory } from "ampup-memory/integrations/mastra";
+
+const memory = new MastraAgentMemory();
+const agent = new Agent({
+  id: "assistant", name: "Assistant", instructions: "...", model,
+  tools: { ...memory.tools },
+  inputProcessors: [memory.processor],
+  outputProcessors: [memory.processor],
+});
+await agent.generate("...");
+await memory.end();
+```
+
+`processor` is a Mastra processor: its input step adds the guide and what memory has as a system message, its
+output step keeps the run's text. It works beside Mastra's own `Memory` (threads, working memory). An agent made
+once for many conversations takes the processors per call instead,
+`agent.generate(messages, { inputProcessors: [memory.processor], outputProcessors: [memory.processor] })`, which
+replace the agent's own for that call. Needs `zod`.
+
 ## Serving many tenants (platforms)
 
 A platform (an app that serves many customers of its own) uses one platform key for all of them. Each request names

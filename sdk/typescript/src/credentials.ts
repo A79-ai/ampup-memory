@@ -91,10 +91,24 @@ export function localUrl(settings?: Record<string, unknown>): string {
   return `http://127.0.0.1:${Number(port)}`;
 }
 
+/** Whether `url` is a server on this machine's loopback (127.0.0.1, localhost, ::1), by its parsed host. */
+export function loopback(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (host === "localhost" || host === "[::1]" || host === "::1") return true;
+  const v4 = host.split(".");
+  return v4.length === 4 && v4[0] === "127" && v4.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255);
+}
+
 /**
  * The memory this machine's agents use, found as the plugin finds it:
  * 1. AMPUP_MEMORY_URL, with AMPUP_MEMORY_TOKEN (sent only with it), else the CLI's sign-in there, if any;
- *    AMPUP_MEMORY_ORG and AMPUP_MEMORY_TEAM, else the current context's where it is that server.
+ *    AMPUP_MEMORY_ORG and AMPUP_MEMORY_TEAM, else the current context's where it is that server; in personal mode
+ *    a server on this machine (loopback()) gets no org or team, since it serves its one org.
  * 2. In personal mode, the local server (localUrl()), with no sign-in; with AMPUP_MEMORY_TOKEN where it is set, so
  *    an engine's keyed port (`serve --local --keyed-port`, at AMPUP_MEMORY_LOCAL_PORT) takes its key.
  * 3. The CLI's current context and its sign-in (loadProfile): it throws when there is none.
@@ -106,8 +120,10 @@ export async function endpoint(): Promise<Endpoint> {
       read<{ "current-context"?: string; contexts?: Record<string, Record<string, string>> }>("config.json") ?? {};
     const ctx = config.contexts?.[env("CONTEXT") || config["current-context"] || ""] ?? {};
     const same = (ctx.server ?? "").replace(/\/+$/, "") === url;
-    const org = env("ORG") || (same ? ctx.org : undefined);
-    const team = env("ORG") ? env("TEAM") : same ? ctx.team : undefined;
+    // In personal mode a server on this machine is the person's own, serving its one org: it refuses an org or team.
+    const own = personal() !== undefined && loopback(url);
+    const org = own ? undefined : env("ORG") || (same ? ctx.org : undefined);
+    const team = own ? undefined : env("ORG") ? env("TEAM") : same ? ctx.team : undefined;
     let token: string | null = env("TOKEN") ?? null;
     if (token === null) {
       const all = read<Record<string, Credentials>>("credentials.json") ?? {};

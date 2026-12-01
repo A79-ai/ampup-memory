@@ -3226,6 +3226,23 @@ pub async fn dry_run_on(
     Ok((r, report))
 }
 
+/// The ids of the facts the engine extracted in `scope` (any model): what reconcile's repeat check counts an ended
+/// fact for.
+async fn engine_facts(store: &Store, scope: &Scope) -> Result<HashSet<String>> {
+    let authors = store.fact_authors(scope).await?;
+    // Every fact's id, copied into a set: off the async workers on a large scope.
+    Ok(crate::running::cpu(
+        authors.len() >= crate::running::CPU_ROWS,
+        || {
+            authors
+                .into_iter()
+                .filter(|(_, a)| a.starts_with("extract:"))
+                .map(|(f, _)| f)
+                .collect()
+        },
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_with(
     store: &Store,
@@ -3296,15 +3313,7 @@ async fn run_with(
             break;
         }
         if reconciling.is_none() {
-            let authors = store.fact_authors(scope).await?;
-            // Every fact's id, copied into a set: off the async workers on a large scope.
-            let engine = crate::running::cpu(authors.len() >= crate::running::CPU_ROWS, || {
-                authors
-                    .into_iter()
-                    .filter(|(_, a)| a.starts_with("extract:"))
-                    .map(|(f, _)| f)
-                    .collect()
-            });
+            let engine = engine_facts(store, scope).await?;
             reconciling = Some((engine, crate::conflicts::on(store, scope).await));
         }
         let Some((engine, conflicts)) = reconciling.as_mut() else {
@@ -3361,13 +3370,17 @@ async fn run_with(
             goals::Listing::for_offers(store, scope, MAIN, offers.values().map(|o| &**o)).await;
         let (offers, listing) = (&offers, listing.as_ref());
         // First every episode's facts, in parallel: the model calls are the slow part.
-        let found: Vec<(Episode, Result<Found>)> = futures::stream::iter(todo)
+        let mut found: Vec<(Episode, Result<Found>, train_log::Ctx)> = futures::stream::iter(todo)
             .map(|ep| async move {
                 let offer = crate::episode_types::of(&ep)
                     .and_then(|k| offers.get(k.name()))
                     .map(|o| &**o);
                 let log = train_log::Ctx::episode(
-                    if offer.is_some() { "extract_goal" } else { "extract" },
+                    if offer.is_some() {
+                        "extract_goal"
+                    } else {
+                        "extract"
+                    },
                     scope,
                     &ep,
                 );
@@ -3380,31 +3393,51 @@ async fn run_with(
                     _ => Known::default(),
                 };
                 let r = log.run(ex.found(schema, offer, listing, &ep, &known)).await;
-                // A session's record says much that is true for an hour: only what a decisions model judges
-                // worth a person's memory is kept ([`worth`]). Its other refusals go with the facts when none
-                // is left, so a record with nothing worth keeping is read, not tried again.
-                let r = match r {
-                    Ok((facts, codes, why, misses)) if ended_record(&ep, arrived) => {
-                        let facts = worth::keeping(&ep.episode_id, facts).await;
-                        match facts.is_empty() {
-                            true => Ok((facts, vec![], None, misses)),
-                            false => Ok((facts, codes, why, misses)),
-                        }
-                    }
-                    r => r,
-                };
-                log.verdict(match &r {
-                    Ok((facts, refused, why, _)) => {
-                        json!({"facts_kept": facts.len(), "facts_refused": refused.len(), "why_refused": why})
-                    }
-                    Err(e) => json!({"error": format!("{e:#}").chars().take(300).collect::<String>()}),
-                })
-                .await;
-                (ep, r)
+                (ep, r, log)
             })
             .buffer_unordered(ex.parallel(*PARALLEL))
             .collect()
             .await;
+        // A session's record says much that is true for an hour: only what is judged worth a person's memory is
+        // kept ([`worth`]), every record this round read judged together, so a model that is slow to start (a
+        // CLI) is asked once a batch of records, not once a record. Its other refusals go with the facts when none is left,
+        // so a record with nothing worth keeping is read, not tried again.
+        let records: Vec<usize> = (0..found.len())
+            .filter(|&i| found[i].1.is_ok() && ended_record(&found[i].0, arrived))
+            .collect();
+        if !records.is_empty() {
+            let read: Vec<(String, Vec<Fact>)> = records
+                .iter()
+                .map(|&i| {
+                    let facts = match &mut found[i].1 {
+                        Ok((facts, ..)) => std::mem::take(facts),
+                        Err(_) => vec![],
+                    };
+                    (found[i].0.episode_id.clone(), facts)
+                })
+                .collect();
+            let kept = worth::keeping_round(ex, scope, read).await;
+            for (i, facts) in records.into_iter().zip(kept) {
+                if let Ok(r) = &mut found[i].1 {
+                    if facts.is_empty() {
+                        r.1.clear();
+                        r.2 = None;
+                    }
+                    r.0 = facts;
+                }
+            }
+        }
+        futures::future::join_all(found.iter().map(|(_, r, log)| {
+            log.verdict(match r {
+                Ok((facts, refused, why, _)) => {
+                    json!({"facts_kept": facts.len(), "facts_refused": refused.len(), "why_refused": why})
+                }
+                Err(e) => json!({"error": format!("{e:#}").chars().take(300).collect::<String>()}),
+            })
+        }))
+        .await;
+        let found: Vec<(Episode, Result<Found>)> =
+            found.into_iter().map(|(ep, r, _)| (ep, r)).collect();
         let try_failed = |episode_id: String| Extraction {
             episode_id,
             extractor: id.clone(),

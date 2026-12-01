@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AmpUp Memory</title>
+  <link rel="stylesheet" href="ui.css">
+  <style>
+    body { width: 380px; padding: 12px; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    form { display: flex; gap: 6px; }
+    ol { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 420px; overflow-y: auto; }
+    li { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+    li .text { white-space: pre-wrap; word-break: break-word; }
+    li .meta { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 4px; font-size: 12px; }
+    li .meta span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    li button { padding: 2px 8px; font-size: 12px; flex: none; }
+    h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 12px 0 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1><img src="icons/icon-32.png" alt="">AmpUp Memory</h1>
+    <a href="#" id="options">Options</a>
+  </header>
+  <form id="search">
+    <input type="search" id="q" placeholder="Search your memory" aria-label="Search your memory" autofocus>
+    <button class="primary" type="submit">Search</button>
+  </form>
+  <p class="status muted" id="status" role="status"></p>
+  <div id="results"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

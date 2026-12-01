@@ -13,8 +13,9 @@
 #   AMPUP_MEMORY_CLIENT_REPO   the repository whose releases hold it (default: AMPUP_MEMORY_REPO, else
 #                              A79-ai/ampup-memory)
 #   AMPUP_MEMORY_INSTALL_FROM  a directory holding the release's files, instead of downloading them (for tests)
-#   GITHUB_TOKEN               optional, and only sent to GitHub's API when looking up the newest release: without it
-#                              the API allows 60 lookups an hour from one address
+#   GITHUB_TOKEN               optional, and only sent to GitHub's API, which is asked for the newest release only
+#                              when the releases page's feed didn't name one: without it the API allows 60 lookups
+#                              an hour from one address, which an office or a CI runner shares
 #
 # Each AMPUP_MEMORY_* variable is also read under its old name (MEMSTORE_*) when the new one isn't set.
 #
@@ -62,10 +63,41 @@ api() {
   fi
 }
 
-# The newest client release (client-v<digits and dots>: no pre-release) with a build for this machine, under either
-# archive name. No jq: each asset's download URL names its tag (.../releases/download/<tag>/<asset>), and GitHub
-# lists releases newest first.
+# The client releases the releases page's feed names (client-v<digits and dots>: no pre-release), highest version
+# first. The feed is a page, not the API: it has no hourly limit per address. It lists the last ten releases, the
+# server's among them.
+feed_tags() {
+  url=https://github.com/$repo/releases.atom
+  if command -v curl >/dev/null; then
+    curl -fsSL --retry 3 --max-time 20 "$url"
+  else
+    wget -q -T 20 -O - "$url"
+  fi 2>/dev/null |
+    sed -En 's#.*/releases/tag/client-v([0-9][0-9.]*)".*#\1#p' |
+    sort -u -t. -k1,1nr -k2,2nr -k3,3nr | sed 's/^/client-v/'
+}
+
+# Whether a release has this file: GitHub answers a release's file with a redirect to it, and 404 without one.
+has() {
+  url=https://github.com/$repo/releases/download/$1/$2
+  if command -v curl >/dev/null; then
+    curl -fsI --max-time 20 "$url" >/dev/null 2>&1
+  else
+    wget -q -S --spider --max-redirect=0 -T 20 "$url" 2>&1 | grep -q ' 302'
+  fi
+}
+
+# The newest client release with a build for this machine, under either archive name: from the feed, and from
+# GitHub's API only when the feed named none (ten server releases since the last client's, or the feed unreachable).
+# No jq: each asset's download URL in the API's answer names its tag (.../releases/download/<tag>/<asset>), and
+# GitHub lists releases newest first.
 newest() {
+  for tag in $(feed_tags); do
+    if has "$tag" "$asset" || has "$tag" "$old_asset"; then
+      echo "$tag"
+      return 0
+    fi
+  done
   api "repos/$repo/releases?per_page=100" | tr ',' '\n' |
     sed -En "s#.*\"browser_download_url\": *\"https://github.com/[^\"]*/releases/download/(client-v[0-9][0-9.]*)/(ampup-memory|memstore)-client-$target\\.tar\\.gz\".*#\\1#p" |
     head -n1

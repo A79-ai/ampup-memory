@@ -6,6 +6,7 @@ import { day, when } from "../memory/format";
 import { useChoice, useOption } from "../memory/hashOptions";
 import { EPISODE_TYPES } from "../memory/inspector";
 import { Markdown } from "../memory/markdown";
+import { useOrgLabel } from "../memory/orgLabel";
 import { review, type Owner as EntityOwner } from "../memory/review-api";
 import type { Selection } from "../memory/types";
 import {
@@ -654,6 +655,7 @@ export function People({
   onEpisode: (id: string) => void;
   onTrace: (id: string) => void;
 }) {
+  const orgName = useOrgLabel(sel.org);
   const [days, setDays] = useChoice("days", WINDOWS, 30);
   // A page at a time, each entry as its row shows it: an opened row reads the rest.
   const pages = usePages(sel, {
@@ -698,7 +700,7 @@ export function People({
     return (
       <Sheet title="Traces">
         <div className="st-empty">
-          <h2>Activity is off for {sel.org}</h2>
+          <h2>Activity is off for {orgName}</h2>
           <p className="st-quiet">
             The org keeps people's questions to themselves: admins see no one's sessions, runs or
             answers here. Turn it on to see who uses the memory and what it gave them.
@@ -1205,6 +1207,7 @@ function KeyTable({
  * window, in all and by caller, moment, person and harness, with the lines served most and the ones that most often
  * served nothing. */
 export function AdviceServing({ sel, onUser }: { sel: Selection; onUser: (u: string) => void }) {
+  const orgName = useOrgLabel(sel.org);
   // The Advice page's window (`days` in the link, 30 by default), which it sits under.
   const [days, setDays] = useChoice("days", WINDOWS, 30);
   const { data, error, loading, reload } = useAdmin<Activity>(sel, {
@@ -1232,7 +1235,7 @@ export function AdviceServing({ sel, onUser }: { sel: Selection; onUser: (u: str
     return (
       <Sheet title="Serving">
         <div className="st-empty">
-          <h2>Activity is off for {sel.org}</h2>
+          <h2>Activity is off for {orgName}</h2>
           <p className="st-quiet">
             Serving reads people's sessions, which the org keeps to themselves. Turn activity on in
             People to see when advice is served.
@@ -1488,6 +1491,7 @@ export function NotAnswered({
   onEpisode: (id: string) => void;
   onTrace: (id: string) => void;
 }) {
+  const orgName = useOrgLabel(sel.org);
   const [days, setDays] = useChoice("days", WINDOWS, 30);
   // Only the gaps, a page at a time, each entry as its row shows it: an opened row reads the rest.
   const pages = usePages(sel, {
@@ -1573,7 +1577,7 @@ export function NotAnswered({
       </p>
       {off ? (
         <p className="st-quiet st-pad">
-          Activity is off for {sel.org}, so its questions stay with their askers. Turn it on in
+          Activity is off for {orgName}, so its questions stay with their askers. Turn it on in
           People.
         </p>
       ) : error ? (

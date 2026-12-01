@@ -19,7 +19,10 @@ work=$(mktemp -d)
 # Each setting by both names: the server may be a release from before the rename (a client release on macOS is
 # checked against the newest server release built for it), which reads only MEMSTORE_*.
 export AMPUP_MEMORY_CONFIG_DIR="$work/config" MEMSTORE_CONFIG_DIR="$work/config" TMPDIR="$work"
-unset AMPUP_MEMORY_TOKEN AMPUP_MEMORY_SCOPE AMPUP_MEMORY_CONTEXT MEMSTORE_TOKEN MEMSTORE_SCOPE MEMSTORE_CONTEXT
+# The shell's own server settings stay out: an org or team from it would be sent to the local server, which serves
+# only its one org and refuses it (403).
+unset AMPUP_MEMORY_TOKEN AMPUP_MEMORY_SCOPE AMPUP_MEMORY_CONTEXT MEMSTORE_TOKEN MEMSTORE_SCOPE MEMSTORE_CONTEXT \
+  AMPUP_MEMORY_ORG AMPUP_MEMORY_TEAM MEMSTORE_ORG MEMSTORE_TEAM
 fails=0
 ok() { printf 'pass  %s\n' "$1"; }
 no() { printf 'FAIL  %s\n' "$1"; fails=$((fails + 1)); }

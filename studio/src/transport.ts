@@ -103,6 +103,11 @@ export interface Capabilities {
   /** A connected repository's skills, graded and reviewed (`skills`): Repo skills. */
   repoSkills?: boolean;
   /**
+   * What apps paired to a local memory wrote, waiting for approval: Waiting, through `admin`'s `held_list`,
+   * `held_approve` and `held_reject`. A local server's own caller's alone, on its local port; a console has none.
+   */
+  held?: Capability;
+  /**
    * The host opens a pull request for a repository skill's proposed revision an admin approves (`skills`'s
    * `approve`): a console with a GitHub connector. Without it, a proposal is copied by hand.
    */
@@ -275,6 +280,8 @@ export type Resolved = {
   teams: boolean;
   settings: boolean;
   repoSkills: boolean;
+  /** Approves what paired apps wrote (`held`): a local server's own caller. */
+  held: boolean;
   /** May change the memory: false for a viewer of the org. */
   write: boolean;
 };
@@ -363,10 +370,19 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
       () => false,
     );
   };
-  const [admin, review, lessons] = await Promise.all([
+  // Held writes: `/me` doesn't say; the list answers only the local server's own caller, on its local port.
+  const held =
+    caps.held === "probe"
+      ? t.call(sel, "admin", { op: "held_list" }).then(
+          () => true,
+          () => false,
+        )
+      : Promise.resolve(caps.held ?? false);
+  const [admin, review, lessons, mayHold] = await Promise.all([
     one("admin"),
     one("review"),
     one("lessons"),
+    held,
   ]);
   return {
     admin,
@@ -377,6 +393,7 @@ export async function probe(t: Transport, sel: Selection): Promise<Resolved> {
     teams: caps.teams ?? false,
     settings: caps.settings ?? false,
     repoSkills: caps.repoSkills ?? false,
+    held: mayHold,
     write: write === "probe" ? (said?.write ?? true) : write,
   };
 }
@@ -393,6 +410,7 @@ export function given(t: Transport): Resolved {
     teams: c.teams ?? false,
     settings: c.settings ?? false,
     repoSkills: c.repoSkills ?? false,
+    held: c.held === true,
     write: c.write !== false,
   };
 }

@@ -78,6 +78,15 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install the pinned toolchain
         run: rustup toolchain install && rustc -V
+      # The script's pinned cargo-about, kept between runs so a run downloads it only when the pin changes.
+      - name: Which cargo-about the script pins
+        id: about
+        run: echo "version=$(sed -n 's/^ABOUT_VERSION=//p' .github/scripts/third-party-notices.sh)" >> "$GITHUB_OUTPUT"
+      - name: Cache cargo-about
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ~/.cache/memstore/cargo-about-${{ steps.about.outputs.version }}
+          key: cargo-about-${{ steps.about.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
       - name: THIRD-PARTY-NOTICES.txt is current
         run: |
           .github/scripts/third-party-notices.sh "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"

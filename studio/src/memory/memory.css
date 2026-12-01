@@ -1506,6 +1506,16 @@
     font-weight: 400;
     color: var(--muted);
   }
+  /* A count that waits on the reader (Waiting): marked, so it is noticed. */
+  .studio-count-due {
+    min-width: 18px;
+    padding: 0 6px;
+    border-radius: 9px;
+    background: var(--accent);
+    color: var(--bg, #fff);
+    font-weight: 600;
+    text-align: center;
+  }
   .app-page {
     grid-template-rows: auto minmax(0, 1fr);
   }

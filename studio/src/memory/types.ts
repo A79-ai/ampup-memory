@@ -163,7 +163,9 @@ export type Focus =
   | { kind: "ask"; question: string; parts?: string }
   | { kind: "agent" }
   | { kind: "review"; proposal?: string }
-  | { kind: "graph"; entity?: string };
+  | { kind: "graph"; entity?: string }
+  /** Waiting: what paired apps asked a local memory to remember, held for the person's approval. */
+  | { kind: "held" };
 
 /** A predicate as a schema declares it: its value type, cardinality, allowed values or the types it refers to. */
 export type Predicate = {

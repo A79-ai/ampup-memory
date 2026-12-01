@@ -1,0 +1,118 @@
+/* Waiting: what paired apps wrote, held for approval (held.tsx). In Studio's chart styles (`.studio`). */
+
+.held .held-said {
+  margin: 0 16px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  background: var(--sheet);
+}
+.held-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0 12px;
+  border-bottom: 1px solid var(--rule);
+}
+.held-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  white-space: nowrap;
+  color: var(--ink-2);
+  font-size: 14px;
+  cursor: pointer;
+}
+.held-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.held-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: start;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--rule-soft);
+}
+.held-item.on {
+  background: var(--hover);
+}
+.held-item[aria-busy="true"] {
+  opacity: 0.6;
+}
+.held-pick {
+  margin-top: 4px;
+}
+.held-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-items: baseline;
+  font-size: 13px;
+  color: var(--ink-2);
+}
+.held-app {
+  font-weight: 600;
+  color: var(--ink);
+}
+.held-kind {
+  padding: 0 6px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  font-size: 12px;
+}
+.held-text {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 16em;
+  overflow: auto;
+}
+.held-detail {
+  margin-top: 6px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.held-mono,
+.held-transcript pre {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.held-transcript {
+  margin-top: 8px;
+  font-size: 13px;
+}
+.held-transcript summary {
+  cursor: pointer;
+  color: var(--ink-2);
+}
+.held-transcript pre {
+  margin: 6px 0 0;
+  padding: 10px;
+  max-height: 24em;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+}
+.held-actions {
+  display: flex;
+  gap: 6px;
+}
+.held-actions .st-btn {
+  gap: 6px;
+}
+@container studio (max-width: 640px) {
+  .held-item {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+  .held-actions {
+    grid-column: 2;
+  }
+}

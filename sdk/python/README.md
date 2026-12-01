@@ -50,13 +50,17 @@ it back where the CLI reads it.
 
 ## Agent frameworks
 
-An adapter makes each conversation of an agent built on a framework a memory session, as the AmpUp Memory plugin's
+An adapter makes each conversation of an agent built on a framework (Claude Agent SDK, OpenAI Agents SDK, LangGraph,
+Google ADK, CrewAI, Pydantic AI, LlamaIndex, Microsoft Agent Framework, Strands Agents, Agno, smolagents, AG2,
+Haystack, an agent on Bedrock AgentCore Runtime, or any app behind the LiteLLM proxy; for voice agents, see
+[Voice agents](#voice-agents)) a memory session, as the AmpUp Memory plugin's
 hooks do for a coding agent: the session starts with the user's first message, what the user and their team asked to
 be remembered and advice for the message reach the model before it answers (every message asks for advice), the
 model gets `search_memory` and `remember_memory` as tools (kept as the server's own `remember_memory` keeps a note:
 the user's own until at least three people have said the same, where the server knows who is asking), and the
-session ends with a transcript of at most 300 words. Make one adapter object per conversation. A memory that is down
-never stops the agent: the turn goes on without it, with a warning logged.
+session ends with a transcript of at most 300 words. Make one adapter object per conversation (those for Google ADK,
+LiteLLM, Agent Framework, Agno and AgentCore serve many, one session each). A memory that is down never stops the agent: the turn goes on without it,
+with a warning logged.
 
 Each adapter finds the memory with `AmpUpMemory.connect()`, or takes a client as its first argument:
 
@@ -125,12 +129,408 @@ with memory:  # async with in async code
 It is middleware for `create_agent`, LangGraph's prebuilt agent since 1.0: it adds to each model call's system
 message and keeps the agent's last answer.
 
+### Google ADK
+
+```sh
+pip install "ampup-memory[google-adk]"
+```
+
+```python
+from google.adk.agents import Agent
+from google.adk.runners import Runner
+from ampup_memory.integrations.google_adk import GoogleADKMemory
+
+memory = GoogleADKMemory()  # one for the runner: each ADK session is its own memory session
+agent = Agent(name="assistant", model="gemini-2.5-flash", instruction="...", tools=[*memory.tools])
+runner = Runner(app_name="app", agent=agent, session_service=sessions,
+                memory_service=memory.service, plugins=[memory.plugin])
+...  # run the conversation
+await memory.service.add_session_to_memory(session)  # ends its memory session with the transcript
+```
+
+`service` is a `BaseMemoryService`: `search_memory` searches AmpUp Memory (ADK's own `load_memory` and
+`preload_memory` tools read it), `add_session_to_memory` ends the ADK session's memory session with a transcript of
+what was said since it last did (a later message opens a new one), and `add_memory` keeps notes. `plugin` adds the
+guide and what memory has to each model call's system instruction and keeps the final answer. Without the plugin,
+`add_session_to_memory` still records the session, opening it from the ADK session's first message.
+
+### CrewAI
+
+```sh
+pip install "ampup-memory[crewai]"
+```
+
+```python
+from crewai import Crew
+from ampup_memory.integrations.crewai import CrewAIMemory
+
+memory = CrewAIMemory()
+crew = Crew(agents=[...], tasks=[...], memory=memory.memory)
+with memory:  # async with in async code
+    crew.kickoff(inputs={...})
+```
+
+`memory.memory` is a CrewAI `Memory` (the unified memory of CrewAI 1.14 and later, which replaced its external
+memory): its recall searches AmpUp Memory, so the crew's recall before each task and its own "Search memory" and
+"Save to memory" tools reach it, and the raw task results CrewAI would turn into notes go into the transcript
+instead. A model-call hook opens each task's turn and adds the guide and what memory has to the call's system
+messages. An agent outside such a crew takes `memory.tools` (`search_memory` and `remember_memory`).
+
+### Pydantic AI
+
+```sh
+pip install "ampup-memory[pydantic-ai]"
+```
+
+```python
+from pydantic_ai import Agent
+from ampup_memory.integrations.pydantic_ai import MemoryCapability, PydanticAIMemory
+
+agent = Agent(model, deps_type=PydanticAIMemory, capabilities=[MemoryCapability()])
+memory = PydanticAIMemory()  # one per conversation, as the run's deps
+async with memory:
+    result = await agent.run("...", deps=memory)
+```
+
+The agent is made once; each conversation's memory travels in `deps` (a `PydanticAIMemory`, or your own deps with
+one as `memory`). `MemoryCapability` is `memory_instructions` (a dynamic instruction: the guide and what memory has
+for the run's prompt), `memory_toolset` and the run's output for the transcript; the first two also work alone, as
+`Agent(instructions=memory_instructions, toolsets=[memory_toolset])`, with `memory.did(str(result.output))`.
+
+### LiteLLM proxy
+
+```sh
+pip install "ampup-memory[litellm]"
+```
+
+```yaml
+# config.yaml
+litellm_settings:
+  callbacks: ampup_memory.integrations.litellm.callback
+```
+
+```sh
+AMPUP_MEMORY_LITELLM_RECALL=1 litellm --config config.yaml
+```
+
+An app that only points its OpenAI-compatible client at the proxy gets a memory session per conversation: each chat
+completion that succeeds is a turn (advice is asked for each user message), and the session ends with its transcript
+once the conversation has been idle for `AMPUP_MEMORY_LITELLM_IDLE_SECS` (600 by default) or the proxy stops. With
+`AMPUP_MEMORY_LITELLM_RECALL=1`, what memory has for the user's message is added to the request's system message
+before it goes to the model. A conversation is what the request names (`litellm_session_id`, or
+`metadata.session_id`), else its key, `user` and first user message. The app has no memory tools, so what it gets back is what
+other apps' agents remembered and, where the server keeps them, preferences from what users type.
+
+### LlamaIndex
+
+```sh
+pip install "ampup-memory[llamaindex]"
+```
+
+```python
+from llama_index.core.agent.workflow import FunctionAgent
+from ampup_memory.integrations.llamaindex import LlamaIndexMemory
+
+memory = LlamaIndexMemory()
+agent = FunctionAgent(llm=llm, system_prompt="...", tools=[*memory.tools])
+async with memory:  # ends the session with its transcript on the way out
+    response = await agent.run("...", memory=memory.memory)
+```
+
+`memory.memory` is a LlamaIndex `Memory` (`LlamaIndexMemory` takes `Memory.from_defaults`'s arguments) holding
+`memory.block`, an `AmpUpMemoryBlock`: each time the agent reads its memory before a model call, the block starts the
+session on the user's first message, asks for advice on each new one, and hands back the guide and what memory has,
+which the `Memory` puts in the system message. The transcript is what the `Memory` holds when the session ends. With
+a `Memory` of your own, add `memory.block` to its `memory_blocks` and end with
+`await memory.aend(history=await your_memory.aget_all())`.
+
+### Microsoft Agent Framework
+
+```sh
+pip install "ampup-memory[agent-framework]"
+```
+
+```python
+from agent_framework import Agent
+from ampup_memory.integrations.agent_framework import AgentFrameworkMemory
+
+memory = AgentFrameworkMemory()  # one for the agent: each AgentSession is its own memory session
+agent = Agent(client, instructions="...", context_providers=[memory])  # adds search_memory and remember_memory
+session = agent.create_session()
+async with memory:  # ends every open memory session on the way out
+    result = await agent.run("...", session=session)
+    await memory.end(session)  # or end one conversation's memory session yourself
+```
+
+It is a `ContextProvider`: before each run, the user's new message starts the session's memory session (on the first)
+and asks for advice, and the run gets the guide and what memory has as instructions, and `search_memory` and
+`remember_memory` as tools; after it, the answer goes into the transcript. Agent Framework has no end of a session, so
+`end(session)` ends one and `end_all()` every one still open (a run without a session is a conversation of its own).
+
+### Strands Agents
+
+```sh
+pip install "ampup-memory[strands]"
+```
+
+```python
+from strands import Agent
+from ampup_memory.integrations.strands import StrandsMemory
+
+memory = StrandsMemory()
+agent = Agent(model=model, system_prompt="...", plugins=[memory])  # adds search_memory and remember_memory
+with memory:  # async with in async code
+    agent("...")
+```
+
+It is a Strands `Plugin`: a model-input middleware appends the guide and what memory has to each model call's system
+prompt (the agent's own is left as it is), and an `AfterInvocationEvent` hook keeps the answer for the transcript.
+
+### Agno
+
+```sh
+pip install "ampup-memory[agno]"
+```
+
+```python
+from agno.agent import Agent
+from ampup_memory.integrations.agno import AgnoMemory
+
+memory = AgnoMemory()  # one for the agent: each Agno session is its own memory session
+agent = Agent(model=model, **memory.agent_kwargs(instructions="...", tools=[...]))
+with memory:  # ends every open memory session on the way out
+    agent.run("...", session_id="chat-1")
+```
+
+`agent_kwargs()` adds memory to the `Agent` arguments you pass: a `pre_hooks` entry that opens the turn, a dynamic
+`instructions` that adds the guide and what memory has after yours, a `post_hooks` entry that keeps the answer for
+the transcript, and `tools`. Each also works alone (`pre_hook`, `instructions(base)`, `post_hook`, `tools`); with
+`arun()`, pass `agent_kwargs(arun=True)` for the async hooks. `memory.end(session_id, outcome, reward)` ends one
+session's memory session, and `end_all()` every one still open.
+
+### smolagents
+
+```sh
+pip install "ampup-memory[smolagents]"
+```
+
+```python
+from smolagents import LiteLLMModel, ToolCallingAgent
+from ampup_memory.integrations.smolagents import SmolagentsMemory
+
+memory = SmolagentsMemory()
+agent = ToolCallingAgent(tools=[*memory.tools], model=LiteLLMModel(model_id="gemini/gemini-2.5-flash"))
+with memory:
+    answer = memory.run(agent, "...")  # agent.run's own keyword arguments pass through
+```
+
+smolagents builds the system prompt once per run from the agent's `instructions`, with no hook before the first
+model call, so `memory.run(agent, task)` runs it: the task opens the turn, the guide and what memory has are added to
+the agent's `instructions` for that run only, and the final answer goes into the transcript. `tools` are smolagents
+`Tool`s, for a `ToolCallingAgent` or a `CodeAgent`. Run a chat's later tasks with `reset=False`; `stream=True` isn't
+covered.
+
+### AG2
+
+```sh
+pip install "ampup-memory[ag2]"
+```
+
+```python
+from ag2 import Agent
+from ampup_memory.integrations.ag2 import AG2Memory
+
+memory = AG2Memory()
+agent = Agent("assistant", prompt="...", config=config, plugins=[memory])  # adds search_memory and remember_memory
+async with memory:  # with in sync code
+    reply = await agent.ask("...")
+    reply = await reply.ask("...")
+```
+
+It is an AG2 (1.4 and later, Python 3.11 and later) `Plugin`: the two tools and a middleware that, on each turn,
+opens it, adds the guide and what memory has to the system prompt of every model call of the turn, and keeps the
+answer for the transcript. An agent that serves many conversations takes it per call: `agent.ask("...",
+plugins=[memory])`.
+
+### Haystack
+
+```sh
+pip install "ampup-memory[haystack]"
+```
+
+```python
+from haystack.components.agents import Agent
+from haystack.dataclasses import ChatMessage
+from ampup_memory.integrations.haystack import HaystackMemory
+
+memory = HaystackMemory()
+agent = Agent(chat_generator=generator, system_prompt="...", tools=[*memory.tools], hooks=memory.hooks)
+with memory:  # async with in async code
+    result = agent.run(messages=[ChatMessage.from_user("...")])
+```
+
+`hooks` are the `Agent`'s own hook points: `before_run` opens the turn and puts the guide and what memory has into the
+system message every model call of the run reads; `after_run` takes it out again, so the messages the run returns are
+the conversation's own, and keeps the answer for the transcript. A shared agent takes them per conversation with
+`agent.clone(hooks=memory.hooks, tools=[...])`. The hooks hold a live conversation, so such an agent can't be
+serialized with its pipeline.
+
+### Bedrock AgentCore
+
+```sh
+pip install "ampup-memory[bedrock-agentcore]"
+```
+
+```python
+from bedrock_agentcore.runtime import BedrockAgentCoreApp
+from strands import Agent, tool
+from ampup_memory.integrations.bedrock_agentcore import AgentCoreMemory
+
+memory = AgentCoreMemory()  # one for the app: each runtime session is its own memory session
+app = BedrockAgentCoreApp(lifespan=memory.lifespan)  # ends open memory sessions when the app stops
+
+
+@app.entrypoint
+@memory.entrypoint
+def invoke(payload, context):
+    agent = Agent(model=model, system_prompt=f"...\n\n{memory.instructions}", tools=[tool(t) for t in memory.tools])
+    return str(agent(payload["prompt"]))
+```
+
+Each AgentCore Runtime session (the `X-Amzn-Bedrock-AgentCore-Runtime-Session-Id` its caller sends) is one memory
+session, whatever framework the handler runs. `entrypoint`, under `@app.entrypoint`, opens each invocation's turn from
+`payload["prompt"]` (or `prompt_key`) before the handler runs, and keeps what it returns, or the text it streams, for
+the transcript. Inside the handler, `memory.instructions` is the guide and what memory has, for the system prompt, and
+`memory.tools` are `search_memory` and `remember_memory` as plain async functions for the framework to wrap. A
+memory session ends after `idle` seconds without an invocation (900, the runtime's idle timeout), when the app stops
+(`lifespan`, or `memory.end_all()` from a lifespan of your own), or with `end(session_id)`. It sits beside AgentCore
+Memory rather than replacing it: an app that uses AgentCore Memory keeps it.
+
 ### Any other framework
 
 `ampup_memory.integrations.Conversation` is what the adapters drive: `recall(prompt)` (the text to add to the
 model's context for the turn the user's message opens), `did(text)` (the answer, for the transcript), `search` and
 `remember` (the tools), and `end(outcome, reward)`; each with an `a`-prefixed async twin. `GUIDE` is the line that
-tells the model when to use the tools.
+tells the model when to use the tools (`guide(search, remember)` names them as your framework does). `Conversations`
+holds many at once by a key, for a host that serves many conversations from one object.
+`open(context)` starts the session before the first message (a call connecting), so the first turn waits only for
+its advice.
+
+## Voice agents
+
+The same, for an agent people talk to: each call is a memory session. The user's turn, as transcribed, is what
+memory is asked about, what it has reaches the model before it answers, the model gets `search_memory` and
+`remember_memory`, and the session ends with the call's transcript. A voice agent can't wait long to answer, so a
+recall slower than `recall_timeout` seconds (3 by default) adds nothing new to that turn.
+
+### Pipecat
+
+```sh
+pip install "ampup-memory[pipecat]"
+```
+
+```python
+from ampup_memory.integrations.pipecat import PipecatMemory
+
+memory = PipecatMemory()  # one per call
+context = LLMContext(messages, tools=ToolsSchema(standard_tools=[*my_tools, *memory.tools]))
+user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+pipeline = Pipeline([transport.input(), stt, user_aggregator, memory, llm, tts, transport.output(),
+                     assistant_aggregator])
+```
+
+`PipecatMemory` is a `FrameProcessor` that goes between the user context aggregator and the LLM. It opens the
+session when the pipeline starts (`StartFrame`). On each user turn (the `LLMContextFrame` on its way to the LLM) it
+puts one developer message just before the user's words: the guide that names the tools, and what memory has for
+them; the previous turn's is taken out. It reads the user's and the bot's lines from the same context, and ends
+the session with them when the pipeline ends (`EndFrame` or `CancelFrame`). `memory.tools` are `FunctionSchema`s
+that carry their handlers, so the LLM service registers them from the context. Pass `guide=""` when the model
+doesn't get them.
+
+### LiveKit Agents
+
+```sh
+pip install "ampup-memory[livekit]"
+```
+
+```python
+from ampup_memory.integrations.livekit import LiveKitMemory, MemoryAgent
+
+async def entrypoint(ctx: JobContext):
+    memory = LiveKitMemory(thread=ctx.room.name)  # one per call
+    session = AgentSession(stt=..., llm=..., tts=..., vad=...)
+    memory.attach(session)
+    ctx.add_shutdown_callback(memory.close)
+    await session.start(agent=MemoryAgent(memory=memory, instructions="You are a helpful voice assistant."),
+                        room=ctx.room)
+```
+
+`MemoryAgent` is an `Agent` (subclass it as you would `Agent`, calling `super()` from the hooks below if you
+override them). Its `on_user_turn_completed` asks memory about the user's finished turn and adds what it has to the
+turn's context as a system message; its `llm_node` does the same for a turn that came in as text
+(`session.run(user_input=...)`, a room's text input), which skips that hook. Its instructions end with the guide,
+and its tools include `search_memory` and `remember_memory`. `attach(session)` opens the session, keeps the agent's
+replies for the transcript (`conversation_item_added`), and ends the session when the `AgentSession` closes
+(`close`); `ctx.add_shutdown_callback(memory.close)` makes the job wait for that end. An `Agent` of your own can
+take the parts instead: `memory.instructions(text)`, `memory.tools`, and
+`await memory.on_user_turn_completed(turn_ctx, new_message)` from its own hook.
+
+### Vapi
+
+Vapi runs the call itself and calls your server (its "Server URL") for tools and events. `VapiMemory` is that
+server: a plain ASGI app, so nothing more to install.
+
+```python
+# vapi_memory.py: uvicorn vapi_memory:app --host 0.0.0.0 --port 8000
+import os
+from ampup_memory.integrations.vapi import VapiMemory
+
+app = VapiMemory(secret=os.environ["VAPI_WEBHOOK_TOKEN"])
+```
+
+In FastAPI or Starlette, mount it (`app.mount("/vapi", vapi.app)`, served at `/vapi/` with the slash), or call it
+from a route of your own:
+
+```python
+@app.post("/vapi")
+async def webhook(request: Request):
+    if not vapi.authorized(request.headers.get("authorization")):
+        raise HTTPException(401)
+    return await vapi.handle(await request.json()) or {}
+```
+
+- `tool-calls`: it runs the assistant's `search_memory` (`{"query"}`) and `remember_memory` (`{"body"}`) calls and
+  answers `{"results": [{"name", "toolCallId", "result"}]}`, each result on one line as Vapi asks; a call to
+  another tool gets an `error`.
+- `end-of-call-report`: a session for the call (its thread is Vapi's `call.id`) starts with the caller's first
+  words and ends with the call's transcript (from `artifact.messages`, else `artifact.transcript`) and
+  `endedReason` as its outcome. A report Vapi sends again for the same call is recorded once.
+
+**Pointing Vapi at it.** There are two hops, each with its own credential:
+
+1. **Vapi to the webhook.** Vapi sends server messages only to a public HTTPS address, so run the webhook where it
+   has one (a small cloud service, or a tunnel to your machine). In the Vapi dashboard, add a Bearer Token custom
+   credential holding `VAPI_WEBHOOK_TOKEN` (header `Authorization`, with the Bearer prefix), and set the
+   assistant's server to the webhook with that credential:
+   `"server": {"url": "https://hooks.example.com/vapi", "credentialId": "<credential id>"}`. The default
+   `serverMessages` include `end-of-call-report`; if you set the list yourself, keep it there. Give the assistant
+   the two tools; `tools(url, credential_id=...)` returns their definitions for its `model.tools`:
+
+   ```python
+   from ampup_memory.integrations.vapi import tools
+   assistant["model"]["tools"] = tools("https://hooks.example.com/vapi", credential_id="<credential id>")
+   ```
+
+   and add the guide (`from ampup_memory.integrations import GUIDE`) to its system prompt, so it knows when to
+   call them.
+2. **The webhook to memory**, found as `AmpUpMemory.connect()` finds it: `AMPUP_MEMORY_URL` and
+   `AMPUP_MEMORY_TOKEN`. A hosted memory takes a writer key. For a personal memory on your own machine, the URL is
+   the personal server's HTTPS front, which forwards to the engine's keyed port (`serve --local --keyed-port`),
+   and the key is one the local server made: `apikey create --name vapi --role reader --held --local-server
+   http://127.0.0.1:8080`. **Writes from a cloud service should use a held key**: it reads as a reader does, and
+   what the assistant remembers and the call sessions it records wait for your approval (`ampup-memory held
+   list|approve|reject`, or Studio) before anything is searched or served (held keys need an engine newer than
+   v0.2.25). A writer key (`--role writer`) writes at once; a plain reader key can search but records nothing.
 
 ## Serving many tenants (platforms)
 

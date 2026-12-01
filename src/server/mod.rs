@@ -37,6 +37,7 @@ mod dream_review;
 mod episode_page;
 mod file_keys;
 mod governance;
+mod held;
 mod home;
 mod home_readers;
 mod index_notes;
@@ -88,6 +89,8 @@ struct State {
     loopback_only: bool,
     /// See [`Options::writes_here`].
     writes_here: bool,
+    /// Where a held key's writes wait for the local caller's approval (`held`): `serve --local`'s alone.
+    held: Option<held::Queue>,
     /// See [`Options::any_scope`].
     any_scope: bool,
     /// See [`Options::workspaces`].
@@ -695,6 +698,10 @@ pub async fn serve_with(
         public_url,
         loopback_only: options.loopback_only,
         writes_here: options.writes_here,
+        held: options
+            .sources_dir
+            .as_ref()
+            .map(|d| held::Queue::new(d.join("held"))),
         any_scope: options.any_scope
             || std::env::var("AMPUP_MEMORY_SERVE_ANY_SCOPE").is_ok_and(|v| v == "1"),
         workspaces: options.workspaces
@@ -3075,6 +3082,8 @@ async fn request_principal(
                 tenant: None,
                 // Set once the scope is known.
                 read_only: false,
+                // A held key is taken on a local server's keyed port only ([`keyed_gate`]).
+                held: None,
             };
             // A platform key is its platform, holding none of its row's groups: in a tenant it reads as the tenant or
             // its member does (`tenants::enter`), never as anything the keys file says.
@@ -3207,6 +3216,7 @@ async fn directory_auth(state: &State, strict: bool) -> Result<DirectoryAuth> {
                 expires_at: k.expires_at,
                 sources: k.sources.clone(),
                 owner: k.owner.clone(),
+                held: k.held,
                 sha256: k.sha256.clone(),
             })
         })
@@ -6463,10 +6473,10 @@ async fn handle(
     };
     // A request the keyed port let in ([`keyed_gate`]): whether its key only reads. Its key is the guard there, and
     // its `Host` the front proxy's, so the loopback-name check below is this machine's other port's alone.
-    let keyed = req
-        .extensions()
-        .get::<KeyedCaller>()
-        .map(|k| k.0 == crate::people::directory::KeyRole::Reader);
+    let keyed_caller = req.extensions().get::<KeyedCaller>().cloned();
+    let keyed = keyed_caller
+        .as_ref()
+        .map(|k| k.role == crate::people::directory::KeyRole::Reader);
     if state.loopback_only && keyed.is_none() && !addressed_to_this_machine(req.headers()) {
         return Ok(reply(
             StatusCode::FORBIDDEN,
@@ -6575,12 +6585,19 @@ async fn handle(
         .get(hyper::header::ORIGIN)
         .and_then(|v| v.to_str().ok())
     {
-        let allowed = std::env::var("AMPUP_MEMORY_ALLOWED_ORIGINS").unwrap_or_default();
+        // A local server's own port (`serve --local`, not its keyed port) answers its caller as the org's admin,
+        // with no credential: of browser pages only the one it served itself (Studio) reaches it, whatever
+        // AMPUP_MEMORY_ALLOWED_ORIGINS says. That list is for pages and extensions that bring a credential: a
+        // keyed port's key, or a sign-in.
+        let own_port = state.loopback_only && keyed.is_none();
+        let allowed = match own_port {
+            true => String::new(),
+            false => std::env::var("AMPUP_MEMORY_ALLOWED_ORIGINS").unwrap_or_default(),
+        };
         // A page this local server served itself (Studio): its origin is exactly the address the request was sent
         // to, a loopback one (`addressed_to_this_machine` above). A page of any other origin, another port on
         // this machine included, sends its own `Origin`, which no page can set.
-        let same_origin = state.loopback_only
-            && keyed.is_none()
+        let same_origin = own_port
             && req
                 .headers()
                 .get(hyper::header::HOST)
@@ -7007,6 +7024,8 @@ async fn handle(
             who: Principal::new(SERVICE_PRINCIPAL, &groups),
             via: SignIn {
                 read_only: reader,
+                // A held key reads as a reader; its writes wait for the local caller's approval (`held`).
+                held: keyed_caller.and_then(|k| k.held),
                 ..Default::default()
             },
             admin: false,
@@ -8118,6 +8137,29 @@ async fn handle(
             sel_org.as_deref(),
             sel_team.as_deref(),
         );
+        // A held key's note waits in the held queue for the person's approval (`held`); its other writes stay refused.
+        if let Some(app) = via.held.as_deref()
+            && writes == Writes::Scope
+            && !(forget_route || close_route || facts_route || learn_route)
+        {
+            let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            return Ok(match held::note(&state, app, &args) {
+                Ok((id, said)) => reply(
+                    StatusCode::ACCEPTED,
+                    json!({"held": id, "approval": "waiting", "message": said}),
+                ),
+                Err(e) => match e.downcast_ref::<ToolError>() {
+                    Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                    None => {
+                        eprintln!("held /remember failed: {e:#}");
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "the note couldn't be held"}),
+                        )
+                    }
+                },
+            });
+        }
         if !via.may_write() || writes == Writes::No {
             let why = if via.may_write() {
                 format!("{scope} isn't written here: its memory comes from ingest")
@@ -8941,6 +8983,43 @@ async fn handle(
                 json!({"error": format!("sessions on {scope} aren't kept here: keep them where its memory is read and written, on main")}),
             ));
         }
+        // A held key's sessions are held (`held`): opened outside the memory, their ends kept for approval.
+        if let Some(app) = via.held.as_deref()
+            && matches!(path.as_str(), "/sessions" | "/sessions/end")
+        {
+            let store = state.store.read().unwrap().clone();
+            let args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
+            let done = match path.as_str() {
+                "/sessions/end" => held::end(&state, app, &args),
+                _ => {
+                    held::start(
+                        &state,
+                        &session,
+                        &store,
+                        &scope,
+                        &who,
+                        &via,
+                        app,
+                        &args,
+                        offers_advice(&Listed::from_env()),
+                    )
+                    .await
+                }
+            };
+            return Ok(match done {
+                Ok(v) => reply(StatusCode::OK, v),
+                Err(e) => match e.downcast_ref::<ToolError>() {
+                    Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                    None => {
+                        eprintln!("held {path} failed: {e:#}");
+                        reply(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json!({"error": "the session couldn't be held"}),
+                        )
+                    }
+                },
+            });
+        }
         if (path == "/sessions/end" || path == "/sessions/prs") && !via.may_write() {
             return Ok(reply(
                 StatusCode::FORBIDDEN,
@@ -9118,7 +9197,17 @@ async fn handle(
     if advice_route {
         let who = who.expect("public port");
         let store = state.store.read().unwrap().clone();
-        let args = said_redacted(serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null));
+        let mut args = said_redacted(serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null));
+        // A held key's advice is a reader's, outside any session (`held`): nothing is routed into or kept of one.
+        if via.held.is_some()
+            && let Some(o) = args.as_object_mut()
+        {
+            o.remove("session_id");
+            for k in advice_calls::HOOK_ONLY {
+                o.remove(k);
+            }
+        }
+        let args = args;
         let began = Instant::now();
         let logged = |answer: Result<&Value, ()>, session: Option<&str>| {
             let text = answer.map(Value::to_string);
@@ -10495,8 +10584,12 @@ enum Port {
 
 /// A request the keyed port let in ([`keyed_gate`]), with its key's role. Only the server sets it: a request
 /// extension, never anything a request says.
-#[derive(Clone, Copy)]
-struct KeyedCaller(crate::people::directory::KeyRole);
+#[derive(Clone)]
+struct KeyedCaller {
+    role: crate::people::directory::KeyRole,
+    /// A held key's name, the app it was made for ([`SignIn::held`]): its writes wait in the held queue.
+    held: Option<String>,
+}
 
 /// What the keyed port answers: memory read and written through MCP and the routes the SDKs call. Everything
 /// else (the Studio, `/admin`, `/metrics`, the probes, sign-in discovery, join and unsubscribe links) is not there.
@@ -10634,7 +10727,16 @@ fn keyed_gate<'a>(state: &'a State, req: &'a mut Request<Incoming>) -> Boxed<'a,
         match keyed_key(state, &token, org).await {
             Ok(k) if matches!(k.role, KeyRole::Reader | KeyRole::Writer) => {
                 state.key_used(&k);
-                req.extensions_mut().insert(KeyedCaller(k.role));
+                // A held key is a reader's (`plan` refuses any other), and holds only where there is a queue.
+                let held = (k.held && k.role == KeyRole::Reader).then(|| k.name.clone());
+                if held.is_some() && state.held.is_none() {
+                    return Some(json_reply(
+                        StatusCode::FORBIDDEN,
+                        json!({"error": format!("{} is a held key, and this server keeps no held queue", k.user())}),
+                    ));
+                }
+                req.extensions_mut()
+                    .insert(KeyedCaller { role: k.role, held });
                 None
             }
             Ok(k) => {
@@ -11015,6 +11117,10 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     // The org's keys, for the keyed port ([`Options::keyed_port`]): reader and writer keys of the whole org only.
     "create_key",
     "revoke_key",
+    // What its held keys wrote, waiting for its approval (`held`).
+    "held_list",
+    "held_approve",
+    "held_reject",
 ];
 
 /// The `/admin` ops a provisioner key may send ([`SignIn::provisioner`]). `set_schema` only as its handler
@@ -11444,7 +11550,8 @@ async fn directory_change(
             ))
             .into());
         }
-        // Its keys are for its keyed port, which reads and writes the org's memory as its one caller does.
+        // Its keys are for its keyed port, which reads and writes the org's memory as its one caller does; a held
+        // reader key's writes wait there for its approval (`held`).
         if req["op"] == "create_key"
             && (!matches!(req["role"].as_str(), None | Some("reader" | "writer"))
                 || !req["team"].is_null()
@@ -11454,9 +11561,21 @@ async fn directory_change(
                     .map_or(!req["sources"].is_null(), |a| !a.is_empty()))
         {
             return Err(Refused(
-                "a local server's keys read (reader) or read and write (writer) its whole memory on its keyed port: no team, sources or personal key".into(),
+                "a local server's keys read (reader, held or not) or read and write (writer) its whole memory on its keyed port: no team, sources or personal key".into(),
             )
             .into());
+        }
+    }
+    // A held key's writes wait in a local server's held queue: no other server keeps one.
+    if req["op"] == "create_key" && !req["held"].is_null() && req["held"] != false {
+        if via.local_admin.is_none() || state.held.is_none() {
+            return Err(Refused(
+                "a held key is a local server's (serve --local), whose caller approves what it writes".into(),
+            )
+            .into());
+        }
+        if req["held"] != true {
+            return Err(Invalid("held is true or false".into()).into());
         }
     }
     if let Some(k) = &via.key {
@@ -11485,6 +11604,13 @@ async fn directory_change(
         }
     }
     let store = state.store.read().unwrap().clone();
+    // What a local server's held keys wrote, waiting for its caller's approval (`held`).
+    if matches!(
+        req["op"].as_str(),
+        Some("held_list" | "held_approve" | "held_reject")
+    ) {
+        return held::admin(state, &store, who, via, &req).await;
+    }
     // A platform's template for its tenants: the operator's to set for any platform (a platform key sets its own,
     // through `tenants`).
     if matches!(
@@ -15003,7 +15129,9 @@ async fn mcp(
     let (may_read, may_write) = (via.may_read(), via.may_write());
     // Whether this caller keeps sessions here: where the memory is written, and only by one who may write (a viewer
     // or a reader key opens none), so their tools and instructions never send them to start_session.
-    let sessions = writes == Writes::Scope && may_write;
+    // A held key keeps its sessions too, in the held queue (`held`): what it records waits for approval.
+    let held = via.held.as_deref().filter(|_| writes == Writes::Scope);
+    let sessions = writes == Writes::Scope && (may_write || held.is_some());
     let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let id = req.get("id").cloned()?; // no id: a notification
     let ok = |result: Value| Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -15077,13 +15205,18 @@ async fn mcp(
             } else {
                 json!([])
             };
-            if may_write && writes != Writes::No {
+            if (may_write && writes != Writes::No) || held.is_some() {
                 let store = state.store.read().unwrap().clone();
                 let shared_at = crate::keep::people_in(&store, scope).await;
-                tools
-                    .as_array_mut()
-                    .unwrap()
-                    .push(remember_tool(writes, scope, shared_at));
+                let mut tool = remember_tool(writes, scope, shared_at);
+                // A held key's notes wait for the person's approval first (`held`).
+                if held.is_some() {
+                    tool["description"] = json!(format!(
+                        "{} What you remember here waits for the person's approval before it joins the memory:                          until they approve it, no search or advice serves it.",
+                        tool["description"].as_str().unwrap_or_default()
+                    ));
+                }
+                tools.as_array_mut().unwrap().push(tool);
             }
             // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, and those learned
             // from runs (`crate::advice`: a note is `advice/<category>/<situation>`).
@@ -15595,6 +15728,48 @@ async fn mcp(
                         ir["time"] = json!({"as_of": t});
                     }
                     run_query(session, &store, who, &ir).await
+                }
+                // A held key's writes wait in the held queue for the person's approval (`held`).
+                "remember_memory" if let Some(app) = held => {
+                    held::note(state, app, args).map(|(_, said)| said)
+                }
+                "start_session" if let Some(app) = held => held::start(
+                    state,
+                    session,
+                    &store,
+                    scope,
+                    who,
+                    via,
+                    app,
+                    args,
+                    offers_advice(&Listed::from_env()),
+                )
+                .await
+                .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default()),
+                "end_session" if let Some(app) = held => {
+                    held::end(state, app, args).map(|v| v.to_string())
+                }
+                // Its advice is a reader's, outside any session: nothing is routed into or kept of a held one.
+                "get_advice" if held.is_some() => {
+                    let mut a = args.clone();
+                    if let Some(o) = a.as_object_mut() {
+                        o.remove("session_id");
+                        for k in advice_calls::HOOK_ONLY {
+                            o.remove(k);
+                        }
+                    }
+                    get_advice_tool(
+                        state,
+                        session,
+                        &store,
+                        scope,
+                        who,
+                        via,
+                        Writes::No,
+                        &a,
+                        false,
+                    )
+                    .await
                 }
                 "remember_memory" if !may_write => {
                     Err(ToolError(reads_only_why(who, via, Some(scope))).into())

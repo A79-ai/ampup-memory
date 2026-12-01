@@ -80,6 +80,13 @@ impl EpisodeType for ChatHistory {
             })
             .collect())
     }
+    /// The person's turns alone: what the assistant said, suggested or concluded is never read as theirs, by a
+    /// schema's extraction as by the goal-blind prompt ([`person_text`]). A body with no turns is read whole.
+    fn read_units(&self, ep: &Episode) -> Result<Vec<Unit>> {
+        let mut units = self.units(ep)?;
+        units.retain(|u| !matches!(u.cite, Cite::Message { bot: true, .. }));
+        Ok(units)
+    }
     /// Its title (the `#` line it opens with), else its first turn's first line.
     fn header(&self, ep: &Episode) -> Header {
         let text = String::from_utf8_lossy(&ep.body);

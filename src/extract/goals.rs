@@ -33,7 +33,9 @@
 //! Status is never extracted: aggregation derives it. The prompt asks for no outcomes either, unless
 //! `extract.outcomes` asks for what the text reports happened (a result, a decision, a change, dated); never the
 //! progress of what is pending. Other repeats and supersession are left to aggregation too, so nothing else a model
-//! reads is reconciled: nothing is ended and no repeat dropped. A record no model reads (a CRM row, sent again on
+//! reads is reconciled: nothing is ended and no repeat dropped, unless `extract.reconcile` asks for it (a memory
+//! no aggregation summarises, whose texts restate what changed): then each episode's facts are reconciled with what
+//! memory holds as goal-blind reads are, oldest episode first, a repeat dropped and what a fact replaces ended. A record no model reads (a CRM row, sent again on
 //! every change) is a version of what its source said before: a value it gives again isn't written again, and a
 //! changed one ends the older at the version's time ([`record_versions`]). Only where the scope records conflicts
 //! ([`crate::conflicts`]) are an episode's facts checked, on main, against the open facts of the same things and
@@ -105,6 +107,9 @@ pub struct Contract {
     pub style: Option<String>,
     /// Who writes the episodes (`extract.writer`): the id their facts are about, and the names they go by.
     pub writer: Option<schema::Writer>,
+    /// Whether its reads are reconciled with what memory holds (`extract.reconcile`): repeats dropped, what a fact
+    /// replaces ended.
+    pub reconcile: bool,
 }
 
 /// How the schema is named in ledger actors: `schema:<name>`.
@@ -134,6 +139,7 @@ pub fn schema_contract(schema: &Schema, version: u32) -> Option<Contract> {
         outcomes: x.outcomes.clone(),
         style: x.style.clone(),
         writer: x.writer.clone(),
+        reconcile: x.reconcile,
     })
 }
 
@@ -253,6 +259,8 @@ impl Offer {
             outcomes: Default::default(),
             style: x.and_then(|x| x.style.clone()),
             writer: None,
+            // Goal-blind reads are reconciled by their own run.
+            reconcile: false,
         };
         let mut o = Self::schema_offer(base, kind, contract, String::new())?;
         o.actor = format!(
@@ -654,7 +662,7 @@ struct Prepared {
 fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Prepared> {
     let units = offer
         .kind
-        .units(ep)
+        .read_units(ep)
         .map_err(|e| Refused(format!("{e:#}")))?;
     let mut rendered = episode_types::render(&units);
     if let Some((i, _)) = rendered.char_indices().nth(MAX_RENDER) {
@@ -695,8 +703,9 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
             known.push(f.value.clone());
         }
     }
-    // A type no model reads (a CRM change) is written by the engine alone.
-    if !offer.kind.uses_model() {
+    // A type no model reads (a CRM change) is written by the engine alone, and an episode with nothing a model may
+    // read (a conversation that is all the assistant's) asks it nothing.
+    if !offer.kind.uses_model() || units.is_empty() {
         return Ok(Prepared {
             units,
             known,
@@ -1747,6 +1756,7 @@ pub(super) async fn run(
 ) -> Result<Run> {
     let base = store.schema(scope, branch).await?;
     let mut done = Run::default();
+    let (mut engine, none): (Option<HashSet<String>>, HashSet<String>) = (None, HashSet::new());
     for g in contracts {
         // The contract reads its episodes a batch at a time until the run's limit, or until none is left that this run
         // hasn't tried: a dry run commits nothing, and an episode the API was down for is tried again next run.
@@ -1851,10 +1861,21 @@ pub(super) async fn run(
                 });
             // Where the scope records conflicts ([`crate::conflicts`]), each episode's facts are checked on main
             // against the open facts of the same things and attributes from other sources, and what disagrees is
-            // recorded; every fact is kept and nothing is ended ([`Acts::Conflicts`]). In waves, oldest first, as
-            // reconcile commits: an episode is checked against what an earlier one of the batch committed.
-            let check =
-                report.is_none() && branch == MAIN && crate::conflicts::on(store, scope).await;
+            // recorded; every fact is kept and nothing is ended ([`Acts::Conflicts`]). Where the contract reconciles
+            // (`extract.reconcile`), they are reconciled as goal-blind reads are ([`Acts::All`]): a repeat dropped,
+            // what a fact replaces ended. In waves, oldest first, as reconcile commits: an episode is checked against
+            // what an earlier one of the batch committed.
+            let on_main = report.is_none() && branch == MAIN;
+            let conflicts = on_main && crate::conflicts::on(store, scope).await;
+            let acts = match on_main && g.reconcile {
+                true => Some(Acts::All { conflicts }),
+                false => conflicts.then_some(Acts::Conflicts),
+            };
+            // The facts the engine extracted, for reconcile's repeat check: read once a run reconciles.
+            if matches!(acts, Some(Acts::All { .. })) && engine.is_none() {
+                engine = Some(super::engine_facts(store, scope).await?);
+            }
+            let check = acts.is_some();
             let waves = match check {
                 true => waves(results),
                 false => vec![results],
@@ -1862,20 +1883,30 @@ pub(super) async fn run(
             let last = waves.len() - 1;
             let mut offer_of: HashMap<String, Arc<Offer>> = HashMap::new();
             for (i, wave) in waves.into_iter().enumerate() {
-                let wave: Vec<(Got, Vec<Episode>)> = match check {
-                    true => {
+                let known = engine.as_ref().unwrap_or(&none);
+                let wave: Vec<(Got, Checked)> = match acts {
+                    Some(acts) => {
                         futures::stream::iter(wave)
-                            .map(|got| disputes(store, scope, ex, got))
+                            .map(|got| disputes(store, scope, ex, got, acts, known))
                             .buffered(ex.parallel(*PARALLEL))
                             .collect()
                             .await
                     }
-                    false => wave.into_iter().map(|got| (got, vec![])).collect(),
+                    None => wave
+                        .into_iter()
+                        .map(|got| (got, Checked::default()))
+                        .collect(),
                 };
                 // One commit per episode type: its facts, the episodes they were read from and the conflicts they are
                 // in, under its actor.
                 let mut by_actor: BTreeMap<String, Commit> = BTreeMap::new();
-                for ((ep, o, r), records) in wave {
+                for ((ep, o, r), checked) in wave {
+                    let Checked {
+                        records,
+                        closures: ends,
+                        repeats,
+                    } = checked;
+                    done.repeats += repeats;
                     offer_of.entry(o.actor.clone()).or_insert_with(|| o.clone());
                     match r {
                         Ok(found) => {
@@ -1920,6 +1951,7 @@ pub(super) async fn run(
                             e.0.extend(found.facts);
                             e.2.extend(records);
                             e.3.extend(closures.remove(&ep.episode_id).unwrap_or_default());
+                            e.3.extend(ends);
                         }
                         Err(e) if e.downcast_ref::<Refused>().is_some() => {
                             eprintln!("extract {} with {as_said}: {e:#}", ep.episode_id);
@@ -1978,6 +2010,11 @@ pub(super) async fn run(
                             continue;
                         }
                     }
+                    if report.is_none()
+                        && let Some(engine) = engine.as_mut()
+                    {
+                        engine.extend(facts.iter().map(|f| f.fact_id.clone()));
+                    }
                     done.episodes += n;
                     done.facts += facts.len();
                     done.conflicts += records.len();
@@ -2035,32 +2072,64 @@ fn waves(got: Vec<Got>) -> Vec<Vec<Got>> {
     waves
 }
 
-/// An episode's facts checked against the open facts of the same things and attributes from other sources
-/// ([`Acts::Conflicts`]): the facts, every one kept, and the records of the conflicts they are in. A check that
-/// fails fails the episode, as a read that fails does: it is read again next run, or, refused, given up on.
-async fn disputes(store: &Store, scope: &Scope, ex: &Extractor, got: Got) -> (Got, Vec<Episode>) {
+/// What checking an episode's facts against memory came to besides the facts it keeps: the records it commits (the
+/// conflicts its facts are in, and that it stated a known fact again), the known facts it ends, and how many of its
+/// facts repeated one.
+#[derive(Default)]
+struct Checked {
+    records: Vec<Episode>,
+    closures: Vec<crate::Closure>,
+    repeats: usize,
+}
+
+/// An episode's facts checked against the open facts of the same things and attributes: from other sources, every
+/// fact kept and the conflicts they are in recorded ([`Acts::Conflicts`]); or reconciled as goal-blind reads are
+/// ([`Acts::All`]), a repeat dropped and what a fact replaces ended, `engine` being the facts the engine extracted. A
+/// check that fails fails the episode, as a read that fails does: it is read again next run, or, refused, given up
+/// on.
+async fn disputes(
+    store: &Store,
+    scope: &Scope,
+    ex: &Extractor,
+    got: Got,
+    acts: Acts,
+    engine: &HashSet<String>,
+) -> (Got, Checked) {
     let (ep, o, r) = got;
     let mut found = match r {
         Ok(found) if !found.facts.is_empty() => found,
-        r => return ((ep, o, r), vec![]),
+        r => return ((ep, o, r), Checked::default()),
     };
     let log = train_log::Ctx::episode("reconcile", scope, &ep);
     let facts = std::mem::take(&mut found.facts);
-    let none = HashSet::new();
     let read = log
-        .run(ex.reconcile(store, scope, &ep, facts, vec![], &none, Acts::Conflicts))
+        .run(ex.reconcile(store, scope, &ep, facts, vec![], engine, acts))
         .await;
     log.verdict(match &read {
-        Ok(r) => json!({"facts_kept": r.facts.len(), "conflicts": r.records.len()}),
+        Ok(r) => json!({"facts_kept": r.facts.len(), "conflicts": r.records.len(),
+                        "repeats": r.repeats, "closures": r.closures.len()}),
         Err(e) => json!({"error": format!("{e:#}").chars().take(300).collect::<String>()}),
     })
     .await;
     match read {
         Ok(read) => {
+            if read.echoes > 0 {
+                eprintln!(
+                    "extract {}: {} facts dropped as echoes of what its writer was served",
+                    ep.episode_id, read.echoes
+                );
+            }
             found.facts = read.facts;
-            ((ep, o, Ok(found)), read.records)
+            let mut records = read.records;
+            records.extend(read.restated);
+            let checked = Checked {
+                records,
+                closures: read.closures,
+                repeats: read.repeats,
+            };
+            ((ep, o, Ok(found)), checked)
         }
-        Err(e) => ((ep, o, Err(e)), vec![]),
+        Err(e) => ((ep, o, Err(e)), Checked::default()),
     }
 }
 

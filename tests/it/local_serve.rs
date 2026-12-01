@@ -358,10 +358,15 @@ async fn the_keyed_port_answers_the_orgs_keys_alone_and_never_as_its_admin() {
     remember(dir.path(), "billing export", "priya").await;
     let (port, keyed) = (free_port(), free_port());
     let keyed_env = keyed.to_string();
+    // A browser extension's origin is listed for the keyed port; here, a page on another port of this machine.
+    let page = "https://localhost:8443";
     let _server = serve_local(
         dir.path(),
         port,
-        &[("AMPUP_MEMORY_KEYED_PORT", keyed_env.as_str())],
+        &[
+            ("AMPUP_MEMORY_KEYED_PORT", keyed_env.as_str()),
+            ("AMPUP_MEMORY_ALLOWED_ORIGINS", page),
+        ],
     )
     .await;
     let http = reqwest::Client::new();
@@ -461,6 +466,33 @@ async fn the_keyed_port_answers_the_orgs_keys_alone_and_never_as_its_admin() {
             .unwrap();
         assert_eq!(res.status().as_u16(), want, "{org}");
     }
+    // A listed origin is the keyed port's: there it brings a key and is answered; on the local port, whose caller is
+    // the org's admin with no key, it is refused whatever the list says, as `text/plain` too (no preflight).
+    let res = http
+        .post(format!("http://127.0.0.1:{keyed}/mcp"))
+        .bearer_auth(&writer)
+        .header("origin", page)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    for ask in [
+        json!({"op": "show"}),
+        json!({"op": "create_key", "name": "page", "role": "writer", "key": new_key()}),
+    ] {
+        let res = http
+            .post(format!("http://127.0.0.1:{port}/admin"))
+            .header("origin", page)
+            .header("content-type", "text/plain")
+            .body(ask.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 403, "{ask}");
+        let text = res.text().await.unwrap();
+        assert!(!text.contains("laptop"), "{text}");
+    }
     // A writer key writes, as the local caller would.
     let (_, text, failed) = keyed_tool(
         keyed,
@@ -476,4 +508,200 @@ async fn the_keyed_port_answers_the_orgs_keys_alone_and_never_as_its_admin() {
     assert_eq!(status, 401, "{text}");
     // The local port is as it was: its caller needs no key.
     assert!(search(port, "billing export owner").await.contains("priya"));
+}
+
+/// `search(port, query)` until it holds `word`, for at most a minute: what was just written is indexed in the background.
+async fn found_later(port: u16, query: &str, word: &str) -> bool {
+    let up = Instant::now();
+    while up.elapsed() < Duration::from_secs(60) {
+        if search(port, query).await.contains(word) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_held_keys_writes_reach_no_one_before_the_person_approves_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (port, keyed) = (free_port(), free_port());
+    let keyed_env = keyed.to_string();
+    let _server = serve_local(
+        dir.path(),
+        port,
+        &[("AMPUP_MEMORY_KEYED_PORT", keyed_env.as_str())],
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let admin = |body: Value| {
+        let http = http.clone();
+        async move {
+            let res = http
+                .post(format!("http://127.0.0.1:{port}/admin"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            let status = res.status().as_u16();
+            (status, res.json::<Value>().await.unwrap_or_default())
+        }
+    };
+    let new_key = || {
+        format!(
+            "msk_{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+    };
+    let held = new_key();
+    let (status, v) =
+        admin(json!({"op": "create_key", "name": "chat_app", "role": "reader", "held": true, "key": held}))
+            .await;
+    assert_eq!(status, 200, "{v}");
+    // A held key is a reader's: a writer's writes would land.
+    let (status, _) =
+        admin(json!({"op": "create_key", "name": "chat_writer", "role": "writer", "held": true, "key": new_key()}))
+            .await;
+    assert_eq!(status, 400);
+    // Its note, its REST note and its session's transcript are taken, and held.
+    let (_, said, failed) = keyed_tool(
+        keyed,
+        Some(&held),
+        "remember_memory",
+        json!({"source": "note:chat", "body": "I prefer the wagtail lint config in every repo.", "for": "me"}),
+    )
+    .await;
+    assert!(
+        !failed && said.contains("held for the person's approval"),
+        "{said}"
+    );
+    let res = http
+        .post(format!("http://127.0.0.1:{keyed}/remember"))
+        .bearer_auth(&held)
+        .json(&json!({"source": "note:chat", "body": "The heronvale cluster is decommissioned in March."}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 202);
+    let (_, started, failed) = keyed_tool(
+        keyed,
+        Some(&held),
+        "start_session",
+        json!({"context": "plan the ospreygate rollout"}),
+    )
+    .await;
+    assert!(!failed, "{started}");
+    let sid = serde_json::from_str::<Value>(&started).unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_, said, failed) = keyed_tool(
+        keyed,
+        Some(&held),
+        "end_session",
+        json!({"session_id": sid, "transcript": "User: Always ship the ospreygate rollout behind its flag.\nAssistant: Shipped it behind the flag.", "outcome": "shipped"}),
+    )
+    .await;
+    assert!(
+        !failed && said.contains("held for the person's approval"),
+        "{said}"
+    );
+    // Its other writes stay refused.
+    let (_, said, failed) = keyed_tool(
+        keyed,
+        Some(&held),
+        "forget_memory",
+        json!({"matching": "wagtail"}),
+    )
+    .await;
+    assert!(failed, "{said}");
+    // Before approval nothing of it is served: not by search on either port, not as a note handed at a session's
+    // start, not as an episode. (A search answer repeats its query: each looks for words of the text beyond it.)
+    let checks = [
+        ("wagtail lint config", "in every repo"),
+        ("heronvale cluster", "in March"),
+        ("ospreygate rollout", "behind its flag"),
+    ];
+    for (query, word) in checks {
+        assert!(!search(port, query).await.contains(word), "{query}");
+        let (_, text, _) =
+            keyed_tool(keyed, Some(&held), "search_memory", json!({"query": query})).await;
+        assert!(!text.contains(word), "{query}: {text}");
+    }
+    let start = |context: &'static str| async move {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "start_session", "arguments": {"context": context}}});
+        let v: Value = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .json(&call)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    let opened = start("set up the wagtail lint config").await;
+    assert!(!opened.contains("wagtail lint config in every"), "{opened}");
+    // Nor its session among the person's recent ones.
+    assert!(!opened.contains("ospreygate"), "{opened}");
+    let (_, text, _) = keyed_tool(
+        keyed,
+        Some(&held),
+        "get_episode",
+        json!({"episode_id": sid}),
+    )
+    .await;
+    assert!(!text.contains("behind its flag"), "{text}");
+    // The local caller sees what waits, on its own port only.
+    let (status, list) = admin(json!({"op": "held_list"})).await;
+    assert_eq!(status, 200);
+    let waiting = list["held"].as_array().unwrap();
+    assert_eq!(waiting.len(), 3, "{list}");
+    let id_of = |word: &str| {
+        waiting
+            .iter()
+            .find(|i| i.to_string().contains(word))
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (wagtail, heronvale) = (id_of("wagtail"), id_of("heronvale"));
+    let res = http
+        .post(format!("http://127.0.0.1:{keyed}/admin"))
+        .bearer_auth(&held)
+        .json(&json!({"op": "held_approve", "id": wagtail}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 404);
+    // Rejected, it is gone for good; approved, it is served as the local caller's own.
+    assert_eq!(
+        admin(json!({"op": "held_reject", "id": heronvale})).await.0,
+        200
+    );
+    assert_eq!(
+        admin(json!({"op": "held_approve", "id": heronvale}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        admin(json!({"op": "held_approve", "id": wagtail})).await.0,
+        200
+    );
+    assert_eq!(admin(json!({"op": "held_approve", "id": sid})).await.0, 200);
+    assert!(found_later(port, "wagtail lint config", "in every repo").await);
+    let opened = start("set up the wagtail lint config").await;
+    assert!(opened.contains("wagtail lint config in every"), "{opened}");
+    assert!(opened.contains("plan the ospreygate rollout"), "{opened}");
+    assert!(!search(port, "heronvale cluster").await.contains("in March"));
+    let (_, list) = admin(json!({"op": "held_list"})).await;
+    assert_eq!(list["held"], json!([]), "{list}");
 }

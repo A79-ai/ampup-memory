@@ -7,6 +7,7 @@ They live where the CLI keeps them: `AMPUP_MEMORY_CONFIG_DIR` (or the older `MEM
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import os
 import time
@@ -15,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -87,11 +89,28 @@ def local_url(settings: dict[str, Any] | None = None) -> str:
     return f"http://127.0.0.1:{int(port)}"
 
 
+def loopback(url: str) -> bool:
+    """Whether `url` is a server on this machine's loopback (`127.0.0.1`, `localhost`, `::1`), by its parsed host."""
+    try:
+        host = urlsplit(url).hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def endpoint() -> Endpoint:
     """The memory this machine's agents use, found as the plugin finds it:
 
     1. `AMPUP_MEMORY_URL`, with `AMPUP_MEMORY_TOKEN` (sent only with it), else the CLI's sign-in there, if any;
-       `AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM`, else the current context's where it is that server.
+       `AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM`, else the current context's where it is that server; in personal
+       mode a server on this machine (`loopback()`) gets no org or team, since it serves its one org.
     2. In personal mode, the local server (`local_url()`), with no sign-in; with `AMPUP_MEMORY_TOKEN` where it is
        set, so an engine's keyed port (`serve --local --keyed-port`, at `AMPUP_MEMORY_LOCAL_PORT`) takes its key.
     3. The CLI's current context and its sign-in (`load_profile`): it raises when there is none.
@@ -104,6 +123,9 @@ def endpoint() -> Endpoint:
         same = (ctx.get("server") or "").rstrip("/") == url
         org = _env("ORG") or (ctx.get("org") if same else None)
         team = _env("TEAM") if _env("ORG") else (ctx.get("team") if same else None)
+        if personal() is not None and loopback(url):
+            # The person's own server on this machine serves its one org: it refuses an org or team it doesn't.
+            org = team = None
         token = _env("TOKEN")
         if token is None:
             all_creds = _read("credentials.json")

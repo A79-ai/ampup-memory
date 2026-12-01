@@ -12,8 +12,9 @@
 //! `serve --local` saved in `llm.json`) runs every model, it follows that choice and no other key in the
 //! environment: OpenAI's decisions model where the choice is OpenAI's own API, OpenRouter's where it is OpenRouter,
 //! each with the choice's key; off for any other (Ollama, Gemini, a CLI, a server of its own), as a decisions model
-//! is OpenAI's or OpenRouter's alone, and callers match by word overlap instead. A person's own notes go only to the
-//! one on the route extraction takes ([`Decider::on_extraction_route`]).
+//! is OpenAI's or OpenRouter's alone, and callers match by word overlap instead (which of a session's facts are
+//! worth keeping is asked of the chosen chat model there: `crate::extract::worth`). A person's own notes go only to
+//! the one on the route extraction takes ([`Decider::on_extraction_route`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
