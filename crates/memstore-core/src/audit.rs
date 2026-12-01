@@ -8,7 +8,8 @@
 //! - `refusal`: a 401 or 403: the caller (`-` when no credential proved who they are), the route, the
 //!   status and why ([`Reason`]).
 //! - `key`: a service key's use, per key, route and hour: how many reads and writes. A recorder key's use
-//!   for a member it named (`x-memstore-as`) is its own row, per member, naming them.
+//!   for a member it named (`x-memstore-as`) is its own row, per member, naming them. A personal key's row names
+//!   its owner (`owner`), the member it was made for.
 //! - `use`: a person's use under their own sign-in (an identity-provider token, not a key), per person, memory,
 //!   route and hour: how many reads and writes, as a key's `key` row counts them. Only in an org they belong to;
 //!   a recorder or platform key acting for them is that key's `key` row, and an operator's is in no org's.
@@ -17,8 +18,8 @@
 //!   key (the `/admin` op `support_event`, [`SupportEvent`]); they belong to no org, so they show in the
 //!   operator's view (`memstore audit --operator`).
 //! - `read`: one request that read memory: who, which memory, through which route or tool, how many items
-//!   came back and (up to [`MAX_READ_IDS`]) which episodes they were from. Ids are the store's own, never
-//!   anything the caller typed. A request whose read doesn't go through the shared read path (a query, a
+//!   came back and (up to [`MAX_READ_IDS`]) which episodes they were from, and a personal key's owner. Ids are the
+//!   store's own, never anything the caller typed. A request whose read doesn't go through the shared read path (a query, a
 //!   brief) is a row with no episodes.
 //! - `maintenance`: a run of the server's own storage maintenance that rewrites a system table (the ledger's
 //!   compaction, [`maintenance`]): what it did, in counts only, and how it ended. Under no org, by the
@@ -443,6 +444,9 @@ pub struct Entry {
     pub detail: Option<String>,
     /// `refusal`: the HTTP status.
     pub status: Option<i64>,
+    /// `key`, `read`: a personal key's owner (the member it was made for, as the directory holds them: a verified
+    /// email, lower case). None for a key no one owns (a connector's, an automation's) and for every other row.
+    pub owner: Option<String>,
     /// `refusal`: how many identical refusals this row stands for; otherwise 1.
     pub count: i64,
     /// `key`, `use`: reads and writes in the hour.
@@ -473,6 +477,7 @@ impl Entry {
             scope: None,
             path: None,
             detail: None,
+            owner: None,
             status: None,
             count: 1,
             reads: 0,
@@ -521,6 +526,9 @@ impl Entry {
                 if let (Kind::Key, Some(person)) = (self.kind, &self.detail) {
                     o.insert("as".into(), json!(person));
                 }
+                if let (Kind::Key, Some(owner)) = (self.kind, &self.owner) {
+                    o.insert("owner".into(), json!(owner));
+                }
             }
             Kind::Read => {
                 o.insert("items".into(), json!(self.reads));
@@ -532,6 +540,9 @@ impl Entry {
                     .filter(|i| !i.is_empty())
                     .collect();
                 o.insert("episodes".into(), json!(ids));
+                if let Some(owner) = &self.owner {
+                    o.insert("owner".into(), json!(owner));
+                }
             }
             // Made by the server from counts and a fixed outcome ([`maintenance`]): shown as it is.
             Kind::Maintenance => {
@@ -580,6 +591,11 @@ pub fn rfc3339(us: i64) -> String {
 
 fn now_us() -> i64 {
     chrono::Utc::now().timestamp_micros()
+}
+
+/// A key's owner as a row keeps it: the member's id as the directory folds ids (lower case), cleaned ([`clean`]).
+fn owner_id(owner: &str) -> String {
+    clean(&crate::people::directory::user_id(owner))
 }
 
 /// A caller id as it may be stored: no control characters, nothing shaped like a key or a token, bounded.
@@ -635,14 +651,15 @@ fn org_name(org: OrgOf) -> Option<(String, i64)> {
 
 /// Refusals buffered: (org and incarnation, actor, route, status, reason) -> (first at, count).
 type RefusalKey = (Option<(String, i64)>, String, &'static str, i64, Reason);
-/// Key uses buffered: (org and incarnation, key, scope, route, hour, the member it acted for) -> (reads,
-/// writes).
+/// Key uses buffered: (org and incarnation, key, scope, route, hour, the member it acted for, the key's owner) ->
+/// (reads, writes).
 type KeyUseKey = (
     (String, i64),
     String,
     String,
     &'static str,
     i64,
+    Option<String>,
     Option<String>,
 );
 /// A person's uses buffered: (org and incarnation, the person, scope, route, hour) -> (reads, writes).
@@ -710,11 +727,12 @@ impl Pending {
             e.count = *n;
             rows.push(e);
         }
-        for ((org, key, scope, path, hour, person), (r, w)) in &self.keys {
+        for ((org, key, scope, path, hour, person, owner), (r, w)) in &self.keys {
             let mut e = Entry::new(*hour, Kind::Key, Some(org.clone()), key.clone());
             e.scope = Some(scope.clone());
             e.path = Some(path.to_string());
             e.detail = person.clone();
+            e.owner = owner.clone();
             e.reads = *r;
             e.writes = *w;
             rows.push(e);
@@ -826,16 +844,17 @@ impl Recorder {
         p.signins.push(e);
     }
 
-    /// A service key of `org` read (or wrote) `scope` through `route`.
+    /// A service key of `org` read (or wrote) `scope` through `route`. `owner`: a personal key's member.
     pub fn key_use(
         &self,
         org: (&str, i64),
         key: &str,
+        owner: Option<&str>,
         scope: &str,
         route: &'static str,
         write: bool,
     ) {
-        self.key_use_for(org, key, scope, route, write, None)
+        self.key_use_for(org, key, scope, route, write, None, owner.map(owner_id))
     }
 
     /// A recorder key of `org` read (or wrote) `scope` through `route` for `person`, a member it named
@@ -849,9 +868,10 @@ impl Recorder {
         write: bool,
         person: &str,
     ) {
-        self.key_use_for(org, key, scope, route, write, Some(clean(person)))
+        self.key_use_for(org, key, scope, route, write, Some(clean(person)), None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn key_use_for(
         &self,
         org: (&str, i64),
@@ -860,12 +880,13 @@ impl Recorder {
         route: &'static str,
         write: bool,
         person: Option<String>,
+        owner: Option<String>,
     ) {
         let Some(org) = org_name(Some(org)) else {
             return;
         };
         let hour = now_us().div_euclid(HOUR_US) * HOUR_US;
-        let k = (org, clean(key), clean(scope), route, hour, person);
+        let k = (org, clean(key), clean(scope), route, hour, person, owner);
         let mut p = self.pending.lock().unwrap();
         if !p.keys.contains_key(&k) && !p.room(false) {
             return;
@@ -905,13 +926,15 @@ impl Recorder {
         }
     }
 
-    /// A request of `actor` (a person's verified id, `key:<org>/<name>` or `file:<id>`) read `scope` through
-    /// `route`: `items` came back, from `episodes` (at most [`MAX_READ_IDS`] are kept, in order). One row
-    /// per request, unlike a key's use, so who read what, and when, can be told.
+    /// A request of `actor` (a person's verified id, `key:<org>/<name>` or `file:<id>`; `owner`, a personal key's
+    /// member) read `scope` through `route`: `items` came back, from `episodes` (at most [`MAX_READ_IDS`] are kept,
+    /// in order). One row per request, unlike a key's use, so who read what, and when, can be told.
+    #[allow(clippy::too_many_arguments)]
     pub fn read(
         &self,
         org: OrgOf,
         actor: &str,
+        owner: Option<&str>,
         scope: &str,
         route: &'static str,
         items: usize,
@@ -919,6 +942,7 @@ impl Recorder {
     ) {
         // No org: the operator's view (an operator's read, `scope` naming what it read).
         let mut e = Entry::new(now_us(), Kind::Read, org_name(org), clean(actor));
+        e.owner = owner.map(owner_id);
         e.scope = Some(clean(scope));
         e.path = Some(route.to_string());
         e.reads = items as i64;
@@ -1090,6 +1114,7 @@ fn audit_schema() -> Result<Schema> {
         ("reads", false, PrimitiveType::Long),
         ("writes", false, PrimitiveType::Long),
         ("org_created_at", false, PrimitiveType::Long),
+        ("owner", false, PrimitiveType::String),
     ])
 }
 
@@ -1198,6 +1223,7 @@ impl Store {
                 ("reads", long(&|e| Some(e.reads))),
                 ("writes", long(&|e| Some(e.writes))),
                 ("org_created_at", long(&|e| e.incarnation)),
+                ("owner", text(&|e| e.owner.as_deref())),
             ],
             OnConflict::Recommit,
         )
@@ -1285,6 +1311,8 @@ impl Store {
                 longs(b, "writes"),
             );
             let incarnation = longs(b, "org_created_at");
+            // None on rows written before keys' owners were recorded.
+            let owner = optional_strings(b, "owner");
             for i in 0..b.num_rows() {
                 let Some(kind) = kind[i].as_deref().and_then(|k| Kind::parse(k).ok()) else {
                     continue;
@@ -1297,6 +1325,7 @@ impl Store {
                     scope: scope[i].clone(),
                     path: path[i].clone(),
                     detail: detail[i].clone(),
+                    owner: owner[i].clone(),
                     status: status[i],
                     count: count[i].unwrap_or(1),
                     reads: reads[i].unwrap_or_default(),

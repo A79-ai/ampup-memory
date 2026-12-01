@@ -179,6 +179,9 @@ struct State {
     started: std::time::Instant,
     /// The last inventory payload made (`crate::telemetry::Inventory`), which `GET /telemetry` shows.
     inventory: std::sync::Mutex<Option<crate::telemetry::Envelope>>,
+    /// The control plane last answered `per_org` (a hosted deployment): the advice payload carries each org's
+    /// totals (`crate::telemetry::Advice::orgs`). False before it answers this process.
+    per_org: std::sync::atomic::AtomicBool,
     /// What the control plane last said this deployment may do (`crate::telemetry::Limits`): ingestion
     /// and asks stop while it says so. Kept until its next answer that says otherwise.
     limits: RwLock<crate::telemetry::Limits>,
@@ -737,6 +740,7 @@ pub async fn serve_with(
         index_ok: Default::default(),
         started: std::time::Instant::now(),
         inventory: Default::default(),
+        per_org: Default::default(),
         limits: Default::default(),
         byok: byok_from_env()?,
         ready: Default::default(),
@@ -10529,9 +10533,11 @@ async fn record_use(
     write: bool,
 ) {
     if let Some(((org, i), key)) = key_caller(state, via).await {
+        // A personal key's use names its owner, the member it was made for.
+        let owner = via.key.as_ref().and_then(|k| k.owner.as_deref());
         state
             .audit
-            .key_use((&org, i), &key, &scope.to_string(), route, write);
+            .key_use((&org, i), &key, owner, &scope.to_string(), route, write);
         count_key_use(state, via, &org).await;
         return;
     }
@@ -13707,6 +13713,9 @@ async fn export_telemetry(
                 }
             }
         }
+        if let Some(p) = outbox.per_org() {
+            state.per_org.store(p, std::sync::atomic::Ordering::Relaxed);
+        }
         if counting.is_none() && std::time::Instant::now() >= inventory_at {
             inventory_at += inventory_every;
             let state = state.clone();
@@ -14089,11 +14098,13 @@ async fn telemetry_inventory(state: &State) -> Result<crate::telemetry::Envelope
     })
 }
 
-/// The advice payload, counted now (`crate::telemetry::advice`).
+/// The advice payload, counted now (`crate::telemetry::advice`): each org's totals too once the control plane asked
+/// for rows per org.
 async fn telemetry_advice(state: &State) -> Result<crate::telemetry::Envelope> {
     use crate::telemetry::{CONTRACT, DeploymentId, Envelope, NoteId, Payload};
     let store = state.store.read().unwrap().clone();
-    let advice = crate::telemetry::advice(&store, &NoteId::salt()).await?;
+    let per_org = state.per_org.load(std::sync::atomic::Ordering::Relaxed);
+    let advice = crate::telemetry::advice(&store, &NoteId::salt(), per_org).await?;
     Ok(Envelope {
         contract: CONTRACT,
         deployment: DeploymentId::from_env()?,
@@ -14167,12 +14178,17 @@ async fn audit_read(
     let Ok(f) = store.directory_behind().await else {
         return;
     };
-    let (org, actor) = match &via.key {
-        Some(k) => (member_org_in(&f, None, via, None), k.user()),
+    let (org, actor, owner) = match &via.key {
+        Some(k) => (
+            member_org_in(&f, None, via, None),
+            k.user(),
+            k.owner.as_deref(),
+        ),
         None => match who {
             Some(w) => (
                 member_org_in(&f, Some(w), via, scope.org_name()),
                 w.user().to_string(),
+                None,
             ),
             None => return,
         },
@@ -14187,9 +14203,15 @@ async fn audit_read(
         true => None,
         false => Some((&org, incarnation)),
     };
-    state
-        .audit
-        .read(org, &actor, &scope.to_string(), route, items, &episodes);
+    state.audit.read(
+        org,
+        &actor,
+        owner,
+        &scope.to_string(),
+        route,
+        items,
+        &episodes,
+    );
 }
 
 /// A service key's use, counted by its org (only an org the directory holds; `-` otherwise) and role.
