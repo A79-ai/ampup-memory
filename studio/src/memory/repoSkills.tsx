@@ -4,6 +4,7 @@ import { Markdown } from "./markdown";
 import type { Focus, Selection } from "./types";
 import { transport } from "../transport";
 import { Icon, Logo } from "./ui";
+import { useOrgLabel } from "./orgLabel";
 
 // Skills (memstore's `/skills/review`): a connected repository's own SKILL.md files and the ones the memory compiled,
 // how the sessions that loaded each one went (what became of their pull requests, the person's next moves), the
@@ -1668,6 +1669,7 @@ function NoRepos({
   /** Beside a list of skills, rather than in place of one. */
   compact?: boolean;
 }) {
+  const orgName = useOrgLabel(sel.org);
   const href = transport().connectRepos?.(sel);
   return (
     <div className={`card ${compact ? "rs-side rs-connect" : "rs-empty"}`}>
@@ -1685,7 +1687,7 @@ function NoRepos({
         </>
       ) : href ? (
         <span className="muted">
-          Once an admin of {sel.org} connects GitHub, the SKILL.md files in its
+          Once an admin of {orgName} connects GitHub, the SKILL.md files in its
           repos show here. Ask one of them.
         </span>
       ) : (

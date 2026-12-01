@@ -6,6 +6,7 @@ import { advice, Marked, SESSION, tool } from "./ask";
 import { entityName, humanize, short, when } from "./format";
 import { EntityLink } from "./layouts";
 import { Markdown } from "./markdown";
+import { useOrgLabel } from "./orgLabel";
 import {
   citeIndex,
   citeParts,
@@ -174,6 +175,7 @@ export function Agent({
   /** Where the host connects a source and an agent (as Home's `connect`). */
   connect?: { sources?: string; agents?: string };
 }) {
+  const orgName = useOrgLabel(sel.org);
   const empty = useEmptyMemory(sel);
   const starters = useStarters(sel);
   const [mode, setMode] = useState<Mode>("chat");
@@ -389,17 +391,17 @@ export function Agent({
           value={sel.team ?? ""}
           onChange={(e) => onScope(e.target.value || undefined)}
         >
-          <option value="">{sel.org}</option>
+          <option value="">{orgName}</option>
           {[...new Set([...(sel.team ? [sel.team] : []), ...teams])].map((t) => (
             <option key={t} value={t}>
-              {sel.org} / {t}
+              {orgName} / {t}
             </option>
           ))}
         </select>
         {branch}
       </>
     ) : (
-      `${sel.org}${sel.team ? ` / ${sel.team}` : ""}${branch}`
+      `${orgName}${sel.team ? ` / ${sel.team}` : ""}${branch}`
     );
   const composer = (placeholder: string) => (
     <Composer
