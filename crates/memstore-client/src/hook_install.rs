@@ -293,6 +293,22 @@ fn hooks_for(harness: Harness, url: Option<&str>, org: Option<&str>) -> Vec<(&'s
             )
         })
         .collect(),
+        // Named hooks, each event a flat list of handlers (timeouts in seconds). PreInvocation runs before each call
+        // of the model, the turn's first one with the prompt. No hook at a session's end: the server ends a session
+        // gone idle, with the conversation the Stops kept.
+        Harness::Antigravity => [
+            ("SessionStart", "session-start"),
+            ("PreInvocation", "prompt"),
+            ("Stop", "stop"),
+        ]
+        .into_iter()
+        .map(|(e, ours)| {
+            (
+                e,
+                json!({"type": "command", "command": c(ours), "timeout": 30}),
+            )
+        })
+        .collect(),
         // Hooks of their own shape (Hermes, Cline) or none (a plugin's).
         Harness::Hermes
         | Harness::Cline
@@ -778,6 +794,31 @@ pub fn apply_with(
             )?;
             done(path, changed, &format!("hooks and MCP server {verb}"));
         }
+        Harness::Antigravity => {
+            // Its hooks.json is a map of named hooks: ours is one of them, the rest of the file the user's.
+            let path = home.join(".gemini/config/hooks.json");
+            let mut doc = read_json(&path)?;
+            let named = doc.as_object_mut().context("checked an object")?;
+            named.remove(ANTIGRAVITY_HOOK);
+            if !remove {
+                named.insert(ANTIGRAVITY_HOOK.into(), antigravity_hook(&add));
+            }
+            let changed = write(&path, &format!("{:#}\n", doc), dry, false)?;
+            done(path, changed, &format!("hooks {verb}"));
+            let path = home.join(".gemini/config/mcp_config.json");
+            let entry = match signed_in {
+                true => stdio.clone(),
+                false => with_bearer(json!({"url": mcp_url(url, org)}), token.as_deref()),
+            };
+            let changed = set_server(
+                &path,
+                "mcpServers",
+                (!remove).then_some(entry),
+                dry,
+                token.is_some(),
+            )?;
+            done(path, changed, &format!("MCP server {verb}"));
+        }
         Harness::Cursor => {
             let path = home.join(".cursor/hooks.json");
             let mut doc = read_json(&path)?;
@@ -871,6 +912,18 @@ fn with_bearer(mut entry: Value, token: Option<&str>) -> Value {
         entry["headers"] = json!({"Authorization": format!("Bearer {t}")});
     }
     entry
+}
+
+/// Our named hook in Antigravity's hooks.json.
+const ANTIGRAVITY_HOOK: &str = "ampup-memory";
+
+/// Antigravity's named hook: each event's handlers, a flat list.
+fn antigravity_hook(add: &[(&str, Value)]) -> Value {
+    let mut events = serde_json::Map::new();
+    for (event, entry) in add {
+        events.insert(event.to_string(), json!([entry]));
+    }
+    Value::Object(events)
 }
 
 /// Sets (or, with no `entry`, takes out) the MCP server's entry in the JSON config at `path`, under `key`
@@ -982,6 +1035,7 @@ pub fn writes_token(harness: Harness) -> bool {
     matches!(
         harness,
         Harness::Gemini
+            | Harness::Antigravity
             | Harness::Copilot
             | Harness::Droid
             | Harness::Qwen
@@ -1080,6 +1134,10 @@ fn hooks_block(harness: Harness, url: Option<&str>, org: Option<&str>) -> Option
     };
     match harness {
         Harness::Droid => Some(format!("{:#}", events())),
+        Harness::Antigravity => Some(format!(
+            "{:#}",
+            json!({ANTIGRAVITY_HOOK: antigravity_hook(&add)})
+        )),
         Harness::Kiro => {
             let hooks: Vec<Value> = add.iter().map(|(_, e)| e.clone()).collect();
             Some(format!("{:#}", json!({"version": "v1", "hooks": hooks})))
@@ -1200,6 +1258,8 @@ pub fn detected() -> Vec<Harness> {
         (Harness::OpenCode, config.join("opencode")),
         (Harness::Amp, config.join("amp")),
         (Harness::Kilo, config.join("kilo")),
+        // The configuration Antigravity's CLI, IDE and app share.
+        (Harness::Antigravity, home.join(".gemini/config")),
     ]
     .into_iter()
     .filter(|(h, dir)| dir.is_dir() || (*h == Harness::ClaudeCode && on_path("claude")))

@@ -563,7 +563,7 @@ impl Form {
     }
 }
 
-/// The project skills directory most agents read (Codex, Amp and Hermes only that one).
+/// The project skills directory most agents read (Codex, Amp, Hermes and Antigravity only that one).
 const SHARED: &str = ".agents/skills";
 /// Kiro's for a steering file it always includes.
 const KIRO_STEERING: &str = "---\ninclusion: always\n---\n\n";
@@ -574,7 +574,7 @@ const WINDSURF_RULE: &str = "---\ntrigger: always_on\n---\n\n";
 /// project, the prefix it puts on the MCP server's tool names where its docs or source say). The `harness` is
 /// empty for no app in particular; an app no `hooks install` covers runs no hooks.
 #[rustfmt::skip]
-const APPS: [(&str, &str, &str, Form, &str); 19] = [
+const APPS: [(&str, &str, &str, Form, &str); 20] = [
     ("claude-code", "Claude Code", "claude-code", Form::Skills(".claude/skills"), ""),
     ("codex", "Codex", "codex", Form::Skills(SHARED), "mcp__ampup_memory__"),
     ("gemini", "Gemini CLI", "gemini", Form::Skills(".gemini/skills"), "mcp_ampup-memory_"),
@@ -590,6 +590,7 @@ const APPS: [(&str, &str, &str, Form, &str); 19] = [
     ("opencode", "OpenCode", "opencode", Form::Skills(".opencode/skills"), ""),
     ("amp", "Amp", "amp", Form::Skills(SHARED), ""),
     ("kilo", "Kilo Code", "kilo", Form::Skills(".kilo/skills"), ""),
+    ("antigravity", "Antigravity", "antigravity", Form::Skills(SHARED), ""),
     ("goose", "Goose", "goose", Form::Block(".goosehints"), "ampup-memory__"),
     ("grok", "Grok Bot", "grok", Form::Skills("skills"), ""),
     // Any agent that reads AGENTS.md, and any app that takes skills as uploaded folders (claude.ai, Claude Desktop).
@@ -677,6 +678,8 @@ pub fn user_place(harness: Harness, home: &Path) -> Option<Place> {
         Harness::OpenCode => Place::Skills(config.join("opencode/skills")),
         Harness::Amp => Place::Skills(config.join("amp/skills")),
         Harness::Kilo => Place::Skills(home.join(".kilo/skills")),
+        // Its global customizations, beside its hooks and MCP servers.
+        Harness::Antigravity => Place::Skills(home.join(".gemini/config/skills")),
     })
 }
 

@@ -42,7 +42,7 @@ pub const SOURCE: &str = crate::TRANSCRIPT_SOURCE;
 /// Where a transcript's parts are kept in versions: `transcripts/<harness>/<session>/<from>`.
 pub const PREFIX: &str = "transcripts/";
 /// The harnesses whose transcripts the hooks read tool calls from.
-pub(crate) const HARNESSES: [&str; 10] = [
+pub(crate) const HARNESSES: [&str; 11] = [
     "claude-code",
     "codex",
     "gemini",
@@ -53,6 +53,7 @@ pub(crate) const HARNESSES: [&str; 10] = [
     "opencode",
     "amp",
     "kilo",
+    "antigravity",
 ];
 /// Longest part kept, in bytes (the hooks send at most 2 MB).
 const MAX_TEXT: usize = 4 << 20;

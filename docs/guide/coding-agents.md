@@ -2,7 +2,7 @@
 
 The plugin in [`plugins/ampup-memory`](../../plugins/ampup-memory) closes the learning loop in Claude Code with hooks, so
 it never depends on the model choosing to call a tool. The same hooks install into Codex, Gemini CLI, Cursor, Copilot,
-Factory Droid, Qwen Code, Hermes, Kiro, Devin, Cline, OpenCode, Kilo Code and Amp with one command.
+Factory Droid, Qwen Code, Hermes, Kiro, Devin, Cline, OpenCode, Kilo Code, Amp and Antigravity with one command.
 
 ## Claude Code
 
@@ -177,6 +177,7 @@ config.
 | opencode | the plugin `~/.config/opencode/plugins/ampup-memory.ts`, `mcp` in `~/.config/opencode/opencode.json` | session start; advice and facts at the first prompt, in the system prompt |
 | kilo (Kilo Code) | the same plugin as `~/.config/kilo/plugin/ampup-memory.ts`, `mcp` in `~/.config/kilo/kilo.json` | the same |
 | amp | the plugin `~/.config/amp/plugins/ampup-memory.ts`, `amp.mcpServers` in `~/.config/amp/settings.json` | session start; advice and facts at the first prompt, as a hidden message |
+| antigravity (`agy`) | the named hook `ampup-memory` in `~/.gemini/config/hooks.json`, `~/.gemini/config/mcp_config.json`, skills in `~/.gemini/config/skills/` | session start; advice and facts at the first prompt, as a system message |
 
 Grok Bot runs no hooks that see the conversation (only those around its shell commands), so there is no
 `--harness grok` install: it takes the MCP server and the skills of `plugins/ampup-memory-grok`, which open and close

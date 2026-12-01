@@ -1084,10 +1084,13 @@ pub enum Harness {
     OpenCode,
     Amp,
     Kilo,
+    /// Google's Antigravity (its CLI, `agy`): named hooks in `~/.gemini/config/hooks.json`, camelCase input, its
+    /// conversation's steps as a transcript, context added as a system message step.
+    Antigravity,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 15] = [
+    pub const ALL: [Harness; 16] = [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Gemini,
@@ -1103,6 +1106,7 @@ impl Harness {
         Harness::OpenCode,
         Harness::Amp,
         Harness::Kilo,
+        Harness::Antigravity,
     ];
 
     pub fn parse(s: &str) -> Result<Self> {
@@ -1122,6 +1126,7 @@ impl Harness {
             "opencode" => Harness::OpenCode,
             "amp" => Harness::Amp,
             "kilo" | "kilocode" | "kilo-code" => Harness::Kilo,
+            "antigravity" | "agy" => Harness::Antigravity,
             other => bail!("no harness {other:?}: {}", Harness::names()),
         })
     }
@@ -1149,6 +1154,7 @@ impl Harness {
             Harness::OpenCode => "opencode",
             Harness::Amp => "amp",
             Harness::Kilo => "kilo",
+            Harness::Antigravity => "antigravity",
         }
     }
 
@@ -1182,6 +1188,7 @@ impl Harness {
             Harness::OpenCode => "OpenCode",
             Harness::Amp => "Amp",
             Harness::Kilo => "Kilo Code",
+            Harness::Antigravity => "Antigravity",
         }
     }
 
@@ -1194,6 +1201,10 @@ impl Harness {
             // Kiro adds a hook's stdout to the context as it is.
             Harness::Kiro => context.to_string(),
             Harness::Cline => json!({"cancel": false, "contextModification": context}).to_string(),
+            // A step it adds to the conversation, which stays in it for the turns after.
+            Harness::Antigravity => {
+                json!({"injectSteps": [{"systemMessage": {"systemMessage": context}}]}).to_string()
+            }
             Harness::ClaudeCode
             | Harness::Codex
             | Harness::Gemini
@@ -1230,6 +1241,7 @@ impl Harness {
                 | Harness::OpenCode
                 | Harness::Amp
                 | Harness::Kilo
+                | Harness::Antigravity
         )
     }
 
@@ -1272,6 +1284,9 @@ impl Harness {
 pub(crate) fn as_claude(v: Value, harness: Harness) -> Value {
     if !harness.claude_lines() || harness == Harness::ClaudeCode {
         return v;
+    }
+    if harness == Harness::Antigravity && v["step_index"].is_u64() {
+        return antigravity_step(&v);
     }
     let (role, message) = match (v["type"].as_str(), &v["message"]) {
         // Droid's.
@@ -1367,12 +1382,71 @@ pub(crate) fn as_claude(v: Value, harness: Harness) -> Value {
     json!({"type": role, "message": {"role": role, "content": blocks}})
 }
 
+/// One step of Antigravity's transcript (`transcript_full.jsonl`, `{step_index, source, type, content, tool_calls}`)
+/// as Claude Code's line: the person's request out of its `<USER_REQUEST>` wrapper, the model's answer and its
+/// calls, and a tool's output as the result of a call made just before it (a step names no call: the `n`th call of
+/// step `s` is taken for the call step `s + 1 + n` answers). What the system or a hook added is no turn.
+fn antigravity_step(v: &Value) -> Value {
+    let step = v["step_index"].as_u64().unwrap_or_default();
+    let content = v["content"].as_str().unwrap_or_default();
+    let line = |role: &str, blocks: Vec<Value>| match blocks.is_empty() {
+        true => Value::Null,
+        false => json!({"type": role, "message": {"role": role, "content": blocks}}),
+    };
+    match v["type"].as_str() {
+        Some("USER_INPUT") => {
+            let typed = content
+                .split_once("<USER_REQUEST>")
+                .and_then(|(_, r)| r.split_once("</USER_REQUEST>"))
+                .map_or(content, |(t, _)| t)
+                .trim();
+            let blocks = match typed.is_empty() {
+                true => vec![],
+                false => vec![json!({"type": "text", "text": typed})],
+            };
+            line("user", blocks)
+        }
+        Some("PLANNER_RESPONSE") => {
+            let mut blocks = vec![];
+            if !content.trim().is_empty() {
+                blocks.push(json!({"type": "text", "text": content}));
+            }
+            for (n, c) in v["tool_calls"].as_array().into_iter().flatten().enumerate() {
+                // An MCP server's tool comes as `call_mcp_tool {ServerName, ToolName, Arguments}`: named as Claude
+                // Code names one (`mcp__<server>__<tool>`), so the memory's own tools read as its own.
+                let a = &c["args"];
+                let (name, input) = match (a["ServerName"].as_str(), a["ToolName"].as_str()) {
+                    (Some(server), Some(tool)) if c["name"] == "call_mcp_tool" => (
+                        json!(format!("mcp__{server}__{tool}")),
+                        a["Arguments"].clone(),
+                    ),
+                    _ => (c["name"].clone(), a.clone()),
+                };
+                blocks.push(
+                    json!({"type": "tool_use", "id": format!("step-{}", step + 1 + n as u64),
+                                   "name": name, "input": input}),
+                );
+            }
+            line("assistant", blocks)
+        }
+        Some("GENERIC") => line(
+            "user",
+            vec![
+                json!({"type": "tool_result", "tool_use_id": format!("step-{step}"), "content": content}),
+            ],
+        ),
+        _ => Value::Null,
+    }
+}
+
 /// A hook's input with Claude Code's fields (`session_id`, `prompt`, `cwd`, `transcript_path`) set from where the
 /// agent keeps them, for the agents that name them otherwise: Qwen Code's typed prompt (`submitted_prompt`;
 /// `prompt` may hold what it expanded), Cline's camelCase (`taskId`, `userPromptSubmit.prompt`, `workspaceRoots`,
-/// its session's messages file), Hermes' `extra` (the prompt, and the conversation, written to a file the hooks
-/// read as a transcript; at its end, the one written last), Devin's project in `DEVIN_PROJECT_DIR`. Fields already set are kept, so running it again
-/// (in a copy) changes nothing.
+/// its session's messages file), Antigravity's camelCase (`conversationId`, `transcriptPath`, and `lastUserInput` at
+/// a turn's first model call alone: its later calls ask nothing again, they hand on what the memory found), Hermes'
+/// `extra` (the prompt, and the conversation, written to a file the hooks read as a transcript; at its end, the one
+/// written last), Devin's project in `DEVIN_PROJECT_DIR`. Fields already set are kept, so running it again (in a
+/// copy) changes nothing.
 fn claude_input(mut input: Value, harness: Harness) -> Value {
     let Some(o) = input.as_object_mut() else {
         return input;
@@ -1436,6 +1510,17 @@ fn claude_input(mut input: Value, harness: Harness) -> Value {
         }
         Harness::Devin => {
             set("cwd", std::env::var("DEVIN_PROJECT_DIR").ok());
+        }
+        Harness::Antigravity => {
+            set("session_id", text(&original["conversationId"]));
+            set("transcript_path", text(&original["transcriptPath"]));
+            set("hook_event_name", text(&original["hookEventName"]));
+            set("cwd", text(&original["workspacePaths"][0]));
+            let first_call = original["hookEventName"] == "PreInvocation"
+                && original["invocationNum"].as_u64() == Some(0);
+            if first_call {
+                set("prompt", text(&original["lastUserInput"]));
+            }
         }
         _ => {}
     }
