@@ -38,12 +38,8 @@ This is deliberate, and v1 keeps it that way:
    (`chrome-extension://...` in Chrome, `moz-extension://...` in Firefox, different on each install), and
    **Save and test** tells you when the server refuses it.
 
-   A personal server already runs a keyed port at its port + 1 (8081). Allow the extension's origin there, and it
-   restarts its engine with it:
-
-   ```sh
-   ampup-memory-personal origins add chrome-extension://<the extension's id>
-   ```
+   If a personal server starts your engine, add the origin to that server's allowed origins (it restarts the
+   engine with them); its keyed port is its port + 1 (8081).
 
    By hand, start the engine with the origin listed:
 

@@ -81,7 +81,7 @@ function refusal(status, said) {
   if (status === 403 && /origin not allowed/i.test(said)) {
     return new MemoryError(
       "The server refuses requests from this browser extension.",
-      `It refuses browser origins it isn't told about. On a personal server run: ampup-memory-personal origins add ${ownOrigin()}. Otherwise start the engine with AMPUP_MEMORY_ALLOWED_ORIGINS=${ownOrigin()}.`,
+      `It refuses browser origins it isn't told about. Add ${ownOrigin()} to your personal server's allowed origins, or start the engine with AMPUP_MEMORY_ALLOWED_ORIGINS=${ownOrigin()}.`,
       status,
     );
   }

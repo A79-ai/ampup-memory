@@ -68,6 +68,5 @@ $("test").addEventListener("click", () => {
   $("url").value = s.url || DEFAULT_URL;
   $("key").value = s.key || "";
   const origin = new URL(chrome.runtime.getURL("/")).origin;
-  $("origin-personal").textContent = `ampup-memory-personal origins add ${origin}`;
   $("origin").textContent = `AMPUP_MEMORY_ALLOWED_ORIGINS=${origin}`;
 })();
