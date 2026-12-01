@@ -1297,6 +1297,7 @@ export const EPISODE_TYPES = [
   ["slack_thread", "Slack threads"],
   ["email", "Email"],
   ["crm_update", "CRM updates"],
+  ["chat_history", "Chat history"],
   ["doc", "Documents and notes"],
 ] as const;
 

@@ -29,6 +29,17 @@ class Profile:
     team: str | None = None
 
 
+@dataclass
+class Endpoint:
+    """Where the memory is and how to sign in to it: `token` is None for a local server, which takes none."""
+
+    server: str
+    token: str | None
+    org: str | None = None
+    team: str | None = None
+    personal: bool = False
+
+
 def _env(name: str) -> str | None:
     """`AMPUP_MEMORY_<name>`, else the older `MEMSTORE_<name>` (the new name wins, as in the CLI)."""
     return os.environ.get(f"AMPUP_MEMORY_{name}") or os.environ.get(f"MEMSTORE_{name}") or None
@@ -42,6 +53,68 @@ def config_dir() -> Path:
     if not os.path.lexists(new) and old.is_dir():
         return old
     return new
+
+
+def state_dir() -> Path:
+    """Where a local server keeps its memory (`serve --local`'s default directory): `~/.ampup-memory`, else
+    `~/.memstore` on a machine where the CLI hasn't moved it yet. Unlike `config_dir`, `AMPUP_MEMORY_CONFIG_DIR`
+    doesn't move it."""
+    new, old = Path.home() / ".ampup-memory", Path.home() / ".memstore"
+    if not os.path.lexists(new) and old.is_dir():
+        return old
+    return new
+
+
+def personal() -> dict[str, Any] | None:
+    """Personal mode's settings (`personal.json` in `state_dir()`), or None when it is off. `AMPUP_MEMORY_PERSONAL=1`
+    turns it on and `=0` off, whatever the file says."""
+    flag = (os.environ.get("AMPUP_MEMORY_PERSONAL") or "").strip()
+    if flag == "0":
+        return None
+    path = state_dir() / "personal.json"
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = None
+    if flag == "1" or data is not None or path.exists():
+        return data if isinstance(data, dict) else {}
+    return None
+
+
+def local_url(settings: dict[str, Any] | None = None) -> str:
+    """The local server: port `AMPUP_MEMORY_LOCAL_PORT`, else personal.json's `port`, else 8080."""
+    port = (os.environ.get("AMPUP_MEMORY_LOCAL_PORT") or "").strip() or (settings or {}).get("port") or 8080
+    return f"http://127.0.0.1:{int(port)}"
+
+
+def endpoint() -> Endpoint:
+    """The memory this machine's agents use, found as the plugin finds it:
+
+    1. `AMPUP_MEMORY_URL`, with `AMPUP_MEMORY_TOKEN` (sent only with it), else the CLI's sign-in there, if any;
+       `AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM`, else the current context's where it is that server.
+    2. In personal mode, the local server (`local_url()`), with no sign-in; with `AMPUP_MEMORY_TOKEN` where it is
+       set, so an engine's keyed port (`serve --local --keyed-port`, at `AMPUP_MEMORY_LOCAL_PORT`) takes its key.
+    3. The CLI's current context and its sign-in (`load_profile`): it raises when there is none.
+    """
+    url = _env("URL")
+    if url:
+        url = url.rstrip("/")
+        config = _read("config.json")
+        ctx = config.get("contexts", {}).get(_env("CONTEXT") or config.get("current-context") or "") or {}
+        same = (ctx.get("server") or "").rstrip("/") == url
+        org = _env("ORG") or (ctx.get("org") if same else None)
+        team = _env("TEAM") if _env("ORG") else (ctx.get("team") if same else None)
+        token = _env("TOKEN")
+        if token is None:
+            all_creds = _read("credentials.json")
+            key = f"{url}#{org}" if org and f"{url}#{org}" in all_creds else url
+            token = bearer(key) if key in all_creds else None
+        return Endpoint(url, token, org, team)
+    settings = personal()
+    if settings is not None:
+        return Endpoint(local_url(settings), _env("TOKEN"), personal=True)
+    p = load_profile()
+    return Endpoint(p.server, p.token, p.org, p.team)
 
 
 def _read(name: str) -> dict[str, Any]:

@@ -255,7 +255,13 @@ fn interactive() -> bool {
 /// `dir/logs/serve.log`) and returns once it is ready. Nothing to do where an AmpUp Memory server already answers
 /// on the port; a port another program holds is an error. At a terminal, a first run asks which model to use
 /// first, as `serve --local` does.
-pub async fn background(dir: &Path, scope: &str, port: u16, groups: Option<&str>) -> Result<()> {
+pub async fn background(
+    dir: &Path,
+    scope: &str,
+    port: u16,
+    groups: Option<&str>,
+    keyed_port: Option<u16>,
+) -> Result<()> {
     match probe(port).await {
         Answer::Ours { ready } => {
             if !ready {
@@ -273,6 +279,9 @@ pub async fn background(dir: &Path, scope: &str, port: u16, groups: Option<&str>
     cmd.arg("serve").arg(scope).arg(port.to_string());
     if let Some(g) = groups {
         cmd.arg(g);
+    }
+    if let Some(p) = keyed_port {
+        cmd.arg("--keyed-port").arg(p.to_string());
     }
     cmd.arg("--local")
         .arg(dir)

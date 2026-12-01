@@ -15,6 +15,15 @@ export interface Profile {
   team?: string;
 }
 
+/** Where the memory is and how to sign in to it: `token` is null for a local server, which takes none. */
+export interface Endpoint {
+  server: string;
+  token: string | null;
+  org?: string;
+  team?: string;
+  personal?: boolean;
+}
+
 interface Credentials {
   client_id?: string;
   client_secret?: string;
@@ -46,6 +55,71 @@ export function configDir(): string {
   const fresh = join(homedir(), ".ampup-memory");
   const old = join(homedir(), ".memstore");
   return !exists(fresh, false) && exists(old, true) ? old : fresh;
+}
+
+// Where a local server keeps its memory (`serve --local`'s default directory): ~/.ampup-memory, else ~/.memstore on
+// a machine where the CLI hasn't moved it yet. Unlike configDir, AMPUP_MEMORY_CONFIG_DIR doesn't move it.
+export function stateDir(): string {
+  const fresh = join(homedir(), ".ampup-memory");
+  const old = join(homedir(), ".memstore");
+  return !exists(fresh, false) && exists(old, true) ? old : fresh;
+}
+
+/**
+ * Personal mode's settings (`personal.json` in stateDir()), or undefined when it is off. AMPUP_MEMORY_PERSONAL=1
+ * turns it on and =0 off, whatever the file says.
+ */
+export function personal(): Record<string, unknown> | undefined {
+  const flag = (process.env.AMPUP_MEMORY_PERSONAL ?? "").trim();
+  if (flag === "0") return undefined;
+  const path = join(stateDir(), "personal.json");
+  let data: unknown;
+  try {
+    data = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    data = undefined;
+  }
+  if (flag === "1" || data !== undefined || existsSync(path)) {
+    return data && typeof data === "object" ? (data as Record<string, unknown>) : {};
+  }
+  return undefined;
+}
+
+/** The local server: port AMPUP_MEMORY_LOCAL_PORT, else personal.json's `port`, else 8080. */
+export function localUrl(settings?: Record<string, unknown>): string {
+  const port = (process.env.AMPUP_MEMORY_LOCAL_PORT ?? "").trim() || settings?.port || 8080;
+  return `http://127.0.0.1:${Number(port)}`;
+}
+
+/**
+ * The memory this machine's agents use, found as the plugin finds it:
+ * 1. AMPUP_MEMORY_URL, with AMPUP_MEMORY_TOKEN (sent only with it), else the CLI's sign-in there, if any;
+ *    AMPUP_MEMORY_ORG and AMPUP_MEMORY_TEAM, else the current context's where it is that server.
+ * 2. In personal mode, the local server (localUrl()), with no sign-in; with AMPUP_MEMORY_TOKEN where it is set, so
+ *    an engine's keyed port (`serve --local --keyed-port`, at AMPUP_MEMORY_LOCAL_PORT) takes its key.
+ * 3. The CLI's current context and its sign-in (loadProfile): it throws when there is none.
+ */
+export async function endpoint(): Promise<Endpoint> {
+  const url = env("URL")?.replace(/\/+$/, "");
+  if (url) {
+    const config =
+      read<{ "current-context"?: string; contexts?: Record<string, Record<string, string>> }>("config.json") ?? {};
+    const ctx = config.contexts?.[env("CONTEXT") || config["current-context"] || ""] ?? {};
+    const same = (ctx.server ?? "").replace(/\/+$/, "") === url;
+    const org = env("ORG") || (same ? ctx.org : undefined);
+    const team = env("ORG") ? env("TEAM") : same ? ctx.team : undefined;
+    let token: string | null = env("TOKEN") ?? null;
+    if (token === null) {
+      const all = read<Record<string, Credentials>>("credentials.json") ?? {};
+      const key = org && all[`${url}#${org}`] ? `${url}#${org}` : url;
+      token = all[key] ? await bearer(key) : null;
+    }
+    return { server: url, token, org, team };
+  }
+  const settings = personal();
+  if (settings !== undefined) return { server: localUrl(settings), token: env("TOKEN") ?? null, personal: true };
+  const p = await loadProfile();
+  return { server: p.server, token: p.token, org: p.org, team: p.team };
 }
 
 function read<T>(name: string): T | undefined {

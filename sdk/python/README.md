@@ -48,6 +48,90 @@ from it.
 `AMPUP_MEMORY_CONTEXT`, then the current one, and renews an expiring sign-in with the saved refresh token, writing
 it back where the CLI reads it.
 
+## Agent frameworks
+
+An adapter makes each conversation of an agent built on a framework a memory session, as the AmpUp Memory plugin's
+hooks do for a coding agent: the session starts with the user's first message, what the user and their team asked to
+be remembered and advice for the message reach the model before it answers (every message asks for advice), the
+model gets `search_memory` and `remember_memory` as tools (kept as the server's own `remember_memory` keeps a note:
+the user's own until at least three people have said the same, where the server knows who is asking), and the
+session ends with a transcript of at most 300 words. Make one adapter object per conversation. A memory that is down
+never stops the agent: the turn goes on without it, with a warning logged.
+
+Each adapter finds the memory with `AmpUpMemory.connect()`, or takes a client as its first argument:
+
+1. `AMPUP_MEMORY_URL`, with `AMPUP_MEMORY_TOKEN` (sent only with it), `AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM`;
+2. else, in personal mode (`personal.json` in `~/.ampup-memory`, or `AMPUP_MEMORY_PERSONAL=1`; `=0` turns it off),
+   the server on this machine: `http://127.0.0.1:${AMPUP_MEMORY_LOCAL_PORT}`, else personal.json's `port`, else 8080,
+   with `AMPUP_MEMORY_TOKEN` as its key where it is set (an engine's keyed port, `serve --local --keyed-port`, takes
+   only a key the local server made: point `AMPUP_MEMORY_LOCAL_PORT` at it);
+3. else the CLI's current context, as `from_profile()`.
+
+### Claude Agent SDK
+
+```sh
+pip install "ampup-memory[claude-agent-sdk]"
+```
+
+```python
+from claude_agent_sdk import query
+from ampup_memory.integrations.claude_agent_sdk import ClaudeAgentMemory
+
+memory = ClaudeAgentMemory()
+async with memory:  # ends the session on the way out, or call await memory.end(outcome, reward)
+    async for message in query(prompt="...", options=memory.options(model="haiku")):
+        ...
+```
+
+`options(**kwargs)` is `ClaudeAgentOptions(**kwargs)` with the adapter's `hooks` (`UserPromptSubmit` hands the model
+what memory has, `Stop` keeps the answer for the transcript), its in-process MCP server and `allowed_tools` added
+to any you pass.
+
+### OpenAI Agents SDK
+
+```sh
+pip install "ampup-memory[openai-agents]"
+```
+
+```python
+from agents import Agent, Runner
+from ampup_memory.integrations.openai_agents import OpenAIAgentsMemory
+
+memory = OpenAIAgentsMemory()
+agent = Agent(name="Assistant", instructions="...", tools=[*memory.tools])
+async with memory:
+    result = await Runner.run(agent, "...", hooks=memory.hooks, run_config=memory.run_config())
+```
+
+`run_config(base=None)` adds a `call_model_input_filter` that appends the guide and what memory has to the model
+call's instructions; `hooks` keep the agent's final output for the transcript.
+
+### LangGraph
+
+```sh
+pip install "ampup-memory[langgraph]"
+```
+
+```python
+from langchain.agents import create_agent
+from ampup_memory.integrations.langgraph import LangGraphMemory
+
+memory = LangGraphMemory()
+agent = create_agent(model, tools=[...], middleware=[memory])  # adds search_memory and remember_memory
+with memory:  # async with in async code
+    agent.invoke({"messages": [{"role": "user", "content": "..."}]})
+```
+
+It is middleware for `create_agent`, LangGraph's prebuilt agent since 1.0: it adds to each model call's system
+message and keeps the agent's last answer.
+
+### Any other framework
+
+`ampup_memory.integrations.Conversation` is what the adapters drive: `recall(prompt)` (the text to add to the
+model's context for the turn the user's message opens), `did(text)` (the answer, for the transcript), `search` and
+`remember` (the tools), and `end(outcome, reward)`; each with an `a`-prefixed async twin. `GUIDE` is the line that
+tells the model when to use the tools.
+
 ## Serving many tenants (platforms)
 
 A platform (an app that serves many customers of its own) uses one platform key for all of them. Each request names
@@ -85,6 +169,7 @@ those.
 |---|---|---|
 | `AmpUpMemory(server, token, *, org, team, tenant, tenant_name, user, user_email, user_name, timeout)` | | `token` may be `None` for a local server |
 | `AmpUpMemory.from_profile(context=None)` | | a client for a CLI context |
+| `AmpUpMemory.connect()` | | the memory this machine's agents use (see [Agent frameworks](#agent-frameworks)) |
 | `for_tenant(tenant, *, name=None)` | | a copy for another tenant, as the tenant itself |
 | `for_user(user, *, email=None, name=None)` | | a copy for another user of the same tenant |
 | `me()` | `GET /me` | who you are: user, groups, scope, memberships |
@@ -98,6 +183,7 @@ those.
 | `Session.advice(question=None, *, moment, conversation)` | `POST /advice` | advice for the task or the step at hand, recorded in the session |
 | `Session.end(outcome, reward, *, transcript, reason)` | `POST /sessions/end` | `{ended, served, session_id}` |
 | `advice(question)` | `POST /advice` | advice outside any session |
+| `call_tool(name, arguments)` | `POST /mcp` | one of the server's MCP tools (`start_session`, `get_advice`, `search_memory`, ...): its text |
 | `reward(run_id, reward, reason=None)` | `POST /runs/reward` | the id; rewards an ended session (written within a minute of its end) or a run |
 | `tenants.ensure(tenant, name=None)` | `PUT /tenants/{tenant}` | `{tenant, org, created}` |
 | `tenants.get(tenant)` | `GET /tenants/{tenant}` | `{tenant, org, created_at, limits, usage}`; 404 if unknown |

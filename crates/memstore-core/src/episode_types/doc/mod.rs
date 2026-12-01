@@ -21,7 +21,8 @@ impl EpisodeType for Doc {
     /// `close_memory`, all signed `mcp:remember_memory:<who>:…`), a GitHub issue or pull request, a local git
     /// commit (`git:<repo>@<sha>`: message, author and the files it touched), a Linear
     /// issue (`linear:<workspace>/<KEY-123>`: title, metadata, description, comments and linked pull requests
-    /// as markdown), a document, a note. An error tracker's issue is an `incident`, a meeting's notes a call.
+    /// as markdown), a document, a note, a file from a folder of them (`file:<folder>/<path>`: a notes vault, a
+    /// folder of Markdown). An error tracker's issue is an `incident`, a meeting's notes a call.
     fn source_prefixes(&self) -> &'static [&'static str] {
         &[
             "mcp:remember_memory:",
@@ -30,6 +31,7 @@ impl EpisodeType for Doc {
             "linear:",
             "doc:",
             "note:",
+            "file:",
         ]
     }
     fn catalog_json(&self) -> &'static str {

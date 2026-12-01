@@ -15,11 +15,9 @@ use memstore::{Episode, Fact, Principal, Scope, Store, platform, smoke};
 /// README). A scope is `org`, `org:<org>`, `team:<id>`, `team:<org>/<team>` or `user:<id>`. A reader
 /// is `user` or `user:group,...`.
 ///
-/// The release this was built as (`v0.1.0-rc.7`, from the release workflow), else the crate's version.
-const VERSION: &str = match memstore::naming::RELEASE {
-    Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
-};
+/// The release this was built as (`v0.2.23`, from the release workflow), else where a checkout's release build is
+/// since the last one (`v0.2.23-4-g1a2b3c4`), else the crate's version.
+const VERSION: &str = memstore::naming::SERVER_VERSION;
 
 /// People and orgs: `create-org`, `org init`, `create-team`, `invite`, `requests`, `decline`, `join`, `use`. Signed in to a
 /// server they go to it as you; otherwise (or with --direct) they reach the catalog as its owner.
@@ -157,7 +155,7 @@ enum Cmd {
     /// Schemas: list the built-in ones, read or set a scope's
     #[command(subcommand)]
     Schema(SchemaCmd),
-    /// The episode types (sales_call, slack_thread, email, crm_update, incident, doc): their catalogs and how they cite
+    /// The episode types (sales_call, slack_thread, email, crm_update, incident, chat_history, doc): their catalogs and how they cite
     #[command(subcommand)]
     EpisodeType(EpisodeTypeCmd),
     /// What a deployment may send its control plane (the telemetry contract)
@@ -208,6 +206,16 @@ enum Cmd {
         /// where an AmpUp Memory server already answers on the port
         #[arg(long, requires = "local")]
         background: bool,
+        /// With --local: also listen on 127.0.0.1:PORT for callers with one of the org's reader or writer keys only
+        /// (`apikey create --local-server`), never as this machine's admin and never without a key: for a front
+        /// proxy on this machine to forward to. The Studio and /admin are not served there
+        #[arg(
+            long,
+            value_name = "PORT",
+            env = "AMPUP_MEMORY_KEYED_PORT",
+            requires = "local"
+        )]
+        keyed_port: Option<u16>,
     },
     /// What `serve --local` reads by itself, with the credentials already on this machine (no account, no webhook):
     /// `add github OWNER/REPO [--since DATE]` (its issues and pull requests, through GITHUB_TOKEN or `gh auth
@@ -273,6 +281,22 @@ enum Cmd {
         /// Say what would change, and change nothing
         #[arg(long)]
         dry_run: bool,
+    },
+    /// AmpUp Memory's skills, for an agent that reaches the memory over MCP: `ampup-memory skills export --app
+    /// cursor --dir .` writes them where the agent reads skills or rules in that project (no `--dir`: prints them).
+    /// `hooks install` puts them in the agent's user config itself. `skills list` names the apps
+    Skills {
+        /// export, list, or generate (the Claude Code and Grok plugins' skills in this checkout, from the template)
+        action: String,
+        /// export: the agent (`skills list` names them)
+        #[arg(long)]
+        app: Option<String>,
+        /// export: the project to write into (else print); generate: the checkout (else the current directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// generate: change nothing, and fail if a plugin's skills differ from the template's
+        #[arg(long)]
+        check: bool,
     },
     /// A coding agent's hook (`ampup-memory hooks install` registers them; the Claude Code plugin too):
     /// session-start, prompt, stop, session-end or status, reading the hook's JSON on stdin and talking to
@@ -2361,21 +2385,30 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             groups,
             local: Some(dir),
             background: true,
+            keyed_port,
             ..
         } => {
             Scope::parse(scope)?;
             let dir = memstore::service::data_dir(dir)?;
-            return memstore::service::background(&dir, scope, *port, groups.as_deref()).await;
+            return memstore::service::background(
+                &dir,
+                scope,
+                *port,
+                groups.as_deref(),
+                *keyed_port,
+            )
+            .await;
         }
         Cmd::Serve {
             scope,
             port,
             groups,
             local: Some(dir),
+            keyed_port,
             ..
         } => {
             let groups = groups.as_deref().map_or(vec![], memstore::split_list);
-            return serve_local(dir, *port, Scope::parse(scope)?, groups).await;
+            return serve_local(dir, *port, Scope::parse(scope)?, groups, *keyed_port).await;
         }
         Cmd::Service(c) => {
             return match c {
@@ -2606,6 +2639,20 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         } => {
             let store = local_store(dir).await?;
             return aggregate(&store, scope, *now, subject.as_deref(), *dry_run, *show).await;
+        }
+        Cmd::Skills {
+            action,
+            app,
+            dir,
+            check,
+        } => {
+            return memstore::hook_install::skills::cli(
+                memstore::naming::BIN,
+                action,
+                app.as_deref(),
+                dir.as_deref(),
+                *check,
+            );
         }
         Cmd::Hooks {
             action,
@@ -3443,6 +3490,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Preflight(_)
         | Cmd::SupportBundle { .. }
         | Cmd::Hooks { .. }
+        | Cmd::Skills { .. }
         | Cmd::Service(_)
         | Cmd::Sources(_)
         | Cmd::Studio { .. }
@@ -4021,7 +4069,13 @@ fn local_index(dir: &std::path::Path) -> String {
 
 /// `memstore serve --local [DIR]`: everything under one directory on this machine. The one caller reads as
 /// the groups given, else `local`; memories shared with `group:local` (or `*`) are theirs.
-async fn serve_local(dir: &str, port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
+async fn serve_local(
+    dir: &str,
+    port: u16,
+    scope: Scope,
+    groups: Vec<String>,
+    keyed_port: Option<u16>,
+) -> Result<()> {
     // The default: the state directory, still ~/.memstore where moving it failed (memstore::naming).
     let dir = memstore::service::data_dir(dir)?;
     // A port already served (the background service, most likely) is said so, not a bind error after the start.
@@ -4077,6 +4131,7 @@ async fn serve_local(dir: &str, port: u16, scope: Scope, groups: Vec<String>) ->
             loopback_only: true,
             writes_here: true,
             sources_dir: Some(dir.clone()),
+            keyed_port,
             ..Default::default()
         },
     )

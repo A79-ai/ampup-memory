@@ -51,7 +51,8 @@ An episode is one source record: a note, a call transcript, a Slack thread, an e
 | `email` | `gmail:`, `outlook:`, `email:` |
 | `crm_update` | `hubspot:`, `salesforce:`, `dynamicsCRM:`, `crm:` |
 | `incident` | `sentry:` |
-| `doc` | `mcp:remember_memory:` (notes), `github:`, `linear:`, `doc:`, `note:` |
+| `chat_history` | `chatgpt:`, `claude:`, `gemini:` (a conversation from an AI assistant's exported history: the person's turns are theirs, the assistant's an agent's, and only the person's are read for facts) |
+| `doc` | `mcp:remember_memory:` (notes), `github:`, `git:`, `linear:`, `doc:`, `note:`, `file:` (a file from a folder of notes) |
 
 A write whose source no type claims is refused. A corpus loaded with `ampup-memory load` may use any source; unclaimed
 ones read as `doc`. Each type says how its body splits into the units facts cite (a call's turn, a message, a

@@ -253,6 +253,12 @@ impl Client {
             (None, true) => (ctx_get("org"), ctx_get("team")),
             (None, false) => (None, None),
         };
+        // Personal mode's memory, where nothing named a server, is the local server: it serves its one org and
+        // refuses any selection, so an org or team inherited from the environment (a team's setup) is dropped.
+        let (org, team) = match personal && var("AMPUP_MEMORY_URL").is_none() {
+            true => (None, None),
+            false => (org, team),
+        };
         let from = match var("AMPUP_MEMORY_URL") {
             Some(_) => "AMPUP_MEMORY_URL".to_string(),
             None if ctx_server.is_some() => format!(

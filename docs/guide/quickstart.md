@@ -78,8 +78,9 @@ on, start it with a key:
 OPENROUTER_API_KEY=... AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 ampup-memory serve --local
 ```
 
-`AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1` reads every episode into facts. Other providers (Anthropic, OpenAI-compatible,
-Bedrock, Vertex AI, a local Ollama) are in [configuration.md](configuration.md#models).
+`AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1` reads every episode into facts. Other providers (Anthropic, Gemini, OpenAI-compatible,
+Bedrock, Vertex AI, a local Ollama, your own Claude Code or Codex sign-in) are in [models.md](models.md) and
+[configuration.md](configuration.md#models).
 
 ### Offline, on your laptop
 
@@ -112,7 +113,8 @@ AMPUP_MEMORY_LLM=ollama AMPUP_MEMORY_CLIENT_UPDATE=off ampup-memory serve --loca
 - `AMPUP_MEMORY_CLIENT_UPDATE=off` keeps the hooks' client from checking for a new release.
 
 Run `ampup-memory serve --local` in a terminal with nothing configured and it asks once: paste an OpenRouter,
-OpenAI or Anthropic key, use the local Ollama (listing its models), or continue without learning. The answer is
+OpenAI, Anthropic or Gemini key, use the Claude Code or Codex you are signed in to, use the local Ollama (listing its
+models), or continue without learning ([models.md](models.md)). The answer is
 kept in `~/.ampup-memory/llm.json` (delete it to be asked again); environment variables override it. A key typed
 there is not shown and only goes to that provider: embeddings stay local. Without a terminal nothing is asked, and
 the server says how to turn learning on.

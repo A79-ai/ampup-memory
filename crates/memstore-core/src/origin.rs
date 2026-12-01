@@ -15,7 +15,9 @@
 //!   (Slack's `bot_id`, `bot_profile`, `app_id` or `bot_message` subtype: [`crate::episode_types::Cite::Message`]).
 //!   A note is an agent's even when it relays what the person said: the server can't tell a relay from a
 //!   conclusion, and what a person types reaches memory as their own words another way (below).
-//! - **stated**: a call or meeting's transcript or notes, an email, a chat message, a note, what the server
+//! - **stated**: a call or meeting's transcript or notes, an email, a chat message, a person's turns of a
+//!   conversation with an AI assistant from its app's history (the assistant's turns are an agent's, as a bot's
+//!   message is), a note, what the server
 //!   kept from what a person typed in a session (`keep`) or shared because several people said it, and a fact a
 //!   person added themselves as an org admin (`add_fact`: Studio's "Add a fact" and "This is wrong") or stated
 //!   in settling a conflict (`resolve_conflict` with a value), or text they pasted or uploaded in Studio's "Add to
@@ -103,7 +105,7 @@ impl Origin {
             return Origin::Agent;
         }
         match crate::episode_types::name_of_source(source) {
-            Some("sales_call" | "email" | "slack_thread") => Origin::Stated,
+            Some("sales_call" | "email" | "slack_thread" | "chat_history") => Origin::Stated,
             Some("doc") if source.starts_with("note:") => Origin::Stated,
             _ => Origin::Observed,
         }

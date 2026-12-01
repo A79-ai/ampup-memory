@@ -813,6 +813,10 @@ pub enum ApikeyCmd {
         /// the org, and always expires (default 90d, at most 365d)
         #[arg(long, conflicts_with_all = ["team", "sources"])]
         personal: bool,
+        /// A local server's own key, made through it as its one caller (e.g. http://127.0.0.1:8080): a reader or
+        /// writer key of its whole memory, taken on its keyed port (`serve --local --keyed-port`) only
+        #[arg(long, value_name = "URL", conflicts_with_all = ["team", "sources", "personal"])]
+        local_server: Option<String>,
     },
     /// Hold an ingest key to source prefixes, or (--any) let it write any source again
     Sources {
@@ -830,12 +834,18 @@ pub enum ApikeyCmd {
     List {
         #[arg(long)]
         org: Option<String>,
+        /// A local server's keys, read through it as its one caller (e.g. http://127.0.0.1:8080)
+        #[arg(long, value_name = "URL")]
+        local_server: Option<String>,
     },
     /// Stop a key working, from its next request
     Revoke {
         name: String,
         #[arg(long)]
         org: Option<String>,
+        /// A local server's key, revoked through it as its one caller (e.g. http://127.0.0.1:8080)
+        #[arg(long, value_name = "URL")]
+        local_server: Option<String>,
     },
     /// Move file keys (`AMPUP_MEMORY_API_KEYS`, `ampup-memory keys new`) into the directory as the org's (or
     /// --team's) keys: same key, same holder, no more rights. The operator's, from the keys file: through a
@@ -860,6 +870,18 @@ pub enum ApikeyCmd {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+impl ApikeyCmd {
+    /// The local server it goes to, as that server's one caller (`--local-server`).
+    fn local_server(&self) -> Option<&str> {
+        match self {
+            ApikeyCmd::Create { local_server, .. }
+            | ApikeyCmd::List { local_server, .. }
+            | ApikeyCmd::Revoke { local_server, .. } => local_server.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// `90d`, `12h`, `30m` or `45s`, in seconds.
@@ -970,7 +992,9 @@ pub fn needs_catalog(cmd: &PeopleCmd, direct: bool) -> Result<bool> {
             | PeopleCmd::Audit { .. }
             | PeopleCmd::Users(UsersCmd::Forget { .. })
     ) || matches!(cmd, PeopleCmd::Auth(a) if a.changes_directory());
-    Ok(directory && (direct || !signed_in()?))
+    // A local server's keys go through it, as its one caller: no sign-in, no catalog.
+    let local = matches!(cmd, PeopleCmd::Apikey(a) if a.local_server().is_some());
+    Ok(directory && !local && (direct || !signed_in()?))
 }
 
 /// The context has a server and a sign-in for it.
@@ -980,7 +1004,7 @@ fn signed_in() -> Result<bool> {
 
 /// Run `cmd`; `store` is the catalog when [`needs_catalog`] said so.
 pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
-    let to = Target { store };
+    let to = Target { store, local: None };
     match cmd {
         PeopleCmd::CreateOrg { org, admin, no_use } => {
             let admin = match admin {
@@ -1506,6 +1530,14 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
 /// `memstore apikey`: service accounts' keys. The key is made here and shown once; the directory gets
 /// only its sha256, so neither the server nor the catalog ever holds it.
 async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
+    let local;
+    let to = match cmd.local_server() {
+        Some(url) => {
+            local = Target::local(url)?;
+            &local
+        }
+        None => to,
+    };
     match cmd {
         ApikeyCmd::Create {
             name,
@@ -1515,8 +1547,9 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
             expires,
             sources,
             personal,
+            local_server,
         } => {
-            let org = org_of(org)?;
+            let org = to.org_of(org)?;
             let role = directory::KeyRole::parse(role)?;
             let expires = match (expires, personal) {
                 (None, true) => Some("90d".to_string()),
@@ -1562,6 +1595,13 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                     .map(|t| format!("&team={t}"))
                     .unwrap_or_default()
             );
+            if let Some(url) = local_server {
+                println!(
+                    "\nThe key (shown once): {key}\nIt is taken on {}'s keyed port only (serve --local --keyed-port PORT), as\n  Authorization: Bearer {key}",
+                    url.trim_end_matches('/')
+                );
+                return Ok(());
+            }
             println!(
                 "\nThe key (shown once; keep it in your {} secrets):\n  {key}",
                 if *personal { "own" } else { "CI's" }
@@ -1591,8 +1631,8 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                 "  claude mcp add --transport http ampup-memory '{server}/mcp?{query}' --header 'Authorization: Bearer {key}'"
             );
         }
-        ApikeyCmd::List { org } => {
-            let view = to.view(Some(&org_of(org)?)).await?;
+        ApikeyCmd::List { org, .. } => {
+            let view = to.view(Some(&to.org_of(org)?)).await?;
             let keys = view["keys"].as_object().cloned().unwrap_or_default();
             if keys.is_empty() {
                 println!("no keys");
@@ -1674,9 +1714,9 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
             };
             to.change(change, false).await?;
         }
-        ApikeyCmd::Revoke { name, org } => {
+        ApikeyCmd::Revoke { name, org, .. } => {
             let change = Change::RevokeKey {
-                org: org_of(org)?,
+                org: to.org_of(org)?,
                 name: name.clone(),
             };
             to.change(change, false).await?;
@@ -1975,12 +2015,59 @@ fn org_of(org: &Option<String>) -> Result<String> {
     })
 }
 
-/// Where directory changes go: the catalog (as its owner), or the signed-in server (as you).
+/// Where directory changes go: the catalog (as its owner), the signed-in server (as you), or a local server on this
+/// machine (`serve --local`, as its one caller, which is the admin of the org it serves and needs no sign-in).
 struct Target<'a> {
     store: Option<&'a Store>,
+    local: Option<String>,
 }
 
 impl Target<'_> {
+    /// A local server, at a loopback address only: it is sent no credential.
+    fn local(url: &str) -> Result<Self> {
+        let parsed = reqwest::Url::parse(url).with_context(|| format!("--local-server {url}"))?;
+        anyhow::ensure!(
+            parsed.scheme() == "http"
+                && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
+            "--local-server is a server on this machine, as http://127.0.0.1:<port>, not {url}"
+        );
+        Ok(Target {
+            store: None,
+            local: Some(url.trim_end_matches('/').to_string()),
+        })
+    }
+
+    /// The org a command means: --org, else a local server's own (it fills it in), else [`org_of`]'s.
+    fn org_of(&self, org: &Option<String>) -> Result<String> {
+        match (&self.local, org) {
+            (Some(_), None) => Ok(String::new()),
+            _ => org_of(org),
+        }
+    }
+
+    /// `/admin` on the local server, as its one caller. An empty org is left out: the server's own.
+    async fn local_admin(&self, url: &str, mut body: Value) -> Result<Value> {
+        if body["org"] == ""
+            && let Some(m) = body.as_object_mut()
+        {
+            m.remove("org");
+        }
+        let r = reqwest::Client::new()
+            .post(format!("{url}/admin"))
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("POST {url}/admin"))?;
+        let status = r.status();
+        let v: Value = r.json().await.unwrap_or(Value::Null);
+        anyhow::ensure!(
+            status.is_success(),
+            "{url}/admin: {status} {}",
+            v["error"].as_str().unwrap_or_default()
+        );
+        Ok(v)
+    }
+
     /// Make (or with `dry_run`, show) a change and print what changed.
     async fn change(&self, mut change: Change, dry_run: bool) -> Result<Vec<String>> {
         let changes: Vec<String> = match self.store {
@@ -2003,7 +2090,11 @@ impl Target<'_> {
             None => {
                 let mut body = serde_json::to_value(&change)?;
                 body["dry_run"] = json!(dry_run);
-                strings(&client::call("POST", "/admin", Some(body)).await?["changes"])
+                let v = match &self.local {
+                    Some(url) => self.local_admin(url, body).await?,
+                    None => client::call("POST", "/admin", Some(body)).await?,
+                };
+                strings(&v["changes"])
             }
         };
         if changes.is_empty() {
@@ -2028,8 +2119,11 @@ impl Target<'_> {
                 })
             }
             None => {
-                let v =
-                    client::call("POST", "/admin", Some(json!({"op": "show", "org": org}))).await?;
+                let body = json!({"op": "show", "org": org});
+                let v = match &self.local {
+                    Some(url) => self.local_admin(url, body).await?,
+                    None => client::call("POST", "/admin", Some(body)).await?,
+                };
                 Ok(v["view"].clone())
             }
         }

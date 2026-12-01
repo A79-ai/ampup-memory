@@ -499,6 +499,12 @@ pub struct Options {
     /// `?org=`), and gets that workspace's memory read as the server's groups. Orgs that aren't workspaces
     /// stay out of reach. With caller identity, workspaces are selected through the directory like any org.
     pub workspaces: bool,
+    /// A second port, on 127.0.0.1, that answers only callers with one of the served org's keys (`--keyed-port`,
+    /// `serve --local` only): what a front proxy on this machine forwards to, so the callers it lets in are never
+    /// the local caller. Every request there carries a reader or writer key of the served org (made by the local
+    /// caller with `/admin` `create_key`) and is refused without one; it reads (and a writer key writes) as the
+    /// local caller, never as its admin, and only the memory routes ([`KEYED_ROUTES`]) are answered there.
+    pub keyed_port: Option<u16>,
 }
 
 pub async fn serve(port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
@@ -805,7 +811,8 @@ pub async fn serve_with(
             let st = st.clone();
             Box::pin(async move {
                 let bytes = serde_json::to_vec(&body)?;
-                let out = ingest_episodes(&st, &st.scope, "sources", &bytes, None, false).await?;
+                let out =
+                    ingest_episodes(&st, &st.scope, "sources", &bytes, None, false, false).await?;
                 Ok(out["committed"].as_u64().unwrap_or(0) as usize)
             })
         };
@@ -2194,10 +2201,13 @@ pub async fn serve_with(
     {
         let (state, bind) = (state.clone(), bind.clone());
         tokio::spawn(async move {
-            if let Err(e) = listen(state, &bind, fn_port, true, None).await {
+            if let Err(e) = listen(state, &bind, fn_port, Port::Internal, None).await {
                 eprintln!("internal port {fn_port} stopped: {e:#}");
             }
         });
+    }
+    if let Some(keyed_port) = options.keyed_port {
+        keyed_listener(&state, keyed_port).await?;
     }
     let stop = async {
         match options.shutdown {
@@ -2206,7 +2216,7 @@ pub async fn serve_with(
         }
     };
     // Boxed, not pinned in place: dropped once the drain is over, which stops taking connections.
-    let mut serving = Box::pin(listen(state.clone(), &bind, port, false, public));
+    let mut serving = Box::pin(listen(state.clone(), &bind, port, Port::Public, public));
     tokio::select! {
         r = &mut serving => {
             // The port stopped: no one is served here, so the next server takes the writing over.
@@ -2385,9 +2395,10 @@ async fn listen(
     state: Arc<State>,
     bind: &str,
     port: u16,
-    internal: bool,
+    kind: Port,
     bound: Option<std::net::TcpListener>,
 ) -> Result<()> {
+    let (internal, keyed) = (kind == Port::Internal, kind == Port::Keyed);
     let listener = match bound {
         Some(l) => {
             l.set_nonblocking(true)?;
@@ -2398,10 +2409,10 @@ async fn listen(
     eprintln!(
         "serving {} on {bind}:{port}{}",
         state.scope.namespace(),
-        if internal {
-            " (internal: app service functions)"
-        } else {
-            ""
+        match kind {
+            Port::Internal => " (internal: app service functions)",
+            Port::Keyed => " (keyed: the org's reader and writer keys only, never its admin)",
+            Port::Public => "",
         }
     );
     let slow = slow_after();
@@ -2443,6 +2454,10 @@ async fn listen(
                 let state = state.clone();
                 let answering = answering.clone();
                 let answered = async move {
+                    // The keyed port: a key of the served org, on a memory route, before anything else is read.
+                    if keyed && let Some(refused) = keyed_gate(&state, &mut req).await {
+                        return Ok(refused);
+                    }
                     // Past the cap a request is answered at once, unread; the probes always are, so a busy
                     // server isn't restarted as a dead one.
                     let probe = matches!(req.uri().path(), "/ready" | "/health" | "/healthz");
@@ -4384,9 +4399,11 @@ async fn ingest_episodes(
     body: &[u8],
     key: Option<&auth::OrgKey>,
     platform: bool,
+    local: bool,
 ) -> Result<Value> {
-    // An org's key, or a platform for its tenant: a service writing records, held off the server's own sources.
-    let org_key = key.is_some() || platform;
+    // An org's key, a platform for its tenant, or a local server's one caller: a service writing records, held off
+    // the server's own sources.
+    let org_key = key.is_some() || platform || local;
     let bad = |m: String| -> anyhow::Error { BadRequest(m).into() };
     let req: Value = serde_json::from_slice(body).map_err(|_| bad("body is not JSON".into()))?;
     let items = req["episodes"]
@@ -4464,9 +4481,14 @@ async fn ingest_episodes(
                 "episodes[{i}].occurred_at is in the future: at most a day ahead"
             )));
         }
-        let acl = strings(&e["acl"], "acl", i)?;
-        // A source names its own readers: never nobody, and never everyone.
-        if acl.is_empty() || acl.iter().any(|a| a == "*") {
+        let mut acl = strings(&e["acl"], "acl", i)?;
+        // A local server's one caller reads all of it, as its `/remember` writes: everyone who reads it, by default.
+        if local && acl.is_empty() {
+            acl = vec!["*".to_string()];
+        }
+        // A source names its own readers: never nobody, and never everyone (but on a local server, whose readers
+        // are its one caller and the keys it made).
+        if acl.is_empty() || !local && acl.iter().any(|a| a == "*") {
             return Err(bad(format!(
                 "episodes[{i}].acl names its readers: at least one, and not *"
             )));
@@ -6439,7 +6461,13 @@ async fn handle(
             .body(Full::new(Bytes::from(body.to_string())))
             .unwrap()
     };
-    if state.loopback_only && !addressed_to_this_machine(req.headers()) {
+    // A request the keyed port let in ([`keyed_gate`]): whether its key only reads. Its key is the guard there, and
+    // its `Host` the front proxy's, so the loopback-name check below is this machine's other port's alone.
+    let keyed = req
+        .extensions()
+        .get::<KeyedCaller>()
+        .map(|k| k.0 == crate::people::directory::KeyRole::Reader);
+    if state.loopback_only && keyed.is_none() && !addressed_to_this_machine(req.headers()) {
         return Ok(reply(
             StatusCode::FORBIDDEN,
             json!({"error": "this server answers requests to 127.0.0.1 or localhost only"}),
@@ -6552,6 +6580,7 @@ async fn handle(
         // to, a loopback one (`addressed_to_this_machine` above). A page of any other origin, another port on
         // this machine included, sends its own `Origin`, which no page can set.
         let same_origin = state.loopback_only
+            && keyed.is_none()
             && req
                 .headers()
                 .get(hyper::header::HOST)
@@ -6971,7 +7000,18 @@ async fn handle(
     // (`sessionUser`), so for it the body is read once its token is shown to be the agent's.
     let mut signed_in = None;
     let mut _under_way = None;
-    if !internal {
+    if let Some(reader) = keyed {
+        // The local caller, as itself and never its admin (`local_admin`); a reader key only reads, as a viewer.
+        let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
+        signed_in = Some(Authed {
+            who: Principal::new(SERVICE_PRINCIPAL, &groups),
+            via: SignIn {
+                read_only: reader,
+                ..Default::default()
+            },
+            admin: false,
+        });
+    } else if !internal {
         let Some(src) = source else {
             eprintln!("refused {path} (header user {user}): no caller credential (app {app})");
             refused(None, "-", 401, audit::Reason::NoCredential);
@@ -7046,7 +7086,9 @@ async fn handle(
             .into())
         } else {
             match operator_ingest_scope(&state, sel_org.as_deref(), sel_team.as_deref()).await {
-                Ok(scope) => ingest_episodes(&state, &scope, &actor, &body, None, false).await,
+                Ok(scope) => {
+                    ingest_episodes(&state, &scope, &actor, &body, None, false, false).await
+                }
                 Err(e) => Err(e),
             }
         };
@@ -7969,9 +8011,12 @@ async fn handle(
     }
     // `/ingest` with an org's key (the operator's was answered above): an `ingest` key writes into its own
     // org's memory, or its team's, as the directory resolved it for the selection; a key that selected another
-    // org or team was refused there. Nobody else ingests: a writer key (an agent's: it writes notes under its
-    // own name through `/remember`, never records posing as a connector's source), a reader key, a file key, a
-    // person (who writes through `/remember`, which keeps their ACLs to entries they hold).
+    // org or team was refused there. And `serve --local`'s one caller (`SignIn::local_admin`), who owns the memory
+    // it serves, into that memory: the person bringing in what they already have (their chat history, a folder of
+    // notes), each record under its own source and dated when it happened. Nobody else ingests: a writer key (an
+    // agent's: it writes notes under its own name through `/remember`, never records posing as a connector's
+    // source), a reader key, a file key, a person (who writes through `/remember`, which keeps their ACLs to entries
+    // they hold).
     if ingest {
         use crate::people::directory::KeyRole;
         let who = who.as_ref().map_or("-", |w| w.user()).to_string();
@@ -7986,8 +8031,15 @@ async fn handle(
             && scope
                 .org_name()
                 .is_some_and(|o| via.orgs.as_ref().is_some_and(|b| b.contains(o)));
+        // The local caller, into the memory the server serves and nowhere else. Only the server sets
+        // `local_admin`, for its fixed caller on a loopback-only server's own port; a key's port never does.
+        let local_ingest = via.key.is_none()
+            && via.local_admin.is_some()
+            && via.local_admin.as_deref() == scope.org_name()
+            && scope == state.scope
+            && named_scope(&req_query).is_none();
         let refusal = match (&via.key, own) {
-            (None, _) if tenant_ingest => None,
+            (None, _) if tenant_ingest || local_ingest => None,
             (None, _) => Some(format!(
                 "{who} can't ingest: /ingest takes an org's ingest key, or the operator's admin key"
             )),
@@ -8036,7 +8088,16 @@ async fn handle(
             return Ok(reply(limit_status(&l), l.body()));
         }
         let (status, v) = ingest_reply(
-            ingest_episodes(&state, &scope, &who, &body, via.key.as_ref(), tenant_ingest).await,
+            ingest_episodes(
+                &state,
+                &scope,
+                &who,
+                &body,
+                via.key.as_ref(),
+                tenant_ingest,
+                local_ingest,
+            )
+            .await,
         );
         return Ok(reply(status, v));
     }
@@ -10422,6 +10483,214 @@ async fn select_scope(
 /// The header a recorder key names the member it acts for with (README, "Recorder keys").
 const AS_HEADER: &str = "x-memstore-as";
 
+/// Which of a server's ports a connection came in on ([`listen`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Port {
+    Public,
+    /// `AMPUP_MEMORY_FN_PORT`: the app's own service functions, which name a caller per row.
+    Internal,
+    /// [`Options::keyed_port`]: the served org's reader and writer keys only.
+    Keyed,
+}
+
+/// A request the keyed port let in ([`keyed_gate`]), with its key's role. Only the server sets it: a request
+/// extension, never anything a request says.
+#[derive(Clone, Copy)]
+struct KeyedCaller(crate::people::directory::KeyRole);
+
+/// What the keyed port answers: memory read and written through MCP and the routes the SDKs call. Everything
+/// else (the Studio, `/admin`, `/metrics`, the probes, sign-in discovery, join and unsubscribe links) is not there.
+const KEYED_ROUTES: &[&str] = &[
+    "/mcp",
+    "/search",
+    "/query",
+    "/episode",
+    "/brief",
+    "/advice",
+    "/me",
+    "/remember",
+    "/forget",
+    "/sessions",
+    "/sessions/end",
+    "/runs/reward",
+];
+
+/// Opens the keyed port ([`Options::keyed_port`]) beside the public one, on the same state: refused at start but on a
+/// local server (`serve --local`) that serves an org the directory holds, whose keys it takes.
+async fn keyed_listener(state: &Arc<State>, port: u16) -> Result<()> {
+    anyhow::ensure!(
+        state.fixed() && state.loopback_only,
+        "a keyed port is a local server's (serve --local): a server that signs callers in takes keys on its own port"
+    );
+    let org = match &state.scope {
+        Scope::Org | Scope::NamedOrg(_) => state.scope.org_name().unwrap_or_default(),
+        other => anyhow::bail!("a keyed port serves an org's memory, not {other}"),
+    };
+    let store = state.store.read().unwrap().clone();
+    anyhow::ensure!(
+        crate::people::directory::Directory::load(&store)
+            .await?
+            .orgs
+            .contains_key(org),
+        "a keyed port takes the served org's keys, and the directory holds no org {org}: serve the default org (org)"
+    );
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+        .with_context(|| format!("keyed port 127.0.0.1:{port}"))?;
+    let state = state.clone();
+    tokio::spawn(async move {
+        if let Err(e) = listen(state, "127.0.0.1", port, Port::Keyed, Some(listener)).await {
+            eprintln!("keyed port {port} stopped: {e:#}");
+        }
+    });
+    Ok(())
+}
+
+/// The keyed port's check, before anything else of a request is read: a memory route ([`KEYED_ROUTES`]), on the
+/// served memory as it is (no org, team or scope selected, no one acted for), with a bearer that is one of the served
+/// org's own reader or writer keys, unexpired. `None` lets it through, marked with its key's role ([`KeyedCaller`]);
+/// anything else is the refusal. A request without a key is refused here, never taken as the local caller.
+/// `X-Forwarded-For` is neither trusted nor read: the key is the credential.
+fn keyed_gate<'a>(state: &'a State, req: &'a mut Request<Incoming>) -> Boxed<'a, Option<Reply>> {
+    Box::pin(async move {
+        use crate::people::directory::KeyRole;
+        let path = req.uri().path().to_string();
+        let route = audit::route(&path);
+        let refuse = |status: StatusCode, why: audit::Reason| {
+            state
+                .metrics
+                .refusals
+                .with_label_values(&[why.code()])
+                .inc();
+            state
+                .audit
+                .refusal_via(None, "-", None, route, status.as_u16(), why);
+        };
+        if !KEYED_ROUTES.contains(&path.as_str()) {
+            return Some(json_reply(
+                StatusCode::NOT_FOUND,
+                json!({"error": "not on this port: it answers memory routes (/mcp, /search, /query, /episode, /remember, ...) to the org's reader and writer keys"}),
+            ));
+        }
+        let (org, team) = selection(req);
+        let query = req.uri().query().unwrap_or_default().to_string();
+        let served = state.scope.org_name().unwrap_or_default();
+        if org.as_deref().is_some_and(|o| o != served)
+            || team.is_some()
+            || named_scope(&query).is_some()
+        {
+            return Some(json_reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": format!("this port serves {} only: send no other org, and no team or scope (x-memstore-org, x-memstore-team, ?org=, ?team=, ?scope=)", state.scope)}),
+            ));
+        }
+        // A client set up with the served org names it (`x-memstore-org`, `?org=`): taken as naming none, since a
+        // server that identifies no one refuses any selection.
+        if org.is_some() {
+            req.headers_mut().remove("x-memstore-org");
+            let kept: Vec<&str> = query
+                .split('&')
+                .filter(|kv| !kv.is_empty() && kv.split_once('=').map_or(*kv, |(k, _)| k) != "org")
+                .collect();
+            let path_and_query = match kept.is_empty() {
+                true => path.clone(),
+                false => format!("{path}?{}", kept.join("&")),
+            };
+            let mut parts = req.uri().clone().into_parts();
+            parts.path_and_query = path_and_query.parse().ok();
+            match hyper::Uri::from_parts(parts) {
+                Ok(uri) => *req.uri_mut() = uri,
+                Err(_) => {
+                    return Some(json_reply(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": "unreadable request target"}),
+                    ));
+                }
+            }
+        }
+        if req.headers().contains_key(AS_HEADER) {
+            refuse(StatusCode::FORBIDDEN, audit::Reason::AsDenied);
+            return Some(json_reply(
+                StatusCode::FORBIDDEN,
+                json!({"error": "x-memstore-as isn't taken on this port: a key here acts for no one"}),
+            ));
+        }
+        let bearer = req
+            .headers()
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()?.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, t)| t.trim().to_string());
+        let unauthorized = || {
+            Some(json_reply(
+                StatusCode::UNAUTHORIZED,
+                json!({"error": "unauthorized: this port takes the org's reader and writer keys (Authorization: Bearer msk_...)"}),
+            ))
+        };
+        let Some(token) = bearer else {
+            refuse(StatusCode::UNAUTHORIZED, audit::Reason::NoCredential);
+            return unauthorized();
+        };
+        let org = state.scope.org_name().unwrap_or_default();
+        match keyed_key(state, &token, org).await {
+            Ok(k) if matches!(k.role, KeyRole::Reader | KeyRole::Writer) => {
+                state.key_used(&k);
+                req.extensions_mut().insert(KeyedCaller(k.role));
+                None
+            }
+            Ok(k) => {
+                refuse(StatusCode::FORBIDDEN, audit::Reason::NotMember);
+                Some(json_reply(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": format!("{} is a {} key: this port takes reader and writer keys only", k.user(), k.role.as_str())}),
+                ))
+            }
+            Err(e) if upstream_failure(&e) => {
+                eprintln!("keyed port: keys unavailable for {path}: {e:#}");
+                let mut r = json_reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({"error": "keys can't be checked for a moment, try again"}),
+                );
+                r.headers_mut()
+                    .insert(hyper::header::RETRY_AFTER, "5".parse().unwrap());
+                Some(r)
+            }
+            Err(e) => {
+                eprintln!("keyed port: refused {path}: {e:#}");
+                refuse(
+                    StatusCode::UNAUTHORIZED,
+                    audit::Reason::of_401(&e.to_string()),
+                );
+                unauthorized()
+            }
+        }
+    })
+}
+
+/// The key `token` is among `org`'s own keys (the org's whole memory: no team's, no person's), unexpired: from the
+/// directory as this server holds it, and, when that refuses and is more than the max staleness old, as read now.
+async fn keyed_key(state: &State, token: &str, org: &str) -> Result<auth::OrgKey> {
+    anyhow::ensure!(token.starts_with(auth::KEY_PREFIX), "not an api key");
+    let mut strict = false;
+    loop {
+        let store = state.store.read().unwrap().clone();
+        let lagging = !strict
+            && store
+                .directory_age()
+                .is_none_or(|a| a >= store.max_staleness());
+        let keys: Vec<auth::OrgKey> = directory_auth(state, strict)
+            .await?
+            .keys
+            .into_iter()
+            .filter(|k| k.org == org && k.team.is_none() && k.owner.is_none())
+            .collect();
+        match auth::org_key_caller(token, &keys) {
+            Ok(c) => return c.key.context("a key's caller without its key"),
+            Err(_) if lagging => strict = true,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// An answer of [`handle`]'s.
 type Reply = Response<Full<Bytes>>;
 
@@ -10743,6 +11012,9 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "export_org",
     "purge_retracted",
     "retention",
+    // The org's keys, for the keyed port ([`Options::keyed_port`]): reader and writer keys of the whole org only.
+    "create_key",
+    "revoke_key",
 ];
 
 /// The `/admin` ops a provisioner key may send ([`SignIn::provisioner`]). `set_schema` only as its handler
@@ -11167,9 +11439,23 @@ async fn directory_change(
         // catalog of orgs, and no Kubernetes to run dream jobs.
         if !LOCAL_ADMIN_OPS.contains(&req["op"].as_str().unwrap_or_default()) {
             return Err(Refused(format!(
-                "{:?} isn't available on a local server (serve --local): its one caller manages the memory it serves, not a directory of people, teams, keys and settings, an operator's orgs or dream jobs",
+                "{:?} isn't available on a local server (serve --local): its one caller manages the memory it serves and its keys, not a directory of people, teams and settings, an operator's orgs or dream jobs",
                 req["op"].as_str().unwrap_or_default()
             ))
+            .into());
+        }
+        // Its keys are for its keyed port, which reads and writes the org's memory as its one caller does.
+        if req["op"] == "create_key"
+            && (!matches!(req["role"].as_str(), None | Some("reader" | "writer"))
+                || !req["team"].is_null()
+                || req["personal"] == true
+                || req["sources"]
+                    .as_array()
+                    .map_or(!req["sources"].is_null(), |a| !a.is_empty()))
+        {
+            return Err(Refused(
+                "a local server's keys read (reader) or read and write (writer) its whole memory on its keyed port: no team, sources or personal key".into(),
+            )
             .into());
         }
     }
@@ -20231,7 +20517,10 @@ async fn commit_note(
 /// writer or ingest key of `scope` could stand in for).
 fn reads_only_why(who: &Principal, via: &SignIn, scope: Option<&Scope>) -> String {
     match (via.read_only, scope) {
-        (true, _) => format!("{} only reads: they are a viewer of this org", who.user()),
+        (true, _) => format!(
+            "{} only reads: they are a viewer of this org, or came with a reader key",
+            who.user()
+        ),
         (false, Some(s)) => format!(
             "{} only reads: it is a reader key (a writer or ingest key may write to {s})",
             who.user()
