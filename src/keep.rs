@@ -541,7 +541,7 @@ pub async fn from_user_but(
     going: &HashSet<String>,
     preview: Option<&Mutex<Vec<String>>>,
 ) -> Result<Vec<String>> {
-    if !on() || typed.is_empty() || !crate::auth::is_acl_id(asker) {
+    if !on() || typed.is_empty() || !crate::auth::is_user_id(asker) {
         return Ok(vec![]);
     }
     let Some(model) = Extractor::route_from_env()? else {

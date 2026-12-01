@@ -1,0 +1,40 @@
+identity:
+  name: remember
+  author: ampup
+  label:
+    en_US: "Remember"
+description:
+  human:
+    en_US: "Save a note to AmpUp Memory."
+  llm: "Save a note to the team memory, in plain words, so later runs and agents can find it. Use it for facts, decisions and procedures worth keeping."
+parameters:
+  - name: text
+    type: string
+    required: true
+    label:
+      en_US: "Text"
+    human_description:
+      en_US: "What to remember, in plain words."
+    llm_description: "The note to save, in plain self-contained words."
+    form: llm
+  - name: source
+    type: string
+    required: false
+    label:
+      en_US: "Source"
+    human_description:
+      en_US: "A short label for where the note came from (default dify)."
+    llm_description: "Leave empty."
+    form: form
+  - name: only_me
+    type: boolean
+    required: false
+    label:
+      en_US: "Only me"
+    human_description:
+      en_US: "Only the key's owner may read the note."
+    llm_description: "Leave false unless the user asks for a private note."
+    form: form
+extra:
+  python:
+    source: tools/remember.py

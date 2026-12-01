@@ -679,6 +679,12 @@ pub async fn local(warehouse: &str) -> Result<Arc<dyn Catalog>> {
 /// catalog underneath still does the work, including the compare-and-set on commit, so one process
 /// owns a directory at a time: it holds a lock on `<dir>/.lock` while it runs, and a second process
 /// is refused (each would rewrite catalog.json from its own view and undo the other's commits).
+///
+/// The directory may be moved, copied or restored somewhere else: Iceberg names every file by its full path, so a
+/// table keeps the paths of the directory it was written in. catalog.json records every warehouse its tables were
+/// written under, and their files are read and written under this directory's warehouse whatever path they name
+/// ([`Moved`]); a file outside it is never reached, so a copy never reads or writes the directory it was copied
+/// from.
 pub async fn local_dir(dir: &std::path::Path) -> Result<Arc<dyn Catalog>> {
     std::fs::create_dir_all(dir.join("warehouse"))
         .with_context(|| format!("create {}", dir.display()))?;
@@ -686,13 +692,24 @@ pub async fn local_dir(dir: &std::path::Path) -> Result<Arc<dyn Catalog>> {
         .canonicalize()
         .with_context(|| format!("resolve {}", dir.display()))?;
     let lock = own(&dir)?;
-    let inner = local(&format!("file://{}", dir.join("warehouse").display())).await?;
     let file = dir.join("catalog.json");
-    let saved: SavedCatalog = match std::fs::read(&file) {
+    let mut saved: SavedCatalog = match std::fs::read(&file) {
         Ok(b) => serde_json::from_slice(&b).with_context(|| format!("read {}", file.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SavedCatalog::default(),
         Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
     };
+    let warehouse = format!("file://{}", dir.join("warehouse").display());
+    let moved = Moved::of(&dir, &warehouse, &saved)?;
+    let mut warehouses = moved.from.clone();
+    warehouses.push(warehouse.clone());
+    let recorded = saved.warehouses != warehouses;
+    saved.warehouses = warehouses;
+    let inner: Arc<dyn Catalog> = Arc::new(
+        MemoryCatalogBuilder::default()
+            .with_storage_factory(Arc::new(LocalStorageFactory))
+            .load("local", moved.props())
+            .await?,
+    );
     for (ns, props) in &saved.namespaces {
         inner
             .create_namespace(&iceberg::NamespaceIdent::from_strs(ns)?, props.clone())
@@ -708,12 +725,224 @@ pub async fn local_dir(dir: &std::path::Path) -> Result<Arc<dyn Catalog>> {
             .await
             .with_context(|| format!("reopen table {}", t.name))?;
     }
-    Ok(Arc::new(LocalDirCatalog {
+    let catalog = LocalDirCatalog {
         inner,
         file,
         saved: std::sync::Mutex::new(saved),
         _lock: lock,
-    }))
+    };
+    // Kept from the first open after a move on, so a table written before it is found again after the next one.
+    if recorded {
+        catalog.save(|_| {})?;
+    }
+    Ok(Arc::new(catalog))
+}
+
+/// A local store's file IO property: its warehouse now (`file://<dir>/warehouse`).
+const LOCAL_WAREHOUSE: &str = "memstore.local.warehouse";
+/// A local store's file IO property: the warehouses its tables were written under before its directory moved, one
+/// a line.
+const LOCAL_MOVED_FROM: &str = "memstore.local.moved-from";
+
+/// Where a local store's files are: the paths its tables name, under any warehouse it was in before (`from`), are
+/// the same paths under the one it is in now.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Moved {
+    now: String,
+    from: Vec<String>,
+}
+
+impl Moved {
+    /// The warehouses `saved` was written under, besides `now`: the ones it records, and for a catalog.json from
+    /// before it recorded them, each the path of a table's metadata file names whose file is here.
+    fn of(dir: &std::path::Path, now: &str, saved: &SavedCatalog) -> Result<Moved> {
+        let mut from: Vec<String> = saved
+            .warehouses
+            .iter()
+            .filter(|w| *w != now)
+            .cloned()
+            .collect();
+        for t in &saved.tables {
+            let at = &t.metadata_location;
+            if std::iter::once(now)
+                .chain(from.iter().map(String::as_str))
+                .any(|w| under(at, w).is_some())
+            {
+                continue;
+            }
+            match moved_warehouse(at, &dir.join("warehouse")) {
+                Some(w) => from.push(w),
+                None => bail!(
+                    "{}: table {} names {at}, which is not in this directory (catalog.json says it is somewhere \
+                     else, and no such file is under {}/warehouse)",
+                    dir.display(),
+                    t.name,
+                    dir.display()
+                ),
+            }
+        }
+        Ok(Moved {
+            now: now.to_string(),
+            from,
+        })
+    }
+
+    fn props(&self) -> HashMap<String, String> {
+        HashMap::from([
+            (MEMORY_CATALOG_WAREHOUSE.into(), self.now.clone()),
+            (LOCAL_WAREHOUSE.into(), self.now.clone()),
+            (LOCAL_MOVED_FROM.into(), self.from.join("\n")),
+        ])
+    }
+
+    fn from_props(props: &HashMap<String, String>) -> Option<Moved> {
+        Some(Moved {
+            now: props.get(LOCAL_WAREHOUSE)?.clone(),
+            from: props
+                .get(LOCAL_MOVED_FROM)
+                .map(|f| {
+                    f.lines()
+                        .filter(|l| !l.is_empty())
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Where `path` is: itself under the warehouse now, the same path under it for one under a warehouse before.
+    /// None for anything else.
+    fn here(&self, path: &str) -> Option<String> {
+        if under(path, &self.now).is_some() {
+            return Some(path.to_string());
+        }
+        self.from
+            .iter()
+            .find_map(|w| under(path, w))
+            .map(|rest| format!("{}{rest}", self.now))
+    }
+
+    fn reach(&self, path: &str) -> iceberg::Result<String> {
+        self.here(path).ok_or_else(|| {
+            iceberg::Error::new(
+                iceberg::ErrorKind::DataInvalid,
+                format!(
+                    "{path} is outside this local store ({}): a local store reads and writes only its own directory",
+                    self.now
+                ),
+            )
+        })
+    }
+}
+
+/// What follows `warehouse` in `path` (`""` or `/…`), if `path` is that warehouse or under it.
+fn under<'a>(path: &'a str, warehouse: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(warehouse.trim_end_matches('/'))?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+}
+
+/// The warehouse `path` (a table's metadata file, `file://<old dir>/warehouse/<ns>/<table>/metadata/…`) was
+/// written under, where the same file is under `here` (this directory's warehouse): the first `/warehouse/` in the
+/// path whose rest is a file here.
+fn moved_warehouse(path: &str, here: &std::path::Path) -> Option<String> {
+    const SEG: &str = "/warehouse/";
+    if !path.starts_with("file://") {
+        return None;
+    }
+    let mut from = 0;
+    while let Some(i) = path[from..].find(SEG).map(|i| i + from) {
+        let rest = &path[i + SEG.len()..];
+        if !rest.is_empty() && here.join(rest).is_file() {
+            return Some(path[..i + SEG.len() - 1].to_string());
+        }
+        from = i + 1;
+    }
+    None
+}
+
+/// Where a location of a table is on disk, or in its storage: for a local store's table, under the directory the
+/// store is in now (`props`: the table's file IO properties), whatever directory the table was written in; any
+/// other location as it is.
+pub fn located(location: &str, props: &HashMap<String, String>) -> String {
+    match Moved::from_props(props) {
+        Some(m) => m.here(location).unwrap_or_else(|| location.to_string()),
+        None => location.to_string(),
+    }
+}
+
+/// A local store's storage: the local filesystem, behind [`MovedStorage`] when the catalog says where the store is.
+#[derive(Debug, Serialize, Deserialize)]
+struct LocalStorageFactory;
+
+#[typetag::serde(name = "memstore::LocalStorageFactory")]
+impl StorageFactory for LocalStorageFactory {
+    fn build(&self, config: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
+        let inner = OpenDalStorageFactory::Fs.build(config)?;
+        Ok(match Moved::from_props(config.props()) {
+            Some(moved) => Arc::new(MovedStorage { moved, inner }),
+            None => inner,
+        })
+    }
+}
+
+/// A local store's files, each at its path under the store's directory now ([`Moved::reach`]); a path outside it
+/// is refused.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct MovedStorage {
+    moved: Moved,
+    inner: Arc<dyn Storage>,
+}
+
+#[async_trait::async_trait]
+#[typetag::serde(name = "memstore::MovedStorage")]
+impl Storage for MovedStorage {
+    async fn exists(&self, path: &str) -> iceberg::Result<bool> {
+        self.inner.exists(&self.moved.reach(path)?).await
+    }
+
+    async fn metadata(&self, path: &str) -> iceberg::Result<FileMetadata> {
+        self.inner.metadata(&self.moved.reach(path)?).await
+    }
+
+    async fn read(&self, path: &str) -> iceberg::Result<Bytes> {
+        self.inner.read(&self.moved.reach(path)?).await
+    }
+
+    async fn reader(&self, path: &str) -> iceberg::Result<Box<dyn FileRead>> {
+        self.inner.reader(&self.moved.reach(path)?).await
+    }
+
+    async fn write(&self, path: &str, bs: Bytes) -> iceberg::Result<()> {
+        self.inner.write(&self.moved.reach(path)?, bs).await
+    }
+
+    async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn FileWrite>> {
+        self.inner.writer(&self.moved.reach(path)?).await
+    }
+
+    async fn delete(&self, path: &str) -> iceberg::Result<()> {
+        self.inner.delete(&self.moved.reach(path)?).await
+    }
+
+    async fn delete_prefix(&self, path: &str) -> iceberg::Result<()> {
+        self.inner.delete_prefix(&self.moved.reach(path)?).await
+    }
+
+    async fn delete_stream(&self, paths: BoxStream<'static, String>) -> iceberg::Result<()> {
+        use futures::StreamExt;
+        // A path outside the store is never deleted.
+        let moved = self.moved.clone();
+        let here = paths.filter_map(move |p| std::future::ready(moved.here(&p)));
+        self.inner.delete_stream(here.boxed()).await
+    }
+
+    fn new_input(&self, path: &str) -> iceberg::Result<InputFile> {
+        Ok(InputFile::new(Arc::new(self.clone()), path.to_string()))
+    }
+
+    fn new_output(&self, path: &str) -> iceberg::Result<OutputFile> {
+        Ok(OutputFile::new(Arc::new(self.clone()), path.to_string()))
+    }
 }
 
 /// Lock `<dir>/.lock` for this process (released when it exits, however it exits), or say which process
@@ -759,6 +988,10 @@ fn own(dir: &std::path::Path) -> Result<std::fs::File> {
 struct SavedCatalog {
     namespaces: Vec<(Vec<String>, HashMap<String, String>)>,
     tables: Vec<SavedTable>,
+    /// Every warehouse (`file://<dir>/warehouse`) the tables were written under, this directory's last: the paths
+    /// they name, which stay those of the directory each was written in ([`Moved`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warehouses: Vec<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]

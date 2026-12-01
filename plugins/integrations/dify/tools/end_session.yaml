@@ -1,0 +1,49 @@
+identity:
+  name: end_session
+  author: ampup
+  label:
+    en_US: "End session"
+description:
+  human:
+    en_US: "End a session with how it went, so AmpUp Memory learns from it."
+  llm: "End a memory session with its outcome, so the memory learns from it."
+parameters:
+  - name: session_id
+    type: string
+    required: true
+    label:
+      en_US: "Session ID"
+    human_description:
+      en_US: "The session from Start session."
+    llm_description: "The session id from start_session."
+    form: llm
+  - name: outcome
+    type: string
+    required: false
+    label:
+      en_US: "Outcome"
+    human_description:
+      en_US: "What came of it, in a few words."
+    llm_description: "What came of the task, in a few words."
+    form: llm
+  - name: reward
+    type: number
+    required: false
+    label:
+      en_US: "Reward"
+    human_description:
+      en_US: "How it went, from -1 (failed) to 1 (succeeded), if you know now."
+    llm_description: "1 if it succeeded, -1 if it failed, empty if unknown."
+    form: llm
+  - name: transcript
+    type: string
+    required: false
+    label:
+      en_US: "Transcript"
+    human_description:
+      en_US: "What happened in the session."
+    llm_description: "A short account of what happened."
+    form: llm
+extra:
+  python:
+    source: tools/end_session.py

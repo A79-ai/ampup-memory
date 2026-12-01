@@ -1917,6 +1917,30 @@ async fn an_email_that_only_folds_into_a_members_is_not_that_member() {
     }
     let (_, me) = me_in(&s, &id_token(&issuer, "Kim@Acme.com"), "acme").await;
     assert_eq!(me["scope"], "org:acme", "{me}");
+    // A plus tag makes another address, never the member's: no mail provider's rule that they share an inbox
+    // is applied. With kim a member, kim+x is none; with lee+ops a member, lee is none.
+    let (status, body) = post(
+        &s,
+        "/admin",
+        ADMIN_KEY,
+        &json!({"op": "add_member", "org": "acme", "user": "lee+ops@acme.com"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    for stranger in ["kim+x@acme.com", "lee@acme.com", "lee+other@acme.com"] {
+        let (status, me) = me_in(&s, &id_token(&issuer, stranger), "acme").await;
+        assert_eq!(status, 200, "{me}");
+        assert!(
+            me["scope"].is_null(),
+            "{stranger} signed in as a member: {me}"
+        );
+        assert!(
+            me["memberships"].as_object().unwrap().is_empty(),
+            "{stranger}: {me}"
+        );
+    }
+    let (_, me) = me_in(&s, &id_token(&issuer, "lee+ops@acme.com"), "acme").await;
+    assert_eq!(me["scope"], "org:acme", "{me}");
 }
 
 /// A request written by hand: `head` (its request line and headers, ending in a blank line), then `sent`, the

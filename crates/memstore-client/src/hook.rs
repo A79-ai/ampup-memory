@@ -43,8 +43,9 @@
 //! advice) reaches the agent with the session's next hook. Where the memory is and who calls it come from the
 //! CLI's context and sign-in (`memstore join`),
 //! renewed as needed; `AMPUP_MEMORY_URL` and `AMPUP_MEMORY_TOKEN` (a bearer token, such as a CI key) override them
-//! (`AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM` name the org and team there), and with neither the memory is
-//! `http://127.0.0.1:8080`. `AMPUP_MEMORY_SCOPE=mine` keeps sessions in the caller's own memory rather than their
+//! (`AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM` name the org and team there), and with neither, or in personal mode
+//! whatever sign-in is saved, the memory is the local server (`http://127.0.0.1:8080`, or the port
+//! `AMPUP_MEMORY_LOCAL_PORT` or personal mode names: [`crate::local::port`]). `AMPUP_MEMORY_SCOPE=mine` keeps sessions in the caller's own memory rather than their
 //! team's; `AMPUP_MEMORY_CAPTURE=off` stops sessions being remembered.
 
 use std::io::Read;
@@ -222,17 +223,24 @@ impl Client {
     /// Where the memory is and how to sign in to it: `AMPUP_MEMORY_URL` (with `AMPUP_MEMORY_TOKEN`, if set) when set;
     /// otherwise the CLI's current context (its server, org and team) and its sign-in there, so after
     /// `memstore join` nothing needs setting and the token never goes stale; otherwise a local server, unsigned.
+    /// In personal mode ([`crate::local::personal`]) no context is read: the memory is the local server unless
+    /// `AMPUP_MEMORY_URL` names another.
     /// A `AMPUP_MEMORY_TOKEN` without `AMPUP_MEMORY_URL` is ignored: it was meant for some server, not necessarily the
     /// context's, and is never sent to one it wasn't given with.
     pub fn from_env(timeout: Duration) -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let config = crate::client::Config::load().ok();
+        let personal = crate::local::personal();
+        // Personal mode reads no context: a sign-in saved to a team's server isn't where this person's memory is.
+        let config = match personal {
+            true => None,
+            false => crate::client::Config::load().ok(),
+        };
         let ctx = config.as_ref().map(|c| c.context());
         let ctx_get = |k: &str| ctx.as_ref().and_then(|c| c.get(k)).map(str::to_string);
         let ctx_server = ctx_get("server").map(|s| s.trim_end_matches('/').to_string());
         let url = var("AMPUP_MEMORY_URL")
             .or_else(|| ctx_server.clone())
-            .unwrap_or_else(|| crate::local::URL.into())
+            .unwrap_or_else(crate::local::url)
             .trim_end_matches('/')
             .to_string();
         // `AMPUP_MEMORY_ORG` (and `AMPUP_MEMORY_TEAM`) name them with `AMPUP_MEMORY_URL`; the context's select only on the
@@ -255,6 +263,7 @@ impl Client {
                     .unwrap_or_else(|| "default".into()),
                 crate::client::config_dir().display()
             ),
+            None if personal => "personal mode (no AMPUP_MEMORY_URL)".into(),
             None => "the default (no AMPUP_MEMORY_URL, no CLI context)".into(),
         };
         let by_default = var("AMPUP_MEMORY_URL").is_none() && ctx_server.is_none();
@@ -308,9 +317,10 @@ impl Client {
     }
 
     /// Whether the memory is the local server only because nothing named another: the one a session's start
-    /// starts where nothing answers ([`crate::local::autostart`]). A local URL someone set is theirs to run.
+    /// starts where nothing answers ([`crate::local::autostart`]). A local URL someone set is theirs to run, but in
+    /// personal mode, where the local server is the memory, one at the local port is started too.
     fn local_by_default(&self) -> bool {
-        self.by_default && self.url == crate::local::URL
+        (self.by_default || crate::local::personal()) && self.url == crate::local::url()
     }
 
     /// Whether the server is on this machine (`serve --local`), which needs no sign-in.
@@ -2938,7 +2948,7 @@ fn start_local() -> Option<String> {
             eprintln!(
                 "ampup-memory-client: starting the local server on {} in the background (pid {pid}; \
                  {}=0 turns this off)",
-                crate::local::URL,
+                crate::local::url(),
                 crate::local::AUTOSTART_VAR
             );
             crate::local::started_line(&model)

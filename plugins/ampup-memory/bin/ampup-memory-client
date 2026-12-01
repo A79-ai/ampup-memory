@@ -14,8 +14,8 @@
 #   ampup-memory-client login [<server>] [--org <org>] [--create-org]
 #                                signs in as you (Google, a password): the server defaults to AMPUP_MEMORY_URL,
 #                                else the plugin's own (default_server below; with none, the memory is a local
-#                                server, ampup-memory serve --local on http://127.0.0.1:8080, which needs no
-#                                sign-in). The org defaults to AMPUP_MEMORY_ORG, else the one org holding you
+#                                server, ampup-memory serve --local on http://127.0.0.1:8080 or the port
+#                                AMPUP_MEMORY_LOCAL_PORT names, which needs no sign-in). The org defaults to AMPUP_MEMORY_ORG, else the one org holding you
 #                                (several: name one; none: name the one to ask to join, or with --create-org,
 #                                where the server offers sign-up, make your own). Not a member of the org yet:
 #                                asks to join it, and its admins are emailed to approve
@@ -24,9 +24,27 @@
 # one each time, where "on from the next session" would mean never: there a session's start installs the client
 # first (a few seconds; the hook allows 90) and then runs it, so the memory is on from the first session.
 #
+# Personal mode (one person's memory, on this machine alone): AMPUP_MEMORY_PERSONAL=1
+# turns it on and =0 off; unset, personal.json in the data directory does. In it the memory is the local server, never
+# default_server (an AMPUP_MEMORY_URL set still wins), nothing signs in, and the client isn't updated from here.
+#
 # Each AMPUP_MEMORY_* variable is also read under its old name (MEMSTORE_*) when the new one isn't set.
 default_server=
 here=$(cd "$(dirname "$0")" && pwd)
+# The data directory, as the client finds it: ~/.ampup-memory, or ~/.memstore where moving it failed.
+state=$HOME/.ampup-memory
+[ -e "$state" ] || [ ! -d "$HOME/.memstore" ] || state=$HOME/.memstore
+case ${AMPUP_MEMORY_PERSONAL:-${MEMSTORE_PERSONAL:-}} in
+  1 | [Oo][Nn] | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss]) personal=1 ;;
+  0 | [Oo][Ff][Ff] | [Ff][Aa][Ll][Ss][Ee] | [Nn][Oo]) personal= ;;
+  *) personal= && [ -f "$state/personal.json" ] && personal=1 ;;
+esac
+# The local server's port: AMPUP_MEMORY_LOCAL_PORT, else personal.json's, else 8080.
+port=${AMPUP_MEMORY_LOCAL_PORT:-${MEMSTORE_LOCAL_PORT:-}}
+if [ -z "$port" ] && [ -f "$state/personal.json" ]; then
+  port=$(sed -n 's/.*"port"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$state/personal.json" | head -n 1)
+fi
+port=${port:-8080}
 dir=${AMPUP_MEMORY_INSTALL_DIR:-${MEMSTORE_INSTALL_DIR:-$HOME/.local/bin}}
 # The installer's lock and log, in the user's own directory: never a fixed name in a shared /tmp.
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/ampup-memory
@@ -75,9 +93,9 @@ selfupdates() {
 # names) isn't the one installed (`ampup-memory-client --version` names it without the client- prefix), installs
 # it. With a number, at most once in that many minutes (a session's start, in the background, hourly); without,
 # every time (a sign-in, which waits for it). A pinned AMPUP_MEMORY_VERSION, or AMPUP_MEMORY_CLIENT_UPDATE=off,
-# leaves it as it is.
+# leaves it as it is, as does personal mode.
 update() {
-  [ -z "${AMPUP_MEMORY_VERSION:-${MEMSTORE_VERSION:-}}" ] &&
+  [ -z "$personal" ] && [ -z "${AMPUP_MEMORY_VERSION:-${MEMSTORE_VERSION:-}}" ] &&
     [ "${AMPUP_MEMORY_CLIENT_UPDATE:-${MEMSTORE_CLIENT_UPDATE:-on}}" != off ] || return 0
   mkdir -p "$cache" && chmod 700 "$cache" || return 0
   stamp=$cache/update-checked
@@ -136,6 +154,10 @@ if [ -z "$bin" ]; then
         # The old client runs this session, signed in as before; the next one runs the new.
         exec "$old" "$@"
       fi
+      if [ -n "$personal" ]; then
+        printf '%s\n' "AmpUp Memory (personal memory, on this machine) is being installed in the background (ampup-memory-client, to $dir). Tell the user once, briefly: it is on from their next session. Then carry on with their request."
+        exit 0
+      fi
       printf '%s\n' "AmpUp Memory (the team memory) is being installed in the background (ampup-memory-client, to $dir). Tell the user once, briefly: it is on from their next session, and if they haven't signed in to the team's memory on this machine, /ampup-memory:login does it. Then carry on with their request."
       exit 0
       ;;
@@ -160,14 +182,19 @@ if [ "$1" = login ]; then
     bin=$(find_bin)
   }
   # The server is the one named, else AMPUP_MEMORY_URL (an admin can set it and AMPUP_MEMORY_ORG for everyone in
-  # managed settings), else the plugin's own. You sign in as yourself: the org is the one holding you, or the one
-  # you name (--org) to ask to join.
+  # managed settings), else the plugin's own (in personal mode, none). You sign in as yourself: the org is the one
+  # holding you, or the one you name (--org) to ask to join.
   server=${AMPUP_MEMORY_URL:-${MEMSTORE_URL:-$default_server}}
+  [ -z "$personal" ] || server=${AMPUP_MEMORY_URL:-${MEMSTORE_URL:-}}
   case "$1" in http*) server=$1; shift ;; esac
   if [ -z "$server" ]; then
     # No team server: the hooks and the MCP server use a local one (ampup-memory serve --local), which serves only
     # this machine and needs no sign-in.
-    echo "No server named and AMPUP_MEMORY_URL isn't set, so the memory is a local server on this machine (http://127.0.0.1:8080, started with: ampup-memory serve --local), which needs no sign-in. To use your team's server: /ampup-memory:login <server> --org <org>, or set AMPUP_MEMORY_URL and AMPUP_MEMORY_ORG."
+    if [ -n "$personal" ]; then
+      echo "Personal mode is on, so the memory is the local server on this machine (http://127.0.0.1:$port, started by the next session, or with: ampup-memory serve org $port --local --background), which needs no sign-in. To use a team's server instead: AMPUP_MEMORY_PERSONAL=0, then /ampup-memory:login <server> --org <org>."
+      exit 0
+    fi
+    echo "No server named and AMPUP_MEMORY_URL isn't set, so the memory is a local server on this machine (http://127.0.0.1:$port, started with: ampup-memory serve --local), which needs no sign-in. To use your team's server: /ampup-memory:login <server> --org <org>, or set AMPUP_MEMORY_URL and AMPUP_MEMORY_ORG."
     exit 0
   fi
   case " $* " in

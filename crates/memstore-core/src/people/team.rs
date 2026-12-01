@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use crate::auth::{self, is_acl_id, norm_id};
+use crate::auth::{self, is_user_id, norm_id};
 
 /// One row of the CSV. Emails are compared as [`norm_id`] compares them.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,7 +78,7 @@ impl Team {
             };
             let email = norm_id(&email);
             anyhow::ensure!(
-                email.contains('@') && is_acl_id(&email),
+                email.contains('@') && is_user_id(&email),
                 "line {}: {email:?} is not an email usable as an id",
                 i + 2
             );

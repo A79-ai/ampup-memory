@@ -535,6 +535,7 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         json!({"op": "invite", "org": "acme", "members": [
             {"user": "bob@acme.com"},
             {"user": "carol@acme.com", "teams": ["a1"]},
+            {"user": "carol+work@acme.com"},
             {"user": "dan@acme.com", "teams": ["a2"]}]}),
         json!({"op": "set_profile", "org": "acme", "profile": {"description": "xprofalpha"}}),
         json!({"op": "set_names", "org": "acme", "aliases": [ACME_ALIAS]}),
@@ -701,6 +702,67 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         .await;
         assert!(!raw.contains(SESSION), "{other} ending carol's name: {raw}");
     }
+    // An address with a plus tag is a person of its own, as much as any: she opens and ends her own session, and
+    // she and the untagged address never reach each other's, whichever names whose.
+    let tagged = person("carol+work@acme.com");
+    let tagged_mark = "xtaggedsession";
+    let hers_named = "tagged-named-session-01";
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &tagged,
+        "get_advice",
+        json!({"session_id": hers_named, "question": format!("{tagged_mark} next"), "moment": "done"}),
+    )
+    .await;
+    assert!(
+        !tool_text(&raw).1,
+        "a plus-tagged member's own session: {raw}"
+    );
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &tagged,
+        "end_session",
+        json!({"session_id": hers_named, "transcript": format!("User: {tagged_mark} plan"),
+               "outcome": format!("{tagged_mark} done")}),
+    )
+    .await;
+    assert!(
+        !tool_text(&raw).1,
+        "a plus-tagged member ends her own session: {raw}"
+    );
+    // The tagged one, in carol's session: refused as not hers.
+    for (tool, args) in [
+        ("get_advice", json!({"session_id": sid, "question": "next"})),
+        (
+            "end_session",
+            json!({"session_id": sid, "transcript": "User: planted"}),
+        ),
+    ] {
+        let (_, raw) = mcp_call(s, "?org=acme", &tagged, tool, args).await;
+        let (text, failed) = tool_text(&raw);
+        assert!(
+            failed && text.contains("that you started"),
+            "carol+work {tool} in carol's session: {raw}"
+        );
+        assert!(!text.contains(SESSION), "carol+work {tool}: {raw}");
+    }
+    // Each naming the other's name reaches a session of her own, never the other's.
+    for (who, name, theirs) in [(&carol, hers_named, tagged_mark), (&tagged, named, SESSION)] {
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            who,
+            "end_session",
+            json!({"session_id": name, "transcript": "User: planted", "outcome": "planted"}),
+        )
+        .await;
+        assert!(
+            !tool_text(&raw).1 && !raw.contains(theirs),
+            "ending the other's name {name}: {raw}"
+        );
+    }
     let transcript = format!("User: {SESSION} plan the launch\nClaude: {SESSION} launch planned");
     let (_, raw) = mcp_call(
         s,
@@ -736,6 +798,25 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         .filter(|l| l.answer_id.starts_with(&format!("{named}.")) && l.asker == "carol@acme.com")
         .collect();
     assert_eq!(hers.len(), 1, "carol's named session: {logged:?}");
+    // The tagged member's named session is hers alone in the log, with what she ended it with: carol naming
+    // its name ended a session of her own.
+    let tagged_rows: Vec<_> = logged
+        .iter()
+        .filter(|l| l.answer_id.starts_with(&format!("{hers_named}.")))
+        .collect();
+    let of_tagged: Vec<_> = tagged_rows
+        .iter()
+        .filter(|l| l.asker == "carol+work@acme.com")
+        .collect();
+    assert!(
+        of_tagged.len() == 1
+            && !format!("{:?}", of_tagged[0]).contains("planted")
+            && tagged_rows
+                .iter()
+                .filter(|l| l.asker != "carol+work@acme.com")
+                .all(|l| l.asker == "carol@acme.com" && !format!("{l:?}").contains(tagged_mark)),
+        "the tagged member's named session: {tagged_rows:?}"
+    );
     let part = hers[0].session.as_ref().unwrap();
     assert!(
         part.ended_at.is_none() && part.conversation.is_none() && hers[0].answer.is_none(),
@@ -761,7 +842,23 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         raw.contains("your_recent_sessions") && raw.contains(SESSION),
         "carol's start lists her own ended session: {raw}"
     );
-    for other in ["alice@acme.com", "bob@acme.com"] {
+    assert!(
+        !raw.contains(tagged_mark),
+        "carol's start lists the tagged member's session: {raw}"
+    );
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &tagged,
+        "start_session",
+        json!({"context": "what next"}),
+    )
+    .await;
+    assert!(
+        raw.contains(tagged_mark) && !raw.contains(SESSION),
+        "the tagged member's start lists her own session and not carol's: {raw}"
+    );
+    for other in ["alice@acme.com", "bob@acme.com", "carol+work@acme.com"] {
         let (_, raw) = mcp_call(
             s,
             "?org=acme",
@@ -807,6 +904,19 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+    // Once carol can read it, the tagged address still can't, by its id.
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &tagged,
+        "get_episode",
+        json!({"episode_id": session_episode}),
+    )
+    .await;
+    assert!(
+        !raw.contains(SESSION),
+        "carol+work read carol's session transcript: {raw}"
+    );
     // Runs graded elsewhere, imported as the org's (`POST /runs {import}`): only the org's admin imports, never a
     // member, a key or another org's admin; the traces are the org's admins' alone, or members the import names,
     // never anyone outside the org or everyone.

@@ -26,6 +26,19 @@ pub fn is_acl_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-.@$".contains(&b))
 }
 
+/// What a person's id may be made of: an ACL id, or an email with a plus tag (`dana+work@example.com`), as mail
+/// providers give out and people sign up with. Only an id with an `@` takes the `+`: a group or a role never does
+/// ([`is_acl_id`]). Nothing reads a `+` as anything but itself: an ACL is split on commas and its entries at their
+/// first colon, ids are compared whole ([`norm_id`]), and a tagged address is never the untagged one's (no mail
+/// provider's rule that they share an inbox is applied here).
+pub fn is_user_id(id: &str) -> bool {
+    is_acl_id(id)
+        || (id.contains('@')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.@$+".contains(&b)))
+}
+
 /// An id as compared. Emails (anything with an `@`) are case-insensitive, so an IdP's `Amy@X.com` and a
 /// writer's `amy@x.com` are one person; every other id (a Snowflake user, a role) stays exact. Only ASCII
 /// letters fold: a Unicode lower-casing would make a Kelvin sign (`K`) in someone else's address equal to `k`.

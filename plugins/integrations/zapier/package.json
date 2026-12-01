@@ -1,0 +1,17 @@
+{
+  "name": "ampup-memory-zapier",
+  "version": "0.1.0",
+  "description": "Zapier integration for AmpUp Memory: remember notes, search them, get advice, and trigger on new memories",
+  "license": "Apache-2.0",
+  "private": true,
+  "main": "index.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "validate": "npx -y -p zapier-platform-cli@19.3.0 zapier-platform validate --without-style"
+  },
+  "dependencies": {
+    "zapier-platform-core": "19.3.0"
+  }
+}

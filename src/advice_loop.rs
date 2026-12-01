@@ -875,7 +875,7 @@ pub async fn personal_soon(store: &Store, scope: &Scope, cx: &Extractor) -> Resu
     // The runs looked at here that are new to their person's map still: a tried run that isn't is dropped.
     let (mut looked, mut unsorted) = (BTreeSet::new(), BTreeSet::new());
     for (person, runs) in &by_person {
-        if !crate::auth::is_acl_id(person) {
+        if !crate::auth::is_user_id(person) {
             continue;
         }
         if seen.get(person) == Some(&runs.len()) && !waiting.contains_key(person) {
@@ -1087,8 +1087,8 @@ async fn personal(
         if tries >= max {
             break;
         }
-        // An asker no ACL entry can name (a service key, a plus-addressed email) has no space to write for.
-        if !crate::auth::is_acl_id(&person) {
+        // An asker no ACL entry can name (a service key) has no space to write for.
+        if !crate::auth::is_user_id(&person) {
             continue;
         }
         let new = new_runs(&session, store, &person, &runs).await?;

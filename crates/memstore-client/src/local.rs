@@ -1,5 +1,5 @@
-//! The local server (`ampup-memory serve --local` on 127.0.0.1:[`PORT`]): where the hooks go when nobody named a
-//! server or signed in to one. A session's start (or the MCP bridge, which an agent may start first) starts it when
+//! The local server (`ampup-memory serve --local` on 127.0.0.1:[`port`]): where the hooks go when nobody named a
+//! server or signed in to one, and always in personal mode ([`personal`]). A session's start (or the MCP bridge, which an agent may start first) starts it when
 //! nothing answers there ([`autostart`]), so nobody keeps a terminal open for it. Started as
 //! `serve --local --background`, it serves the same directory (`~/.ampup-memory`) with the same model (`llm.json`
 //! there) and the same settings ([`carried_env`]) as `ampup-memory service install`'s service, so either one
@@ -12,10 +12,83 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-/// The port the hooks and the plugin call when nobody signed in.
+/// The local server's port unless [`PORT_VAR`] or personal mode's file names another ([`port`]).
 pub const PORT: u16 = 8080;
-/// Where the hooks go when nothing names a server.
+/// The local server at [`PORT`]; [`url`] is the one at the port in use.
 pub const URL: &str = "http://127.0.0.1:8080";
+/// The local server's port, over personal mode's and [`PORT`]: the hooks, the MCP bridge, a session's start and
+/// the plugin's launcher all call it there.
+pub const PORT_VAR: &str = "AMPUP_MEMORY_LOCAL_PORT";
+/// `1` (or `on`, `true`, `yes`) turns personal mode on, `0` (or `off`, `false`, `no`) off, whatever [`PERSONAL_FILE`]
+/// says.
+pub const PERSONAL_VAR: &str = "AMPUP_MEMORY_PERSONAL";
+/// In the data directory (`~/.ampup-memory`), written by whatever sets personal mode up: its presence turns personal
+/// mode on. `{"version": 1, "port": 8080, "created": "<RFC 3339>"}`.
+pub const PERSONAL_FILE: &str = "personal.json";
+
+/// Personal mode's file ([`PERSONAL_FILE`]), as far as the client reads it.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Personal {
+    #[serde(default)]
+    pub version: u32,
+    /// The local server's port, where [`PORT_VAR`] doesn't name one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<String>,
+    /// Whatever else the file holds, kept as it is when it is written again.
+    #[serde(flatten)]
+    pub rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Personal mode's file in `dir`, where there is one: a file that can't be read as JSON still turns personal mode
+/// on (its port is the default).
+pub fn personal_file_in(dir: &Path) -> Option<Personal> {
+    let text = std::fs::read_to_string(dir.join(PERSONAL_FILE)).ok()?;
+    Some(serde_json::from_str(&text).unwrap_or_default())
+}
+
+/// Personal mode's file in the data directory, where there is one.
+pub fn personal_file() -> Option<Personal> {
+    personal_file_in(&data_dir())
+}
+
+/// [`PERSONAL_VAR`]'s word: Some(true) on, Some(false) off, None unset (or a word it doesn't know).
+fn personal_var() -> Option<bool> {
+    let v = std::env::var(PERSONAL_VAR).unwrap_or_default();
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Personal mode: one person's memory, on this machine alone. On where [`PERSONAL_VAR`] says so, else where the
+/// data directory holds [`PERSONAL_FILE`]. In it the memory is the local server whatever sign-in is saved (an
+/// `AMPUP_MEMORY_URL` set still wins), the client never updates itself, and a session's start starts the server.
+pub fn personal() -> bool {
+    personal_var().unwrap_or_else(|| data_dir().join(PERSONAL_FILE).exists())
+}
+
+/// The local server's port: [`PORT_VAR`], else personal mode's file's, else [`PORT`].
+pub fn port() -> u16 {
+    let var = std::env::var(PORT_VAR).ok();
+    if let Some(p) = var.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        match p.parse::<u16>() {
+            Ok(p) if p > 0 => return p,
+            _ => eprintln!(
+                "{}: {PORT_VAR}={p:?} isn't a port: ignored",
+                crate::naming::CLIENT_BIN
+            ),
+        }
+    }
+    personal_file().and_then(|f| f.port).unwrap_or(PORT)
+}
+
+/// The local server's URL, at [`port`].
+pub fn url() -> String {
+    format!("http://127.0.0.1:{}", port())
+}
 /// Names a file a process writes its output (stdout and stderr) to, capped: set by the service's unit and by
 /// `serve --local --background`.
 pub const LOG_VAR: &str = "AMPUP_MEMORY_LOG_FILE";
@@ -117,7 +190,8 @@ fn kept(name: &str) -> bool {
         || name.starts_with("XDG_")
 }
 
-/// Whether a session's start may start the local server: on unless [`AUTOSTART_VAR`] says no.
+/// Whether a session's start may start the local server: on unless [`AUTOSTART_VAR`] says no (in personal mode too:
+/// there it is how the memory comes up).
 fn wanted() -> bool {
     let v = std::env::var(AUTOSTART_VAR).unwrap_or_default();
     !matches!(
@@ -126,10 +200,10 @@ fn wanted() -> bool {
     )
 }
 
-/// Whether anything accepts a connection on 127.0.0.1:[`PORT`]: an AmpUp Memory server, or another program
+/// Whether anything accepts a connection on 127.0.0.1:`port`: an AmpUp Memory server, or another program
 /// holding the port (which a start would fail on, so it isn't tried).
-fn answers() -> bool {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], PORT));
+fn answers(port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     std::net::TcpStream::connect_timeout(&addr, PROBE).is_ok()
 }
 
@@ -157,7 +231,7 @@ fn server_bin() -> Option<PathBuf> {
 
 /// The directory a local server keeps its memory in and its log under: `~/.ampup-memory` (still `~/.memstore`
 /// where moving it failed), as `serve --local` and `service install` default to.
-fn data_dir() -> PathBuf {
+pub fn data_dir() -> PathBuf {
     crate::naming::current_state_dir()
 }
 
@@ -246,15 +320,16 @@ fn save_model(bin: &Path, dir: &Path) -> Model {
     }
 }
 
-/// At a session's start, where the memory is the local default: nothing answering on 127.0.0.1:[`PORT`], starts
-/// `ampup-memory serve --local --background` detached and returns at once (the starter waits for its server, not
+/// At a session's start, where the memory is the local default: nothing answering on 127.0.0.1:[`port`], starts
+/// `ampup-memory serve org <port> --local --background` detached and returns at once (the starter waits for its server, not
 /// the session). Sessions starting at once start one: the starter holds [`LOCK`] until its server is ready, and
 /// a start that finds it held leaves it to that one.
 pub fn autostart() -> Result<Start> {
     if !wanted() {
         return Ok(Start::Off);
     }
-    if answers() {
+    let port = port();
+    if answers(port) {
         return Ok(Start::Answering);
     }
     let Some(bin) = server_bin() else {
@@ -267,7 +342,7 @@ pub fn autostart() -> Result<Start> {
         return Ok(Start::Answering);
     };
     // Checked again holding the lock: a start that finished between the first look and the lock left a server.
-    if answers() {
+    if answers(port) {
         return Ok(Start::Answering);
     }
     let model = save_model(&bin, &dir);
@@ -277,7 +352,8 @@ pub fn autostart() -> Result<Start> {
         .append(true)
         .open(logs.join("serve.log"))?;
     let mut cmd = std::process::Command::new(&bin);
-    cmd.args(["serve", "--local", "--background"])
+    // The scope and port before `--local`, which would otherwise take the scope for its directory.
+    cmd.args(["serve", "org", &port.to_string(), "--local", "--background"])
         .current_dir(&dir)
         .env_clear()
         .envs(std::env::vars().filter(|(k, _)| kept(k)))
@@ -315,14 +391,15 @@ pub async fn wait_for_start(within: Duration) {
 /// The session's line for a server started now: the model it saved, or how to give it one; none where it learns
 /// with the model saved before.
 pub fn started_line(model: &Model) -> Option<String> {
+    let url = url();
     match model {
         Model::Kept => None,
         Model::Saved(what) => Some(format!(
-            "AmpUp Memory started its local server ({URL}) and saved the model it learns with from this \
+            "AmpUp Memory started its local server ({url}) and saved the model it learns with from this \
              environment ({what}). Tell the user once, briefly, then carry on with their request."
         )),
         Model::Missing => Some(format!(
-            "AmpUp Memory started its local server ({URL}) with no model: it keeps and searches memory but learns \
+            "AmpUp Memory started its local server ({url}) with no model: it keeps and searches memory but learns \
              nothing until one is set. Tell the user once, briefly: with a key in the environment \
              (OPENROUTER_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY), `ampup-memory service save-model` saves \
              it for the server's next start, or `ampup-memory service install` keeps the server always on with it \
@@ -334,13 +411,19 @@ pub fn started_line(model: &Model) -> Option<String> {
 /// The session's line where the server isn't installed: how to install it, said once at the start.
 pub fn install_hint() -> String {
     format!(
-        "AmpUp Memory is off in this session: the memory is a local server (http://127.0.0.1:{PORT}) and the \
+        "AmpUp Memory is off in this session: the memory is a local server (http://127.0.0.1:{}) and the \
          server, `{}`, isn't installed on this machine (the plugin installs only the client). Tell the user once, \
          briefly: install it with `uv tool install ampup-memory-cli` or `curl -fsSL \
          https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh` and the next session starts \
-         it, or sign in to a team's server with /ampup-memory:login (or {} in a terminal). Then carry on with \
-         their request.",
+         it{}. Then carry on with their request.",
+        port(),
         crate::naming::BIN,
-        crate::client::sign_in_hint()
+        match personal() {
+            true => String::new(),
+            false => format!(
+                ", or sign in to a team's server with /ampup-memory:login (or {} in a terminal)",
+                crate::client::sign_in_hint()
+            ),
+        }
     )
 }

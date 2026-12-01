@@ -9280,13 +9280,17 @@ impl Store {
     /// as the ledger's latest load has them.
     pub async fn system_storage(&self) -> Result<SystemStorage> {
         let t = self.table(SYSTEM_NS, LEDGER).await?;
-        let ledger = t.metadata().location().trim_end_matches('/').to_string();
+        let props = t.file_io().config().props().clone();
+        // A local store's ledger names the directory it was written in, which may since have moved.
+        let ledger = platform::located(t.metadata().location(), &props)
+            .trim_end_matches('/')
+            .to_string();
         Ok(SystemStorage {
             system: ledger
                 .rsplit_once('/')
                 .map_or(&*ledger, |(p, _)| p)
                 .to_string(),
-            props: t.file_io().config().props().clone(),
+            props,
             ledger,
         })
     }
@@ -14794,7 +14798,10 @@ pub async fn expire_history(
 /// which this leaves alone.)
 async fn sweep_local(catalog: &dyn Catalog, table: &Table, history: History) {
     let meta = table.metadata();
-    let Some(dir) = meta.location().strip_prefix("file://") else {
+    // Where the table is now: the directory it was written in may since have moved, and the old one, if it is still
+    // there, is another store's.
+    let location = platform::located(meta.location(), table.file_io().config().props());
+    let Some(dir) = location.strip_prefix("file://") else {
         return;
     };
     let ident = table.identifier();
@@ -15935,10 +15942,11 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
 
 /// ACLs are stored comma-joined, so an entry must not be able to smuggle in a second one.
 fn validate_acl_entry(a: &str) -> Result<()> {
-    let ok_id = auth::is_acl_id;
+    // A person may be an email with a plus tag; a group or a role never is.
     let ok = a == "*"
         || match a.split_once(':') {
-            Some(("user" | "group" | "role", id)) => ok_id(id),
+            Some(("user", id)) => auth::is_user_id(id),
+            Some(("group" | "role", id)) => auth::is_acl_id(id),
             _ => false,
         };
     anyhow::ensure!(

@@ -298,7 +298,7 @@ pub async fn load(
 ) -> Result<Vec<String>> {
     let local;
     let (who, acl) = match person {
-        Some(p) if crate::auth::is_acl_id(p.user()) => (p, vec![format!("user:{}", p.user())]),
+        Some(p) if crate::auth::is_user_id(p.user()) => (p, vec![format!("user:{}", p.user())]),
         Some(p) => {
             return Err(refuse(format!(
                 "{} can't be named in an ACL, so its runs couldn't be kept to it",
