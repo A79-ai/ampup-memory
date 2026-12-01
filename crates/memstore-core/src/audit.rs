@@ -1,6 +1,6 @@
 //! The audit log: who changed access, who signed in, who was refused, and which key read or wrote what.
 //!
-//! Seven kinds of event, one view (`memstore audit --org <org>`, the `/admin` op `audit`):
+//! Eight kinds of event, one view (`memstore audit --org <org>`, the `/admin` op `audit`):
 //!
 //! - `change`: a directory change (`memory_system.directory`, already an append-only log with each
 //!   change's time, actor and org). It is read from there, not copied.
@@ -9,6 +9,9 @@
 //!   status and why ([`Reason`]).
 //! - `key`: a service key's use, per key, route and hour: how many reads and writes. A recorder key's use
 //!   for a member it named (`x-memstore-as`) is its own row, per member, naming them.
+//! - `use`: a person's use under their own sign-in (an identity-provider token, not a key), per person, memory,
+//!   route and hour: how many reads and writes, as a key's `key` row counts them. Only in an org they belong to;
+//!   a recorder or platform key acting for them is that key's `key` row, and an operator's is in no org's.
 //! - `support`: a break-glass support session the deployment agent saw open, close or expire, and each
 //!   diagnostic it ran in one (`crate::agent::support`). The agent writes them with the operator's admin
 //!   key (the `/admin` op `support_event`, [`SupportEvent`]); they belong to no org, so they show in the
@@ -33,13 +36,13 @@
 //! holds the identity the server verified (a provider-verified email, `key:<org>/<name>`, a file key's id,
 //! or `-`), cleaned ([`clean`]). Text for people is made from the codes when the audit is read.
 //!
-//! The last three kinds are frequent, so a server buffers them in memory ([`Recorder`]) and appends them
+//! Sign-ins, refusals, key use and person use are frequent, so a server buffers them in memory ([`Recorder`]) and appends them
 //! to their own table (`memory_system.audit`) in one write every so often (`AMPUP_MEMORY_AUDIT_FLUSH_SECS`,
 //! default 60), on shutdown, and when an audit is read through it (at most once every [`FORCED_GAP`]: in
 //! between, a read shows what is written plus this server's buffer). Recording never waits on the
 //! catalog and never fails a request: a write that fails is logged and retried with the next one, and
 //! past [`MAX_PENDING`] buffered rows new events are dropped (and counted in the log) rather than held.
-//! Refusals, which anyone can cause, get half of that and sign-ins and key use the other half.
+//! Refusals, which anyone can cause, get half of that and sign-ins, key use and person use the other half.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -89,6 +92,7 @@ pub enum Kind {
     Support,
     Maintenance,
     Read,
+    Use,
 }
 
 impl Kind {
@@ -101,6 +105,7 @@ impl Kind {
             Kind::Support => "support",
             Kind::Maintenance => "maintenance",
             Kind::Read => "read",
+            Kind::Use => "use",
         }
     }
 
@@ -113,9 +118,10 @@ impl Kind {
             "support" => Kind::Support,
             "maintenance" => Kind::Maintenance,
             "read" => Kind::Read,
+            "use" => Kind::Use,
             _ => {
                 anyhow::bail!(
-                    "an audit kind is change, signin, refusal, key, read, support or maintenance, got {s:?}"
+                    "an audit kind is change, signin, refusal, key, use, read, support or maintenance, got {s:?}"
                 )
             }
         })
@@ -292,27 +298,46 @@ pub fn route(path: &str) -> &'static str {
     ROUTES.into_iter().find(|r| *r == path).unwrap_or("other")
 }
 
-/// The server's MCP tools, and the path a call of each is recorded under.
-const MCP_TOOLS: [(&str, &str); 12] = [
+/// The server's MCP tools (every one its `tools/call` runs), and the path a call of each is recorded under.
+const MCP_TOOLS: [(&str, &str); 20] = [
     ("query_memory", "/mcp query_memory"),
     ("get_entity", "/mcp get_entity"),
     ("search_memory", "/mcp search_memory"),
     ("get_episode", "/mcp get_episode"),
+    ("list_facts", "/mcp list_facts"),
+    ("list_advice", "/mcp list_advice"),
     ("ask_memory", "/mcp ask_memory"),
     ("remember_memory", "/mcp remember_memory"),
     ("forget_memory", "/mcp forget_memory"),
     ("close_memory", "/mcp close_memory"),
     ("skills", "/mcp skills"),
     ("get_brief", "/mcp get_brief"),
+    ("list_briefs", "/mcp list_briefs"),
     ("log_answer", "/mcp log_answer"),
     ("get_advice", "/mcp get_advice"),
+    ("start_session", "/mcp start_session"),
+    ("end_session", "/mcp end_session"),
+    ("record_run", "/mcp record_run"),
+    ("reward_run", "/mcp reward_run"),
+    ("feedback_memory", "/mcp feedback_memory"),
 ];
 
-/// The MCP tools that write: a call of one counts as a write where a key's use is recorded.
-pub const MCP_WRITES: [&str; 3] = [
+/// The MCP tools that write: a call of one counts as a write where a key's or a person's use is recorded. A tool
+/// writes when it records something in the memory, which it runs only where its caller writes the memory: a note
+/// (`remember_memory`), its removal or end (`forget_memory`, `close_memory`), a session (`start_session` opens one
+/// and keeps what should outlast it from the person's message, `end_session` keeps its transcript), a run and its
+/// reward (`record_run`, `reward_run`), a grade (`feedback_memory`) and an answer (`log_answer`). The rest only
+/// read, `get_advice` included (a hook's ask is kept with the session it serves, which its start wrote).
+pub const MCP_WRITES: [&str; 9] = [
     "/mcp remember_memory",
     "/mcp forget_memory",
     "/mcp close_memory",
+    "/mcp start_session",
+    "/mcp end_session",
+    "/mcp record_run",
+    "/mcp reward_run",
+    "/mcp feedback_memory",
+    "/mcp log_answer",
 ];
 
 /// The routes a request is timed and counted under besides [`ROUTES`] (`memstore_http_request_seconds`,
@@ -403,15 +428,15 @@ impl Provider {
 /// One audit event.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
-    /// µs since the epoch: when it happened (`key`: the start of its hour).
+    /// µs since the epoch: when it happened (`key`, `use`: the start of its hour).
     pub at: i64,
     pub kind: Kind,
     pub org: Option<String>,
     /// Who: a person's verified id, `key:<org>/<name>`, `file:<id>`, an operator key's user, or `-`.
     pub actor: String,
-    /// `key`: the memory it used (`org:acme`, `team:acme/sales`).
+    /// `key`, `use`: the memory it used (`org:acme`, `team:acme/sales`).
     pub scope: Option<String>,
-    /// `refusal`, `key`: the route (`/search`; `/mcp search_memory` for a tool call).
+    /// `refusal`, `key`, `use`: the route (`/search`; `/mcp search_memory` for a tool call).
     pub path: Option<String>,
     /// `change`: what changed (made when read). `signin`: a provider code. `refusal`: a reason code. `key`:
     /// the member a recorder key acted for (`x-memstore-as`), if it did.
@@ -420,7 +445,7 @@ pub struct Entry {
     pub status: Option<i64>,
     /// `refusal`: how many identical refusals this row stands for; otherwise 1.
     pub count: i64,
-    /// `key`: reads and writes in the hour.
+    /// `key`, `use`: reads and writes in the hour.
     pub reads: i64,
     pub writes: i64,
     /// Which org of that name: its incarnation ([`crate::people::directory::Org::created_at`]) in the
@@ -490,10 +515,10 @@ impl Entry {
                 );
                 o.insert("count".into(), json!(self.count));
             }
-            Kind::Key => {
+            Kind::Key | Kind::Use => {
                 o.insert("reads".into(), json!(self.reads));
                 o.insert("writes".into(), json!(self.writes));
-                if let Some(person) = &self.detail {
+                if let (Kind::Key, Some(person)) = (self.kind, &self.detail) {
                     o.insert("as".into(), json!(person));
                 }
             }
@@ -620,6 +645,8 @@ type KeyUseKey = (
     i64,
     Option<String>,
 );
+/// A person's uses buffered: (org and incarnation, the person, scope, route, hour) -> (reads, writes).
+type UseKey = ((String, i64), String, String, &'static str, i64);
 
 #[derive(Default)]
 struct Pending {
@@ -632,6 +659,8 @@ struct Pending {
     seen: std::collections::HashSet<(String, Option<(String, i64)>)>,
     seen_hour: i64,
     keys: HashMap<KeyUseKey, (i64, i64)>,
+    /// People's own uses ([`Recorder::person_use`]), counted as keys' are.
+    uses: HashMap<UseKey, (i64, i64)>,
     /// Rows a failed write handed back, written with the next: refusals, and the rest.
     retry_refusals: Vec<Entry>,
     retry: Vec<Entry>,
@@ -648,7 +677,11 @@ impl Pending {
     pub fn rows(&self) -> (usize, usize) {
         (
             self.refusals.len() + self.retry_refusals.len(),
-            self.signins.len() + self.keys.len() + self.retry.len() + self.support.len(),
+            self.signins.len()
+                + self.keys.len()
+                + self.uses.len()
+                + self.retry.len()
+                + self.support.len(),
         )
     }
 
@@ -682,6 +715,14 @@ impl Pending {
             e.scope = Some(scope.clone());
             e.path = Some(path.to_string());
             e.detail = person.clone();
+            e.reads = *r;
+            e.writes = *w;
+            rows.push(e);
+        }
+        for ((org, person, scope, path, hour), (r, w)) in &self.uses {
+            let mut e = Entry::new(*hour, Kind::Use, Some(org.clone()), person.clone());
+            e.scope = Some(scope.clone());
+            e.path = Some(path.to_string());
             e.reads = *r;
             e.writes = *w;
             rows.push(e);
@@ -837,6 +878,33 @@ impl Recorder {
         }
     }
 
+    /// `person`, signed in as themselves (an identity-provider token, not a key) as a member of `org`, read (or
+    /// wrote) `scope` through `route`: counted per person, memory, route and hour, as a key's use is.
+    pub fn person_use(
+        &self,
+        org: (&str, i64),
+        person: &str,
+        scope: &str,
+        route: &'static str,
+        write: bool,
+    ) {
+        let Some(org) = org_name(Some(org)) else {
+            return;
+        };
+        let hour = now_us().div_euclid(HOUR_US) * HOUR_US;
+        let k = (org, clean(person), clean(scope), route, hour);
+        let mut p = self.pending.lock().unwrap();
+        if !p.uses.contains_key(&k) && !p.room(false) {
+            return;
+        }
+        let (r, w) = p.uses.entry(k).or_default();
+        if write {
+            *w += 1;
+        } else {
+            *r += 1;
+        }
+    }
+
     /// A request of `actor` (a person's verified id, `key:<org>/<name>` or `file:<id>`) read `scope` through
     /// `route`: `items` came back, from `episodes` (at most [`MAX_READ_IDS`] are kept, in order). One row
     /// per request, unlike a key's use, so who read what, and when, can be told.
@@ -918,6 +986,7 @@ impl Recorder {
         let now = now_us();
         p.vouched.retain(|_, (since, _)| now - *since < HOUR_US);
         p.keys.clear();
+        p.uses.clear();
         (rows, retried, std::mem::take(&mut p.dropped))
     }
 
@@ -1242,7 +1311,7 @@ impl Store {
 
 /// An org's audit since `since` (µs since the epoch), oldest first, optionally of one kind: its
 /// directory changes, the events servers wrote, and `buffered` (a server's events not written yet). A
-/// key's uses in one hour, in several rows (one per write, per server), come back as one. The second
+/// key's (or a person's) uses in one hour, in several rows (one per write, per server), come back as one. The second
 /// value lists what couldn't be read.
 pub async fn collect(
     store: &Store,
@@ -1290,9 +1359,15 @@ pub async fn collect(
             out.push(a);
         }
     }
-    if [Kind::Signin, Kind::Refusal, Kind::Key, Kind::Read]
-        .into_iter()
-        .any(wants)
+    if [
+        Kind::Signin,
+        Kind::Refusal,
+        Kind::Key,
+        Kind::Use,
+        Kind::Read,
+    ]
+    .into_iter()
+    .any(wants)
     {
         let mut rows = match store.audit_rows().await {
             Ok(rows) => rows,
@@ -1311,15 +1386,15 @@ pub async fn collect(
             if e.org.as_deref() != Some(org) || !wants(e.kind) || !ours(&e) {
                 continue;
             }
-            if e.kind == Kind::Key {
+            if matches!(e.kind, Kind::Key | Kind::Use) {
                 // An hour that ends after `since` had uses after it.
                 if e.at + HOUR_US <= since {
                     continue;
                 }
                 // A recorder key's uses for each member it acted for stay apart.
                 match keys.iter_mut().find(|k| {
-                    (k.at, &k.actor, &k.scope, &k.path, &k.detail)
-                        == (e.at, &e.actor, &e.scope, &e.path, &e.detail)
+                    (k.kind, k.at, &k.actor, &k.scope, &k.path, &k.detail)
+                        == (e.kind, e.at, &e.actor, &e.scope, &e.path, &e.detail)
                 }) {
                     Some(k) => {
                         k.reads += e.reads;

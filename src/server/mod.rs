@@ -7982,6 +7982,7 @@ async fn handle(
     // write (`retract`). Nobody else: a member, a writer or reader key, another org's key.
     if retract_route {
         use crate::people::directory::KeyRole;
+        let person = who.clone();
         let who = who.as_ref().map_or("-", |w| w.user()).to_string();
         let scope = scope.clone();
         let own = via.key.as_ref().map(|k| match &k.team {
@@ -8020,12 +8021,7 @@ async fn handle(
                 json!({"error": "a retract is on main as it is now: drop the branch and snapshot (at)"}),
             ));
         }
-        if let Some(((org, i), key)) = key_caller(&state, &via).await {
-            state
-                .audit
-                .key_use((&org, i), &key, &scope.to_string(), "/retract", true);
-            count_key_use(&state, &via, &org).await;
-        }
+        record_use(&state, person.as_ref(), &via, &scope, "/retract", true).await;
         let limited = via.key.as_ref().filter(|_| ingest_key);
         let done = Box::pin(retract(&state, &scope, &who, &body, limited)).await;
         let (status, v) = retract_reply(done);
@@ -8041,6 +8037,7 @@ async fn handle(
     // they hold).
     if ingest {
         use crate::people::directory::KeyRole;
+        let person = who.clone();
         let who = who.as_ref().map_or("-", |w| w.user()).to_string();
         let own = via.key.as_ref().map(|k| match &k.team {
             Some(t) => Scope::team(&k.org, t),
@@ -8096,12 +8093,7 @@ async fn handle(
                 json!({"error": "ingest writes to main as it is now: drop the branch and snapshot (at)"}),
             ));
         }
-        if let Some(((org, i), key)) = key_caller(&state, &via).await {
-            state
-                .audit
-                .key_use((&org, i), &key, &scope.to_string(), "/ingest", true);
-            count_key_use(&state, &via, &org).await;
-        }
+        record_use(&state, person.as_ref(), &via, &scope, "/ingest", true).await;
         if let Some(r) = stopped(&state, "ingest") {
             return Ok(r);
         }
@@ -8172,22 +8164,14 @@ async fn handle(
             eprintln!("refused {path} for {}: {why} (app {app})", who.user());
             return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
         }
-        if let Some(((org, i), key)) = key_caller(&state, &via).await {
-            state.audit.key_use(
-                (&org, i),
-                &key,
-                &scope.to_string(),
-                match (forget_route, close_route, facts_route, learn_route) {
-                    (true, _, _, _) => "/forget",
-                    (_, true, _, _) => "/close",
-                    (_, _, true, _) => "/facts",
-                    (_, _, _, true) => "/learn",
-                    _ => "/remember",
-                },
-                true,
-            );
-            count_key_use(&state, &via, &org).await;
-        }
+        let written = match (forget_route, close_route, facts_route, learn_route) {
+            (true, _, _, _) => "/forget",
+            (_, true, _, _) => "/close",
+            (_, _, true, _) => "/facts",
+            (_, _, _, true) => "/learn",
+            _ => "/remember",
+        };
+        record_use(&state, Some(&who), &via, &scope, written, true).await;
         // These read what they write about (the fact, the cited text): an ingest key, which writes only,
         // may not use them, or their answers would tell it about text it may not read.
         if (close_route || facts_route || learn_route) && !via.may_read() {
@@ -8420,12 +8404,7 @@ async fn handle(
         ))
         .await
         {
-            if let Some(((org, i), key)) = key_caller(&state, &via).await {
-                state
-                    .audit
-                    .key_use((&org, i), &key, &scope.to_string(), route, false);
-                count_key_use(&state, &via, &org).await;
-            }
+            record_use(&state, Some(who), &via, &scope, route, false).await;
             crate::usage::METER.op(crate::usage::Op::Read, who.user());
             return Ok(reply(StatusCode::OK, v));
         }
@@ -8491,21 +8470,31 @@ async fn handle(
         );
         // A branch or snapshot is read-only: no tool writes there.
         let writes = if view.is_main() { writes } else { Writes::No };
-        // A key's use is recorded only for a call `mcp` will run, never one it refuses: an ingest key writes
-        // only through remember_memory, and forget_memory and close_memory read the memory they change, in
-        // the scope itself rather than an inbox.
-        if let Some(((org, i), key)) = key_caller(&state, &via).await
-            && let Some((path, write)) = tool_call(&body)
+        // A key's or a person's use is recorded only for a call `mcp` will run, never one it refuses (as its
+        // dispatch does): an ingest key writes only through remember_memory; forget_memory and close_memory read
+        // the memory they change, in the scope itself rather than an inbox; a session opens where the memory is
+        // written (a held key's in its held queue), and ends there for whoever may write or is held; and runs,
+        // rewards, grades and answers are recorded there by anyone but a viewer.
+        if let Some((path, write)) = tool_call(&body)
+            && (via.may_read() || path == "/mcp remember_memory")
             && match (path, write) {
-                (_, false) => via.may_read(),
+                (_, false) => true,
                 ("/mcp remember_memory", true) => via.may_write() && writes != Writes::No,
-                (_, true) => via.may_write() && via.may_read() && writes == Writes::Scope,
+                ("/mcp start_session", true) => writes == Writes::Scope,
+                ("/mcp end_session", true) => {
+                    writes == Writes::Scope && (via.may_write() || via.held.is_some())
+                }
+                (
+                    "/mcp record_run"
+                    | "/mcp reward_run"
+                    | "/mcp feedback_memory"
+                    | "/mcp log_answer",
+                    true,
+                ) => writes == Writes::Scope && !via.read_only,
+                (_, true) => via.may_write() && writes == Writes::Scope,
             }
         {
-            state
-                .audit
-                .key_use((&org, i), &key, &scope.to_string(), path, write);
-            count_key_use(&state, &via, &org).await;
+            record_use(&state, Some(&who), &via, &scope, path, write).await;
         }
         // search_memory and get_episode also read the scopes this one's `reads` setting names.
         let reads = match tool_call(&body) {
@@ -8548,8 +8537,8 @@ async fn handle(
             began.elapsed(),
         );
         // A tool that read memory and answered: who read what is audited (`audit::Kind::Read`).
-        if let (Some(v), Some((path, false))) = (&answer, tool_call(&body))
-            && !["/mcp skills", "/mcp log_answer", "/mcp get_advice"].contains(&path)
+        if let (Some(v), Some((path, _))) = (&answer, tool_call(&body))
+            && !NO_READ_ROW.contains(&path)
             && v["error"].is_null()
             && v["result"]["isError"] != true
         {
@@ -8589,12 +8578,7 @@ async fn handle(
             json!({"error": format!("{who} is an ingest key: it writes memory, it doesn't read it")}),
         ));
     }
-    if let Some(((org, i), key)) = key_caller(&state, &via).await {
-        state
-            .audit
-            .key_use((&org, i), &key, &scope.to_string(), route, false);
-        count_key_use(&state, &via, &org).await;
-    }
+    record_use(&state, who.as_ref(), &via, &scope, route, false).await;
     if agent_route {
         let who = who.expect("public port");
         let ask = match serde_json::from_slice::<Value>(&body)
@@ -10520,6 +10504,62 @@ async fn key_caller(state: &State, via: &SignIn) -> Option<((String, i64), Strin
     let k = via.key.as_ref()?;
     Some((member_org(state, None, via, None).await?, k.user()))
 }
+
+/// Whether this is a person signed in as themselves (an identity-provider token: an MCP client's sign-in, the CLI's,
+/// the console's), whose use the audit counts as theirs (`audit::Kind::Use`). Not a key of any kind, a recorder or
+/// platform key acting for a member (that key's `key` row names them), nor an operator (the operator's view).
+fn own_sign_in(via: &SignIn) -> bool {
+    via.person
+        && via.key.is_none()
+        && !via.recorded
+        && via.platform.is_none()
+        && !operator_reads(via)
+}
+
+/// A request's use of `scope` through `route` (a read, or a `write`), for the audit, once it is let through: a service
+/// key's, per key ([`audit::Recorder::key_use`]), or a person's own sign-in's, per person, in an org they belong to
+/// ([`audit::Recorder::person_use`]; none in their personal memory). A person's org is read from the directory the
+/// request was signed in by ([`Store::directory_behind`]), as a read's is, so the request never waits on it.
+async fn record_use(
+    state: &State,
+    who: Option<&Principal>,
+    via: &SignIn,
+    scope: &Scope,
+    route: &'static str,
+    write: bool,
+) {
+    if let Some(((org, i), key)) = key_caller(state, via).await {
+        state
+            .audit
+            .key_use((&org, i), &key, &scope.to_string(), route, write);
+        count_key_use(state, via, &org).await;
+        return;
+    }
+    let Some(who) = who.filter(|_| own_sign_in(via)) else {
+        return;
+    };
+    let store = state.store.read().unwrap().clone();
+    let Ok(f) = store.directory_behind().await else {
+        return;
+    };
+    if let Some((org, i)) = member_org_in(&f, Some(who), via, scope.org_name()) {
+        state
+            .audit
+            .person_use((&org, i), who.user(), &scope.to_string(), route, write);
+    }
+}
+
+/// The MCP tools whose calls leave no `read` row: those that only write memory (a note, its removal or end), and those
+/// whose answer serves none of it as a read does (a skill's text, an answer's log, advice, whose serving is counted
+/// apart).
+const NO_READ_ROW: [&str; 6] = [
+    "/mcp remember_memory",
+    "/mcp forget_memory",
+    "/mcp close_memory",
+    "/mcp skills",
+    "/mcp log_answer",
+    "/mcp get_advice",
+];
 
 /// The MCP tool call a request makes: the path it is recorded under (a tool the server doesn't offer is
 /// `/mcp other`, so the audit never holds a caller's text), and whether it writes.

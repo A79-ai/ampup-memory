@@ -152,7 +152,7 @@ ampup-memory apikey revoke laptop
 
 ```bash
 ampup-memory audit --org acme                                  # last 24 hours
-ampup-memory audit --org acme --since 7d --kind refusal --json # change | signin | refusal | key
+ampup-memory audit --org acme --since 7d --kind refusal --json # change | signin | refusal | key | use | read
 ```
 
 It records access changes, sign-ins (first per hour per org), every 401 and 403 with a reason code, and per-key
