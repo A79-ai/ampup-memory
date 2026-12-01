@@ -10,8 +10,9 @@
 //!
 //! The install is the repository's `install.sh` at the release's tag (the plugin's own copy where a hook names
 //! `CLAUDE_PLUGIN_ROOT`), with `AMPUP_MEMORY_INSTALL=client`, which checks the archive's checksum and moves the binary
-//! into place whole. A build that isn't a release (`cargo build`), a pinned `AMPUP_MEMORY_VERSION`, or
-//! `AMPUP_MEMORY_CLIENT_UPDATE=off` is left as it is.
+//! into place whole. A build that isn't a release (`cargo build`), a pinned `AMPUP_MEMORY_VERSION`,
+//! `AMPUP_MEMORY_CLIENT_UPDATE=off`, or personal mode ([`crate::local::personal`]: nothing on the machine calls out
+//! unasked) is left as it is.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -58,6 +59,7 @@ fn enabled(current: &str) -> bool {
         && std::env::var_os("AMPUP_MEMORY_VERSION").is_none()
         && std::env::var("AMPUP_MEMORY_CLIENT_UPDATE").as_deref() != Ok("off")
         && std::env::var_os(UPDATED).is_none()
+        && !crate::local::personal()
 }
 
 fn stamp() -> PathBuf {

@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use memstore_client::{client, hook, hook_install, naming, update};
+use memstore_client::{client, hook, hook_install, local, naming, update};
 
 /// The release this was built as (`v0.1.0-rc.7`, from the release workflow), else the crate's version: the
 /// plugin compares it with the latest release to keep the client current.
@@ -192,6 +192,16 @@ async fn run() -> Result<()> {
             create_org,
             api_key,
         } => {
+            if local::personal() {
+                eprintln!(
+                    "personal mode is on: the hooks and the MCP server use the local server ({}) whatever sign-in \
+                     is saved; this one is kept for when it is off ({}=0, or no {} in {})",
+                    local::url(),
+                    local::PERSONAL_VAR,
+                    local::PERSONAL_FILE,
+                    local::data_dir().display()
+                );
+            }
             if let Some(key) = api_key {
                 return client::join_with_key(&server, org.as_deref(), team.as_deref(), &key).await;
             }
