@@ -36,6 +36,11 @@ export class LocalTransport implements Transport {
   /** `base`: where the server answers, when not the pages' own origin (a dev server proxies it instead). */
   constructor(private readonly base = "") {}
 
+  /** This server, unsigned: the client reaches it by its address (it serves one memory, and names no org). */
+  connectCommand(): string {
+    return `export AMPUP_MEMORY_URL=${this.base || location.origin}`;
+  }
+
   async call<T>(sel: Selection, area: Area, body: Record<string, unknown> = {}): Promise<T> {
     switch (area) {
       case "browse":

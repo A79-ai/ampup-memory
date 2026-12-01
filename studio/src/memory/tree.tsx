@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, browse, call, keptBrowse } from "./api";
 import { displayName } from "./format";
 import type { Child, Focus, Listing, Selection } from "./types";
-import { COMPILED } from "./repoSkills";
+import { groupOf, groupOrder } from "./repoSkills";
 import { Icon } from "./ui";
 
 /** `kept`: what the folder's first page last listed on this page, shown until it is read again. */
@@ -36,18 +36,19 @@ type Listed = {
   name: string;
   title?: string | null;
   repo: string | null;
+  origin: string;
   path?: string | null;
 };
 
 /** `skills/` where the host grades skills: a folder for each repository whose SKILL.md files it reads, then one for
- * those the memory compiled, each holding its skills, as Skills' list groups them. Every folder is filled at once
+ * those an admin imported and one for those the memory compiled, each holding its skills, as Skills' list groups them. Every folder is filled at once
  * (the list is one read, kept on the server), so opening a repository's folder reads nothing more. */
 async function skillFolders(sel: Selection): Promise<Record<string, Loaded>> {
   try {
     const { skills } = await call<{ skills: Listed[] }>(sel, "skills", { op: "list" });
     const groups = new Map<string, Child[]>();
     for (const s of skills) {
-      const g = s.repo ?? COMPILED;
+      const g = groupOf(s);
       groups.set(g, [
         ...(groups.get(g) ?? []),
         {
@@ -61,9 +62,7 @@ async function skillFolders(sel: Selection): Promise<Record<string, Loaded>> {
         },
       ]);
     }
-    const names = [...groups.keys()].sort((a, b) =>
-      a === COMPILED ? 1 : b === COMPILED ? -1 : a.localeCompare(b),
-    );
+    const names = [...groups.keys()].sort(groupOrder);
     const out: Record<string, Loaded> = {
       [SKILLS]: {
         children: names.map((g) => ({

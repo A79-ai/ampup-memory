@@ -2724,6 +2724,45 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     .await;
     assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("server's own"), "{body}");
+    // Importing a skill, which everyone who reads the memory then reads, is an admin's too: Bob is refused and nothing
+    // of his is written. Nor can the org's ingest key write an imported skill, by its document or its source.
+    let import = |name: &str| {
+        json!({"op": "import", "skills": [{
+            "path": format!("{name}/SKILL.md"),
+            "body": format!("---\nname: {name}\ndescription: How to {name}.\n---\n\n# {name}\n"),
+        }]})
+    };
+    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &import("zzbobskill")).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("admins"), "{body}");
+    for ep in [
+        json!({"source": "doc:fake", "document": "imported-skills/ship-release"}),
+        json!({"source": "skill-import:alice@acme.com:ship-release"}),
+    ] {
+        let mut ep = ep;
+        ep["occurred_at"] = json!(now);
+        ep["acl"] = json!(["group:acme.all"]);
+        ep["body"] = json!("---\nname: ship-release\n---\n# zzforged\n");
+        let (status, body) = post(&s, "/ingest", feed, &json!({"episodes": [ep]})).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.to_string().contains("server's own"), "{body}");
+    }
+    // Alice imports one: Bob, who reads the memory, reads it; neither reads Bob's or the forged one.
+    let (status, body) = post(&s, "/skills/review?org=acme", &alice, &import("zzimported")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["imported"][0]["key"], "imported-skills/zzimported",
+        "{body}"
+    );
+    for who in [&alice, &bob] {
+        let (status, body) = post(&s, "/skills/review?org=acme", who, &list).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(names(&body).contains(&"zzimported".to_string()), "{body}");
+        assert!(
+            !body.to_string().contains("zzbobskill") && !body.to_string().contains("zzforged"),
+            "{body}"
+        );
+    }
     // The connector's ops are the org's own ingest key's: another org's key gets nothing of acme's, whichever org it
     // names; acme's own key lists only acme's.
     let globex_feed = "msk_globex_feed_for_repo_skills_review_001";

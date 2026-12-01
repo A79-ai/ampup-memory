@@ -482,7 +482,8 @@ impl Client {
             .with_context(|| format!("{}{path} answered no JSON", self.url))
     }
 
-    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+    /// `body` posted to `path` on the memory, as the person: its JSON answer.
+    pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
         self.send(path, body)
             .await?
             .with_context(|| format!("{}{path} answered nothing", self.url))

@@ -6,6 +6,8 @@ import { transport, type RepoConnection } from "../transport";
 import { usePoll } from "./poll";
 import { Icon, Logo } from "./ui";
 import { useOrgLabel } from "./orgLabel";
+import { Modal } from "./modal";
+import { ImportSkills } from "./importSkills";
 
 // Skills (memstore's `/skills/review`): a connected repository's own SKILL.md files and the ones the memory compiled,
 // how the sessions that loaded each one went (what became of their pull requests, the person's next moves), the
@@ -52,7 +54,7 @@ type Summary = {
   key: string;
   name: string;
   description?: string | null;
-  origin: "repo" | "compiled";
+  origin: "repo" | "compiled" | "imported";
   title?: string | null;
   repo: string | null;
   path: string | null;
@@ -154,10 +156,16 @@ function SourceMark({
   origin,
   size = 14,
 }: {
-  origin: "repo" | "compiled";
+  origin: "repo" | "compiled" | "imported";
   size?: number;
 }) {
   if (origin === "repo") return <GitHubMark size={size} />;
+  if (origin === "imported")
+    return (
+      <span className="rs-mark">
+        <Icon name="upload" size={size} />
+      </span>
+    );
   const host = transport().compiledMark?.();
   return host ? (
     <span className="rs-mark rs-host-mark">{host}</span>
@@ -168,6 +176,20 @@ function SourceMark({
 
 /** Where the list groups compiled skills: they belong to no repository. */
 export const COMPILED = "Compiled by the memory";
+/** Where the list groups the skills an admin imported (an upload, `skills push`). */
+export const IMPORTED = "Imported";
+
+/** The group a skill is listed in: its repository, else where it came from. */
+export const groupOf = (s: { repo: string | null; origin: string }) =>
+  s.repo ?? (s.origin === "imported" ? IMPORTED : COMPILED);
+/** The groups in the order a list shows them: the repositories by name, then the imported, then the compiled. */
+export const groupOrder = (a: string, b: string) => {
+  const rank = (g: string) => (g === COMPILED ? 2 : g === IMPORTED ? 1 : 0);
+  return rank(a) - rank(b) || a.localeCompare(b);
+};
+/** The origin of a group's skills. */
+export const groupOrigin = (g: string): Summary["origin"] =>
+  g === COMPILED ? "compiled" : g === IMPORTED ? "imported" : "repo";
 
 const down = (t: Tally) => t.negative + t.very_negative;
 
@@ -312,65 +334,6 @@ function Diff({ before, after }: { before: string; after: string }) {
   return <div className="rs-diff">{rows}</div>;
 }
 
-/** A dialog over the page: closed by its ×, Escape, or a click outside it. */
-function Modal({
-  title,
-  sub,
-  onClose,
-  onBack,
-  footer,
-  children,
-}: {
-  title: React.ReactNode;
-  sub?: React.ReactNode;
-  onClose: () => void;
-  onBack?: () => void;
-  footer?: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
-  }, [onClose]);
-  return (
-    <div className="rs-backdrop" onMouseDown={onClose}>
-      <div
-        className="rs-modal"
-        role="dialog"
-        aria-modal="true"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        <div className="rs-modal-head">
-          {onBack && (
-            <button
-              type="button"
-              className="rs-icon-btn"
-              aria-label="Back"
-              onClick={onBack}
-            >
-              ←
-            </button>
-          )}
-          <div className="rs-modal-title">
-            <h3>{title}</h3>
-            {sub && <div className="muted">{sub}</div>}
-          </div>
-          <button
-            type="button"
-            className="rs-icon-btn"
-            aria-label="Close"
-            onClick={onClose}
-          >
-            <Icon name="close" size={14} />
-          </button>
-        </div>
-        <div className="rs-modal-body">{children}</div>
-        {footer && <div className="rs-modal-foot">{footer}</div>}
-      </div>
-    </div>
-  );
-}
 
 /** A SKILL.md's frontmatter (`---` … `---`), apart from the rest: shown as it is written, not as prose. */
 function frontmatter(body: string): { front: string | null; rest: string } {
@@ -548,7 +511,7 @@ function Empty({
 
 /** What counts as a session using a skill: loading it, for a repository's; being served it, for a compiled one. */
 function howUsed(d: Pick<Detail, "origin">) {
-  return d.origin === "repo"
+  return d.origin !== "compiled"
     ? "A session counts once an agent loads this skill (Claude Code's Skill tool) in a session AmpUp Memory records through its hooks."
     : "A session counts once the memory serves this skill to an agent as advice, in a session AmpUp Memory records through its hooks.";
 }
@@ -725,7 +688,7 @@ function LatestReview({
       {p.verdict === "revise" && n > 0 && (
         <strong className="rs-side-title">
           Proposes {n} {n === 1 ? "change" : "changes"} to{" "}
-          {d.origin === "repo" ? "SKILL.md" : "the skill"}
+          {d.origin !== "compiled" ? "SKILL.md" : "the skill"}
         </strong>
       )}
       <p className="rs-side-text">{p.summary}</p>
@@ -765,10 +728,14 @@ function Versions({ d, onOpen }: { d: Detail; onOpen: (i: number) => void }) {
                   {i === vs.length - 1
                     ? d.origin === "repo"
                       ? "Read from GitHub"
-                      : "Compiled"
+                      : d.origin === "imported"
+                        ? "Imported"
+                        : "Compiled"
                     : d.origin === "repo"
                       ? "Changed on GitHub"
-                      : "Compiled again"}{" "}
+                      : d.origin === "imported"
+                        ? "Imported again"
+                        : "Compiled again"}{" "}
                   <code>{short(v.episode_id)}</code>
                   {v.live && <span className="rs-badge is-keep">Live</span>}
                 </span>
@@ -782,7 +749,9 @@ function Versions({ d, onOpen }: { d: Detail; onOpen: (i: number) => void }) {
         <p className="muted rs-small rs-note">
           {d.origin === "repo"
             ? "Each change to the file on the repository's default branch shows here as a new version, with what it changed."
-            : "Each time the memory compiles it again, the new version shows here with what it changed."}
+            : d.origin === "imported"
+              ? "Each time it is imported again with changes (an upload, or skills push), the new version shows here with what it changed."
+              : "Each time the memory compiles it again, the new version shows here with what it changed."}
         </p>
       )}
     </section>
@@ -816,7 +785,9 @@ function VersionModal({
         at === vs.length - 1
           ? d.origin === "repo"
             ? "Read from GitHub"
-            : "Compiled"
+            : d.origin === "imported"
+              ? "Imported"
+              : "Compiled"
           : "Changed SKILL.md"
       }
       sub={
@@ -837,7 +808,9 @@ function VersionModal({
         <span className="muted rs-small">
           {d.origin === "repo"
             ? "Agents load what's on the repository's default branch: to go back to a version, change the file there."
-            : "Every version is kept: the live one is what agents are served."}
+            : d.origin === "imported"
+              ? "Every version is kept: agents load the live one. To go back to a version, import its text again."
+              : "Every version is kept: the live one is what agents are served."}
         </span>
       }
     >
@@ -895,7 +868,7 @@ function ReviewModal({
   return (
     <Modal
       title="Review changes"
-      sub={`${d.name} · ${d.origin === "repo" ? "SKILL.md" : "skill"}`}
+      sub={`${d.name} · ${d.origin !== "compiled" ? "SKILL.md" : "skill"}`}
       onClose={onClose}
       footer={
         <>
@@ -913,6 +886,11 @@ function ReviewModal({
                   <code>{d.path}</code> and open a pull request, or leave it.
                 </>
               )
+            ) : d.origin === "imported" ? (
+              <>
+                Nothing changes by itself: to take it, copy it and import it as{" "}
+                {d.name}'s SKILL.md, or leave it.
+              </>
             ) : (
               <>
                 The compiled skill stays as its compile wrote it: what it
@@ -1044,7 +1022,11 @@ function Files({
           <div className="rs-viewer-head">
             <Icon name="doc" size={13} />{" "}
             <code>
-              {d.origin === "repo" ? (d.path ?? "SKILL.md") : `skill:${d.name}`}
+              {d.origin === "repo"
+                ? (d.path ?? "SKILL.md")
+                : d.origin === "imported"
+                  ? `${d.name}/SKILL.md`
+                  : `skill:${d.name}`}
             </code>
             <span className="muted rs-small">
               {(new Blob([d.body]).size / 1024).toFixed(1)} KB
@@ -1236,7 +1218,7 @@ function SkillPage({
           <div className="rs-where">
             <span className="rs-chip">
               <SourceMark origin={d.origin} size={12} />
-              {d.origin === "repo" ? "From GitHub" : COMPILED}
+              {d.origin === "repo" ? "From GitHub" : d.origin === "imported" ? IMPORTED : COMPILED}
             </span>
             {d.origin === "repo" ? (
               <code>
@@ -1250,7 +1232,9 @@ function SkillPage({
                 ·{" "}
                 {d.origin === "repo"
                   ? "read from the default branch"
-                  : "compiled"}{" "}
+                  : d.origin === "imported"
+                    ? "imported"
+                    : "compiled"}{" "}
                 {ago(d.at)}
               </span>
             ) : null}
@@ -1356,6 +1340,8 @@ export function RepoSkills({
   } | null>(null);
   const [next, setNext] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
+  // "Import skills" open (an admin's).
+  const [importing, setImporting] = useState(false);
   // The groups (a repository's, the compiled ones) folded shut by hand: their header stays, their skills don't.
   const [folded, setFolded] = useState<Set<string>>(() => new Set());
   const fold = (group: string) =>
@@ -1488,12 +1474,12 @@ export function RepoSkills({
   // that order).
   const groups = new Map<string, Row[]>();
   for (const s of shown)
-    groups.set(s.repo ?? COMPILED, [
-      ...(groups.get(s.repo ?? COMPILED) ?? []),
+    groups.set(groupOf(s), [
+      ...(groups.get(groupOf(s)) ?? []),
       s,
     ]);
   const ordered = [...groups].sort(([a], [b]) =>
-    a === COMPILED ? 1 : b === COMPILED ? -1 : a.localeCompare(b),
+    groupOrder(a, b),
   );
   const repoSkills = paged
     ? counts.repo
@@ -1510,7 +1496,23 @@ export function RepoSkills({
             time, graded by how their sessions went.
           </p>
         </div>
+        {mayReview && (
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setImporting(true)}
+          >
+            <Icon name="upload" size={13} /> Import skills
+          </button>
+        )}
       </div>
+      {importing && (
+        <ImportSkills
+          sel={sel}
+          onClose={() => setImporting(false)}
+          onImported={() => void read(0)}
+        />
+      )}
       <div className="rs-toolbar">
         <div className="rs-pills" role="tablist">
           <button
@@ -1588,7 +1590,7 @@ export function RepoSkills({
                         <Icon name="chevron" size={12} />
                       </span>
                       <SourceMark
-                        origin={group === COMPILED ? "compiled" : "repo"}
+                        origin={groupOrigin(group)}
                         size={13}
                       />{" "}
                       {group} <span className="muted">{skills.length}</span>

@@ -4472,7 +4472,7 @@ async fn ingest_episodes(
         }
         if org_key && reserved_source(source) {
             return Err(bad(format!(
-                "episodes[{i}].source: {} sources are the server's own (agents' notes, goals, compiled skills, advice)",
+                "episodes[{i}].source: {} sources are the server's own (agents' notes, goals, compiled skills, imported skills, advice)",
                 RESERVED_SOURCES.join(", ")
             )));
         }
@@ -4699,11 +4699,12 @@ const MAX_INGEST_AHEAD_US: i64 = 24 * 3600 * 1_000_000;
 /// key may not ingest under them: with the same body its episode would be the server's (ids hash source and
 /// body, and the newest ACL row wins), and the server would take it for its own. Any `mcp:` source is
 /// refused, not just the tool it names today.
-const RESERVED_SOURCES: [&str; 5] = [
+const RESERVED_SOURCES: [&str; 6] = [
     "mcp:",
     "goal:",
     "compile:",
     "advice:",
+    crate::skill_review::IMPORT_SOURCE,
     crate::episode_types::SCHEMA_GROWTH_SOURCE,
 ];
 
@@ -4711,11 +4712,13 @@ const RESERVED_SOURCES: [&str; 5] = [
 /// ([`crate::compile::SKILLS`], [`crate::compile::AIP`]) and the candidates not served yet ([`crate::compile::CANDIDATES`]), learned advice ([`crate::advice::PREFIX`]), which
 /// `get_advice` serves as the scope's own, people's profiles and notes dream records ([`crate::profile::PREFIX`],
 /// [`crate::notes_dream::PREFIX`]), sessions' transcripts ([`crate::transcripts::PREFIX`]), and what extraction met that
-/// the schema has no type for ([`crate::schema_growth::DOC`]), and the revisions proposed for a repository's skills
-/// ([`crate::skill_review::PROPOSALS`]).
-const RESERVED_DOCUMENTS: [&str; 11] = [
+/// the schema has no type for ([`crate::schema_growth::DOC`]), the revisions proposed for a repository's skills
+/// ([`crate::skill_review::PROPOSALS`]), and the skills an admin imported ([`crate::skill_review::IMPORTED`]: only
+/// `/skills/review`'s `import` writes one).
+const RESERVED_DOCUMENTS: [&str; 12] = [
     "goals/",
     crate::skill_review::PROPOSALS,
+    crate::skill_review::IMPORTED,
     crate::compile::SKILLS,
     crate::compile::CANDIDATES,
     crate::compile::AIP,
@@ -9498,6 +9501,7 @@ async fn handle(
                 "list" => "skills list",
                 "get" => "skills get",
                 "review" => "skills review",
+                "import" => "skills import",
                 _ => "skills other",
             },
             scope.org_name().unwrap_or("-"),
@@ -10376,11 +10380,7 @@ async fn skill_review_op(
     };
     match op {
         "list" => {
-            let origin = match args["origin"].as_str() {
-                Some("repo") => Some(rs::Origin::Repo),
-                Some("compiled") => Some(rs::Origin::Compiled),
-                _ => None,
-            };
+            let origin = args["origin"].as_str().and_then(rs::Origin::parse);
             // Only those with a proposal (`proposed`): the Studio's count of revisions proposed, and their list.
             let proposed_only = args["proposed"].as_bool().unwrap_or(false);
             let out = rs::list(store, session, who, origin, proposed_only).await?;
@@ -10411,6 +10411,26 @@ async fn skill_review_op(
             v["proposal"] = p.unwrap_or(Value::Null);
             v["may_review"] = json!(may_review);
             Ok(v)
+        }
+        // An admin adds skills: each `{path, body}` a SKILL.md (Studio's upload, `ampup-memory-client skills push`),
+        // read by everyone who reads the memory.
+        "import" => {
+            if !may_review {
+                return Err(bad("skills are imported by the memory's admins"));
+            }
+            let files: Vec<(String, String)> = args["skills"]
+                .as_array()
+                .ok_or_else(|| bad("import takes skills: [{path, body}]"))?
+                .iter()
+                .map(|f| {
+                    Some((
+                        f["path"].as_str()?.trim().to_string(),
+                        f["body"].as_str()?.to_string(),
+                    ))
+                })
+                .collect::<Option<_>>()
+                .ok_or_else(|| bad("each skill is {path, body}, both strings"))?;
+            rs::import(store, scope, who, &files).await.map_err(refused)
         }
         "review" => {
             if !may_review {

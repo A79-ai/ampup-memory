@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use memstore_client::{client, hook, hook_install, local, naming, update};
+use memstore_client::{client, hook, hook_install, local, naming, skills, update};
 
 /// The release this was built as (`v0.1.35`, from the release workflow), else where a checkout's release build is
 /// since the client's last one (`v0.1.35-2-g1a2b3c4`), else the crate's version: the plugin compares it with the
@@ -170,6 +170,12 @@ enum Cmd {
     },
     /// What the memory holds and what it learned and served this week (`/ampup-memory:stats`)
     Stats,
+    /// The team memory's skills: `skills push <PATH>...` imports every SKILL.md under each path (a folder such as
+    /// .claude/skills, or one file) as the team's skills, an admin's to do; run it again to send what changed
+    Skills {
+        #[command(subcommand)]
+        what: SkillsCmd,
+    },
     /// Write the memory out: `export obsidian <DIR>`, an Obsidian vault of a note per entity with its facts and the
     /// source episodes they cite, linked; run again into the same DIR to bring it up to date
     Export {
@@ -179,6 +185,20 @@ enum Cmd {
     /// Install the newest release over this binary, if it is newer (a session's start runs this in the background)
     #[command(hide = true)]
     Update,
+}
+
+#[derive(Subcommand)]
+enum SkillsCmd {
+    /// Import the SKILL.md files under each path (default .claude/skills): named by their frontmatter's `name`, else
+    /// their folder's; one the memory holds in the same words already is left as it is
+    Push {
+        /// Folders to search for SKILL.md files, or SKILL.md files
+        #[arg(default_value = ".claude/skills")]
+        paths: Vec<std::path::PathBuf>,
+        /// List what would be imported, and send nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -303,6 +323,9 @@ async fn run() -> Result<()> {
             hook::advice(Some(&t), limit, &space).await
         }
         Cmd::Stats => hook::stats().await,
+        Cmd::Skills {
+            what: SkillsCmd::Push { paths, dry_run },
+        } => skills::push(&paths, dry_run).await,
         Cmd::Export { what } => hook::obsidian::run(&what).await,
         Cmd::Update => {
             update::now(VERSION).await;

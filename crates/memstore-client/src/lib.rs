@@ -9,6 +9,7 @@ pub mod hook;
 pub mod hook_install;
 pub mod local;
 pub mod naming;
+pub mod skills;
 pub mod update;
 
 /// API keys start with this, so a bearer is told from a JWT without trying both.

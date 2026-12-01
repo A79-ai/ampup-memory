@@ -235,6 +235,12 @@ export interface Transport {
    */
   repoConnection?(sel: Selection): Promise<RepoConnection | null>;
   /**
+   * The command that connects `ampup-memory-client` on a person's machine to this memory, once (a hosted memory's
+   * `ampup-memory-client join <server> --org <org>`), for Skills' "Import skills" CLI tab. Without one, the tab names
+   * the server and org as placeholders (until it answers, where it reads them).
+   */
+  connectCommand?(sel: Selection): string | undefined | Promise<string | undefined>;
+  /**
    * The mark Skills shows beside a skill the memory compiled (the host's brand, a console's own). Without one, the
    * Studio's mark.
    */
