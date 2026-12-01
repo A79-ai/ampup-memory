@@ -2332,6 +2332,7 @@ pub async fn advise(
         }
     };
     let (served, changed) = serve(store, scope, s, found).await?;
+    let changed = handed(s, &served) || changed;
     let lookup = looked_up(&served);
     if let Served::Procedures {
         situation, text, ..
@@ -2380,6 +2381,11 @@ pub async fn advise(
             fs.withheld.push(k.clone());
         }
     }
+    for k in &s.skills {
+        if !fs.skills.contains(k) {
+            fs.skills.push(k.clone());
+        }
+    }
     if let Some(lookup) = lookup {
         crate::advice_lookups::keep(&mut fs.lookups, lookup);
     }
@@ -2388,6 +2394,25 @@ pub async fn advise(
     }
     put(store, scope, who.user(), fresh);
     Ok(served)
+}
+
+/// Records on session `s` the compiled skills an advice step handed it in full, alone or linked to its situation
+/// (`skill:<slug>` among its [`SessionPart::skills`]): each is graded by how the session went
+/// (`crate::skill_review`). Kept apart from `served`, which the judge reads as notes. Whether that changed it.
+fn handed(s: &mut SessionPart, served: &Served) -> bool {
+    let skills = match served {
+        Served::Note { skills, .. } | Served::Procedures { skills, .. } => skills,
+        _ => return false,
+    };
+    let mut changed = false;
+    for k in skills.iter().map(|sk| &sk.key) {
+        // The team's compiled skills only: a person's own (`mine:`) or a situation's key isn't one.
+        if k.starts_with(crate::advice::SKILL) && !s.skills.contains(k) {
+            s.skills.push(k.clone());
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// What session `s` is served of the advice `found`, recorded in it; whether that changed it. A person's own note
@@ -4325,10 +4350,13 @@ pub async fn end(
         crate::session_prs::merge(&mut s.prs, crate::session_prs::links_in(t));
         // The skills its agent loaded, which a repository's skills are graded by (`crate::skill_review`).
         let repo = repo_arg(args);
-        s.skills = crate::skill_review::uses_in(t)
-            .iter()
-            .map(|n| crate::skill_review::use_in_repo(n, repo.as_deref()))
-            .collect();
+        // Beside the compiled skills its advice handed it (`skill:<slug>`, recorded as they were served).
+        s.skills.retain(|u| u.starts_with(crate::advice::SKILL));
+        s.skills.extend(
+            crate::skill_review::uses_in(t)
+                .iter()
+                .map(|n| crate::skill_review::use_in_repo(n, repo.as_deref())),
+        );
     }
     // A session opened before anything was asked (a harness's start hook) takes the task its end names (the
     // first prompt), so its transcript says what it was for.

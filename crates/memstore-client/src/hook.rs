@@ -4644,7 +4644,21 @@ fn persons_part(text: &str) -> &str {
 fn segment(entries: &[Value], harness: Harness) -> Segment {
     let mut steps: Vec<Step> = vec![];
     let label = harness.speaker();
+    // The command the person just typed (`/name`), until the turn after it says whether it loaded a skill.
+    let mut typed: Option<String> = None;
     for v in entries {
+        // A skill the person typed: Claude Code writes the command's echo, then the skill as a meta turn of the
+        // person's (a built-in command writes none). Kept as the `Skill` call it stands for, which grades the skill.
+        if v["type"] == "user"
+            && let Some(name) = typed.take()
+            && v["isMeta"].as_bool() == Some(true)
+        {
+            steps.push(Step::Call {
+                id: String::new(),
+                line: format!("Skill {}", json!({ "skill": name })),
+                result: Some(format!("typed by the person: /{name}")),
+            });
+        }
         if [&v["isMeta"], &v["isSidechain"], &v["isCompactSummary"]]
             .iter()
             .any(|f| f.as_bool() == Some(true))
@@ -4662,13 +4676,13 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
         let content = &v["message"]["content"];
         match v["type"].as_str() {
             Some("user") if !content.is_null() => {
-                let mut typed = vec![];
+                let mut said = vec![];
                 match content {
-                    Value::String(s) => typed.push(s.as_str()),
+                    Value::String(s) => said.push(s.as_str()),
                     Value::Array(blocks) => {
                         for b in blocks {
                             match b["type"].as_str() {
-                                Some("text") => typed.extend(b["text"].as_str()),
+                                Some("text") => said.extend(b["text"].as_str()),
                                 Some("tool_result") => {
                                     let id = b["tool_use_id"].as_str().unwrap_or_default();
                                     let text = result_text(&b["content"]);
@@ -4700,10 +4714,12 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                     }
                     _ => {}
                 }
-                let text = typed.join("\n");
+                let text = said.join("\n");
                 let text = text.trim();
                 if !injected(text) {
                     asked(&mut steps, persons_part(text));
+                } else {
+                    typed = command_typed(text);
                 }
             }
             Some("assistant") => {
@@ -4863,6 +4879,20 @@ fn plain(text: &str) -> String {
 
 fn pr_call(call: &str) -> bool {
     PR_MARKS.iter().any(|m| call.contains(m))
+}
+
+/// The command a person's turn is the echo of (`<command-name>/name</command-name>`, as Claude Code writes a typed
+/// `/name`), without its slash.
+fn command_typed(text: &str) -> Option<String> {
+    let name = text
+        .split_once("<command-name>")?
+        .1
+        .split_once("</command-name>")?
+        .0
+        .trim()
+        .trim_start_matches('/');
+    (!name.is_empty() && name.len() <= 200 && !name.contains(char::is_whitespace))
+        .then(|| name.to_string())
 }
 
 /// Whether a step is a Claude Code `Skill` call (`Skill {"skill":"name"}`), which the server grades the skill by.

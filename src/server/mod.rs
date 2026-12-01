@@ -16290,8 +16290,9 @@ fn article(word: &str) -> &'static str {
 /// transcript teaches the next one), each task in it starts with the procedure and lessons for it (`get_advice`),
 /// and between them an agent looks up facts and their sources and remembers what it learns. Six tools leave an
 /// agent little to choose wrongly among; `record_run` stays callable for harnesses that record runs themselves.
-/// Where the schema summarises its subjects, `get_brief` and `list_briefs` too: a deal's standing in one read.
-const DEFAULT_TOOLS: [&str; 9] = [
+/// Where the schema summarises its subjects, `get_brief` and `list_briefs` too: a deal's standing in one read. And
+/// `feedback_memory`, where the memory is written: whether a skill or a fact helped, which grades it.
+const DEFAULT_TOOLS: [&str; 10] = [
     "start_session",
     "get_advice",
     "end_session",
@@ -16301,6 +16302,7 @@ const DEFAULT_TOOLS: [&str; 9] = [
     "forget_memory",
     "get_brief",
     "list_briefs",
+    "feedback_memory",
 ];
 
 /// The routes a Studio page reads, and advice and search over HTTP: interactive reads, which background loops step
@@ -17248,7 +17250,7 @@ fn lifecycle_instructions(advised: bool, shared_at: usize) -> String {
          decision or a procedure, call remember_memory in that turn, before you answer, without being asked: no \
          hook records this conversation, so nothing the user says outlasts it otherwise. It is theirs alone, a \
          decision too: AmpUp Memory shares it with the team once at least {} people have said the same. Never \
-         remember small talk, secrets or raw tool output.\n\nBefore each answer, check: {}",
+         remember small talk, secrets or raw tool output.\n\n{VOTE_ON_SKILLS}\n\nBefore each answer, check: {}",
         if advised {
             " and any advice for that kind of task"
         } else {
@@ -17275,6 +17277,11 @@ fn lifecycle_instructions(advised: bool, shared_at: usize) -> String {
     )
 }
 
+/// When to vote on a skill (`feedback_memory`, offered where the memory is written, as these instructions are): what
+/// grades it beside how its sessions went, and what its next review reads.
+const VOTE_ON_SKILLS: &str = "When a skill you loaded or one advice handed you (its `Skill:` line) clearly helped or \
+     misled you, say so once with feedback_memory on skill:<its name>, with a short reason.";
+
 /// [`lifecycle_instructions`] for a client whose hooks open and close the session ([`View::hooked`]): the agent
 /// only uses the session the hooks opened.
 fn hooked_instructions(advised: bool, shared_at: usize) -> String {
@@ -17284,7 +17291,7 @@ fn hooked_instructions(advised: bool, shared_at: usize) -> String {
          any turn where the user states a preference, corrects you, or settles a decision or a procedure, call \
          remember_memory in that turn, before you answer, without being asked. It is theirs alone, a decision \
          too: AmpUp Memory shares it with the team once at least {} people have said the same. Never remember \
-         small talk, secrets or raw tool output.",
+         small talk, secrets or raw tool output.\n\n{VOTE_ON_SKILLS}",
         if advised {
             " When a new task starts, call get_advice with the task and the session_id the hooks gave you (the \
              `AmpUp Memory session:` line in your context), once you've oriented and before substantive work; \
@@ -19704,7 +19711,8 @@ fn feedback_tool() -> Value {
     json!({
         "name": "feedback_memory",
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
-        "description": "Say whether a fact, or a repository's skill you loaded, helped: positive, or negative / \
+        "description": "Say whether a fact, or a skill you loaded or advice handed you (its `Skill:` line), helped: \
+            positive, or negative / \
             very_negative when it was wrong, stale or misled you, with a short reason. One vote per person per fact \
             or skill (a later one replaces yours). Search shows each fact's tally, never who gave it; the reasons go \
             to the memory's owners, and a skill's to the review that proposes its next revision.",

@@ -11,8 +11,9 @@
 //! ingest writes.
 //!
 //! **Uses.** A session's transcript names each skill its agent loaded itself (a Claude Code `Skill` call), read as
-//! the session ends ([`uses_in`]) and kept on the session's row; a compiled skill is used where advice served it
-//! (`skill:<slug>` among the session's served advice). What came of those sessions grades the skill: what became of
+//! the session ends ([`uses_in`]) and kept on the session's row, a skill the person typed (`/name`) among them as
+//! the hooks write it; a compiled skill is used where advice handed it in full, alone or linked to its situation
+//! (`skill:<slug>` among the session's skills, recorded as it is served). What came of those sessions grades the skill: what became of
 //! their pull requests, the person's rating or next moves ([`crate::sessions::checked_outcome`]), and the votes
 //! people give it (`feedback_memory` on `skill:<name>`, [`crate::feedback`]).
 //!
@@ -166,6 +167,12 @@ pub fn same_skill(loaded: &str, name: &str) -> bool {
     bare.eq_ignore_ascii_case(name) || loaded.eq_ignore_ascii_case(name)
 }
 
+/// The compiled skill a session's use names, where advice handed it one: `skill:<slug>` among its skills (as
+/// advice steps record them, `crate::sessions`), or among its served advice.
+fn handed(used: &str) -> Option<&str> {
+    used.strip_prefix(crate::advice::SKILL)
+}
+
 /// A use as a session's row keeps it: the skill's name, and the repository the session ran in when it names one
 /// (`name@owner/repo`), so two repositories' skills of the same name are each graded by their own sessions.
 pub fn use_in_repo(name: &str, repo: Option<&str>) -> String {
@@ -315,15 +322,23 @@ impl Skill {
         match self.origin {
             // A use naming its session's repository counts only for that repository's skill of the name.
             Origin::Repo => s.skills.iter().any(|u| {
-                same_skill(u, &self.name)
+                handed(u).is_none()
+                    && same_skill(u, &self.name)
                     && u.split_once('@').is_none_or(|(_, r)| {
                         self.repo
                             .as_deref()
                             .is_some_and(|mine| mine.eq_ignore_ascii_case(r))
                     })
             }),
-            Origin::Imported => s.skills.iter().any(|u| same_skill(u, &self.name)),
-            Origin::Compiled => s.served.contains(&format!("skill:{}", self.name)),
+            Origin::Imported => s
+                .skills
+                .iter()
+                .any(|u| handed(u).is_none() && same_skill(u, &self.name)),
+            Origin::Compiled => s
+                .skills
+                .iter()
+                .chain(&s.served)
+                .any(|u| handed(u) == Some(self.name.as_str())),
         }
     }
 }
@@ -622,6 +637,10 @@ impl<'a> Uses<'a> {
                 continue;
             };
             for used in &s.skills {
+                if let Some(slug) = handed(used) {
+                    add(u.served.entry(slug).or_default(), i);
+                    continue;
+                }
                 let loaded = used.split_once('@').map_or(used.as_str(), |(n, _)| n);
                 let bare = loaded.rsplit(':').next().unwrap_or(loaded);
                 for name in [bare, loaded] {
