@@ -48,6 +48,8 @@
     "Segoe UI", sans-serif;
   --mono:
     "JetBrains Mono", "Atkinson Hyperlegible Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  /* The section's height, which the sections' sidebar matches */
+  --pane-h: max(520px, calc(100dvh - 220px));
   --t-xs: 12px;
   --t-sm: 13px;
   --t-base: 14px;
@@ -364,7 +366,7 @@
     display: grid;
     grid-template-rows: var(--header) auto minmax(0, 1fr);
     position: relative;
-    height: max(520px, calc(100dvh - 220px));
+    height: var(--pane-h);
     border: 1px solid var(--line);
     border-radius: var(--r-lg);
     overflow: hidden;
@@ -1101,6 +1103,109 @@
     line-height: 1.6;
     overflow-wrap: anywhere;
   }
+  /* An agent session, as a chat */
+  .chat {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s4);
+  }
+  .chat-run {
+    display: flex;
+    gap: var(--s3);
+    align-items: flex-start;
+  }
+  .chat-user {
+    justify-content: flex-end;
+  }
+  .chat-agent .avatar {
+    background: color-mix(in srgb, var(--k-call) 15%, transparent);
+    color: var(--k-call);
+  }
+  .chat-bubbles {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s1);
+    max-width: min(78%, 780px);
+    min-width: 0;
+  }
+  .chat-user .chat-bubbles {
+    align-items: flex-end;
+  }
+  .chat-bubble {
+    padding: 10px 16px;
+    border-radius: 18px;
+    background: var(--sunken);
+    color: var(--ink-2);
+    font-size: var(--t-md);
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+    max-width: 100%;
+    box-sizing: border-box;
+  }
+  .chat-agent .chat-bubble:first-child {
+    border-top-left-radius: 4px;
+  }
+  .chat-user .chat-bubble {
+    background: var(--accent-soft);
+    color: var(--ink);
+  }
+  .chat-user .chat-bubble:last-child {
+    border-bottom-right-radius: 4px;
+  }
+  .chat-bubble .md-table {
+    display: block;
+    overflow-x: auto;
+  }
+  .chat-wrote summary {
+    font-size: var(--t-xs);
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .chat-wrote pre.code,
+  .chat-compact pre.code {
+    margin-top: var(--s2);
+  }
+  .chat-marker {
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    font-size: var(--t-xs);
+    color: var(--muted);
+  }
+  .chat-marker::before,
+  .chat-marker::after {
+    content: "";
+    flex: 1;
+    border-top: 1px solid var(--line);
+  }
+  summary.chat-marker {
+    cursor: pointer;
+  }
+  summary.chat-marker:hover {
+    color: var(--ink);
+  }
+  /* A session's changed files */
+  .files {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s3);
+    width: 100%;
+  }
+  .files-label {
+    font-size: var(--t-xs);
+    color: var(--muted);
+  }
+  .files-list {
+    list-style: none;
+    margin: var(--s1) 0 0;
+    padding-left: 10px;
+    border-left: 1px solid var(--line);
+    font: var(--t-xs) / 1.6 var(--mono);
+    overflow-wrap: anywhere;
+  }
+  .files-more {
+    align-self: flex-start;
+  }
   .turn-alt .avatar {
     background: color-mix(in srgb, var(--k-call) 15%, transparent);
     color: var(--k-call);
@@ -1416,6 +1521,8 @@
     display: flex;
     flex-direction: column;
     gap: var(--s3);
+    height: var(--pane-h);
+    overflow-y: auto;
     padding: var(--s3);
     border: 1px solid var(--line);
     border-radius: var(--r-lg);
@@ -2151,6 +2258,7 @@
   @media (max-width: 900px) {
     &.studio-nav {
       position: static;
+      height: auto;
     }
     .studio-group {
       flex-direction: row;

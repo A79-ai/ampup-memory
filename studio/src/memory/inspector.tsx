@@ -5,6 +5,7 @@ import { ApiError, browse, call, keptBrowse, keptSearch, search } from "./api";
 import { ago, day, entityName, humanize, named, short, sourceKind, sourceTitle, when } from "./format";
 import { EntityLink, entityRef, FactText, Layout } from "./layouts";
 import { Markdown } from "./markdown";
+import { fileGroups, sessionOf, type SessionEvent } from "./session";
 import { useOrgLabel } from "./orgLabel";
 import { offSchemaOrigin, type OrgType } from "./schema";
 import { shapeOf } from "./shape";
@@ -857,6 +858,7 @@ function EpisodePane({
     <Loading s={s} retry={retry} rows={6}>
       {(e) => {
         const k = sourceKind(e.source);
+        const session = sessionOf(e.body);
         return (
           <section>
             <div className="head">
@@ -913,13 +915,28 @@ function EpisodePane({
                     </dd>
                   </>
                 )}
+                {session && session.files.length > 0 && (
+                  <>
+                    <dt>Files changed</dt>
+                    <dd>
+                      <FilesChanged paths={session.files} />
+                    </dd>
+                  </>
+                )}
               </dl>
             </div>
             <div className="h-section">
               Content {e.truncated && <span className="count">first 256 KiB</span>}
             </div>
             <div className="card">
-              <Body text={e.body} />
+              {session ? (
+                <SessionChat
+                  events={session.events}
+                  person={e.source.split(":").find((p) => p.includes("@")) ?? ""}
+                />
+              ) : (
+                <Body text={e.body} />
+              )}
             </div>
             <div className="h-section">
               Facts drawn from it <span className="count">{e.facts.length}</span>
@@ -934,6 +951,114 @@ function EpisodePane({
       }}
     </Loading>
   );
+}
+
+/** A session's changed files, grouped by where they live; the first few, then all on asking. */
+function FilesChanged({ paths }: { paths: string[] }) {
+  const [all, setAll] = useState(false);
+  const LIMIT = 6;
+  const groups = fileGroups(paths);
+  let left = all ? Infinity : LIMIT;
+  return (
+    <div className="files">
+      <div>
+        <b>
+          {paths.length} {paths.length === 1 ? "file" : "files"}
+        </b>{" "}
+        <span className="muted">
+          {groups.map((g) => `${g.files.length} in ${g.label.replace(/\/$/, "")}`).join(" · ")}
+        </span>
+      </div>
+      {groups.map((g) => {
+        const shown = g.files.slice(0, Math.max(0, left));
+        left -= shown.length;
+        return shown.length ? (
+          <div key={g.label} className="files-group">
+            <div className="files-label">
+              <span className="mono">{g.label}</span> <span className="count">{g.files.length}</span>
+            </div>
+            <ul className="files-list">
+              {shown.map((f) => (
+                <li key={f.full} title={f.full}>
+                  <span className="muted">{f.dir}</span>
+                  {f.name}
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null;
+      })}
+      {paths.length > LIMIT && (
+        <button className="btn files-more" onClick={() => setAll(!all)}>
+          {all ? "Show fewer" : `Show all ${paths.length}`}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** An agent session as a chat: the person's turns on the right, the agent's on the left, a speaker's run of turns
+ * grouped, and what the harness did between them (a compaction, an interruption, a cut) as markers. */
+function SessionChat({ events, person }: { events: SessionEvent[]; person: string }) {
+  const runs: { k: "user" | "agent"; items: SessionEvent[] }[] = [];
+  const out: React.ReactNode[] = [];
+  const flush = () => {
+    const r = runs.pop();
+    if (!r) return;
+    out.push(
+      <div key={out.length} className={`chat-run chat-${r.k}`}>
+        {r.k === "agent" && <span className="avatar">AI</span>}
+        <div className="chat-bubbles">
+          {r.items.map((ev, i) =>
+            ev.k === "wrote" ? (
+              <details key={i} className="chat-wrote">
+                <summary>
+                  Wrote <span className="mono">{ev.path}</span>
+                </summary>
+                <pre className="code">{ev.text}</pre>
+              </details>
+            ) : (
+              <div key={i} className="chat-bubble">
+                <Markdown text={"text" in ev ? ev.text : ""} />
+              </div>
+            ),
+          )}
+        </div>
+        {r.k === "user" && (
+          <span className="avatar" title={person || undefined}>
+            {person.slice(0, 2) || "U"}
+          </span>
+        )}
+      </div>,
+    );
+  };
+  for (const ev of events) {
+    const side = ev.k === "user" ? "user" : ev.k === "agent" || ev.k === "wrote" ? "agent" : null;
+    if (side) {
+      if (runs[0]?.k !== side) {
+        flush();
+        runs.push({ k: side, items: [] });
+      }
+      runs[0]!.items.push(ev);
+      continue;
+    }
+    flush();
+    if (ev.k === "compact")
+      out.push(
+        <details key={out.length} className="chat-compact">
+          <summary className="chat-marker">Context compacted · summary</summary>
+          <pre className="code">{ev.text}</pre>
+        </details>,
+      );
+    else
+      out.push(
+        <div key={out.length} className="chat-marker">
+          {ev.k === "interrupt" ? "Request interrupted" : "Middle of a long session left out"}
+        </div>,
+      );
+  }
+  flush();
+  return <div className="card-pad chat">{out}</div>;
 }
 
 /** `Dana Whitfield (Globex, VP Operations): …`: a turn of a conversation, with an optional role. */
