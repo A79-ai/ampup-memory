@@ -1,7 +1,8 @@
 #!/bin/sh
 # Installs ampup-memory-client, what the AmpUp Memory plugins run (the sign-in, the hooks and the MCP bridge, a few
-# MB), from the public GitHub releases of A79-ai/ampup-memory, for this machine: macOS on Apple Silicon or Intel, or
-# Linux on arm64 or x86_64. Client releases are the tags client-v* (the server's are v*); with no version named, it
+# MB), from the public GitHub releases of A79-ai/ampup-memory, for this machine: macOS on Apple Silicon or Intel,
+# Linux on arm64 or x86_64, or Windows on x86_64 (arm64 too, emulated), run by Git Bash (Git for Windows' sh, which
+# Claude Code runs its hooks with there). Client releases are the tags client-v* (the server's are v*); with no version named, it
 # installs the newest client release that has a build for this machine (pre-releases only when named). Releases from
 # before the rename name their archive memstore-client-<target>.tar.gz, and it takes those too.
 #
@@ -27,16 +28,21 @@ dir=${AMPUP_MEMORY_INSTALL_DIR:-${MEMSTORE_INSTALL_DIR:-$HOME/.local/bin}}
 from=${AMPUP_MEMORY_INSTALL_FROM:-${MEMSTORE_INSTALL_FROM:-}}
 want_version=${AMPUP_MEMORY_VERSION:-${MEMSTORE_VERSION:-}}
 
+# The binary's file name ends in .exe on Windows.
+exe=
 case "$(uname -s)" in
   Darwin) os=apple-darwin ;;
   Linux) os=unknown-linux-gnu ;;
-  *) echo "ampup-memory-client builds for macOS and Linux only, not $(uname -s)" >&2; exit 1 ;;
+  MINGW* | MSYS* | CYGWIN*) os=pc-windows-msvc exe=.exe ;;
+  *) echo "ampup-memory-client builds for macOS, Linux and Windows only, not $(uname -s)" >&2; exit 1 ;;
 esac
 case "$(uname -m)" in
   arm64 | aarch64) arch=aarch64 ;;
   x86_64 | amd64) arch=x86_64 ;;
   *) echo "ampup-memory-client builds for arm64 and x86_64 only, not $(uname -m)" >&2; exit 1 ;;
 esac
+# Windows on Arm runs the x86_64 build, emulated: there is no arm64 one.
+[ "$os" != pc-windows-msvc ] || arch=x86_64
 # A shell under Rosetta reports x86_64 on Apple Silicon, where the arm64 build runs natively; an Intel Mac gets the
 # x86_64 build.
 if [ "$os" = apple-darwin ] && [ "$arch" = x86_64 ] && [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
@@ -149,7 +155,7 @@ fi
 
 mkdir -p "$tmp/out" "$dir"
 tar -xzf "$tmp/$asset" -C "$tmp/out"
-bin=$tmp/out/ampup-memory-client
+bin=$tmp/out/ampup-memory-client$exe
 [ -f "$bin" ] || bin=$tmp/out/memstore-client
 # Moved into place whole: a hook running the old copy keeps it, the next one runs the new.
 mv "$bin" "$dir/ampup-memory-client.new"
@@ -159,10 +165,21 @@ chmod 755 "$dir/ampup-memory-client.new"
 if [ "$os" = apple-darwin ] && ! codesign --verify -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13]' "$dir/ampup-memory-client.new" 2>/dev/null; then
   xattr -d com.apple.quarantine "$dir/ampup-memory-client.new" 2>/dev/null || true
 fi
-mv -f "$dir/ampup-memory-client.new" "$dir/ampup-memory-client"
-# The old name, for what still runs it (an older plugin, a script): a link, so it is always this one.
-ln -sf ampup-memory-client "$dir/memstore-client.new" && mv -f "$dir/memstore-client.new" "$dir/memstore-client"
-echo "installed $("$dir/ampup-memory-client" --version) to $dir/ampup-memory-client (and memstore-client, its old name)"
+if [ -n "$exe" ]; then
+  # Windows won't replace a program while it runs (the MCP server runs it all session), but it will rename it: the
+  # old one is moved aside, and removed by the next install once nothing runs it.
+  rm -f "$dir"/ampup-memory-client.old-*.exe 2>/dev/null || true
+  [ ! -e "$dir/ampup-memory-client.exe" ] || mv -f "$dir/ampup-memory-client.exe" "$dir/ampup-memory-client.old-$$.exe"
+  mv -f "$dir/ampup-memory-client.new" "$dir/ampup-memory-client.exe"
+  # Gone at once where nothing runs it (Windows refuses to remove a running program: that one waits).
+  rm -f "$dir/ampup-memory-client.old-$$.exe" 2>/dev/null || true
+  echo "installed $("$dir/ampup-memory-client.exe" --version) to $dir/ampup-memory-client.exe"
+else
+  mv -f "$dir/ampup-memory-client.new" "$dir/ampup-memory-client"
+  # The old name, for what still runs it (an older plugin, a script): a link, so it is always this one.
+  ln -sf ampup-memory-client "$dir/memstore-client.new" && mv -f "$dir/memstore-client.new" "$dir/memstore-client"
+  echo "installed $("$dir/ampup-memory-client" --version) to $dir/ampup-memory-client (and memstore-client, its old name)"
+fi
 case ":$PATH:" in
   *":$dir:"*) ;;
   *) echo "(the plugins find it there; to run it yourself, add $dir to your PATH)" ;;

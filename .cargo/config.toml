@@ -9,3 +9,11 @@ RUST_MIN_STACK = "33554432"
 # suite never calls an embeddings API (src/search/embed.rs: an OpenRouter or OpenAI key otherwise picks that API). Set
 # AMPUP_MEMORY_EMBED to choose otherwise; the built binary has no such pin.
 AMPUP_MEMORY_EMBED = "local"
+
+# Windows: the C runtime linked in, not loaded from VCRUNTIME140.dll, which a fresh Windows (Windows Server, a new
+# laptop without the Visual C++ Redistributable) doesn't have: there ampup-memory-client exited at once with
+# STATUS_DLL_NOT_FOUND (0xC0000135) and printed nothing, so the plugin's MCP server never connected.
+[target.'cfg(all(windows, target_env = "msvc"))']
+# /Brepro: the same source builds the same bytes (no timestamp), so CI can check the plugin's committed Windows
+# launcher (crates/ampup-memory-launcher) is the build of its source.
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/Brepro"]

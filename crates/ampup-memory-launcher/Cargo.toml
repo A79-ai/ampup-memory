@@ -1,0 +1,15 @@
+[package]
+name = "ampup-memory-launcher"
+version = "0.1.0"
+edition = "2024"
+description = "The Claude Code plugin's MCP server on Windows: runs the plugin's launcher script with Git Bash"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+# No dependencies: its binary is committed to the plugin (plugins/ampup-memory/bin/ampup-memory-client.exe), and CI
+# builds it again and checks the committed one is that build.
+[[bin]]
+name = "ampup-memory-launcher"
+path = "src/main.rs"

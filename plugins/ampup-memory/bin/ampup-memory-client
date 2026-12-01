@@ -20,6 +20,9 @@
 #                                where the server offers sign-up, make your own). Not a member of the org yet:
 #                                asks to join it, and its admins are emailed to approve
 #
+# On Windows, Claude Code runs the hooks with Git Bash, which runs this script, but starts the MCP server itself, with
+# no shell: there bin/ampup-memory-client.exe beside it (crates/ampup-memory-launcher) runs this script with Git Bash.
+#
 # Grok Bot (`--harness grok`, the ampup-memory-grok plugin) runs its sessions on a fresh cloud computer, often a new
 # one each time, where "on from the next session" would mean never: there a session's start installs the client
 # first (a few seconds; the hook allows 90) and then runs it, so the memory is on from the first session.
@@ -30,7 +33,12 @@
 #
 # Each AMPUP_MEMORY_* variable is also read under its old name (MEMSTORE_*) when the new one isn't set.
 default_server=
-here=$(cd "$(dirname "$0")" && pwd)
+# Every hook runs this, on every tool call: the common path forks nothing (no $(...), no uname), as each fork costs
+# tens of milliseconds in Git Bash on Windows.
+case $0 in
+  /* | [A-Za-z]:/*) here=${0%/*} ;;
+  *) here=$(cd "$(dirname "$0")" && pwd) ;;
+esac
 # The data directory, as the client finds it: ~/.ampup-memory, or ~/.memstore where moving it failed.
 state=$HOME/.ampup-memory
 [ -e "$state" ] || [ ! -d "$HOME/.memstore" ] || state=$HOME/.memstore
@@ -46,6 +54,12 @@ if [ -z "$port" ] && [ -f "$state/personal.json" ]; then
 fi
 port=${port:-8080}
 dir=${AMPUP_MEMORY_INSTALL_DIR:-${MEMSTORE_INSTALL_DIR:-$HOME/.local/bin}}
+# Windows (Claude Code runs the hooks there with Git Bash): the client is ampup-memory-client.exe.
+exe=
+case ${OSTYPE:-} in
+  msys* | cygwin*) exe=.exe ;;
+  "") case "$(uname -s)" in MINGW* | MSYS* | CYGWIN*) exe=.exe ;; esac ;;
+esac
 # The installer's lock and log, in the user's own directory: never a fixed name in a shared /tmp.
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/ampup-memory
 
@@ -56,14 +70,14 @@ is_client() {
 }
 
 find_bin() {
-  for b in "$dir/ampup-memory-client" "$(command -v ampup-memory-client 2>/dev/null)"; do
+  for b in "$dir/ampup-memory-client$exe" "$(command -v ampup-memory-client 2>/dev/null)"; do
     is_client "$b" && { echo "$b"; return; }
   done
 }
 
 # The client under its old name, installed before the rename: used only until ampup-memory-client is.
 find_old_bin() {
-  for b in "$dir/memstore-client" "$(command -v memstore-client 2>/dev/null)"; do
+  for b in "$dir/memstore-client$exe" "$(command -v memstore-client 2>/dev/null)"; do
     is_client "$b" && { echo "$b"; return; }
   done
 }
@@ -107,7 +121,11 @@ update() {
   AMPUP_MEMORY_VERSION=$latest install
 }
 
-bin=$(find_bin)
+# The client where the installer puts it, checked without a subshell; anywhere else, find_bin looks.
+bin=$dir/ampup-memory-client$exe
+if ! [ -x "$bin" ] || { [ -z "$exe" ] && [ "$(head -c 2 "$bin" 2>/dev/null)" = '#!' ]; }; then
+  bin=$(find_bin)
+fi
 if [ -n "$bin" ] && [ "$1 $2" = "hook session-start" ] && ! selfupdates "$bin"; then
   (update "$bin" 60 </dev/null >/dev/null 2>&1 &)
 fi
@@ -190,6 +208,10 @@ if [ "$1" = login ]; then
   if [ -z "$server" ]; then
     # No team server: the hooks and the MCP server use a local one (ampup-memory serve --local), which serves only
     # this machine and needs no sign-in.
+    if [ -n "$exe" ]; then
+      echo "Name your team's server: /ampup-memory:login <server> --org <org>, or set AMPUP_MEMORY_URL and AMPUP_MEMORY_ORG. On Windows the memory is a team's server: the local one (ampup-memory serve --local) doesn't run there." >&2
+      exit 1
+    fi
     if [ -n "$personal" ]; then
       echo "Personal mode is on, so the memory is the local server on this machine (http://127.0.0.1:$port, started by the next session, or with: ampup-memory serve org $port --local --background), which needs no sign-in. To use a team's server instead: AMPUP_MEMORY_PERSONAL=0, then /ampup-memory:login <server> --org <org>."
       exit 0
