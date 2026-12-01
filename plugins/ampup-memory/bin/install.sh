@@ -184,4 +184,9 @@ case ":$PATH:" in
   *":$dir:"*) ;;
   *) echo "(the plugins find it there; to run it yourself, add $dir to your PATH)" ;;
 esac
-echo "next: sign in with /ampup-memory:login in Claude Code, or ampup-memory-client join <your team's server> --org <your org>; with no team server, run a local one (ampup-memory serve --local), which needs no sign-in"
+if [ -n "$exe" ]; then
+  # No local server is built for Windows.
+  echo "next: sign in with /ampup-memory:login in Claude Code, or ampup-memory-client join <your team's server> --org <your org>"
+else
+  echo "next: sign in with /ampup-memory:login in Claude Code, or ampup-memory-client join <your team's server> --org <your org>; with no team server, run a local one (ampup-memory serve --local), which needs no sign-in"
+fi

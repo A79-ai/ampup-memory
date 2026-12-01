@@ -88,13 +88,29 @@ install() {
   lock=$cache/install.lock
   # A lock an install killed midway left behind doesn't block the next for good.
   find "$lock" -maxdepth 0 -mmin +10 -exec rmdir {} \; 2>/dev/null
-  mkdir "$lock" 2>/dev/null || return 1
+  # 2: another install is running (install_wait waits for it).
+  mkdir "$lock" 2>/dev/null || return 2
   trap 'rmdir "$lock" 2>/dev/null' EXIT
   sh "$here/install.sh" >"$cache/install.log" 2>&1
   status=$?
   rmdir "$lock" 2>/dev/null
   trap - EXIT
   return $status
+}
+
+# The MCP server and the commands can't run without the client. Where another install is running (a session's start
+# installs in the background, and Claude Code may start the MCP server while it does), they wait for it rather than
+# fail: a failed MCP server stays off for 15 minutes. At most 25 seconds, inside Claude Code's 30 for an MCP server.
+install_wait() {
+  install
+  status=$?
+  [ $status = 2 ] || return $status
+  i=0
+  while [ $i -lt 25 ] && [ -d "$cache/install.lock" ] && [ -z "$(find_bin)" ]; do
+    sleep 1
+    i=$((i + 1))
+  done
+  [ -n "$(find_bin)" ] || install
 }
 
 # A client from v0.1.7 on keeps itself current (hourly at a session's start, and before every sign-in), so this
@@ -184,7 +200,7 @@ if [ -z "$bin" ]; then
       exit 0
       ;;
   esac
-  install && bin=$(find_bin)
+  install_wait && bin=$(find_bin)
   # Where the install failed, the old client still serves, signed in as before.
   [ -n "$bin" ] || bin=$old
   [ -n "$bin" ] || {
