@@ -98,6 +98,8 @@ characters, occurs in the text.
   that changed) ends it. For a memory whose texts restate what changed and that no aggregation summarises; off, every
   fact read is kept and nothing is ended.
 - `"writer": {"id": "person:me", "names": [...]}` files every fact about the episodes' one writer under that id.
+- `"conflicts": true` keeps facts that disagree apart where the team's or org's `conflicts` setting doesn't say:
+  for a memory with no directory to hold the setting, such as a personal one a local server keeps.
 - `"style": "statements"` writes each fact as one self-contained sentence under one subject, its predicate a kind
   (`decision`, `commitment`, `plan`, `fix`, …).
 - Each episode is read once per schema version. `ampup-memory backfill <scope>` reads the history with the schema as it
@@ -113,8 +115,12 @@ Every fact has an origin, read from the episodes it cites: `observed` (a record 
 document loaded), `stated` (a person's words: a call, an email, a chat message) or `agent` (an agent's
 `remember_memory` note, a message a bot or an app posted). A fact only an agent wrote never ends one that was
 observed or stated, only another agent's: the model's `supersedes` is kept as `conflicts` where the scope keeps
-them, else as new. Search ranks it a little below what was observed or stated and says so beside it ("an agent
-concluded, 2026-11-12"; `origin` in JSON).
+them, else as new. A note a connected app sent a local server ends only that app's own earlier facts: anything
+another source gave is kept in conflict with it, and so is another value of one answer (a job, a city) whatever the
+model called it. Recorded in conflict, an agent's newer value doesn't replace the older at read time: the older
+stays current, marked with the dispute, until the person settles it (`resolve_conflict`, Studio's Review). Search
+ranks an agent's fact a little below what was observed or stated and says so beside it ("an agent concluded,
+2026-11-12"; `origin` in JSON).
 
 Saying something again is no news. A new fact that gives the value an open fact gives, in the same words or in
 others, is a repeat from any source and however much later: the known fact keeps the time it was first stated, and

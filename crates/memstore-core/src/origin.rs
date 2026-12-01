@@ -7,7 +7,10 @@
 //! remembers what it concluded would otherwise find its conclusion next time as a fact, restate it, and
 //! remember it again, until one wrong guess reads as many confirmations. So a fact whose words only an agent
 //! wrote is labelled where it is served, ranks a little below what was observed or stated, and never ends or
-//! replaces a fact something else observed or stated ([`may_end`]): it may end another agent's.
+//! replaces a fact something else observed or stated ([`may_end`]): it may end another agent's. A note a connected
+//! app sent a local server ([`APP`]) ends only that app's own earlier facts. Where the scope keeps conflicts, an
+//! agent's value recorded in conflict with one that was there before doesn't replace it at read time either: the
+//! older stays current until the person settles the two ([`crate::Vis::waits`]).
 //!
 //! - **agent**: an agent's note (`remember_memory`, `/remember`, `close_memory`'s reason, a run's trace, a
 //!   session's record), what the engine itself wrote from what it read (compiled skills, learned advice, a
@@ -169,6 +172,20 @@ fn remembered(source: &str) -> Option<&str> {
     Some(&rest[end + 1..])
 }
 
+/// What follows the author in the source of a note a connected app sent a local server and its person approved
+/// (`mcp:remember_memory:<author>:app:<key name>:<source>`, the app named by the key it was paired with).
+pub const APP: &str = "app:";
+
+/// The part of `source` that names the app whose approved note it is ([`APP`]), up to and with the `:` after the
+/// app's key name: `mcp:remember_memory:service caller:app:gemini:`. Every note that app sent starts with it. None
+/// for any other source.
+pub fn app_of(source: &str) -> Option<&str> {
+    let rest = remembered(source)?;
+    let key = rest.strip_prefix(APP)?;
+    let end = key.find(':').filter(|&n| n > 0)?;
+    Some(&source[..source.len() - key.len() + end + 1])
+}
+
 /// Whether `rest`, what follows a person in a source, is what they added themselves in Studio: a fact ([`ADDED`])
 /// or text they pasted or uploaded ([`LEARNED`]).
 pub fn added(rest: &str) -> bool {
@@ -248,7 +265,8 @@ pub fn of_fact(f: &Fact, of_episode: impl Fn(&str) -> Option<Origin>) -> Option<
 }
 
 /// Whether a fact of origin `by` may end or replace one of origin `old` (None: not known): an agent's only another
-/// agent's. Anything else may end anything.
+/// agent's. Anything else may end anything. A connected app's note ends less still: only what that same app said
+/// before ([`app_of`]), never the person's own words or another program's, whatever their origin.
 pub fn may_end(by: Origin, old: Option<Origin>) -> bool {
     by != Origin::Agent || old == Some(Origin::Agent)
 }

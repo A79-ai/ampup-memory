@@ -77,17 +77,27 @@ pub fn from_env() -> bool {
 }
 
 /// Whether `scope` records conflicts and its reads mark them: its team's `conflicts` setting, else its org's, else
-/// [`ENV`]. Off unless one of them turns it on, as the directory requests are signed in by has it
-/// ([`Store::directory_behind`]). A directory that can't be read now answers as this server last read
-/// it, and off before it ever has: never [`ENV`] alone, which a scope's own setting may contradict, so an error can't
-/// turn the setting over for one run.
+/// [`ENV`] or its schema's `extract.conflicts` (a memory with no directory to hold the setting, such as a personal
+/// one a local server keeps, turns it on there). Off unless one of them turns it on, as the directory requests are
+/// signed in by has it ([`Store::directory_behind`]). A directory that can't be read now answers as this server
+/// last read it, and off before it ever has: never [`ENV`] or the schema alone, which a scope's own setting may
+/// contradict, so an error can't turn the setting over for one run.
 pub async fn on(store: &Store, scope: &crate::Scope) -> bool {
+    let default = || async {
+        from_env()
+            || store
+                .write_schema(scope, crate::MAIN)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.extract.as_ref().is_some_and(|x| x.conflicts))
+    };
     match store.directory_behind().await {
-        Ok(d) => d.dir.marks_conflicts(scope),
-        Err(_) => store
-            .directory_held()
-            .await
-            .is_some_and(|d| d.dir.marks_conflicts(scope)),
+        Ok(d) => d.dir.marks_conflicts(scope, default().await),
+        Err(_) => match store.directory_held().await {
+            Some(d) => d.dir.marks_conflicts(scope, default().await),
+            None => false,
+        },
     }
 }
 
@@ -114,7 +124,7 @@ pub fn record_of(ep: &crate::Episode) -> Option<(&str, &str)> {
 // with a schema, accumulates, as the schema's own reads take it ([`crate::query::schema::Schema::card`]): only a
 // scope with no schema at all has nothing to go by but the value's shape.
 /// Whether `f` is one answer two sources can disagree on: a predicate the scope's schema, else the episode types'
-/// catalogs, declare as holding one value that is not free text or a reference; in a scope with no schema, an
+/// catalogs, declare as holding one value that is not free text; in a scope with no schema, an
 /// undeclared one whose value is a short label. Never one the engine keeps (`_alias`).
 pub fn one_value(schema: Option<&crate::query::schema::Schema>, f: &Fact) -> bool {
     if f.predicate.starts_with('_') {
@@ -146,11 +156,12 @@ pub fn one_value(schema: Option<&crate::query::schema::Schema>, f: &Fact) -> boo
     }
 }
 
-/// Whether a declared predicate holds one answer: one value at a time, not a list, and not free text or a reference
-/// (notes and links, not one answer that two sources can disagree on).
+/// Whether a declared predicate holds one answer: one value at a time, not a list, and not free text (notes, not one
+/// answer that two sources can disagree on). A reference that holds one (where someone lives, who they work for) is
+/// one answer, as a date or an amount is.
 fn holds_one(p: &crate::query::schema::PredicateDef) -> bool {
     use crate::query::schema::{Card, ValueType};
-    !p.list && p.card != Card::Many && !matches!(p.value, ValueType::Text | ValueType::Ref)
+    !p.list && p.card != Card::Many && p.value != ValueType::Text
 }
 
 /// Whether the episode types' catalogs take `(ty, predicate)` for one answer, if any declares it: only where every one

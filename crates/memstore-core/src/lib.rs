@@ -3546,11 +3546,38 @@ impl Vis {
     }
 
     /// How a version of a one-valued attribute ranks at `t`: the newest wins, save that a version a live decision
-    /// approved wins over every version none approves, newer or not (the newest approved one among them). A reader
-    /// ranks only the versions it may read (callers compare what [`Vis::allows`] lets through), so one who can't
-    /// read the approved version gets the newest it can.
-    pub fn rank<'a>(&self, f: &'a Fact, t: i64) -> (bool, i64, &'a str) {
-        (self.approved_at(f, t), f.valid_from, f.fact_id.as_str())
+    /// approved wins over every version none approves, newer or not (the newest approved one among them), and a
+    /// version that only waits ([`Vis::waits`]) loses to every version that doesn't. A reader ranks only the
+    /// versions it may read (callers compare what [`Vis::allows`] lets through), so one who can't read the approved
+    /// version gets the newest it can.
+    pub fn rank<'a>(&self, f: &'a Fact, t: i64) -> (bool, bool, i64, &'a str) {
+        (
+            self.approved_at(f, t),
+            !self.waits(f, t),
+            f.valid_from,
+            f.fact_id.as_str(),
+        )
+    }
+
+    /// Whether `f` waits at `t` behind a value it disputes: only an agent wrote its words ([`origin`]), and it was
+    /// recorded in conflict with a fact that was there before it ([`conflicts`]: the record names that one first),
+    /// which nothing has ended by `t`. An agent's conclusion is no evidence that what was observed or stated
+    /// stopped being true, so its newer value doesn't replace the older at read time: the older stays current, a
+    /// read marks the dispute on it, and the person settles it (`resolve_conflict`, which ends one of the two).
+    pub fn waits(&self, f: &Fact, t: i64) -> bool {
+        let before = self.conflicts_of(&f.fact_id).iter().filter(|o| {
+            self.documents
+                .versions
+                .contains_key(&format!("{}{o}/{}", conflicts::PREFIX, f.fact_id))
+        });
+        let open = |o: &str| {
+            !self.retracted_facts.contains(o)
+                && self
+                    .closures
+                    .get(o)
+                    .is_none_or(|c| c.iter().all(|(end, _)| *end > t))
+        };
+        before.into_iter().any(|o| open(o)) && self.fact_origin(f) == Some(origin::Origin::Agent)
     }
 
     /// Whether, by `t`, a merge set this version aside for the other side's value of its key: a closure the
@@ -6023,7 +6050,7 @@ impl Store {
 
     /// The schema to check a write against: the cached visibility's when there is one (schemas
     /// change rarely, and `set_schema` refreshes this store's cache), else a fresh read.
-    async fn write_schema(
+    pub(crate) async fn write_schema(
         &self,
         scope: &Scope,
         branch: &str,

@@ -3393,8 +3393,9 @@ pub type VersionKey = (String, String);
 /// ends. History is read (superseded rows live in the closed part): when the keys of one predicate
 /// are more than a chunk and their entities are all of type `ty`, in one scan of that type's
 /// versions of the predicate; the other keys, by the key index, a chunk of keys per scan.
-/// How a version ranks among its key's ([`crate::Vis::rank`]): approved by a live decision, then newest.
-pub type VersionRank = (bool, i64, String);
+/// How a version ranks among its key's ([`crate::Vis::rank`]): approved by a live decision, then not waiting
+/// behind a value it disputes, then newest.
+pub type VersionRank = (bool, bool, i64, String);
 
 pub async fn newest_versions(
     store: &Store,
@@ -3454,8 +3455,8 @@ pub async fn newest_versions(
             }
             // The type scan reads entities no key names.
             let v = {
-                let (approved, from, id) = vis.rank(&f, t);
-                (approved, from, id.to_string())
+                let (approved, current, from, id) = vis.rank(&f, t);
+                (approved, current, from, id.to_string())
             };
             let key = (f.entity, f.predicate);
             if !keys.contains(&key) {
@@ -4729,7 +4730,7 @@ async fn ranked(
         one(f)
             && newest
                 .get(&(f.entity.clone(), f.predicate.clone()))
-                .is_some_and(|(a, from, id)| (*a, *from, id.as_str()) > vis.rank(f, rank_at))
+                .is_some_and(|(a, c, from, id)| (*a, *c, *from, id.as_str()) > vis.rank(f, rank_at))
     };
     // Looks up the keys of one-valued hits not looked up yet; returns how many hits are current.
     let settle = async |newest: &mut HashMap<VersionKey, VersionRank>,
@@ -4955,7 +4956,7 @@ async fn ranked(
             h.parts.similarity = h.distance.map(|d| (1.0 - d / 2.0).max(0.0));
             let by = newest
                 .get(&(h.fact.entity.clone(), h.fact.predicate.clone()))
-                .map(|(_, _, id)| id.clone())
+                .map(|(_, _, _, id)| id.clone())
                 .unwrap_or_default();
             missed.push(Miss {
                 hit: h,

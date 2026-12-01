@@ -141,6 +141,11 @@ pub struct Extract {
     /// aggregation derives. Off (the default), every fact read is kept and nothing is ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconcile: bool,
+    /// Whether the scope keeps facts that disagree apart ([`crate::conflicts`]) where its team's or org's
+    /// `conflicts` setting doesn't say: a memory that one server's caller keeps, with no directory to hold the
+    /// setting (a personal memory), turns it on here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflicts: bool,
     /// A cap once set on how many subjects not yet in memory one episode may name:
     /// read so a schema version that set it still parses, never applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]

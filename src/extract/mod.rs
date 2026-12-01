@@ -33,6 +33,9 @@
 //! fact from the episode's own source is never in conflict with it: that source saying otherwise corrects itself.
 //! A fact from a text only an agent wrote ([`crate::origin`]) never ends one something observed or stated: the
 //! model's `supersedes` is kept as `conflicts` where the scope keeps them, else as `new`. It may end another agent's.
+//! A connected app's approved note ([`crate::origin::app_of`]) ends only what that app said before: anything else it
+//! would end, and another value it gives of one answer another source gave, is recorded in conflict where the scope
+//! keeps them, and its value then waits behind the known one at read time ([`crate::Vis::waits`]).
 //!
 //! An episode the model refuses (a 4xx other than 401 to 404, 408 and 429, a reply with no JSON text), or whose
 //! body can't be read, is tried [`crate::EXTRACT_TRIES`] times across runs and then given up on. An API that is
@@ -2278,7 +2281,13 @@ impl Extractor {
                 }
             }
         }
-        if let (true, Some(who)) = (conflicts && !only_conflicts, readers.first()) {
+        // A connected app's note ends only what that app said before ([`crate::origin::app_of`]): where the known
+        // facts were stated is read for it too.
+        let app = crate::origin::app_of(&ep.source);
+        if let (true, Some(who)) = (
+            (conflicts || app.is_some()) && !only_conflicts,
+            readers.first(),
+        ) {
             let ids: Vec<String> = existing
                 .iter()
                 .flat_map(|f| f.source_episodes.iter().cloned())
@@ -2369,7 +2378,18 @@ impl Extractor {
         // A value a person's live decision approved is theirs to change: a new text that says otherwise is in
         // conflict with it where the scope keeps conflicts, and else kept beside it, never ending it. So is a fact
         // something observed or stated, to a new fact only an agent wrote ([`crate::origin::may_end`]): an agent's
-        // conclusion is no evidence that what was recorded stopped being true.
+        // conclusion is no evidence that what was recorded stopped being true. And any fact another source gave, to
+        // a connected app's note: it ends only what that app said before. Recorded in conflict, the new value waits
+        // behind the known one at read time ([`crate::Vis::waits`]) until the person settles the two.
+        let same_app = |old: &Fact| {
+            app.is_some_and(|a| {
+                !old.source_episodes.is_empty()
+                    && old
+                        .source_episodes
+                        .iter()
+                        .all(|e| sources.get(e).is_some_and(|(s, _)| s.starts_with(a)))
+            })
+        };
         enum Verdict<'a> {
             Same(&'a Fact),
             Ends(&'a Fact),
@@ -2404,14 +2424,36 @@ impl Extractor {
                 _ => Verdict::New,
             };
             let by = crate::origin::Origin::of_cited(ep, f.cite.as_deref());
+            // Kept in conflict because it may not end the known fact: recorded whatever the episode's cap.
+            let mut defends = false;
             let verdict = match verdict {
                 Verdict::Ends(old)
                     if main.approved_at(old, i64::MAX)
-                        || !crate::origin::may_end(by, main.fact_origin(old)) =>
+                        || !crate::origin::may_end(by, main.fact_origin(old))
+                        || (app.is_some() && !same_app(old)) =>
                 {
+                    defends = true;
                     match conflicts {
                         true => Verdict::Disputes(old),
                         false => Verdict::New,
+                    }
+                }
+                // An app's note giving another value of one answer another source gave (a job, a city) is in
+                // conflict with it, whatever the model called it: kept beside it, the newer would replace it at read
+                // time all the same.
+                Verdict::New
+                    if conflicts && app.is_some() && crate::conflicts::one_value(schema, &f) =>
+                {
+                    match k
+                        .iter()
+                        .filter(|o| !same_app(o) && squash(&o.value) != squash(&f.value))
+                        .max_by_key(|o| (o.valid_from, o.fact_id.clone()))
+                    {
+                        Some(old) => {
+                            defends = true;
+                            Verdict::Disputes(old)
+                        }
+                        None => Verdict::New,
                     }
                 }
                 v => v,
@@ -2458,7 +2500,7 @@ impl Extractor {
                 }
                 // Both kept, and a record that they disagree: reads that serve one say what the other says.
                 Verdict::Disputes(old) => {
-                    self.dispute(&mut out, schema, ep, old, &f);
+                    self.dispute(&mut out, schema, ep, old, &f, defends);
                     out.facts.push(f);
                 }
                 Verdict::New => out.facts.push(f),
@@ -2496,7 +2538,8 @@ impl Extractor {
 
     /// Records that `new`, from `ep`, is in conflict with the known fact `old`, unless their attribute holds more
     /// than one value (`schema`, [`crate::conflicts::one_value`]: both are true, kept side by side), or the episode
-    /// has already recorded as many as it may or that pair.
+    /// has already recorded that pair, or as many as it may: but for one that `defends` the known fact from a new
+    /// one that may not end it (an agent's, a connected app's), which waits behind it only once recorded.
     fn dispute(
         &self,
         out: &mut Read,
@@ -2504,6 +2547,7 @@ impl Extractor {
         ep: &Episode,
         old: &Fact,
         new: &Fact,
+        defends: bool,
     ) {
         if !crate::conflicts::one_value(schema, new) {
             return;
@@ -2516,7 +2560,7 @@ impl Extractor {
         {
             return;
         }
-        if out.records.len() == MAX_CLOSURES {
+        if out.records.len() >= MAX_CLOSURES && !defends {
             eprintln!(
                 "extract {}: would record more than {MAX_CLOSURES} known facts in conflict; kept as new",
                 ep.episode_id
@@ -2549,7 +2593,7 @@ impl Extractor {
             if let Some(old) = known.iter().find(|k| k.fact_id == *other)
                 && squash(&old.value) != squash(&new.value)
             {
-                self.dispute(out, schema, ep, old, new);
+                self.dispute(out, schema, ep, old, new, false);
             }
         }
     }

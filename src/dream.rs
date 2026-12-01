@@ -1500,7 +1500,7 @@ async fn run_inner(
         .filter_map(|entry| {
             let who = audience(std::slice::from_ref(&entry)).pop()?;
             let mut open: Vec<&Fact> = vec![];
-            let mut newest: HashMap<(&str, &str), (bool, i64, &str)> = HashMap::new();
+            let mut newest: HashMap<(&str, &str), (bool, bool, i64, &str)> = HashMap::new();
             for (c, f) in &v.facts {
                 if !v.vis.allows(c, f, &who, None) {
                     continue;
@@ -1515,8 +1515,10 @@ async fn run_inner(
                     *n = (*n).max(v.vis.rank(f, now));
                 }
             }
-            let current: HashSet<String> =
-                newest.values().map(|(_, _, id)| id.to_string()).collect();
+            let current: HashSet<String> = newest
+                .values()
+                .map(|(_, _, _, id)| id.to_string())
+                .collect();
             Some((entry, who, open, current))
         })
         .collect();
