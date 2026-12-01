@@ -282,6 +282,22 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// AmpUp Memory's skills, for an agent that reaches the memory over MCP: `ampup-memory skills export --app
+    /// cursor --dir .` writes them where the agent reads skills or rules in that project (no `--dir`: prints them).
+    /// `hooks install` puts them in the agent's user config itself. `skills list` names the apps
+    Skills {
+        /// export, list, or generate (the Claude Code and Grok plugins' skills in this checkout, from the template)
+        action: String,
+        /// export: the agent (`skills list` names them)
+        #[arg(long)]
+        app: Option<String>,
+        /// export: the project to write into (else print); generate: the checkout (else the current directory)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// generate: change nothing, and fail if a plugin's skills differ from the template's
+        #[arg(long)]
+        check: bool,
+    },
     /// A coding agent's hook (`ampup-memory hooks install` registers them; the Claude Code plugin too):
     /// session-start, prompt, stop, session-end or status, reading the hook's JSON on stdin and talking to
     /// AMPUP_MEMORY_URL; `outcome good|bad [why]` rates the session's run (`/ampup-memory:outcome`). Never fails the
@@ -2624,6 +2640,20 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let store = local_store(dir).await?;
             return aggregate(&store, scope, *now, subject.as_deref(), *dry_run, *show).await;
         }
+        Cmd::Skills {
+            action,
+            app,
+            dir,
+            check,
+        } => {
+            return memstore::hook_install::skills::cli(
+                memstore::naming::BIN,
+                action,
+                app.as_deref(),
+                dir.as_deref(),
+                *check,
+            );
+        }
         Cmd::Hooks {
             action,
             harness,
@@ -3460,6 +3490,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Preflight(_)
         | Cmd::SupportBundle { .. }
         | Cmd::Hooks { .. }
+        | Cmd::Skills { .. }
         | Cmd::Service(_)
         | Cmd::Sources(_)
         | Cmd::Studio { .. }

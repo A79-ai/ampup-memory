@@ -14,6 +14,10 @@
 //! Every harness records its sessions as runs when they compact or end, as the Claude Code plugin does; its
 //! session-end hook hands the work to a copy of itself, so a harness's short session-end budget never cuts it off.
 //!
+//! Each also gets AmpUp Memory's skills (advice, recall, remember) where it reads skills or rules in its user config:
+//! Agent Skills in its own skills directory, else a rules file of its own (Kiro's steering, Cline's rules), else a
+//! block in its own AGENTS.md (Codex). See [`skills`].
+//!
 //! Claude Code installs through its plugin (`/plugin install ampup-memory@ampup-memory`) instead.
 //!
 //! Everything else in those files is kept: the installer adds its own entries (every hook command it writes runs
@@ -29,6 +33,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::hook::Harness;
+
+pub mod skills;
 
 /// What an install or uninstall did to one file.
 #[derive(Debug)]
@@ -429,18 +435,22 @@ fn prune(doc: &mut Value, key: &str) {
 
 /// The server's MCP endpoint, naming the org and team (`AMPUP_MEMORY_ORG`, `AMPUP_MEMORY_TEAM`) and scope
 /// (`AMPUP_MEMORY_SCOPE`) when set, so the org's own servers answer it. The server is `url`, else
-/// `AMPUP_MEMORY_URL`, else the server of the context `join` made (with its org and team), else the local one; the
-/// org is `org` where given.
+/// `AMPUP_MEMORY_URL`, else the server of the context `join` made (with its org and team), else the local one (at
+/// [`crate::local::url`]); the org is `org` where given. In personal mode ([`crate::local::personal`]) the saved
+/// sign-in is skipped, as the hooks skip it: the server is `url`, else `AMPUP_MEMORY_URL`, else the local one.
 fn mcp_url(url: Option<&str>, org: Option<&str>) -> String {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let ctx = crate::client::Config::load().ok().map(|c| c.context());
+    let ctx = match crate::local::personal() {
+        true => None,
+        false => crate::client::Config::load().ok().map(|c| c.context()),
+    };
     let ctx_get = |k: &str| ctx.as_ref().and_then(|c| c.get(k)).map(str::to_string);
     let ctx_server = ctx_get("server").map(|s| s.trim_end_matches('/').to_string());
     let base = url
         .map(String::from)
         .or_else(|| var("AMPUP_MEMORY_URL"))
         .or_else(|| ctx_server.clone())
-        .unwrap_or_else(|| crate::local::URL.into());
+        .unwrap_or_else(crate::local::url);
     let base = base.trim_end_matches('/');
     // The context's org and team name them on the context's own server only.
     let theirs = |k: &str| match ctx_server.as_deref() == Some(base) {
@@ -849,6 +859,8 @@ pub fn apply_with(
             done(path, changed, &format!("MCP server {verb}"));
         }
     }
+    // The skills, where the agent reads skills or rules: advice, recall and remember (its hooks run the session).
+    out.extend(skills::install(harness, &home, remove, dry)?);
     Ok(out)
 }
 
