@@ -61,9 +61,8 @@ body {
   text-decoration: none;
   min-width: 0;
 }
-.local-brand .logo {
-  --accent: var(--local-ink);
-  --accent-ink: var(--local-bg);
+.local-brand .ampup-mark {
+  color: var(--local-ink);
   flex: none;
 }
 .local-where {
