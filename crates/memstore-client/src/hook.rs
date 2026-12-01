@@ -5307,8 +5307,12 @@ pub fn condense(transcript: &str, repo: &str, session: &str) -> Option<(String, 
 
 /// A message's role and text from one transcript line of any harness: the line itself, or its `message`,
 /// `payload` or `item`, holding `role` and `content` (text, or blocks of `text` / `input_text` /
-/// `output_text`). Tool calls, their results and reasoning carry no such text and are skipped.
+/// `output_text`). Tool calls, their results and reasoning carry no such text and are skipped, and so is Claude
+/// Code's `api-request-blob`: a copy of messages already in the transcript, not something said again.
 fn message_of(v: &Value) -> Option<(&str, String)> {
+    if v["type"] == "api-request-blob" {
+        return None;
+    }
     for m in [v, &v["message"], &v["payload"], &v["item"]] {
         let Some(role) = m["role"].as_str() else {
             continue;
