@@ -485,7 +485,8 @@ fn prune(doc: &mut Value, key: &str) {
 /// (`AMPUP_MEMORY_SCOPE`) when set, so the org's own servers answer it. The server is `url`, else
 /// `AMPUP_MEMORY_URL`, else the server of the context `join` made (with its org and team), else the local one (at
 /// [`crate::local::url`]); the org is `org` where given. In personal mode ([`crate::local::personal`]) the saved
-/// sign-in is skipped, as the hooks skip it: the server is `url`, else `AMPUP_MEMORY_URL`, else the local one.
+/// sign-in is skipped, as the hooks skip it: the server is `url`, else `AMPUP_MEMORY_URL`, else the local one, and
+/// a server on this machine gets no org, team or scope from the environment.
 fn mcp_url(url: Option<&str>, org: Option<&str>) -> String {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let ctx = match crate::local::personal() {
@@ -505,15 +506,21 @@ fn mcp_url(url: Option<&str>, org: Option<&str>) -> String {
         true => ctx_get(k),
         false => None,
     };
+    // In personal mode a server on this machine is the person's own, serving its one org: the environment's org,
+    // team and scope are dropped for it, as the hooks drop them ([`crate::local::loopback`]).
+    let inherit = |k: &str| match crate::local::personal() && crate::local::loopback(base) {
+        true => None,
+        false => var(k),
+    };
     let org = org
         .map(String::from)
-        .or_else(|| var("AMPUP_MEMORY_ORG"))
+        .or_else(|| inherit("AMPUP_MEMORY_ORG"))
         .or_else(|| theirs("org"));
-    let team = var("AMPUP_MEMORY_TEAM").or_else(|| theirs("team"));
+    let team = inherit("AMPUP_MEMORY_TEAM").or_else(|| theirs("team"));
     let query: Vec<String> = [
         ("org", org),
         ("team", team),
-        ("scope", var("AMPUP_MEMORY_SCOPE")),
+        ("scope", inherit("AMPUP_MEMORY_SCOPE")),
     ]
     .into_iter()
     .filter_map(|(param, v)| v.map(|v| format!("{param}={v}")))
