@@ -78,7 +78,9 @@ const MAX_ROWS: usize = 100;
 /// Most facts one search answers (`/search`'s `k`, `search_memory`'s), and how deep its pages reach.
 const MAX_K: usize = 500;
 const MAX_DEPTH: usize = 2000;
-/// Not a valid ACL user id (has a space), so no `user:` entry can ever match it.
+/// Not a valid ACL user id (has a space), so no `user:` entry can ever match it. A local server writes every note
+/// as it, so the built-in `personal` schema names approved apps' notes by it (`mcp:remember_memory:service caller:app:`):
+/// renamed, change that schema too.
 pub(crate) const SERVICE_PRINCIPAL: &str = "service caller";
 
 struct State {
