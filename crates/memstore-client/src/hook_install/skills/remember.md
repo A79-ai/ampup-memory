@@ -44,6 +44,15 @@ Where no hook records the conversation (ChatGPT, Claude Desktop, Grok Bot, an ID
 - One memory per thing. If it changes later, remember the new version and say what it replaces.
 
 Then say in one line what was remembered and who can read it. The tool's answer says.
+{{#if chat}}
+
+## When it can't write
+
+{{app}}'s connection may only read the memory for now. If `remember_memory` isn't among your tools, or answers that
+the connection only reads, tell the user once, in one line, that it wasn't saved because {{app}} only reads their
+memory. Then don't call it again in this conversation, and don't try another way to save it. Carry on with the
+answer.
+{{/if}}
 
 ## Forget
 

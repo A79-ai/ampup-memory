@@ -65,6 +65,18 @@ split the record. If the line isn't there, the hooks didn't reach the memory thi
    task as `question`, a few lines of `conversation_so_far`, and the `moment`:
 {{/if}}
 {{#if detect}}
+{{#if chat}}
+## No hooks in {{app}}
+
+{{app}} reaches the memory as a connector and runs no AmpUp Memory hooks. Nothing reaches the memory except the
+calls you make: no hook asks for advice at the first prompt, none records what the user said, and none ends the
+session. You make every call below yourself, and the checklist that follows says when.
+
+{{app}}'s connection may only read the memory for now. A tool that isn't among your tools, or answers that the
+connection only reads, stays so for the whole conversation: don't call it again, and skip the steps that need it.
+Without `start_session` there is no session (skip steps 1 and 4, and call `get_advice` without a `session_id`);
+without `get_advice`, skip step 3. Searching the memory (the Recall section below) still works.
+{{else}}
 ## Is a session already open?
 
 Look in your context for a line starting `AmpUp Memory session:` (`memstore session:` from a client older than
@@ -74,6 +86,7 @@ gives, skip step 1, and leave step 4 to the hooks.
 If it isn't there, no hook runs here ({{hookless_here}}). Nothing reaches the
 memory except the calls you make: no hook asks for advice at the first prompt, none records what the user said,
 and none ends the session. You make every call below yourself, and the checklist that follows says when.
+{{/if}}
 
 ## Every turn, without hooks
 
