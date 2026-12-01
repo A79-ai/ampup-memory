@@ -330,6 +330,13 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Write the memory out, as the CLI reads it (the server and sign-in the hooks use): `export obsidian <DIR>`, an
+    /// Obsidian vault of a note per entity with its facts and the source episodes they cite, linked. Run again into
+    /// the same DIR to bring it up to date: only its own notes are rewritten or removed
+    Export {
+        #[command(subcommand)]
+        what: memstore::hook::obsidian::ExportCmd,
+    },
     /// Whether this machine's memory works: the server and whether it's up, who is signed in and until when, the
     /// org, what the memory runs there (extraction, compiling, advice and its evidence bar), and how the last hook
     /// went. Exits non-zero when the server can't be used
@@ -2742,6 +2749,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
         Cmd::Mcp => return memstore::hook::bridge().await,
         Cmd::Aider { args } => std::process::exit(memstore::hook::aider::run(args)?),
+        Cmd::Export { what } => return memstore::hook::obsidian::run(what).await,
         Cmd::Doctor => return memstore::hook::doctor().await,
         Cmd::FactChecksEval { cases } => return fact_checks_eval(cases).await,
         Cmd::SupportBundle {
@@ -3540,6 +3548,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Hook { .. }
         | Cmd::Mcp
         | Cmd::Aider { .. }
+        | Cmd::Export { .. }
         | Cmd::Doctor
         | Cmd::Preflight(_)
         | Cmd::SupportBundle { .. }

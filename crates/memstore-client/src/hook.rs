@@ -106,6 +106,8 @@ mod advice_traces;
 pub mod aider;
 #[path = "index.rs"]
 pub mod index;
+#[path = "obsidian.rs"]
+pub mod obsidian;
 #[path = "repo_advice.rs"]
 mod repo_advice;
 #[path = "transcripts.rs"]

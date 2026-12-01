@@ -112,6 +112,7 @@ manifest and the steps to make it are in [self-hosting](self-hosting.md#sources-
 | `ampup-memory index <scope> [--wait] [--local DIR]`, `index status\|rebuild\|verify\|list\|drop` | Search indexes. |
 | `ampup-memory embed <text…>` | Embed text with the active backend; prints which. |
 | `ampup-memory remote search <text>`, `ampup-memory remote query <json>` | The same, against the server you're signed in to. |
+| `ampup-memory export obsidian <DIR>` | The memory you may read as an Obsidian vault: a note per entity with its facts, the sources they cite, linked; run again to update it ([obsidian.md](obsidian.md)). |
 
 ## Learning
 

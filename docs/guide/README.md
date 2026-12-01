@@ -12,6 +12,7 @@
 | [http-api.md](http-api.md) | Every HTTP route, with bodies and answers. |
 | [schemas-and-queries.md](schemas-and-queries.md) | Schemas, extraction, typed queries, passages, ranking, summaries, dreaming, indexes, embeddings. |
 | [cli.md](cli.md) | The `ampup-memory` and `ampup-memory-client` commands. |
+| [obsidian.md](obsidian.md) | Exporting the memory as an Obsidian vault: a note per entity, its facts and their sources, linked. |
 | [self-hosting.md](self-hosting.md) | Catalogs (local, Iceberg REST, BigLake, Snowflake, Databricks), storage, running several servers, maintenance, backup, metrics. |
 | [models.md](models.md) | Choosing the model memory learns with: Ollama, a key (Gemini, OpenRouter, OpenAI, Anthropic), or the Claude Code or Codex you are signed in to. |
 | [configuration.md](configuration.md) | Environment variables. |

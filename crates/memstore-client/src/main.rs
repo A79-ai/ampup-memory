@@ -170,6 +170,12 @@ enum Cmd {
     },
     /// What the memory holds and what it learned and served this week (`/ampup-memory:stats`)
     Stats,
+    /// Write the memory out: `export obsidian <DIR>`, an Obsidian vault of a note per entity with its facts and the
+    /// source episodes they cite, linked; run again into the same DIR to bring it up to date
+    Export {
+        #[command(subcommand)]
+        what: hook::obsidian::ExportCmd,
+    },
     /// Install the newest release over this binary, if it is newer (a session's start runs this in the background)
     #[command(hide = true)]
     Update,
@@ -297,6 +303,7 @@ async fn run() -> Result<()> {
             hook::advice(Some(&t), limit, &space).await
         }
         Cmd::Stats => hook::stats().await,
+        Cmd::Export { what } => hook::obsidian::run(&what).await,
         Cmd::Update => {
             update::now(VERSION).await;
             Ok(())
