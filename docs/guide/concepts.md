@@ -126,8 +126,9 @@ The index is derived. It lives at `AMPUP_MEMORY_INDEX_URI` and can be rebuilt fr
 ## Schemas
 
 A schema types a scope: entity types, their attributes, value types (`string`, `text`, `enum`, `number`, `money`,
-`date`, `timestamp`, `bool`, `ref`) and cardinality. Schemas are JSON data, committed through the ledger. Four
-ship built in: `sales`, `engineering`, `corpus` and `software_team` (in `schemas/`). A schema's `extract` section says which
+`date`, `timestamp`, `bool`, `ref`) and cardinality. Schemas are JSON data, committed through the ledger. Five
+ship built in: `sales`, `engineering`, `corpus`, `software_team` and `personal` (one person's own memory) (in
+`schemas/`). A schema's `extract` section says which
 episodes a model reads into typed facts. See [schemas-and-queries.md](schemas-and-queries.md).
 
 ## Advice

@@ -3226,6 +3226,23 @@ pub async fn dry_run_on(
     Ok((r, report))
 }
 
+/// The ids of the facts the engine extracted in `scope` (any model): what reconcile's repeat check counts an ended
+/// fact for.
+async fn engine_facts(store: &Store, scope: &Scope) -> Result<HashSet<String>> {
+    let authors = store.fact_authors(scope).await?;
+    // Every fact's id, copied into a set: off the async workers on a large scope.
+    Ok(crate::running::cpu(
+        authors.len() >= crate::running::CPU_ROWS,
+        || {
+            authors
+                .into_iter()
+                .filter(|(_, a)| a.starts_with("extract:"))
+                .map(|(f, _)| f)
+                .collect()
+        },
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_with(
     store: &Store,
@@ -3296,15 +3313,7 @@ async fn run_with(
             break;
         }
         if reconciling.is_none() {
-            let authors = store.fact_authors(scope).await?;
-            // Every fact's id, copied into a set: off the async workers on a large scope.
-            let engine = crate::running::cpu(authors.len() >= crate::running::CPU_ROWS, || {
-                authors
-                    .into_iter()
-                    .filter(|(_, a)| a.starts_with("extract:"))
-                    .map(|(f, _)| f)
-                    .collect()
-            });
+            let engine = engine_facts(store, scope).await?;
             reconciling = Some((engine, crate::conflicts::on(store, scope).await));
         }
         let Some((engine, conflicts)) = reconciling.as_mut() else {

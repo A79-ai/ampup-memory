@@ -177,6 +177,12 @@ pub trait EpisodeType: Send + Sync {
     fn instructions(&self) -> &'static str;
     /// The body as numbered units the model reads and facts cite.
     fn units(&self, ep: &Episode) -> Result<Vec<Unit>>;
+    /// The units a model is shown to extract from: by default all of them. A type whose episodes hold turns that
+    /// are no one's own words (an AI assistant's replies in a person's chat history) leaves those out, keeping each
+    /// unit's index, so a fact can't cite them and a citation still points at the unit [`EpisodeType::units`] gives.
+    fn read_units(&self, ep: &Episode) -> Result<Vec<Unit>> {
+        self.units(ep)
+    }
     /// Facts known from the episode's structure, with no model.
     fn engine_facts(&self, _ep: &Episode, _units: &[Unit]) -> Result<Vec<EngineFact>> {
         Ok(vec![])

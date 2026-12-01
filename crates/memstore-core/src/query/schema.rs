@@ -2,8 +2,9 @@
 //! type and cardinality. A schema is data (JSON), not code: it is committed into the scope like any
 //! write (`Store::set_schema`), so one engine serves scopes with different schemas, a branch can
 //! try a new schema without touching main, and nothing in the engine knows about any one domain.
-//! `schemas/` ships three: `sales`, `engineering` (the kinds the warehouse extraction emits) and
-//! `corpus` (the synthetic test corpus). A scope without a schema stays untyped, as before.
+//! `schemas/` ships five: `sales`, `engineering` (the kinds the warehouse extraction emits), `corpus` (the
+//! synthetic test corpus), `software_team` and `personal` (one person's own memory). A scope without a schema
+//! stays untyped, as before.
 //!
 //! A typed fact's entity names its type: `deal:42` (type `deal`), an id starting with a type's
 //! `id_prefix` followed by a digit (`p000123` with prefix `p`), or the schema's `default_type`.
@@ -133,6 +134,13 @@ pub struct Extract {
     /// names (`person:alex` for `"names": ["Alex Moreno"]`) are filed under `id`, so the writer is one subject.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer: Option<Writer>,
+    /// Whether what the model reads is reconciled with what memory already holds, as goal-blind reads are: a fact
+    /// that says again what a known fact of the same subject and predicate says is dropped, and one whose value
+    /// replaces a known one (judged by the model, as the goal-blind reads judge it) ends it. For a memory whose
+    /// episodes restate what changed (a person's chats and notes: a routine, a plan, a job), whose state no
+    /// aggregation derives. Off (the default), every fact read is kept and nothing is ended.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reconcile: bool,
     /// A cap once set on how many subjects not yet in memory one episode may name:
     /// read so a schema version that set it still parses, never applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -471,11 +479,18 @@ pub fn builtin(name: &str) -> Option<&'static str> {
         "engineering" => Some(include_str!("../../../../schemas/engineering.json")),
         "corpus" => Some(include_str!("../../../../schemas/corpus.json")),
         "software_team" => Some(include_str!("../../../../schemas/software_team.json")),
+        "personal" => Some(include_str!("../../../../schemas/personal.json")),
         _ => None,
     }
 }
 
-pub const BUILTIN: &[&str] = &["sales", "engineering", "corpus", "software_team"];
+pub const BUILTIN: &[&str] = &[
+    "sales",
+    "engineering",
+    "corpus",
+    "software_team",
+    "personal",
+];
 
 fn is_ident(s: &str) -> bool {
     !s.is_empty()
