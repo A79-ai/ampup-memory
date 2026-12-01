@@ -72,10 +72,12 @@ split the record. If the line isn't there, the hooks didn't reach the memory thi
 calls you make: no hook asks for advice at the first prompt, none records what the user said, and none ends the
 session. You make every call below yourself, and the checklist that follows says when.
 
-{{app}}'s connection may only read the memory for now. A tool that isn't among your tools, or answers that the
-connection only reads, stays so for the whole conversation: don't call it again, and skip the steps that need it.
-Without `start_session` there is no session (skip steps 1 and 4, and call `get_advice` without a `session_id`);
-without `get_advice`, skip step 3. Searching the memory (the Recall section below) still works.
+What {{app}} writes waits for the user's approval: what you remember, and the session's record at `end_session`,
+are kept once they approve them in their memory's Studio. Make every call below all the same. A tool that isn't
+among your tools, or answers that the connection only reads, stays so for the whole conversation: don't call it
+again, and skip the steps that need it. Without `start_session` there is no session (skip steps 1 and 4, and call
+`get_advice` without a `session_id`); without `get_advice`, skip step 3. Searching the memory (the Recall section
+below) still works.
 {{else}}
 ## Is a session already open?
 

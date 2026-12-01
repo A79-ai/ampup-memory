@@ -15,8 +15,9 @@
 //!   task, opened and closed by the agent.
 //!
 //! A cloud chat app (claude.ai, ChatGPT, the Gemini app, ...) connected as a remote MCP connector is **chat**: it
-//! never runs hooks, takes standing instructions in a short settings field rather than skills, and its key may only
-//! read for now. `skills export --app chatgpt` writes `skills/chat.md`, the same calls in a paragraph that fits
+//! never runs hooks, takes standing instructions in a short settings field rather than skills, and what its key
+//! writes waits for the person's approval (a held key; on a server before those, the key may only read).
+//! `skills export --app chatgpt` writes `skills/chat.md`, the same calls in a paragraph that fits
 //! those fields, and claude.ai also gets the three skills as one uploadable skill. Keep `chat.md` in step with the
 //! session, recall and remember skills when they change.
 
@@ -58,7 +59,7 @@ pub struct Vars {
     pub prompt_hook: bool,
     /// `hooks install` can set up its hooks (else it is an app that never runs them, or no app in particular).
     pub hookable: bool,
-    /// A cloud chat app reaching the memory as a connector: no hooks ever, and a key that may only read.
+    /// A cloud chat app reaching the memory as a connector: no hooks ever, and a key whose writes wait for approval.
     pub chat: bool,
 }
 
@@ -737,7 +738,7 @@ pub fn cli(
                     false => CHAT_INSTRUCTIONS.to_string(),
                 };
                 println!(
-                    "{name:<12} {label:<12} {what} (a chat app's connector: no hooks, may only read)"
+                    "{name:<12} {label:<12} {what} (a chat app's connector: no hooks, writes wait for approval)"
                 );
             }
             Ok(())
