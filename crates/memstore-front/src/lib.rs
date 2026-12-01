@@ -1,5 +1,5 @@
 //! The front: a personal memory's public door, `ampup-memory front`, and the commands around it (`connect`,
-//! `devices`).
+//! `devices`, `ca`).
 //!
 //! It runs as a process of its own, never inside `serve`, and only on a data directory set up for personal mode
 //! (`personal.json`). It talks to the engine the way any other program on the machine would, over loopback HTTP: it
@@ -7,8 +7,8 @@
 //! revokes their engine keys through `/admin` on the engine's local port. Public traffic (Tailscale Funnel delivers
 //! it from 127.0.0.1) reaches the front's own listener alone, which forwards nothing but to the keyed port.
 //!
-//! - [`front`]: the listener (plain HTTP on loopback behind Tailscale), rate limits and the forwarding, and the
-//!   engine's keeper.
+//! - [`front`]: the listener (TLS with a certificate from ACME or the local CA, or plain HTTP on loopback behind
+//!   Tailscale), rate limits and the forwarding, and the engine's keeper.
 //! - [`oauth`]: OAuth for cloud apps (Claude, ChatGPT, the Gemini app, ...): pairing with a code typed into
 //!   `connect`, short-lived access tokens standing for each app's own engine key, `devices list|revoke|add`.
 //! - [`apps`]: each cloud app's steps, and the instructions to paste into it.
@@ -29,7 +29,9 @@ pub use front::ServeFlags as FrontFlags;
 
 /// `ampup-memory front --help`.
 pub const FRONT_ABOUT: &str = "Run the front, the always-on public door to a personal memory:
-  - with --tailscale funnel|serve, a plain-HTTP listener on 127.0.0.1 behind Tailscale: tailscaled ends TLS for
+  - TLS with a certificate from the local CA (`ampup-memory ca init`; the default) or from ACME (`--acme <domain or
+    IP>`, Let's Encrypt unless --acme-directory names another), renewed by itself;
+  - or, with --tailscale funnel|serve, a plain-HTTP listener on 127.0.0.1 behind Tailscale: tailscaled ends TLS for
     https://<mac>.<tailnet>.ts.net on this Mac and proxies there (funnel: public, through Tailscale's relays;
     serve: your tailnet only). The name follows the Mac between networks; no port forwarding. --tailscale off
     removes the mapping this program set, nothing else;
@@ -115,6 +117,29 @@ pub enum DevicesCmd {
     },
 }
 
+/// `ampup-memory ca`.
+#[derive(Debug, clap::Subcommand)]
+pub enum CaCmd {
+    /// Create the local CA (its key 0600 in <dir>/front/ca/, never in your keychain)
+    Init {
+        /// The data directory [default: ~/.ampup-memory]
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// The front is <NAME>.local [default: this machine's local host name]
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Write the CA's root certificate for phones and laptops, and say how each installs it
+    Export {
+        /// The data directory [default: ~/.ampup-memory]
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Where to write it [default: ./ampup-memory-ca.crt]
+        #[arg(long)]
+        to: Option<PathBuf>,
+    },
+}
+
 /// `ampup-memory front`. Builds its own runtime: call it from outside any.
 pub fn front(flags: FrontFlags) -> Result<bool> {
     front::serve(flags).map(|_| true)
@@ -133,6 +158,15 @@ pub fn devices(cmd: DevicesCmd) -> Result<bool> {
         DevicesCmd::Add { laptop, days, dir } => {
             oauth::cli::add_laptop(dir.as_deref(), &laptop, days)
         }
+    }
+    .map(|_| true)
+}
+
+/// `ampup-memory ca ...`.
+pub fn ca(cmd: CaCmd) -> Result<bool> {
+    match cmd {
+        CaCmd::Init { dir, name } => front::ca::init(dir.as_deref(), name.as_deref()),
+        CaCmd::Export { dir, to } => front::ca::export(dir.as_deref(), to.as_deref()),
     }
     .map(|_| true)
 }

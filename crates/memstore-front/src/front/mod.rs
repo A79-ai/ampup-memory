@@ -1,26 +1,29 @@
 //! The front: the always-on process (`ampup-memory front`) that is a personal memory's public door.
 //!
-//! It serves a plain-HTTP listener on 127.0.0.1 that Tailscale (Funnel, or Serve for the tailnet) ends TLS for and
-//! proxies to, answers `/healthz` and the OAuth routes itself, and forwards everything else to the engine's keyed
-//! port on 127.0.0.1, with the caller's bearer swapped for the engine key it stands for. It never forwards to the
-//! engine's local port, which grants this machine's admin. The engine has no rate limits, body limits or timeouts
-//! of its own for callers from outside: the front is the only guard. It runs as its own process (never inside
-//! `serve`), and only on a data directory set up for personal mode.
+//! It terminates TLS (a certificate from ACME, or from the built-in local CA), answers `/healthz` and the OAuth
+//! routes itself, and forwards everything else to the engine's keyed port on 127.0.0.1, with the caller's bearer
+//! swapped for the engine key it stands for. It never forwards to the engine's local port, which grants this
+//! machine's admin. The engine has no rate limits, body limits or timeouts of its own for callers from outside:
+//! the front is the only guard. It runs as its own process (never inside `serve`), and only on a data directory
+//! set up for personal mode.
 //!
 //! Its files, in the data directory:
 //! - `front.json`: its settings (below): the keyed port (written by personal mode's setup), what `front`'s flags
 //!   say, and the browser origins the engine lets in.
 //! - `front.lock`: held by the running front, holding its pid.
-//! - `front/ca/`: the local CA, where `ca init` made one: a front.json or a CA that asks for a TLS listener is
-//!   refused here, opening nothing.
+//! - `front/ca/`: the local CA (`ca init`): `root.pem` and `root.key` (0600).
+//! - `front/local/`: the leaf the local CA issued (`leaf.pem`, `leaf.key` 0600).
+//! - `front/acme/`: the ACME account (`account.json`, 0600), the certificate (`cert.pem`, `key.pem` 0600) and what
+//!   happened last (`state.json`: when it was issued, when it renews, the last error).
 
+pub mod acme;
 pub mod ca;
 pub mod listen;
 pub mod proxy;
 pub mod ratelimit;
 pub mod tailscale;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +39,7 @@ pub const FRONT_DIR: &str = "front";
 /// The default public address: every interface, the HTTPS port. macOS lets a user bind ports under 1024 on
 /// 0.0.0.0 without root.
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:443";
+pub const LETS_ENCRYPT: &str = "https://acme-v02.api.letsencrypt.org/directory";
 /// The launchd label `front --install` writes (the same as before the front moved into the engine binary, so
 /// installing it again replaces that agent rather than adding a second).
 pub const LAUNCHD_LABEL: &str = "ai.ampup.memory.personal-front";
@@ -100,6 +104,15 @@ pub enum Challenge {
     Http01,
 }
 
+impl Challenge {
+    pub fn name(self) -> &'static str {
+        match self {
+            Challenge::TlsAlpn01 => "tls-alpn-01",
+            Challenge::Http01 => "http-01",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AcmeConfig {
     /// The domain name, or the public IP address, the certificate is for.
@@ -128,6 +141,46 @@ pub struct AcmeConfig {
     /// Encrypt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_root: Option<PathBuf>,
+}
+
+impl AcmeConfig {
+    pub fn directory(&self) -> &str {
+        self.directory.as_deref().unwrap_or(LETS_ENCRYPT)
+    }
+
+    pub fn ip(&self) -> Option<IpAddr> {
+        self.identifier.parse().ok()
+    }
+
+    pub fn challenges(&self) -> Vec<Challenge> {
+        if self.challenges.is_empty() {
+            vec![Challenge::TlsAlpn01, Challenge::Http01]
+        } else {
+            self.challenges.clone()
+        }
+    }
+
+    pub fn http_listen(&self) -> &str {
+        self.http_listen.as_deref().unwrap_or("0.0.0.0:80")
+    }
+
+    pub fn profile(&self) -> Option<&str> {
+        match &self.profile {
+            Some(p) if p.is_empty() || p == "default" => None,
+            Some(p) => Some(p),
+            None if self.ip().is_some() => Some("shortlived"),
+            None => None,
+        }
+    }
+
+    /// The fraction of a lifetime of `lifetime` after which it renews.
+    pub fn renew_fraction(&self, lifetime: Duration) -> f64 {
+        match self.renew_after {
+            Some(f) if f > 0.0 && f < 1.0 => f,
+            _ if lifetime < Duration::from_secs(10 * 86_400) => 0.5,
+            _ => 2.0 / 3.0,
+        }
+    }
 }
 
 /// The most a request's head (request line and headers) may take, on HTTP/1.1 and HTTP/2 alike: a bigger one gets
@@ -192,8 +245,8 @@ impl FrontConfig {
         self.tls.unwrap_or(TlsMode::LocalCa)
     }
 
-    /// Whether front.json asks for a TLS listener on `listen`: with ACME, or with a local CA that exists. With
-    /// neither, the front serves the Tailscale listener alone.
+    /// Whether the TLS listener (`listen`) has a certificate source: ACME, or a local CA that exists. With
+    /// Tailscale on and neither, the front serves the Tailscale listener alone.
     pub fn tls_ready(&self, dir: &Path) -> bool {
         self.tls() == TlsMode::Acme || ca::exists(dir)
     }
@@ -245,6 +298,39 @@ pub struct ServeFlags {
     /// The data directory [default: ~/.ampup-memory]
     #[arg(long)]
     pub dir: Option<PathBuf>,
+    /// Where to listen, ADDR:PORT [default: front.json's, else 0.0.0.0:443]
+    #[arg(long)]
+    pub listen: Option<String>,
+    /// Where the certificate comes from [default: front.json's, else local-ca]
+    #[arg(long, value_enum)]
+    pub tls: Option<TlsMode>,
+    /// local-ca: the leaf is for <NAME>.local [default: this machine's local host name]
+    #[arg(long)]
+    pub name: Option<String>,
+    /// acme: the domain name or public IP address the certificate is for (sets --tls acme)
+    #[arg(long, value_name = "NAME_OR_IP")]
+    pub acme: Option<String>,
+    /// acme: the ACME directory URL [default: Let's Encrypt]
+    #[arg(long)]
+    pub acme_directory: Option<String>,
+    /// acme: a contact email for the CA
+    #[arg(long)]
+    pub acme_contact: Option<String>,
+    /// acme: the challenge(s) to try, in order [default: tls-alpn-01,http-01]
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub acme_challenge: Vec<Challenge>,
+    /// acme: where the HTTP-01 listener binds [default: 0.0.0.0:80]
+    #[arg(long)]
+    pub acme_http_listen: Option<String>,
+    /// acme: the CA's certificate profile [default: shortlived for an IP address; `default` for the CA's own]
+    #[arg(long)]
+    pub acme_profile: Option<String>,
+    /// acme: renew once this fraction of the lifetime has passed [default: 1/2 under 10 days, else 2/3]
+    #[arg(long)]
+    pub acme_renew_after: Option<f64>,
+    /// acme: a PEM root to trust for the ACME directory itself (a test CA such as Pebble)
+    #[arg(long)]
+    pub acme_directory_root: Option<PathBuf>,
     /// Tailscale: `funnel` (public: https://<mac>.<tailnet>.ts.net for cloud apps), `serve` (your tailnet only), or
     /// `off` (removes the mapping this program set, nothing else). tailscaled ends TLS on this Mac and proxies to a
     /// plain-HTTP listener on 127.0.0.1
@@ -261,7 +347,90 @@ pub struct ServeFlags {
 
 impl ServeFlags {
     fn any_setting(&self) -> bool {
-        self.tailscale.is_some() || self.tailscale_port.is_some()
+        self.listen.is_some()
+            || self.tls.is_some()
+            || self.name.is_some()
+            || self.acme.is_some()
+            || self.acme_directory.is_some()
+            || self.acme_contact.is_some()
+            || !self.acme_challenge.is_empty()
+            || self.acme_http_listen.is_some()
+            || self.acme_profile.is_some()
+            || self.acme_renew_after.is_some()
+            || self.acme_directory_root.is_some()
+            || self.tailscale.is_some()
+            || self.tailscale_port.is_some()
+    }
+
+    /// `c` with these flags applied.
+    fn apply(&self, c: &mut FrontConfig) -> Result<()> {
+        if let Some(l) = &self.listen {
+            l.parse::<SocketAddr>()
+                .map_err(|_| anyhow!("--listen {l}: give ADDR:PORT, e.g. 0.0.0.0:443"))?;
+            c.listen = Some(l.clone());
+        }
+        if let Some(n) = &self.name {
+            c.name = Some(ca::clean_name(n)?);
+        }
+        let acme_flag = self.acme.is_some()
+            || self.acme_directory.is_some()
+            || self.acme_contact.is_some()
+            || !self.acme_challenge.is_empty()
+            || self.acme_http_listen.is_some()
+            || self.acme_profile.is_some()
+            || self.acme_renew_after.is_some()
+            || self.acme_directory_root.is_some();
+        if acme_flag {
+            let mut a = c.acme.clone().unwrap_or_default();
+            if let Some(i) = &self.acme {
+                a.identifier = i.trim().trim_end_matches('.').to_ascii_lowercase();
+            }
+            if a.identifier.is_empty() {
+                bail!(
+                    "--acme NAME_OR_IP: the domain name or public IP address the certificate is for"
+                );
+            }
+            if let Some(d) = &self.acme_directory {
+                a.directory = Some(d.clone());
+            }
+            if let Some(m) = &self.acme_contact {
+                a.contact = Some(m.clone());
+            }
+            if !self.acme_challenge.is_empty() {
+                a.challenges = self.acme_challenge.clone();
+            }
+            if let Some(h) = &self.acme_http_listen {
+                h.parse::<SocketAddr>().map_err(|_| {
+                    anyhow!("--acme-http-listen {h}: give ADDR:PORT, e.g. 0.0.0.0:80")
+                })?;
+                a.http_listen = Some(h.clone());
+            }
+            if let Some(p) = &self.acme_profile {
+                a.profile = Some(p.clone());
+            }
+            if let Some(f) = self.acme_renew_after {
+                if !(f > 0.0 && f < 1.0) {
+                    bail!("--acme-renew-after is a fraction between 0 and 1");
+                }
+                a.renew_after = Some(f);
+            }
+            if let Some(r) = &self.acme_directory_root {
+                a.directory_root = Some(files::canonical(r)?);
+            }
+            c.acme = Some(a);
+            if self.tls.is_none() {
+                c.tls = Some(TlsMode::Acme);
+            }
+        }
+        if let Some(t) = self.tls {
+            c.tls = Some(t);
+        }
+        if c.tls() == TlsMode::Acme && c.acme.as_ref().is_none_or(|a| a.identifier.is_empty()) {
+            bail!(
+                "--tls acme needs --acme NAME_OR_IP: the domain name or public IP address to certify"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -271,6 +440,7 @@ pub fn serve(flags: ServeFlags) -> Result<()> {
     let (dir, engine_port) = files::setup(flags.dir.as_deref())?;
     let mut c = load(&dir)?;
     if flags.any_setting() {
+        flags.apply(&mut c)?;
         apply_tailscale(&flags, &dir, &mut c, engine_port)?;
         save(&dir, &c)?;
         println!("saved in {}", config_path(&dir).display());
@@ -288,22 +458,11 @@ pub fn serve(flags: ServeFlags) -> Result<()> {
         );
         return Ok(());
     }
-    if c.tls_ready(&dir) {
+    if c.tailscale.is_none() && c.tls() == TlsMode::LocalCa && !ca::exists(&dir) {
         bail!(
-            "{} asks for a TLS listener ({}), which this front doesn't serve yet: it serves Tailscale alone. \
-             Nothing was opened",
-            config_path(&dir).display(),
-            if ca::exists(&dir) {
-                "a local CA in front/ca"
-            } else {
-                "tls acme"
-            }
-        );
-    }
-    if c.tailscale.is_none() {
-        bail!(
-            "nothing to serve: put the front behind Tailscale with `ampup-memory front --tailscale funnel` (public, \
-             for cloud apps) or `--tailscale serve` (your tailnet only)"
+            "no local CA in {}: create it with `ampup-memory ca init`, use a public certificate with \
+             `front --acme <domain or IP>`, or a Tailscale name with `front --tailscale funnel`",
+            dir.display()
         );
     }
     let keyed = c.keyed_port.ok_or_else(|| {
@@ -461,10 +620,14 @@ pub fn running(dir: &Path) -> Option<u32> {
 }
 
 async fn run(dir: PathBuf, c: FrontConfig, keyed: u16, engine_port: u16) -> Result<()> {
-    // One crypto provider for every TLS connection this process makes (client metadata documents name it too):
-    // ring. The engine's dependencies build aws-lc-rs as well, and with two providers built and none
+    // One crypto provider for every TLS connection this process makes (its listener, ACME, client metadata
+    // documents): ring. The engine's dependencies build aws-lc-rs as well, and with two providers built and none
     // installed, rustls panics at the first connection that doesn't name one.
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let listen: SocketAddr = c
+        .listen()
+        .parse()
+        .map_err(|_| anyhow!("front.json listen {}: give ADDR:PORT", c.listen()))?;
     let oauth = crate::oauth::OauthState::new(dir.clone(), engine_port);
     let ingress = c
         .tailscale
@@ -489,10 +652,89 @@ async fn run(dir: PathBuf, c: FrontConfig, keyed: u16, engine_port: u16) -> Resu
         }
         _ => None,
     };
-    match plain {
-        Some(p) => listen::serve_plain(p, app, &c.limits).await,
-        None => bail!("nothing to listen on"),
+    let tls_listener = if c.tls_ready(&dir) || c.tailscale.is_none() {
+        let certs = Arc::new(listen::Certs::default());
+        let listener = tokio::net::TcpListener::bind(listen)
+            .await
+            .with_context(|| format!("listen on {listen}"))?;
+        eprintln!(
+            "ampup-memory front: https on {listen}, forwarding to the engine's keyed port \
+             127.0.0.1:{keyed} ({} certificate)",
+            match c.tls() {
+                TlsMode::LocalCa => "local CA",
+                TlsMode::Acme => "ACME",
+            }
+        );
+        start_certs(&dir, &c, listen, &certs).await?;
+        Some((listener, certs))
+    } else {
+        eprintln!(
+            "ampup-memory front: no local CA and no ACME certificate set up, so no listener on {listen}: \
+             Tailscale only"
+        );
+        None
+    };
+    match (tls_listener, plain) {
+        (Some((l, certs)), Some(p)) => {
+            tokio::try_join!(
+                listen::serve(l, certs, app.clone(), &c.limits),
+                listen::serve_plain(p, app, &c.limits)
+            )?;
+            Ok(())
+        }
+        (Some((l, certs)), None) => listen::serve(l, certs, app, &c.limits).await,
+        (None, Some(p)) => listen::serve_plain(p, app, &c.limits).await,
+        (None, None) => bail!("nothing to listen on"),
     }
+}
+
+/// The TLS listener's certificate: the local CA's leaf (kept current), or ACME's (ordered and renewed).
+async fn start_certs(
+    dir: &Path,
+    c: &FrontConfig,
+    listen: SocketAddr,
+    certs: &Arc<listen::Certs>,
+) -> Result<()> {
+    match c.tls() {
+        TlsMode::LocalCa => {
+            let name = c.name.clone().unwrap_or_else(ca::local_name);
+            ca::keep_leaf(dir, &name, certs)?;
+            let (dir, certs) = (dir.to_path_buf(), certs.clone());
+            tokio::spawn(async move {
+                // The LAN addresses change (DHCP, another network): the leaf follows, checked every 5 minutes.
+                loop {
+                    tokio::time::sleep(Duration::from_secs(300)).await;
+                    if let Err(e) = ca::keep_leaf(&dir, &name, &certs) {
+                        eprintln!("local CA: couldn't renew the leaf: {e:#}");
+                    }
+                }
+            });
+        }
+        TlsMode::Acme => {
+            let a = c
+                .acme
+                .clone()
+                .ok_or_else(|| anyhow!("front.json: tls acme without acme"))?;
+            let tokens = acme::Http01Tokens::default();
+            let http = if a.challenges().contains(&Challenge::Http01) {
+                match acme::http_listener(&a, tokens.clone(), listen.port()).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!(
+                            "acme: no HTTP-01 listener ({e:#}); only TLS-ALPN-01 can be answered"
+                        );
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            acme::load_saved(dir, &a, certs);
+            let (dir, certs) = (dir.to_path_buf(), certs.clone());
+            tokio::spawn(acme::keep(dir, a, certs, tokens, http));
+        }
+    }
+    Ok(())
 }
 
 /// Keeps the Tailscale side right while the front runs, every minute: the machine's name (which the listener

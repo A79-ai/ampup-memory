@@ -1,23 +1,223 @@
-//! The front's listener: the plain-HTTP one on 127.0.0.1 that tailscaled ends TLS for and proxies to, the cap on
-//! requests under way per client behind it, and the accept loop that hands each connection to the proxy.
+//! The front's listeners, and the accept loops that hand each connection to the proxy: the TLS one (the certificate
+//! in use, swapped in place when it renews, and the TLS-ALPN-01 challenge certificates while an ACME order is under
+//! way), and the plain-HTTP one on 127.0.0.1 that tailscaled ends TLS for and proxies to, with the cap on requests
+//! under way per client behind it.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::task::{Context as TaskContext, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::Result;
+use anyhow::{Context, Result, anyhow};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
 
 use super::Limits;
 use super::proxy::{App, Peer, ViaTailscale};
+
+/// The ALPN protocol of TLS-ALPN-01 (RFC 8737).
+pub const ACME_TLS_ALPN: &[u8] = b"acme-tls/1";
+
+/// The certificates the listener serves.
+#[derive(Default, Debug)]
+pub struct Certs {
+    current: RwLock<Option<Arc<CertifiedKey>>>,
+    /// TLS-ALPN-01 challenge certificates, by the SNI the CA sends (the name, or for an IP address its reverse-DNS
+    /// name, RFC 8738).
+    challenges: RwLock<HashMap<String, Arc<CertifiedKey>>>,
+}
+
+impl Certs {
+    pub fn set(&self, k: Arc<CertifiedKey>) {
+        *self.current.write().unwrap() = Some(k);
+    }
+
+    pub fn has_current(&self) -> bool {
+        self.current.read().unwrap().is_some()
+    }
+
+    pub fn add_challenge(&self, names: &[String], k: Arc<CertifiedKey>) {
+        let mut c = self.challenges.write().unwrap();
+        for n in names {
+            c.insert(n.to_ascii_lowercase(), k.clone());
+        }
+    }
+
+    pub fn clear_challenges(&self) {
+        self.challenges.write().unwrap().clear();
+    }
+}
+
+impl ResolvesServerCert for Certs {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let acme = hello
+            .alpn()
+            .is_some_and(|mut a| a.any(|p| p == ACME_TLS_ALPN));
+        if acme {
+            let c = self.challenges.read().unwrap();
+            let by_name = hello
+                .server_name()
+                .and_then(|n| c.get(&n.to_ascii_lowercase()).cloned());
+            // One order at a time: where the SNI names nothing known, the one challenge under way.
+            return by_name.or_else(|| {
+                let mut v = c.values();
+                match (v.next(), v.next()) {
+                    (Some(k), None) => Some(k.clone()),
+                    _ => None,
+                }
+            });
+        }
+        self.current.read().unwrap().clone()
+    }
+}
+
+/// A certificate chain and its key, from PEM.
+pub fn certified_key(chain_pem: &str, key_pem: &str) -> Result<Arc<CertifiedKey>> {
+    let chain: Vec<_> = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| anyhow!("certificate PEM: {e}"))?;
+    if chain.is_empty() {
+        return Err(anyhow!("no certificate in the PEM"));
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|e| anyhow!("no private key in the PEM: {e}"))?;
+    let signing = rustls::crypto::ring::sign::any_supported_type(&key).context("the key")?;
+    Ok(Arc::new(CertifiedKey::new(chain, signing)))
+}
+
+/// What a certificate says about itself.
+#[derive(Debug, Clone)]
+pub struct CertInfo {
+    pub not_before: SystemTime,
+    pub not_after: SystemTime,
+    /// Its subject alternative names (DNS names and IP addresses), as text.
+    pub names: Vec<String>,
+    pub serial: String,
+}
+
+impl CertInfo {
+    pub fn lifetime(&self) -> Duration {
+        self.not_after
+            .duration_since(self.not_before)
+            .unwrap_or_default()
+    }
+}
+
+/// The first certificate in `pem`, read.
+pub fn cert_info(pem: &str) -> Result<CertInfo> {
+    let (_, p) =
+        x509_parser::pem::parse_x509_pem(pem.as_bytes()).map_err(|e| anyhow!("PEM: {e}"))?;
+    let cert = p.parse_x509().map_err(|e| anyhow!("certificate: {e}"))?;
+    let at = |t: x509_parser::time::ASN1Time| {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(t.timestamp().max(0) as u64)
+    };
+    let mut names = Vec::new();
+    if let Ok(Some(san)) = cert.subject_alternative_name() {
+        for n in &san.value.general_names {
+            match n {
+                x509_parser::extensions::GeneralName::DNSName(d) => names.push(d.to_string()),
+                x509_parser::extensions::GeneralName::IPAddress(b) => match b.len() {
+                    4 => names.push(std::net::Ipv4Addr::new(b[0], b[1], b[2], b[3]).to_string()),
+                    16 => {
+                        let a: [u8; 16] = (*b).try_into().unwrap_or([0; 16]);
+                        names.push(std::net::Ipv6Addr::from(a).to_string())
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    Ok(CertInfo {
+        not_before: at(cert.validity().not_before),
+        not_after: at(cert.validity().not_after),
+        names,
+        serial: cert.raw_serial_as_string(),
+    })
+}
+
+fn server_config(certs: Arc<Certs>) -> Result<Arc<rustls::ServerConfig>> {
+    let mut c = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .context("TLS versions")?
+    .with_no_client_auth()
+    .with_cert_resolver(certs);
+    c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec(), ACME_TLS_ALPN.to_vec()];
+    Ok(Arc::new(c))
+}
+
+/// Accepts connections on `listener` until the process is told to stop: TLS (within the header timeout), then
+/// HTTP/1.1 or HTTP/2 to the proxy. A TLS-ALPN-01 validation gets its challenge certificate and is closed.
+pub async fn serve(
+    listener: TcpListener,
+    certs: Arc<Certs>,
+    app: App,
+    limits: &Limits,
+) -> Result<()> {
+    let acceptor = TlsAcceptor::from(server_config(certs)?);
+    let slots = Arc::new(Semaphore::new(limits.max_connections.max(1)));
+    let per_ip = PerIp::new(limits.max_connections_per_ip.max(1));
+    let handshake = Duration::from_secs(limits.header_timeout_secs.max(1));
+    let idle = Duration::from_secs(limits.idle_timeout_secs.max(1));
+    // How long a closing connection may take to finish what it has under way.
+    let drain = Duration::from_secs(limits.response_timeout_secs.max(1) + 60);
+    let router = app.router();
+    let stop = shutdown_signal();
+    tokio::pin!(stop);
+    loop {
+        let (tcp, peer) = tokio::select! {
+            _ = &mut stop => {
+                eprintln!("front: stopping");
+                return Ok(());
+            }
+            a = listener.accept() => match a {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("front: accept: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            },
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            // Full: closed at once rather than queued.
+            drop(tcp);
+            continue;
+        };
+        let Some(ip_slot) = per_ip.take(super::ratelimit::client_key(peer.ip())) else {
+            drop(tcp);
+            continue;
+        };
+        let _ = tcp.set_nodelay(true);
+        let (acceptor, router) = (acceptor.clone(), router.clone());
+        tokio::spawn(async move {
+            let _slots = (slot, ip_slot);
+            let tls = match tokio::time::timeout(handshake, acceptor.accept(tcp)).await {
+                Ok(Ok(t)) => t,
+                _ => return,
+            };
+            if tls.get_ref().1.alpn_protocol() == Some(ACME_TLS_ALPN) {
+                // The CA saw the challenge certificate in the handshake: nothing more is said.
+                return;
+            }
+            let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+            serve_connection(tls, h2, false, peer, router, handshake, idle, drain).await;
+        });
+    }
+}
 
 /// Longer than tailscaled keeps an idle backend connection (90 s), so tailscaled is the one that closes it.
 const TAILSCALED_IDLE: Duration = Duration::from_secs(120);

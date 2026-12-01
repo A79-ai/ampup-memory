@@ -57,6 +57,9 @@ arrow-schema 58.4.0 (Apache-2.0) https://github.com/apache/arrow-rs
 arrow-select 58.4.0 (Apache-2.0) https://github.com/apache/arrow-rs
 arrow-string 58.4.0 (Apache-2.0) https://github.com/apache/arrow-rs
 as-any 0.3.2 (MIT OR Apache-2.0) https://codeberg.org/fogti/as-any
+asn1-rs 0.7.2 (MIT OR Apache-2.0) https://github.com/rusticata/asn1-rs.git
+asn1-rs-derive 0.6.0 (MIT OR Apache-2.0) https://github.com/rusticata/asn1-rs.git
+asn1-rs-impl 0.2.0 (MIT OR Apache-2.0) https://github.com/rusticata/asn1-rs.git
 async-channel 2.5.0 (Apache-2.0 OR MIT) https://github.com/smol-rs/async-channel
 async-compression 0.4.50 (MIT OR Apache-2.0) https://github.com/Nullus157/async-compression
 async-lock 3.4.2 (Apache-2.0 OR MIT) https://github.com/smol-rs/async-lock
@@ -178,6 +181,7 @@ darling_macro 0.20.11 (MIT) https://github.com/TedDriggs/darling
 darling_macro 0.24.1 (MIT) https://github.com/TedDriggs/darling
 dary_heap 0.3.9 (MIT OR Apache-2.0) https://github.com/hanmertens/dary_heap
 dashmap 6.2.1 (MIT) https://github.com/xacrimon/dashmap
+data-encoding 2.11.1 (MIT) https://github.com/ia0/data-encoding
 datafusion 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
 datafusion-catalog 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
 datafusion-catalog-listing 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
@@ -210,6 +214,7 @@ datafusion-session 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
 datafusion-sql 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
 debugid 0.8.0 (Apache-2.0) https://github.com/getsentry/rust-debugid
 der 0.7.10 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats/tree/master/der
+der-parser 10.0.0 (MIT OR Apache-2.0) https://github.com/rusticata/der-parser.git
 deranged 0.5.8 (MIT OR Apache-2.0) https://github.com/jhpratt/deranged
 derive_builder 0.20.2 (MIT OR Apache-2.0) https://github.com/colin-kiegel/rust-derive-builder
 derive_builder_core 0.20.2 (MIT OR Apache-2.0) https://github.com/colin-kiegel/rust-derive-builder
@@ -316,9 +321,11 @@ icu_segmenter_data 2.3.0 (Unicode-3.0) https://github.com/unicode-org/icu4x
 ident_case 1.0.1 (MIT OR Apache-2.0) https://github.com/TedDriggs/ident_case
 idna 1.1.0 (MIT OR Apache-2.0) https://github.com/servo/rust-url/
 idna_adapter 1.2.2 (Apache-2.0 OR MIT) https://github.com/hsivonen/idna_adapter
+if-addrs 0.15.0 (MIT OR BSD-3-Clause) https://github.com/messense/if-addrs
 indexmap 2.14.2 (Apache-2.0 OR MIT) https://github.com/indexmap-rs/indexmap
 indicatif 0.18.6 (MIT) https://github.com/console-rs/indicatif
 inout 0.1.4 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
+instant-acme 0.8.5 (Apache-2.0) https://github.com/djc/instant-acme
 integer-encoding 3.0.4 (MIT) https://github.com/dermesser/integer-encoding-rs
 inventory 0.3.25 (MIT OR Apache-2.0) https://github.com/dtolnay/inventory
 io-uring 0.7.15 (MIT OR Apache-2.0) https://github.com/tokio-rs/io-uring
@@ -409,6 +416,7 @@ object 0.37.3 (Apache-2.0 OR MIT) https://github.com/gimli-rs/object
 object_store 0.13.2 (MIT OR Apache-2.0) https://github.com/apache/arrow-rs-object-store
 object_store 0.14.2 (MIT OR Apache-2.0) https://github.com/apache/arrow-rs-object-store
 object_store_opendal 0.60.4 (Apache-2.0) https://github.com/apache/opendal
+oid-registry 0.8.1 (MIT OR Apache-2.0) https://github.com/rusticata/oid-registry.git
 once_cell 1.21.4 (MIT OR Apache-2.0) https://github.com/matklad/once_cell
 onig 6.5.3 (MIT) https://github.com/iwillspeak/rust-onig
 onig_sys 69.9.3 (MIT AND BSD-2-Clause) https://github.com/rust-onig/rust-onig
@@ -508,6 +516,7 @@ rawpointer 0.2.1 (MIT OR Apache-2.0) https://github.com/bluss/rawpointer/
 rayon 1.12.0 (MIT OR Apache-2.0) https://github.com/rayon-rs/rayon
 rayon-cond 0.4.0 (Apache-2.0 OR MIT) https://github.com/cuviper/rayon-cond
 rayon-core 1.13.0 (MIT OR Apache-2.0) https://github.com/rayon-rs/rayon
+rcgen 0.14.10 (MIT OR Apache-2.0) https://github.com/rustls/rcgen
 ref-cast 1.0.27 (MIT OR Apache-2.0) https://github.com/dtolnay/ref-cast
 ref-cast-impl 1.0.27 (MIT OR Apache-2.0) https://github.com/dtolnay/ref-cast
 regex 1.13.1 (MIT OR Apache-2.0) https://github.com/rust-lang/regex
@@ -529,6 +538,7 @@ rsa 0.9.10 (MIT OR Apache-2.0) https://github.com/RustCrypto/RSA
 rust-ini 0.21.3 (MIT) https://github.com/zonyitoo/rust-ini
 rustc-demangle 0.1.28 (MIT OR Apache-2.0) https://github.com/rust-lang/rustc-demangle
 rustc-hash 2.1.3 (Apache-2.0 OR MIT) https://github.com/rust-lang/rustc-hash
+rusticata-macros 4.1.0 (MIT OR Apache-2.0) https://github.com/rusticata/rusticata-macros.git
 rustix 1.1.5 (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT) https://github.com/bytecodealliance/rustix
 rustls 0.23.45 (Apache-2.0 OR MIT OR ISC) https://github.com/rustls/rustls
 rustls-native-certs 0.8.4 (Apache-2.0 OR ISC OR MIT) https://github.com/rustls/rustls-native-certs
@@ -607,6 +617,7 @@ subtle 2.6.1 (BSD-3-Clause) https://github.com/dalek-cryptography/subtle
 syn 2.0.119 (MIT OR Apache-2.0) https://github.com/dtolnay/syn
 syn 3.0.6 (MIT OR Apache-2.0) https://github.com/dtolnay/syn
 sync_wrapper 1.0.2 (Apache-2.0) https://github.com/Actyx/sync_wrapper
+synstructure 0.13.2 (MIT) https://github.com/mystor/synstructure
 synstructure 0.14.0 (MIT) https://github.com/mystor/synstructure
 tagptr 0.2.0 (MIT OR Apache-2.0) https://github.com/oliver-giersch/tagptr.git
 tap 1.0.1 (MIT) https://github.com/myrrlyn/tap
@@ -684,9 +695,11 @@ weezl 0.1.12 (MIT OR Apache-2.0) https://github.com/image-rs/weezl
 winnow 1.0.4 (MIT) https://github.com/winnow-rs/winnow
 writeable 0.6.4 (Unicode-3.0) https://github.com/unicode-org/icu4x
 wyz 0.5.1 (MIT) https://github.com/myrrlyn/wyz
+x509-parser 0.18.1 (MIT OR Apache-2.0) https://github.com/rusticata/x509-parser.git
 xattr 1.6.1 (MIT OR Apache-2.0) https://github.com/Stebalien/xattr
 xmlparser 0.13.6 (MIT OR Apache-2.0) https://github.com/RazrFalcon/xmlparser
 xxhash-rust 0.8.19 (BSL-1.0) https://github.com/DoumanAsh/xxhash-rust
+yasna 0.6.0 (MIT OR Apache-2.0) https://github.com/qnighy/yasna.rs
 yoke 0.8.3 (Unicode-3.0) https://github.com/unicode-org/icu4x
 yoke-derive 0.8.4 (Unicode-3.0) https://github.com/unicode-org/icu4x
 zerocopy 0.8.61 (BSD-2-Clause OR Apache-2.0 OR MIT) https://github.com/google/zerocopy
@@ -5520,6 +5533,7 @@ Used by:
   iceberg-catalog-rest 0.10.1
   iceberg-storage-opendal 0.10.1
   iceberg 0.10.1
+  instant-acme 0.8.5
   jsonb 0.5.6
   mea 0.6.7
   opendal 0.57.0
@@ -11041,6 +11055,8 @@ Used by:
   ahash 0.8.12
   arc-swap 1.9.2
   arrayvec 0.7.8
+  asn1-rs-derive 0.6.0
+  asn1-rs 0.7.2
   async-channel 2.5.0
   async-compression 0.4.50
   async-lock 3.4.2
@@ -11069,6 +11085,7 @@ Used by:
   crossbeam-utils 0.8.23
   curve25519-dalek-derive 0.1.1
   debugid 0.8.0
+  der-parser 10.0.0
   displaydoc 0.2.7
   either 1.19.0
   equivalent 1.0.2
@@ -11116,6 +11133,7 @@ Used by:
   num-traits 0.2.19
   num_cpus 1.17.0
   object 0.37.3
+  oid-registry 0.8.1
   once_cell 1.21.4
   openssl-probe 0.2.1
   parking 2.2.1
@@ -11137,6 +11155,7 @@ Used by:
   ring 0.17.14
   roaring 0.11.5
   rustc-demangle 0.1.28
+  rusticata-macros 4.1.0
   rustix 1.1.5
   rustls-native-certs 0.8.4
   rustls 0.23.45
@@ -11170,8 +11189,10 @@ Used by:
   url 2.5.8
   uuid 1.27.0
   web_atoms 0.3.0
+  x509-parser 0.18.1
   xattr 1.6.1
   xmlparser 0.13.6
+  yasna 0.6.0
 --------------------------------------------------------------------------------
 
                               Apache License
@@ -14030,6 +14051,7 @@ Used by:
   lance-tokenizer 13.0.0
   allocator-api2 0.2.21
   anyhow 1.0.104
+  asn1-rs-impl 0.2.0
   async-trait 0.1.92
   asyncband 0.7.3
   aws-config 1.12.0
@@ -14105,6 +14127,7 @@ Used by:
   rand 0.8.8
   rand 0.9.5
   rand_chacha 0.9.0
+  rcgen 0.14.10
   ref-cast-impl 1.0.27
   ref-cast 1.0.27
   rustc-hash 2.1.3
@@ -17407,10 +17430,27 @@ THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License (MIT)
 Used by:
+  synstructure 0.13.2
   synstructure 0.14.0
 --------------------------------------------------------------------------------
 
 Copyright 2016 Nika Layzell
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+--------------------------------------------------------------------------------
+MIT License (MIT)
+Used by:
+  if-addrs 0.15.0
+--------------------------------------------------------------------------------
+
+Copyright 2018 MaidSafe.net limited.
+Copyright 2020 messense
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
@@ -18728,6 +18768,36 @@ Used by:
 The MIT License (MIT)
 
 Copyright (c) 2015 Vincent Prouillet
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+--------------------------------------------------------------------------------
+MIT License (MIT)
+Used by:
+  data-encoding 2.11.1
+--------------------------------------------------------------------------------
+
+The MIT License (MIT)
+
+Copyright (c) 2015-2020 Julien Cretin
+Copyright (c) 2017-2020 Google Inc.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

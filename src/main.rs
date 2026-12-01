@@ -282,7 +282,7 @@ doesn't ask)."
         #[arg(long, value_name = "IN,OUT")]
         price: Option<String>,
     },
-    /// The front: a personal memory's public door (behind Tailscale, OAuth for cloud apps, rate limits), a process of
+    /// The front: a personal memory's public door (TLS or Tailscale, OAuth for cloud apps, rate limits), a process of
     /// its own in front of `serve --local --keyed-port`, which it keeps running
     #[command(long_about = memstore_front::FRONT_ABOUT)]
     Front(memstore_front::FrontFlags),
@@ -293,6 +293,9 @@ doesn't ask)."
     /// The apps and laptops that reach your memory through the front: `list`, `revoke NAME`, `add --laptop NAME`
     #[command(subcommand)]
     Devices(memstore_front::DevicesCmd),
+    /// The front's local CA for the home network: `ca init` once, `ca export` for each device
+    #[command(subcommand)]
+    Ca(memstore_front::CaCmd),
     /// Open the Studio, the web page for looking at your memory, in a browser: the local server's
     /// (`serve --local` or the service) at http://127.0.0.1:<port>/studio/
     Studio {
@@ -1605,6 +1608,7 @@ fn front_command(cli: Cli) -> std::result::Result<Cli, Result<()>> {
         Cmd::Front(f) => memstore_front::front(f),
         Cmd::Connect(a) => memstore_front::connect(a),
         Cmd::Devices(d) => memstore_front::devices(d),
+        Cmd::Ca(c) => memstore_front::ca(c),
         _ => return Ok(cli),
     };
     Err(match done {
@@ -3709,6 +3713,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Front(_)
         | Cmd::Connect(_)
         | Cmd::Devices(_)
+        | Cmd::Ca(_)
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)
