@@ -50,6 +50,8 @@ export interface HomeProps {
    * it, or it failed).
    */
   onSummary?: (h: HomeSummary | null) => void;
+  /** How many writes from paired apps wait for the reader's approval (a local server's own caller's), if any. */
+  waiting?: number;
 }
 
 /**
@@ -276,6 +278,7 @@ export function Home({
   addToMemory,
   connect,
   onSummary,
+  waiting,
 }: HomeProps) {
   const key = JSON.stringify([sel.org, sel.team, sel.branch]);
 
@@ -508,6 +511,13 @@ export function Home({
   );
 
   const needs: (NeedRow | false | undefined)[] = [
+    waiting !== undefined && {
+      key: "held",
+      href: href({ kind: "held" }),
+      n: waiting,
+      one: "thing an app asked to remember waits for your approval",
+      many: "things apps asked to remember wait for your approval",
+    },
     mine !== undefined && {
       key: "proposals",
       href: href({ kind: "review" }, { tab: "proposals", filter: "mine" }),
