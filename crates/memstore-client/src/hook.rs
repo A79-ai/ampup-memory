@@ -1087,10 +1087,18 @@ pub enum Harness {
     /// Google's Antigravity (its CLI, `agy`): named hooks in `~/.gemini/config/hooks.json`, camelCase input, its
     /// conversation's steps as a transcript, context added as a system message step.
     Antigravity,
+    /// OpenHands: Claude Code's hooks in `~/.openhands/hooks.json`, its own input (`event_type`, `working_dir`,
+    /// `message`) and output (`additionalContext`); the conversation in its own event files, no transcript.
+    OpenHands,
+    /// Continue, Zed and Goose: the memory's MCP server and its rules, and no hooks (Continue's CLI defines hooks it
+    /// never runs, Zed has none, Goose's can't add to the context): the agent opens and ends its sessions itself.
+    Continue,
+    Zed,
+    Goose,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 16] = [
+    pub const ALL: [Harness; 20] = [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Gemini,
@@ -1107,6 +1115,10 @@ impl Harness {
         Harness::Amp,
         Harness::Kilo,
         Harness::Antigravity,
+        Harness::OpenHands,
+        Harness::Continue,
+        Harness::Zed,
+        Harness::Goose,
     ];
 
     pub fn parse(s: &str) -> Result<Self> {
@@ -1127,6 +1139,10 @@ impl Harness {
             "amp" => Harness::Amp,
             "kilo" | "kilocode" | "kilo-code" => Harness::Kilo,
             "antigravity" | "agy" => Harness::Antigravity,
+            "openhands" | "open-hands" => Harness::OpenHands,
+            "continue" | "cn" => Harness::Continue,
+            "zed" => Harness::Zed,
+            "goose" => Harness::Goose,
             other => bail!("no harness {other:?}: {}", Harness::names()),
         })
     }
@@ -1155,6 +1171,10 @@ impl Harness {
             Harness::Amp => "amp",
             Harness::Kilo => "kilo",
             Harness::Antigravity => "antigravity",
+            Harness::OpenHands => "openhands",
+            Harness::Continue => "continue",
+            Harness::Zed => "zed",
+            Harness::Goose => "goose",
         }
     }
 
@@ -1189,6 +1209,10 @@ impl Harness {
             Harness::Amp => "Amp",
             Harness::Kilo => "Kilo Code",
             Harness::Antigravity => "Antigravity",
+            Harness::OpenHands => "OpenHands",
+            Harness::Continue => "Continue",
+            Harness::Zed => "Zed",
+            Harness::Goose => "Goose",
         }
     }
 
@@ -1196,7 +1220,9 @@ impl Harness {
     fn context(self, event: &str, context: &str) -> String {
         match self {
             Harness::Cursor | Harness::Grok => json!({"additional_context": context}).to_string(),
-            Harness::Copilot => json!({"additionalContext": context}).to_string(),
+            Harness::Copilot | Harness::OpenHands => {
+                json!({"additionalContext": context}).to_string()
+            }
             Harness::Hermes => json!({"context": context}).to_string(),
             // Kiro adds a hook's stdout to the context as it is.
             Harness::Kiro => context.to_string(),
@@ -1213,7 +1239,10 @@ impl Harness {
             | Harness::Devin
             | Harness::OpenCode
             | Harness::Amp
-            | Harness::Kilo => {
+            | Harness::Kilo
+            | Harness::Continue
+            | Harness::Zed
+            | Harness::Goose => {
                 json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}})
                     .to_string()
             }
@@ -1242,6 +1271,7 @@ impl Harness {
                 | Harness::Amp
                 | Harness::Kilo
                 | Harness::Antigravity
+                | Harness::OpenHands
         )
     }
 
@@ -1445,8 +1475,9 @@ fn antigravity_step(v: &Value) -> Value {
 /// its session's messages file), Antigravity's camelCase (`conversationId`, `transcriptPath`, and `lastUserInput` at
 /// a turn's first model call alone: its later calls ask nothing again, they hand on what the memory found), Hermes'
 /// `extra` (the prompt, and the conversation, written to a file the hooks read as a transcript; at its end, the one
-/// written last), Devin's project in `DEVIN_PROJECT_DIR`. Fields already set are kept, so running it again (in a
-/// copy) changes nothing.
+/// written last), Devin's project in `DEVIN_PROJECT_DIR`, OpenHands' `event_type`, `working_dir` and its
+/// conversation's event files (written as a transcript). Fields already set are kept, so running it again (in a copy)
+/// changes nothing.
 fn claude_input(mut input: Value, harness: Harness) -> Value {
     let Some(o) = input.as_object_mut() else {
         return input;
@@ -1521,6 +1552,12 @@ fn claude_input(mut input: Value, harness: Harness) -> Value {
             if first_call {
                 set("prompt", text(&original["lastUserInput"]));
             }
+        }
+        Harness::OpenHands => {
+            set("hook_event_name", text(&original["event_type"]));
+            set("cwd", text(&original["working_dir"]));
+            let session = text(&original["session_id"]).unwrap_or_default();
+            set("transcript_path", openhands_transcript(&session));
         }
         _ => {}
     }
@@ -1607,6 +1644,112 @@ fn hermes_transcript(session: &str, extra: &Value) -> Option<String> {
     {
         lines.push(json!({"role": "assistant", "content": answer}).to_string());
     }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    write_whole(&path, &text).ok()?;
+    Some(path.display().to_string())
+}
+
+/// OpenHands keeps a conversation as one JSON file an event (`<conversations>/<id, no dashes>/events/`), not a
+/// transcript: its messages, tool calls and their results written as Claude Code's lines beside the markers, a
+/// transcript for the hooks that read one. Its final answer (the `finish` tool's message) is the agent's text; its
+/// own events (the system prompt, hook runs) and the context a hook added are left out. None where it keeps none.
+fn openhands_transcript(session: &str) -> Option<String> {
+    let id: String = session.chars().filter(|c| *c != '-').collect();
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let var = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    };
+    let conversations = var("OPENHANDS_CONVERSATIONS_DIR").or_else(|| {
+        var("OPENHANDS_PERSISTENCE_DIR")
+            .or_else(|| var("HOME").map(|h| h.join(".openhands")))
+            .map(|d| d.join("conversations"))
+    })?;
+    let mut files: Vec<std::path::PathBuf> =
+        std::fs::read_dir(conversations.join(&id).join("events"))
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+    // `event-00012-<uuid>.json`: in order by name.
+    files.sort();
+    let texts = |content: &Value| -> String {
+        content
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let line = |role: &str, blocks: Vec<Value>| {
+        json!({"type": role, "message": {"role": role, "content": blocks}}).to_string()
+    };
+    let mut lines = vec![];
+    for f in files {
+        let Some(e) = std::fs::read_to_string(&f)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        else {
+            continue;
+        };
+        match e["kind"].as_str().unwrap_or_default() {
+            "MessageEvent" => {
+                let role = match e["source"].as_str() {
+                    Some("user") => "user",
+                    Some("agent") => "assistant",
+                    // What a hook added (the memory's own recall, among others).
+                    _ => continue,
+                };
+                let text = texts(&e["llm_message"]["content"]);
+                if !text.trim().is_empty() {
+                    lines.push(line(role, vec![json!({"type": "text", "text": text})]));
+                }
+            }
+            "ActionEvent" => {
+                let mut blocks = vec![];
+                let thought = texts(&e["thought"]);
+                if !thought.trim().is_empty() {
+                    blocks.push(json!({"type": "text", "text": thought}));
+                }
+                let tool = e["tool_name"].as_str().unwrap_or_default();
+                match tool {
+                    "finish" => {
+                        // Its message, unless the model said it already as it called the tool.
+                        if let Some(m) = e["action"]["message"]
+                            .as_str()
+                            .filter(|m| !m.trim().is_empty() && m.trim() != thought.trim())
+                        {
+                            blocks.push(json!({"type": "text", "text": m}));
+                        }
+                    }
+                    _ => {
+                        let input = e["tool_call"]["arguments"]
+                            .as_str()
+                            .and_then(|a| serde_json::from_str::<Value>(a).ok())
+                            .unwrap_or_else(|| e["action"].clone());
+                        blocks.push(json!({"type": "tool_use", "id": e["tool_call_id"], "name": tool, "input": input}));
+                    }
+                }
+                if !blocks.is_empty() {
+                    lines.push(line("assistant", blocks));
+                }
+            }
+            "ObservationEvent" if e["tool_name"] != "finish" => {
+                let o = &e["observation"];
+                let result = json!({"type": "tool_result", "tool_use_id": e["tool_call_id"],
+                                    "content": texts(&o["content"]), "is_error": o["is_error"].as_bool() == Some(true)});
+                lines.push(line("user", vec![result]));
+            }
+            _ => {}
+        }
+    }
+    let path = marker("openhands", session)?;
     let mut text = lines.join("\n");
     text.push('\n');
     write_whole(&path, &text).ok()?;

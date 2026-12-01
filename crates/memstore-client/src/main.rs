@@ -51,13 +51,14 @@ enum Cmd {
     },
     /// Register AmpUp Memory's hooks and MCP server in a coding agent's user config: `hooks install --harness
     /// <agent>`, `hooks uninstall --harness <agent>`. The agents: codex, gemini, cursor, copilot, droid, qwen,
-    /// hermes, kiro, devin, cline, opencode, amp and kilo (Claude Code and Grok Bot install a plugin instead).
-    /// The user's own entries are kept, each file is backed up before its first change, and installing twice
-    /// changes nothing
+    /// hermes, kiro, devin, cline, opencode, amp, kilo and openhands; continue, zed and goose get the MCP server and
+    /// skills alone (Claude Code and Grok Bot install a plugin instead). The user's own entries are kept, each file
+    /// is backed up before its first change, and installing twice changes nothing
     Hooks {
         /// install or uninstall
         action: String,
-        /// The agent: codex, gemini, cursor, copilot, droid, qwen, hermes, kiro, devin, cline, opencode, amp or kilo
+        /// The agent: codex, gemini, cursor, copilot, droid, qwen, hermes, kiro, devin, cline, opencode, amp, kilo,
+        /// openhands, continue, zed or goose
         #[arg(long)]
         harness: String,
         /// The server, written into the hooks and the MCP entry (else AMPUP_MEMORY_URL, else the context `join`
@@ -78,7 +79,7 @@ enum Cmd {
         /// outcome: good or bad, then why
         args: Vec<String>,
         /// The agent it runs in: claude-code, codex, gemini, cursor, copilot, grok, droid, qwen, hermes, kiro,
-        /// devin, cline, opencode, amp or kilo
+        /// devin, cline, opencode, amp, kilo or openhands
         #[arg(long, default_value = "claude-code")]
         harness: String,
         /// outcome: the session to rate (else CLAUDE_CODE_SESSION_ID, else the one last active in this repo)

@@ -10,9 +10,21 @@
 //! | gemini | `~/.gemini/settings.json` | the same | session start; advice and facts at the first prompt |
 //! | cursor | `~/.cursor/hooks.json` | `~/.cursor/mcp.json` | session start (Cursor's prompt hook can't add context) |
 //! | copilot | `~/.copilot/hooks/ampup-memory.json` | `~/.copilot/mcp-config.json` | session start (the same) |
+//! | openhands | `~/.openhands/hooks.json` | `~/.openhands/mcp.json` | session start; advice and facts at the first prompt |
 //!
 //! Every harness records its sessions as runs when they compact or end, as the Claude Code plugin does; its
 //! session-end hook hands the work to a copy of itself, so a harness's short session-end budget never cuts it off.
+//! OpenHands reads its user hooks only where the project has no `.openhands/hooks.json` of its own.
+//!
+//! Continue, Zed and Goose get the MCP server and the skills alone: Continue's CLI defines hooks it never runs, Zed
+//! has none, and Goose's can't add to the context, so a hook's session would be one the agent never sees. Their
+//! skills have the agent open and end its sessions itself:
+//!
+//! | agent | MCP | skills |
+//! |---|---|---|
+//! | continue | `~/.continue/config.yaml` (`mcpServers:`), else `~/.continue/mcpServers/ampup-memory.json` | `~/.continue/rules/ampup-memory.md` |
+//! | zed | `~/.config/zed/settings.json` (`context_servers`, its comments kept) | a block in `~/.config/zed/AGENTS.md` |
+//! | goose | `~/.config/goose/config.yaml` (`extensions:`) | a block in `~/.config/goose/.goosehints` |
 //!
 //! Each also gets AmpUp Memory's skills (advice, recall, remember) where it reads skills or rules in its user config:
 //! Agent Skills in its own skills directory, else a rules file of its own (Kiro's steering, Cline's rules), else a
@@ -309,13 +321,31 @@ fn hooks_for(harness: Harness, url: Option<&str>, org: Option<&str>) -> Vec<(&'s
             )
         })
         .collect(),
-        // Hooks of their own shape (Hermes, Cline) or none (a plugin's).
+        // OpenHands: Claude Code's events and shape, no compaction hook; timeouts in seconds.
+        Harness::OpenHands => [
+            ("SessionStart", "session-start"),
+            ("UserPromptSubmit", "prompt"),
+            ("Stop", "stop"),
+            ("SessionEnd", "end"),
+        ]
+        .into_iter()
+        .map(|(e, ours)| {
+            (
+                e,
+                json!({"hooks": [{"type": "command", "command": c(ours), "timeout": 30}]}),
+            )
+        })
+        .collect(),
+        // Hooks of their own shape (Hermes, Cline), a plugin's, or none (Continue, Zed, Goose).
         Harness::Hermes
         | Harness::Cline
         | Harness::Grok
         | Harness::OpenCode
         | Harness::Amp
-        | Harness::Kilo => vec![],
+        | Harness::Kilo
+        | Harness::Continue
+        | Harness::Zed
+        | Harness::Goose => vec![],
         Harness::Codex => vec![
             (
                 "SessionStart",
@@ -726,6 +756,114 @@ pub fn apply_with(
                 done(path, changed, &what);
             }
         }
+        Harness::OpenHands => {
+            // Its user hooks file, the map of events itself (read only where the project has no
+            // `.openhands/hooks.json` of its own).
+            let path = home.join(".openhands/hooks.json");
+            let mut doc = read_json(&path)?;
+            let events = doc.as_object_mut().context("checked an object")?;
+            set_events(events, &add, &path)?;
+            let changed = write(&path, &format!("{:#}\n", doc), dry, false)?;
+            done(path, changed, &format!("hooks {verb}"));
+            // Its MCP file (`openhands mcp add`'s), which reads no variable: a token is written in.
+            let path = openhands_home(&home).join("mcp.json");
+            let entry = match signed_in {
+                true => json!({"command": exe(), "args": ["mcp"], "transport": "stdio"}),
+                false => match &token {
+                    Some(_) => with_bearer(
+                        json!({"url": mcp_url(url, org), "transport": "http"}),
+                        token.as_deref(),
+                    ),
+                    // A server on this machine takes no sign-in; another one, OpenHands' own (OAuth).
+                    None => match on_this_machine(&mcp_url(url, org)) {
+                        true => json!({"url": mcp_url(url, org), "transport": "http"}),
+                        false => {
+                            json!({"url": mcp_url(url, org), "transport": "http", "auth": "oauth"})
+                        }
+                    },
+                },
+            };
+            let changed = set_server(
+                &path,
+                "mcpServers",
+                (!remove).then_some(entry),
+                dry,
+                token.is_some(),
+            )?;
+            done(path, changed, &format!("MCP server {verb}"));
+        }
+        Harness::Continue => {
+            for (path, changed, what) in
+                continue_mcp(&home, url, org, signed_in, token.as_deref(), remove, dry)?
+            {
+                done(path, changed, &what);
+            }
+        }
+        Harness::Zed => {
+            // Its settings (JSON with comments), edited as text so the user's comments stay.
+            let path = xdg_config(&home).join("zed/settings.json");
+            let entry = match (signed_in, &token) {
+                (true, _) => json!({"command": exe(), "args": ["mcp"], "env": {}}),
+                (false, t) => with_bearer(json!({"url": mcp_url(url, org)}), t.as_deref()),
+            };
+            let before = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+            };
+            let text = jsonc::set_member(
+                &before,
+                "context_servers",
+                &SERVER_NAMES,
+                MCP_SERVER,
+                (!remove).then_some(&entry),
+            )
+            .with_context(|| format!("{}: context_servers", path.display()))?;
+            let changed = match text == before {
+                true => false,
+                false => write(&path, &text, dry, token.is_some() && !remove)?,
+            };
+            done(path, changed, &format!("MCP server {verb}"));
+        }
+        Harness::Goose => {
+            // An extension in its config.yaml (goose writes it back in its own layout: ours is found by name).
+            let path = xdg_config(&home).join("goose/config.yaml");
+            let before = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+            };
+            let q = |s: &str| yaml_quoted(s);
+            let description = q("AmpUp Memory: the team memory");
+            let entry = match (signed_in, &token) {
+                (true, _) => format!(
+                    "{{enabled: true, type: stdio, name: {MCP_SERVER}, description: {description}, cmd: {}, \
+                     args: [mcp], envs: {{}}, env_keys: [], timeout: 300}}",
+                    q(&exe())
+                ),
+                (false, t) => format!(
+                    "{{enabled: true, type: streamable_http, name: {MCP_SERVER}, description: {description}, uri: {}, \
+                     headers: {{{}}}, envs: {{}}, env_keys: [], timeout: 300}}",
+                    q(&mcp_url(url, org)),
+                    t.as_ref()
+                        .map(|t| format!("Authorization: {}", q(&format!("Bearer {t}"))))
+                        .unwrap_or_default()
+                ),
+            };
+            let text = yaml::set_entry_owned(
+                &before,
+                "extensions",
+                &SERVER_NAMES,
+                MCP_SERVER,
+                (!remove).then_some(entry.as_str()),
+            )
+            .with_context(|| format!("{}: extensions", path.display()))?;
+            let changed = match text == before {
+                true => false,
+                false => write(&path, &text, dry, token.is_some() && !remove)?,
+            };
+            done(path, changed, &format!("MCP server {verb}"));
+        }
         Harness::Codex => {
             let path = home.join(".codex/hooks.json");
             let mut doc = read_json(&path)?;
@@ -1042,6 +1180,10 @@ pub fn writes_token(harness: Harness) -> bool {
             | Harness::Hermes
             | Harness::Cline
             | Harness::Amp
+            | Harness::OpenHands
+            | Harness::Continue
+            | Harness::Zed
+            | Harness::Goose
     )
 }
 
@@ -1133,7 +1275,7 @@ fn hooks_block(harness: Harness, url: Option<&str>, org: Option<&str>) -> Option
         Value::Object(m)
     };
     match harness {
-        Harness::Droid => Some(format!("{:#}", events())),
+        Harness::Droid | Harness::OpenHands => Some(format!("{:#}", events())),
         Harness::Antigravity => Some(format!(
             "{:#}",
             json!({ANTIGRAVITY_HOOK: antigravity_hook(&add)})
@@ -1179,6 +1321,9 @@ fn signs_in_itself(harness: Harness) -> bool {
             | Harness::OpenCode
             | Harness::Amp
             | Harness::Kilo
+            | Harness::OpenHands
+            | Harness::Zed
+            | Harness::Goose
     )
 }
 
@@ -1260,6 +1405,10 @@ pub fn detected() -> Vec<Harness> {
         (Harness::Kilo, config.join("kilo")),
         // The configuration Antigravity's CLI, IDE and app share.
         (Harness::Antigravity, home.join(".gemini/config")),
+        (Harness::OpenHands, home.join(".openhands")),
+        (Harness::Continue, continue_home(&home)),
+        (Harness::Zed, config.join("zed")),
+        (Harness::Goose, config.join("goose")),
     ]
     .into_iter()
     .filter(|(h, dir)| dir.is_dir() || (*h == Harness::ClaudeCode && on_path("claude")))
@@ -1284,6 +1433,106 @@ fn xdg_config(home: &Path) -> PathBuf {
         Some(d) if d.is_absolute() => d,
         _ => home.join(".config"),
     }
+}
+
+/// Where OpenHands' CLI keeps its MCP file and conversations: `OPENHANDS_PERSISTENCE_DIR`, else `~/.openhands`.
+fn openhands_home(home: &Path) -> PathBuf {
+    std::env::var_os("OPENHANDS_PERSISTENCE_DIR")
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| home.join(".openhands"), PathBuf::from)
+}
+
+/// Whether `url` is a server on this machine (the local one), which takes no sign-in.
+fn on_this_machine(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        matches!(
+            u.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        )
+    })
+}
+
+/// Continue's global directory: `CONTINUE_GLOBAL_DIR`, else `~/.continue`.
+fn continue_home(home: &Path) -> PathBuf {
+    std::env::var_os("CONTINUE_GLOBAL_DIR")
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| home.join(".continue"), PathBuf::from)
+}
+
+/// Continue: the MCP server in `config.yaml`'s `mcpServers:` list, which its CLI and its IDE extensions both read,
+/// where there is one; else a file of ours in `mcpServers/` (Claude Desktop's shape), which the IDE extensions read.
+/// No `config.yaml` is made: the CLI would then stop using the assistant it signed in to. The list is edited as
+/// text, one line an entry, so the user's comments and layout stay.
+fn continue_mcp(
+    home: &Path,
+    url: Option<&str>,
+    org: Option<&str>,
+    signed_in: bool,
+    token: Option<&str>,
+    remove: bool,
+    dry: bool,
+) -> Result<Vec<(PathBuf, bool, String)>> {
+    let dir = continue_home(home);
+    let verb = if remove { "removed" } else { "added" };
+    let config = dir.join("config.yaml");
+    let before = match std::fs::read_to_string(&config) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("read {}", config.display())),
+    };
+    let mut out = vec![];
+    if let Some(before) = &before {
+        let item = match (signed_in, token) {
+            (true, _) => format!(
+                "{{name: {MCP_SERVER}, type: stdio, command: {}, args: [mcp]}}",
+                yaml_quoted(&exe())
+            ),
+            (false, t) => format!(
+                "{{name: {MCP_SERVER}, type: streamable-http, url: {}{}}}",
+                yaml_quoted(&mcp_url(url, org)),
+                t.map(|t| format!(
+                    ", requestOptions: {{headers: {{Authorization: {}}}}}",
+                    yaml_quoted(&format!("Bearer {t}"))
+                ))
+                .unwrap_or_default()
+            ),
+        };
+        let text = yaml::set_item(
+            before,
+            "mcpServers",
+            &SERVER_NAMES,
+            (!remove).then_some(item.as_str()),
+        )
+        .with_context(|| format!("{}: mcpServers", config.display()))?;
+        let changed = match &text == before {
+            true => false,
+            false => write(&config, &text, dry, token.is_some() && !remove)?,
+        };
+        out.push((config, changed, format!("MCP server {verb}")));
+    }
+    let path = dir.join("mcpServers").join(format!("{MCP_SERVER}.json"));
+    let changed = match (remove || before.is_some(), signed_in) {
+        (true, _) => remove_file(&path, dry)?,
+        (false, true) => set_server(
+            &path,
+            "mcpServers",
+            Some(json!({"command": exe(), "args": ["mcp"]})),
+            dry,
+            false,
+        )?,
+        (false, false) => set_server(
+            &path,
+            "mcpServers",
+            Some(with_bearer(
+                json!({"type": "http", "url": mcp_url(url, org)}),
+                token,
+            )),
+            dry,
+            token.is_some(),
+        )?,
+    };
+    out.push((path, changed, format!("MCP server {verb}")));
+    Ok(out)
 }
 
 /// Hermes' home: `HERMES_HOME`, else `~/.hermes`.
@@ -1643,6 +1892,29 @@ mod yaml {
         key: &str,
         value: Option<&str>,
     ) -> Result<String> {
+        entry(text, top, names, key, value, false)
+    }
+
+    /// [`set_entry`] where an entry under one of `names` is ours whatever its layout: the agent writes its config
+    /// back in its own (goose's `extensions:`), so ours may come back as a block. Its block goes with it.
+    pub fn set_entry_owned(
+        text: &str,
+        top: &str,
+        names: &[&str],
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<String> {
+        entry(text, top, names, key, value, true)
+    }
+
+    fn entry(
+        text: &str,
+        top: &str,
+        names: &[&str],
+        key: &str,
+        value: Option<&str>,
+        owned: bool,
+    ) -> Result<String> {
         let mut lines: Vec<String> = text.lines().map(String::from).collect();
         let view: Vec<&str> = lines.iter().map(String::as_str).collect();
         let Some((at, end)) = block(&view, top)? else {
@@ -1673,14 +1945,15 @@ mod yaml {
                 while e < end && (blank(&lines[e]) || indent(&lines[e]) > child) {
                     e += 1;
                 }
-                if !inline_value(l).starts_with('{') && e > i + 1 {
+                if !owned && !inline_value(l).starts_with('{') && e > i + 1 {
                     bail!(
                         "{top}.{} was written by hand: remove it, then install again",
                         key_of(l).unwrap_or(key)
                     );
                 }
-                lines.drain(i..i + 1);
-                end -= 1;
+                let to = if owned { e } else { i + 1 };
+                lines.drain(i..to);
+                end -= to - i;
                 continue;
             }
             i += 1;
@@ -1693,6 +1966,105 @@ mod yaml {
             lines.insert(last, format!("{}{key}: {v}", " ".repeat(child)));
         }
         Ok(drop_empty(lines, top, text))
+    }
+
+    /// The name a list item gives itself: `- {name: x, …}` or `- name: x`.
+    fn item_name(line: &str) -> Option<String> {
+        let t = line.trim_start().strip_prefix('-')?.trim_start();
+        let t = t.strip_prefix('{').unwrap_or(t).trim_start();
+        let rest = t.strip_prefix("name:")?.trim_start();
+        let end = match rest.chars().next()? {
+            q @ ('\'' | '"') => return rest[1..].split(q).next().map(String::from),
+            _ => rest.find([',', '}', '#']).unwrap_or(rest.len()),
+        };
+        Some(rest[..end].trim().to_string())
+    }
+
+    /// `text` with the top-level list `top:` holding `item` (a flow mapping, or None for none) after the user's
+    /// own items, every item named one of `names` taken out first (with the lines under it, as the agent may have
+    /// laid it out). A `top:` left empty by that is taken out too.
+    pub fn set_item(text: &str, top: &str, names: &[&str], item: Option<&str>) -> Result<String> {
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        let at = lines
+            .iter()
+            .position(|l| indent(l) == 0 && key_of(l) == Some(top));
+        let Some(at) = at else {
+            let Some(i) = item else {
+                return Ok(text.to_string());
+            };
+            let mut out = text.to_string();
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("{top}:\n  - {i}\n"));
+            return Ok(out);
+        };
+        let inline = inline_value(&lines[at]).to_string();
+        if !matches!(inline.as_str(), "" | "[]" | "null" | "~") {
+            bail!("{top}: is written inline: make it a list (one item a line), then install again");
+        }
+        // The block: its items may sit at the key's own indent (`- ` at column 0).
+        let mut end = at + 1;
+        while end < lines.len() {
+            let l = &lines[end];
+            if !blank(l) && indent(l) == 0 && !l.starts_with('-') {
+                break;
+            }
+            end += 1;
+        }
+        let item_indent = (at + 1..end)
+            .map(|i| &lines[i])
+            .find(|l| l.trim_start().starts_with('-'))
+            .map_or(2, |l| indent(l));
+        let mut removed = false;
+        let mut i = at + 1;
+        while i < end {
+            let l = &lines[i];
+            if indent(l) == item_indent
+                && l.trim_start().starts_with('-')
+                && item_name(l).is_some_and(|n| names.contains(&n.as_str()))
+            {
+                let mut e = i + 1;
+                while e < end
+                    && (blank(&lines[e])
+                        || indent(&lines[e]) > item_indent
+                        || (indent(&lines[e]) == item_indent
+                            && !lines[e].trim_start().starts_with('-')))
+                {
+                    e += 1;
+                }
+                // Blank lines after it stay for what follows.
+                while e > i + 1 && blank(&lines[e - 1]) {
+                    e -= 1;
+                }
+                lines.drain(i..e);
+                end -= e - i;
+                removed = true;
+                continue;
+            }
+            i += 1;
+        }
+        if let Some(it) = item {
+            if !inline.is_empty() {
+                lines[at] = format!("{top}:");
+            }
+            let last = (at + 1..end)
+                .rev()
+                .find(|&i| !blank(&lines[i]))
+                .map_or(at + 1, |i| i + 1);
+            lines.insert(last, format!("{}- {it}", " ".repeat(item_indent)));
+            end += 1;
+        }
+        // Nothing left under it (it held only ours): the key goes too.
+        if removed && item.is_none() && inline.is_empty() && (at + 1..end).all(|i| blank(&lines[i]))
+        {
+            lines.remove(at);
+        }
+        let mut out = lines.join("\n");
+        if (text.ends_with('\n') || text.is_empty()) && !out.is_empty() {
+            out.push('\n');
+        }
+        Ok(out)
     }
 
     /// `lines` joined, `top:` taken out where nothing is left under it; the trailing newline as `text` had it.
@@ -1789,3 +2161,300 @@ fn cline(
 
 /// The line that marks a Cline hook file as this installer's.
 const CLINE_MARK: &str = "# AmpUp Memory's Cline hook";
+
+/// Editing a JSON-with-comments config (Zed's `settings.json`) as text: one member of one top-level object is
+/// replaced, added or taken out, and every other byte (the user's comments, trailing commas and layout) is left as
+/// it was.
+mod jsonc {
+    use anyhow::{Context, Result, bail};
+    use serde_json::Value;
+
+    /// A member of an object: its key, where it starts (the key's quote), where its value ends, and the comma after
+    /// it, if one follows.
+    struct Member {
+        key: String,
+        start: usize,
+        end: usize,
+        comma: Option<usize>,
+    }
+
+    struct Scan<'a> {
+        s: &'a str,
+        i: usize,
+    }
+
+    impl Scan<'_> {
+        fn peek(&self) -> Option<u8> {
+            self.s.as_bytes().get(self.i).copied()
+        }
+
+        /// Past whitespace and comments.
+        fn ws(&mut self) -> Result<()> {
+            loop {
+                let rest = &self.s[self.i..];
+                let t = rest.trim_start();
+                self.i += rest.len() - t.len();
+                if t.starts_with("//") {
+                    self.i += t.find('\n').unwrap_or(t.len());
+                } else if t.starts_with("/*") {
+                    self.i += t.find("*/").context("a comment that never ends")? + 2;
+                } else {
+                    return Ok(());
+                }
+            }
+        }
+
+        fn string(&mut self) -> Result<String> {
+            let start = self.i;
+            self.i += 1;
+            let b = self.s.as_bytes();
+            while self.i < b.len() && b[self.i] != b'"' {
+                self.i += if b[self.i] == b'\\' { 2 } else { 1 };
+            }
+            if self.i >= b.len() {
+                bail!("a string that never ends");
+            }
+            self.i += 1;
+            Ok(serde_json::from_str(&self.s[start..self.i])?)
+        }
+
+        /// Past one value of any kind.
+        fn value(&mut self) -> Result<()> {
+            match self.peek().context("a value is missing")? {
+                b'{' => {
+                    self.members()?;
+                }
+                b'[' => {
+                    self.i += 1;
+                    loop {
+                        self.ws()?;
+                        match self.peek() {
+                            Some(b']') => break,
+                            Some(b',') => self.i += 1,
+                            Some(_) => self.value()?,
+                            None => bail!("a list that never ends"),
+                        }
+                    }
+                    self.i += 1;
+                }
+                b'"' => {
+                    self.string()?;
+                }
+                _ => {
+                    let rest = &self.s[self.i..];
+                    let n = rest
+                        .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | '/'))
+                        .unwrap_or(rest.len());
+                    if n == 0 {
+                        bail!("unexpected {:?}", rest.chars().next());
+                    }
+                    self.i += n;
+                }
+            }
+            Ok(())
+        }
+
+        /// At `{`: its members, and where its `}` is.
+        fn members(&mut self) -> Result<(Vec<Member>, usize)> {
+            self.i += 1;
+            let mut out: Vec<Member> = vec![];
+            loop {
+                self.ws()?;
+                match self.peek() {
+                    Some(b'}') => {
+                        let close = self.i;
+                        self.i += 1;
+                        return Ok((out, close));
+                    }
+                    Some(b',') => {
+                        if let Some(m) = out.last_mut() {
+                            m.comma = Some(self.i);
+                        }
+                        self.i += 1;
+                    }
+                    Some(b'"') => {
+                        let start = self.i;
+                        let key = self.string()?;
+                        self.ws()?;
+                        if self.peek() != Some(b':') {
+                            bail!("no `:` after {key:?}");
+                        }
+                        self.i += 1;
+                        self.ws()?;
+                        self.value()?;
+                        out.push(Member {
+                            key,
+                            start,
+                            end: self.i,
+                            comma: None,
+                        });
+                    }
+                    _ => bail!("not an object member at byte {}", self.i),
+                }
+            }
+        }
+    }
+
+    /// The root object's members and its `}`; None for a file of nothing but whitespace and comments.
+    fn root(text: &str) -> Result<Option<(usize, Vec<Member>, usize)>> {
+        let mut p = Scan { s: text, i: 0 };
+        p.ws()?;
+        match p.peek() {
+            None => Ok(None),
+            Some(b'{') => {
+                let open = p.i;
+                let (m, close) = p.members()?;
+                Ok(Some((open, m, close)))
+            }
+            Some(_) => bail!("it is not a JSON object"),
+        }
+    }
+
+    /// The object at `open` (its `{`): its members and `}`.
+    fn object_at(text: &str, open: usize) -> Result<(Vec<Member>, usize)> {
+        Scan { s: text, i: open }.members()
+    }
+
+    /// Where the line holding byte `at` starts.
+    fn line_start(text: &str, at: usize) -> usize {
+        text[..at].rfind('\n').map_or(0, |n| n + 1)
+    }
+
+    /// The indent of the line holding byte `at`.
+    fn indent_at(text: &str, at: usize) -> String {
+        let s = line_start(text, at);
+        text[s..at]
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect()
+    }
+
+    /// `text` with member `k` of `members` taken out: its line, when it has one of its own, and its comma.
+    fn remove(text: &str, members: &[Member], k: usize) -> String {
+        let m = &members[k];
+        let (a, b) = match m.comma {
+            Some(c) => {
+                let ls = line_start(text, m.start);
+                let a = match text[ls..m.start].trim().is_empty() {
+                    true => ls,
+                    false => m.start,
+                };
+                let mut b = c + 1;
+                let eol = text[b..].find('\n').map_or(text.len(), |n| b + n);
+                if text[b..eol].trim().is_empty() {
+                    b = (eol + 1).min(text.len());
+                }
+                (a, b)
+            }
+            // The last member: the comma before it goes.
+            None => match k.checked_sub(1).and_then(|p| members[p].comma) {
+                Some(c) => (c, m.end),
+                None => (m.start, m.end),
+            },
+        };
+        format!("{}{}", &text[..a], &text[b..])
+    }
+
+    /// `text` with `"key": value` added as the last member of the object whose members and `}` these are.
+    fn add(
+        text: &str,
+        members: &[Member],
+        open: usize,
+        close: usize,
+        key: &str,
+        value: &Value,
+    ) -> String {
+        let (indent, at, lead) = match members.last() {
+            Some(last) => (indent_at(text, members[0].start), last.end, ","),
+            None => (format!("{}  ", indent_at(text, open)), open + 1, ""),
+        };
+        let pretty = format!("{value:#}").replace('\n', &format!("\n{indent}"));
+        let member = format!(
+            "{lead}\n{indent}{}: {pretty}",
+            serde_json::to_string(key).unwrap_or_default()
+        );
+        match members.is_empty() {
+            true => format!(
+                "{}{member}\n{}{}",
+                &text[..at],
+                indent_at(text, open),
+                &text[close..]
+            ),
+            false => format!("{}{member}{}", &text[..at], &text[at..]),
+        }
+    }
+
+    /// `text` with `top.key` set to `value` (or, with None, taken out), any member of `top` named one of `names`
+    /// taken out first: each was this installer's. A `top` left empty by that is taken out too.
+    pub fn set_member(
+        text: &str,
+        top: &str,
+        names: &[&str],
+        key: &str,
+        value: Option<&Value>,
+    ) -> Result<String> {
+        let Some((open, members, close)) = root(text)? else {
+            return Ok(match value {
+                None => text.to_string(),
+                Some(v) => {
+                    let mut out = text.to_string();
+                    let inner = serde_json::json!({ key: v });
+                    out.push_str(&format!("{:#}\n", serde_json::json!({ top: inner })));
+                    out
+                }
+            });
+        };
+        if !members.iter().any(|m| m.key == top) {
+            return Ok(match value {
+                None => text.to_string(),
+                Some(v) => add(
+                    text,
+                    &members,
+                    open,
+                    close,
+                    top,
+                    &serde_json::json!({ key: v }),
+                ),
+            });
+        }
+        let mut text = text.to_string();
+        let mut removed = false;
+        loop {
+            let (_, members, _) = root(&text)?.context("checked an object")?;
+            let at = members[members
+                .iter()
+                .position(|m| m.key == top)
+                .context("checked")?]
+            .start;
+            let colon = text[at..].find(':').context("checked")? + at;
+            let mut p = Scan {
+                s: &text,
+                i: colon + 1,
+            };
+            p.ws()?;
+            if p.peek() != Some(b'{') {
+                bail!("{top} is not an object: fix it, then install again");
+            }
+            let inner_open = p.i;
+            let (inner, inner_close) = object_at(&text, inner_open)?;
+            if let Some(k) = inner.iter().position(|m| names.contains(&m.key.as_str())) {
+                text = remove(&text, &inner, k);
+                removed = true;
+                continue;
+            }
+            match value {
+                Some(v) => return Ok(add(&text, &inner, inner_open, inner_close, key, v)),
+                // Nothing of the user's left in it: it goes too.
+                None if removed && inner.is_empty() => {
+                    let (_, members, _) = root(&text)?.context("checked an object")?;
+                    let t = members
+                        .iter()
+                        .position(|m| m.key == top)
+                        .context("checked")?;
+                    return Ok(remove(&text, &members, t));
+                }
+                None => return Ok(text),
+            }
+        }
+    }
+}

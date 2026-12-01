@@ -270,8 +270,8 @@ enum Cmd {
         local: Option<PathBuf>,
     },
     /// Register memstore's hooks and MCP server in a coding agent: `ampup-memory hooks install --harness codex`
-    /// (codex, gemini, cursor, copilot, droid, qwen, hermes, kiro, devin, cline, opencode, amp or kilo; Claude Code
-    /// and Grok Bot install a plugin). `uninstall` takes them out. `ampup-memory-client hooks` is the same
+    /// (codex, gemini, cursor, copilot, droid, qwen, hermes, kiro, devin, cline, opencode, amp, kilo or openhands;
+    /// continue, zed and goose get the MCP server and skills alone; Claude Code and Grok Bot install a plugin). `uninstall` takes them out. `ampup-memory-client hooks` is the same
     Hooks {
         /// install or uninstall
         action: String,
@@ -312,7 +312,7 @@ enum Cmd {
         /// outcome: good or bad, then why
         args: Vec<String>,
         /// The agent it runs in: claude-code, codex, gemini, cursor, copilot, grok, droid, qwen, hermes, kiro,
-        /// devin, cline, opencode, amp or kilo
+        /// devin, cline, opencode, amp, kilo or openhands
         #[arg(long, default_value = "claude-code")]
         harness: String,
         /// outcome: the session to rate (else CLAUDE_CODE_SESSION_ID, else the one last active in this repo)

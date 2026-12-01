@@ -568,6 +568,8 @@ impl Form {
 const SHARED: &str = ".agents/skills";
 /// Kiro's for a steering file it always includes.
 const KIRO_STEERING: &str = "---\ninclusion: always\n---\n\n";
+/// Continue's for a rule always applied.
+const CONTINUE_RULE: &str = "---\nname: AmpUp Memory\nalwaysApply: true\n---\n\n";
 /// Windsurf's (and Devin Desktop's) for a rule always on.
 const WINDSURF_RULE: &str = "---\ntrigger: always_on\n---\n\n";
 
@@ -575,7 +577,7 @@ const WINDSURF_RULE: &str = "---\ntrigger: always_on\n---\n\n";
 /// project, the prefix it puts on the MCP server's tool names where its docs or source say). The `harness` is
 /// empty for no app in particular; an app no `hooks install` covers runs no hooks.
 #[rustfmt::skip]
-const APPS: [(&str, &str, &str, Form, &str); 20] = [
+const APPS: [(&str, &str, &str, Form, &str); 23] = [
     ("claude-code", "Claude Code", "claude-code", Form::Skills(".claude/skills"), ""),
     ("codex", "Codex", "codex", Form::Skills(SHARED), "mcp__ampup_memory__"),
     ("gemini", "Gemini CLI", "gemini", Form::Skills(".gemini/skills"), "mcp_ampup-memory_"),
@@ -593,6 +595,9 @@ const APPS: [(&str, &str, &str, Form, &str); 20] = [
     ("kilo", "Kilo Code", "kilo", Form::Skills(".kilo/skills"), ""),
     ("antigravity", "Antigravity", "antigravity", Form::Skills(SHARED), ""),
     ("goose", "Goose", "goose", Form::Block(".goosehints"), "ampup-memory__"),
+    ("openhands", "OpenHands", "openhands", Form::Skills(".openhands/skills"), ""),
+    ("continue", "Continue", "continue", Form::File(".continue/rules/ampup-memory.md", CONTINUE_RULE), ""),
+    ("zed", "Zed", "zed", Form::Block("AGENTS.md"), ""),
     ("grok", "Grok Bot", "grok", Form::Skills("skills"), ""),
     // Any agent that reads AGENTS.md, and any app that takes skills as uploaded folders (claude.ai, Claude Desktop).
     ("agents", "the agent", "", Form::Block("AGENTS.md"), ""),
@@ -649,7 +654,8 @@ fn app(name: &str, base: &Path) -> Result<(Vars, Place)> {
     };
     let mut vars = Vars::new(label, harness, hooks);
     vars.prefix = prefix.to_string();
-    vars.hookable = Harness::parse(harness).is_ok_and(|h| !matches!(h, Harness::Grok));
+    vars.hookable =
+        Harness::parse(harness).is_ok_and(|h| !matches!(h, Harness::Grok) && !no_hooks(h));
     vars.rules = !matches!(form, Form::Skills(_));
     Ok((vars, form.at(base)))
 }
@@ -681,11 +687,23 @@ pub fn user_place(harness: Harness, home: &Path) -> Option<Place> {
         Harness::Kilo => Place::Skills(home.join(".kilo/skills")),
         // Its global customizations, beside its hooks and MCP servers.
         Harness::Antigravity => Place::Skills(home.join(".gemini/config/skills")),
+        // Its user skills directory of its own (it reads ~/.agents/skills first, which other agents read too).
+        Harness::OpenHands => Place::Skills(home.join(".openhands/skills")),
+        // Global rules, always on, which its CLI and IDE extensions read.
+        Harness::Continue => Place::File(
+            super::continue_home(home).join("rules/ampup-memory.md"),
+            CONTINUE_RULE,
+        ),
+        // Its personal instructions (its skills are ~/.agents/skills alone, which other agents read too).
+        Harness::Zed => Place::Block(config.join("zed/AGENTS.md")),
+        // Its global hints.
+        Harness::Goose => Place::Block(config.join("goose/.goosehints")),
     })
 }
 
 /// The skills `hooks install` puts in `harness`'s user config (or, with `remove`, takes out): the session skill
-/// covers advice alone, since its hooks open and end the session.
+/// covers advice alone, since its hooks open and end the session; for an agent that runs no hooks of ours
+/// (Continue, Zed, Goose), the agent opens and ends it itself, every turn, unless it sees a session line.
 pub fn install(
     harness: Harness,
     home: &Path,
@@ -695,7 +713,16 @@ pub fn install(
     let Some(place) = user_place(harness, home) else {
         return Ok(vec![]);
     };
-    let mut vars = Vars::new(harness.label(), harness.name(), Hooks::Hooked);
+    let hooked = !no_hooks(harness);
+    let mut vars = Vars::new(
+        harness.label(),
+        harness.name(),
+        match hooked {
+            true => Hooks::Hooked,
+            false => Hooks::Detect,
+        },
+    );
+    vars.hookable = hooked;
     vars.prefix = APPS
         .iter()
         .find(|a| a.2 == harness.name())
@@ -703,6 +730,12 @@ pub fn install(
         .to_string();
     vars.rules = !matches!(place, Place::Skills(_));
     apply(&place, &vars, remove, dry)
+}
+
+/// Whether `hooks install` sets up no hooks for `harness`, only its MCP server and skills: its CLI defines hooks
+/// it never runs (Continue), it has none (Zed), or they can't add to the context (Goose).
+fn no_hooks(harness: Harness) -> bool {
+    matches!(harness, Harness::Continue | Harness::Zed | Harness::Goose)
 }
 
 /// `skills export|list|generate`, as `bin`.
