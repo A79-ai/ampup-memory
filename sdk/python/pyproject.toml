@@ -19,6 +19,10 @@ classifiers = [
 claude-agent-sdk = ["claude-agent-sdk>=0.2"]
 openai-agents = ["openai-agents>=0.26"]
 langgraph = ["langchain>=1.0", "langgraph>=1.0"]
+google-adk = ["google-adk>=2.15"]
+crewai = ["crewai>=1.15"]
+pydantic-ai = ["pydantic-ai-slim>=2.77"]
+litellm = ["litellm[proxy]>=1.111"]
 
 [project.urls]
 Homepage = "https://github.com/A79-ai/ampup-memory"

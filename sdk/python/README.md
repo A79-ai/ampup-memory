@@ -50,13 +50,15 @@ it back where the CLI reads it.
 
 ## Agent frameworks
 
-An adapter makes each conversation of an agent built on a framework a memory session, as the AmpUp Memory plugin's
+An adapter makes each conversation of an agent built on a framework (Claude Agent SDK, OpenAI Agents SDK, LangGraph,
+Google ADK, CrewAI, Pydantic AI, or any app behind the LiteLLM proxy) a memory session, as the AmpUp Memory plugin's
 hooks do for a coding agent: the session starts with the user's first message, what the user and their team asked to
 be remembered and advice for the message reach the model before it answers (every message asks for advice), the
 model gets `search_memory` and `remember_memory` as tools (kept as the server's own `remember_memory` keeps a note:
 the user's own until at least three people have said the same, where the server knows who is asking), and the
-session ends with a transcript of at most 300 words. Make one adapter object per conversation. A memory that is down
-never stops the agent: the turn goes on without it, with a warning logged.
+session ends with a transcript of at most 300 words. Make one adapter object per conversation (Google ADK's and
+LiteLLM's serve many, one session each). A memory that is down never stops the agent: the turn goes on without it,
+with a warning logged.
 
 Each adapter finds the memory with `AmpUpMemory.connect()`, or takes a client as its first argument:
 
@@ -125,12 +127,105 @@ with memory:  # async with in async code
 It is middleware for `create_agent`, LangGraph's prebuilt agent since 1.0: it adds to each model call's system
 message and keeps the agent's last answer.
 
+### Google ADK
+
+```sh
+pip install "ampup-memory[google-adk]"
+```
+
+```python
+from google.adk.agents import Agent
+from google.adk.runners import Runner
+from ampup_memory.integrations.google_adk import GoogleADKMemory
+
+memory = GoogleADKMemory()  # one for the runner: each ADK session is its own memory session
+agent = Agent(name="assistant", model="gemini-2.5-flash", instruction="...", tools=[*memory.tools])
+runner = Runner(app_name="app", agent=agent, session_service=sessions,
+                memory_service=memory.service, plugins=[memory.plugin])
+...  # run the conversation
+await memory.service.add_session_to_memory(session)  # ends its memory session with the transcript
+```
+
+`service` is a `BaseMemoryService`: `search_memory` searches AmpUp Memory (ADK's own `load_memory` and
+`preload_memory` tools read it), `add_session_to_memory` ends the ADK session's memory session with a transcript of
+what was said since it last did (a later message opens a new one), and `add_memory` keeps notes. `plugin` adds the
+guide and what memory has to each model call's system instruction and keeps the final answer. Without the plugin,
+`add_session_to_memory` still records the session, opening it from the ADK session's first message.
+
+### CrewAI
+
+```sh
+pip install "ampup-memory[crewai]"
+```
+
+```python
+from crewai import Crew
+from ampup_memory.integrations.crewai import CrewAIMemory
+
+memory = CrewAIMemory()
+crew = Crew(agents=[...], tasks=[...], memory=memory.memory)
+with memory:  # async with in async code
+    crew.kickoff(inputs={...})
+```
+
+`memory.memory` is a CrewAI `Memory` (the unified memory of CrewAI 1.14 and later, which replaced its external
+memory): its recall searches AmpUp Memory, so the crew's recall before each task and its own "Search memory" and
+"Save to memory" tools reach it, and the raw task results CrewAI would turn into notes go into the transcript
+instead. A model-call hook opens each task's turn and adds the guide and what memory has to the call's system
+messages. An agent outside such a crew takes `memory.tools` (`search_memory` and `remember_memory`).
+
+### Pydantic AI
+
+```sh
+pip install "ampup-memory[pydantic-ai]"
+```
+
+```python
+from pydantic_ai import Agent
+from ampup_memory.integrations.pydantic_ai import MemoryCapability, PydanticAIMemory
+
+agent = Agent(model, deps_type=PydanticAIMemory, capabilities=[MemoryCapability()])
+memory = PydanticAIMemory()  # one per conversation, as the run's deps
+async with memory:
+    result = await agent.run("...", deps=memory)
+```
+
+The agent is made once; each conversation's memory travels in `deps` (a `PydanticAIMemory`, or your own deps with
+one as `memory`). `MemoryCapability` is `memory_instructions` (a dynamic instruction: the guide and what memory has
+for the run's prompt), `memory_toolset` and the run's output for the transcript; the first two also work alone, as
+`Agent(instructions=memory_instructions, toolsets=[memory_toolset])`, with `memory.did(str(result.output))`.
+
+### LiteLLM proxy
+
+```sh
+pip install "ampup-memory[litellm]"
+```
+
+```yaml
+# config.yaml
+litellm_settings:
+  callbacks: ampup_memory.integrations.litellm.callback
+```
+
+```sh
+AMPUP_MEMORY_LITELLM_RECALL=1 litellm --config config.yaml
+```
+
+An app that only points its OpenAI-compatible client at the proxy gets a memory session per conversation: each chat
+completion that succeeds is a turn (advice is asked for each user message), and the session ends with its transcript
+once the conversation has been idle for `AMPUP_MEMORY_LITELLM_IDLE_SECS` (600 by default) or the proxy stops. With
+`AMPUP_MEMORY_LITELLM_RECALL=1`, what memory has for the user's message is added to the request's system message
+before it goes to the model. A conversation is what the request names (`litellm_session_id`, or
+`metadata.session_id`), else its key, `user` and first user message. The app has no memory tools, so what it gets back is what
+other apps' agents remembered and, where the server keeps them, preferences from what users type.
+
 ### Any other framework
 
 `ampup_memory.integrations.Conversation` is what the adapters drive: `recall(prompt)` (the text to add to the
 model's context for the turn the user's message opens), `did(text)` (the answer, for the transcript), `search` and
 `remember` (the tools), and `end(outcome, reward)`; each with an `a`-prefixed async twin. `GUIDE` is the line that
-tells the model when to use the tools.
+tells the model when to use the tools (`guide(search, remember)` names them as your framework does). `Conversations`
+holds many at once by a key, for a host that serves many conversations from one object.
 
 ## Serving many tenants (platforms)
 

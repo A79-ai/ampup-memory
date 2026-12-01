@@ -22,6 +22,10 @@
     "./integrations/openai-agents": {
       "types": "./dist/integrations/openai-agents.d.ts",
       "default": "./dist/integrations/openai-agents.js"
+    },
+    "./integrations/mastra": {
+      "types": "./dist/integrations/mastra.d.ts",
+      "default": "./dist/integrations/mastra.js"
     }
   },
   "files": ["dist", "LICENSE", "NOTICE"],
@@ -45,18 +49,21 @@
   },
   "peerDependencies": {
     "@anthropic-ai/claude-agent-sdk": ">=0.3.0",
+    "@mastra/core": ">=1.0.0",
     "@openai/agents": ">=0.23.0",
     "ai": ">=7.0.0",
     "zod": "^4.0.0"
   },
   "peerDependenciesMeta": {
     "@anthropic-ai/claude-agent-sdk": { "optional": true },
+    "@mastra/core": { "optional": true },
     "@openai/agents": { "optional": true },
     "ai": { "optional": true },
     "zod": { "optional": true }
   },
   "devDependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.333",
+    "@mastra/core": "^1.86.0",
     "@openai/agents": "^0.23.0",
     "@types/node": "^20.14.0",
     "ai": "^7.0.186",
