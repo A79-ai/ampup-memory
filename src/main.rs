@@ -282,6 +282,17 @@ doesn't ask)."
         #[arg(long, value_name = "IN,OUT")]
         price: Option<String>,
     },
+    /// The front: a personal memory's public door (behind Tailscale, OAuth for cloud apps, rate limits), a process of
+    /// its own in front of `serve --local --keyed-port`, which it keeps running
+    #[command(long_about = memstore_front::FRONT_ABOUT)]
+    Front(memstore_front::FrontFlags),
+    /// Connect a cloud app to your memory through the front: open a pairing window, print the URL to add to the app,
+    /// and approve it with the code its browser page shows
+    #[command(long_about = memstore_front::CONNECT_ABOUT)]
+    Connect(memstore_front::ConnectArgs),
+    /// The apps and laptops that reach your memory through the front: `list`, `revoke NAME`, `add --laptop NAME`
+    #[command(subcommand)]
+    Devices(memstore_front::DevicesCmd),
     /// Open the Studio, the web page for looking at your memory, in a browser: the local server's
     /// (`serve --local` or the service) at http://127.0.0.1:<port>/studio/
     Studio {
@@ -1528,7 +1539,10 @@ fn main() -> Result<()> {
     let _ = memstore::metrics::ALLOCATED.set(jemalloc_allocated);
     #[cfg(not(feature = "dylib"))]
     heap_profile::start();
-    let cli = Cli::parse();
+    let cli = match front_command(Cli::parse()) {
+        Ok(cli) => cli,
+        Err(done) => return done,
+    };
     if let Some(c) = &cli.context {
         memstore::people::client::override_context(c);
     }
@@ -1581,6 +1595,24 @@ fn main() -> Result<()> {
         memstore::report::failure("exit", e);
     }
     done
+}
+
+/// The front and its commands (`front`, `connect`, `devices`, `ca`): a process of their own that reaches the engine
+/// over loopback HTTP alone, with its own runtime (the front's), no catalog, no context and no Sentry. Any other
+/// command is handed back.
+fn front_command(cli: Cli) -> std::result::Result<Cli, Result<()>> {
+    let done = match cli.command {
+        Cmd::Front(f) => memstore_front::front(f),
+        Cmd::Connect(a) => memstore_front::connect(a),
+        Cmd::Devices(d) => memstore_front::devices(d),
+        _ => return Ok(cli),
+    };
+    Err(match done {
+        Ok(true) => Ok(()),
+        // Said why already (a pairing window that closed with nothing approved).
+        Ok(false) => std::process::exit(1),
+        Err(e) => Err(e),
+    })
 }
 
 /// What to say when no model is configured for extraction (and, through it, aggregation and compiling).
@@ -3674,6 +3706,9 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Studio { .. }
         | Cmd::Held(_)
         | Cmd::Import { .. }
+        | Cmd::Front(_)
+        | Cmd::Connect(_)
+        | Cmd::Devices(_)
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)
