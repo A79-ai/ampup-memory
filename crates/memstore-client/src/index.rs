@@ -511,6 +511,9 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
         if let Some(o) = &seg.outcome {
             args["outcome"] = json!(o);
         }
+        if let Some(u) = &seg.usage {
+            args["usage"] = u.clone();
+        }
         args
     });
     Some(Session {

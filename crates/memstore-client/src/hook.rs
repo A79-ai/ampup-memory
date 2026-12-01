@@ -4130,6 +4130,10 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
         if let Some(o) = seg.outcome {
             args["outcome"] = json!(o);
         }
+        // What its model calls used, counts alone: what the org's savings estimate compares (`crate::sessions`).
+        if let Some(u) = seg.usage {
+            args["usage"] = u;
+        }
         if let Some(t) = seg.prompts.iter().find(|p| !said_for_user(p)) {
             args["task"] = json!(redact(t));
         }
@@ -4581,6 +4585,70 @@ struct Segment {
     outcome: Option<String>,
     calls: usize,
     said: usize,
+    /// What its model calls used ([`usage_of`]): none where the transcript carries no usage (a harness other than
+    /// Claude Code's).
+    usage: Option<Value>,
+}
+
+/// The most models one session's usage names: past it, the rest are left out.
+const USAGE_MODELS_MAX: usize = 16;
+
+/// What `entries`' model calls used, from Claude Code's transcript: per model, the tokens read (uncached, written to
+/// the cache, read from it), written, and how many calls; and how many tools were called. Counts alone, never text.
+/// Claude Code writes one entry per content block of a reply, each with the reply's whole usage, so a reply is
+/// counted once, by its message id. A sub-agent's own calls (`isSidechain`, or its own transcript) and the
+/// harness's `<synthetic>` replies are left out. None where no entry carries usage.
+fn usage_of(entries: &[Value]) -> Option<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut models: std::collections::BTreeMap<String, [u64; 5]> = Default::default();
+    let mut tools = 0u64;
+    for v in entries {
+        if v["type"] != "assistant" || v["isSidechain"].as_bool() == Some(true) {
+            continue;
+        }
+        let m = &v["message"];
+        tools += m["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "tool_use")
+            .count() as u64;
+        let u = &m["usage"];
+        let model = m["model"].as_str().unwrap_or("unknown");
+        if !u.is_object() || model == "<synthetic>" {
+            continue;
+        }
+        if let Some(id) = m["id"].as_str().filter(|i| !i.is_empty())
+            && !seen.insert(id.to_string())
+        {
+            continue;
+        }
+        let model = clip(model, 100);
+        if !models.contains_key(&model) && models.len() >= USAGE_MODELS_MAX {
+            continue;
+        }
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let e = models.entry(model).or_default();
+        e[0] += n("input_tokens");
+        e[1] += n("cache_creation_input_tokens");
+        e[2] += n("cache_read_input_tokens");
+        e[3] += n("output_tokens");
+        e[4] += 1;
+    }
+    if models.is_empty() {
+        return None;
+    }
+    let models: serde_json::Map<String, Value> = models
+        .into_iter()
+        .map(|(m, [input, cache_write, cache_read, output, calls])| {
+            (
+                m,
+                json!({"input": input, "cache_write": cache_write, "cache_read": cache_read,
+                       "output": output, "calls": calls}),
+            )
+        })
+        .collect();
+    Some(json!({"models": models, "tool_calls": tools}))
 }
 
 enum Step {
@@ -4795,6 +4863,7 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
         outcome: None,
         calls: 0,
         said: 0,
+        usage: harness.claude_lines().then(|| usage_of(entries)).flatten(),
     };
     // Each line, and whether a cut keeps it ([`fit`]): every request, the agent's last answer before each and at
     // the end, and every call that opened, pushed to or merged a PR.

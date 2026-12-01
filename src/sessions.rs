@@ -4345,6 +4345,13 @@ pub async fn end(
         true => (l.updated_at + idle().as_micros() as i64).min(now_micros()),
         false => now_micros(),
     });
+    // What its model calls used, from its hook client (the server drops it from anyone else's end).
+    // One it can't read costs the session nothing but its usage.
+    match crate::session_usage::parse(&args["usage"]) {
+        Ok(Some(u)) => s.usage = Some(u),
+        Ok(None) => {}
+        Err(e) => eprintln!("sessions {scope}: session {id} ended with usage left out: {e}"),
+    }
     // The PRs it opened or pushed to, which what becomes of them grades ([`pr_event`]).
     if let Some(t) = &transcript {
         crate::session_prs::merge(&mut s.prs, crate::session_prs::links_in(t));

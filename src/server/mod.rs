@@ -9031,11 +9031,13 @@ async fn handle(
         }
         let store = state.store.read().unwrap().clone();
         let mut args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
-        // When a session happened is the hook client's to say, here as over MCP: anyone else's end is dated when it ends.
+        // When a session happened, and what it used, are the hook client's to say, here as over MCP: anyone else's end
+        // is dated when it ends, and says nothing of its cost.
         if !advice_calls::from_hook(&app)
             && let Some(o) = args.as_object_mut()
         {
             o.remove("occurred_at");
+            o.remove("usage");
         }
         let began = Instant::now();
         let done = match path.as_str() {
@@ -15399,13 +15401,14 @@ async fn mcp(
                         o.remove(k);
                     }
                 }
-                // When a session happened is the hook client's to say (a backfill of past sessions): an agent's own
-                // end is dated when it ends.
+                // When a session happened (a backfill of past sessions), and what it used, are the hook client's to
+                // say: an agent's own end is dated when it ends, and says nothing of its cost.
                 if name == "end_session"
                     && !(hook || advice_calls::from_hook(app))
                     && let Some(o) = a.as_object_mut()
                 {
                     o.remove("occurred_at");
+                    o.remove("usage");
                 }
                 a
             });
