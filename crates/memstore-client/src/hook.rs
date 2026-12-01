@@ -46,7 +46,8 @@
 //! (`AMPUP_MEMORY_ORG` and `AMPUP_MEMORY_TEAM` name the org and team there), and with neither, or in personal mode
 //! whatever sign-in is saved, the memory is the local server (`http://127.0.0.1:8080`, or the port
 //! `AMPUP_MEMORY_LOCAL_PORT` or personal mode names: [`crate::local::port`]). `AMPUP_MEMORY_SCOPE=mine` keeps sessions in the caller's own memory rather than their
-//! team's; `AMPUP_MEMORY_CAPTURE=off` stops sessions being remembered.
+//! team's (not on personal mode's local server, which takes no org, team or scope from the environment);
+//! `AMPUP_MEMORY_CAPTURE=off` stops sessions being remembered.
 
 use std::io::Read;
 use std::path::Path;
@@ -253,11 +254,13 @@ impl Client {
             (None, true) => (ctx_get("org"), ctx_get("team")),
             (None, false) => (None, None),
         };
-        // Personal mode's memory, where nothing named a server, is the local server: it serves its one org and
-        // refuses any selection, so an org or team inherited from the environment (a team's setup) is dropped.
-        let (org, team) = match personal && var("AMPUP_MEMORY_URL").is_none() {
-            true => (None, None),
-            false => (org, team),
+        // Personal mode's memory, where nothing named a server, is the local server: it serves its one org, so an
+        // org, team or scope inherited from the environment (a team's setup) is dropped. It refuses an org or team
+        // it doesn't serve, and `scope=mine` would keep what this machine sends in a memory of its own beside the
+        // org's, which nothing else here reads.
+        let (org, team, scope) = match personal && var("AMPUP_MEMORY_URL").is_none() {
+            true => (None, None, None),
+            false => (org, team, var("AMPUP_MEMORY_SCOPE")),
         };
         let from = match var("AMPUP_MEMORY_URL") {
             Some(_) => "AMPUP_MEMORY_URL".to_string(),
@@ -295,7 +298,7 @@ impl Client {
             auth,
             org,
             team,
-            scope: var("AMPUP_MEMORY_SCOPE"),
+            scope,
             hooks: var("AMPUP_MEMORY_HOOKS"),
             from,
             by_default,
