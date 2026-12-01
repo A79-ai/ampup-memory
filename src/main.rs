@@ -15,11 +15,9 @@ use memstore::{Episode, Fact, Principal, Scope, Store, platform, smoke};
 /// README). A scope is `org`, `org:<org>`, `team:<id>`, `team:<org>/<team>` or `user:<id>`. A reader
 /// is `user` or `user:group,...`.
 ///
-/// The release this was built as (`v0.1.0-rc.7`, from the release workflow), else the crate's version.
-const VERSION: &str = match memstore::naming::RELEASE {
-    Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
-};
+/// The release this was built as (`v0.2.23`, from the release workflow), else where a checkout's release build is
+/// since the last one (`v0.2.23-4-g1a2b3c4`), else the crate's version.
+const VERSION: &str = memstore::naming::SERVER_VERSION;
 
 /// People and orgs: `create-org`, `org init`, `create-team`, `invite`, `requests`, `decline`, `join`, `use`. Signed in to a
 /// server they go to it as you; otherwise (or with --direct) they reach the catalog as its owner.

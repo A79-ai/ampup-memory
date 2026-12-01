@@ -43,12 +43,13 @@ pub const STATE_DIR: &str = ".ampup-memory";
 /// The state directory before the rename: moved to [`STATE_DIR`] on first run, a link to it left here.
 pub const OLD_STATE_DIR: &str = ".memstore";
 
-/// The release this was built as (`v0.1.0-rc.7`), from the release workflow's `AMPUP_MEMORY_RELEASE` (or, from a
-/// workflow not yet renamed, `MEMSTORE_RELEASE`), if it set one.
-pub const RELEASE: Option<&str> = match option_env!("AMPUP_MEMORY_RELEASE") {
-    Some(v) => Some(v),
-    None => option_env!("MEMSTORE_RELEASE"),
-};
+/// What `ampup-memory --version` says: the release this was built as (`v0.2.23`, from the release workflow's
+/// `AMPUP_MEMORY_RELEASE`, or `MEMSTORE_RELEASE` from one not yet renamed), else for a release build from a checkout
+/// where it is since the server's last release (`v0.2.23-4-g1a2b3c4`), else the crate's version (build.rs).
+pub const SERVER_VERSION: &str = env!("AMPUP_MEMORY_SERVER_VERSION");
+/// What `ampup-memory-client --version` says: as [`SERVER_VERSION`], since the client's last release
+/// (`v0.1.35-2-g1a2b3c4`) for a build from a checkout.
+pub const CLIENT_VERSION: &str = env!("AMPUP_MEMORY_CLIENT_VERSION");
 
 /// The current name of setting `name`: `MEMSTORE_X` is `AMPUP_MEMORY_X`; any other name is itself.
 pub fn env_name(name: &str) -> Cow<'_, str> {
