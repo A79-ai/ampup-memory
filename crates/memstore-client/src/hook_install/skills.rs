@@ -326,7 +326,7 @@ const NAMES: [&str; 4] = [
 ];
 
 /// Whether `text` is a SKILL.md of ours: its front matter names one of ours.
-fn ours(text: &str) -> bool {
+pub(crate) fn ours(text: &str) -> bool {
     text.starts_with("---\n")
         && text.lines().take_while(|l| !l.is_empty()).any(|l| {
             l.strip_prefix("name: ")

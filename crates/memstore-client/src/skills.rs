@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::hook::Client;
 
 /// Largest `SKILL.md` the memory takes.
-const MAX_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_BYTES: usize = 256 * 1024;
 /// Most skills one request sends (the memory takes 50).
 const PER_REQUEST: usize = 50;
 /// Most bytes of skills one request sends: the memory reads at most 1 MB a request, JSON's escapes included.
@@ -22,7 +22,7 @@ const REQUEST_BYTES: usize = 700 * 1024;
 const SKIPPED: [&str; 4] = [".git", "node_modules", "target", ".venv"];
 
 /// The `SKILL.md` files under `root` (or `root` itself, a file), each with its path from `root`'s folder.
-fn found(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+pub(crate) fn found(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     let meta = std::fs::metadata(root).with_context(|| format!("{}", root.display()))?;
     if meta.is_file() {
         let name = root
@@ -107,10 +107,50 @@ pub async fn push(paths: &[PathBuf], dry_run: bool) -> Result<()> {
         return Ok(());
     }
     let client = Client::from_env(Duration::from_secs(120));
-    let mut tally = [0usize; 4];
+    let done = import(&client, files).await?;
+    for (word, list) in [
+        ("imported", &done.imported),
+        ("updated ", &done.updated),
+        ("unchanged", &done.unchanged),
+    ] {
+        for (name, path) in list {
+            println!("{word} {name} ({path})");
+        }
+    }
+    for (path, why) in &done.refused {
+        println!("refused  {path}: {why}");
+    }
+    let tally = [
+        done.imported.len(),
+        done.updated.len(),
+        done.unchanged.len(),
+        done.refused.len(),
+    ];
+    let [imported, updated, unchanged, refused] = tally;
+    println!("{imported} imported, {updated} updated, {unchanged} unchanged, {refused} refused");
+    if refused > 0 {
+        bail!("{refused} skills were refused");
+    }
+    Ok(())
+}
+
+/// What an import did: each skill imported, updated or unchanged (its name and the path it was sent as), and each
+/// file refused (its path and why).
+#[derive(Default)]
+pub(crate) struct Imported {
+    pub imported: Vec<(String, String)>,
+    pub updated: Vec<(String, String)>,
+    pub unchanged: Vec<(String, String)>,
+    pub refused: Vec<(String, String)>,
+}
+
+/// Imports `files` (each its path as shown and its text) into the memory as its skills, a request at a time
+/// ([`PER_REQUEST`] skills, [`REQUEST_BYTES`]): the memory's `/skills/review` `import`, which only its admins may call.
+pub(crate) async fn import(client: &Client, files: Vec<(String, String)>) -> Result<Imported> {
+    let mut done = Imported::default();
     let mut batch: Vec<Value> = vec![];
     let mut bytes = 0;
-    let mut send = async |batch: &mut Vec<Value>| -> Result<()> {
+    let send = async |batch: &mut Vec<Value>, done: &mut Imported| -> Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
@@ -120,46 +160,39 @@ pub async fn push(paths: &[PathBuf], dry_run: bool) -> Result<()> {
                 &json!({"op": "import", "skills": std::mem::take(batch)}),
             )
             .await?;
-        for (i, (word, part)) in [
-            ("imported", "imported"),
-            ("updated ", "updated"),
-            ("unchanged", "unchanged"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            for s in answer[part].as_array().into_iter().flatten() {
-                tally[i] += 1;
-                println!(
-                    "{word} {} ({})",
-                    s["name"].as_str().unwrap_or("?"),
-                    s["path"].as_str().unwrap_or("?")
-                );
-            }
-        }
-        for s in answer["refused"].as_array().into_iter().flatten() {
-            tally[3] += 1;
-            println!(
-                "refused  {}: {}",
-                s["path"].as_str().unwrap_or("?"),
-                s["why"].as_str().unwrap_or("?")
-            );
-        }
+        let named = |part: &str| -> Vec<(String, String)> {
+            answer[part]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|s| {
+                    (
+                        s["name"].as_str().unwrap_or("?").to_string(),
+                        s["path"].as_str().unwrap_or("?").to_string(),
+                    )
+                })
+                .collect()
+        };
+        done.imported.extend(named("imported"));
+        done.updated.extend(named("updated"));
+        done.unchanged.extend(named("unchanged"));
+        done.refused
+            .extend(answer["refused"].as_array().into_iter().flatten().map(|s| {
+                (
+                    s["path"].as_str().unwrap_or("?").to_string(),
+                    s["why"].as_str().unwrap_or("?").to_string(),
+                )
+            }));
         Ok(())
     };
     for (shown, body) in files {
         if !batch.is_empty() && (batch.len() == PER_REQUEST || bytes + body.len() > REQUEST_BYTES) {
-            send(&mut batch).await?;
+            send(&mut batch, &mut done).await?;
             bytes = 0;
         }
         bytes += body.len();
         batch.push(json!({"path": shown, "body": body}));
     }
-    send(&mut batch).await?;
-    let [imported, updated, unchanged, refused] = tally;
-    println!("{imported} imported, {updated} updated, {unchanged} unchanged, {refused} refused");
-    if refused > 0 {
-        bail!("{refused} skills were refused");
-    }
-    Ok(())
+    send(&mut batch, &mut done).await?;
+    Ok(done)
 }
