@@ -31,6 +31,8 @@ smolagents = ["smolagents>=1.26"]
 ag2 = ["ag2>=1.4"]
 haystack = ["haystack-ai>=3.5"]
 bedrock-agentcore = ["bedrock-agentcore>=1.29"]
+pipecat = ["pipecat-ai>=1.17"]
+livekit = ["livekit-agents>=1.9"]
 
 [project.urls]
 Homepage = "https://github.com/A79-ai/ampup-memory"

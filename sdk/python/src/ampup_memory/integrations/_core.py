@@ -81,11 +81,14 @@ class Conversation:
         harness: str,
         thread: str | None = None,
         keep: bool = True,
+        timeout: float = 60,
     ) -> None:
-        """`memory` defaults to `AmpUpMemory.connect()` (made on first use). `harness` names the app in the session
-        record; never one ending in ":sdk", whose sessions advice isn't learned from. `thread` is your own id for
-        the conversation, if it has one. `keep=False` keeps nothing the user says as their memory."""
+        """`memory` defaults to `AmpUpMemory.connect(timeout=timeout)` (made on first use). `harness` names the app
+        in the session record; never one ending in ":sdk", whose sessions advice isn't learned from. `thread` is
+        your own id for the conversation, if it has one. `keep=False` keeps nothing the user says as their
+        memory."""
         self._memory = memory
+        self._timeout = timeout
         self.harness = harness
         self.thread = thread
         self.keep = keep
@@ -94,13 +97,14 @@ class Conversation:
         self.ended = False
         self._prompt: str | None = None
         self._block = ""
+        self._opening: list[str] = []  # what open() was handed, for the first turn
         self._lock = threading.Lock()
         self.touched = time.monotonic()
 
     @property
     def memory(self) -> AmpUpMemory:
         if self._memory is None:
-            self._memory = AmpUpMemory.connect()
+            self._memory = AmpUpMemory.connect(timeout=self._timeout)
         return self._memory
 
     @property
@@ -120,27 +124,43 @@ class Conversation:
             self.touched = time.monotonic()
             self._prompt = key
             self.turns.append(("User", prompt))
-            parts: list[str] = []
+            parts, self._opening = self._opening, []
             try:
                 if self.session_id is None:
-                    args: dict[str, Any] = {"context": prompt, "harness": self.harness}
-                    if self.thread:
-                        args["thread"] = self.thread
-                    if not self.keep:
-                        args["keep"] = False
-                    opening = json.loads(self.memory.call_tool("start_session", args))
-                    self.session_id = str(opening["session_id"])
-                    parts += _notes(opening)
+                    parts += self._start(prompt)
                 advice = self.memory.call_tool("get_advice", {"session_id": self.session_id, "question": prompt})
-                if advice.strip() and not advice.startswith(("No new advice", "No advice")):
-                    parts.append(
-                        f"Advice for this task (what worked here before; where the data disagrees, the data "
-                        f"wins):\n{advice.strip()}"
-                    )
+                parts += _advice(advice)
             except Exception as e:  # noqa: BLE001 (memory never stops the agent)
                 log.warning("AmpUp Memory: no recall for this turn: %s", e)
             self._block = "\n\n".join(parts)
             return self._block
+
+    def open(self, context: str | None = None) -> str | None:
+        """Start the session now, before the first message (a call connecting, a voice pipeline starting), so the
+        first turn waits only for its advice. With no `context` the session hands no notes on opening; the first
+        turn's `recall` brings the ones that bear on it. The session's id; None when memory is down (the first
+        `recall` tries again)."""
+        with self._lock:
+            if self.session_id is None and not self.ended:
+                self.touched = time.monotonic()
+                try:
+                    self._opening = self._start(context)
+                except Exception as e:  # noqa: BLE001 (memory never stops the agent)
+                    log.warning("AmpUp Memory: no session opened: %s", e)
+            return self.session_id
+
+    def _start(self, context: str | None) -> list[str]:
+        """start_session (with the lock held): the notes and advice its opening hands back, as text."""
+        args: dict[str, Any] = {"harness": self.harness}
+        if context and context.strip():
+            args["context"] = context
+        if self.thread:
+            args["thread"] = self.thread
+        if not self.keep:
+            args["keep"] = False
+        opening = json.loads(self.memory.call_tool("start_session", args))
+        self.session_id = str(opening["session_id"])
+        return _notes(opening)
 
     def did(self, text: str) -> None:
         """The agent's answer (or part of it) in this turn, for the session's transcript."""
@@ -191,6 +211,9 @@ class Conversation:
                 return None
 
     # The same off the event loop: the client is synchronous, and a slow memory mustn't stall the agent's loop.
+
+    async def aopen(self, context: str | None = None) -> str | None:
+        return await asyncio.to_thread(self.open, context)
 
     async def arecall(self, prompt: str) -> str:
         return await asyncio.to_thread(self.recall, prompt)
@@ -276,6 +299,18 @@ class Conversations:
             open_, self._open = list(self._open.values()), OrderedDict()
         for c in open_:
             c.end()
+
+
+def _advice(text: str) -> list[str]:
+    """`get_advice`'s answer as text for the model: its advice, and the user's notes that bear on the task when
+    the session's opening handed none (they follow a "No new advice" line)."""
+    text = text.strip()
+    if text.startswith(("No new advice", "No advice")):
+        rest = text.split("\n\n", 1)[1].strip() if "\n\n" in text else ""
+        return [rest] if rest else []
+    if not text:
+        return []
+    return [f"Advice for this task (what worked here before; where the data disagrees, the data wins):\n{text}"]
 
 
 def _notes(opening: dict[str, Any]) -> list[str]:

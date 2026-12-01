@@ -52,7 +52,8 @@ it back where the CLI reads it.
 
 An adapter makes each conversation of an agent built on a framework (Claude Agent SDK, OpenAI Agents SDK, LangGraph,
 Google ADK, CrewAI, Pydantic AI, LlamaIndex, Microsoft Agent Framework, Strands Agents, Agno, smolagents, AG2,
-Haystack, an agent on Bedrock AgentCore Runtime, or any app behind the LiteLLM proxy) a memory session, as the AmpUp Memory plugin's
+Haystack, an agent on Bedrock AgentCore Runtime, or any app behind the LiteLLM proxy; for voice agents, see
+[Voice agents](#voice-agents)) a memory session, as the AmpUp Memory plugin's
 hooks do for a coding agent: the session starts with the user's first message, what the user and their team asked to
 be remembered and advice for the message reach the model before it answers (every message asks for advice), the
 model gets `search_memory` and `remember_memory` as tools (kept as the server's own `remember_memory` keeps a note:
@@ -412,6 +413,124 @@ model's context for the turn the user's message opens), `did(text)` (the answer,
 `remember` (the tools), and `end(outcome, reward)`; each with an `a`-prefixed async twin. `GUIDE` is the line that
 tells the model when to use the tools (`guide(search, remember)` names them as your framework does). `Conversations`
 holds many at once by a key, for a host that serves many conversations from one object.
+`open(context)` starts the session before the first message (a call connecting), so the first turn waits only for
+its advice.
+
+## Voice agents
+
+The same, for an agent people talk to: each call is a memory session. The user's turn, as transcribed, is what
+memory is asked about, what it has reaches the model before it answers, the model gets `search_memory` and
+`remember_memory`, and the session ends with the call's transcript. A voice agent can't wait long to answer, so a
+recall slower than `recall_timeout` seconds (3 by default) adds nothing new to that turn.
+
+### Pipecat
+
+```sh
+pip install "ampup-memory[pipecat]"
+```
+
+```python
+from ampup_memory.integrations.pipecat import PipecatMemory
+
+memory = PipecatMemory()  # one per call
+context = LLMContext(messages, tools=ToolsSchema(standard_tools=[*my_tools, *memory.tools]))
+user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+pipeline = Pipeline([transport.input(), stt, user_aggregator, memory, llm, tts, transport.output(),
+                     assistant_aggregator])
+```
+
+`PipecatMemory` is a `FrameProcessor` that goes between the user context aggregator and the LLM. It opens the
+session when the pipeline starts (`StartFrame`). On each user turn (the `LLMContextFrame` on its way to the LLM) it
+puts one developer message just before the user's words: the guide that names the tools, and what memory has for
+them; the previous turn's is taken out. It reads the user's and the bot's lines from the same context, and ends
+the session with them when the pipeline ends (`EndFrame` or `CancelFrame`). `memory.tools` are `FunctionSchema`s
+that carry their handlers, so the LLM service registers them from the context. Pass `guide=""` when the model
+doesn't get them.
+
+### LiveKit Agents
+
+```sh
+pip install "ampup-memory[livekit]"
+```
+
+```python
+from ampup_memory.integrations.livekit import LiveKitMemory, MemoryAgent
+
+async def entrypoint(ctx: JobContext):
+    memory = LiveKitMemory(thread=ctx.room.name)  # one per call
+    session = AgentSession(stt=..., llm=..., tts=..., vad=...)
+    memory.attach(session)
+    ctx.add_shutdown_callback(memory.close)
+    await session.start(agent=MemoryAgent(memory=memory, instructions="You are a helpful voice assistant."),
+                        room=ctx.room)
+```
+
+`MemoryAgent` is an `Agent` (subclass it as you would `Agent`, calling `super()` from the hooks below if you
+override them). Its `on_user_turn_completed` asks memory about the user's finished turn and adds what it has to the
+turn's context as a system message; its `llm_node` does the same for a turn that came in as text
+(`session.run(user_input=...)`, a room's text input), which skips that hook. Its instructions end with the guide,
+and its tools include `search_memory` and `remember_memory`. `attach(session)` opens the session, keeps the agent's
+replies for the transcript (`conversation_item_added`), and ends the session when the `AgentSession` closes
+(`close`); `ctx.add_shutdown_callback(memory.close)` makes the job wait for that end. An `Agent` of your own can
+take the parts instead: `memory.instructions(text)`, `memory.tools`, and
+`await memory.on_user_turn_completed(turn_ctx, new_message)` from its own hook.
+
+### Vapi
+
+Vapi runs the call itself and calls your server (its "Server URL") for tools and events. `VapiMemory` is that
+server: a plain ASGI app, so nothing more to install.
+
+```python
+# vapi_memory.py: uvicorn vapi_memory:app --host 0.0.0.0 --port 8000
+import os
+from ampup_memory.integrations.vapi import VapiMemory
+
+app = VapiMemory(secret=os.environ["VAPI_WEBHOOK_TOKEN"])
+```
+
+In FastAPI or Starlette, mount it (`app.mount("/vapi", vapi.app)`, served at `/vapi/` with the slash), or call it
+from a route of your own:
+
+```python
+@app.post("/vapi")
+async def webhook(request: Request):
+    if not vapi.authorized(request.headers.get("authorization")):
+        raise HTTPException(401)
+    return await vapi.handle(await request.json()) or {}
+```
+
+- `tool-calls`: it runs the assistant's `search_memory` (`{"query"}`) and `remember_memory` (`{"body"}`) calls and
+  answers `{"results": [{"name", "toolCallId", "result"}]}`, each result on one line as Vapi asks; a call to
+  another tool gets an `error`.
+- `end-of-call-report`: a session for the call (its thread is Vapi's `call.id`) starts with the caller's first
+  words and ends with the call's transcript (from `artifact.messages`, else `artifact.transcript`) and
+  `endedReason` as its outcome. A report Vapi sends again for the same call is recorded once.
+
+**Pointing Vapi at it.** There are two hops, each with its own credential:
+
+1. **Vapi to the webhook.** Vapi sends server messages only to a public HTTPS address, so run the webhook where it
+   has one (a small cloud service, or a tunnel to your machine). In the Vapi dashboard, add a Bearer Token custom
+   credential holding `VAPI_WEBHOOK_TOKEN` (header `Authorization`, with the Bearer prefix), and set the
+   assistant's server to the webhook with that credential:
+   `"server": {"url": "https://hooks.example.com/vapi", "credentialId": "<credential id>"}`. The default
+   `serverMessages` include `end-of-call-report`; if you set the list yourself, keep it there. Give the assistant
+   the two tools; `tools(url, credential_id=...)` returns their definitions for its `model.tools`:
+
+   ```python
+   from ampup_memory.integrations.vapi import tools
+   assistant["model"]["tools"] = tools("https://hooks.example.com/vapi", credential_id="<credential id>")
+   ```
+
+   and add the guide (`from ampup_memory.integrations import GUIDE`) to its system prompt, so it knows when to
+   call them.
+2. **The webhook to memory**, found as `AmpUpMemory.connect()` finds it: `AMPUP_MEMORY_URL` and
+   `AMPUP_MEMORY_TOKEN`. A hosted memory takes a writer key. For a personal memory on your own machine, the URL is
+   the personal server's HTTPS front, which forwards to the engine's keyed port (`serve --local --keyed-port`),
+   and the key is one the local server made: `apikey create --name vapi --role reader --held --local-server
+   http://127.0.0.1:8080`. **Writes from a cloud service should use a held key**: it reads as a reader does, and
+   what the assistant remembers and the call sessions it records wait for your approval (`ampup-memory held
+   list|approve|reject`, or Studio) before anything is searched or served (held keys need an engine newer than
+   v0.2.25). A writer key (`--role writer`) writes at once; a plain reader key can search but records nothing.
 
 ## Serving many tenants (platforms)
 

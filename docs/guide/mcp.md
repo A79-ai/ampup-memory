@@ -87,3 +87,55 @@ a model can't add them to a call its host lets through unapproved.
 
 `?at=pin_…` or `?at=snap_…` on the MCP URL pins every tool's reads to a pin or workspace snapshot;
 `?branch=<name>` reads a branch. Writes always go to main.
+
+## Through an MCP gateway
+
+A gateway puts AmpUp Memory beside an organization's other MCP servers, behind one endpoint and one sign-in. It
+reaches the memory's `/mcp` over streamable HTTP with a key, and offers what that key may call (see the listing
+above): a **reader** key `search_memory`, `get_episode` and `get_advice`, read-only; a **writer** key also
+`start_session`, `end_session`, `remember_memory` and `forget_memory`. A gateway in the cloud that reaches a
+personal memory goes through the personal server's HTTPS front (which forwards to the engine's keyed port,
+`serve --local --keyed-port`) with a key the local server made (`apikey create --name N --role reader
+--local-server http://127.0.0.1:8080`). Give it a reader key, or a **held** key (`--role reader --held`) where
+its users should also remember: what it writes then waits for the owner's approval (`ampup-memory held`; an
+engine newer than v0.2.25).
+
+### IBM ContextForge
+
+Register the memory as a gateway, with the key as its bearer token, through ContextForge's admin API (or the
+Gateways page of its admin UI):
+
+```bash
+curl -X POST https://contextforge.example.com/gateways \
+  -H "Authorization: Bearer $CONTEXTFORGE_ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name": "ampup-memory", "url": "https://memory.example.com/mcp", "transport": "STREAMABLEHTTP",
+       "auth_type": "bearer", "auth_token": "<memory key>"}'
+```
+
+ContextForge keeps the token (encrypted) and sends it on every call to the memory. It lists the memory's tools as
+its own, named `<gateway slug>-<tool>` with `_` turned to `-` (`ampup-memory-search-memory`; the separator is
+`GATEWAY_TOOL_NAME_SEPARATOR`). Group them into a virtual server (`POST /servers` with
+`{"server": {"name": "memory", "associated_tools": ["<tool id>", ...]}}`, ids from `GET /tools?gateway_id=<id>`),
+and clients connect to `https://contextforge.example.com/servers/<server id>/mcp` with a ContextForge token,
+never the memory's key. ContextForge refuses loopback and private addresses as upstreams unless
+`SSRF_ALLOW_LOCALHOST` or `SSRF_ALLOW_PRIVATE_NETWORKS` is set: a memory on the same machine is reached with the
+first. Every user of a virtual server acts as the one key ContextForge holds, so what they remember is that key's.
+
+### Composio
+
+Composio takes a remote MCP server as a Custom MCP toolkit (public HTTPS only, no redirects):
+
+```python
+toolkit = composio.custom_toolkits.create(
+    name="AmpUp Memory",
+    mcp_url="https://memory.example.com/mcp",
+    auth_schemes=[{"mode": "API_KEY", "headers": {"Authorization": "Bearer {{generic_api_key}}"}}],
+    user_id="all",  # shared with every user in the project; a user's id makes it theirs alone
+)
+session = composio.sessions.create(user_id="user_123", toolkits=[toolkit.slug])  # CUSTOM_...
+```
+
+With the `API_KEY` scheme a user's connected account holds their memory key, and Composio fills it in as the
+bearer token when it calls the memory for them, so each user acts as their own key. The tools sync when the first
+account connects; agents find them in a session with `COMPOSIO_SEARCH_TOOLS` and run them through Composio's
+session tools. `mcp_url` and `auth_schemes` can't change after creation: delete the toolkit and create it again.

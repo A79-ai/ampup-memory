@@ -20,6 +20,12 @@ Bedrock AgentCore, which serve many (one memory session each):
 - `ampup_memory.integrations.haystack.HaystackMemory` (`pip install "ampup-memory[haystack]"`)
 - `ampup_memory.integrations.bedrock_agentcore.AgentCoreMemory` (`pip install "ampup-memory[bedrock-agentcore]"`)
 
+and for voice agents, one per call but Vapi's, which serves every call:
+
+- `ampup_memory.integrations.pipecat.PipecatMemory`, a frame processor (`pip install "ampup-memory[pipecat]"`)
+- `ampup_memory.integrations.livekit.LiveKitMemory` and `MemoryAgent` (`pip install "ampup-memory[livekit]"`)
+- `ampup_memory.integrations.vapi.VapiMemory`, a webhook for Vapi's tool calls and end-of-call reports (no extra)
+
 They share `Conversation`, which any other framework can drive the same way, and `Conversations`, many of them by
 key.
 """

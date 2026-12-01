@@ -7,7 +7,8 @@
 | [advice.md](advice.md) | The learning loop in full: sessions, runs, rewards, judging, notes, the evidence gate, compiled procedures. |
 | [coding-agents.md](coding-agents.md) | The Claude Code plugin and hooks; Codex, Gemini CLI, Cursor, Copilot. |
 | [n8n](../../plugins/integrations/n8n/README.md), [Dify](../../plugins/integrations/dify/README.md), [Zapier](../../plugins/integrations/zapier/README.md) | Workflows that remember, search and get advice: a node (and AI Agent tool), a tool plugin, a Zapier app. |
-| [mcp.md](mcp.md) | The MCP tools, what each answers, and what the server keeps from users' words. |
+| [mcp.md](mcp.md) | The MCP tools, what each answers, what the server keeps from users' words, and MCP gateways (IBM ContextForge, Composio). |
+| [Voice agents](../../sdk/python/README.md#voice-agents) | Pipecat, LiveKit Agents and Vapi: each call a memory session. |
 | [http-api.md](http-api.md) | Every HTTP route, with bodies and answers. |
 | [schemas-and-queries.md](schemas-and-queries.md) | Schemas, extraction, typed queries, passages, ranking, summaries, dreaming, indexes, embeddings. |
 | [cli.md](cli.md) | The `ampup-memory` and `ampup-memory-client` commands. |
