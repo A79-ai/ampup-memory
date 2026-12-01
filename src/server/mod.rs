@@ -35,6 +35,7 @@ mod decision_ops;
 mod dream_jobs;
 mod dream_review;
 mod episode_page;
+mod fact_retract;
 mod file_keys;
 mod governance;
 mod held;
@@ -11238,6 +11239,8 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "export_org",
     "purge_retracted",
     "retention",
+    // Facts taken back by id while the server runs (`fact_retract`): the local caller's alone.
+    "retract_facts",
     // The org's keys, for the keyed port ([`Options::keyed_port`]): reader and writer keys of the whole org only.
     "create_key",
     "revoke_key",
@@ -13176,6 +13179,9 @@ async fn directory_change(
             done
         });
         return clearing.await.context("the clear stopped")?;
+    }
+    if req["op"] == "retract_facts" {
+        return fact_retract::handle(state, &store, via, &req).await;
     }
     if req["op"] == "forget_source" {
         // An import undone: an org's admins in their own org, the operator anywhere (`crate::offboard::forget_sources`).

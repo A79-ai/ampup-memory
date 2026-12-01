@@ -108,6 +108,11 @@ export interface Capabilities {
    */
   held?: Capability;
   /**
+   * Removing one fact for every reader (`admin`'s `retract_facts`), only that fact: an entity page's "Remove this
+   * fact". A local server's own caller's alone, on its local port; a console has none.
+   */
+  removeFacts?: boolean;
+  /**
    * The host opens a pull request for a repository skill's proposed revision an admin approves (`skills`'s
    * `approve`): a console with a GitHub connector. Without it, a proposal is copied by hand.
    */

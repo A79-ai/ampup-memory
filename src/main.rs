@@ -590,9 +590,13 @@ doesn't ask)."
         fact: Option<String>,
         #[arg(long)]
         extractor: Option<String>,
-        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
-        #[arg(long)]
+        /// A `serve --local` directory, retracted with its server stopped (an extractor's commits need that)
+        #[arg(long, conflicts_with = "local_server")]
         local: Option<PathBuf>,
+        /// A running local server, on its own port (default, when the environment names no catalog: this
+        /// machine's, http://127.0.0.1:8080 or AMPUP_MEMORY_LOCAL_PORT); it keeps serving, and stops serving the fact
+        #[arg(long, value_name = "URL")]
+        local_server: Option<String>,
     },
     /// Merge one subject into another, for every reader: its facts move under the survivor with their sources,
     /// refs to it now name the survivor, its name becomes the survivor's alias, and the old rows are retracted.
@@ -3199,7 +3203,23 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             scope,
             fact,
             extractor,
+            local: None,
+            local_server,
+        } if local_server.is_some() || std::env::var_os("AMPUP_MEMORY_PLATFORM").is_none() => {
+            return memstore::retract_cli::run(
+                local_server.as_deref(),
+                scope,
+                fact.as_deref(),
+                extractor.as_deref(),
+            )
+            .await;
+        }
+        Cmd::RetractFacts {
+            scope,
+            fact,
+            extractor,
             local: Some(dir),
+            ..
         } => {
             let store = local_store(dir).await?;
             memstore::shared_answers::install_object_for(&store);

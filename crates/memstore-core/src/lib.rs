@@ -2034,6 +2034,17 @@ impl Drop for Losing {
     }
 }
 
+/// What [`Store::retract_fact_ids`] did with each id it was asked for.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct FactsRetracted {
+    /// Retracted now: no reader sees it any more.
+    pub retracted: Vec<String>,
+    /// Retracted before.
+    pub already_gone: Vec<String>,
+    /// No fact on main has the id.
+    pub unknown: Vec<String>,
+}
+
 /// Documents kept in versions: each version's document, and each document's versions, newest
 /// first, as (occurred_at, episode id).
 #[derive(Clone, Default)]
@@ -12619,6 +12630,52 @@ impl Store {
             .await?;
         let after = self.visibility(scope, MAIN).await?;
         Ok(n_before.saturating_sub(gone(&after)))
+    }
+
+    /// Retract each of `fact_ids` that a reader sees on main now, for every reader, in one commit by `actor` (as
+    /// [`Store::retract_facts`] retracts one). An id main holds no fact under, or one already retracted, writes
+    /// nothing: a mistyped id leaves no standing retraction behind. Says what became of each id.
+    pub async fn retract_fact_ids(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        fact_ids: &[String],
+    ) -> Result<FactsRetracted> {
+        let _losing = Losing::of(scope.namespace());
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        let vis = self.visibility(scope, MAIN).await?;
+        let mut asked: Vec<&str> = fact_ids.iter().map(String::as_str).collect();
+        asked.sort();
+        asked.dedup();
+        let facts = self.rows(&ns, FACTS).await?;
+        let mut on_main: HashSet<String> = HashSet::new();
+        for (c, f) in facts
+            .rows
+            .iter()
+            .flat_map(|b| decode_facts(b, "source_episodes"))
+        {
+            if vis.committed.contains(&c) && asked.binary_search(&f.fact_id.as_str()).is_ok() {
+                on_main.insert(f.fact_id);
+            }
+        }
+        let mut done = FactsRetracted::default();
+        for id in asked {
+            let list = if vis.retracted_facts.contains(id) {
+                &mut done.already_gone
+            } else if on_main.contains(id) {
+                &mut done.retracted
+            } else {
+                &mut done.unknown
+            };
+            list.push(id.to_string());
+        }
+        if !done.retracted.is_empty() {
+            let ids: Vec<&str> = done.retracted.iter().map(String::as_str).collect();
+            self.retract_writes(scope, actor, &ids, None).await?;
+            self.visibility(scope, MAIN).await?;
+        }
+        Ok(done)
     }
 
     /// `user` forgets fact `fact_id`, which quotes `quote` from their own words: one commit on main (by

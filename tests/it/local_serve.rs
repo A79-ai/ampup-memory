@@ -427,6 +427,10 @@ async fn the_keyed_port_answers_the_orgs_keys_alone_and_never_as_its_admin() {
                 ),
             ),
             ("/admin", Some(json!({"op": "show"}))),
+            (
+                "/admin",
+                Some(json!({"op": "retract_facts", "fact_ids": ["f1"]})),
+            ),
             ("/studio/", None),
             ("/metrics", None),
         ] {

@@ -98,6 +98,7 @@ pub mod qa_log;
 pub mod recall_judge;
 pub mod repo_advice;
 pub mod report;
+pub mod retract_cli;
 pub mod runs;
 pub mod savings;
 pub mod schema_change;
