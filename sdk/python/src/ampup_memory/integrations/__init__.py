@@ -1,7 +1,8 @@
 """Framework adapters: an agent built on a framework runs each conversation as a memory session, recalls before it
 answers, and remembers what should outlast the conversation.
 
-Each adapter is one object per conversation, but Google ADK's and LiteLLM's, which serve many:
+Each adapter is one object per conversation, but those for Google ADK, LiteLLM, Microsoft Agent Framework, Agno and
+Bedrock AgentCore, which serve many (one memory session each):
 
 - `ampup_memory.integrations.claude_agent_sdk.ClaudeAgentMemory` (`pip install "ampup-memory[claude-agent-sdk]"`)
 - `ampup_memory.integrations.openai_agents.OpenAIAgentsMemory` (`pip install "ampup-memory[openai-agents]"`)
@@ -10,6 +11,14 @@ Each adapter is one object per conversation, but Google ADK's and LiteLLM's, whi
 - `ampup_memory.integrations.crewai.CrewAIMemory` (`pip install "ampup-memory[crewai]"`)
 - `ampup_memory.integrations.pydantic_ai.PydanticAIMemory` (`pip install "ampup-memory[pydantic-ai]"`)
 - `ampup_memory.integrations.litellm.callback`, a LiteLLM proxy callback (`pip install "ampup-memory[litellm]"`)
+- `ampup_memory.integrations.llamaindex.LlamaIndexMemory` (`pip install "ampup-memory[llamaindex]"`)
+- `ampup_memory.integrations.agent_framework.AgentFrameworkMemory` (`pip install "ampup-memory[agent-framework]"`)
+- `ampup_memory.integrations.strands.StrandsMemory` (`pip install "ampup-memory[strands]"`)
+- `ampup_memory.integrations.agno.AgnoMemory` (`pip install "ampup-memory[agno]"`)
+- `ampup_memory.integrations.smolagents.SmolagentsMemory` (`pip install "ampup-memory[smolagents]"`)
+- `ampup_memory.integrations.ag2.AG2Memory` (`pip install "ampup-memory[ag2]"`)
+- `ampup_memory.integrations.haystack.HaystackMemory` (`pip install "ampup-memory[haystack]"`)
+- `ampup_memory.integrations.bedrock_agentcore.AgentCoreMemory` (`pip install "ampup-memory[bedrock-agentcore]"`)
 
 They share `Conversation`, which any other framework can drive the same way, and `Conversations`, many of them by
 key.
