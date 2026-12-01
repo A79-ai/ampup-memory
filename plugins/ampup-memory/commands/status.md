@@ -1,7 +1,7 @@
 ---
-description: Whether the team memory works here - where it is, who you are in which org, what it runs, and how the last hook went
+description: Whether the team memory works here - connected or not, your org and sign-in, what it learns, and how the last hook went
 allowed-tools: Bash("${CLAUDE_PLUGIN_ROOT}/bin/ampup-memory-client" hook status:*)
 ---
 !`"${CLAUDE_PLUGIN_ROOT}/bin/ampup-memory-client" hook status 2>&1 || true`
 
-Report the above in a few lines: where the memory is and whether it's up, who you're calling as and in which org, whether extraction and advice learning are on, and how the last hook went (say any warning it had). If AmpUp Memory isn't reachable, say how to fix it: `ampup-memory join <server> --org <org>` for the team's server, or, on this machine, `ampup-memory service install` to keep a local server running in the background (`ampup-memory service status` if it is installed), or `ampup-memory serve --local` in a terminal. If the sign-in expired or was refused, `ampup-memory join` again.
+Show the AmpUp Memory report above exactly as printed, in a plain code block, and nothing else. Run no other commands. Write nothing before or after it, except when the report has a `Fix` or `Note` line: then add one short sentence after the block that says that in plain words. Never mention environment variables, URLs or tokens beyond what the report shows.

@@ -1839,7 +1839,7 @@ fn record(event: &str, harness: Harness, r: &Result<()>) {
 /// Run one hook for `harness`.
 pub async fn run_in(event: &str, harness: Harness) -> Result<()> {
     if event == "status" {
-        return doctor().await;
+        return status_report().await;
     }
     let r = run_event(event, harness).await;
     // An end detached into a copy of this process is recorded again by the copy, as it went.
@@ -2634,6 +2634,178 @@ pub async fn doctor() -> Result<()> {
         None => println!("last hook: none has run here yet"),
     }
     r
+}
+
+/// The org the CLI's current sign-in is for, on its server, when it differs from what this process uses:
+/// a terminal whose environment names another server or org keeps using that one after a sign-in.
+fn pinned_elsewhere(client: &Client) -> Option<(String, String)> {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    var("AMPUP_MEMORY_URL")?;
+    let config = crate::client::Config::load().ok()?;
+    let ctx = config.context();
+    let server = ctx.get("server")?.trim_end_matches('/').to_string();
+    let org = ctx.get("org")?.to_string();
+    let same = server == client.url && client.org.as_deref() == Some(org.as_str());
+    (!same).then(|| {
+        let here = client.org.clone().unwrap_or_else(|| host_of(&client.url));
+        (here, org)
+    })
+}
+
+fn host_of(url: &str) -> String {
+    url.split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// `/ampup-memory:status` (`hook status`): a short report, one line per thing a person cares about (is it
+/// connected, which org, who as, what it learns, how the last hook went), and a `Fix` line only when something
+/// needs doing. `ampup-memory doctor` keeps the full detail for whoever runs the server.
+pub async fn status_report() -> Result<()> {
+    let client = Client::from_env(Duration::from_secs(15));
+    let row = |k: &str, v: &str| println!("  {k:<11} {v}");
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let started = std::time::Instant::now();
+    // One more try on a slow answer: a status shouldn't say "down" over one slow request.
+    let listed = match client.post("/mcp", &list).await {
+        Ok(v) => Ok(v),
+        Err(_) => client.post("/mcp", &list).await,
+    };
+    let took = started.elapsed().as_secs_f64();
+    let user = match &client.auth {
+        Auth::SignedIn(c) => Some(c.lock().await.user.clone()),
+        _ => None,
+    };
+    let server = host_of(&client.url);
+    let refused = match &listed {
+        Ok(v) => v["error"]["message"].as_str().map(str::to_string),
+        Err(e) if !format!("{e:#}").contains("no AmpUp Memory server at") => Some(format!("{e:#}")),
+        Err(_) => None,
+    };
+    let v = match (listed, refused) {
+        (Ok(v), None) => v,
+        (Err(e), None) => {
+            println!("AmpUp Memory · not reachable");
+            row("Server", &format!("{server} didn't answer"));
+            if client.on_this_machine() {
+                row(
+                    "Fix",
+                    "start the local memory: `ampup-memory service install` keeps it running",
+                );
+            } else {
+                row(
+                    "Fix",
+                    "check your connection; if it stays down, tell your AmpUp Memory admin",
+                );
+            }
+            // The report says it; the raw error stays out of the person's way.
+            let _ = e;
+            return Ok(());
+        }
+        (_, Some(why)) => {
+            println!("AmpUp Memory · sign-in needed");
+            if let Some(o) = &client.org {
+                row("Org", o);
+            }
+            row("You", user.as_deref().unwrap_or("not signed in"));
+            row(
+                "Fix",
+                &format!("sign in again: {}", crate::client::sign_in_hint()),
+            );
+            let _ = why;
+            return Ok(());
+        }
+    };
+    let tools: Vec<&str> = v["result"]["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    println!("AmpUp Memory · connected");
+    let d = client.get("/doctor").await.ok();
+    let org = client
+        .org
+        .clone()
+        .or_else(|| {
+            d.as_ref()
+                .and_then(|d| d["scope"].as_str())
+                .map(|s| s.trim_start_matches("org:").to_string())
+        })
+        .unwrap_or_else(|| "your own".into());
+    row(
+        "Org",
+        &match &client.team {
+            Some(t) => format!("{org} · team {t}"),
+            None => org,
+        },
+    );
+    let who = d
+        .as_ref()
+        .and_then(|d| d["user"].as_str().map(str::to_string))
+        .or(user)
+        .unwrap_or_else(|| "this machine".into());
+    let may = d.as_ref().map(|d| &d["may"]);
+    let can = match may.map(|m| (m["read"] == true, m["write"] == true)) {
+        Some((true, true)) | None => "reads and writes",
+        Some((true, false)) => "reads only",
+        Some((false, true)) => "writes only",
+        Some((false, false)) => "no access",
+    };
+    row("You", &format!("{who} · {can}"));
+    row("Server", &format!("{server} · answered in {took:.1} s"));
+    if let Some(d) = d.as_ref().filter(|d| d.get("advice").is_some()) {
+        let facts = match d["extraction"] == true {
+            true => "facts on",
+            false => "facts off",
+        };
+        let notes = d["advice"]["notes"].as_u64().unwrap_or(0);
+        let advice = match (d["advice"]["learning"] == true, notes) {
+            (false, _) => "advice off".to_string(),
+            (true, 0) => "advice: none learned yet".to_string(),
+            (true, 1) => "advice: 1 note".to_string(),
+            (true, n) => format!("advice: {n} notes"),
+        };
+        row("Learning", &format!("{facts} · {advice}"));
+    }
+    let capture = std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() != "off";
+    row(
+        "Sessions",
+        match (capture, tools.contains(&"remember_memory")) {
+            (false, _) => "not remembered on this machine",
+            (true, true) => "remembered when they end",
+            (true, false) => "not remembered: you can only read here",
+        },
+    );
+    match std::fs::read_to_string(crate::client::config_dir().join(LAST))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    {
+        Some(l) => {
+            let ago = ago_text(now_secs().saturating_sub(l["at"].as_u64().unwrap_or(0)));
+            let event = l["event"].as_str().unwrap_or("?");
+            match l["error"].as_str() {
+                Some(e) => row("Last hook", &format!("{event}, {ago} ago, failed: {e}")),
+                None => row("Last hook", &format!("{event}, {ago} ago, ok")),
+            }
+            for w in l["warnings"].as_array().into_iter().flatten() {
+                row("", w.as_str().unwrap_or_default());
+            }
+        }
+        None => row("Last hook", "none yet: they start with your next session"),
+    }
+    if let Some((here, signed_in)) = pinned_elsewhere(&client) {
+        row(
+            "Note",
+            &format!(
+                "this terminal is set up to use {here}, so your sign-in to {signed_in} isn't used here. \
+                 Start Claude Code from a terminal without that setup to use {signed_in}."
+            ),
+        );
+    }
+    Ok(())
 }
 
 fn ago_text(secs: u64) -> String {
