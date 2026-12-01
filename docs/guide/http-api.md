@@ -153,7 +153,7 @@ as if it didn't exist.
 
 | Route | Who | Body |
 |---|---|---|
-| `POST /ingest` | an org's `ingest` key, or the operator | `{episodes: [{source, occurred_at (µs), acl, about?, index_text?, document?, replaces_source?, body}]}`, 1 to 500, up to 8 MiB, one commit |
+| `POST /ingest` | an org's `ingest` key, the operator, or `serve --local`'s caller on its own port | `{episodes: [{source, occurred_at (µs), acl, about?, index_text?, document?, replaces_source?, body}]}`, 1 to 500, up to 8 MiB, one commit |
 | `POST /facts` | a caller who may read and write | `{facts: [{entity, predicate, value, quote, source_episodes, valid_from?}]}`, 1 to 500 |
 | `POST /close` | a caller who may write | `{fact_id, reason, when?, acl?}` |
 | `POST /forget` | the note's author | `{episode_id}` |
@@ -162,7 +162,9 @@ as if it didn't exist.
 | `POST /feedback` | a person who may read the fact | `{fact_id, signal: positive \| negative \| very_negative, reason?}` |
 
 - `/ingest`: an ACL must name its readers (empty or `*` is a 400). A record for a whole org names
-  `group:<org>.all`. Every episode must be of a known [episode type](concepts.md#episodes); one bad record refuses
+  `group:<org>.all`. On `serve --local`, its one caller ingests into the memory it serves (a person bringing in
+  their chat history or notes): there an empty ACL, or `*`, is everyone who reads that memory, as its notes are.
+  Never on its keyed port. Every episode must be of a known [episode type](concepts.md#episodes); one bad record refuses
   the batch. `replaces_source: true` retires the source's other versions once the batch commits.
 - `/facts`: each fact's quote (at least 12 characters) must occur in a cited episode, and every word of its entity
   and value (common words aside) must occur in the cited text.

@@ -811,7 +811,8 @@ pub async fn serve_with(
             let st = st.clone();
             Box::pin(async move {
                 let bytes = serde_json::to_vec(&body)?;
-                let out = ingest_episodes(&st, &st.scope, "sources", &bytes, None, false).await?;
+                let out =
+                    ingest_episodes(&st, &st.scope, "sources", &bytes, None, false, false).await?;
                 Ok(out["committed"].as_u64().unwrap_or(0) as usize)
             })
         };
@@ -4398,9 +4399,11 @@ async fn ingest_episodes(
     body: &[u8],
     key: Option<&auth::OrgKey>,
     platform: bool,
+    local: bool,
 ) -> Result<Value> {
-    // An org's key, or a platform for its tenant: a service writing records, held off the server's own sources.
-    let org_key = key.is_some() || platform;
+    // An org's key, a platform for its tenant, or a local server's one caller: a service writing records, held off
+    // the server's own sources.
+    let org_key = key.is_some() || platform || local;
     let bad = |m: String| -> anyhow::Error { BadRequest(m).into() };
     let req: Value = serde_json::from_slice(body).map_err(|_| bad("body is not JSON".into()))?;
     let items = req["episodes"]
@@ -4478,9 +4481,14 @@ async fn ingest_episodes(
                 "episodes[{i}].occurred_at is in the future: at most a day ahead"
             )));
         }
-        let acl = strings(&e["acl"], "acl", i)?;
-        // A source names its own readers: never nobody, and never everyone.
-        if acl.is_empty() || acl.iter().any(|a| a == "*") {
+        let mut acl = strings(&e["acl"], "acl", i)?;
+        // A local server's one caller reads all of it, as its `/remember` writes: everyone who reads it, by default.
+        if local && acl.is_empty() {
+            acl = vec!["*".to_string()];
+        }
+        // A source names its own readers: never nobody, and never everyone (but on a local server, whose readers
+        // are its one caller and the keys it made).
+        if acl.is_empty() || !local && acl.iter().any(|a| a == "*") {
             return Err(bad(format!(
                 "episodes[{i}].acl names its readers: at least one, and not *"
             )));
@@ -7078,7 +7086,9 @@ async fn handle(
             .into())
         } else {
             match operator_ingest_scope(&state, sel_org.as_deref(), sel_team.as_deref()).await {
-                Ok(scope) => ingest_episodes(&state, &scope, &actor, &body, None, false).await,
+                Ok(scope) => {
+                    ingest_episodes(&state, &scope, &actor, &body, None, false, false).await
+                }
                 Err(e) => Err(e),
             }
         };
@@ -8001,9 +8011,12 @@ async fn handle(
     }
     // `/ingest` with an org's key (the operator's was answered above): an `ingest` key writes into its own
     // org's memory, or its team's, as the directory resolved it for the selection; a key that selected another
-    // org or team was refused there. Nobody else ingests: a writer key (an agent's: it writes notes under its
-    // own name through `/remember`, never records posing as a connector's source), a reader key, a file key, a
-    // person (who writes through `/remember`, which keeps their ACLs to entries they hold).
+    // org or team was refused there. And `serve --local`'s one caller (`SignIn::local_admin`), who owns the memory
+    // it serves, into that memory: the person bringing in what they already have (their chat history, a folder of
+    // notes), each record under its own source and dated when it happened. Nobody else ingests: a writer key (an
+    // agent's: it writes notes under its own name through `/remember`, never records posing as a connector's
+    // source), a reader key, a file key, a person (who writes through `/remember`, which keeps their ACLs to entries
+    // they hold).
     if ingest {
         use crate::people::directory::KeyRole;
         let who = who.as_ref().map_or("-", |w| w.user()).to_string();
@@ -8018,8 +8031,15 @@ async fn handle(
             && scope
                 .org_name()
                 .is_some_and(|o| via.orgs.as_ref().is_some_and(|b| b.contains(o)));
+        // The local caller, into the memory the server serves and nowhere else. Only the server sets
+        // `local_admin`, for its fixed caller on a loopback-only server's own port; a key's port never does.
+        let local_ingest = via.key.is_none()
+            && via.local_admin.is_some()
+            && via.local_admin.as_deref() == scope.org_name()
+            && scope == state.scope
+            && named_scope(&req_query).is_none();
         let refusal = match (&via.key, own) {
-            (None, _) if tenant_ingest => None,
+            (None, _) if tenant_ingest || local_ingest => None,
             (None, _) => Some(format!(
                 "{who} can't ingest: /ingest takes an org's ingest key, or the operator's admin key"
             )),
@@ -8068,7 +8088,16 @@ async fn handle(
             return Ok(reply(limit_status(&l), l.body()));
         }
         let (status, v) = ingest_reply(
-            ingest_episodes(&state, &scope, &who, &body, via.key.as_ref(), tenant_ingest).await,
+            ingest_episodes(
+                &state,
+                &scope,
+                &who,
+                &body,
+                via.key.as_ref(),
+                tenant_ingest,
+                local_ingest,
+            )
+            .await,
         );
         return Ok(reply(status, v));
     }

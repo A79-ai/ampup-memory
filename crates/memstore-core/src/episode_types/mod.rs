@@ -1,5 +1,5 @@
 //! Episode types: what kind of record an episode is (a recorded call or meeting, a Slack thread, an email, a CRM
-//! change, an error tracker's issue, a document), and everything that depends on it. Each type lives in its own folder and implements
+//! change, an error tracker's issue, a person's conversation with an AI assistant, a document), and everything that depends on it. Each type lives in its own folder and implements
 //! [`EpisodeType`]:
 //!
 //! - which episodes it claims (by source prefix);
@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::Episode;
 use crate::query::schema::Schema;
 
+pub mod chat_history;
 pub mod crm_update;
 pub mod doc;
 pub mod email;
@@ -207,6 +208,7 @@ static ALL: LazyLock<Vec<&'static dyn EpisodeType>> = LazyLock::new(|| {
         &email::Email,
         &crm_update::CrmUpdate,
         &incident::Incident,
+        &chat_history::ChatHistory,
         &doc::Doc,
     ]
 });

@@ -1809,6 +1809,8 @@ impl Extractor {
         }
         if session_source(&ep.source) {
             named.push_str(SESSION_RECORD);
+        } else if crate::episode_types::chat_history::person_text(ep).is_some() {
+            named.push_str(CHAT_HISTORY);
         }
         let prompt = format!(
             "{}{named}{fence}\n{text}\n{fence}\n",
@@ -1892,7 +1894,14 @@ pub(crate) fn readers_hold_org_wide() -> bool {
 /// what the agent did and was told, not what the person knows: read, they came back as facts about one session's
 /// script, its ports and exit codes, and about AmpUp Memory itself, recalled into every session after. The record
 /// keeps them whole for what reads the session as a run (advice, grading, its PRs).
+///
+/// A person's conversation with an AI assistant from its app's history (`chat_history`) is read the same way: the
+/// person's turns alone ([`crate::episode_types::chat_history::person_text`]), never what the assistant said,
+/// suggested or concluded, which is no more what the person knows or wants than an agent's reply in a session is.
 fn read_text(ep: &Episode) -> std::borrow::Cow<'_, str> {
+    if let Some(said) = crate::episode_types::chat_history::person_text(ep) {
+        return said.into();
+    }
     let body = String::from_utf8_lossy(&ep.body);
     if !session_source(&ep.source) {
         return body;
@@ -1914,6 +1923,14 @@ Don't record where its work stood: whether a pull request, branch, deploy or job
 queued, blocked, in review or a draft, a commit or merge hash, a test run's counts, or what was still to do. Don't \
 record that the user asked for something. Record what stays true after the session: how something works, a setting \
 and its value, a decision and why it was made, a preference or a convention the user stated.\n\n";
+
+/// What extraction is told of a person's conversation with an AI assistant ([`read_text`]), as [`SESSION_RECORD`] is
+/// told: after the prompt, so the prompt stays as every other text reads it.
+const CHAT_HISTORY: &str = "The text is what a person typed to an AI assistant in one conversation, their own words; \
+the assistant's replies are left out. Record what stays true about the person after the conversation, with the \
+person as the feature (\"the user\") where it is about them: their work, where they live, the people, projects and \
+plans in their life, a decision they made and why, a preference they stated. Don't record what they asked the \
+assistant to do or explain, or a question they asked: only what they said of themselves and their world.\n\n";
 
 /// Most names [`known`] offers.
 const RECORD_NAMES: usize = 8;
