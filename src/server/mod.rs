@@ -9502,6 +9502,7 @@ async fn handle(
                 "get" => "skills get",
                 "review" => "skills review",
                 "import" => "skills import",
+                "imported" => "skills imported",
                 _ => "skills other",
             },
             scope.org_name().unwrap_or("-"),
@@ -10411,6 +10412,15 @@ async fn skill_review_op(
             v["proposal"] = p.unwrap_or(Value::Null);
             v["may_review"] = json!(may_review);
             Ok(v)
+        }
+        // The imported skills the caller may read, each as an agent loads it: what the client writes where Claude Code
+        // loads skills from, at a session's start.
+        "imported" => {
+            let skills = rs::imported(session, store, who).await?;
+            Ok(json!({"skills": skills.iter().map(|s| json!({
+                "name": s.name, "key": s.key, "episode_id": s.episode_id, "at": s.at,
+                "skill_md": rs::as_loaded(s),
+            })).collect::<Vec<_>>()}))
         }
         // An admin adds skills: each `{path, body}` a SKILL.md (Studio's upload, `ampup-memory-client skills push`),
         // read by everyone who reads the memory.
@@ -15238,13 +15248,17 @@ async fn mcp(
                 }
                 tools.as_array_mut().unwrap().push(tool);
             }
-            // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, and those learned
-            // from runs (`crate::advice`: a note is `advice/<category>/<situation>`).
+            // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, those learned from
+            // runs (`crate::advice`: a note is `advice/<category>/<situation>`), and those the team's admins imported
+            // (`crate::skill_review::import`).
             if may_read
                 && listed.offers("skills")
                 && (!session
                     .documents(who, crate::compile::SKILLS, None)
                     .is_empty()
+                    || !session
+                        .documents(who, crate::skill_review::IMPORTED, None)
+                        .is_empty()
                     || session
                         .documents(who, crate::advice::PREFIX, None)
                         .iter()
@@ -16629,10 +16643,11 @@ fn skills_tool() -> Value {
         "annotations": {"readOnlyHint": true, "openWorldHint": false},
         "description": "Skills this memory has: those learned from this organization's past runs (what got the \
             right outcome in a kind of task, and the pitfalls of the runs that didn't), and those compiled from its \
-            documents (numbered steps with the exact tools, values and checks, and an AIP step graph for each). \
-            With no arguments: the learned skills, each with when it applies, then the compiled skills' routing \
-            index. With skill: that skill in full, a learned one (`<category>/<situation>`) with where it came \
-            from, a compiled one (its slug) with its AIP graph.",
+            documents (numbered steps with the exact tools, values and checks, and an AIP step graph for each), \
+            and the SKILL.md files the team's admins imported. With no arguments: the learned skills, each with \
+            when it applies, the imported ones, then the compiled skills' routing index. With skill: that skill \
+            in full, a learned one (`<category>/<situation>`) with where it came from, an imported one \
+            (`imported:<name>`) as a SKILL.md, a compiled one (its slug) with its AIP graph.",
         "inputSchema": {"type": "object", "properties": {
             "skill": {"type": "string", "description": "A skill's key, from the list"},
         }},
@@ -16662,6 +16677,26 @@ async fn skills_text(
         };
         return Ok(format!("{}\n\n{}", s.line(), note.trim()));
     }
+    // An imported skill: `imported:<name>`, or its bare name where no compiled skill goes by it.
+    let imported = |name: &str| {
+        let key = format!("{}{name}", crate::skill_review::IMPORTED);
+        async move {
+            anyhow::Ok(
+                match session.document(store, who, &key, None).await? {
+                    Some((id, at, body)) => {
+                        crate::skill_review::Skill::of_document(&key, id, at, &body)
+                    }
+                    None => None,
+                }
+                .map(|s| crate::skill_review::as_loaded(&s)),
+            )
+        }
+    };
+    if let Some(name) = skill.and_then(|k| k.strip_prefix("imported:")) {
+        return imported(name.trim()).await?.ok_or_else(|| {
+            ToolError(format!("no imported skill {name} that you may read")).into()
+        });
+    }
     if let Some(k) = skill {
         let slug = k.strip_prefix("skill:").unwrap_or(k);
         let body = session
@@ -16669,6 +16704,11 @@ async fn skills_text(
             .await?
             .filter(|_| !crate::compile::is_index(&crate::compile::skill_key(slug)));
         let Some((_, _, body)) = body else {
+            if !k.starts_with("skill:")
+                && let Some(text) = imported(slug).await?
+            {
+                return Ok(text);
+            }
             return Err(ToolError(format!("no skill {k} that you may read")).into());
         };
         let text = String::from_utf8_lossy(&body);
@@ -16700,6 +16740,27 @@ async fn skills_text(
             lines.join("\n")
         ));
     }
+    let imported = crate::skill_review::imported(session, store, who).await?;
+    if !imported.is_empty() {
+        let lines: Vec<String> = imported
+            .iter()
+            .map(|s| {
+                format!(
+                    "- `imported:{}`: {}",
+                    s.name,
+                    s.description.as_deref().unwrap_or("(no description)")
+                )
+            })
+            .collect();
+        out.push(format!(
+            "# Skills the team imported
+
+SKILL.md files the team's admins added, by name (pass it as skill to read \
+             one in full), with when each applies. Where Claude Code runs with AmpUp Memory's hooks, they are \
+             already in its skills.\n\n{}\n",
+            lines.join("\n")
+        ));
+    }
     for key in session.documents(who, crate::compile::SKILLS, None) {
         if crate::compile::is_index(&key)
             && let Some((_, _, body)) = session.document(store, who, &key, None).await?
@@ -16708,7 +16769,7 @@ async fn skills_text(
         }
     }
     Ok(if out.is_empty() {
-        "no skills learned or compiled yet".into()
+        "no skills learned, imported or compiled yet".into()
     } else {
         out.join("\n")
     })

@@ -234,6 +234,11 @@ pub struct Skill {
 }
 
 impl Skill {
+    /// The skill kept as document `key`, from its version's episode, time and body.
+    pub fn of_document(key: &str, episode_id: String, at: i64, body: &[u8]) -> Option<Self> {
+        Self::of(key, episode_id, at, body)
+    }
+
     fn of(key: &str, episode_id: String, at: i64, body: &[u8]) -> Option<Self> {
         let text = String::from_utf8_lossy(body).into_owned();
         if let Some(rest) = key.strip_prefix(PREFIX) {
@@ -258,13 +263,15 @@ impl Skill {
                 body: text,
             });
         }
+        // Named by its key (what agents load it by, as the memory delivers it); its frontmatter's own name, where it
+        // says another, is its title.
         if let Some(slug) = key.strip_prefix(IMPORTED) {
             let (name, description) = frontmatter(&text);
             return Some(Skill {
                 key: key.to_string(),
                 origin: Origin::Imported,
-                name: name.unwrap_or_else(|| slug.to_string()),
-                title: None,
+                name: slug.to_string(),
+                title: name.filter(|n| n != slug),
                 description,
                 repo: None,
                 path: None,
@@ -1553,6 +1560,65 @@ pub fn import_name(path: &str, body: &str) -> Option<String> {
     }
     let name = name.trim_matches(|c| c == '-' || c == '.').to_string();
     (!name.is_empty() && name.len() <= 64).then_some(name)
+}
+
+/// The imported skills `who` may read, each in full: what a person's coding agent is given to load (the client
+/// writes them where it loads skills from) and the `skills` tool serves.
+pub async fn imported(session: &Session, store: &Store, who: &Principal) -> Result<Vec<Skill>> {
+    skills_of(session, store, who, Some(Origin::Imported)).await
+}
+
+/// An imported skill's text as an agent loads it: its frontmatter names it by its key's name (what Claude Code
+/// loads a skill by, lowercase with `-`) and says when it applies (its `description`, else its first line), the
+/// rest as it was imported.
+pub fn as_loaded(skill: &Skill) -> String {
+    let body = skill.body.as_str();
+    // The frontmatter's own lines, and what follows it.
+    let (head, rest): (Vec<&str>, &str) = match body
+        .strip_prefix("---\n")
+        .or_else(|| body.strip_prefix("---\r\n"))
+    {
+        Some(after) => match after.find("\n---") {
+            Some(end) => (after[..end].lines().collect(), &after[end + 1..]),
+            None => (vec![], body),
+        },
+        None => (vec![], body),
+    };
+    let rest = if head.is_empty() && !body.starts_with("---") {
+        body
+    } else if head.is_empty() {
+        rest
+    } else {
+        // Past the closing `---` line.
+        rest.split_once('\n').map_or("", |(_, r)| r)
+    };
+    let key = |l: &str| l.split_once(':').map(|(k, _)| k.trim().to_string());
+    let mut lines: Vec<String> = vec![format!("name: {}", skill.name)];
+    lines.extend(
+        head.iter()
+            .filter(|l| key(l).as_deref() != Some("name"))
+            .map(|l| l.to_string()),
+    );
+    if !head
+        .iter()
+        .any(|l| key(l).as_deref() == Some("description"))
+    {
+        let first = rest
+            .lines()
+            .map(|l| l.trim().trim_start_matches('#').trim())
+            .find(|l| !l.is_empty())
+            .unwrap_or(&skill.name)
+            .to_string();
+        lines.push(format!(
+            "description: {}",
+            skill
+                .description
+                .clone()
+                .unwrap_or(first)
+                .replace('\n', " ")
+        ));
+    }
+    format!("---\n{}\n---\n{rest}", lines.join("\n"))
 }
 
 /// Imports `files` (each a `SKILL.md`'s path where it was, and its text) as skills everyone who reads `scope` reads,

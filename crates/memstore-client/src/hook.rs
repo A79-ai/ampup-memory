@@ -6,7 +6,8 @@
 //!   under the source `claude-code:<repo>:<session id>`, for its author. Facts aren't extracted from it: the
 //!   memstore session's own record (`end`, below) is, once the session ends, so a session is read for facts once.
 //! - `session-start` (SessionStart): what the memory holds about the repo is added to Claude's context, and a
-//!   memstore session is opened for it (`start_session`, memstore's `sessions`).
+//!   memstore session is opened for it (`start_session`, memstore's `sessions`). In Claude Code, the skills the
+//!   team imported are brought to `~/.claude/skills` in the background ([`team_skills`]).
 //! - `prompt` (UserPromptSubmit): on a session's first prompt, the facts that best match it (a long one's start
 //!   and end, the person's own words before what they pasted) are added, and the advice for it (`get_advice` in
 //!   the session) with the notes the user and their team asked to be remembered that bear on it. The start and
@@ -110,6 +111,8 @@ pub mod index;
 pub mod obsidian;
 #[path = "repo_advice.rs"]
 mod repo_advice;
+#[path = "team_skills.rs"]
+mod team_skills;
 #[path = "transcripts.rs"]
 mod transcripts;
 pub use transcripts::without_memory;
@@ -2116,6 +2119,12 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 match repo_advice::seed(&client, &input).await {
                     Ok(line) => say(harness, &input, harness.event(true), &[line])?,
                     Err(e) => warn(format!("the repository's material wasn't sent: {e:#}")),
+                }
+                // The skills the team imported, where Claude Code loads skills from.
+                if harness == Harness::ClaudeCode
+                    && let Err(e) = team_skills::sync(&client).await
+                {
+                    warn(format!("the team's skills weren't brought here: {e:#}"));
                 }
             }
             Ok(())

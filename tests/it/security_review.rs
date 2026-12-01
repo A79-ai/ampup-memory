@@ -2763,6 +2763,52 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
             "{body}"
         );
     }
+    // What a reader's client writes where Claude Code loads skills (`imported`), and the `skills` tool, are the same
+    // skill to Bob, named as it loads; Gary, an admin of another org, gets none of acme's, in his own org or naming
+    // acme's.
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &json!({"op": "imported"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["skills"][0]["name"], "zzimported", "{body}");
+    assert!(
+        body["skills"][0]["skill_md"]
+            .as_str()
+            .is_some_and(|t| t.contains("name: zzimported") && t.contains("How to zzimported")),
+        "{body}"
+    );
+    let gary = id_token(&issuer, "gary@globex.com");
+    let (status, body) = post(&s, "/me", &gary, &json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    for path in ["/skills/review", "/skills/review?org=acme"] {
+        let (status, body) = post(&s, path, &gary, &json!({"op": "imported"})).await;
+        assert!(
+            status != 200 || body["skills"] == json!([]),
+            "{path}: {status} {body}"
+        );
+        assert!(!body.to_string().contains("zzimported"), "{path}: {body}");
+    }
+    for path in ["/mcp", "/mcp?org=acme"] {
+        for args in [json!({}), json!({"skill": "imported:zzimported"})] {
+            let (_, body) = post(
+                &s,
+                path,
+                &gary,
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "skills", "arguments": args}}),
+            )
+            .await;
+            assert!(
+                !body.to_string().contains("How to zzimported")
+                    && !body.to_string().contains("imported:zzimported`"),
+                "{path} {args}: {body}"
+            );
+        }
+    }
     // The connector's ops are the org's own ingest key's: another org's key gets nothing of acme's, whichever org it
     // names; acme's own key lists only acme's.
     let globex_feed = "msk_globex_feed_for_repo_skills_review_001";
