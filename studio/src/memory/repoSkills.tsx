@@ -113,9 +113,14 @@ type Paged = {
   attention_total?: number;
   repo_total?: number;
   next_offset?: number | null;
+  /** An answer from before a session, vote or skill that came since, while the server works out the next. */
+  refreshing?: boolean;
 };
 /** Skills a page reads. */
 const PAGE = 50;
+/** A first page answered while the server works out the next is read again after this long, at most this often. */
+const AGAIN_MS = 3000;
+const AGAIN_TRIES = 5;
 
 const ago = (micros?: number | null) => {
   if (!micros) return "never";
@@ -1357,7 +1362,16 @@ export function RepoSkills({
     const t = setTimeout(() => setAsked(words), 250);
     return () => clearTimeout(t);
   }, [words]);
+  // A first page answered while the server works out the next (`refreshing`) is read again shortly, so a
+  // session that just ended shows; not once more pages are read, so a list scrolled through isn't cut back.
+  const again = useRef<{
+    timer?: ReturnType<typeof setTimeout>;
+    tries: number;
+    scrolled: boolean;
+  }>({ tries: 0, scrolled: false });
+  const readNow = useRef<(offset: number) => Promise<void>>(() => Promise.resolve());
   const read = (offset: number) => {
+    if (offset > 0) again.current.scrolled = true;
     setLoading(true);
     return call<Paged>(sel, "skills", {
       op: "list",
@@ -1382,12 +1396,24 @@ export function RepoSkills({
         );
         setNext(r.next_offset ?? null);
         setError(null);
+        const a = again.current;
+        if (offset === 0 && r.refreshing && !a.scrolled && a.tries < AGAIN_TRIES) {
+          a.tries += 1;
+          clearTimeout(a.timer);
+          a.timer = setTimeout(() => {
+            if (!again.current.scrolled) void readNow.current(0);
+          }, AGAIN_MS);
+        }
       })
       .catch((e: Error) => setError(e.message))
       .finally(() => setLoading(false));
   };
+  readNow.current = read;
+  useEffect(() => () => clearTimeout(again.current.timer), []);
   useEffect(() => {
     if (skill) return;
+    clearTimeout(again.current.timer);
+    again.current = { tries: 0, scrolled: false };
     setList(null);
     setNext(null);
     void read(0);

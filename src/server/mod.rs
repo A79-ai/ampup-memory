@@ -10386,21 +10386,29 @@ async fn skill_review_op(
             let origin = args["origin"].as_str().and_then(rs::Origin::parse);
             // Only those with a proposal (`proposed`): the Studio's count of revisions proposed, and their list.
             let proposed_only = args["proposed"].as_bool().unwrap_or(false);
-            let out = rs::list(store, session, who, origin, proposed_only).await?;
+            // Whether it is the list as memory stands now: a kept list is answered while the next is worked out
+            // when a session, vote or skill came since (`rs::list`), and the page reads it again shortly
+            // (`refreshing`), so a session that just ended shows on it.
+            let (out, now) =
+                crate::kept_answers::sharable(rs::list(store, session, who, origin, proposed_only))
+                    .await;
+            let out = out?;
             // A page of it (`limit`, from `offset`), where the caller asks for one: those that `q` names (in their
             // name, title, description or repository) and, with `attention`, those whose newest review proposes a
             // change nobody has acted on, grouped as the page shows them. Without `limit`, all of them as before.
             let Some(limit) = args["limit"].as_u64() else {
-                return Ok(json!({"skills": *out, "may_review": may_review}));
+                return Ok(json!({"skills": *out, "may_review": may_review, "refreshing": !now}));
             };
-            Ok(rs::page(
+            let mut page = rs::page(
                 &out,
                 args["q"].as_str().unwrap_or_default(),
                 args["attention"].as_bool().unwrap_or(false),
                 args["offset"].as_u64().unwrap_or(0) as usize,
                 limit.min(200) as usize,
                 may_review,
-            ))
+            );
+            page["refreshing"] = json!(!now);
+            Ok(page)
         }
         "get" => {
             let s = one().await?;
