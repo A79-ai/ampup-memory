@@ -253,7 +253,7 @@ fn server_bin() -> Option<PathBuf> {
     let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
     let install_dir = var("AMPUP_MEMORY_INSTALL_DIR")
         .map(PathBuf::from)
-        .or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".local/bin")));
+        .or_else(|| crate::naming::home_dir().map(|h| h.join(".local").join("bin")));
     let installed = install_dir.map(|d| d.join(crate::naming::BIN));
     if let Some(b) = installed.filter(|b| file(b)) {
         return Some(b);
@@ -465,8 +465,18 @@ pub fn started_line(model: &Model) -> Option<String> {
     }
 }
 
-/// The session's line where the server isn't installed: how to install it, said once at the start.
+/// The session's line where the server isn't installed: how to install it, said once at the start. Windows has no
+/// server build: there the memory is a team's server, signed in to.
 pub fn install_hint() -> String {
+    if cfg!(windows) {
+        return format!(
+            "AmpUp Memory is off in this session: no one is signed in to a team's memory on this machine, and its \
+             local server (`{}`) doesn't run on Windows. Tell the user once, briefly: sign in to their team's server \
+             with /ampup-memory:login <server> --org <org> (or {} in a terminal). Then carry on with their request.",
+            crate::naming::BIN,
+            crate::client::sign_in_hint()
+        );
+    }
     format!(
         "AmpUp Memory is off in this session: the memory is a local server (http://127.0.0.1:{}) and the \
          server, `{}`, isn't installed on this machine (the plugin installs only the client). Tell the user once, \

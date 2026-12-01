@@ -801,19 +801,19 @@ fn outbox_dir() -> std::path::PathBuf {
 /// `text` as `file` in `dir` (made if missing), whole or not at all, readable by its owner alone.
 fn write_private(dir: &Path, file: &Path, text: &str) -> Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)?;
     let tmp = dir.join(format!(".tmp-{}", std::process::id()));
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp)?;
     f.write_all(text.as_bytes())?;
+    drop(f);
     std::fs::rename(tmp, file)?;
     Ok(())
 }
@@ -1616,7 +1616,7 @@ fn cline_transcript(id: &str) -> Option<String> {
     };
     let data = var("CLINE_DATA_DIR")
         .or_else(|| var("CLINE_DIR").map(|d| d.join("data")))
-        .or_else(|| var("HOME").map(|h| h.join(".cline/data")))?;
+        .or_else(|| crate::naming::home_dir().map(|h| h.join(".cline/data")))?;
     let sessions = var("CLINE_SESSION_DATA_DIR").unwrap_or_else(|| data.join("sessions"));
     [
         sessions.join(id).join(format!("{id}.messages.json")),
@@ -1682,7 +1682,7 @@ fn openhands_transcript(session: &str) -> Option<String> {
     };
     let conversations = var("OPENHANDS_CONVERSATIONS_DIR").or_else(|| {
         var("OPENHANDS_PERSISTENCE_DIR")
-            .or_else(|| var("HOME").map(|h| h.join(".openhands")))
+            .or_else(|| crate::naming::home_dir().map(|h| h.join(".openhands")))
             .map(|d| d.join("conversations"))
     })?;
     let mut files: Vec<std::path::PathBuf> =
@@ -2912,7 +2912,7 @@ fn tracked_starter(input: &Value, root: &Path) -> Vec<String> {
         .args(["-C", cwd_of(input), "rev-parse", "--show-toplevel"])
         .output()
         .is_ok_and(|o| o.status.success());
-    let home = std::env::var_os("HOME").and_then(|h| Path::new(&h).canonicalize().ok());
+    let home = crate::naming::home_dir().and_then(|h| h.canonicalize().ok());
     if !in_checkout || root.canonicalize().ok() == home {
         return vec![];
     }
@@ -2967,7 +2967,7 @@ fn starter_files(input: &Value) -> Vec<(bool, String, std::path::PathBuf)> {
         }
     }
     // Claude Code keeps a project's memory under its directory with every other character made a `-`.
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = crate::naming::home_dir();
     let slug = |p: &Path| -> String {
         p.to_string_lossy()
             .chars()
@@ -3055,7 +3055,9 @@ async fn import_starter(client: &Client, input: &Value) -> Result<()> {
         let seen = {
             use sha2::{Digest, Sha256};
             let mut h = Sha256::new();
-            let home = std::env::var("HOME").unwrap_or_default();
+            let home = crate::naming::home_dir()
+                .map(|h| h.display().to_string())
+                .unwrap_or_default();
             for part in [
                 home.as_str(),
                 client.url.as_str(),
@@ -3103,6 +3105,7 @@ fn marker(kind: &str, session: &str) -> Option<std::path::PathBuf> {
 /// marker (or a link) in it. None when it isn't safe to use.
 fn markers_dir() -> Option<std::path::PathBuf> {
     let dir = std::env::temp_dir().join("memstore-hooks");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
@@ -4211,11 +4214,10 @@ fn forget_session(input: &Value) {
 
 /// Hands a session-end hook to a copy of this process that outlives it, and returns at once: the copy gets the
 /// same input on its stdin and runs in a process group of its own, so cancelling the hook never reaches it. What
-/// it fails at goes to `log-session-end` beside the markers.
-#[cfg(unix)]
+/// it fails at goes to `log-session-end` beside the markers. On Windows, a process group of its own with no console
+/// window, out of the hook's job where the job allows it.
 fn detach(input: &str, event: &str, harness: Harness) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     // Started again once it passes a megabyte.
     let log = marker("log", "session-end").and_then(|p| {
@@ -4228,14 +4230,13 @@ fn detach(input: &str, event: &str, harness: Harness) -> Result<()> {
             .open(p)
             .ok()
     });
-    let mut child = std::process::Command::new(std::env::current_exe()?)
-        .args(["hook", event, "--harness", harness.name()])
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["hook", event, "--harness", harness.name()])
         .env(DETACHED, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(log.map_or_else(Stdio::null, Stdio::from))
-        .process_group(0)
-        .spawn()?;
+        .stderr(log.map_or_else(Stdio::null, Stdio::from));
+    let mut child = spawn_detached(&mut cmd)?;
     child
         .stdin
         .take()
@@ -4244,9 +4245,37 @@ fn detach(input: &str, event: &str, harness: Harness) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn detach(_: &str, _: &str, _: Harness) -> Result<()> {
-    bail!("runs in the hook itself")
+/// Starts `cmd` so that it outlives the process starting it: in a process group of its own (on Unix), or on Windows
+/// in a new process group with no console window, and out of the starter's job where the job allows breaking away
+/// (a harness that ends a hook's job would otherwise end it too).
+pub(crate) fn spawn_detached(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        cmd.spawn()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+        let flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+        cmd.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB);
+        match cmd.spawn() {
+            // A job that doesn't allow breaking away refuses the flag: in the job, then.
+            Err(_) => {
+                cmd.creation_flags(flags);
+                cmd.spawn()
+            }
+            ok => ok,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    cmd.spawn()
 }
 
 /// `memstore hook outcome <good|bad> [why...]` (`/ampup-memory:outcome`): rewards this session's memstore session, +1 or

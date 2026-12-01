@@ -105,7 +105,7 @@ pub(super) async fn seed(client: &Client, input: &Value) -> Result<Option<String
         return Ok(None);
     };
     let root = repo_root(input);
-    let home = std::env::var_os("HOME").and_then(|h| Path::new(&h).canonicalize().ok());
+    let home = crate::naming::home_dir().and_then(|h| h.canonicalize().ok());
     if root.canonicalize().ok() == home {
         return Ok(None);
     }

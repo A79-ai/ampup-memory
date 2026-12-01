@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/memstore-core", "crates/memstore-client"]
+members = ["crates/memstore-core", "crates/memstore-client", "crates/ampup-memory-launcher"]
 # `cargo test`, `cargo clippy` and `cargo build` cover every crate.
 default-members = [".", "crates/memstore-core", "crates/memstore-client"]
 

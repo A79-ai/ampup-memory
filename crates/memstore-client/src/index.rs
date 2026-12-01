@@ -426,7 +426,7 @@ pub async fn run(opts: Options) -> Result<()> {
 fn projects_dir() -> Option<PathBuf> {
     match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         Some(d) => Some(PathBuf::from(d).join("projects")),
-        None => std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude").join("projects")),
+        None => crate::naming::home_dir().map(|h| h.join(".claude").join("projects")),
     }
 }
 

@@ -58,9 +58,7 @@ pub struct Change {
 
 /// Where the agent's config lives: `$HOME`, so a test (or a sandbox) can point it elsewhere.
 fn home() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("HOME is not set")
+    crate::naming::home_dir().context("HOME is not set")
 }
 
 /// This binary, by its absolute path when it has one, so a harness that runs hooks or MCP servers without the

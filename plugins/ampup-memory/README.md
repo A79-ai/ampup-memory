@@ -66,6 +66,15 @@ In the Claude desktop app, `/plugin` opens its plugin settings instead: there, *
 `https://github.com/A79-ai/ampup-memory`, and install **AmpUp Memory** from the list; then run the rest in a Code
 session on your machine.
 
+On Windows (x86_64, and Arm through emulation) the plugin needs Git for Windows, which Claude Code runs its hooks
+with: Git Bash runs `bin/ampup-memory-client`, and installs `ampup-memory-client.exe` to `%USERPROFILE%\.local\bin`.
+Claude Code starts the MCP server without a shell, so there it runs `bin/ampup-memory-client.exe`, a small launcher
+built from [crates/ampup-memory-launcher](../../crates/ampup-memory-launcher) (CI checks the committed one is that
+build), which runs the same script with Git Bash. Without Git for Windows the hooks and the MCP server don't start;
+install it from https://git-scm.com/download/win (or point `CLAUDE_CODE_GIT_BASH_PATH` at its `bash.exe`).
+There the memory is a team's server, signed in to with `/ampup-memory:login`: the local server (`ampup-memory serve
+--local`) isn't built for Windows.
+
 With no team server, skip the sign-in: the plugin uses a local server, `http://127.0.0.1:8080`, when nothing else is
 set, and starts it when a session starts (below).
 

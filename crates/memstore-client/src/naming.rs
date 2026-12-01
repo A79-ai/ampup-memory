@@ -74,7 +74,17 @@ pub fn state_dir() -> PathBuf {
 }
 
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()))
+    home_dir().unwrap_or_else(|| ".".into())
+}
+
+/// The person's home directory: `HOME`, else on Windows `USERPROFILE`, where a program Claude Code starts directly
+/// (the MCP server) finds no `HOME`, while its hooks, run by Git Bash, do. Both name the same directory there.
+pub fn home_dir() -> Option<PathBuf> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+    let home = var("HOME");
+    #[cfg(windows)]
+    let home = home.or_else(|| var("USERPROFILE"));
+    home.map(PathBuf::from)
 }
 
 /// What [`adopt_old_env`] found.

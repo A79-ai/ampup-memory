@@ -176,12 +176,13 @@ pub fn in_background(current: &str) {
     }
     let _ = std::fs::write(stamp(), b"");
     if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe)
-            .arg("update")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let _ = crate::hook::spawn_detached(
+            Command::new(exe)
+                .arg("update")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        );
     }
 }
 
@@ -190,11 +191,24 @@ pub async fn before_sign_in(current: &str) {
     let Some(new) = now(current).await else {
         return;
     };
-    use std::os::unix::process::CommandExt;
-    let err = Command::new(new)
+    #[cfg(unix)]
+    let err = {
+        use std::os::unix::process::CommandExt;
+        Command::new(new)
+            .args(std::env::args_os().skip(1))
+            .env(UPDATED, current)
+            .exec()
+    };
+    // Windows has no exec: the new binary runs in this one's place, and this one ends as it does.
+    #[cfg(not(unix))]
+    let err = match Command::new(new)
         .args(std::env::args_os().skip(1))
         .env(UPDATED, current)
-        .exec();
+        .status()
+    {
+        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+        Err(e) => e,
+    };
     // Couldn't run it: carry on with this one.
     eprintln!(
         "updated {}, but couldn't run it: {err}",
