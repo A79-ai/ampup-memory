@@ -20,6 +20,8 @@ export type Child = {
   status?: string;
   runs?: number;
   learned_at?: number | null;
+  /** In `skills/` grouped by where each comes from: the skill's key in Skills' list, which opens its page. */
+  skill?: string;
 };
 
 /** `advice/<space>/<category>/<situation>`: one piece of advice, as `/browse` lists it with its note. */

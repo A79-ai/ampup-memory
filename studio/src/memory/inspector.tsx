@@ -28,6 +28,7 @@ import { EntityOwnership } from "./review";
 import { keepNarrow, LearnedBar, narrowReq, useNarrow } from "./learned";
 import { AddToMemoryButton } from "./addToMemory";
 import { review, type Conflict } from "./review-api";
+import { RepoSkills } from "./repoSkills";
 import { Connections, Disputes, DreamDecisions, EntityFacts, type EntityPage } from "./entity";
 
 type State<T> =
@@ -154,6 +155,11 @@ export function Inspector({
             onFocus={onFocus}
             admin={admin}
           />
+        );
+      // A skill as the tree groups Skills' list, `skills/<repository or compiled>/<key>`: its page, beside the tree.
+      if (focus.path[0] === "skills" && focus.path.length === 3)
+        return (
+          <RepoSkills key={focus.path[2]} sel={sel} skill={focus.path[2]} onOpen={onFocus} />
         );
       // A piece of advice opens as a skill does (`#/skill/advice/…`): a note to read.
       return focus.path[0] === "advice" ? (

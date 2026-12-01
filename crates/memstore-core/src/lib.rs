@@ -13983,6 +13983,9 @@ fn qa_log_schema() -> Result<Schema> {
         ("skills", false, PrimitiveType::String),
         // The repository it ran in, by name (its hook's `repo`): what advice learned from it applies to.
         ("repo", false, PrimitiveType::String),
+        // What its model calls used (JSON: per model the tokens read, cached and written, and the calls; and the tool
+        // calls), as its hook client read them from the harness's transcript: what the org's savings estimate compares.
+        ("usage", false, PrimitiveType::String),
     ])
 }
 

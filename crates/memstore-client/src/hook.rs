@@ -6,7 +6,8 @@
 //!   under the source `claude-code:<repo>:<session id>`, for its author. Facts aren't extracted from it: the
 //!   memstore session's own record (`end`, below) is, once the session ends, so a session is read for facts once.
 //! - `session-start` (SessionStart): what the memory holds about the repo is added to Claude's context, and a
-//!   memstore session is opened for it (`start_session`, memstore's `sessions`).
+//!   memstore session is opened for it (`start_session`, memstore's `sessions`). In Claude Code, the skills the
+//!   team imported are brought to `~/.claude/skills` in the background ([`team_skills`]).
 //! - `prompt` (UserPromptSubmit): on a session's first prompt, the facts that best match it (a long one's start
 //!   and end, the person's own words before what they pasted) are added, and the advice for it (`get_advice` in
 //!   the session) with the notes the user and their team asked to be remembered that bear on it. The start and
@@ -110,6 +111,8 @@ pub mod index;
 pub mod obsidian;
 #[path = "repo_advice.rs"]
 mod repo_advice;
+#[path = "team_skills.rs"]
+mod team_skills;
 #[path = "transcripts.rs"]
 mod transcripts;
 pub use transcripts::without_memory;
@@ -482,7 +485,8 @@ impl Client {
             .with_context(|| format!("{}{path} answered no JSON", self.url))
     }
 
-    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+    /// `body` posted to `path` on the memory, as the person: its JSON answer.
+    pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
         self.send(path, body)
             .await?
             .with_context(|| format!("{}{path} answered nothing", self.url))
@@ -2115,6 +2119,12 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
                 match repo_advice::seed(&client, &input).await {
                     Ok(line) => say(harness, &input, harness.event(true), &[line])?,
                     Err(e) => warn(format!("the repository's material wasn't sent: {e:#}")),
+                }
+                // The skills the team imported, where Claude Code loads skills from.
+                if harness == Harness::ClaudeCode
+                    && let Err(e) = team_skills::sync(&client).await
+                {
+                    warn(format!("the team's skills weren't brought here: {e:#}"));
                 }
             }
             Ok(())
@@ -4120,6 +4130,10 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
         if let Some(o) = seg.outcome {
             args["outcome"] = json!(o);
         }
+        // What its model calls used, counts alone: what the org's savings estimate compares (`crate::sessions`).
+        if let Some(u) = seg.usage {
+            args["usage"] = u;
+        }
         if let Some(t) = seg.prompts.iter().find(|p| !said_for_user(p)) {
             args["task"] = json!(redact(t));
         }
@@ -4571,6 +4585,70 @@ struct Segment {
     outcome: Option<String>,
     calls: usize,
     said: usize,
+    /// What its model calls used ([`usage_of`]): none where the transcript carries no usage (a harness other than
+    /// Claude Code's).
+    usage: Option<Value>,
+}
+
+/// The most models one session's usage names: past it, the rest are left out.
+const USAGE_MODELS_MAX: usize = 16;
+
+/// What `entries`' model calls used, from Claude Code's transcript: per model, the tokens read (uncached, written to
+/// the cache, read from it), written, and how many calls; and how many tools were called. Counts alone, never text.
+/// Claude Code writes one entry per content block of a reply, each with the reply's whole usage, so a reply is
+/// counted once, by its message id. A sub-agent's own calls (`isSidechain`, or its own transcript) and the
+/// harness's `<synthetic>` replies are left out. None where no entry carries usage.
+fn usage_of(entries: &[Value]) -> Option<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let mut models: std::collections::BTreeMap<String, [u64; 5]> = Default::default();
+    let mut tools = 0u64;
+    for v in entries {
+        if v["type"] != "assistant" || v["isSidechain"].as_bool() == Some(true) {
+            continue;
+        }
+        let m = &v["message"];
+        tools += m["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|b| b["type"] == "tool_use")
+            .count() as u64;
+        let u = &m["usage"];
+        let model = m["model"].as_str().unwrap_or("unknown");
+        if !u.is_object() || model == "<synthetic>" {
+            continue;
+        }
+        if let Some(id) = m["id"].as_str().filter(|i| !i.is_empty())
+            && !seen.insert(id.to_string())
+        {
+            continue;
+        }
+        let model = clip(model, 100);
+        if !models.contains_key(&model) && models.len() >= USAGE_MODELS_MAX {
+            continue;
+        }
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let e = models.entry(model).or_default();
+        e[0] += n("input_tokens");
+        e[1] += n("cache_creation_input_tokens");
+        e[2] += n("cache_read_input_tokens");
+        e[3] += n("output_tokens");
+        e[4] += 1;
+    }
+    if models.is_empty() {
+        return None;
+    }
+    let models: serde_json::Map<String, Value> = models
+        .into_iter()
+        .map(|(m, [input, cache_write, cache_read, output, calls])| {
+            (
+                m,
+                json!({"input": input, "cache_write": cache_write, "cache_read": cache_read,
+                       "output": output, "calls": calls}),
+            )
+        })
+        .collect();
+    Some(json!({"models": models, "tool_calls": tools}))
 }
 
 enum Step {
@@ -4643,7 +4721,21 @@ fn persons_part(text: &str) -> &str {
 fn segment(entries: &[Value], harness: Harness) -> Segment {
     let mut steps: Vec<Step> = vec![];
     let label = harness.speaker();
+    // The command the person just typed (`/name`), until the turn after it says whether it loaded a skill.
+    let mut typed: Option<String> = None;
     for v in entries {
+        // A skill the person typed: Claude Code writes the command's echo, then the skill as a meta turn of the
+        // person's (a built-in command writes none). Kept as the `Skill` call it stands for, which grades the skill.
+        if v["type"] == "user"
+            && let Some(name) = typed.take()
+            && v["isMeta"].as_bool() == Some(true)
+        {
+            steps.push(Step::Call {
+                id: String::new(),
+                line: format!("Skill {}", json!({ "skill": name })),
+                result: Some(format!("typed by the person: /{name}")),
+            });
+        }
         if [&v["isMeta"], &v["isSidechain"], &v["isCompactSummary"]]
             .iter()
             .any(|f| f.as_bool() == Some(true))
@@ -4661,13 +4753,13 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
         let content = &v["message"]["content"];
         match v["type"].as_str() {
             Some("user") if !content.is_null() => {
-                let mut typed = vec![];
+                let mut said = vec![];
                 match content {
-                    Value::String(s) => typed.push(s.as_str()),
+                    Value::String(s) => said.push(s.as_str()),
                     Value::Array(blocks) => {
                         for b in blocks {
                             match b["type"].as_str() {
-                                Some("text") => typed.extend(b["text"].as_str()),
+                                Some("text") => said.extend(b["text"].as_str()),
                                 Some("tool_result") => {
                                     let id = b["tool_use_id"].as_str().unwrap_or_default();
                                     let text = result_text(&b["content"]);
@@ -4699,10 +4791,12 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                     }
                     _ => {}
                 }
-                let text = typed.join("\n");
+                let text = said.join("\n");
                 let text = text.trim();
                 if !injected(text) {
                     asked(&mut steps, persons_part(text));
+                } else {
+                    typed = command_typed(text);
                 }
             }
             Some("assistant") => {
@@ -4769,6 +4863,7 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
         outcome: None,
         calls: 0,
         said: 0,
+        usage: harness.claude_lines().then(|| usage_of(entries)).flatten(),
     };
     // Each line, and whether a cut keeps it ([`fit`]): every request, the agent's last answer before each and at
     // the end, and every call that opened, pushed to or merged a PR.
@@ -4862,6 +4957,20 @@ fn plain(text: &str) -> String {
 
 fn pr_call(call: &str) -> bool {
     PR_MARKS.iter().any(|m| call.contains(m))
+}
+
+/// The command a person's turn is the echo of (`<command-name>/name</command-name>`, as Claude Code writes a typed
+/// `/name`), without its slash.
+fn command_typed(text: &str) -> Option<String> {
+    let name = text
+        .split_once("<command-name>")?
+        .1
+        .split_once("</command-name>")?
+        .0
+        .trim()
+        .trim_start_matches('/');
+    (!name.is_empty() && name.len() <= 200 && !name.contains(char::is_whitespace))
+        .then(|| name.to_string())
 }
 
 /// Whether a step is a Claude Code `Skill` call (`Skill {"skill":"name"}`), which the server grades the skill by.
@@ -5198,8 +5307,12 @@ pub fn condense(transcript: &str, repo: &str, session: &str) -> Option<(String, 
 
 /// A message's role and text from one transcript line of any harness: the line itself, or its `message`,
 /// `payload` or `item`, holding `role` and `content` (text, or blocks of `text` / `input_text` /
-/// `output_text`). Tool calls, their results and reasoning carry no such text and are skipped.
+/// `output_text`). Tool calls, their results and reasoning carry no such text and are skipped, and so is Claude
+/// Code's `api-request-blob`: a copy of messages already in the transcript, not something said again.
 fn message_of(v: &Value) -> Option<(&str, String)> {
+    if v["type"] == "api-request-blob" {
+        return None;
+    }
     for m in [v, &v["message"], &v["payload"], &v["item"]] {
         let Some(role) = m["role"].as_str() else {
             continue;

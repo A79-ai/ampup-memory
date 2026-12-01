@@ -2,9 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { call } from "./api";
 import { Markdown } from "./markdown";
 import type { Focus, Selection } from "./types";
-import { transport } from "../transport";
+import { transport, type RepoConnection } from "../transport";
+import { usePoll } from "./poll";
 import { Icon, Logo } from "./ui";
 import { useOrgLabel } from "./orgLabel";
+import { Modal } from "./modal";
+import { ImportSkills } from "./importSkills";
 
 // Skills (memstore's `/skills/review`): a connected repository's own SKILL.md files and the ones the memory compiled,
 // how the sessions that loaded each one went (what became of their pull requests, the person's next moves), the
@@ -51,7 +54,7 @@ type Summary = {
   key: string;
   name: string;
   description?: string | null;
-  origin: "repo" | "compiled";
+  origin: "repo" | "compiled" | "imported";
   title?: string | null;
   repo: string | null;
   path: string | null;
@@ -110,9 +113,14 @@ type Paged = {
   attention_total?: number;
   repo_total?: number;
   next_offset?: number | null;
+  /** An answer from before a session, vote or skill that came since, while the server works out the next. */
+  refreshing?: boolean;
 };
 /** Skills a page reads. */
 const PAGE = 50;
+/** A first page answered while the server works out the next is read again after this long, at most this often. */
+const AGAIN_MS = 3000;
+const AGAIN_TRIES = 5;
 
 const ago = (micros?: number | null) => {
   if (!micros) return "never";
@@ -153,10 +161,16 @@ function SourceMark({
   origin,
   size = 14,
 }: {
-  origin: "repo" | "compiled";
+  origin: "repo" | "compiled" | "imported";
   size?: number;
 }) {
   if (origin === "repo") return <GitHubMark size={size} />;
+  if (origin === "imported")
+    return (
+      <span className="rs-mark">
+        <Icon name="upload" size={size} />
+      </span>
+    );
   const host = transport().compiledMark?.();
   return host ? (
     <span className="rs-mark rs-host-mark">{host}</span>
@@ -166,7 +180,21 @@ function SourceMark({
 }
 
 /** Where the list groups compiled skills: they belong to no repository. */
-const COMPILED = "Compiled by the memory";
+export const COMPILED = "Compiled by the memory";
+/** Where the list groups the skills an admin imported (an upload, `skills push`). */
+export const IMPORTED = "Imported";
+
+/** The group a skill is listed in: its repository, else where it came from. */
+export const groupOf = (s: { repo: string | null; origin: string }) =>
+  s.repo ?? (s.origin === "imported" ? IMPORTED : COMPILED);
+/** The groups in the order a list shows them: the repositories by name, then the imported, then the compiled. */
+export const groupOrder = (a: string, b: string) => {
+  const rank = (g: string) => (g === COMPILED ? 2 : g === IMPORTED ? 1 : 0);
+  return rank(a) - rank(b) || a.localeCompare(b);
+};
+/** The origin of a group's skills. */
+export const groupOrigin = (g: string): Summary["origin"] =>
+  g === COMPILED ? "compiled" : g === IMPORTED ? "imported" : "repo";
 
 const down = (t: Tally) => t.negative + t.very_negative;
 
@@ -311,65 +339,6 @@ function Diff({ before, after }: { before: string; after: string }) {
   return <div className="rs-diff">{rows}</div>;
 }
 
-/** A dialog over the page: closed by its ×, Escape, or a click outside it. */
-function Modal({
-  title,
-  sub,
-  onClose,
-  onBack,
-  footer,
-  children,
-}: {
-  title: React.ReactNode;
-  sub?: React.ReactNode;
-  onClose: () => void;
-  onBack?: () => void;
-  footer?: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
-  }, [onClose]);
-  return (
-    <div className="rs-backdrop" onMouseDown={onClose}>
-      <div
-        className="rs-modal"
-        role="dialog"
-        aria-modal="true"
-        onMouseDown={(e) => e.stopPropagation()}
-      >
-        <div className="rs-modal-head">
-          {onBack && (
-            <button
-              type="button"
-              className="rs-icon-btn"
-              aria-label="Back"
-              onClick={onBack}
-            >
-              ←
-            </button>
-          )}
-          <div className="rs-modal-title">
-            <h3>{title}</h3>
-            {sub && <div className="muted">{sub}</div>}
-          </div>
-          <button
-            type="button"
-            className="rs-icon-btn"
-            aria-label="Close"
-            onClick={onClose}
-          >
-            <Icon name="close" size={14} />
-          </button>
-        </div>
-        <div className="rs-modal-body">{children}</div>
-        {footer && <div className="rs-modal-foot">{footer}</div>}
-      </div>
-    </div>
-  );
-}
 
 /** A SKILL.md's frontmatter (`---` … `---`), apart from the rest: shown as it is written, not as prose. */
 function frontmatter(body: string): { front: string | null; rest: string } {
@@ -547,7 +516,7 @@ function Empty({
 
 /** What counts as a session using a skill: loading it, for a repository's; being served it, for a compiled one. */
 function howUsed(d: Pick<Detail, "origin">) {
-  return d.origin === "repo"
+  return d.origin !== "compiled"
     ? "A session counts once an agent loads this skill (Claude Code's Skill tool) in a session AmpUp Memory records through its hooks."
     : "A session counts once the memory serves this skill to an agent as advice, in a session AmpUp Memory records through its hooks.";
 }
@@ -724,7 +693,7 @@ function LatestReview({
       {p.verdict === "revise" && n > 0 && (
         <strong className="rs-side-title">
           Proposes {n} {n === 1 ? "change" : "changes"} to{" "}
-          {d.origin === "repo" ? "SKILL.md" : "the skill"}
+          {d.origin !== "compiled" ? "SKILL.md" : "the skill"}
         </strong>
       )}
       <p className="rs-side-text">{p.summary}</p>
@@ -764,10 +733,14 @@ function Versions({ d, onOpen }: { d: Detail; onOpen: (i: number) => void }) {
                   {i === vs.length - 1
                     ? d.origin === "repo"
                       ? "Read from GitHub"
-                      : "Compiled"
+                      : d.origin === "imported"
+                        ? "Imported"
+                        : "Compiled"
                     : d.origin === "repo"
                       ? "Changed on GitHub"
-                      : "Compiled again"}{" "}
+                      : d.origin === "imported"
+                        ? "Imported again"
+                        : "Compiled again"}{" "}
                   <code>{short(v.episode_id)}</code>
                   {v.live && <span className="rs-badge is-keep">Live</span>}
                 </span>
@@ -781,7 +754,9 @@ function Versions({ d, onOpen }: { d: Detail; onOpen: (i: number) => void }) {
         <p className="muted rs-small rs-note">
           {d.origin === "repo"
             ? "Each change to the file on the repository's default branch shows here as a new version, with what it changed."
-            : "Each time the memory compiles it again, the new version shows here with what it changed."}
+            : d.origin === "imported"
+              ? "Each time it is imported again with changes (an upload, or skills push), the new version shows here with what it changed."
+              : "Each time the memory compiles it again, the new version shows here with what it changed."}
         </p>
       )}
     </section>
@@ -815,7 +790,9 @@ function VersionModal({
         at === vs.length - 1
           ? d.origin === "repo"
             ? "Read from GitHub"
-            : "Compiled"
+            : d.origin === "imported"
+              ? "Imported"
+              : "Compiled"
           : "Changed SKILL.md"
       }
       sub={
@@ -836,7 +813,9 @@ function VersionModal({
         <span className="muted rs-small">
           {d.origin === "repo"
             ? "Agents load what's on the repository's default branch: to go back to a version, change the file there."
-            : "Every version is kept: the live one is what agents are served."}
+            : d.origin === "imported"
+              ? "Every version is kept: agents load the live one. To go back to a version, import its text again."
+              : "Every version is kept: the live one is what agents are served."}
         </span>
       }
     >
@@ -894,7 +873,7 @@ function ReviewModal({
   return (
     <Modal
       title="Review changes"
-      sub={`${d.name} · ${d.origin === "repo" ? "SKILL.md" : "skill"}`}
+      sub={`${d.name} · ${d.origin !== "compiled" ? "SKILL.md" : "skill"}`}
       onClose={onClose}
       footer={
         <>
@@ -912,6 +891,11 @@ function ReviewModal({
                   <code>{d.path}</code> and open a pull request, or leave it.
                 </>
               )
+            ) : d.origin === "imported" ? (
+              <>
+                Nothing changes by itself: to take it, copy it and import it as{" "}
+                {d.name}'s SKILL.md, or leave it.
+              </>
             ) : (
               <>
                 The compiled skill stays as its compile wrote it: what it
@@ -1043,7 +1027,11 @@ function Files({
           <div className="rs-viewer-head">
             <Icon name="doc" size={13} />{" "}
             <code>
-              {d.origin === "repo" ? (d.path ?? "SKILL.md") : `skill:${d.name}`}
+              {d.origin === "repo"
+                ? (d.path ?? "SKILL.md")
+                : d.origin === "imported"
+                  ? `${d.name}/SKILL.md`
+                  : `skill:${d.name}`}
             </code>
             <span className="muted rs-small">
               {(new Blob([d.body]).size / 1024).toFixed(1)} KB
@@ -1235,7 +1223,7 @@ function SkillPage({
           <div className="rs-where">
             <span className="rs-chip">
               <SourceMark origin={d.origin} size={12} />
-              {d.origin === "repo" ? "From GitHub" : COMPILED}
+              {d.origin === "repo" ? "From GitHub" : d.origin === "imported" ? IMPORTED : COMPILED}
             </span>
             {d.origin === "repo" ? (
               <code>
@@ -1249,7 +1237,9 @@ function SkillPage({
                 ·{" "}
                 {d.origin === "repo"
                   ? "read from the default branch"
-                  : "compiled"}{" "}
+                  : d.origin === "imported"
+                    ? "imported"
+                    : "compiled"}{" "}
                 {ago(d.at)}
               </span>
             ) : null}
@@ -1355,6 +1345,16 @@ export function RepoSkills({
   } | null>(null);
   const [next, setNext] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
+  // "Import skills" open (an admin's).
+  const [importing, setImporting] = useState(false);
+  // The groups (a repository's, the compiled ones) folded shut by hand: their header stays, their skills don't.
+  const [folded, setFolded] = useState<Set<string>>(() => new Set());
+  const fold = (group: string) =>
+    setFolded((f) => {
+      const n = new Set(f);
+      if (!n.delete(group)) n.add(group);
+      return n;
+    });
   const words = q.trim().toLowerCase();
   // The search, once typing pauses: each one reads the first page again.
   const [asked, setAsked] = useState("");
@@ -1362,7 +1362,16 @@ export function RepoSkills({
     const t = setTimeout(() => setAsked(words), 250);
     return () => clearTimeout(t);
   }, [words]);
+  // A first page answered while the server works out the next (`refreshing`) is read again shortly, so a
+  // session that just ended shows; not once more pages are read, so a list scrolled through isn't cut back.
+  const again = useRef<{
+    timer?: ReturnType<typeof setTimeout>;
+    tries: number;
+    scrolled: boolean;
+  }>({ tries: 0, scrolled: false });
+  const readNow = useRef<(offset: number) => Promise<void>>(() => Promise.resolve());
   const read = (offset: number) => {
+    if (offset > 0) again.current.scrolled = true;
     setLoading(true);
     return call<Paged>(sel, "skills", {
       op: "list",
@@ -1387,17 +1396,64 @@ export function RepoSkills({
         );
         setNext(r.next_offset ?? null);
         setError(null);
+        const a = again.current;
+        if (offset === 0 && r.refreshing && !a.scrolled && a.tries < AGAIN_TRIES) {
+          a.tries += 1;
+          clearTimeout(a.timer);
+          a.timer = setTimeout(() => {
+            if (!again.current.scrolled) void readNow.current(0);
+          }, AGAIN_MS);
+        }
       })
       .catch((e: Error) => setError(e.message))
       .finally(() => setLoading(false));
   };
+  readNow.current = read;
+  useEffect(() => () => clearTimeout(again.current.timer), []);
   useEffect(() => {
     if (skill) return;
+    clearTimeout(again.current.timer);
+    again.current = { tries: 0, scrolled: false };
     setList(null);
     setNext(null);
     void read(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sel.org, sel.team, sel.branch, skill, proposed, asked]);
+  // No repository's skill yet: is the host's connector connected (its first syncs are reading them) or not (connect
+  // it)? Asked again with each look below, so the count of repos it syncs follows a connection made just now.
+  const noRepoSkills =
+    list !== null &&
+    (counts ? counts.repo === 0 : !list.some((s) => s.origin === "repo"));
+  const [conn, setConn] = useState<RepoConnection | null>(null);
+  const askConn = () =>
+    (transport().repoConnection?.(sel) ?? Promise.resolve(null))
+      .then(setConn)
+      .catch(() => setConn(null));
+  useEffect(() => {
+    if (!noRepoSkills) return setConn(null);
+    void askConn();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sel.org, noRepoSkills]);
+  // Connected and still none: look every 15 s whether one has arrived, by its count alone (one row), and read the
+  // list again only once one has, so a list scrolled through isn't cut back to its first page meanwhile.
+  usePoll(
+    conn !== null && noRepoSkills && !skill && !proposed,
+    15_000,
+    () =>
+      Promise.all([
+        askConn(),
+        call<Paged>(sel, "skills", { op: "list", limit: 1, offset: 0 }).then(
+          (r) => {
+            const repo =
+              typeof r.repo_total === "number"
+                ? r.repo_total
+                : r.skills.filter((s) => s.origin === "repo").length;
+            if (repo > 0) return read(0);
+          },
+        ),
+      ]),
+    [sel.org, sel.team, sel.branch],
+  );
   // The next page as the end of the list comes into view.
   const end = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -1444,12 +1500,12 @@ export function RepoSkills({
   // that order).
   const groups = new Map<string, Row[]>();
   for (const s of shown)
-    groups.set(s.repo ?? COMPILED, [
-      ...(groups.get(s.repo ?? COMPILED) ?? []),
+    groups.set(groupOf(s), [
+      ...(groups.get(groupOf(s)) ?? []),
       s,
     ]);
   const ordered = [...groups].sort(([a], [b]) =>
-    a === COMPILED ? 1 : b === COMPILED ? -1 : a.localeCompare(b),
+    groupOrder(a, b),
   );
   const repoSkills = paged
     ? counts.repo
@@ -1466,7 +1522,21 @@ export function RepoSkills({
             time, graded by how their sessions went.
           </p>
         </div>
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={() => setImporting(true)}
+        >
+          <Icon name="upload" size={13} /> Import skills
+        </button>
       </div>
+      {importing && (
+        <ImportSkills
+          sel={sel}
+          onClose={() => setImporting(false)}
+          onImported={() => void read(0)}
+        />
+      )}
       <div className="rs-toolbar">
         <div className="rs-pills" role="tablist">
           <button
@@ -1502,7 +1572,7 @@ export function RepoSkills({
       {error && <p className="rs-error">{error}</p>}
       {!list && !error && <p className="muted">Reading…</p>}
       {list && !proposed && !words && allCount === 0 && (
-        <NoRepos sel={sel} admin={mayReview} />
+        <NoRepos sel={sel} admin={mayReview} conn={conn} />
       )}
       {list && shown.length === 0 && proposed && !words && (
         <div className="card rs-empty">
@@ -1532,16 +1602,25 @@ export function RepoSkills({
               </thead>
               {ordered.map(([group, skills]) => (
                 <tbody key={group}>
-                  <tr className="rs-group">
+                  <tr
+                    className="rs-group"
+                    tabIndex={0}
+                    aria-expanded={!folded.has(group)}
+                    onClick={() => fold(group)}
+                    onKeyDown={(e) => e.key === "Enter" && fold(group)}
+                  >
                     <td colSpan={3}>
+                      <span className={`tree-caret ${folded.has(group) ? "" : "open"}`}>
+                        <Icon name="chevron" size={12} />
+                      </span>
                       <SourceMark
-                        origin={group === COMPILED ? "compiled" : "repo"}
+                        origin={groupOrigin(group)}
                         size={13}
                       />{" "}
                       {group} <span className="muted">{skills.length}</span>
                     </td>
                   </tr>
-                  {skills.map((s) => (
+                  {!folded.has(group) && skills.map((s) => (
                     <tr
                       key={s.key}
                       className="rs-skill-row"
@@ -1598,7 +1677,9 @@ export function RepoSkills({
               ))}
             </table>
           </div>
-          {sideCard && <NoRepos sel={sel} admin={mayReview} compact />}
+          {sideCard && (
+            <NoRepos sel={sel} admin={mayReview} conn={conn} compact />
+          )}
         </div>
       )}
       {/* Reaching it reads the next page. */}
@@ -1657,15 +1738,19 @@ export function SkillReviewCard({
 
 /**
  * No repository skills yet: an admin connects GitHub where the host has a connector for it (a console); anyone else
- * is told who can. A local server reads a repository's skills from the command line.
+ * is told who can. Connected already, its first syncs are still reading them, and it says that instead. A local
+ * server reads a repository's skills from the command line.
  */
 function NoRepos({
   sel,
   admin,
+  conn,
   compact = false,
 }: {
   sel: Selection;
   admin: boolean;
+  /** The host's connector, when it is connected (`repoConnection`). */
+  conn: RepoConnection | null;
   /** Beside a list of skills, rather than in place of one. */
   compact?: boolean;
 }) {
@@ -1674,8 +1759,18 @@ function NoRepos({
   return (
     <div className={`card ${compact ? "rs-side rs-connect" : "rs-empty"}`}>
       <GitHubMark size={20} />
-      <strong>No repository skills yet</strong>
-      {href && admin ? (
+      <strong>
+        {conn ? "Reading your repos' skills" : "No repository skills yet"}
+      </strong>
+      {conn ? (
+        <span className="muted">
+          GitHub is connected{conn.account ? ` (${conn.account})` : ""}.{" "}
+          {conn.repos > 0
+            ? `The SKILL.md files in its ${conn.repos} synced ${conn.repos === 1 ? "repo" : "repos"} show here once a repo's first sync has read them, usually within a few minutes.`
+            : "Its repos are starting to sync, and their SKILL.md files show here once they are read."}{" "}
+          This page looks again on its own.
+        </span>
+      ) : href && admin ? (
         <>
           <span className="muted">
             Connect GitHub and the SKILL.md files in your repos show here,

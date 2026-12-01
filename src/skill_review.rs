@@ -4,11 +4,16 @@
 //! **What's graded.** A repository's skill is a versioned document under [`PREFIX`] (`repo-skills/OWNER/REPO/<path>`),
 //! written by a source that reads the repository (`sources add skills`, or a hosted connector through `/ingest`):
 //! the file as it is there. Its name is its frontmatter's `name`, else its directory's. A compiled skill is its
-//! document under [`crate::compile::SKILLS`], named by its slug.
+//! document under [`crate::compile::SKILLS`], named by its slug. A skill an admin imported (a `SKILL.md` uploaded in
+//! Studio, or sent by `ampup-memory-client skills push`, [`import`]) is a versioned document under [`IMPORTED`]
+//! (`imported-skills/<name>`), readable by everyone who reads the scope, graded as a repository's is: by the sessions
+//! that loaded it by its name. Only [`import`] writes one: its prefix and its source are the server's own, which no
+//! ingest writes.
 //!
 //! **Uses.** A session's transcript names each skill its agent loaded itself (a Claude Code `Skill` call), read as
-//! the session ends ([`uses_in`]) and kept on the session's row; a compiled skill is used where advice served it
-//! (`skill:<slug>` among the session's served advice). What came of those sessions grades the skill: what became of
+//! the session ends ([`uses_in`]) and kept on the session's row, a skill the person typed (`/name`) among them as
+//! the hooks write it; a compiled skill is used where advice handed it in full, alone or linked to its situation
+//! (`skill:<slug>` among the session's skills, recorded as it is served). What came of those sessions grades the skill: what became of
 //! their pull requests, the person's rating or next moves ([`crate::sessions::checked_outcome`]), and the votes
 //! people give it (`feedback_memory` on `skill:<name>`, [`crate::feedback`]).
 //!
@@ -41,6 +46,14 @@ use crate::{Episode, Principal, Scope, Session, Store, now_micros};
 
 /// Where a repository's skills are kept: `repo-skills/OWNER/REPO/<path of the SKILL.md>`.
 pub const PREFIX: &str = "repo-skills/";
+/// Where a skill an admin imported is kept: `imported-skills/<name>` ([`import`]).
+pub const IMPORTED: &str = "imported-skills/";
+/// The source an imported skill's versions are written under: `skill-import:<who imported it>:<name>`.
+pub const IMPORT_SOURCE: &str = "skill-import:";
+/// Most skills one import takes.
+pub const MAX_IMPORT: usize = 50;
+/// Largest `SKILL.md` an import takes: what a repository's source reads ([`crate::sources`]' skills).
+pub const MAX_IMPORT_BYTES: usize = 256 * 1024;
 /// Where a skill's proposed revision is kept: `skill-proposals/repo/<OWNER/REPO/path>` for a repository's,
 /// `skill-proposals/compiled/<slug>` for a compiled one.
 pub const PROPOSALS: &str = "skill-proposals/";
@@ -73,6 +86,46 @@ pub enum Origin {
     Repo,
     /// One memstore compiled from the scope's documents.
     Compiled,
+    /// One an admin imported ([`import`]).
+    Imported,
+}
+
+impl Origin {
+    /// Where its skills are kept.
+    fn prefix(self) -> &'static str {
+        match self {
+            Origin::Repo => PREFIX,
+            Origin::Compiled => crate::compile::SKILLS,
+            Origin::Imported => IMPORTED,
+        }
+    }
+
+    /// Where a list puts its skills: a repository's, then the imported ones, then the compiled ones.
+    fn rank(self) -> u8 {
+        match self {
+            Origin::Repo => 0,
+            Origin::Imported => 1,
+            Origin::Compiled => 2,
+        }
+    }
+
+    /// Its name in a request and an answer (`origin`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "repo" => Some(Origin::Repo),
+            "compiled" => Some(Origin::Compiled),
+            "imported" => Some(Origin::Imported),
+            _ => None,
+        }
+    }
+}
+
+/// Where skills of `origin` (none: every one) are kept.
+fn prefixes(origin: Option<Origin>) -> Vec<&'static str> {
+    match origin {
+        Some(o) => vec![o.prefix()],
+        None => vec![PREFIX, IMPORTED, crate::compile::SKILLS],
+    }
 }
 
 /// The skills a transcript's agent loaded itself, each once, in the order first loaded: its `Skill` calls
@@ -112,6 +165,12 @@ pub fn same_skill(loaded: &str, name: &str) -> bool {
     let loaded = loaded.split_once('@').map_or(loaded, |(n, _)| n);
     let bare = loaded.rsplit(':').next().unwrap_or(loaded);
     bare.eq_ignore_ascii_case(name) || loaded.eq_ignore_ascii_case(name)
+}
+
+/// The compiled skill a session's use names, where advice handed it one: `skill:<slug>` among its skills (as
+/// advice steps record them, `crate::sessions`), or among its served advice.
+fn handed(used: &str) -> Option<&str> {
+    used.strip_prefix(crate::advice::SKILL)
 }
 
 /// A use as a session's row keeps it: the skill's name, and the repository the session ran in when it names one
@@ -175,6 +234,11 @@ pub struct Skill {
 }
 
 impl Skill {
+    /// The skill kept as document `key`, from its version's episode, time and body.
+    pub fn of_document(key: &str, episode_id: String, at: i64, body: &[u8]) -> Option<Self> {
+        Self::of(key, episode_id, at, body)
+    }
+
     fn of(key: &str, episode_id: String, at: i64, body: &[u8]) -> Option<Self> {
         let text = String::from_utf8_lossy(body).into_owned();
         if let Some(rest) = key.strip_prefix(PREFIX) {
@@ -194,6 +258,23 @@ impl Skill {
                 description,
                 repo: Some(format!("{owner}/{repo}")),
                 path: Some(path.to_string()),
+                episode_id,
+                at,
+                body: text,
+            });
+        }
+        // Named by its key (what agents load it by, as the memory delivers it); its frontmatter's own name, where it
+        // says another, is its title.
+        if let Some(slug) = key.strip_prefix(IMPORTED) {
+            let (name, description) = frontmatter(&text);
+            return Some(Skill {
+                key: key.to_string(),
+                origin: Origin::Imported,
+                name: slug.to_string(),
+                title: name.filter(|n| n != slug),
+                description,
+                repo: None,
+                path: None,
                 episode_id,
                 at,
                 body: text,
@@ -229,6 +310,10 @@ impl Skill {
     fn described(&self) -> String {
         match (&self.repo, &self.path) {
             (Some(r), Some(p)) => format!("{p} in {r}, a SKILL.md coding agents load"),
+            _ if self.origin == Origin::Imported => format!(
+                "the skill `{}`, a SKILL.md coding agents load, which an admin added to the team memory",
+                self.name
+            ),
             _ => format!(
                 "the skill `{}` the team memory compiled from its documents, served to agents as advice",
                 self.name
@@ -244,14 +329,23 @@ impl Skill {
         match self.origin {
             // A use naming its session's repository counts only for that repository's skill of the name.
             Origin::Repo => s.skills.iter().any(|u| {
-                same_skill(u, &self.name)
+                handed(u).is_none()
+                    && same_skill(u, &self.name)
                     && u.split_once('@').is_none_or(|(_, r)| {
                         self.repo
                             .as_deref()
                             .is_some_and(|mine| mine.eq_ignore_ascii_case(r))
                     })
             }),
-            Origin::Compiled => s.served.contains(&format!("skill:{}", self.name)),
+            Origin::Imported => s
+                .skills
+                .iter()
+                .any(|u| handed(u).is_none() && same_skill(u, &self.name)),
+            Origin::Compiled => s
+                .skills
+                .iter()
+                .chain(&s.served)
+                .any(|u| handed(u) == Some(self.name.as_str())),
         }
     }
 }
@@ -272,12 +366,7 @@ pub async fn skills_of(
     origin: Option<Origin>,
 ) -> Result<Vec<Skill>> {
     use futures::StreamExt;
-    let prefixes: &[&str] = match origin {
-        Some(Origin::Repo) => &[PREFIX],
-        Some(Origin::Compiled) => &[crate::compile::SKILLS],
-        None => &[PREFIX, crate::compile::SKILLS],
-    };
-    let keys: Vec<String> = prefixes
+    let keys: Vec<String> = prefixes(origin)
         .iter()
         .flat_map(|p| session.documents(who, p, None))
         .filter(|k| !crate::compile::is_index(k))
@@ -303,13 +392,7 @@ pub async fn skills_of(
         .into_iter()
         .flatten()
         .collect();
-    out.sort_by(|a, b| {
-        (a.origin != Origin::Repo, &a.name, &a.key).cmp(&(
-            b.origin != Origin::Repo,
-            &b.name,
-            &b.key,
-        ))
-    });
+    out.sort_by(|a, b| (a.origin.rank(), &a.name, &a.key).cmp(&(b.origin.rank(), &b.name, &b.key)));
     Ok(out)
 }
 
@@ -337,14 +420,9 @@ pub async fn listed(
         true => Some(proposed(session)),
         false => None,
     };
-    let prefixes: &[&str] = match origin {
-        Some(Origin::Repo) => &[PREFIX],
-        Some(Origin::Compiled) => &[crate::compile::SKILLS],
-        None => &[PREFIX, crate::compile::SKILLS],
-    };
     let ns = session.scope().namespace();
     let vis = session.vis();
-    let seen: Vec<(String, String, i64)> = prefixes
+    let seen: Vec<(String, String, i64)> = prefixes(origin)
         .iter()
         .flat_map(|p| session.documents(who, p, None))
         .filter(|k| !crate::compile::is_index(k))
@@ -405,13 +483,7 @@ pub async fn listed(
             out.push(s);
         }
     }
-    out.sort_by(|a, b| {
-        (a.origin != Origin::Repo, &a.name, &a.key).cmp(&(
-            b.origin != Origin::Repo,
-            &b.name,
-            &b.key,
-        ))
-    });
+    out.sort_by(|a, b| (a.origin.rank(), &a.name, &a.key).cmp(&(b.origin.rank(), &b.name, &b.key)));
     Ok(out)
 }
 
@@ -434,7 +506,10 @@ pub async fn find(
     key_or_name: &str,
 ) -> Result<Option<Skill>> {
     let wanted = key_or_name.strip_prefix("skill:").unwrap_or(key_or_name);
-    if wanted.starts_with(PREFIX) || wanted.starts_with(crate::compile::SKILLS) {
+    if wanted.starts_with(PREFIX)
+        || wanted.starts_with(IMPORTED)
+        || wanted.starts_with(crate::compile::SKILLS)
+    {
         return Ok(match session.document(store, who, wanted, None).await? {
             Some((id, at, body)) => Skill::of(wanted, id, at, &body),
             None => None,
@@ -569,6 +644,10 @@ impl<'a> Uses<'a> {
                 continue;
             };
             for used in &s.skills {
+                if let Some(slug) = handed(used) {
+                    add(u.served.entry(slug).or_default(), i);
+                    continue;
+                }
                 let loaded = used.split_once('@').map_or(used.as_str(), |(n, _)| n);
                 let bare = loaded.rsplit(':').next().unwrap_or(loaded);
                 for name in [bare, loaded] {
@@ -591,7 +670,7 @@ impl<'a> Uses<'a> {
     /// [`Skill::used_in`] reads it (a use naming another repository is that repository's).
     fn of_skill(&self, skill: &Skill, all: &'a [Logged]) -> Vec<usize> {
         let found = match skill.origin {
-            Origin::Repo => self.loaded.get(&skill.name.to_ascii_lowercase()),
+            Origin::Repo | Origin::Imported => self.loaded.get(&skill.name.to_ascii_lowercase()),
             Origin::Compiled => self.served.get(skill.name.as_str()),
         };
         found
@@ -888,7 +967,10 @@ pub fn page(
     matched.sort_by(|a, b| {
         let group = |r: &Value| {
             (
-                r["origin"] != "repo",
+                r["origin"]
+                    .as_str()
+                    .and_then(Origin::parse)
+                    .map_or(u8::MAX, Origin::rank),
                 r["repo"].as_str().unwrap_or_default().to_string(),
             )
         };
@@ -949,6 +1031,7 @@ async fn list_now(
         match origin {
             Some(Origin::Repo) => "repo",
             Some(Origin::Compiled) => "compiled",
+            Some(Origin::Imported) => "imported",
             None => "all",
         },
         if proposed_only { ", proposed" } else { "" },
@@ -972,6 +1055,9 @@ fn proposal_key_of(key: &str) -> Option<String> {
     if let Some(rest) = key.strip_prefix(PREFIX) {
         return Some(format!("{PROPOSALS}repo/{rest}"));
     }
+    if let Some(name) = key.strip_prefix(IMPORTED) {
+        return Some(format!("{PROPOSALS}imported/{name}"));
+    }
     let slug = key.strip_prefix(crate::compile::SKILLS)?;
     Some(format!("{PROPOSALS}compiled/{slug}"))
 }
@@ -982,6 +1068,10 @@ pub fn proposal_key(skill: &Skill) -> String {
         Origin::Repo => format!(
             "{PROPOSALS}repo/{}",
             skill.key.strip_prefix(PREFIX).unwrap_or(&skill.key)
+        ),
+        Origin::Imported => format!(
+            "{PROPOSALS}imported/{}",
+            skill.key.strip_prefix(IMPORTED).unwrap_or(&skill.key)
         ),
         Origin::Compiled => format!("{PROPOSALS}compiled/{}", skill.name),
     }
@@ -1073,7 +1163,9 @@ pub fn due(used: &[&Logged], g: &Graded, last: Option<&Value>, now: i64) -> bool
 fn after_use(transcript: &str, skill: &Skill) -> Option<String> {
     let mut lines = transcript.lines();
     let at = |l: &str| match skill.origin {
-        Origin::Repo => skill_called(l).is_some_and(|u| same_skill(&u, &skill.name)),
+        Origin::Repo | Origin::Imported => {
+            skill_called(l).is_some_and(|u| same_skill(&u, &skill.name))
+        }
         Origin::Compiled => l.contains("get_advice") || l.contains(&skill.name),
     };
     lines.by_ref().find(|l| at(l))?;
@@ -1312,7 +1404,7 @@ async fn current_revision(store: &Store, scope: &Scope, skill: &Skill) -> Result
     let refuse = |m: String| -> anyhow::Error { Refused(m).into() };
     if skill.origin != Origin::Repo {
         return Err(refuse(format!(
-            "{} is compiled by the memory: only a repository's skill takes a pull request",
+            "{} isn't a repository's: only a repository's skill takes a pull request",
             skill.key
         )));
     }
@@ -1438,6 +1530,188 @@ pub async fn for_connector(store: &Store, scope: &Scope) -> Result<Vec<Value>> {
         }));
     }
     Ok(out)
+}
+
+/// The name a skill is imported under, from its file: its frontmatter's `name`, else its folder's
+/// (`<name>/SKILL.md`), else the file's own (`<name>.md`). Lowercase letters, digits, `-`, `_` and `.`, at most 64,
+/// as coding agents name skills; anything else in it is a `-`.
+pub fn import_name(path: &str, body: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let path = path.trim_matches('/');
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let named = frontmatter(body).0.or_else(|| {
+        if file.eq_ignore_ascii_case("SKILL.md") {
+            path.rsplit('/').nth(1).map(String::from)
+        } else {
+            file.strip_suffix(".md")
+                .or_else(|| file.strip_suffix(".MD"))
+                .map(String::from)
+        }
+    })?;
+    let mut name = String::new();
+    for c in named.trim().to_lowercase().chars() {
+        let c = match c {
+            'a'..='z' | '0'..='9' | '-' | '_' | '.' => c,
+            _ => '-',
+        };
+        if !(c == '-' && name.ends_with('-')) {
+            name.push(c);
+        }
+    }
+    let name = name.trim_matches(|c| c == '-' || c == '.').to_string();
+    (!name.is_empty() && name.len() <= 64).then_some(name)
+}
+
+/// The imported skills `who` may read, each in full: what a person's coding agent is given to load (the client
+/// writes them where it loads skills from) and the `skills` tool serves.
+pub async fn imported(session: &Session, store: &Store, who: &Principal) -> Result<Vec<Skill>> {
+    skills_of(session, store, who, Some(Origin::Imported)).await
+}
+
+/// An imported skill's text as an agent loads it: its frontmatter names it by its key's name (what Claude Code
+/// loads a skill by, lowercase with `-`) and says when it applies (its `description`, else its first line), the
+/// rest as it was imported.
+pub fn as_loaded(skill: &Skill) -> String {
+    let body = skill.body.as_str();
+    // The frontmatter's own lines, and what follows it.
+    let (head, rest): (Vec<&str>, &str) = match body
+        .strip_prefix("---\n")
+        .or_else(|| body.strip_prefix("---\r\n"))
+    {
+        Some(after) => match after.find("\n---") {
+            Some(end) => (after[..end].lines().collect(), &after[end + 1..]),
+            None => (vec![], body),
+        },
+        None => (vec![], body),
+    };
+    let rest = if head.is_empty() && !body.starts_with("---") {
+        body
+    } else if head.is_empty() {
+        rest
+    } else {
+        // Past the closing `---` line.
+        rest.split_once('\n').map_or("", |(_, r)| r)
+    };
+    let key = |l: &str| l.split_once(':').map(|(k, _)| k.trim().to_string());
+    let mut lines: Vec<String> = vec![format!("name: {}", skill.name)];
+    lines.extend(
+        head.iter()
+            .filter(|l| key(l).as_deref() != Some("name"))
+            .map(|l| l.to_string()),
+    );
+    if !head
+        .iter()
+        .any(|l| key(l).as_deref() == Some("description"))
+    {
+        let first = rest
+            .lines()
+            .map(|l| l.trim().trim_start_matches('#').trim())
+            .find(|l| !l.is_empty())
+            .unwrap_or(&skill.name)
+            .to_string();
+        lines.push(format!(
+            "description: {}",
+            skill
+                .description
+                .clone()
+                .unwrap_or(first)
+                .replace('\n', " ")
+        ));
+    }
+    format!("---\n{}\n---\n{rest}", lines.join("\n"))
+}
+
+/// Imports `files` (each a `SKILL.md`'s path where it was, and its text) as skills everyone who reads `scope` reads,
+/// by `who`, who reads it (`admin` when they are an admin of it): each the newest version of `imported-skills/<name>` ([`import_name`]), unless it is
+/// the version there already. Answers what became of each: `imported` (new), `updated` (a new version),
+/// `unchanged`, and `refused` with why. Nothing is written where nothing is new. A skill someone else imported last
+/// is updated by an admin alone: a member's import reaches everyone's agents, so it never replaces another's.
+pub async fn import(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    admin: bool,
+    files: &[(String, String)],
+) -> Result<Value> {
+    if files.is_empty() || files.len() > MAX_IMPORT {
+        return Err(Refused(format!(
+            "an import takes 1 to {MAX_IMPORT} skills at a time, not {}",
+            files.len()
+        ))
+        .into());
+    }
+    let session = store.pin(scope, crate::MAIN).await?;
+    let now = now_micros();
+    let (mut imported, mut updated, mut unchanged, mut refused) = (vec![], vec![], vec![], vec![]);
+    let mut seen = BTreeSet::new();
+    let mut eps = vec![];
+    for (path, body) in files {
+        let refuse = |why: &str| json!({"path": path, "why": why});
+        if body.trim().is_empty() {
+            refused.push(refuse("it is empty"));
+            continue;
+        }
+        if body.len() > MAX_IMPORT_BYTES {
+            refused.push(refuse(&format!(
+                "it is over {} KB",
+                MAX_IMPORT_BYTES / 1024
+            )));
+            continue;
+        }
+        let Some(name) = import_name(path, body) else {
+            refused.push(refuse(
+                "it names no skill: give it a frontmatter `name`, or keep it as <name>/SKILL.md",
+            ));
+            continue;
+        };
+        if !seen.insert(name.clone()) {
+            refused.push(refuse(&format!(
+                "another file in this import is the skill {name} too"
+            )));
+            continue;
+        }
+        let key = format!("{IMPORTED}{name}");
+        let current = session.document(store, who, &key, None).await?;
+        let done = json!({"path": path, "name": name, "key": key});
+        match current {
+            Some((_, _, b)) if b == body.as_bytes() => {
+                unchanged.push(done);
+                continue;
+            }
+            Some((id, _, _)) => {
+                let mine = format!("{IMPORT_SOURCE}{}:", who.user());
+                let theirs = !admin
+                    && !session
+                        .episode_sources(store, who, std::slice::from_ref(&id))
+                        .await?
+                        .get(&id)
+                        .is_some_and(|(src, _)| src.starts_with(&mine));
+                if theirs {
+                    refused.push(refuse(&format!(
+                        "{name} was imported by someone else: an admin of the memory updates it"
+                    )));
+                    continue;
+                }
+                updated.push(done)
+            }
+            None => imported.push(done),
+        }
+        let mut ep = Episode::sourced(
+            &format!("{IMPORT_SOURCE}{}:{name}", who.user()),
+            body.as_bytes(),
+            &["*"],
+        )
+        .version_of(&key);
+        ep.occurred_at = now;
+        eps.push(ep);
+    }
+    if !eps.is_empty() {
+        store.commit(scope, who.user(), &eps, &[]).await?;
+        crate::kept_answers::changed(&scope.namespace(), "skills imported");
+    }
+    Ok(
+        json!({"imported": imported, "updated": updated, "unchanged": unchanged, "refused": refused}),
+    )
 }
 
 /// The repository skill `key` names, read as the engine (for the org's connector, which reads no memory).

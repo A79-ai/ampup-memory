@@ -13,6 +13,9 @@
 //!    server opens it by that name, and a session sent before is found again, never twice), so the memory extracts
 //!    from it and learns advice from how it went, dated when it happened (its first entry's time, `occurred_at`). Not
 //!    with `AMPUP_MEMORY_CAPTURE=off`, nor `--report-only`.
+//!    Then the skills of the projects those sessions ran in (each checkout's `.claude/skills/<name>/SKILL.md`, still on
+//!    this machine) are imported as the team's, as `skills push` imports them: only the memory's admins may, and for
+//!    anyone else the run says so and goes on. Never one the memory wrote there (the team's) nor AmpUp Memory's own.
 //! 4. Notes: the biggest repeats are handed to Claude through the person's own Claude Code (`claude -p`, which
 //!    signs in as Claude Code does: `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`, else their login), never
 //!    with hooks, plugins or tools, and nothing it runs is kept as a session. What it is given is redacted first.
@@ -180,6 +183,8 @@ struct Session {
     end: Option<Value>,
     /// Too short to keep ([`too_short`]): nothing to learn from, never sent.
     short: bool,
+    /// The top of the checkout it ran in, while it is still on this machine: where its project's skills are.
+    root: Option<PathBuf>,
 }
 
 /// A session too short to keep: under [`SHORT_TRACE`] characters of conversation in all (opened and left, a slash
@@ -290,6 +295,11 @@ pub async fn run(opts: Options) -> Result<()> {
         },
     };
     let held = coverage(held, &sessions, &indexed, since);
+    // The skills of the projects these sessions ran in, imported as the team's, where the sessions were sent.
+    let skills = match &indexed.skipped {
+        None => Some(save_skills(&client, &sessions).await),
+        Some(_) => None,
+    };
 
     let (items, written, used) = notes(
         &client,
@@ -397,6 +407,9 @@ pub async fn run(opts: Options) -> Result<()> {
             .join(", ")
     );
     say_holdings(&held, opts.days);
+    if let Some(line) = &skills {
+        println!("Skills: {line}");
+    }
     println!("Notes: {written}");
     if let (Some(i), Some(o)) = (used["in"].as_u64(), used["out"].as_u64()) {
         println!(
@@ -505,14 +518,23 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
     let end = (!kept && !short).then(|| {
         let mut args = json!({"session_id": id, "harness": Harness::ClaudeCode.name(), "transcript": seg.trace,
                               "occurred_at": (start * 1e6) as i64});
+        // The repository it ran in, as the hooks name it: the skills it loaded are that repository's, and what is
+        // learned from it lands on that repository's entity. A checkout gone since says none.
+        if let Some(r) = super::github_slug(&json!({ "cwd": cwd })) {
+            args["repo"] = json!(r);
+        }
         if let Some(t) = seg.prompts.first() {
             args["task"] = json!(clip(&redact(t), 1_000));
         }
         if let Some(o) = &seg.outcome {
             args["outcome"] = json!(o);
         }
+        if let Some(u) = &seg.usage {
+            args["usage"] = u.clone();
+        }
         args
     });
+    let root = Some(super::repo_root(&json!({ "cwd": cwd }))).filter(|r| r.is_dir());
     Some(Session {
         id,
         repo,
@@ -522,7 +544,67 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
         kept,
         end,
         short,
+        root,
     })
+}
+
+/// The `SKILL.md` files of the projects `sessions` ran in (each checkout's `.claude/skills`, the checkout still on this
+/// machine), each as `<repo>/.claude/skills/<name>/SKILL.md` with its text: a project's own skills, never one the
+/// memory wrote there (the team's, which carry [`super::team_skills::MARK`]) nor AmpUp Memory's own.
+fn project_skills(sessions: &[Session]) -> Vec<(String, String)> {
+    let roots: std::collections::BTreeSet<&PathBuf> =
+        sessions.iter().filter_map(|s| s.root.as_ref()).collect();
+    let mut out = vec![];
+    for root in roots {
+        let dir = root.join(".claude").join("skills");
+        let Ok(found) = crate::skills::found(&dir) else {
+            continue;
+        };
+        let repo = root
+            .file_name()
+            .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned());
+        for (shown, path) in found {
+            let theirs = path
+                .parent()
+                .is_some_and(|d| d.join(super::team_skills::MARK).exists());
+            let Ok(body) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if theirs
+                || crate::hook_install::skills::ours(&body)
+                || body.len() > crate::skills::MAX_BYTES
+            {
+                continue;
+            }
+            out.push((format!("{repo}/.claude/skills/{shown}"), body));
+        }
+    }
+    out
+}
+
+/// Imports the skills of the projects `sessions` ran in ([`project_skills`]) as the team's (`skills push`'s import,
+/// which only the memory's admins may make): the line that says what came of it. Never fails the run.
+async fn save_skills(client: &Client, sessions: &[Session]) -> String {
+    let files = project_skills(sessions);
+    if files.is_empty() {
+        return "none in these projects' .claude/skills".into();
+    }
+    let found = files.len();
+    match crate::skills::import(client, files).await {
+        Ok(done) => {
+            let mut line = format!(
+                "{found} found in these projects' .claude/skills: {} imported as the team's, {} updated, {} unchanged",
+                done.imported.len(),
+                done.updated.len(),
+                done.unchanged.len()
+            );
+            if let Some((path, why)) = done.refused.first() {
+                line.push_str(&format!("; {} refused ({path}: {why})", done.refused.len()));
+            }
+            line
+        }
+        Err(e) => format!("{found} found in these projects' .claude/skills, not imported: {e:#}"),
+    }
 }
 
 /// The session's tool calls in order, each with its repeat key and what it returned.

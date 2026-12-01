@@ -154,6 +154,10 @@ pub struct SessionPart {
     /// ended ([`crate::skill_review::uses_in`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    /// What its model calls used, as its hook client read them from the harness's transcript at its end
+    /// ([`crate::session_usage`]): none where none was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::session_usage::Usage>,
 }
 
 impl SessionPart {
@@ -1420,7 +1424,7 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
         let (ended_by, fires, branch) = (oo("ended_by"), oo("fires"), oo("branch"));
         let (served_versions, lookups, prs) = (oo("served_versions"), oo("lookups"), oo("prs"));
         let (thread, split, skills) = (oo("thread"), oo("split"), oo("skills"));
-        let repo = oo("repo");
+        let (repo, usage) = (oo("repo"), oo("usage"));
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -1492,6 +1496,9 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok())
                             .unwrap_or_default(),
+                        usage: usage[i]
+                            .as_deref()
+                            .and_then(|v| serde_json::from_str(v).ok()),
                     }),
                 },
             });
@@ -1866,6 +1873,16 @@ impl StoreQaLog for Store {
                         sp(l, &|s| {
                             (!s.skills.is_empty())
                                 .then(|| serde_json::to_string(&s.skills).unwrap_or_default())
+                        })
+                    }),
+                ),
+                (
+                    "usage",
+                    opt(&|l| {
+                        sp(l, &|s| {
+                            s.usage
+                                .as_ref()
+                                .map(|u| serde_json::to_string(u).unwrap_or_default())
                         })
                     }),
                 ),

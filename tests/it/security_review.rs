@@ -2724,6 +2724,145 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     .await;
     assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("server's own"), "{body}");
+    // A skill is imported by the memory's people, never by a key: the org's ingest key neither calls `import` nor
+    // writes an imported skill by its document or its source.
+    let import = |name: &str, how: &str| {
+        json!({"op": "import", "skills": [{
+            "path": format!("{name}/SKILL.md"),
+            "body": format!("---\nname: {name}\ndescription: How to {name}.\n---\n\n# {name} {how}\n"),
+        }]})
+    };
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        feed,
+        &import("zzfeedskill", ""),
+    )
+    .await;
+    assert!(status != 200, "{status} {body}");
+    for ep in [
+        json!({"source": "doc:fake", "document": "imported-skills/ship-release"}),
+        json!({"source": "skill-import:alice@acme.com:ship-release"}),
+    ] {
+        let mut ep = ep;
+        ep["occurred_at"] = json!(now);
+        ep["acl"] = json!(["group:acme.all"]);
+        ep["body"] = json!("---\nname: ship-release\n---\n# zzforged\n");
+        let (status, body) = post(&s, "/ingest", feed, &json!({"episodes": [ep]})).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.to_string().contains("server's own"), "{body}");
+    }
+    // Alice (an admin) and Bob (a member) each import one, and each reads both; neither reads the forged one. A
+    // member's import reaches everyone's agents, so Bob can't replace Alice's skill; Alice may update his.
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &alice,
+        &import("zzimported", ""),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["imported"][0]["key"], "imported-skills/zzimported",
+        "{body}"
+    );
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &import("zzbobskill", ""),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["imported"][0]["name"], "zzbobskill", "{body}");
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &import("zzimported", "zzbobs"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["refused"][0]["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("someone else")),
+        "{body}"
+    );
+    assert_eq!(body["updated"], json!([]), "{body}");
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &alice,
+        &import("zzbobskill", "v2"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["updated"][0]["name"], "zzbobskill", "{body}");
+    for who in [&alice, &bob] {
+        let (status, body) = post(&s, "/skills/review?org=acme", who, &list).await;
+        assert_eq!(status, 200, "{body}");
+        let names = names(&body);
+        assert!(
+            names.contains(&"zzimported".to_string()) && names.contains(&"zzbobskill".to_string()),
+            "{body}"
+        );
+        assert!(
+            !body.to_string().contains("zzforged") && !body.to_string().contains("zzfeedskill"),
+            "{body}"
+        );
+    }
+    // What a reader's client writes where Claude Code loads skills (`imported`), and the `skills` tool, are the same
+    // skill to Bob, named as it loads; Gary, an admin of another org, gets none of acme's, in his own org or naming
+    // acme's.
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &json!({"op": "imported"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let alices = body["skills"]
+        .as_array()
+        .and_then(|a| a.iter().find(|k| k["name"] == "zzimported"))
+        .unwrap_or_else(|| panic!("{body}"));
+    assert!(
+        alices["skill_md"]
+            .as_str()
+            .is_some_and(|t| t.contains("name: zzimported")
+                && t.contains("How to zzimported")
+                && !t.contains("zzbobs")),
+        "{body}"
+    );
+    let gary = id_token(&issuer, "gary@globex.com");
+    let (status, body) = post(&s, "/me", &gary, &json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    for path in ["/skills/review", "/skills/review?org=acme"] {
+        let (status, body) = post(&s, path, &gary, &json!({"op": "imported"})).await;
+        assert!(
+            status != 200 || body["skills"] == json!([]),
+            "{path}: {status} {body}"
+        );
+        assert!(!body.to_string().contains("zzimported"), "{path}: {body}");
+    }
+    for path in ["/mcp", "/mcp?org=acme"] {
+        for args in [json!({}), json!({"skill": "imported:zzimported"})] {
+            let (_, body) = post(
+                &s,
+                path,
+                &gary,
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "skills", "arguments": args}}),
+            )
+            .await;
+            assert!(
+                !body.to_string().contains("How to zzimported")
+                    && !body.to_string().contains("imported:zzimported`"),
+                "{path} {args}: {body}"
+            );
+        }
+    }
     // The connector's ops are the org's own ingest key's: another org's key gets nothing of acme's, whichever org it
     // names; acme's own key lists only acme's.
     let globex_feed = "msk_globex_feed_for_repo_skills_review_001";

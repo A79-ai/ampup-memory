@@ -4472,7 +4472,7 @@ async fn ingest_episodes(
         }
         if org_key && reserved_source(source) {
             return Err(bad(format!(
-                "episodes[{i}].source: {} sources are the server's own (agents' notes, goals, compiled skills, advice)",
+                "episodes[{i}].source: {} sources are the server's own (agents' notes, goals, compiled skills, imported skills, advice)",
                 RESERVED_SOURCES.join(", ")
             )));
         }
@@ -4699,11 +4699,12 @@ const MAX_INGEST_AHEAD_US: i64 = 24 * 3600 * 1_000_000;
 /// key may not ingest under them: with the same body its episode would be the server's (ids hash source and
 /// body, and the newest ACL row wins), and the server would take it for its own. Any `mcp:` source is
 /// refused, not just the tool it names today.
-const RESERVED_SOURCES: [&str; 5] = [
+const RESERVED_SOURCES: [&str; 6] = [
     "mcp:",
     "goal:",
     "compile:",
     "advice:",
+    crate::skill_review::IMPORT_SOURCE,
     crate::episode_types::SCHEMA_GROWTH_SOURCE,
 ];
 
@@ -4711,11 +4712,13 @@ const RESERVED_SOURCES: [&str; 5] = [
 /// ([`crate::compile::SKILLS`], [`crate::compile::AIP`]) and the candidates not served yet ([`crate::compile::CANDIDATES`]), learned advice ([`crate::advice::PREFIX`]), which
 /// `get_advice` serves as the scope's own, people's profiles and notes dream records ([`crate::profile::PREFIX`],
 /// [`crate::notes_dream::PREFIX`]), sessions' transcripts ([`crate::transcripts::PREFIX`]), and what extraction met that
-/// the schema has no type for ([`crate::schema_growth::DOC`]), and the revisions proposed for a repository's skills
-/// ([`crate::skill_review::PROPOSALS`]).
-const RESERVED_DOCUMENTS: [&str; 11] = [
+/// the schema has no type for ([`crate::schema_growth::DOC`]), the revisions proposed for a repository's skills
+/// ([`crate::skill_review::PROPOSALS`]), and the skills its people imported ([`crate::skill_review::IMPORTED`]: only
+/// `/skills/review`'s `import` writes one).
+const RESERVED_DOCUMENTS: [&str; 12] = [
     "goals/",
     crate::skill_review::PROPOSALS,
+    crate::skill_review::IMPORTED,
     crate::compile::SKILLS,
     crate::compile::CANDIDATES,
     crate::compile::AIP,
@@ -9028,11 +9031,13 @@ async fn handle(
         }
         let store = state.store.read().unwrap().clone();
         let mut args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
-        // When a session happened is the hook client's to say, here as over MCP: anyone else's end is dated when it ends.
+        // When a session happened, and what it used, are the hook client's to say, here as over MCP: anyone else's end
+        // is dated when it ends, and says nothing of its cost.
         if !advice_calls::from_hook(&app)
             && let Some(o) = args.as_object_mut()
         {
             o.remove("occurred_at");
+            o.remove("usage");
         }
         let began = Instant::now();
         let done = match path.as_str() {
@@ -9498,6 +9503,8 @@ async fn handle(
                 "list" => "skills list",
                 "get" => "skills get",
                 "review" => "skills review",
+                "import" => "skills import",
+                "imported" => "skills imported",
                 _ => "skills other",
             },
             scope.org_name().unwrap_or("-"),
@@ -9536,6 +9543,7 @@ async fn handle(
             args["op"] == "get" && every_session(&store, &scope, &who, &via, superuser).await;
         let caller = SkillCaller {
             may_review,
+            keyed: via.key.is_some(),
             learns,
             connector,
             sees_all,
@@ -10283,6 +10291,8 @@ const PERSONAL_KEY_ROUTES: &[&str] = &[
 struct SkillCaller {
     /// Ask for a review, and approve one for a pull request: the memory's admins.
     may_review: bool,
+    /// Signed in with a key (an ingest feed, a file key), not as a person: imports no skill.
+    keyed: bool,
     /// Reviews read what happened in sessions: where the scope learns advice from them.
     learns: bool,
     /// The org's own ingest key: its connector, which lists what to open pull requests for and says what came of
@@ -10303,6 +10313,7 @@ async fn skill_review_op(
     use crate::skill_review as rs;
     let SkillCaller {
         may_review,
+        keyed,
         learns,
         connector,
         sees_all,
@@ -10376,28 +10387,32 @@ async fn skill_review_op(
     };
     match op {
         "list" => {
-            let origin = match args["origin"].as_str() {
-                Some("repo") => Some(rs::Origin::Repo),
-                Some("compiled") => Some(rs::Origin::Compiled),
-                _ => None,
-            };
+            let origin = args["origin"].as_str().and_then(rs::Origin::parse);
             // Only those with a proposal (`proposed`): the Studio's count of revisions proposed, and their list.
             let proposed_only = args["proposed"].as_bool().unwrap_or(false);
-            let out = rs::list(store, session, who, origin, proposed_only).await?;
+            // Whether it is the list as memory stands now: a kept list is answered while the next is worked out
+            // when a session, vote or skill came since (`rs::list`), and the page reads it again shortly
+            // (`refreshing`), so a session that just ended shows on it.
+            let (out, now) =
+                crate::kept_answers::sharable(rs::list(store, session, who, origin, proposed_only))
+                    .await;
+            let out = out?;
             // A page of it (`limit`, from `offset`), where the caller asks for one: those that `q` names (in their
             // name, title, description or repository) and, with `attention`, those whose newest review proposes a
             // change nobody has acted on, grouped as the page shows them. Without `limit`, all of them as before.
             let Some(limit) = args["limit"].as_u64() else {
-                return Ok(json!({"skills": *out, "may_review": may_review}));
+                return Ok(json!({"skills": *out, "may_review": may_review, "refreshing": !now}));
             };
-            Ok(rs::page(
+            let mut page = rs::page(
                 &out,
                 args["q"].as_str().unwrap_or_default(),
                 args["attention"].as_bool().unwrap_or(false),
                 args["offset"].as_u64().unwrap_or(0) as usize,
                 limit.min(200) as usize,
                 may_review,
-            ))
+            );
+            page["refreshing"] = json!(!now);
+            Ok(page)
         }
         "get" => {
             let s = one().await?;
@@ -10411,6 +10426,38 @@ async fn skill_review_op(
             v["proposal"] = p.unwrap_or(Value::Null);
             v["may_review"] = json!(may_review);
             Ok(v)
+        }
+        // The imported skills the caller may read, each as an agent loads it: what the client writes where Claude Code
+        // loads skills from, at a session's start.
+        "imported" => {
+            let skills = rs::imported(session, store, who).await?;
+            Ok(json!({"skills": skills.iter().map(|s| json!({
+                "name": s.name, "key": s.key, "episode_id": s.episode_id, "at": s.at,
+                "skill_md": rs::as_loaded(s),
+            })).collect::<Vec<_>>()}))
+        }
+        // A person who reads the memory adds skills: each `{path, body}` a SKILL.md (Studio's upload,
+        // `ampup-memory-client skills push`), read by everyone who reads it. A key (an ingest feed) imports none, and a
+        // member updates only the skills they imported; an admin updates any.
+        "import" => {
+            if keyed && !may_review {
+                return Err(bad("skills are imported by the memory's people, not a key"));
+            }
+            let files: Vec<(String, String)> = args["skills"]
+                .as_array()
+                .ok_or_else(|| bad("import takes skills: [{path, body}]"))?
+                .iter()
+                .map(|f| {
+                    Some((
+                        f["path"].as_str()?.trim().to_string(),
+                        f["body"].as_str()?.to_string(),
+                    ))
+                })
+                .collect::<Option<_>>()
+                .ok_or_else(|| bad("each skill is {path, body}, both strings"))?;
+            rs::import(store, scope, who, may_review, &files)
+                .await
+                .map_err(refused)
         }
         "review" => {
             if !may_review {
@@ -15218,13 +15265,17 @@ async fn mcp(
                 }
                 tools.as_array_mut().unwrap().push(tool);
             }
-            // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, and those learned
-            // from runs (`crate::advice`: a note is `advice/<category>/<situation>`).
+            // Skills compiled from the scope's documents (`crate::compile`), and their AIP graphs, those learned from
+            // runs (`crate::advice`: a note is `advice/<category>/<situation>`), and those the team's admins imported
+            // (`crate::skill_review::import`).
             if may_read
                 && listed.offers("skills")
                 && (!session
                     .documents(who, crate::compile::SKILLS, None)
                     .is_empty()
+                    || !session
+                        .documents(who, crate::skill_review::IMPORTED, None)
+                        .is_empty()
                     || session
                         .documents(who, crate::advice::PREFIX, None)
                         .iter()
@@ -15365,13 +15416,14 @@ async fn mcp(
                         o.remove(k);
                     }
                 }
-                // When a session happened is the hook client's to say (a backfill of past sessions): an agent's own
-                // end is dated when it ends.
+                // When a session happened (a backfill of past sessions), and what it used, are the hook client's to
+                // say: an agent's own end is dated when it ends, and says nothing of its cost.
                 if name == "end_session"
                     && !(hook || advice_calls::from_hook(app))
                     && let Some(o) = a.as_object_mut()
                 {
                     o.remove("occurred_at");
+                    o.remove("usage");
                 }
                 a
             });
@@ -16270,8 +16322,9 @@ fn article(word: &str) -> &'static str {
 /// transcript teaches the next one), each task in it starts with the procedure and lessons for it (`get_advice`),
 /// and between them an agent looks up facts and their sources and remembers what it learns. Six tools leave an
 /// agent little to choose wrongly among; `record_run` stays callable for harnesses that record runs themselves.
-/// Where the schema summarises its subjects, `get_brief` and `list_briefs` too: a deal's standing in one read.
-const DEFAULT_TOOLS: [&str; 9] = [
+/// Where the schema summarises its subjects, `get_brief` and `list_briefs` too: a deal's standing in one read. And
+/// `feedback_memory`, where the memory is written: whether a skill or a fact helped, which grades it.
+const DEFAULT_TOOLS: [&str; 10] = [
     "start_session",
     "get_advice",
     "end_session",
@@ -16281,6 +16334,7 @@ const DEFAULT_TOOLS: [&str; 9] = [
     "forget_memory",
     "get_brief",
     "list_briefs",
+    "feedback_memory",
 ];
 
 /// The routes a Studio page reads, and advice and search over HTTP: interactive reads, which background loops step
@@ -16607,10 +16661,11 @@ fn skills_tool() -> Value {
         "annotations": {"readOnlyHint": true, "openWorldHint": false},
         "description": "Skills this memory has: those learned from this organization's past runs (what got the \
             right outcome in a kind of task, and the pitfalls of the runs that didn't), and those compiled from its \
-            documents (numbered steps with the exact tools, values and checks, and an AIP step graph for each). \
-            With no arguments: the learned skills, each with when it applies, then the compiled skills' routing \
-            index. With skill: that skill in full, a learned one (`<category>/<situation>`) with where it came \
-            from, a compiled one (its slug) with its AIP graph.",
+            documents (numbered steps with the exact tools, values and checks, and an AIP step graph for each), \
+            and the SKILL.md files the team's admins imported. With no arguments: the learned skills, each with \
+            when it applies, the imported ones, then the compiled skills' routing index. With skill: that skill \
+            in full, a learned one (`<category>/<situation>`) with where it came from, an imported one \
+            (`imported:<name>`) as a SKILL.md, a compiled one (its slug) with its AIP graph.",
         "inputSchema": {"type": "object", "properties": {
             "skill": {"type": "string", "description": "A skill's key, from the list"},
         }},
@@ -16640,6 +16695,26 @@ async fn skills_text(
         };
         return Ok(format!("{}\n\n{}", s.line(), note.trim()));
     }
+    // An imported skill: `imported:<name>`, or its bare name where no compiled skill goes by it.
+    let imported = |name: &str| {
+        let key = format!("{}{name}", crate::skill_review::IMPORTED);
+        async move {
+            anyhow::Ok(
+                match session.document(store, who, &key, None).await? {
+                    Some((id, at, body)) => {
+                        crate::skill_review::Skill::of_document(&key, id, at, &body)
+                    }
+                    None => None,
+                }
+                .map(|s| crate::skill_review::as_loaded(&s)),
+            )
+        }
+    };
+    if let Some(name) = skill.and_then(|k| k.strip_prefix("imported:")) {
+        return imported(name.trim()).await?.ok_or_else(|| {
+            ToolError(format!("no imported skill {name} that you may read")).into()
+        });
+    }
     if let Some(k) = skill {
         let slug = k.strip_prefix("skill:").unwrap_or(k);
         let body = session
@@ -16647,6 +16722,11 @@ async fn skills_text(
             .await?
             .filter(|_| !crate::compile::is_index(&crate::compile::skill_key(slug)));
         let Some((_, _, body)) = body else {
+            if !k.starts_with("skill:")
+                && let Some(text) = imported(slug).await?
+            {
+                return Ok(text);
+            }
             return Err(ToolError(format!("no skill {k} that you may read")).into());
         };
         let text = String::from_utf8_lossy(&body);
@@ -16678,6 +16758,27 @@ async fn skills_text(
             lines.join("\n")
         ));
     }
+    let imported = crate::skill_review::imported(session, store, who).await?;
+    if !imported.is_empty() {
+        let lines: Vec<String> = imported
+            .iter()
+            .map(|s| {
+                format!(
+                    "- `imported:{}`: {}",
+                    s.name,
+                    s.description.as_deref().unwrap_or("(no description)")
+                )
+            })
+            .collect();
+        out.push(format!(
+            "# Skills the team imported
+
+SKILL.md files the team's admins added, by name (pass it as skill to read \
+             one in full), with when each applies. Where Claude Code runs with AmpUp Memory's hooks, they are \
+             already in its skills.\n\n{}\n",
+            lines.join("\n")
+        ));
+    }
     for key in session.documents(who, crate::compile::SKILLS, None) {
         if crate::compile::is_index(&key)
             && let Some((_, _, body)) = session.document(store, who, &key, None).await?
@@ -16686,7 +16787,7 @@ async fn skills_text(
         }
     }
     Ok(if out.is_empty() {
-        "no skills learned or compiled yet".into()
+        "no skills learned, imported or compiled yet".into()
     } else {
         out.join("\n")
     })
@@ -17228,7 +17329,7 @@ fn lifecycle_instructions(advised: bool, shared_at: usize) -> String {
          decision or a procedure, call remember_memory in that turn, before you answer, without being asked: no \
          hook records this conversation, so nothing the user says outlasts it otherwise. It is theirs alone, a \
          decision too: AmpUp Memory shares it with the team once at least {} people have said the same. Never \
-         remember small talk, secrets or raw tool output.\n\nBefore each answer, check: {}",
+         remember small talk, secrets or raw tool output.\n\n{VOTE_ON_SKILLS}\n\nBefore each answer, check: {}",
         if advised {
             " and any advice for that kind of task"
         } else {
@@ -17255,6 +17356,11 @@ fn lifecycle_instructions(advised: bool, shared_at: usize) -> String {
     )
 }
 
+/// When to vote on a skill (`feedback_memory`, offered where the memory is written, as these instructions are): what
+/// grades it beside how its sessions went, and what its next review reads.
+const VOTE_ON_SKILLS: &str = "When a skill you loaded or one advice handed you (its `Skill:` line) clearly helped or \
+     misled you, say so once with feedback_memory on skill:<its name>, with a short reason.";
+
 /// [`lifecycle_instructions`] for a client whose hooks open and close the session ([`View::hooked`]): the agent
 /// only uses the session the hooks opened.
 fn hooked_instructions(advised: bool, shared_at: usize) -> String {
@@ -17264,7 +17370,7 @@ fn hooked_instructions(advised: bool, shared_at: usize) -> String {
          any turn where the user states a preference, corrects you, or settles a decision or a procedure, call \
          remember_memory in that turn, before you answer, without being asked. It is theirs alone, a decision \
          too: AmpUp Memory shares it with the team once at least {} people have said the same. Never remember \
-         small talk, secrets or raw tool output.",
+         small talk, secrets or raw tool output.\n\n{VOTE_ON_SKILLS}",
         if advised {
             " When a new task starts, call get_advice with the task and the session_id the hooks gave you (the \
              `AmpUp Memory session:` line in your context), once you've oriented and before substantive work; \
@@ -19684,7 +19790,8 @@ fn feedback_tool() -> Value {
     json!({
         "name": "feedback_memory",
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
-        "description": "Say whether a fact, or a repository's skill you loaded, helped: positive, or negative / \
+        "description": "Say whether a fact, or a skill you loaded or advice handed you (its `Skill:` line), helped: \
+            positive, or negative / \
             very_negative when it was wrong, stale or misled you, with a short reason. One vote per person per fact \
             or skill (a later one replaces yours). Search shows each fact's tally, never who gave it; the reasons go \
             to the memory's owners, and a skill's to the review that proposes its next revision.",

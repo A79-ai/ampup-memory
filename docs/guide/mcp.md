@@ -26,6 +26,7 @@ The default listing is the loop of a conversation:
 | `remember_memory {source, body, for?}` | Keeps a note. `for: "me"` (default) is the caller's alone; `for: "team"` is everyone who reads the scope. |
 | `forget_memory {episode_id \| matching}` | Forgets one of the caller's own notes. `matching` lists candidates and forgets nothing until confirmed. |
 | `get_brief`, `list_briefs` | Where a subject stands, from its summary. Listed only where the schema has `extract.aggregates`. |
+| `feedback_memory {fact_id, signal, reason?}` | Whether a fact, or a skill (`skill:<name>`) the agent loaded or advice handed it, helped: `positive`, `negative` or `very_negative`, one vote per person. A skill's votes grade it beside how its sessions went, and its next review reads their reasons. Listed where the memory is written. |
 
 A caller is offered only the tools it may call: an ingest key gets `remember_memory` alone, a reader key no
 `remember_memory`, a branch or snapshot read neither write tool. Every tool states its MCP annotations
@@ -37,7 +38,7 @@ A caller is offered only the tools it may call: an ingest key gets `remember_mem
 ## Other tools
 
 Not listed by default, but callable by name: `record_run`, `reward_run`, `query_memory`, `get_entity`,
-`ask_memory`, `skills`, `log_answer`, `feedback_memory`, `close_memory`. `AMPUP_MEMORY_MCP_TOOLS` changes the listing,
+`ask_memory`, `skills`, `log_answer`, `close_memory`. `AMPUP_MEMORY_MCP_TOOLS` changes the listing,
 never the rights:
 
 - `all`: every tool the caller may call.

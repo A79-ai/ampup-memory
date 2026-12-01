@@ -372,7 +372,9 @@ fn replayable(req: &Value) -> Option<Value> {
                         })
                 })
         }
-        "skills_list" => only(&["proposed"], &["origin"]) && words("origin", &["repo", "compiled"]),
+        "skills_list" => {
+            only(&["proposed"], &["origin"]) && words("origin", &["repo", "compiled", "imported"])
+        }
         // The org is the scope it is recorded under, never kept in the read.
         "activity" => {
             if o.get("light") != Some(&Value::Bool(true))
@@ -450,11 +452,9 @@ async fn replay(
     }
     match q["op"].as_str() {
         Some("skills_list") => {
-            let origin = match q["origin"].as_str() {
-                Some("repo") => Some(crate::skill_review::Origin::Repo),
-                Some("compiled") => Some(crate::skill_review::Origin::Compiled),
-                _ => None,
-            };
+            let origin = q["origin"]
+                .as_str()
+                .and_then(crate::skill_review::Origin::parse);
             let proposed = q["proposed"].as_bool().unwrap_or(false);
             crate::skill_review::list(store, session, reader.who, origin, proposed).await?;
         }

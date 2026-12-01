@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, browse, keptBrowse } from "./api";
+import { ApiError, browse, call, keptBrowse } from "./api";
 import { displayName } from "./format";
 import type { Child, Focus, Listing, Selection } from "./types";
+import { groupOf, groupOrder } from "./repoSkills";
 import { Icon } from "./ui";
 
 /** `kept`: what the folder's first page last listed on this page, shown until it is read again. */
@@ -27,6 +28,63 @@ function keptListing(path: string[], sel: Selection): Loaded | undefined {
   return l && { children: l.children, next: l.next, kept: true };
 }
 
+const SKILLS = key(["skills"]);
+
+/** A skill as Skills' list (`skills` `list`) names it. */
+type Listed = {
+  key: string;
+  name: string;
+  title?: string | null;
+  repo: string | null;
+  origin: string;
+  path?: string | null;
+};
+
+/** `skills/` where the host grades skills: a folder for each repository whose SKILL.md files it reads, then one for
+ * those an admin imported and one for those the memory compiled, each holding its skills, as Skills' list groups them. Every folder is filled at once
+ * (the list is one read, kept on the server), so opening a repository's folder reads nothing more. */
+async function skillFolders(sel: Selection): Promise<Record<string, Loaded>> {
+  try {
+    const { skills } = await call<{ skills: Listed[] }>(sel, "skills", { op: "list" });
+    const groups = new Map<string, Child[]>();
+    for (const s of skills) {
+      const g = groupOf(s);
+      groups.set(g, [
+        ...(groups.get(g) ?? []),
+        {
+          name: s.name,
+          title: s.title ?? s.name,
+          kind: "skill",
+          path: ["skills", g, s.key],
+          skill: s.key,
+          // On hover, the file a repository's skill is read from: two of a repository's can share a name.
+          when: s.path,
+        },
+      ]);
+    }
+    const names = [...groups.keys()].sort(groupOrder);
+    const out: Record<string, Loaded> = {
+      [SKILLS]: {
+        children: names.map((g) => ({
+          name: g,
+          kind: "folder",
+          path: ["skills", g],
+          count: groups.get(g)!.length,
+        })),
+        next: null,
+      },
+    };
+    for (const g of names)
+      out[key(["skills", g])] = {
+        children: groups.get(g)!.sort((a, b) => a.title!.localeCompare(b.title!)),
+        next: null,
+      };
+    return out;
+  } catch (e) {
+    return { [SKILLS]: { children: [], next: null, error: String((e as Error).message) } };
+  }
+}
+
 /** Whether `path` is the sessions' day folders, `sessions/ended/<day>`, each day as UTC names it. */
 export const isSessionDays = (path: string[]) =>
   path.length === 2 && path[0] === "sessions" && path[1] === "ended";
@@ -47,6 +105,7 @@ export function Tree({
   onFocus,
   reveal,
   shown = true,
+  groupSkills = false,
 }: {
   sel: Selection;
   focus: Focus | null;
@@ -55,11 +114,15 @@ export function Tree({
   reveal: string[] | null;
   /** Whether the tree is on screen. */
   shown?: boolean;
+  /** Whether `skills/` opens on a folder per source (each repository's, then the compiled ones): where the host
+   * grades skills, and a skill opens on its page there. */
+  groupSkills?: boolean;
 }) {
+  const grouped = (path: string[]) => groupSkills && key(path) === SKILLS;
   const [loaded, setLoaded] = useState<Record<string, Loaded>>(() => {
     const seen: Record<string, Loaded> = {};
     for (const p of [[], ...(reveal ?? []).map((_, i) => reveal!.slice(0, i))]) {
-      const l = keptListing(p, sel);
+      const l = !grouped(p) && keptListing(p, sel);
       if (l) seen[key(p)] = l;
     }
     return seen;
@@ -84,7 +147,11 @@ export function Tree({
   }, []);
   const load = useCallback(
     (path: string[], after?: string, chain = false): Promise<void> =>
-      listing(path, after, sel).then((l) => {
+      groupSkills && key(path) === SKILLS
+        ? skillFolders(sel).then((got) => {
+            if (live.current) setLoaded((m) => ({ ...m, ...got }));
+          })
+        : listing(path, after, sel).then((l) => {
         if (!live.current) return;
         setLoaded((m) => {
           const prev = after ? (m[key(path)]?.children ?? []) : [];
@@ -96,7 +163,7 @@ export function Tree({
           return load(only.path, undefined, true);
         }
       }),
-    [sel],
+    [sel, groupSkills],
   );
 
   // The root, then every folder on the way to `reveal` not read yet on this mount: a kept one shown
@@ -104,22 +171,49 @@ export function Tree({
   useEffect(() => {
     if (!shown) return;
     const want = [[], ...(reveal ?? []).map((_, i) => reveal!.slice(0, i))].filter(
-      (p) => !loaded[key(p)] || loaded[key(p)]!.kept,
+      (p) =>
+        (!loaded[key(p)] || loaded[key(p)]!.kept) &&
+        !(groupSkills && p.length === 2 && p[0] === "skills"),
     );
-    Promise.all(want.map((p) => listing(p, undefined, sel).then((l) => [key(p), l] as const))).then(
-      (got) =>
-        setLoaded((m) => ({
-          ...m,
-          ...Object.fromEntries(got.filter(([k]) => !m[k] || m[k].kept)),
-        })),
+    Promise.all(
+      want.map((p) =>
+        grouped(p)
+          ? skillFolders(sel).then((got) => Object.entries(got))
+          : listing(p, undefined, sel).then((l) => [[key(p), l] as [string, Loaded]]),
+      ),
+    ).then((got) =>
+      setLoaded((m) => ({
+        ...m,
+        ...Object.fromEntries(got.flat().filter(([k]) => !m[k] || m[k].kept)),
+      })),
     );
-  }, [reveal, sel, shown]);
+  }, [reveal, sel, shown, groupSkills]);
+
+  // Grouped, the skills are read with the root: `skills/` counts them, and is there when only a repository's are
+  // (the memory lists `skills/` for the compiled ones alone).
+  useEffect(() => {
+    if (!shown || !groupSkills) return;
+    skillFolders(sel).then((got) => {
+      if (live.current) setLoaded((m) => (m[SKILLS] && !m[SKILLS].kept ? m : { ...m, ...got }));
+    });
+  }, [sel, shown, groupSkills]);
+
+  /** A folder's children as shown: the root with `skills/` where the memory left it out but there are skills. */
+  const shownChildren = (path: string[], l: Loaded): Child[] => {
+    const cs = ordered(path, l.children, l.next);
+    const s = loaded[SKILLS];
+    if (path.length > 0 || !groupSkills || !s?.children.length || cs.some((c) => key(c.path) === SKILLS))
+      return cs;
+    return [...cs, { name: "skills", kind: "folder" as const, path: ["skills"] }].sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+  };
 
   const toggle = (path: string[]) => {
     const open = !isOpen(path);
     setToggled((t) => ({ ...t, [key(path)]: open }));
     if (open && (!loaded[key(path)] || loaded[key(path)]!.kept)) {
-      const l = !loaded[key(path)] && keptListing(path, sel);
+      const l = !loaded[key(path)] && !grouped(path) && keptListing(path, sel);
       if (l) setLoaded((m) => ({ ...m, [key(path)]: l }));
       load(path, undefined, true);
     }
@@ -130,6 +224,12 @@ export function Tree({
     ((focus.kind === "episode" && c.kind === "episode" && focus.id === c.episode_id) ||
       ((focus.kind === "folder" || focus.kind === "entity" || focus.kind === "skill") &&
         key(focus.path) === key(c.path)));
+
+  // Grouped, `skills/` counts what its folders hold (the skills Skills lists), once they are read.
+  const count = (c: Child) => {
+    const g = grouped(c.path) ? loaded[SKILLS] : undefined;
+    return g && !g.error ? g.children.reduce((t, f) => t + (f.count ?? 0), 0) : c.count;
+  };
 
   const render = (path: string[], depth: number): React.ReactNode => {
     const l = loaded[key(path)];
@@ -153,7 +253,7 @@ export function Tree({
       );
     return (
       <>
-        {ordered(path, l.children, l.next).map((c) => {
+        {shownChildren(path, l).map((c) => {
           const k = key(c.path) + (c.kind === "episode" ? c.episode_id : "");
           const opened = c.kind === "folder" && isOpen(c.path);
           return (
@@ -162,7 +262,11 @@ export function Tree({
                 className={`tree-row ${selected(c) ? "tree-row-on" : ""}`}
                 style={{ paddingLeft: 6 + depth * 14 }}
                 onClick={() => {
-                  if (c.kind === "folder") {
+                  // A skill opens in the Explorer, the tree beside it; `skills/` and its sources' folders, the tree's
+                  // own grouping, only open (`skills/` alone would leave for the Skills page).
+                  if (c.skill) onFocus({ kind: "skill", path: c.path });
+                  else if (c.kind === "folder" && (grouped(c.path) || grouped(path))) toggle(c.path);
+                  else if (c.kind === "folder") {
                     toggle(c.path);
                     onFocus({ kind: "folder", path: c.path });
                   } else if (c.kind === "entity") onFocus({ kind: "entity", path: c.path });
@@ -183,7 +287,9 @@ export function Tree({
                 </span>
                 <Icon name={c.kind} size={15} />
                 <span className="tree-name">{label(c)}</span>
-                {c.count != null && <span className="tree-count">{c.count.toLocaleString()}</span>}
+                {count(c) != null && (
+                  <span className="tree-count">{count(c)!.toLocaleString()}</span>
+                )}
               </button>
               {opened && render(c.path, depth + 1)}
             </div>
