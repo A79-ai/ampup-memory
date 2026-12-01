@@ -1525,14 +1525,17 @@ pub fn notes_prompt(asked: &[Value]) -> Result<String> {
     ))
 }
 
-/// The notes, from `claude -p`: no tools, hooks, plugins or MCP servers, and no session kept. Answers them and
-/// what they took (`{in, out, cost_usd}`).
+/// The notes, from `claude -p`: no tools, and none of the person's customizations (`--safe-mode`: their CLAUDE.md,
+/// skills, plugins, hooks, MCP servers and commands, AmpUp Memory's own among them), and no session kept. It needs
+/// none of them: the sample is in the prompt and the notes come back as structured output. Answers them and what they
+/// took (`{in, out, cost_usd}`).
 fn write_notes(asked: &[Value], model: &str) -> Result<(Vec<Value>, Value)> {
     let schema = notes_schema();
     let prompt = notes_prompt(asked)?;
     let mut child = std::process::Command::new("claude")
         .args([
             "-p",
+            "--safe-mode",
             "--model",
             model,
             "--output-format",
@@ -1540,6 +1543,7 @@ fn write_notes(asked: &[Value], model: &str) -> Result<(Vec<Value>, Value)> {
             "--tools",
             "",
             "--no-session-persistence",
+            "--disable-slash-commands",
         ])
         .args([
             "--strict-mcp-config",
@@ -1548,9 +1552,15 @@ fn write_notes(asked: &[Value], model: &str) -> Result<(Vec<Value>, Value)> {
             "--json-schema",
         ])
         .arg(schema.to_string())
-        // Its hooks never run (no settings, no plugins), and it says nothing of its own to the memory either way.
+        // AmpUp Memory's hooks, should a version of Claude Code run them anyway, neither capture nor start a server,
+        // and the run keeps no memory of its own.
         .env("AMPUP_MEMORY_CAPTURE", "off")
+        .env("AMPUP_MEMORY_STARTER", "off")
+        .env("AMPUP_MEMORY_AUTOSTART", "0")
+        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+        // Claude Code refuses to start inside a session of its own, and index may run from one.
         .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1601,9 +1611,15 @@ fn write_notes(asked: &[Value], model: &str) -> Result<(Vec<Value>, Value)> {
         stderr.join().unwrap_or_default(),
     );
     let v: Value = serde_json::from_slice(&out).with_context(|| {
+        let err = String::from_utf8_lossy(&err);
         format!(
-            "claude answered no JSON (exit {status}): {}",
-            clip(String::from_utf8_lossy(&err).trim(), 300)
+            "claude answered no JSON (exit {status}): {}{}",
+            clip(err.trim(), 300),
+            if err.contains("safe-mode") {
+                " (Claude Code too old for --safe-mode: update it)"
+            } else {
+                ""
+            }
         )
     })?;
     if v["is_error"] == true || !status.success() {
