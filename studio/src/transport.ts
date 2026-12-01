@@ -120,6 +120,14 @@ export interface Capabilities {
   write?: Capability;
 }
 
+/** A host's connector reading repositories (`repoConnection`): where it is installed, and how many it syncs. */
+export interface RepoConnection {
+  /** The account it is installed on (a GitHub org or user), when the host knows it. */
+  account?: string;
+  /** The repositories it syncs: none yet while a connection made just now starts them. */
+  repos: number;
+}
+
 /** A set of tools an agent answers with, a model and a cap on its tool calls (Ask). */
 export interface Arm {
   id: string;
@@ -220,6 +228,12 @@ export interface Transport {
    * empty state. Without one, the page says how a local server reads one (`sources add skills`).
    */
   connectRepos?(sel: Selection): string | undefined;
+  /**
+   * Whether the host's connector for repositories (a console's GitHub connector) is connected, for Repo skills'
+   * empty state. Connected, with no repository's skill read yet, its first syncs are still reading them: the page
+   * says so and looks again, rather than offering to connect. Without one, or `null`, it offers `connectRepos`.
+   */
+  repoConnection?(sel: Selection): Promise<RepoConnection | null>;
   /**
    * The mark Skills shows beside a skill the memory compiled (the host's brand, a console's own). Without one, the
    * Studio's mark.

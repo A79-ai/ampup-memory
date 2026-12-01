@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { call } from "./api";
 import { Markdown } from "./markdown";
 import type { Focus, Selection } from "./types";
-import { transport } from "../transport";
+import { transport, type RepoConnection } from "../transport";
+import { usePoll } from "./poll";
 import { Icon, Logo } from "./ui";
 import { useOrgLabel } from "./orgLabel";
 
@@ -1406,6 +1407,41 @@ export function RepoSkills({
     void read(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sel.org, sel.team, sel.branch, skill, proposed, asked]);
+  // No repository's skill yet: is the host's connector connected (its first syncs are reading them) or not (connect
+  // it)? Asked again with each look below, so the count of repos it syncs follows a connection made just now.
+  const noRepoSkills =
+    list !== null &&
+    (counts ? counts.repo === 0 : !list.some((s) => s.origin === "repo"));
+  const [conn, setConn] = useState<RepoConnection | null>(null);
+  const askConn = () =>
+    (transport().repoConnection?.(sel) ?? Promise.resolve(null))
+      .then(setConn)
+      .catch(() => setConn(null));
+  useEffect(() => {
+    if (!noRepoSkills) return setConn(null);
+    void askConn();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sel.org, noRepoSkills]);
+  // Connected and still none: look every 15 s whether one has arrived, by its count alone (one row), and read the
+  // list again only once one has, so a list scrolled through isn't cut back to its first page meanwhile.
+  usePoll(
+    conn !== null && noRepoSkills && !skill && !proposed,
+    15_000,
+    () =>
+      Promise.all([
+        askConn(),
+        call<Paged>(sel, "skills", { op: "list", limit: 1, offset: 0 }).then(
+          (r) => {
+            const repo =
+              typeof r.repo_total === "number"
+                ? r.repo_total
+                : r.skills.filter((s) => s.origin === "repo").length;
+            if (repo > 0) return read(0);
+          },
+        ),
+      ]),
+    [sel.org, sel.team, sel.branch],
+  );
   // The next page as the end of the list comes into view.
   const end = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -1510,7 +1546,7 @@ export function RepoSkills({
       {error && <p className="rs-error">{error}</p>}
       {!list && !error && <p className="muted">Reading…</p>}
       {list && !proposed && !words && allCount === 0 && (
-        <NoRepos sel={sel} admin={mayReview} />
+        <NoRepos sel={sel} admin={mayReview} conn={conn} />
       )}
       {list && shown.length === 0 && proposed && !words && (
         <div className="card rs-empty">
@@ -1615,7 +1651,9 @@ export function RepoSkills({
               ))}
             </table>
           </div>
-          {sideCard && <NoRepos sel={sel} admin={mayReview} compact />}
+          {sideCard && (
+            <NoRepos sel={sel} admin={mayReview} conn={conn} compact />
+          )}
         </div>
       )}
       {/* Reaching it reads the next page. */}
@@ -1674,15 +1712,19 @@ export function SkillReviewCard({
 
 /**
  * No repository skills yet: an admin connects GitHub where the host has a connector for it (a console); anyone else
- * is told who can. A local server reads a repository's skills from the command line.
+ * is told who can. Connected already, its first syncs are still reading them, and it says that instead. A local
+ * server reads a repository's skills from the command line.
  */
 function NoRepos({
   sel,
   admin,
+  conn,
   compact = false,
 }: {
   sel: Selection;
   admin: boolean;
+  /** The host's connector, when it is connected (`repoConnection`). */
+  conn: RepoConnection | null;
   /** Beside a list of skills, rather than in place of one. */
   compact?: boolean;
 }) {
@@ -1691,8 +1733,18 @@ function NoRepos({
   return (
     <div className={`card ${compact ? "rs-side rs-connect" : "rs-empty"}`}>
       <GitHubMark size={20} />
-      <strong>No repository skills yet</strong>
-      {href && admin ? (
+      <strong>
+        {conn ? "Reading your repos' skills" : "No repository skills yet"}
+      </strong>
+      {conn ? (
+        <span className="muted">
+          GitHub is connected{conn.account ? ` (${conn.account})` : ""}.{" "}
+          {conn.repos > 0
+            ? `The SKILL.md files in its ${conn.repos} synced ${conn.repos === 1 ? "repo" : "repos"} show here once a repo's first sync has read them, usually within a few minutes.`
+            : "Its repos are starting to sync, and their SKILL.md files show here once they are read."}{" "}
+          This page looks again on its own.
+        </span>
+      ) : href && admin ? (
         <>
           <span className="muted">
             Connect GitHub and the SKILL.md files in your repos show here,

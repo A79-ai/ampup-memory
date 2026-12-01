@@ -27,6 +27,7 @@ export {
   type Capability,
   type KeptAnswers,
   readEvents,
+  type RepoConnection,
   type RunEvent,
   type Transport,
 } from "./transport";
