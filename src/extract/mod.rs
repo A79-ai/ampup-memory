@@ -79,6 +79,7 @@ use sha2::{Digest, Sha256};
 
 mod batch;
 pub mod cache;
+pub mod command;
 pub mod goals;
 pub mod llm;
 mod statements;
@@ -435,6 +436,9 @@ enum Api {
     Bedrock,
     /// Ollama's own chat API (`/api/chat`), which takes the context size a request needs ([`llm`]).
     Ollama,
+    /// A coding agent's CLI the person is signed in to, run once a call ([`command`]): its reply is shaped as an
+    /// OpenAI-compatible chat completion, and read as one.
+    Command,
 }
 
 /// How a request proves who sends it.
@@ -463,6 +467,8 @@ pub struct Extractor {
     backend: String,
     /// Tokens its replies reported using, shared by its clones (not by [`Extractor::with_model`]'s).
     usage: Arc<Usage>,
+    /// The CLI run for each call, where the API is [`Api::Command`].
+    cli: Option<command::Cli>,
 }
 
 tokio::task_local! {
@@ -771,6 +777,7 @@ impl Extractor {
         };
         let llm = llm.unwrap_or_default();
         let region = var(&format!("{prefix}_REGION"));
+        let mut cli_for = None;
         let (api, url, model, auth) = match choice.to_ascii_lowercase().as_str() {
             "openai" => (
                 Api::OpenAi,
@@ -803,6 +810,41 @@ impl Extractor {
                 },
                 Auth::Key(var("ANTHROPIC_API_KEY")),
             ),
+            // Gemini through Google's OpenAI-compatible endpoint, with a Gemini API key.
+            "gemini" => (
+                Api::OpenAi,
+                llm::GEMINI_URL.to_string(),
+                match tier {
+                    Tier::Small => llm::GEMINI_MODEL,
+                    Tier::Strong => llm::GEMINI_STRONG_MODEL,
+                },
+                Auth::Key(var("GEMINI_API_KEY").or_else(|| var("GOOGLE_API_KEY"))),
+            ),
+            // A coding agent's CLI the person is signed in to ([`command`]): `<prefix>_COMMAND`, else the switch's
+            // `AMPUP_MEMORY_LLM_COMMAND`, else the CLI the choice names, else Claude Code or Codex, whichever is
+            // installed.
+            c @ ("command" | "claude" | "codex") => {
+                let line = var(&format!("{prefix}_COMMAND"))
+                    .or_else(|| llm.command.clone())
+                    .or_else(|| (c != "command").then(|| c.to_string()))
+                    .or_else(|| {
+                        ["claude", "codex"]
+                            .into_iter()
+                            .find(|n| command::find(n).is_some())
+                            .map(String::from)
+                    })
+                    .with_context(|| {
+                        format!(
+                            "{} names no command: set AMPUP_MEMORY_LLM_COMMAND to claude, codex or a command line \
+                             (neither claude nor codex is installed)",
+                            if llm.provider.is_empty() { prefix } else { "AMPUP_MEMORY_LLM" }
+                        )
+                    })?;
+                let cli = command::Cli::parse(&line);
+                let model = cli.default_model(tier == Tier::Strong);
+                cli_for = Some(cli);
+                (Api::Command, String::new(), model, Auth::Key(None))
+            }
             // Converse with a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`), in `<prefix>_REGION` or
             // `AWS_REGION`.
             "bedrock" => {
@@ -849,7 +891,8 @@ impl Extractor {
                 )
             }
             other => bail!(
-                "{} is openrouter, openrouter-batch, openai, ollama, anthropic, bedrock, vertex, cortex or off, not {other}",
+                "{} is openrouter, openrouter-batch, openai, ollama, anthropic, gemini, claude, codex, command, bedrock, \
+                 vertex, cortex or off, not {other}",
                 if llm.provider.is_empty() {
                     prefix
                 } else {
@@ -879,9 +922,10 @@ impl Extractor {
             Some(m) if openrouter => (m.to_string(), true),
             _ => (model, choice.eq_ignore_ascii_case("openrouter-batch")),
         };
-        let backend = match choice.to_ascii_lowercase() {
-            c if c.starts_with("openrouter") => "openrouter".to_string(),
-            c => c,
+        let backend = match (&cli_for, choice.to_ascii_lowercase()) {
+            (Some(cli), _) => cli.name().to_string(),
+            (_, c) if c.starts_with("openrouter") => "openrouter".to_string(),
+            (_, c) => c,
         };
         let url = var(&format!("{prefix}_URL"))
             .or(llm.url)
@@ -900,6 +944,7 @@ impl Extractor {
             aip_model: None,
             backend,
             usage: Arc::default(),
+            cli: cli_for,
         }))
     }
 
@@ -1233,7 +1278,7 @@ impl Extractor {
             Api::Anthropic => true,
             Api::OpenAi => self.backend == "openrouter" && claude_version(&self.model).is_some(),
             Api::Bedrock => thinks_unasked(&self.model),
-            Api::Ollama => false,
+            Api::Ollama | Api::Command => false,
         };
         sends.then(|| thinking_off(&self.model))
     }
@@ -1374,6 +1419,16 @@ impl Extractor {
                                   "options": options});
                 (format!("{}/api/chat", self.url), body)
             }
+            // What the CLI reads, as a chat request: what the model-call cache keeps the reply under.
+            Api::Command => {
+                let mut messages = vec![];
+                if let Some(s) = system {
+                    messages.push(json!({"role": "system", "content": s}));
+                }
+                messages.push(json!({"role": "user", "content": prompt}));
+                let body = json!({"model": self.model, "messages": messages});
+                (format!("command:{}", self.backend), body)
+            }
         };
         let mut body = body;
         if self.batch {
@@ -1417,6 +1472,10 @@ impl Extractor {
             let v = batch::ask(&self.url, key.as_deref(), &self.model, body.clone()).await?;
             let raw = v.to_string();
             (v, raw)
+        } else if let Some(cli) = &self.cli {
+            let v = command::ask(cli, &self.model, prompt, max_tokens <= QUICK_TOKENS).await?;
+            let raw = v.to_string();
+            (v, raw)
         } else {
             self.send(&url, &body, key.as_deref()).await?
         };
@@ -1452,7 +1511,7 @@ impl Extractor {
             return;
         }
         let stop = match self.api {
-            Api::OpenAi => &v["choices"][0]["finish_reason"],
+            Api::OpenAi | Api::Command => &v["choices"][0]["finish_reason"],
             Api::Anthropic => &v["stop_reason"],
             Api::Bedrock => &v["stopReason"],
             Api::Ollama => &v["done_reason"],
@@ -1477,7 +1536,7 @@ impl Extractor {
     /// The input and output tokens a reply reports.
     fn tokens_of(&self, v: &Value) -> (u64, u64) {
         let (read, wrote) = match self.api {
-            Api::OpenAi => (
+            Api::OpenAi | Api::Command => (
                 &v["usage"]["prompt_tokens"],
                 &v["usage"]["completion_tokens"],
             ),
@@ -1518,7 +1577,7 @@ impl Extractor {
     /// Of a reply's input tokens, those the provider read from its prompt cache.
     fn prompt_cache_read(&self, v: &Value) -> u64 {
         let n = match self.api {
-            Api::OpenAi => &v["usage"]["prompt_tokens_details"]["cached_tokens"],
+            Api::OpenAi | Api::Command => &v["usage"]["prompt_tokens_details"]["cached_tokens"],
             Api::Anthropic => &v["usage"]["cache_read_input_tokens"],
             Api::Bedrock => &v["usage"]["cacheReadInputTokens"],
             Api::Ollama => &v["prompt_eval_cached_count"],
@@ -1544,7 +1603,7 @@ impl Extractor {
             return false;
         }
         let stop = match self.api {
-            Api::OpenAi => &v["choices"][0]["finish_reason"],
+            Api::OpenAi | Api::Command => &v["choices"][0]["finish_reason"],
             Api::Anthropic => &v["stop_reason"],
             Api::Bedrock => &v["stopReason"],
             Api::Ollama => &v["done_reason"],
@@ -1566,7 +1625,7 @@ impl Extractor {
         }
         if let Some(k) = key {
             req = match self.api {
-                Api::OpenAi | Api::Bedrock | Api::Ollama => req.bearer_auth(k),
+                Api::OpenAi | Api::Bedrock | Api::Ollama | Api::Command => req.bearer_auth(k),
                 Api::Anthropic => req
                     .header("x-api-key", k)
                     .header("anthropic-version", "2023-06-01"),
@@ -1660,7 +1719,7 @@ impl Extractor {
         // A reply may open with blocks that aren't its answer (a Claude 5 model's thinking): the text is the
         // text blocks', in order.
         let text: String = match self.api {
-            Api::OpenAi => v["choices"][0]["message"]["content"]
+            Api::OpenAi | Api::Command => v["choices"][0]["message"]["content"]
                 .as_str()
                 .unwrap_or_default()
                 .into(),
@@ -1684,13 +1743,13 @@ impl Extractor {
         // that thinks spent the cap thinking before it wrote a word.
         if text.is_empty() {
             let stop = match self.api {
-                Api::OpenAi => &v["choices"][0]["finish_reason"],
+                Api::OpenAi | Api::Command => &v["choices"][0]["finish_reason"],
                 Api::Anthropic => &v["stop_reason"],
                 Api::Bedrock => &v["stopReason"],
                 Api::Ollama => &v["done_reason"],
             };
             let stop = stop.as_str().unwrap_or("none given");
-            if self.api == Api::OpenAi
+            if matches!(self.api, Api::OpenAi | Api::Command)
                 && stop == "stop"
                 && v["choices"][0]["message"]["content"].is_string()
             {

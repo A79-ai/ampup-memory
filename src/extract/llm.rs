@@ -3,8 +3,13 @@
 //! advice, judging, routing, dreaming, summarising) whose own variable (`AMPUP_MEMORY_EXTRACT`,
 //! `AMPUP_MEMORY_ADVICE`, ...) names none; a role's own variables always win.
 //!
-//! - `AMPUP_MEMORY_LLM`: `ollama` (a local Ollama, through its own chat API), any backend `AMPUP_MEMORY_EXTRACT`
-//!   takes (`openai` for any OpenAI-compatible server: LM Studio, llama.cpp's server, vLLM), or `off`.
+//! - `AMPUP_MEMORY_LLM`: `ollama` (a local Ollama, through its own chat API), `gemini` (a Gemini API key,
+//!   `GEMINI_API_KEY` or `GOOGLE_API_KEY`), `claude` or `codex` (the coding agent's CLI the person is signed in to,
+//!   run for each call: [`super::command`]), `command` (`claude`, `codex` or any command line
+//!   `AMPUP_MEMORY_LLM_COMMAND` names), any backend `AMPUP_MEMORY_EXTRACT` takes (`openai` for any
+//!   OpenAI-compatible server: LM Studio, llama.cpp's server, vLLM), or `off`.
+//! - `AMPUP_MEMORY_LLM_COMMAND`: the command `command` runs (default: `claude`, else `codex`, whichever is
+//!   installed). Set alone, it means `command`.
 //! - `AMPUP_MEMORY_LLM_MODEL`: one model for every role, the strong ones too (default for `ollama`:
 //!   [`OLLAMA_MODEL`]; for another backend, its own defaults per role).
 //! - `AMPUP_MEMORY_LLM_URL`: the server's base URL (default for `ollama`: [`OLLAMA_URL`]). Set alone, it means
@@ -37,6 +42,14 @@ pub const OLLAMA_MODEL: &str = "qwen2.5:3b";
 /// for the reply.
 pub const OLLAMA_CONTEXT: u32 = 32_768;
 
+/// Google's OpenAI-compatible endpoint for the Gemini API, which a Gemini API key reaches.
+pub const GEMINI_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+/// The Gemini model each call goes to unless `AMPUP_MEMORY_LLM_MODEL` (or a role's `_MODEL`) names another.
+pub const GEMINI_MODEL: &str = "gemini-3.8-flash";
+/// The Gemini model the memory learns with (compiling, learning advice, dreaming over notes): Google's alias for
+/// its current Pro model.
+pub const GEMINI_STRONG_MODEL: &str = "gemini-pro-latest";
+
 /// The switch: a backend, and what it is reached with.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Llm {
@@ -47,6 +60,9 @@ pub struct Llm {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// For `command`: the CLI (`claude`, `codex`, kept as the path it was found at) or command line it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
 }
 
 /// What `serve --local` read from its `llm.json` (or was told at its first run), for this process.
@@ -59,11 +75,19 @@ fn var(k: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// The switch the environment sets, else the one `serve --local` saved, with `AMPUP_MEMORY_LLM_MODEL` and
-/// `_KEY` over the saved ones; None where neither sets one.
+/// The backend the environment's switch names: `AMPUP_MEMORY_LLM`, else `openai` where `AMPUP_MEMORY_LLM_URL` is
+/// set, else `command` where `AMPUP_MEMORY_LLM_COMMAND` is.
+fn env_provider() -> Option<String> {
+    var("AMPUP_MEMORY_LLM")
+        .or_else(|| var("AMPUP_MEMORY_LLM_URL").map(|_| "openai".into()))
+        .or_else(|| var("AMPUP_MEMORY_LLM_COMMAND").map(|_| "command".into()))
+        .map(|p| p.to_ascii_lowercase())
+}
+
+/// The switch the environment sets, else the one `serve --local` saved, with `AMPUP_MEMORY_LLM_MODEL`, `_KEY` and
+/// `_COMMAND` over the saved ones; None where neither sets one.
 pub fn configured() -> Option<Llm> {
-    let provider =
-        var("AMPUP_MEMORY_LLM").or_else(|| var("AMPUP_MEMORY_LLM_URL").map(|_| "openai".into()));
+    let provider = env_provider();
     let (provider, base) = match provider {
         Some(p) => (p, Llm::default()),
         // "No learning", chosen while there was no key: an OpenRouter key set since turns the default on.
@@ -80,7 +104,15 @@ pub fn configured() -> Option<Llm> {
         url: var("AMPUP_MEMORY_LLM_URL").or(base.url),
         model: var("AMPUP_MEMORY_LLM_MODEL").or(base.model),
         key: var("AMPUP_MEMORY_LLM_KEY").or(base.key),
+        command: var("AMPUP_MEMORY_LLM_COMMAND").or(base.command),
     })
+}
+
+/// Whether the one switch decides where model calls go: the environment sets it, or `serve --local` read a choice
+/// from `llm.json` (even one an OpenRouter key set since overrides, [`configured`]). Then no other key in the
+/// environment is reached for (a decisions model, say).
+pub fn chosen() -> bool {
+    env_provider().is_some() || SAVED.get().is_some()
 }
 
 /// The context Ollama is asked to load the model with (`AMPUP_MEMORY_LLM_CONTEXT`).
@@ -140,14 +172,43 @@ pub fn saved(dir: &Path) -> Result<Option<Llm>> {
     read(dir)
 }
 
-/// A vendor's own key variable, for the backends that have one.
-fn vendor_key(provider: &str) -> Option<&'static str> {
+/// A vendor's own key variables, for the backends that have them: the first is the one a key alone in the
+/// environment chooses its vendor by ([`adopt_env`]); `GOOGLE_API_KEY`, set for many Google APIs, is read only
+/// where Gemini is chosen.
+fn vendor_keys(provider: &str) -> &'static [&'static str] {
     match provider {
-        "openrouter" | "openrouter-batch" => Some("OPENROUTER_API_KEY"),
-        "anthropic" => Some("ANTHROPIC_API_KEY"),
-        "openai" => Some("OPENAI_API_KEY"),
-        _ => None,
+        "openrouter" | "openrouter-batch" => &["OPENROUTER_API_KEY"],
+        "anthropic" => &["ANTHROPIC_API_KEY"],
+        "openai" => &["OPENAI_API_KEY"],
+        "gemini" => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        _ => &[],
     }
+}
+
+/// The key a vendor's variables hold, if any.
+fn vendor_key(provider: &str) -> Option<String> {
+    vendor_keys(provider).iter().find_map(|k| var(k))
+}
+
+/// `command`'s CLI or command line, as it is saved: `claude` or `codex` (the name `AMPUP_MEMORY_LLM` gives, or
+/// `AMPUP_MEMORY_LLM_COMMAND`) kept as the path it is found at, since a background service's PATH may not reach
+/// it; a command line as it is. None for any other backend, and where neither CLI is installed.
+fn command_of(provider: &str) -> Option<String> {
+    let named = var("AMPUP_MEMORY_LLM_COMMAND")
+        .or_else(|| matches!(provider, "claude" | "codex").then(|| provider.to_string()));
+    if !matches!(provider, "command" | "claude" | "codex") {
+        return None;
+    }
+    let line = named.or_else(|| {
+        ["claude", "codex"]
+            .into_iter()
+            .find(|n| super::command::find(n).is_some())
+            .map(String::from)
+    })?;
+    Some(match super::command::Cli::parse(&line) {
+        super::command::Cli::Claude(p) | super::command::Cli::Codex(p) => p.display().to_string(),
+        super::command::Cli::Shell(l) => l,
+    })
 }
 
 /// For a server that runs without this environment (`ampup-memory service install`): keeps the model this
@@ -159,22 +220,30 @@ fn vendor_key(provider: &str) -> Option<&'static str> {
 /// the environment names no model.
 pub fn adopt_env(dir: &Path) -> Result<Option<String>> {
     let saved = read(dir)?;
-    let provider =
-        var("AMPUP_MEMORY_LLM").or_else(|| var("AMPUP_MEMORY_LLM_URL").map(|_| "openai".into()));
-    let want = match provider {
+    let want = match env_provider() {
         Some(p) => {
-            let p = p.to_ascii_lowercase();
-            let key = var("AMPUP_MEMORY_LLM_KEY").or_else(|| vendor_key(&p).and_then(var));
+            let key = var("AMPUP_MEMORY_LLM_KEY").or_else(|| vendor_key(&p));
+            let command = command_of(&p);
             Llm {
                 url: var("AMPUP_MEMORY_LLM_URL"),
                 model: var("AMPUP_MEMORY_LLM_MODEL"),
-                key: if p == "off" { None } else { key },
-                provider: p,
+                key: if p == "off" || command.is_some() {
+                    None
+                } else {
+                    key
+                },
+                // `claude` and `codex` are `command` with that CLI.
+                provider: if command.is_some() {
+                    "command".into()
+                } else {
+                    p
+                },
+                command,
             }
         }
         None => {
-            let vendors = ["openrouter", "anthropic", "openai"];
-            let has = |p: &str| vendor_key(p).and_then(var);
+            let vendors = ["openrouter", "anthropic", "openai", "gemini"];
+            let has = |p: &str| vendor_keys(p).first().and_then(|k| var(k));
             let chosen = saved.as_ref().map(|s| s.provider.as_str());
             match chosen {
                 // The vendor chosen before: its key refreshed, its model and URL kept.
@@ -188,6 +257,7 @@ pub fn adopt_env(dir: &Path) -> Result<Option<String>> {
                         key: has(p),
                         model: var("AMPUP_MEMORY_LLM_MODEL"),
                         url: None,
+                        command: None,
                     },
                     None => return Ok(None),
                 },
@@ -197,7 +267,7 @@ pub fn adopt_env(dir: &Path) -> Result<Option<String>> {
                             "model: keeping {p}, chosen before ({}), not {} from {}: set AMPUP_MEMORY_LLM={v} to switch",
                             file(dir).display(),
                             v,
-                            vendor_key(v).unwrap_or_default()
+                            vendor_keys(v).first().copied().unwrap_or_default()
                         )
                     }));
                 }
@@ -223,7 +293,13 @@ pub fn describe(l: &Llm) -> String {
     if l.provider == "off" {
         return "none (memory is kept and searched, nothing is extracted)".into();
     }
-    let mut s = l.provider.clone();
+    let mut s = match &l.command {
+        Some(c) if l.provider == "command" => format!(
+            "{} (signed in as you are)",
+            super::command::Cli::parse(c).describe()
+        ),
+        _ => l.provider.clone(),
+    };
     if let Some(m) = &l.model {
         s += &format!(" {m}");
     }
@@ -262,7 +338,9 @@ async fn ollama_models(base: &str) -> Option<Vec<String>> {
 
 /// How to turn learning on, for a server that has no model and asks no one.
 pub const HOW: &str = "to learn from what it keeps, set OPENROUTER_API_KEY (or AMPUP_MEMORY_LLM=openai with \
-OPENAI_API_KEY, or anthropic with ANTHROPIC_API_KEY), or run Ollama and set AMPUP_MEMORY_LLM=ollama (model \
+OPENAI_API_KEY, anthropic with ANTHROPIC_API_KEY, or gemini with GEMINI_API_KEY); or AMPUP_MEMORY_LLM=claude or \
+codex to use the Claude Code or Codex you are signed in to (or command, with AMPUP_MEMORY_LLM_COMMAND naming a \
+command that reads a prompt on stdin and answers on stdout); or run Ollama and set AMPUP_MEMORY_LLM=ollama (model \
 qwen2.5:3b unless AMPUP_MEMORY_LLM_MODEL names another); or run `ampup-memory serve --local` (or, for the background \
 service, `ampup-memory service install`) in a terminal to choose";
 
@@ -279,7 +357,7 @@ pub async fn first_run(dir: &Path) -> Result<()> {
         let _ = SAVED.set(s);
     }
     if decided {
-        check_ollama().await;
+        announce().await;
         return Ok(());
     }
     use std::io::IsTerminal;
@@ -291,10 +369,30 @@ pub async fn first_run(dir: &Path) -> Result<()> {
     }
     let base = var("AMPUP_MEMORY_LLM_URL").unwrap_or_else(|| OLLAMA_URL.into());
     let ollama = ollama_models(&base).await;
+    let clis: Vec<&str> = ["claude", "codex"]
+        .into_iter()
+        .filter(|n| super::command::find(n).is_some())
+        .collect();
     eprintln!(
         "\nAmpUp Memory learns facts and advice from what it keeps with a language model, and none is set up.\n  \
-         1. Paste an API key (OpenRouter, OpenAI or Anthropic)\n  2. {}\n  3. Continue without learning: memory \
-         is kept and searched by keyword and meaning, nothing is extracted",
+         1. Paste an API key (OpenRouter, OpenAI, Anthropic or Gemini)\n  2. {}\n  3. {}\n  4. Continue without \
+         learning: memory is kept and searched by keyword and meaning, nothing is extracted",
+        match &clis[..] {
+            [] => "Use the Claude Code or Codex you are signed in to (neither is installed here)"
+                .to_string(),
+            c => format!(
+                "Use the {} you are signed in to: each model call runs it, with no tools (slower than a key; \
+                 your plan's usage applies)",
+                c.iter()
+                    .map(|n| if *n == "claude" {
+                        "Claude Code"
+                    } else {
+                        "Codex"
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            ),
+        },
         match &ollama {
             Some(m) if m.is_empty() => format!(
                 "Use Ollama on this machine (it answers at {base} but has no model: `ollama pull {OLLAMA_MODEL}`)"
@@ -306,8 +404,28 @@ pub async fn first_run(dir: &Path) -> Result<()> {
             ),
         }
     );
-    let choice = ask("Choose 1, 2 or 3 [3]: ")?;
+    let choice = ask("Choose 1, 2, 3 or 4 [4]: ")?;
     let llm = match choice.as_deref().map(str::trim) {
+        Some("2") if !clis.is_empty() => {
+            let cli = match &clis[..] {
+                [one] => one.to_string(),
+                _ => ask("Which: claude or codex [claude]: ")?
+                    .map(|a| a.trim().to_ascii_lowercase())
+                    .filter(|a| a == "codex")
+                    .unwrap_or_else(|| "claude".into()),
+            };
+            Llm {
+                provider: "command".into(),
+                command: super::command::find(&cli).map(|p| p.display().to_string()),
+                ..Default::default()
+            }
+        }
+        Some("2") => {
+            eprintln!(
+                "Neither Claude Code nor Codex is installed: continuing without learning (asked again next time)"
+            );
+            return Ok(());
+        }
         Some("1") => {
             let key = ask_hidden("Key (not shown): ")?.trim().to_string();
             let provider = match key.as_str() {
@@ -315,9 +433,12 @@ pub async fn first_run(dir: &Path) -> Result<()> {
                 k if k.starts_with("sk-or-") => Some("openrouter".to_string()),
                 k if k.starts_with("sk-ant-") => Some("anthropic".to_string()),
                 k if k.starts_with("sk-") => Some("openai".to_string()),
-                _ => ask("Whose key is it: openrouter, openai or anthropic? ")?
+                k if k.starts_with("AIza") => Some("gemini".to_string()),
+                _ => ask("Whose key is it: openrouter, openai, anthropic or gemini? ")?
                     .map(|a| a.trim().to_ascii_lowercase())
-                    .filter(|a| ["openrouter", "openai", "anthropic"].contains(&a.as_str())),
+                    .filter(|a| {
+                        ["openrouter", "openai", "anthropic", "gemini"].contains(&a.as_str())
+                    }),
             };
             let Some(provider) = provider else {
                 eprintln!("No key saved: continuing without learning (asked again next time)");
@@ -329,7 +450,7 @@ pub async fn first_run(dir: &Path) -> Result<()> {
                 ..Default::default()
             }
         }
-        Some("2") => {
+        Some("3") => {
             let models = ollama.clone().unwrap_or_default();
             let model = match models.len() {
                 0 => OLLAMA_MODEL.to_string(),
@@ -360,7 +481,7 @@ pub async fn first_run(dir: &Path) -> Result<()> {
                 provider: "ollama".into(),
                 url: var("AMPUP_MEMORY_LLM_URL"),
                 model: Some(model),
-                key: None,
+                ..Default::default()
             }
         }
         _ => Llm {
@@ -368,25 +489,67 @@ pub async fn first_run(dir: &Path) -> Result<()> {
             ..Default::default()
         },
     };
-    save(dir, llm)
+    save(dir, llm).await
 }
 
 /// Keeps `llm` in `dir/llm.json`, and this process uses it.
-fn save(dir: &Path, llm: Llm) -> Result<()> {
+async fn save(dir: &Path, llm: Llm) -> Result<()> {
     write(dir, &llm)?;
     eprintln!(
         "Saved in {} (delete it to be asked again; AMPUP_MEMORY_LLM and the other variables override it)",
         file(dir).display()
     );
     let _ = SAVED.set(llm);
+    announce().await;
     Ok(())
 }
 
-/// Says at start where Ollama is the backend and it doesn't answer, or hasn't the model.
-async fn check_ollama() {
-    let Some(l) = configured().filter(|l| l.provider == "ollama") else {
+/// Says at start where the model calls go: Ollama, where it doesn't answer or hasn't the model; a CLI, where it
+/// isn't installed; any other backend, with the models extraction and learning ask.
+async fn announce() {
+    let Some(l) = configured() else {
         return;
     };
+    if l.provider != "ollama" {
+        let (ex, learn) = (
+            super::Extractor::from_env(),
+            super::Extractor::advice_from_env(),
+        );
+        match ex {
+            Ok(Some(ex)) => {
+                let learn = match learn {
+                    Ok(Some(a)) if a.model() != ex.model() => format!(", {} to learn", a.model()),
+                    _ => String::new(),
+                };
+                match &ex.cli {
+                    Some(
+                        cli @ (super::command::Cli::Claude(p) | super::command::Cli::Codex(p)),
+                    ) if !p.is_file() => {
+                        eprintln!(
+                            "ampup-memory: model calls go to {}, which isn't installed at {}: extraction waits \
+                             for it; {HOW}",
+                            cli.name(),
+                            p.display()
+                        )
+                    }
+                    Some(cli) => eprintln!(
+                        "ampup-memory: every model call runs {} ({}{learn}; at most {} at once)",
+                        cli.describe(),
+                        ex.model(),
+                        super::command::parallel()
+                    ),
+                    None => eprintln!(
+                        "ampup-memory: every model call goes to {} ({}{learn})",
+                        ex.backend(),
+                        ex.model()
+                    ),
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("ampup-memory: no model: {e:#}"),
+        }
+        return;
+    }
     let base = l.url.clone().unwrap_or_else(|| OLLAMA_URL.into());
     let model = l.model.clone().unwrap_or_else(|| OLLAMA_MODEL.into());
     match ollama_models(&base).await {

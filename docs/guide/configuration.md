@@ -37,10 +37,13 @@ over the server's variables where both exist; a team's setting wins over its org
 | Variable | What it does |
 |---|---|
 | `OPENROUTER_API_KEY` | The default backend's key. With no model key at all, nothing is extracted, compiled or learned. |
-| `AMPUP_MEMORY_LLM` | One backend for every role below whose own variable names none: `ollama`, any `AMPUP_MEMORY_EXTRACT` value, or `off`. `serve --local` keeps a choice made at its first run in `llm.json` in its directory, under the variables. `service install` keeps the one in its environment there, key included, since the background service doesn't see your shell; so do `service save-model` and, where none is saved yet, a coding agent's session start that starts the local server. |
+| `AMPUP_MEMORY_LLM` | One backend for every role below whose own variable names none: `ollama`, `gemini`, `claude` or `codex` (the CLI you are signed in to), `command`, any `AMPUP_MEMORY_EXTRACT` value, or `off` ([models.md](models.md)). `serve --local` keeps a choice made at its first run in `llm.json` in its directory, under the variables. `service install` keeps the one in its environment there, key included, since the background service doesn't see your shell; so do `service save-model` and, where none is saved yet, a coding agent's session start that starts the local server. |
 | `AMPUP_MEMORY_LLM_MODEL`, `AMPUP_MEMORY_LLM_URL`, `AMPUP_MEMORY_LLM_KEY` | One model (the strong roles' too), base URL and key for it. `AMPUP_MEMORY_LLM_URL` alone means `openai` at that URL. |
 | `AMPUP_MEMORY_LLM_CONTEXT` (32768) | The context, in tokens, Ollama loads the model with. |
-| `AMPUP_MEMORY_EXTRACT` | The backend: `openrouter` (default with a key), `openrouter-batch`, `openai`, `anthropic`, `bedrock`, `vertex`, `cortex`, or `off`. |
+| `AMPUP_MEMORY_LLM_COMMAND` | For `command`: `claude`, `codex` or a command line that reads a prompt on stdin and answers on stdout. Set alone, it means `command`. |
+| `AMPUP_MEMORY_LLM_PARALLEL` (2) | How many CLI runs (`claude`, `codex`, `command`) go at once, across every role. |
+| `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | The `gemini` backend's key. A `GEMINI_API_KEY` alone is saved as the model, as other vendors' keys are; it never changes the embeddings. |
+| `AMPUP_MEMORY_EXTRACT` | The backend: `openrouter` (default with a key), `openrouter-batch`, `openai`, `anthropic`, `gemini`, `claude`, `codex`, `command`, `bedrock`, `vertex`, `cortex`, or `off`. |
 | `AMPUP_MEMORY_EXTRACT_MODEL`, `AMPUP_MEMORY_EXTRACT_URL`, `AMPUP_MEMORY_EXTRACT_KEY` (or `_KEY_FILE`), `AMPUP_MEMORY_EXTRACT_REGION` | The extraction model, endpoint, key and region. |
 | `AMPUP_MEMORY_COMPILE`, `AMPUP_MEMORY_COMPILE_MODEL`, `AMPUP_MEMORY_AIP_MODEL` | Compiling skills and AIP graphs (falls back to extraction's backend). `AMPUP_MEMORY_COMPILE=off` stops compiling. |
 | `AMPUP_MEMORY_ADVICE`, `AMPUP_MEMORY_ADVICE_MODEL` | Learning advice. `AMPUP_MEMORY_ADVICE=off` stops learning. |
@@ -60,6 +63,8 @@ Backends and their defaults:
 | `openai` | OpenAI-compatible chat (OpenAI, vLLM, LM Studio) | `gpt-5-mini` | `OPENAI_API_KEY` |
 | `ollama` | Ollama's own chat API at `http://localhost:11434`, with the context size each request needs | `qwen2.5:3b` (every role) | none |
 | `anthropic` | Anthropic Messages | `claude-haiku-5-5` (learning and compiling: `claude-opus-5-5`) | `ANTHROPIC_API_KEY` |
+| `gemini` | Google's OpenAI-compatible Gemini API | `gemini-3.8-flash` (learning and compiling: `gemini-pro-latest`) | `GEMINI_API_KEY`, else `GOOGLE_API_KEY` |
+| `claude`, `codex`, `command` | The CLI you are signed in to, run once a call with no tools ([models.md](models.md)) | `haiku` (learning: `opus`) for `claude`; the CLI's own for the rest | none |
 | `bedrock` | Amazon Bedrock Converse, in `AMPUP_MEMORY_EXTRACT_REGION` or `AWS_REGION` (`us-east-1`) | `us.anthropic.claude-haiku-4-5-20251001-v1:0` | `AWS_BEARER_TOKEN_BEDROCK` |
 | `vertex` | Vertex AI's OpenAI-compatible endpoint in `GCP_PROJECT` | `google/gemini-2.5-flash` | Google application default credentials |
 | `cortex` | Snowflake Cortex on `SNOWFLAKE_ACCOUNT` | `claude-sonnet-4-5` | `SNOWFLAKE_PAT` |
