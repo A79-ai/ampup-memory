@@ -328,3 +328,152 @@ async fn a_session_whose_run_kept_no_transcript_is_not_one_of_the_days_sessions(
     let (said, failed) = end("kept-session-3", false).await;
     assert!(failed && said.contains("the most a day"), "{said}");
 }
+
+/// A tool call on `port` with `key` as the bearer: the status, the tool's text and whether it failed.
+async fn keyed_tool(port: u16, key: Option<&str>, name: &str, args: Value) -> (u16, String, bool) {
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": name, "arguments": args}});
+    let mut req = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/mcp"))
+        // A front proxy forwards with the name callers reached it at, and who they were.
+        .header("host", "memory.example.com")
+        .header("x-forwarded-for", "203.0.113.9")
+        .json(&call);
+    if let Some(k) = key {
+        req = req.bearer_auth(k);
+    }
+    let res = req.send().await.unwrap();
+    let status = res.status().as_u16();
+    let v: Value = res.json().await.unwrap_or_default();
+    let text = v["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    (status, text, v["result"]["isError"] == json!(true))
+}
+
+#[tokio::test]
+async fn the_keyed_port_answers_the_orgs_keys_alone_and_never_as_its_admin() {
+    let dir = tempfile::tempdir().unwrap();
+    remember(dir.path(), "billing export", "priya").await;
+    let (port, keyed) = (free_port(), free_port());
+    let keyed_env = keyed.to_string();
+    let _server = serve_local(
+        dir.path(),
+        port,
+        &[("AMPUP_MEMORY_KEYED_PORT", keyed_env.as_str())],
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let admin = |body: Value| {
+        let http = http.clone();
+        async move {
+            let res = http
+                .post(format!("http://127.0.0.1:{port}/admin"))
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status().as_u16(), 200, "{}", res.text().await.unwrap());
+        }
+    };
+    let new_key = || {
+        format!(
+            "msk_{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+    };
+    let (reader, writer) = (new_key(), new_key());
+    // The local caller, the org's admin on its own port, makes the keys.
+    admin(json!({"op": "create_key", "name": "phone", "role": "reader", "key": reader})).await;
+    admin(json!({"op": "create_key", "name": "laptop", "role": "writer", "key": writer})).await;
+    let owner = json!({"query": "billing export owner"});
+    // No key, a key that is none of the org's, and a bearer that is no key at all: refused, never the local caller.
+    for (why, key) in [
+        ("no key", None),
+        ("an unknown key", Some(new_key())),
+        ("not a key", Some("hello".to_string())),
+    ] {
+        let (status, text, _) =
+            keyed_tool(keyed, key.as_deref(), "search_memory", owner.clone()).await;
+        assert_eq!(status, 401, "{why}");
+        assert!(!text.contains("priya"), "{why}: {text}");
+    }
+    // A reader key reads the memory and writes none of it.
+    let (status, text, _) = keyed_tool(keyed, Some(&reader), "search_memory", owner.clone()).await;
+    assert_eq!(status, 200);
+    assert!(text.contains("priya"), "{text}");
+    let (_, text, failed) = keyed_tool(
+        keyed,
+        Some(&reader),
+        "remember_memory",
+        json!({"source": "note:phone", "body": "the reader wrote this"}),
+    )
+    .await;
+    assert!(failed && text.contains("only reads"), "{text}");
+    // Neither key is the org's admin there, nor reaches the Studio, the admin routes or anyone else's memory.
+    for key in [&reader, &writer] {
+        for (path, body) in [
+            (
+                "/admin",
+                Some(
+                    json!({"op": "create_key", "name": "more", "role": "writer", "key": new_key()}),
+                ),
+            ),
+            ("/admin", Some(json!({"op": "show"}))),
+            ("/studio/", None),
+            ("/metrics", None),
+        ] {
+            let url = format!("http://127.0.0.1:{keyed}{path}");
+            let req = match &body {
+                Some(b) => http.post(&url).json(b),
+                None => http.get(&url),
+            };
+            let res = req.bearer_auth(key).send().await.unwrap();
+            let status = res.status().as_u16();
+            let text = res.text().await.unwrap();
+            assert!(status == 404, "{path}: {status} {text}");
+            assert!(
+                !text.contains("billing export") && !text.contains("laptop"),
+                "{path}: {text}"
+            );
+        }
+        let res = http
+            .post(format!("http://127.0.0.1:{keyed}/mcp"))
+            .bearer_auth(key)
+            .header("x-memstore-as", "ada@example.com")
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 403);
+    }
+    // A client set up with the served org names it, and is answered; another org is refused.
+    for (org, want) in [("default", 200), ("acme", 400)] {
+        let res = http
+            .post(format!("http://127.0.0.1:{keyed}/mcp?org={org}"))
+            .bearer_auth(&writer)
+            .header("x-memstore-org", org)
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), want, "{org}");
+    }
+    // A writer key writes, as the local caller would.
+    let (_, text, failed) = keyed_tool(
+        keyed,
+        Some(&writer),
+        "remember_memory",
+        json!({"source": "note:laptop", "body": "The deploy freeze starts on Friday."}),
+    )
+    .await;
+    assert!(!failed, "{text}");
+    // A revoked key is refused from its next request.
+    admin(json!({"op": "revoke_key", "name": "phone"})).await;
+    let (status, text, _) = keyed_tool(keyed, Some(&reader), "search_memory", owner.clone()).await;
+    assert_eq!(status, 401, "{text}");
+    // The local port is as it was: its caller needs no key.
+    assert!(search(port, "billing export owner").await.contains("priya"));
+}

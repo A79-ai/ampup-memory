@@ -208,6 +208,16 @@ enum Cmd {
         /// where an AmpUp Memory server already answers on the port
         #[arg(long, requires = "local")]
         background: bool,
+        /// With --local: also listen on 127.0.0.1:PORT for callers with one of the org's reader or writer keys only
+        /// (`apikey create --local-server`), never as this machine's admin and never without a key: for a front
+        /// proxy on this machine to forward to. The Studio and /admin are not served there
+        #[arg(
+            long,
+            value_name = "PORT",
+            env = "AMPUP_MEMORY_KEYED_PORT",
+            requires = "local"
+        )]
+        keyed_port: Option<u16>,
     },
     /// What `serve --local` reads by itself, with the credentials already on this machine (no account, no webhook):
     /// `add github OWNER/REPO [--since DATE]` (its issues and pull requests, through GITHUB_TOKEN or `gh auth
@@ -2361,21 +2371,30 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             groups,
             local: Some(dir),
             background: true,
+            keyed_port,
             ..
         } => {
             Scope::parse(scope)?;
             let dir = memstore::service::data_dir(dir)?;
-            return memstore::service::background(&dir, scope, *port, groups.as_deref()).await;
+            return memstore::service::background(
+                &dir,
+                scope,
+                *port,
+                groups.as_deref(),
+                *keyed_port,
+            )
+            .await;
         }
         Cmd::Serve {
             scope,
             port,
             groups,
             local: Some(dir),
+            keyed_port,
             ..
         } => {
             let groups = groups.as_deref().map_or(vec![], memstore::split_list);
-            return serve_local(dir, *port, Scope::parse(scope)?, groups).await;
+            return serve_local(dir, *port, Scope::parse(scope)?, groups, *keyed_port).await;
         }
         Cmd::Service(c) => {
             return match c {
@@ -4021,7 +4040,13 @@ fn local_index(dir: &std::path::Path) -> String {
 
 /// `memstore serve --local [DIR]`: everything under one directory on this machine. The one caller reads as
 /// the groups given, else `local`; memories shared with `group:local` (or `*`) are theirs.
-async fn serve_local(dir: &str, port: u16, scope: Scope, groups: Vec<String>) -> Result<()> {
+async fn serve_local(
+    dir: &str,
+    port: u16,
+    scope: Scope,
+    groups: Vec<String>,
+    keyed_port: Option<u16>,
+) -> Result<()> {
     // The default: the state directory, still ~/.memstore where moving it failed (memstore::naming).
     let dir = memstore::service::data_dir(dir)?;
     // A port already served (the background service, most likely) is said so, not a bind error after the start.
@@ -4077,6 +4102,7 @@ async fn serve_local(dir: &str, port: u16, scope: Scope, groups: Vec<String>) ->
             loopback_only: true,
             writes_here: true,
             sources_dir: Some(dir.clone()),
+            keyed_port,
             ..Default::default()
         },
     )
