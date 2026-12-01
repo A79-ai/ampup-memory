@@ -90,14 +90,15 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// `org` or `org:user`, each part a plain ACL id: what connectors turn into `group:<org>` or `user:<user>`.
+/// `org` or `org:user`, the org a plain ACL id and the user a person's id: what connectors turn into `group:<org>` or `user:<user>`.
 pub fn parse_group_ref(group_ref: &str) -> Option<(&str, Option<&str>)> {
     let (org, user) = match group_ref.split_once(':') {
         None => (group_ref, None),
         Some((o, u)) => (o, Some(u)),
     };
     let ok = |s: &str| !s.is_empty() && !s.contains(':') && is_acl_id(s);
-    (ok(org) && user.is_none_or(ok)).then_some((org, user))
+    let person = |s: &str| !s.is_empty() && !s.contains(':') && crate::auth::is_user_id(s);
+    (ok(org) && user.is_none_or(person)).then_some((org, user))
 }
 
 /// The events registering an installation, or none when it is already registered exactly so.

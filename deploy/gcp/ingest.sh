@@ -19,7 +19,7 @@ DS=${MEMSTORE_DATASET:-memstore_api}            # several installs can share a p
 CONN=${MEMSTORE_CONNECTION:-$R.memstore}
 LOAD_JOB=${MEMSTORE_LOAD_JOB:-memstore-load}
 [[ $DS =~ ^[A-Za-z0-9_]+$ && $CONN =~ ^[a-z0-9-]+\.[A-Za-z0-9_-]+$ && $LOAD_JOB =~ ^[a-z0-9-]+$ ]] || { echo "bad dataset, connection or job name"; exit 1; }
-[[ -z $DEFAULT_ACL || $DEFAULT_ACL =~ ^(\*|(user|group):[A-Za-z0-9_.@-]+)$ ]] || { echo "bad MEMSTORE_DEFAULT_ACL"; exit 1; }
+[[ -z $DEFAULT_ACL || $DEFAULT_ACL =~ ^(\*|user:[A-Za-z0-9_.@+-]+|group:[A-Za-z0-9_.@-]+)$ ]] || { echo "bad MEMSTORE_DEFAULT_ACL"; exit 1; }
 [[ $MODEL =~ ^[a-z0-9][a-z0-9.-]*$ ]] || { echo "bad model name"; exit 1; }
 CUTOFF=$(date -u +%Y-%m-%dT%H:%M:%S)
 BATCH=batch_$(date -u +%Y%m%d%H%M%S)_$RANDOM
@@ -39,7 +39,7 @@ WITH queued AS (
   FROM $DS.inbox WHERE added_at <= '$CUTOFF'),
 acls AS (  -- union of valid entries per episode; episodes with none are left out (fail closed)
   SELECT eid, ARRAY_AGG(DISTINCT a) AS acl FROM queued, UNNEST(eff) AS a
-  WHERE REGEXP_CONTAINS(a, r'^(\*|(user|group):[A-Za-z0-9_.@-]+)$') GROUP BY eid)
+  WHERE REGEXP_CONTAINS(a, r'^(\*|user:[A-Za-z0-9_.@+-]+|group:[A-Za-z0-9_.@-]+)$') GROUP BY eid)
 SELECT eid, ANY_VALUE(source) AS source, ANY_VALUE(body) AS body,
        UNIX_MICROS(COALESCE(MIN(occurred_at), MIN(added_at))) AS occ, ANY_VALUE(acls.acl) AS acl
 FROM queued JOIN acls USING (eid) GROUP BY eid;
@@ -84,6 +84,6 @@ gcloud run jobs execute "$LOAD_JOB" --project "$P" --region "$R" --args="load,/d
 # Rows skipped for having no ACL stay queued (and visible here) until someone gives them one.
 q "DELETE FROM $DS.inbox WHERE added_at <= '$CUTOFF' AND ARRAY_LENGTH(ARRAY(
      SELECT a FROM UNNEST(IF(ARRAY_LENGTH(acl) > 0, acl, IF('$DEFAULT_ACL' = '', [], ['$DEFAULT_ACL']))) AS a
-     WHERE REGEXP_CONTAINS(a, r'^(\\*|(user|group):[A-Za-z0-9_.@-]+)$'))) > 0"
+     WHERE REGEXP_CONTAINS(a, r'^(\\*|user:[A-Za-z0-9_.@+-]+|group:[A-Za-z0-9_.@-]+)$'))) > 0"
 gcloud storage rm -r "gs://$B/_corpora/$BATCH" --quiet
 echo "committed $BATCH"

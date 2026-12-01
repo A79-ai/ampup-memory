@@ -15935,10 +15935,11 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
 
 /// ACLs are stored comma-joined, so an entry must not be able to smuggle in a second one.
 fn validate_acl_entry(a: &str) -> Result<()> {
-    let ok_id = auth::is_acl_id;
+    // A person may be an email with a plus tag; a group or a role never is.
     let ok = a == "*"
         || match a.split_once(':') {
-            Some(("user" | "group" | "role", id)) => ok_id(id),
+            Some(("user", id)) => auth::is_user_id(id),
+            Some(("group" | "role", id)) => auth::is_acl_id(id),
             _ => false,
         };
     anyhow::ensure!(

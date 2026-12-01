@@ -478,7 +478,7 @@ static WRITING: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
 /// Where `who`'s notes go: their own advice, or, where they can't be named in an ACL (the one caller of a server
 /// that identifies no one), the scope's, for `acl`.
 pub fn space_for(who: &Principal) -> crate::advice::Space {
-    match crate::auth::is_acl_id(who.user()) {
+    match crate::auth::is_user_id(who.user()) {
         true => crate::advice::Space::mine(who.user()),
         false => crate::advice::Space::team(),
     }

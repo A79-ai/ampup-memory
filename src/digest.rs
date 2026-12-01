@@ -1326,7 +1326,7 @@ pub fn askers(log: &[Logged], week: Week) -> Vec<String> {
         if (is_session(l) || l.kind.as_deref() == Some("run"))
             && week.holds(l.asked_at)
             && l.asker.contains('@')
-            && crate::auth::acl::is_acl_id(&l.asker)
+            && crate::auth::acl::is_user_id(&l.asker)
         {
             out.insert(crate::auth::acl::norm_id(&l.asker));
         }

@@ -10590,9 +10590,9 @@ async fn act_as(
     named: &str,
 ) -> Result<(Principal, SignIn)> {
     let person = auth::norm_id(named.trim());
-    if !person.contains('@') || !auth::is_acl_id(&person) {
+    if !person.contains('@') || !auth::is_user_id(&person) {
         return Err(BadRequest(format!(
-            "x-memstore-as names a member by their email (letters, digits and . _ - @ $ only), not {named:?}"
+            "x-memstore-as names a member by their email (letters, digits and . _ - @ $ +), not {named:?}"
         ))
         .into());
     }
@@ -16748,7 +16748,7 @@ fn own_entry(who: &Principal) -> String {
     who.tokens()
         .iter()
         // Only one an ACL takes: a local or service caller's name ("service caller") isn't.
-        .find(|t| t.strip_prefix("user:").is_some_and(crate::auth::is_acl_id))
+        .find(|t| t.strip_prefix("user:").is_some_and(crate::auth::is_user_id))
         .cloned()
         .unwrap_or_else(|| "user:<their email>".into())
 }
@@ -16879,7 +16879,7 @@ fn own_acl(state: &State, who: &Principal, via: &SignIn, what: &str) -> Result<V
         ))
         .into());
     }
-    if crate::auth::is_acl_id(who.user()) {
+    if crate::auth::is_user_id(who.user()) {
         Ok(vec![format!("user:{}", who.user())])
     } else if state.fixed() && !who.groups().is_empty() {
         // The one caller of a server that identifies no one, by its groups: never `*`, which every reader would
@@ -18498,8 +18498,13 @@ async fn open_named(
     if !via.may_write() {
         return Ok(id.to_string());
     }
-    let Ok(acl) = own_acl(state, who, via, "session") else {
-        return Ok(id.to_string());
+    let acl = match own_acl(state, who, via, "session") {
+        Ok(acl) => acl,
+        // A person whose session can't be kept to them is told why here: left unopened, the step answered "no
+        // session that you started", which a client reads as one the memory already has. A key opens nothing and
+        // is refused by the step, as before.
+        Err(e) if via.is_person() || state.fixed() => return Err(e),
+        Err(_) => return Ok(id.to_string()),
     };
     let marked = via
         .recorded
@@ -19130,7 +19135,7 @@ fn import_acl(
             for e in &n {
                 let ok = *e == all
                     || e.strip_prefix("user:")
-                        .is_some_and(|u| auth::is_acl_id(u) && readers(u));
+                        .is_some_and(|u| auth::is_user_id(u) && readers(u));
                 if !ok {
                     return Err(bad(format!(
                         "acl names who reads the imported traces within {scope}: a member, user:<id>, or the whole \
@@ -20076,7 +20081,7 @@ async fn commit_note(
     let acl = match (scope, args["acl"].as_array().filter(|a| !a.is_empty())) {
         // A person's own memory is theirs alone, whatever was asked. A server that identifies no one has one
         // caller, the only one who reaches this scope.
-        (Scope::User(_), _) if crate::auth::is_acl_id(who.user()) => {
+        (Scope::User(_), _) if crate::auth::is_user_id(who.user()) => {
             vec![format!("user:{}", who.user())]
         }
         (Scope::User(_), _) if state.fixed() => vec!["*".to_string()],
