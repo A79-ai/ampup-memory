@@ -5,7 +5,9 @@
 //! there) and the same settings ([`carried_env`]) as `ampup-memory service install`'s service, so either one
 //! serves the memory the other kept. Where no model is saved yet, the first start saves the one the agent's
 //! environment names, as `service install` does (`ampup-memory service save-model`); the server itself never gets
-//! a key in its environment.
+//! a key in its environment. In personal mode it starts clean, as personal mode's own server starts the engine:
+//! HOME, PATH and the locale alone, embeddings local and telemetry off ([`PERSONAL_SETTINGS`]), and the model only
+//! the one `llm.json` already holds (a key in the agent's environment is never adopted).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -115,6 +117,7 @@ pub fn carried_env() -> (Vec<(String, String)>, Vec<String>) {
         "AMPUP_MEMORY_LLM_URL",
         "AMPUP_MEMORY_LLM_MODEL",
         "AMPUP_MEMORY_LLM_KEY",
+        "AMPUP_MEMORY_LLM_COMMAND",
         "AMPUP_MEMORY_URL",
         "AMPUP_MEMORY_TOKEN",
         "AMPUP_MEMORY_CONTEXT",
@@ -189,6 +192,19 @@ fn kept(name: &str) -> bool {
         || name.starts_with("LC_")
         || name.starts_with("XDG_")
 }
+
+/// The only variables a server started from here in personal mode gets from this environment, besides
+/// [`PERSONAL_SETTINGS`]: where home is, what runs, the locale. Personal mode's own server starts the engine the same
+/// way: no SENTRY_DSN, no deployment credential, no vendor key (the model's is in `llm.json`).
+fn personal_kept(name: &str) -> bool {
+    name == "HOME" || name == "PATH" || name == "LANG" || name.starts_with("LC_")
+}
+
+/// Set on a server started from here in personal mode: embeddings computed on this machine, no telemetry.
+pub const PERSONAL_SETTINGS: &[(&str, &str)] = &[
+    ("AMPUP_MEMORY_EMBED", "local"),
+    ("AMPUP_MEMORY_TELEMETRY", "off"),
+];
 
 /// Whether a session's start may start the local server: on unless [`AUTOSTART_VAR`] says no (in personal mode too:
 /// there it is how the memory comes up).
@@ -345,7 +361,14 @@ pub fn autostart() -> Result<Start> {
     if answers(port) {
         return Ok(Start::Answering);
     }
-    let model = save_model(&bin, &dir);
+    // In personal mode the model is the one personal mode's setup saved: a key that happens to be in an agent's
+    // environment is never adopted into `llm.json`.
+    let personal = personal();
+    let model = match personal {
+        true if std::fs::symlink_metadata(dir.join("llm.json")).is_ok() => Model::Kept,
+        true => Model::Missing,
+        false => save_model(&bin, &dir),
+    };
     // The starter's own lines (a server that stopped at once, a port taken meanwhile) go where the server's do.
     let log = std::fs::OpenOptions::new()
         .create(true)
@@ -355,9 +378,17 @@ pub fn autostart() -> Result<Start> {
     // The scope and port before `--local`, which would otherwise take the scope for its directory.
     cmd.args(["serve", "org", &port.to_string(), "--local", "--background"])
         .current_dir(&dir)
-        .env_clear()
-        .envs(std::env::vars().filter(|(k, _)| kept(k)))
-        .envs(carried_env().0)
+        .env_clear();
+    match personal {
+        // Personal mode: the clean environment personal mode's own server starts the engine with.
+        true => cmd
+            .envs(std::env::vars().filter(|(k, _)| personal_kept(k)))
+            .envs(PERSONAL_SETTINGS.iter().copied()),
+        false => cmd
+            .envs(std::env::vars().filter(|(k, _)| kept(k)))
+            .envs(carried_env().0),
+    };
+    cmd
         // The lock, held by the starter (its stdin) until it exits: once its server is ready, or it gave up.
         .stdin(held)
         .stdout(log.try_clone()?)
@@ -397,6 +428,14 @@ pub fn started_line(model: &Model) -> Option<String> {
         Model::Saved(what) => Some(format!(
             "AmpUp Memory started its local server ({url}) and saved the model it learns with from this \
              environment ({what}). Tell the user once, briefly, then carry on with their request."
+        )),
+        Model::Missing if personal() => Some(format!(
+            "AmpUp Memory started its local server ({url}) with no model: it keeps and searches memory but learns \
+             nothing until one is chosen. Tell the user once, briefly: `ampup-memory service save-model`, run with \
+             AMPUP_MEMORY_LLM set to the one they choose (gemini with GEMINI_API_KEY, claude or codex for the CLI \
+             they are signed in to, ollama, or openrouter, openai or anthropic with its key), saves it for the \
+             server's next start (https://docs.ampup.ai/ampup-memory/configuration#models). Then carry on with \
+             their request."
         )),
         Model::Missing => Some(format!(
             "AmpUp Memory started its local server ({url}) with no model: it keeps and searches memory but learns \
