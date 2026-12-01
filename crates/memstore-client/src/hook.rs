@@ -101,6 +101,8 @@ const DETACHED: &str = "AMPUP_MEMORY_HOOK_DETACHED";
 
 #[path = "advice_traces.rs"]
 mod advice_traces;
+#[path = "aider.rs"]
+pub mod aider;
 #[path = "index.rs"]
 pub mod index;
 #[path = "repo_advice.rs"]
@@ -1095,10 +1097,13 @@ pub enum Harness {
     Continue,
     Zed,
     Goose,
+    /// Aider: no hooks and no MCP; `ampup-memory-client aider` runs it with the hooks around it ([`aider`]), its
+    /// chat history the transcript and what the memory recalls a file it reads.
+    Aider,
 }
 
 impl Harness {
-    pub const ALL: [Harness; 20] = [
+    pub const ALL: [Harness; 21] = [
         Harness::ClaudeCode,
         Harness::Codex,
         Harness::Gemini,
@@ -1119,6 +1124,7 @@ impl Harness {
         Harness::Continue,
         Harness::Zed,
         Harness::Goose,
+        Harness::Aider,
     ];
 
     pub fn parse(s: &str) -> Result<Self> {
@@ -1143,6 +1149,7 @@ impl Harness {
             "continue" | "cn" => Harness::Continue,
             "zed" => Harness::Zed,
             "goose" => Harness::Goose,
+            "aider" => Harness::Aider,
             other => bail!("no harness {other:?}: {}", Harness::names()),
         })
     }
@@ -1175,6 +1182,7 @@ impl Harness {
             Harness::Continue => "continue",
             Harness::Zed => "zed",
             Harness::Goose => "goose",
+            Harness::Aider => "aider",
         }
     }
 
@@ -1213,6 +1221,7 @@ impl Harness {
             Harness::Continue => "Continue",
             Harness::Zed => "Zed",
             Harness::Goose => "Goose",
+            Harness::Aider => "Aider",
         }
     }
 
@@ -1224,8 +1233,8 @@ impl Harness {
                 json!({"additionalContext": context}).to_string()
             }
             Harness::Hermes => json!({"context": context}).to_string(),
-            // Kiro adds a hook's stdout to the context as it is.
-            Harness::Kiro => context.to_string(),
+            // Kiro adds a hook's stdout to the context as it is; Aider's launcher writes it into a file it reads.
+            Harness::Kiro | Harness::Aider => context.to_string(),
             Harness::Cline => json!({"cancel": false, "contextModification": context}).to_string(),
             // A step it adds to the conversation, which stays in it for the turns after.
             Harness::Antigravity => {
@@ -1272,6 +1281,7 @@ impl Harness {
                 | Harness::Kilo
                 | Harness::Antigravity
                 | Harness::OpenHands
+                | Harness::Aider
         )
     }
 

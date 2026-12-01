@@ -1,7 +1,8 @@
 //! `ampup-memory-client` (once `memstore-client`, still a link to it): what a person's machine runs to reach a
 //! team's memory, without the store and server that make `ampup-memory` hundreds of MB. Its commands are
 //! `ampup-memory`'s own, at the same names: `join` to sign in, `hooks install` to register the hooks in a
-//! coding agent, `hook` for a coding agent's hooks, `mcp` for the server's MCP endpoint over stdio, `doctor` to check it all.
+//! coding agent, `hook` for a coding agent's hooks, `mcp` for the server's MCP endpoint over stdio, `aider` to run Aider with
+//! the memory, `doctor` to check it all.
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -52,7 +53,7 @@ enum Cmd {
     /// Register AmpUp Memory's hooks and MCP server in a coding agent's user config: `hooks install --harness
     /// <agent>`, `hooks uninstall --harness <agent>`. The agents: codex, gemini, cursor, copilot, droid, qwen,
     /// hermes, kiro, devin, cline, opencode, amp, kilo and openhands; continue, zed and goose get the MCP server and
-    /// skills alone (Claude Code and Grok Bot install a plugin instead). The user's own entries are kept, each file
+    /// skills alone (Claude Code and Grok Bot install a plugin instead; Aider runs through `aider`). The user's own entries are kept, each file
     /// is backed up before its first change, and installing twice changes nothing
     Hooks {
         /// install or uninstall
@@ -88,6 +89,14 @@ enum Cmd {
     },
     /// The server's MCP endpoint over stdio, signed in as `join` left you. AMPUP_MEMORY_URL and AMPUP_MEMORY_TOKEN override
     Mcp,
+    /// Aider with the team memory: `ampup-memory-client aider [Aider's arguments]` opens a session and recalls
+    /// (for `--message`, the advice and facts for the task) into a file Aider reads, runs `aider`
+    /// (AMPUP_MEMORY_AIDER names another command), then ends the session with what Aider added to its chat history
+    Aider {
+        /// Aider's own arguments, passed on as they are
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Whether this machine's memory works: the server, who is signed in, the org and how the last hook went
     Doctor,
     /// One of the memory's named metrics as JSON, answered as you see the memory (AMPUP_MEMORY_URL, AMPUP_MEMORY_TOKEN
@@ -250,6 +259,7 @@ async fn run() -> Result<()> {
             dry_run,
         ),
         Cmd::Mcp => hook::bridge().await,
+        Cmd::Aider { args } => std::process::exit(hook::aider::run(&args)?),
         Cmd::Index {
             days,
             report_only,

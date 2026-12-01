@@ -3,8 +3,7 @@
 The plugin in [`plugins/ampup-memory`](../../plugins/ampup-memory) closes the learning loop in Claude Code with hooks, so
 it never depends on the model choosing to call a tool. The same hooks install into Codex, Gemini CLI, Cursor, Copilot,
 Factory Droid, Qwen Code, Hermes, Kiro, Devin, Cline, OpenCode, Kilo Code, Amp, Antigravity and OpenHands with one
-command;
-Continue, Zed and Goose get the MCP server and the skills.
+command; Continue, Zed and Goose get the MCP server and the skills, and Aider runs through `ampup-memory-client aider`.
 
 ## Claude Code
 
@@ -197,6 +196,14 @@ has none, and Goose's can't add to the context. Their skills have the agent open
 | continue | an item in `mcpServers` of `~/.continue/config.yaml` where it exists (none is created: one would replace the CLI's hub assistant), else `~/.continue/mcpServers/ampup-memory.json` (`CONTINUE_GLOBAL_DIR` moves both) | the rule `~/.continue/rules/ampup-memory.md`, always applied |
 | zed | `context_servers` in `~/.config/zed/settings.json`, its comments kept | a block in `~/.config/zed/AGENTS.md` |
 | goose | `extensions` in `~/.config/goose/config.yaml` | a block in `~/.config/goose/.goosehints` |
+
+Aider has no hooks and no MCP, so the client runs it instead: `ampup-memory-client aider [Aider's arguments]` (alias
+`aider` to it to make it the default). Before Aider starts it opens a session and writes what the memory recalls (facts
+about the repository; with `--message` or `--message-file`, the advice and facts for that task too) into a file passed
+to Aider as `--read`. When Aider exits, what it added to its chat history in that run (`.aider.chat.history.md` at the
+repository's root, else `--chat-history-file` or `AIDER_CHAT_HISTORY_FILE`) becomes the session's transcript and ends
+the session. In a chat, only the start recalls: Aider asks nothing between prompts. `AMPUP_MEMORY_AIDER` names the
+command to run if it isn't `aider`.
 
 The installer keeps everything else in those files, backs each up before its first change
 (`<file>.ampup-memory-backup`), and changes nothing when run twice. Codex's and Gemini CLI's transcripts are read for

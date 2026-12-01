@@ -271,7 +271,7 @@ enum Cmd {
     },
     /// Register memstore's hooks and MCP server in a coding agent: `ampup-memory hooks install --harness codex`
     /// (codex, gemini, cursor, copilot, droid, qwen, hermes, kiro, devin, cline, opencode, amp, kilo or openhands;
-    /// continue, zed and goose get the MCP server and skills alone; Claude Code and Grok Bot install a plugin). `uninstall` takes them out. `ampup-memory-client hooks` is the same
+    /// continue, zed and goose get the MCP server and skills alone; Claude Code and Grok Bot install a plugin; Aider runs through `ampup-memory aider`). `uninstall` takes them out. `ampup-memory-client hooks` is the same
     Hooks {
         /// install or uninstall
         action: String,
@@ -322,6 +322,14 @@ enum Cmd {
     /// The server's MCP endpoint over stdio, signed in as the CLI is (`ampup-memory join`): for MCP clients
     /// that start a command, such as the Claude Code plugin. AMPUP_MEMORY_URL and AMPUP_MEMORY_TOKEN override
     Mcp,
+    /// Aider with the team memory: `ampup-memory aider [Aider's arguments]` opens a session and recalls (for
+    /// `--message`, the advice and facts for the task) into a file Aider reads, runs `aider` (AMPUP_MEMORY_AIDER
+    /// names another command), then ends the session with what Aider added to its chat history
+    Aider {
+        /// Aider's own arguments, passed on as they are
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Whether this machine's memory works: the server and whether it's up, who is signed in and until when, the
     /// org, what the memory runs there (extraction, compiling, advice and its evidence bar), and how the last hook
     /// went. Exits non-zero when the server can't be used
@@ -2733,6 +2741,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             return Ok(());
         }
         Cmd::Mcp => return memstore::hook::bridge().await,
+        Cmd::Aider { args } => std::process::exit(memstore::hook::aider::run(args)?),
         Cmd::Doctor => return memstore::hook::doctor().await,
         Cmd::FactChecksEval { cases } => return fact_checks_eval(cases).await,
         Cmd::SupportBundle {
@@ -3530,6 +3539,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::FactChecksEval { .. }
         | Cmd::Hook { .. }
         | Cmd::Mcp
+        | Cmd::Aider { .. }
         | Cmd::Doctor
         | Cmd::Preflight(_)
         | Cmd::SupportBundle { .. }

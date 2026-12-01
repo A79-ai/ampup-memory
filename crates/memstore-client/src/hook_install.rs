@@ -30,7 +30,8 @@
 //! Agent Skills in its own skills directory, else a rules file of its own (Kiro's steering, Cline's rules), else a
 //! block in its own AGENTS.md (Codex). See [`skills`].
 //!
-//! Claude Code installs through its plugin (`/plugin install ampup-memory@ampup-memory`) instead.
+//! Claude Code installs through its plugin (`/plugin install ampup-memory@ampup-memory`) instead. Aider has no hooks
+//! and no MCP: `ampup-memory-client aider` runs it with the memory around it ([`crate::hook::aider`]).
 //!
 //! Everything else in those files is kept: the installer adds its own entries (every hook command it writes runs
 //! `ampup-memory hook … --harness <name>`, which is how it finds them again, `memstore`'s commands too) and backs a file up before its first
@@ -336,7 +337,7 @@ fn hooks_for(harness: Harness, url: Option<&str>, org: Option<&str>) -> Vec<(&'s
             )
         })
         .collect(),
-        // Hooks of their own shape (Hermes, Cline), a plugin's, or none (Continue, Zed, Goose).
+        // Hooks of their own shape (Hermes, Cline), a plugin's, or none (Continue, Zed, Goose, Aider).
         Harness::Hermes
         | Harness::Cline
         | Harness::Grok
@@ -345,7 +346,8 @@ fn hooks_for(harness: Harness, url: Option<&str>, org: Option<&str>) -> Vec<(&'s
         | Harness::Kilo
         | Harness::Continue
         | Harness::Zed
-        | Harness::Goose => vec![],
+        | Harness::Goose
+        | Harness::Aider => vec![],
         Harness::Codex => vec![
             (
                 "SessionStart",
@@ -592,6 +594,12 @@ pub fn apply_with(
         Harness::Grok => bail!(
             "Grok Bot runs no hooks that see the conversation: add the memory's MCP server as a custom connector \
              (<server>/mcp, signed in with OAuth) and the skills of ampup-memory-grok from {MARKETPLACE_REPO}"
+        ),
+        Harness::Aider => bail!(
+            "Aider runs no hooks and reaches no MCP server, so there is nothing to install: run it as \
+             `{} aider [its arguments]` (or alias aider to that), which recalls before it and records the session \
+             after",
+            crate::naming::CLIENT_BIN
         ),
         Harness::Droid => {
             // Its hooks.json is the map of events itself.

@@ -667,7 +667,7 @@ fn app(name: &str, base: &Path) -> Result<(Vars, Place)> {
 pub fn user_place(harness: Harness, home: &Path) -> Option<Place> {
     let config = super::xdg_config(home);
     Some(match harness {
-        Harness::ClaudeCode | Harness::Grok => return None,
+        Harness::ClaudeCode | Harness::Grok | Harness::Aider => return None,
         // Codex's only user skills directory is the shared one.
         Harness::Codex => Place::Block(home.join(".codex/AGENTS.md")),
         Harness::Gemini => Place::Skills(home.join(".gemini/skills")),
