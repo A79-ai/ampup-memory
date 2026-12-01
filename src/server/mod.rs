@@ -6585,12 +6585,19 @@ async fn handle(
         .get(hyper::header::ORIGIN)
         .and_then(|v| v.to_str().ok())
     {
-        let allowed = std::env::var("AMPUP_MEMORY_ALLOWED_ORIGINS").unwrap_or_default();
+        // A local server's own port (`serve --local`, not its keyed port) answers its caller as the org's admin,
+        // with no credential: of browser pages only the one it served itself (Studio) reaches it, whatever
+        // AMPUP_MEMORY_ALLOWED_ORIGINS says. That list is for pages and extensions that bring a credential: a
+        // keyed port's key, or a sign-in.
+        let own_port = state.loopback_only && keyed.is_none();
+        let allowed = match own_port {
+            true => String::new(),
+            false => std::env::var("AMPUP_MEMORY_ALLOWED_ORIGINS").unwrap_or_default(),
+        };
         // A page this local server served itself (Studio): its origin is exactly the address the request was sent
         // to, a loopback one (`addressed_to_this_machine` above). A page of any other origin, another port on
         // this machine included, sends its own `Origin`, which no page can set.
-        let same_origin = state.loopback_only
-            && keyed.is_none()
+        let same_origin = own_port
             && req
                 .headers()
                 .get(hyper::header::HOST)

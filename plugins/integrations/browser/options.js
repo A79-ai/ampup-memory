@@ -67,5 +67,7 @@ $("test").addEventListener("click", () => {
   const s = await chrome.storage.local.get(["url", "key"]);
   $("url").value = s.url || DEFAULT_URL;
   $("key").value = s.key || "";
-  $("origin").textContent = `AMPUP_MEMORY_ALLOWED_ORIGINS=${new URL(chrome.runtime.getURL("/")).origin}`;
+  const origin = new URL(chrome.runtime.getURL("/")).origin;
+  $("origin-personal").textContent = `ampup-memory-personal origins add ${origin}`;
+  $("origin").textContent = `AMPUP_MEMORY_ALLOWED_ORIGINS=${origin}`;
 })();

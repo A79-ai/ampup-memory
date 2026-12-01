@@ -43,8 +43,9 @@ names another org or team, changes the directory (members, teams, keys, settings
 jobs is refused, saying so. Any other server that identifies no one refuses every `/admin` op. A local server answers
 only requests addressed to 127.0.0.1, localhost or [::1] (`Host`, and `Origin` when a browser sends one), so a page
 that rebinds its own domain there is refused; of browser pages it answers only one it served itself (`Origin` is
-exactly `http://` + `Host`) and those `AMPUP_MEMORY_ALLOWED_ORIGINS` lists. A page of any other origin, another port on
-the machine included, can't drive it.
+exactly `http://` + `Host`), whatever `AMPUP_MEMORY_ALLOWED_ORIGINS` lists. A page of any other origin, another port on
+the machine included, can't drive it. The origins that variable lists (a browser extension's) reach the keyed port
+(`--keyed-port`) only, where every request carries one of the org's reader or writer keys.
 
 `ampup-memory identity check` reports what `serve` makes of the environment and exits non-zero when a part fails. Run
 it in a deploy's smoke step.

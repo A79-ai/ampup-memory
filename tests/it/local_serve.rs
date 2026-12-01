@@ -358,10 +358,15 @@ async fn the_keyed_port_answers_the_orgs_keys_alone_and_never_as_its_admin() {
     remember(dir.path(), "billing export", "priya").await;
     let (port, keyed) = (free_port(), free_port());
     let keyed_env = keyed.to_string();
+    // A browser extension's origin is listed for the keyed port; here, a page on another port of this machine.
+    let page = "https://localhost:8443";
     let _server = serve_local(
         dir.path(),
         port,
-        &[("AMPUP_MEMORY_KEYED_PORT", keyed_env.as_str())],
+        &[
+            ("AMPUP_MEMORY_KEYED_PORT", keyed_env.as_str()),
+            ("AMPUP_MEMORY_ALLOWED_ORIGINS", page),
+        ],
     )
     .await;
     let http = reqwest::Client::new();
@@ -460,6 +465,33 @@ async fn the_keyed_port_answers_the_orgs_keys_alone_and_never_as_its_admin() {
             .await
             .unwrap();
         assert_eq!(res.status().as_u16(), want, "{org}");
+    }
+    // A listed origin is the keyed port's: there it brings a key and is answered; on the local port, whose caller is
+    // the org's admin with no key, it is refused whatever the list says, as `text/plain` too (no preflight).
+    let res = http
+        .post(format!("http://127.0.0.1:{keyed}/mcp"))
+        .bearer_auth(&writer)
+        .header("origin", page)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    for ask in [
+        json!({"op": "show"}),
+        json!({"op": "create_key", "name": "page", "role": "writer", "key": new_key()}),
+    ] {
+        let res = http
+            .post(format!("http://127.0.0.1:{port}/admin"))
+            .header("origin", page)
+            .header("content-type", "text/plain")
+            .body(ask.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), 403, "{ask}");
+        let text = res.text().await.unwrap();
+        assert!(!text.contains("laptop"), "{text}");
     }
     // A writer key writes, as the local caller would.
     let (_, text, failed) = keyed_tool(

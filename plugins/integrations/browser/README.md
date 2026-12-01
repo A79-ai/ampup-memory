@@ -34,18 +34,26 @@ This is deliberate, and v1 keeps it that way:
 
 1. **Serve your memory with a keyed port.** The extension talks to an engine's keyed port, never to its own port:
    the engine's own port (8080 in personal mode) grants this machine's admin, so it answers no browser extension.
-   A personal server already runs one at its port + 1 (8081). By hand:
+   The engine refuses browser origins it isn't told about. The options page shows this browser's origin
+   (`chrome-extension://...` in Chrome, `moz-extension://...` in Firefox, different on each install), and
+   **Save and test** tells you when the server refuses it.
+
+   A personal server already runs a keyed port at its port + 1 (8081). Allow the extension's origin there, and it
+   restarts its engine with it:
+
+   ```sh
+   ampup-memory-personal origins add chrome-extension://<the extension's id>
+   ```
+
+   By hand, start the engine with the origin listed:
 
    ```sh
    AMPUP_MEMORY_ALLOWED_ORIGINS=chrome-extension://<the extension's id> \
      ampup-memory serve org 8080 --local ~/.ampup-memory --keyed-port 8081
    ```
 
-   The engine refuses browser origins it isn't told about. The options page shows this browser's origin
-   (`chrome-extension://...` in Chrome, `moz-extension://...` in Firefox, different on each install), and
-   **Save and test** tells you when the server refuses it. A personal server doesn't pass
-   `AMPUP_MEMORY_ALLOWED_ORIGINS` to the engine it starts yet: until it does, the engine has to be started with it
-   as above.
+   A listed origin reaches the keyed port only, with a key: the engine's own port refuses every browser origin but
+   Studio's, whatever the list says.
 
 2. **Make a key** through the engine's own port (an `/admin` `create_key` from this machine):
 
