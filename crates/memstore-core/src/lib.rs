@@ -9280,13 +9280,17 @@ impl Store {
     /// as the ledger's latest load has them.
     pub async fn system_storage(&self) -> Result<SystemStorage> {
         let t = self.table(SYSTEM_NS, LEDGER).await?;
-        let ledger = t.metadata().location().trim_end_matches('/').to_string();
+        let props = t.file_io().config().props().clone();
+        // A local store's ledger names the directory it was written in, which may since have moved.
+        let ledger = platform::located(t.metadata().location(), &props)
+            .trim_end_matches('/')
+            .to_string();
         Ok(SystemStorage {
             system: ledger
                 .rsplit_once('/')
                 .map_or(&*ledger, |(p, _)| p)
                 .to_string(),
-            props: t.file_io().config().props().clone(),
+            props,
             ledger,
         })
     }
@@ -14794,7 +14798,10 @@ pub async fn expire_history(
 /// which this leaves alone.)
 async fn sweep_local(catalog: &dyn Catalog, table: &Table, history: History) {
     let meta = table.metadata();
-    let Some(dir) = meta.location().strip_prefix("file://") else {
+    // Where the table is now: the directory it was written in may since have moved, and the old one, if it is still
+    // there, is another store's.
+    let location = platform::located(meta.location(), table.file_io().config().props());
+    let Some(dir) = location.strip_prefix("file://") else {
         return;
     };
     let ident = table.identifier();

@@ -207,6 +207,75 @@ async fn only_a_page_the_local_server_served_drives_its_admin_ops() {
     assert!(body.contains("billing export"), "{body}");
 }
 
+/// A local store's directory copied somewhere else (a backup restored, another laptop) is a store of its own. Its
+/// tables name the paths of the directory they were written in, so a copy could read the original's memory, or
+/// write its own into it: it reads and writes only its own files, whether the original is still there or gone.
+#[tokio::test]
+async fn a_copied_local_store_never_reads_or_writes_the_original() {
+    let root = tempfile::tempdir().unwrap();
+    let (original, copy) = (root.path().join("original"), root.path().join("copy"));
+    remember(&original, "billing export", "priya").await;
+    copy_dir(&original, &copy);
+    let before = files(&original);
+    // The original is still there: what the copy writes, and its server's background work, stays in the copy.
+    remember(&copy, "deploy freeze", "marco").await;
+    {
+        let port = free_port();
+        let _server = serve_local(&copy, port, &[]).await;
+        assert!(search(port, "deploy freeze owner").await.contains("marco"));
+    }
+    assert_eq!(files(&original), before, "the copy changed the original");
+    // The original gone: the copy still opens and reads its memory, from its own files.
+    let aside = root.path().join("aside");
+    std::fs::rename(&original, &aside).unwrap();
+    {
+        let port = free_port();
+        let _server = serve_local(&copy, port, &[]).await;
+        assert!(search(port, "billing export owner").await.contains("priya"));
+        assert!(search(port, "deploy freeze owner").await.contains("marco"));
+    }
+    assert!(!original.exists(), "the copy wrote where the original was");
+    // The original, back where it was, never sees the copy's memory.
+    std::fs::rename(&aside, &original).unwrap();
+    let port = free_port();
+    let _server = serve_local(&original, port, &[]).await;
+    assert!(search(port, "billing export owner").await.contains("priya"));
+    assert!(!search(port, "deploy freeze owner").await.contains("marco"));
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let path = e.path();
+        if path.is_dir() {
+            copy_dir(&path, &to.join(e.file_name()));
+        } else {
+            std::fs::copy(&path, to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// Every file under `dir` but the lock, with its contents.
+fn files(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                todo.push(path);
+            } else if path.file_name().is_some_and(|n| n != ".lock") {
+                out.insert(
+                    path.strip_prefix(dir).unwrap().to_path_buf(),
+                    std::fs::read(&path).unwrap(),
+                );
+            }
+        }
+    }
+    out
+}
+
 /// An MCP tool call: its text and whether it failed.
 async fn tool(port: u16, name: &str, args: Value) -> (String, bool) {
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
