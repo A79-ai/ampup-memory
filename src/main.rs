@@ -234,6 +234,54 @@ enum Cmd {
     /// (default 14) days
     #[command(subcommand)]
     Held(HeldCmd),
+    /// Import ChatGPT, claude.ai or Gemini conversations, or a folder of notes, into a local memory, so it starts
+    /// out knowing you
+    #[command(
+        long_about = "Import what you already have into a local memory (`serve --local`), so it starts out knowing you:
+  chatgpt  ChatGPT's data export (Settings > Data controls > Export data): the zip, its folder, or conversations.json
+  claude   claude.ai's data export (Settings > Privacy > Export data): the zip(s), their folder, or conversations.json
+  gemini   Gemini Apps activity from Google Takeout (My Activity, only Gemini Apps, as JSON): the zip, its folder,
+           or MyActivity.json
+  folder   A folder of Markdown or text notes, such as an Obsidian vault
+
+Each conversation (or note) becomes one episode, dated when it happened, under a stable source
+(chatgpt:<conversation id>, claude:<uuid>, gemini:<chat id>, file:<folder>/<path>), so importing the same export
+again adds nothing, and a conversation that grew since replaces its older text. Attachments are kept as references
+by name. Where a server owns the directory, they go to it (on --port, else AMPUP_MEMORY_LOCAL_PORT, else personal
+mode's port, else 8080), which keeps serving; where none does, they are written to the directory itself.
+
+Learning from them (extraction) happens in the server afterwards, in the background, with the model saved in
+<dir>/llm.json: the import says roughly what that costs, and with a paid provider asks before a big import (--yes
+doesn't ask)."
+    )]
+    Import {
+        /// What to import
+        #[arg(value_enum)]
+        kind: memstore::import::Kind,
+        /// The export (zip, folder or JSON file), or the folder of notes
+        path: PathBuf,
+        /// The `serve --local` directory [default: ~/.ampup-memory]
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// The port the server that owns the directory serves on
+        #[arg(long)]
+        port: Option<u16>,
+        /// Say what would be imported and what learning from it would cost; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Only what happened on or after this date (2024-03-14)
+        #[arg(long, value_name = "DATE")]
+        since: Option<String>,
+        /// At most this many conversations or notes, the newest first
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Don't ask before a big import with a paid model
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Your model's price, <input>,<output> in dollars per million tokens, for the cost estimate
+        #[arg(long, value_name = "IN,OUT")]
+        price: Option<String>,
+    },
     /// Open the Studio, the web page for looking at your memory, in a browser: the local server's
     /// (`serve --local` or the service) at http://127.0.0.1:<port>/studio/
     Studio {
@@ -2467,6 +2515,30 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             };
         }
         Cmd::Studio { port } => return memstore::service::studio(*port).await,
+        Cmd::Import {
+            kind,
+            path,
+            dir,
+            port,
+            dry_run,
+            since,
+            limit,
+            yes,
+            price,
+        } => {
+            return memstore::import::run(memstore::import::Args {
+                kind: *kind,
+                path: path.clone(),
+                dir: dir.clone(),
+                port: *port,
+                dry_run: *dry_run,
+                since: since.clone(),
+                limit: *limit,
+                yes: *yes,
+                price: price.clone(),
+            })
+            .await;
+        }
         Cmd::Held(c) => {
             return match c {
                 HeldCmd::List { local_server, json } => {
@@ -3558,6 +3630,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Sources(_)
         | Cmd::Studio { .. }
         | Cmd::Held(_)
+        | Cmd::Import { .. }
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)
