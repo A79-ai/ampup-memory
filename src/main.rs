@@ -1002,6 +1002,17 @@ enum HeldCmd {
         #[arg(long, value_name = "URL")]
         local_server: Option<String>,
     },
+    /// Approve an app's writes automatically, each checked first (none: show which apps' are)
+    Auto {
+        /// on or off
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+        /// The app: its held key's name, with or without `oauth_` (default: every app)
+        #[arg(long, value_name = "NAME")]
+        app: Option<String>,
+        #[arg(long, value_name = "URL")]
+        local_server: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2549,6 +2560,18 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 }
                 HeldCmd::Reject { id, local_server } => {
                     memstore::held_cli::decide(local_server.as_deref(), id, false).await
+                }
+                HeldCmd::Auto {
+                    state,
+                    app,
+                    local_server,
+                } => {
+                    memstore::held_cli::auto(
+                        local_server.as_deref(),
+                        state.as_deref().map(|s| s == "on"),
+                        app.as_deref(),
+                    )
+                    .await
                 }
             };
         }

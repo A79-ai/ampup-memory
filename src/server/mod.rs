@@ -38,6 +38,7 @@ mod episode_page;
 mod file_keys;
 mod governance;
 mod held;
+mod held_check;
 mod home;
 mod home_readers;
 mod index_notes;
@@ -8149,22 +8150,34 @@ async fn handle(
             && !(forget_route || close_route || facts_route || learn_route)
         {
             let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            return Ok(match held::note(&state, app, &args) {
-                Ok((id, said)) => reply(
-                    StatusCode::ACCEPTED,
-                    json!({"held": id, "approval": "waiting", "message": said}),
-                ),
-                Err(e) => match e.downcast_ref::<ToolError>() {
-                    Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
-                    None => {
-                        eprintln!("held /remember failed: {e:#}");
-                        reply(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            json!({"error": "the note couldn't be held"}),
-                        )
-                    }
+            let store = state.store.read().unwrap().clone();
+            return Ok(
+                match held::note(&state, &store, &who, &via, app, &args).await {
+                    Ok(held::Noted::Held(id, said)) => reply(
+                        StatusCode::ACCEPTED,
+                        json!({"held": id, "approval": "waiting", "message": said}),
+                    ),
+                    // Its app's writes are approved automatically: written as any other note's.
+                    Ok(held::Noted::Kept {
+                        episode,
+                        readers,
+                        said,
+                    }) => reply(
+                        StatusCode::OK,
+                        json!({"episode_id": episode, "scope": scope.to_string(), "readers": readers, "approval": "automatic", "message": said}),
+                    ),
+                    Err(e) => match e.downcast_ref::<ToolError>() {
+                        Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                        None => {
+                            eprintln!("held /remember failed: {e:#}");
+                            reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({"error": "the note couldn't be held"}),
+                            )
+                        }
+                    },
                 },
-            });
+            );
         }
         if !via.may_write() || writes == Writes::No {
             let why = if via.may_write() {
@@ -8988,7 +9001,7 @@ async fn handle(
             let store = state.store.read().unwrap().clone();
             let args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
             let done = match path.as_str() {
-                "/sessions/end" => held::end(&state, app, &args),
+                "/sessions/end" => held::end(&state, &store, &who, &via, app, &args).await,
                 _ => {
                     held::start(
                         &state,
@@ -11232,6 +11245,8 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "held_list",
     "held_approve",
     "held_reject",
+    "held_auto",
+    "held_check",
 ];
 
 /// The `/admin` ops a provisioner key may send ([`SignIn::provisioner`]). `set_schema` only as its handler
@@ -11718,7 +11733,7 @@ async fn directory_change(
     // What a local server's held keys wrote, waiting for its caller's approval (`held`).
     if matches!(
         req["op"].as_str(),
-        Some("held_list" | "held_approve" | "held_reject")
+        Some("held_list" | "held_approve" | "held_reject" | "held_auto" | "held_check")
     ) {
         return held::admin(state, &store, who, via, &req).await;
     }
@@ -15863,7 +15878,11 @@ async fn mcp(
                 }
                 // A held key's writes wait in the held queue for the person's approval (`held`).
                 "remember_memory" if let Some(app) = held => {
-                    held::note(state, app, args).map(|(_, said)| said)
+                    held::note(state, &store, who, via, app, args)
+                        .await
+                        .map(|n| match n {
+                            held::Noted::Held(_, said) | held::Noted::Kept { said, .. } => said,
+                        })
                 }
                 "start_session" if let Some(app) = held => held::start(
                     state,
@@ -15879,7 +15898,9 @@ async fn mcp(
                 .await
                 .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default()),
                 "end_session" if let Some(app) = held => {
-                    held::end(state, app, args).map(|v| v.to_string())
+                    held::end(state, &store, who, via, app, args)
+                        .await
+                        .map(|v| v.to_string())
                 }
                 // Its advice is a reader's, outside any session: nothing is routed into or kept of a held one.
                 "get_advice" if held.is_some() => {
