@@ -817,6 +817,10 @@ pub enum ApikeyCmd {
         /// writer key of its whole memory, taken on its keyed port (`serve --local --keyed-port`) only
         #[arg(long, value_name = "URL", conflicts_with_all = ["team", "sources", "personal"])]
         local_server: Option<String>,
+        /// With --local-server, a reader key whose writes are held: what it remembers and the sessions it records
+        /// wait for your approval (`ampup-memory held`) before they join the memory. For an app paired from elsewhere
+        #[arg(long, requires = "local_server")]
+        held: bool,
     },
     /// Hold an ingest key to source prefixes, or (--any) let it write any source again
     Sources {
@@ -1548,6 +1552,7 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
             sources,
             personal,
             local_server,
+            held,
         } => {
             let org = to.org_of(org)?;
             let role = directory::KeyRole::parse(role)?;
@@ -1584,6 +1589,7 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                     .map(crate::split_list)
                     .unwrap_or_default(),
                 personal: *personal,
+                held: *held,
             };
             to.change(change, false).await?;
             let server = Config::load()?
@@ -1600,6 +1606,12 @@ async fn apikey(to: &Target<'_>, cmd: &ApikeyCmd) -> Result<()> {
                     "\nThe key (shown once): {key}\nIt is taken on {}'s keyed port only (serve --local --keyed-port PORT), as\n  Authorization: Bearer {key}",
                     url.trim_end_matches('/')
                 );
+                if *held {
+                    println!(
+                        "It reads as a reader key; what it writes waits for your approval: `ampup-memory held list --local-server {}`",
+                        url.trim_end_matches('/')
+                    );
+                }
                 return Ok(());
             }
             println!(

@@ -443,12 +443,13 @@ impl Event {
             {
                 Some(k) => {
                     format!(
-                        "{} {} key {} for {}{}",
+                        "{} {}{} key {} for {}{}",
                         match (k.imported_user(), &k.owner) {
                             (Some(u), _) => format!("import a file key acting as {u} as"),
                             (None, Some(u)) => format!("create {u}'s personal"),
                             (None, None) => "create".into(),
                         },
+                        if k.held { "held " } else { "" },
                         k.role.as_str(),
                         k.name,
                         k.team
@@ -892,6 +893,11 @@ pub struct ServiceKey {
     /// it takes no personal key made without it ([`Directory::access`]).
     #[serde(skip)]
     pub minted: KeySignIn,
+    /// A reader key whose writes are held (a local server's, for a cloud app paired to it): it reads as any reader
+    /// does, and what it remembers and the sessions it records wait, outside the memory, until the local caller
+    /// approves them. It writes nothing itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 /// How the sign-in that made a personal key signed in to its org ([`ServiceKey::minted`]).
@@ -931,6 +937,10 @@ pub struct KeyDetail {
     /// A personal key's minting sign-in ([`ServiceKey::minted`]).
     #[serde(default, flatten)]
     pub minted: KeySignIn,
+    /// A held reader key ([`ServiceKey::held`]). Unversioned: an engine that doesn't know it folds the key as the
+    /// plain reader it also is, which only reads.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 impl KeyDetail {
@@ -1149,6 +1159,10 @@ pub struct SignIn {
     /// A viewer of the scope this request reads ([`Directory::reads_only`]): they only read, as a reader key does.
     /// Only the server sets it, once the scope is known.
     pub read_only: bool,
+    /// A held key's request on a local server's keyed port: the key's name, the app it was made for. It reads as a
+    /// reader (`read_only`); what it remembers and the sessions it records wait in the server's held queue until the
+    /// local caller approves them. Only the server sets it.
+    pub held: Option<String>,
 }
 
 impl SignIn {
@@ -1852,6 +1866,8 @@ struct SnapKey {
     owner: Option<String>,
     #[serde(default, flatten)]
     minted: KeySignIn,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    held: bool,
 }
 
 /// The directory folded from its log, and how much of the log that is.
@@ -2455,6 +2471,7 @@ impl Directory {
                                 imported_user,
                                 owner: k.owner.map(|u| user_id(&u)),
                                 minted: k.minted,
+                                held: k.held,
                             },
                         );
                     }
@@ -2523,6 +2540,7 @@ impl Directory {
                             imported_user: k.imported_user.clone(),
                             owner: k.owner.clone(),
                             minted: k.minted,
+                            held: k.held,
                         };
                         (n.clone(), key)
                     })
@@ -2610,6 +2628,7 @@ impl Directory {
                             imported_user: k.imported_user,
                             owner: k.owner,
                             minted: k.minted,
+                            held: k.held,
                         };
                         (n, key)
                     })
@@ -3832,6 +3851,10 @@ pub enum Change {
         /// writer of the whole org, and expires within [`PERSONAL_KEY_MAX_SECS`].
         #[serde(default)]
         personal: bool,
+        /// A held reader key ([`ServiceKey::held`]): a local server's, for an app whose writes wait for its
+        /// person's approval.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        held: bool,
     },
     /// Set what an org is held to ([`crate::limits`]): a field left out stays as it is, and null removes that limit.
     /// The operator's alone (an admin key, an operator, a provisioner key), never the org's own admins.
@@ -5197,9 +5220,16 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             key,
             sources,
             personal,
+            held,
             ..
         } => {
             let sources = key_sources(*role, sources)?;
+            // A held key reads the whole org as a reader does; what it writes waits for approval.
+            if *held && (*role != KeyRole::Reader || team.is_some() || *personal) {
+                invalid!(
+                    "a held key is a reader key of the whole org (role reader, no team, not personal): its writes wait for approval"
+                );
+            }
             let owner = match personal {
                 false => None,
                 true => {
@@ -5304,6 +5334,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                     None => KeySignIn::default(),
                 },
                 owner,
+                held: *held,
             };
             let mut e = ev("key.create").detail(&serde_json::to_string(&detail)?);
             e.team = team.clone();
@@ -5444,6 +5475,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                     imported_user: Some(user.clone()),
                     owner: None,
                     minted: KeySignIn::default(),
+                    held: false,
                 };
                 let mut e = ev("key.create").detail(&serde_json::to_string(&detail)?);
                 e.team = team.clone();

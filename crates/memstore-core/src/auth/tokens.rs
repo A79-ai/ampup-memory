@@ -392,6 +392,9 @@ pub struct OrgKey {
     /// A personal key's member: requests made with it run as them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// A held reader key (`ServiceKey::held`): its writes wait for its local server's approval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
     #[serde(skip)]
     pub sha256: String,
 }

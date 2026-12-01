@@ -229,6 +229,11 @@ enum Cmd {
     /// `logs [-f] [-n lines]`
     #[command(subcommand)]
     Service(ServiceCmd),
+    /// What the local server's held keys (apps paired to it from elsewhere) wrote, waiting for your approval before it
+    /// joins the memory: `list`, `approve ID`, `reject ID`. Unapproved, each is dropped after AMPUP_MEMORY_HELD_DAYS
+    /// (default 14) days
+    #[command(subcommand)]
+    Held(HeldCmd),
     /// Open the Studio, the web page for looking at your memory, in a browser: the local server's
     /// (`serve --local` or the service) at http://127.0.0.1:<port>/studio/
     Studio {
@@ -908,6 +913,32 @@ struct AgentArgs {
     /// One round, then exit
     #[arg(long)]
     once: bool,
+}
+
+#[derive(Subcommand)]
+enum HeldCmd {
+    /// What waits for approval, oldest first
+    List {
+        /// The local server, on its own port (default: this machine's, http://127.0.0.1:8080 or
+        /// AMPUP_MEMORY_LOCAL_PORT)
+        #[arg(long, value_name = "URL")]
+        local_server: Option<String>,
+        /// As JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write it into the memory, as if you had, dated when the app sent it and naming the app
+    Approve {
+        id: String,
+        #[arg(long, value_name = "URL")]
+        local_server: Option<String>,
+    },
+    /// Drop it unwritten
+    Reject {
+        id: String,
+        #[arg(long, value_name = "URL")]
+        local_server: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2421,6 +2452,19 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             };
         }
         Cmd::Studio { port } => return memstore::service::studio(*port).await,
+        Cmd::Held(c) => {
+            return match c {
+                HeldCmd::List { local_server, json } => {
+                    memstore::held_cli::list(local_server.as_deref(), *json).await
+                }
+                HeldCmd::Approve { id, local_server } => {
+                    memstore::held_cli::decide(local_server.as_deref(), id, true).await
+                }
+                HeldCmd::Reject { id, local_server } => {
+                    memstore::held_cli::decide(local_server.as_deref(), id, false).await
+                }
+            };
+        }
         Cmd::Index(IndexArgs {
             cmd: None,
             scope: Some(scope),
@@ -3494,6 +3538,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Service(_)
         | Cmd::Sources(_)
         | Cmd::Studio { .. }
+        | Cmd::Held(_)
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)

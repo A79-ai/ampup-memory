@@ -151,8 +151,10 @@ impl SignedIn {
             platform,
             tenant,
             read_only,
+            held,
         } = via.clone();
         if key.is_some()
+            || held.is_some()
             || provisioner.is_some()
             || platform.is_some()
             || tenant.is_some()
@@ -197,6 +199,7 @@ impl SignedIn {
             platform: None,
             tenant: None,
             read_only: self.read_only,
+            held: None,
         }
     }
 }
