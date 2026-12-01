@@ -1004,6 +1004,17 @@
     color: var(--ink-2);
     white-space: pre-wrap;
   }
+  .rs-group {
+    cursor: pointer;
+    user-select: none;
+  }
+  .rs-group:hover td {
+    color: var(--ink);
+  }
+  .rs-group .tree-caret {
+    vertical-align: middle;
+    margin-left: -4px;
+  }
   .rs-group td {
     padding-top: var(--s4);
     font-weight: 600;

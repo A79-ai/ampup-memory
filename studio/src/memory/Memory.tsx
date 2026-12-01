@@ -109,6 +109,12 @@ const LETTERS: Record<string, string> = {
   d: "graph",
 };
 
+/** A skill's name from its key in Skills' list: a repository's SKILL.md by its folder, a compiled one by its slug. */
+const skillName = (key: string) => {
+  const parts = key.split("/").filter((p) => p && p !== "SKILL.md");
+  return parts[parts.length - 1] ?? key;
+};
+
 /** `#/<name>`, and `/<rest>` after it when there's more to say. */
 const at = (name: string, rest = "") => `#/${name}${rest ? `/${rest}` : ""}`;
 
@@ -365,9 +371,10 @@ function sectionOf(f: Focus | null, start: Section): Section {
     case "graph":
       return f.kind;
     case "skill":
-      // A skill under `skills/` is the Skills page's; one elsewhere (a piece of advice under `advice/`) is read in
-      // the Explorer, beside its folders.
-      return f.path[0] === "skills" ? "skills" : "explorer";
+      // A skill under `skills/` is the Skills page's; one elsewhere (a piece of advice under `advice/`), or one
+      // opened from the tree's folder of its source (`skills/<source>/<key>`), is read in the Explorer, beside the
+      // tree.
+      return f.path[0] === "skills" && f.path.length < 3 ? "skills" : "explorer";
     case "folder":
       return f.path[0] === "skills"
         ? "skills"
@@ -1217,6 +1224,9 @@ export function MemoryStudio({
       )}
     </div>
   );
+  // A skill opened from the tree's folder of its source: `skills/<source>/<key>`.
+  const treeSkill =
+    focus?.kind === "skill" && focus.path[0] === "skills" && focus.path.length === 3;
   const crumbs = reveal && reveal.length > 0 && (
     <nav className="crumbs" aria-label="Location">
       <button onClick={() => go({ kind: "folder", path: [] })}>Memory</button>
@@ -1230,7 +1240,10 @@ export function MemoryStudio({
                 (focus?.kind === "entity" || focus?.kind === "skill") &&
                   i === reveal.length - 1
                   ? focus
-                  : { kind: "folder", path: reveal.slice(0, i + 1) },
+                  : // A source's folder under `skills/` is the tree's own: its crumb opens Skills, as `skills/`'s does.
+                    treeSkill && i > 0
+                    ? { kind: "repo-skills" }
+                    : { kind: "folder", path: reveal.slice(0, i + 1) },
               )
             }
           >
@@ -1240,7 +1253,9 @@ export function MemoryStudio({
               ? displayName(
                   focus.path[1] === "_" ? seg : `${focus.path[1]}:${seg}`,
                 )
-              : seg || "∅"}
+              : treeSkill && i === 2
+                ? skillName(seg)
+                : seg || "∅"}
           </button>
         </span>
       ))}
@@ -1319,6 +1334,7 @@ export function MemoryStudio({
                 onFocus={go}
                 reveal={reveal}
                 shown={drawer || (wide && !hostNav)}
+                groupSkills={can.repoSkills}
               />
             </div>
           </aside>

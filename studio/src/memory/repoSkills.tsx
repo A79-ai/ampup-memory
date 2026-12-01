@@ -166,7 +166,7 @@ function SourceMark({
 }
 
 /** Where the list groups compiled skills: they belong to no repository. */
-const COMPILED = "Compiled by the memory";
+export const COMPILED = "Compiled by the memory";
 
 const down = (t: Tally) => t.negative + t.very_negative;
 
@@ -1355,6 +1355,14 @@ export function RepoSkills({
   } | null>(null);
   const [next, setNext] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
+  // The groups (a repository's, the compiled ones) folded shut by hand: their header stays, their skills don't.
+  const [folded, setFolded] = useState<Set<string>>(() => new Set());
+  const fold = (group: string) =>
+    setFolded((f) => {
+      const n = new Set(f);
+      if (!n.delete(group)) n.add(group);
+      return n;
+    });
   const words = q.trim().toLowerCase();
   // The search, once typing pauses: each one reads the first page again.
   const [asked, setAsked] = useState("");
@@ -1532,8 +1540,17 @@ export function RepoSkills({
               </thead>
               {ordered.map(([group, skills]) => (
                 <tbody key={group}>
-                  <tr className="rs-group">
+                  <tr
+                    className="rs-group"
+                    tabIndex={0}
+                    aria-expanded={!folded.has(group)}
+                    onClick={() => fold(group)}
+                    onKeyDown={(e) => e.key === "Enter" && fold(group)}
+                  >
                     <td colSpan={3}>
+                      <span className={`tree-caret ${folded.has(group) ? "" : "open"}`}>
+                        <Icon name="chevron" size={12} />
+                      </span>
                       <SourceMark
                         origin={group === COMPILED ? "compiled" : "repo"}
                         size={13}
@@ -1541,7 +1558,7 @@ export function RepoSkills({
                       {group} <span className="muted">{skills.length}</span>
                     </td>
                   </tr>
-                  {skills.map((s) => (
+                  {!folded.has(group) && skills.map((s) => (
                     <tr
                       key={s.key}
                       className="rs-skill-row"
