@@ -7841,7 +7841,12 @@ async fn handle(
     let (who, via, acting) = match (&acting_as, who) {
         (Some(named), Some(w)) => {
             let named_scope = named_scope(&req_query).is_some();
-            let req = (route, path.as_str(), !advice_route);
+            // A tool call is recorded under its tool, as a caller's own is; a message that runs none, under nothing.
+            let used = match path == "/mcp" {
+                true => acting_tool_call(&body, true),
+                false => Some((route, !advice_route)),
+            };
+            let req = (route, path.as_str(), used);
             match acting_for(&state, req, (&w, &via), &scope, named_scope, named).await {
                 Ok((person, as_via)) => {
                     let acting = Some(person.user().to_string());
@@ -10579,6 +10584,15 @@ fn tool_call(body: &[u8]) -> Option<(&'static str, bool)> {
     Some((path, audit::MCP_WRITES.contains(&path)))
 }
 
+/// The MCP tool call a recorder key or a platform makes in a member's or a tenant's name, as its `key` row records
+/// it ([`tool_call`]): none for a message that runs no tool (a caller's own use records none either), nor, `acting`
+/// for a member, for a tool `mcp` refuses a key acting for one ([`ACTING_TOOLS`]).
+fn acting_tool_call(body: &[u8], acting: bool) -> Option<(&'static str, bool)> {
+    let (path, write) = tool_call(body)?;
+    let tool = path.strip_prefix("/mcp ").unwrap_or(path);
+    (!acting || ACTING_TOOLS.contains(&tool)).then_some((path, write))
+}
+
 /// The MCP lobby for a person who named no org and whom the directory holds in several orgs or none
 /// ([`lobby`]); `None` for anyone else, whose refusal stands.
 async fn mcp_lobby(
@@ -10972,11 +10986,12 @@ fn recorder_refusal<'a>(
 }
 
 /// The member a request names in `x-memstore-as` ([`act_as`]), and how they count as signed in, with the
-/// recorder key's use audited for them (`route`, a `write` or a read); or the answer refusing it (403, a 400 for
-/// a name that is no email, 500 with the directory unavailable), the refusal audited.
+/// recorder key's use audited for them (`used`: the route or MCP tool it is recorded under, and whether it writes;
+/// none, nothing is); or the answer refusing it (403, a 400 for a name that is no email, 500 with the directory
+/// unavailable), the refusal audited under `route`.
 fn acting_for<'a>(
     state: &'a State,
-    (route, path, write): (&'static str, &'a str, bool),
+    (route, path, used): (&'static str, &'a str, Option<(&'static str, bool)>),
     (w, via): (&'a Principal, &'a SignIn),
     scope: &'a Scope,
     named_scope: bool,
@@ -10986,13 +11001,14 @@ fn acting_for<'a>(
         match act_as(state, w, via, scope, named_scope, named).await {
             Ok((person, as_via)) => {
                 if let Some(k) = via.recorder_key()
+                    && let Some((used, write)) = used
                     && let Some((org, i)) = member_org(state, None, via, None).await
                 {
                     state.audit.key_use_as(
                         (&org, i),
                         &k.user(),
                         &scope.to_string(),
-                        route,
+                        used,
                         write,
                         person.user(),
                     );

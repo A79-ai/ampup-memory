@@ -442,20 +442,29 @@ pub(super) async fn enter(
         }
         _ => body,
     };
-    // The platform's use of its tenant, in the tenant's audit: for which member (none: the tenant itself).
-    if let Ok(f) = store.directory().await
+    // The platform's use of its tenant, in the tenant's audit: for which member (none: the tenant itself). A tool
+    // call under its tool, writing as the tool does; a message that runs none (or a tool refused a member) under
+    // nothing, as a caller's own.
+    let used = match req.path {
+        "/mcp" => super::acting_tool_call(&body, acting.is_some()),
+        _ => Some((
+            req.route,
+            !matches!(
+                req.path,
+                "/search" | "/query" | "/episode" | "/document" | "/me"
+            ),
+        )),
+    };
+    if let Some((used, write)) = used
+        && let Ok(f) = store.directory().await
         && let Some(o) = f.dir.orgs.get(&org)
     {
-        let write = !matches!(
-            req.path,
-            "/search" | "/query" | "/episode" | "/document" | "/me"
-        );
         let person = acting_or(&who, user.is_some());
         state.audit.key_use_as(
             (&org, o.created_at),
             &service_user(&platform),
             &format!("org:{org}"),
-            req.route,
+            used,
             write,
             &person,
         );
