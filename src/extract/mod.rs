@@ -61,6 +61,9 @@
 //! - `AMPUP_MEMORY_EXTRACT_PARALLEL`: requests in flight at once (default 8).
 //! - `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1` (or `on`, `true`): also extract the episodes the schema's `extract` section
 //!   doesn't name, with the prompt below. Unset, only what it names (and starter documents) is extracted.
+//! - `AMPUP_MEMORY_EXTRACT_JUDGE=off`: keep every fact a session's record gives. Unset, a decisions model on the
+//!   route extraction takes keeps only those worth a person's memory ([`worth`]): not a status true for an hour,
+//!   not what a session looked up about others, nothing private.
 //! - `AMPUP_MEMORY_MODEL_CACHE`: where replies are kept by the request that asked for them, so a request asked again
 //!   (a store rebuilt from the same inputs) costs nothing ([`cache`]).
 
@@ -80,6 +83,7 @@ pub mod goals;
 pub mod llm;
 mod statements;
 pub mod train_log;
+pub mod worth;
 
 use crate::{Closure, Episode, Extraction, FAILED_TRY, Fact, MAIN, Principal, Scope, Store};
 
@@ -3300,6 +3304,19 @@ async fn run_with(
                     _ => Known::default(),
                 };
                 let r = log.run(ex.found(schema, offer, listing, &ep, &known)).await;
+                // A session's record says much that is true for an hour: only what a decisions model judges
+                // worth a person's memory is kept ([`worth`]). Its other refusals go with the facts when none
+                // is left, so a record with nothing worth keeping is read, not tried again.
+                let r = match r {
+                    Ok((facts, codes, why, misses)) if ended_record(&ep, arrived) => {
+                        let facts = worth::keeping(&ep.episode_id, facts).await;
+                        match facts.is_empty() {
+                            true => Ok((facts, vec![], None, misses)),
+                            false => Ok((facts, codes, why, misses)),
+                        }
+                    }
+                    r => r,
+                };
                 log.verdict(match &r {
                     Ok((facts, refused, why, _)) => {
                         json!({"facts_kept": facts.len(), "facts_refused": refused.len(), "why_refused": why})
