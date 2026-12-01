@@ -550,11 +550,11 @@ export function Home({
   }, [one, admin]);
   const withAsks = admin && !!one?.activity?.by_day;
 
-  // The memory's totals, one figure each: the four folders a reader fills first.
+  // The memory's totals, one figure each: the folders a reader fills first (notes are left out: Advice is
+  // what the reader acts on).
   const totals = [
     { name: "sources", label: "Episodes" },
     { name: "entities", label: "Entities" },
-    { name: "notes", label: "Notes" },
     { name: "advice", label: "Advice" },
   ] as const;
 
@@ -916,7 +916,9 @@ function NewMemory({
           ) : (
             <p className="muted">
               Point it at this memory's <span className="mono">/mcp</span> endpoint, or install the
-              Claude Code plugin.
+              Claude Code plugin: <span className="mono">/plugin marketplace add A79-ai/ampup-memory</span>{" "}
+              in Claude Code, or in the Claude app <b>Add</b> → <b>Add marketplace</b> with{" "}
+              <span className="mono">https://github.com/A79-ai/ampup-memory</span>.
             </p>
           )}
         </li>

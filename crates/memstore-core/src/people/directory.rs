@@ -1436,6 +1436,11 @@ pub struct Settings {
     /// `AMPUP_MEMORY_NOTES_DREAM_ON` decides (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes_dream: Option<bool>,
+    /// Whether the dream prunes what the scope holds twice (`memstore::prune`: an older version of a coding agent's
+    /// session note that a newer version holds whole, retired with undo): true prunes, false leaves the scope as
+    /// it is. Unset, the server's `AMPUP_MEMORY_PRUNE` decides (`on`, the default, prunes; `dry-run` only plans and logs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune: Option<bool>,
     /// Whether a fact served in a session that the conversation shows wrong is flagged as its person's negative
     /// feedback (`memstore::served_checks`): true, flagged; false, not checked, and no flag it gave before is
     /// counted. Unset, the server's `AMPUP_MEMORY_SERVED_FACT_CHECKS` decides (`on` unless set).
@@ -1552,6 +1557,7 @@ impl Settings {
             && self.transcripts.is_none()
             && self.instructions.is_none()
             && self.notes_dream.is_none()
+            && self.prune.is_none()
             && self.fact_checks.is_none()
             && self.notes_decide.is_none()
             && self.reads.is_none()
@@ -1690,6 +1696,9 @@ impl Settings {
         }
         if other.notes_dream.is_some() {
             self.notes_dream = other.notes_dream;
+        }
+        if other.prune.is_some() {
+            self.prune = other.prune;
         }
         if other.fact_checks.is_some() {
             self.fact_checks = other.fact_checks;
@@ -3292,6 +3301,12 @@ impl Directory {
     /// hold also gets.
     pub fn dreams_notes(&self, scope: &crate::Scope, default: bool) -> bool {
         self.setting(scope, |s| s.notes_dream, default)
+    }
+
+    /// Whether the dream prunes what `scope` holds twice (`Settings::prune`): its team's setting, else its org's,
+    /// else `default` (the server's `AMPUP_MEMORY_PRUNE`), which a scope the directory doesn't hold also gets.
+    pub fn prunes(&self, scope: &crate::Scope, default: bool) -> bool {
+        self.setting(scope, |s| s.prune, default)
     }
 
     /// Whether facts served in `scope` that a session shows wrong are flagged (`Settings::fact_checks`): its team's
@@ -4929,7 +4944,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"notes_dream\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             check_values(settings)?;

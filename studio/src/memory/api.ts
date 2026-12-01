@@ -1,4 +1,4 @@
-import { ApiError, transport, type Area } from "../transport";
+import { ApiError, transport, type Area, type RunEvent } from "../transport";
 import { rememberNames } from "./format";
 import type { Selection } from "./types";
 
@@ -19,6 +19,23 @@ export function call<T>(
       rememberNames(answer, JSON.stringify([sel.org, sel.team ?? "", sel.branch ?? "main"]));
       return answer;
     });
+}
+
+/**
+ * An agent run told as it goes where the host streams it (`Transport.stream`): `on` gets each event, and the run
+ * answers as `call` would. A host that doesn't stream answers it whole, with no events.
+ */
+export function streamRun<T>(
+  sel: Selection,
+  body: Record<string, unknown>,
+  on: (event: RunEvent) => void,
+): Promise<T> {
+  const t = transport();
+  const run = t.stream ? t.stream<T>(sel, "agent", body, on) : t.call<T>(sel, "agent", body);
+  return run.then((answer) => {
+    rememberNames(answer, JSON.stringify([sel.org, sel.team ?? "", sel.branch ?? "main"]));
+    return answer;
+  });
 }
 
 // The last answer to each read, for as long as the page is open: a pane opened again shows it at once

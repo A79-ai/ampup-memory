@@ -714,6 +714,29 @@
   .pg-step[open] .pg-step-chev {
     transform: rotate(90deg);
   }
+  /* The call a streamed run is making now: the row it will be, waiting. */
+  .pg-step-going .pg-step-head {
+    display: flex;
+    align-items: center;
+    gap: var(--s2);
+    min-height: 36px;
+    padding: 0 var(--s3);
+    color: var(--muted);
+  }
+  .pg-step-going .pg-step-meta {
+    color: var(--muted);
+  }
+  /* The answer as a streamed run writes it: a caret after the last word. */
+  .pg-writing .md > :last-child::after {
+    content: "";
+    display: inline-block;
+    width: 2px;
+    height: 1em;
+    margin-left: 2px;
+    vertical-align: -2px;
+    background: var(--ink-2);
+    animation: pg-pulse 1.1s ease-in-out infinite;
+  }
   .pg-step.err .pg-step-meta,
   .pg-step.err .pg-step-tool {
     color: var(--error);

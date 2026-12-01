@@ -194,9 +194,10 @@ export interface NewFact {
   source?: string;
 }
 
-/** What a dream decision did: ended a replaced fact, linked two that say the same, named a thing, or (the
- * server's own) shared with the team what several people said. */
-export type DreamKind = "end" | "link" | "name" | "share";
+/** What a dream decision did: ended a replaced fact, linked two that say the same, named a thing, pruned older
+ * versions of session notes a newer version holds whole, or (the server's own) shared with the team what several
+ * people said. */
+export type DreamKind = "end" | "link" | "name" | "share" | "prune";
 /** `applied`: in force; `waiting`: the dream was unsure and waits for a builder; `undone` / `dismissed`: a builder
  * took it back (the dream won't make it again); `released`: the dream let it go (what it rested on is gone). */
 export type DreamStatus = "applied" | "waiting" | "undone" | "dismissed" | "released";
@@ -232,6 +233,11 @@ export interface DreamDecision {
   can_undo: boolean;
   can_apply: boolean;
   can_dismiss: boolean;
+  /** A prune: until when it can be undone (µs); null for any other kind. */
+  undo_until?: number | null;
+  /** A prune's class: `superseded_version` (older versions retired), or `copied_passage` or `repeated_passage`
+   * (copies of what another source, or the same one, holds, taken out of search). */
+  prune_class?: string | null;
 }
 
 export interface DreamPass {

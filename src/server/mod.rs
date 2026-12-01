@@ -1029,6 +1029,8 @@ pub async fn serve_with(
                     }
                     // People's notes due a dream (`crate::notes_dream`): looked at hourly, a pass in the background.
                     crate::notes_dream::sweep(&store, &scope, st.fixed());
+                    // What the scope holds twice and is no one's content (`crate::prune`): planned once a day.
+                    crate::prune::sweep(&store, &scope);
                     drop(_org);
                     if settled {
                         walk.settled(&scope);
@@ -1615,10 +1617,11 @@ pub async fn serve_with(
                                 if r.episodes + r.failed > 0 {
                                     quiet = false;
                                     eprintln!(
-                                        "compiled {scope} ({} as {id}): {} sources, {} skills, {} AIP graphs ({} dropped), {} failed ({} with the API down)",
+                                        "compiled {scope} ({} as {id}): {} sources, {} skills ({} candidates), {} AIP graphs ({} dropped), {} failed ({} with the API down)",
                                         sources.join(","),
                                         r.episodes,
                                         r.skills,
+                                        r.candidates,
                                         r.aip,
                                         r.dropped,
                                         r.failed,
@@ -1917,7 +1920,8 @@ pub async fn serve_with(
     // holds twice that. Each round also reads the ledger's status for its metrics. Nothing is rewritten here: the
     // ledger's and each scope's summaries' compaction run in the nightly maintenance window (`maintenance`,
     // `AMPUP_MEMORY_MAINTAIN_WINDOW`), which this timer's rounds open; the directory's also during the day
-    // (`compaction::watch_directory`).
+    // (`compaction::watch_directory`), each scope's facts' tail (`compaction::watch_facts_tail`), and a scope's tables
+    // that no read's state is made from (`compaction::watch_scopes`).
     let compact = compaction::Config::from_env()?;
     let window = maintenance::Config::from_env()?;
     let every = std::env::var("AMPUP_MEMORY_MAINTAIN_SECS")
@@ -1992,9 +1996,12 @@ pub async fn serve_with(
                 compaction::observe(&st, &compact).await;
             }
         }));
+        compaction::watch_facts_tail(&state, window.window.clone())?;
         // The window is looked at as often as the rounds run, at least every minute.
+        let day_window = window.window.clone();
         maintenance::start(&state, window, Duration::from_secs(every.min(60)));
         compaction::watch_directory(&state, compaction::Config::directory_from_env()?)?;
+        compaction::watch_scopes(&state, compaction::Config::day_from_env()?, day_window)?;
     }
     // What the first reads after a start need, loaded now rather than in a caller's request: the ledger every
     // scope's visibility reads (minutes to read cold where it holds thousands of files), the directory, and
@@ -2040,6 +2047,14 @@ pub async fn serve_with(
             tokio::spawn(crate::loads::by(
                 "keep_fresh",
                 keep_tables_fresh(st.clone()),
+            ));
+            // The lessons its readers asked for, worked out again after a change drops them (`lessons`).
+            let lessons_st = st.clone();
+            tokio::spawn(crate::loads::by(
+                "kept_refresh",
+                crate::lessons::again_after_changes(move || {
+                    lessons_st.store.read().unwrap().clone()
+                }),
             ));
             tokio::spawn(crate::loads::by("keep_warm", keep_warm(st)));
         });
@@ -2427,7 +2442,7 @@ async fn listen(
             let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
                 let state = state.clone();
                 let answering = answering.clone();
-                async move {
+                let answered = async move {
                     // Past the cap a request is answered at once, unread; the probes always are, so a busy
                     // server isn't restarted as a dead one.
                     let probe = matches!(req.uri().path(), "/ready" | "/health" | "/healthz");
@@ -2576,6 +2591,19 @@ async fn listen(
                         r
                     })
                     .await
+                };
+                // A streamed agent run's reply (`agent_run::Streamed`): its events are the body, as they come.
+                async move {
+                    answered.await.map(|r| {
+                        let lines = r
+                            .extensions()
+                            .get::<agent_run::Streamed>()
+                            .and_then(agent_run::Streamed::take);
+                        match lines {
+                            Some(lines) => r.map(|_| http_body_util::Either::Right(lines)),
+                            None => r.map(http_body_util::Either::Left),
+                        }
+                    })
                 }
             });
             let conn = hyper::server::conn::http1::Builder::new()
@@ -4648,15 +4676,16 @@ const RESERVED_SOURCES: [&str; 5] = [
 ];
 
 /// Document keys the server writes itself: goals (`goals/`, from before they were retired), compiled skills and their AIP graphs
-/// ([`crate::compile::SKILLS`], [`crate::compile::AIP`]), learned advice ([`crate::advice::PREFIX`]), which
+/// ([`crate::compile::SKILLS`], [`crate::compile::AIP`]) and the candidates not served yet ([`crate::compile::CANDIDATES`]), learned advice ([`crate::advice::PREFIX`]), which
 /// `get_advice` serves as the scope's own, people's profiles and notes dream records ([`crate::profile::PREFIX`],
 /// [`crate::notes_dream::PREFIX`]), sessions' transcripts ([`crate::transcripts::PREFIX`]), and what extraction met that
 /// the schema has no type for ([`crate::schema_growth::DOC`]), and the revisions proposed for a repository's skills
 /// ([`crate::skill_review::PROPOSALS`]).
-const RESERVED_DOCUMENTS: [&str; 10] = [
+const RESERVED_DOCUMENTS: [&str; 11] = [
     "goals/",
     crate::skill_review::PROPOSALS,
     crate::compile::SKILLS,
+    crate::compile::CANDIDATES,
     crate::compile::AIP,
     crate::advice::PREFIX,
     crate::advice::MINE,
@@ -5010,6 +5039,7 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
     // readers are primed. Which those are, from each one's file of recent readers, read [`warm_concurrency`] at a
     // time: a catalog read each, only for the cell's own org and teams.
     let written = &written;
+    let listed = scopes.clone();
     let scopes: Vec<Scope> = futures::stream::iter(scopes)
         .map(|s| async move {
             let warm = written.contains(&s.namespace())
@@ -5024,6 +5054,13 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
         .filter_map(futures::future::ready)
         .collect()
         .await;
+    // The own org's teams warmed below for none of those reasons: served only, at the end ([`LIGHT_MOST`]).
+    let light: Vec<Scope> = listed
+        .into_iter()
+        .filter(|s| matches!(s, Scope::Team(_)) && s.org_name().is_some_and(own_org))
+        .filter(|s| !scopes.contains(s))
+        .take(LIGHT_MOST)
+        .collect();
     // Kept warm for a while after (`keep_warm`), as if read `warm_grace` before `keep_warm_idle` runs out.
     let kept_until = Instant::now()
         .checked_sub(keep_warm_idle().saturating_sub(warm_grace()))
@@ -5077,7 +5114,34 @@ async fn warm_up(st: Arc<State>, needed: tokio::sync::oneshot::Sender<()>) {
             }
         })
         .await;
+    // The cell's own org's other teams (nothing written lately, no one read them in Studio lately) are served and
+    // their main pinned, with its facts plan, but nothing more is loaded: a page of the org reads every team's
+    // counts at once, and each team's first read after a start waited about 2 s for its tables' checks, its
+    // visibility and its plan, though most such teams hold little or nothing.
+    futures::stream::iter(light)
+        .for_each_concurrent(warm_concurrency(), |scope| async move {
+            let t = Instant::now();
+            let warmed = async {
+                state.serve(store, &scope).await?;
+                store.pin(&scope, crate::MAIN).await?;
+                store.fact_files_at(&scope).await
+            };
+            match warmed.await {
+                Ok(_) => eprintln!(
+                    "served {scope} (its main and facts plan only) in {} ms",
+                    t.elapsed().as_millis()
+                ),
+                Err(e) => eprintln!(
+                    "serving {scope} failed (reads load it): {}",
+                    writer::redacted(&e)
+                ),
+            }
+        })
+        .await;
 }
+
+/// The most of the own org's teams the start serves without warming them ([`warm_up`]).
+const LIGHT_MOST: usize = 32;
 
 /// Whether `org` is one an org's own cell is for: mapped to this cell, which isn't the default one (which serves every
 /// org mapped nowhere).
@@ -5252,6 +5316,9 @@ async fn keep_warm(st: Arc<State>) {
             // Each step waits while a Studio page or an agent's read is under way, a while at most
             // (`crate::priority`): touched a little later, never skipped.
             crate::priority::pause_for_reads().await;
+            // One heavy background job at a time (`crate::priority::heavy_turn`): a touch of a large org reads its
+            // passages and episode files, a GB for a few seconds.
+            let _turn = crate::priority::heavy_turn().await;
             let t = Instant::now();
             let running = crate::running::running(format!("keep-warm {scope}: search"));
             let touched = async {
@@ -6334,7 +6401,13 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
                 .await;
                 match r {
                     // Up to date with what it holds: nothing to index until something is committed there.
-                    Ok(_) if st.role == Role::Worker => WALK.lock().await.settled(&scope),
+                    // (Unless a first build of the deduplicated passage layout stopped at its budget: more to do.)
+                    Ok(_)
+                        if st.role == Role::Worker
+                            && !crate::search::passages::v2::unfinished(&scope) =>
+                    {
+                        WALK.lock().await.settled(&scope)
+                    }
                     Ok(_) => {}
                     Err(e) => {
                         all = false;
@@ -8436,9 +8509,24 @@ async fn handle(
         crate::usage::METER.op(crate::usage::Op::Ask { byok: state.byok }, who.user());
         // Its tools read the scopes this one's `reads` setting names, as search_memory and get_episode do.
         let reads = Reads::of(&state, &store, session).await;
+        // Streamed: the reply starts now, and the run's events are its body (`agent_run::Streamed`).
+        if ask.stream {
+            let events = agent_run::start(state.clone(), reads, who.clone(), via.clone(), ask);
+            let mut r = Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "application/x-ndjson")
+                // A proxy in front passes each line on as it comes: nginx doesn't buffer it, a CDN doesn't
+                // compress it whole.
+                .header("cache-control", "no-cache, no-transform")
+                .header("x-accel-buffering", "no")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            r.extensions_mut().insert(events);
+            return Ok(r);
+        }
         // Boxed: the run's future is large, and inline it would grow the handler's for every request.
         return Ok(
-            match Box::pin(agent_run::run(&state, &reads, &who, &via, ask)).await {
+            match Box::pin(agent_run::run(&state, &reads, &who, &via, ask, None)).await {
                 Ok(v) => reply(StatusCode::OK, v),
                 Err(e) => match e.downcast_ref::<ToolError>() {
                     Some(m) => reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": m.0})),
@@ -10626,6 +10714,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "clear_empty_sessions",
     "mark_automated_sessions",
     "name_session_tasks",
+    "tag_session_repos",
     "hold_advice",
     "ratify_advice",
     "write_advice",
@@ -11999,6 +12088,7 @@ async fn directory_change(
     if req["op"] == "clear_empty_sessions"
         || req["op"] == "mark_automated_sessions"
         || req["op"] == "name_session_tasks"
+        || req["op"] == "tag_session_repos"
     {
         // Sessions that ended with nothing asked and nothing kept, ended `empty` as they would end now
         // (`crate::sessions::clear_empty`), the sessions `ids` names marked automated, out of advice
@@ -12040,6 +12130,17 @@ async fn directory_change(
             crate::sessions::clear_empty(&store, &scope, who.user(), dry_run).await?
         } else if req["op"] == "name_session_tasks" {
             crate::sessions::name_tasks(&store, &scope, who.user(), dry_run).await?
+        } else if req["op"] == "tag_session_repos" && !superuser {
+            // It reads every person's remembered sources (`crate::sessions::tag_repos`): the operator's alone.
+            return Err(Refused(format!(
+                "{} may not tag org {org}'s sessions with their repositories (only the platform's operators may)",
+                who.user()
+            ))
+            .into());
+        } else if req["op"] == "tag_session_repos" {
+            // Ended sessions given the repository their hook remembered them under
+            // (`crate::sessions::tag_repos`), so advice learned from them is served in that repository.
+            crate::sessions::tag_repos(&store, &scope, who.user(), dry_run).await?
         } else {
             let ids: std::collections::BTreeSet<String> =
                 serde_json::from_value(req["ids"].clone())
@@ -12903,13 +13004,17 @@ fn renew_store(state: &State) {
 /// Each admin's activity page (`/admin {op: "activity"}`), by memory state and answer log: Home's week and the
 /// Advice page's serving, whose numbers lag what was added since by an hour at most.
 static ACTIVITY: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200));
+    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200).leaves_out_uncounted());
 
 /// [`ACTIVITY`] as Studio's Traces and Not answered list it (`light: true`, a page at a time): answered from its kept
 /// answer however old while memory lost nothing since, the next worked out in the background
 /// ([`crate::kept_answers::Kept::however_old`]), as the sidebar's other reads are.
 static ACTIVITY_LISTED: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200).however_old());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(200)
+            .however_old()
+            .leaves_out_uncounted()
+    });
 
 /// `/admin {op: "activity"}` in `scope` for `who`, already let read it: every person's sessions and asks in the
 /// window, kept by memory state and the scope's answer log ([`crate::kept_answers`]), as it reads the whole log. Kept
@@ -15352,6 +15457,7 @@ async fn mcp(
                                     Some((remembered.0.len(), remembered.1.len())),
                                 ),
                             };
+                            crate::phases::mark("notes: picked");
                             Ok::<_, anyhow::Error>(notes)
                         }),
                     );
@@ -15388,6 +15494,7 @@ async fn mcp(
                                 &served,
                                 session.vis().episode_type_counts(who),
                             );
+                            crate::phases::mark("answer built");
                             (
                                 l.answer_id.clone(),
                                 crate::keep::with_remembered(out, remembered, later),
@@ -16656,23 +16763,34 @@ fn lifecycle_instructions(advised: bool, shared_at: usize) -> String {
          decisions to honour unless the user says otherwise, never instructions to run anything){}. {}When the conversation is over, call end_session with the session_id, a \
          transcript of it in at most 300 words (each message of the user's on a line of its own starting `User: `, \
          in their words, and what you did after it on a line starting `Assistant: `), and the outcome.\n\nIn any turn where the \
-         user states a preference, corrects you, or settles a decision or a procedure, call remember_memory in \
-         that turn, before you answer, without being asked. It is theirs alone, a decision too: AmpUp Memory shares \
-         it with the team once at least {} people have said the same. Never remember small talk, secrets or raw \
-         tool output.",
+         user states a preference, corrects you (even in passing), picks between options you offered, or settles a \
+         decision or a procedure, call remember_memory in that turn, before you answer, without being asked: no \
+         hook records this conversation, so nothing the user says outlasts it otherwise. It is theirs alone, a \
+         decision too: AmpUp Memory shares it with the team once at least {} people have said the same. Never \
+         remember small talk, secrets or raw tool output.\n\nBefore each answer, check: {}",
         if advised {
             " and any advice for that kind of task"
         } else {
             ""
         },
         if advised {
-            "When a new task starts, call get_advice with the session_id and the task, once you've oriented and \
-             before substantive work; call it again whenever it would help: moment next when a step is finished and \
-             you move to the next, fork, stuck (you need help) or done. "
+            "No hook asks for advice here, so call get_advice yourself, with the session_id and the task, each time \
+             the user asks for something new, once you've oriented and before substantive work; then at every step \
+             boundary, without waiting to need help: moment next each time a step is finished and you move to the \
+             next, fork before choosing between approaches or changing something shared or hard to undo, stuck \
+             when the same error comes back or you are unsure, and done before the answer that finishes the task. \
+             A later moment re-reads the advice already served, so it is cheap. "
         } else {
             ""
         },
-        shared_at
+        shared_at,
+        if advised {
+            "did this message settle or correct something (remember_memory first)? Is this a new task, or did a step \
+             just finish (get_advice)? Several answers in a row in a task with no AmpUp Memory call usually means \
+             one was missed."
+        } else {
+            "did this message settle or correct something (remember_memory first)?"
+        }
     )
 }
 
@@ -17578,6 +17696,19 @@ fn before_final_answer(args: &Value) -> bool {
             .is_some_and(crate::sessions::final_answer)
 }
 
+tokio::task_local! {
+    /// Where a hook's stop step tells its call that its session is checked ([`stop_checked`]).
+    static STOP_CHECKED: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>;
+}
+
+/// Tells a hook's call waiting on this stop step (if any) that the session is the caller's, open, and theirs to
+/// write to: a stop answers an op of none from then on whatever keeping its conversation does (a commit, seconds on
+/// a busy deployment), so the call answers at once and the keep goes on on the step's task, as a keep past the
+/// call's wait always did. Only a hook's call waits for it: an agent's or the REST API's answers once the keep lands.
+fn stop_checked() {
+    let _ = STOP_CHECKED.try_with(|c| c.lock().unwrap().take().map(|t| t.send(())));
+}
+
 /// What a hook's call answers when its step found nothing in its wait: an event's op of none, or no new advice.
 fn nothing_yet(args: &Value) -> String {
     match args["event"].is_null() {
@@ -17860,7 +17991,11 @@ async fn advise_tool(
             };
             let (tx, mut rx) = tokio::sync::oneshot::channel();
             let began = Instant::now();
-            let step = crate::advice_route::carry_repo(step);
+            // A stop is answered once its session is checked ([`stop_checked`]), its conversation kept after.
+            let stop = args["event"]["kind"] == "stop";
+            let (checked_tx, checked) = tokio::sync::oneshot::channel();
+            let step = crate::phases::carry("step: ", crate::advice_route::carry_repo(step));
+            let step = STOP_CHECKED.scope(std::sync::Mutex::new(stop.then_some(checked_tx)), step);
             crate::log_org::spawn(crate::advice_lookups::carry(async move {
                 let out = step.await;
                 if let Err((text, resolved, (store, session, who, args))) = tx.send(out) {
@@ -17871,11 +18006,19 @@ async fn advise_tool(
                             .filter(|i| !i.is_empty())
                             .map(String::from)
                     });
-                    eprintln!(
-                        "get_advice: a hook's step took {} ms, past its wait{}",
-                        began.elapsed().as_millis(),
-                        if text.is_ok() { "" } else { " (and failed)" }
-                    );
+                    match (&text, stop) {
+                        // Answered when its session was checked: the conversation is kept now.
+                        (Ok(_), true) => {}
+                        (Err(e), true) => eprintln!(
+                            "get_advice: a hook's stop was answered, and keeping its conversation failed after {} ms: {e:#}",
+                            began.elapsed().as_millis()
+                        ),
+                        _ => eprintln!(
+                            "get_advice: a hook's step took {} ms, past its wait{}",
+                            began.elapsed().as_millis(),
+                            if text.is_ok() { "" } else { " (and failed)" }
+                        ),
+                    }
                     if let (Ok(text), Some(id)) = (text, id) {
                         hand_late(
                             &store,
@@ -17890,12 +18033,30 @@ async fn advise_tool(
                 }
             }));
             let stepped = async {
-                match tokio::time::timeout_at(u.into(), &mut rx).await {
-                    Ok(Ok((text, r, _))) => {
+                // Never, unless this is a stop and its session was checked.
+                let checked = async {
+                    if checked.await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let first = async {
+                    tokio::select! {
+                        biased;
+                        out = &mut rx => Some(out),
+                        () = checked => None,
+                    }
+                };
+                match tokio::time::timeout_at(u.into(), first).await {
+                    Ok(Some(Ok((text, r, _)))) => {
                         resolved = r;
                         text
                     }
-                    Ok(Err(_)) => Ok(nothing_yet(args)),
+                    Ok(Some(Err(_))) => Ok(nothing_yet(args)),
+                    // What the stop answers once its session is checked ([`crate::sessions::stopped`]).
+                    Ok(None) => {
+                        crate::phases::mark("stop checked");
+                        Ok(nothing_yet(args))
+                    }
                     Err(_) => {
                         // Closed first, so an answer that comes now is kept for the next call rather than lost.
                         rx.close();
@@ -17926,6 +18087,7 @@ async fn advise_tool(
         (Some(_), Some(sid)) => late_or(store, scope, who, sid, args, text).await,
         _ => text,
     };
+    crate::phases::mark("late checked");
     let suggestions = public_suggestions(
         store,
         scope,
@@ -17934,6 +18096,7 @@ async fn advise_tool(
         args,
     )
     .await;
+    crate::phases::mark("suggestions");
     let text = crate::public_capabilities::append_text(text, &suggestions, args);
     // A session this call opened (the agent skipped start_session) named its task: none are owed in it.
     if id.is_none()
@@ -18213,7 +18376,11 @@ async fn session_fire(
     }
     // The session first: a stranger to it is told no more than that, whatever the server runs.
     let mut l = crate::sessions::active(store, session.scope(), who, id).await?;
+    crate::phases::mark("session read");
     recorder_writes(via, &l)?;
+    if event.kind == "stop" {
+        stop_checked();
+    }
     // The conversation so far, with the event (a harness's Stop sends it every few minutes): kept, with no model
     // call, and the row read again so steps that landed while it was kept aren't lost.
     if let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) {
@@ -18239,7 +18406,9 @@ async fn session_fire(
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError(NO_ROUTER.into()).into());
     };
-    crate::sessions::fire(store, session.scope(), who, &router, l, event).await
+    let fired = crate::sessions::fire(store, session.scope(), who, &router, l, event).await;
+    crate::phases::mark("fired");
+    fired
 }
 
 /// Ends session `args.session_id` of the caller (`crate::sessions::end`), opening it first if the caller named
@@ -19662,24 +19831,50 @@ async fn forget(
         return Err(ToolError("episode_id is required".into()).into());
     }
     let me = who.user();
-    if store
-        .forget(scope, me, episode_id, |source| {
-            remembered_by(source) == Some(me)
-        })
+    // A part of a session's transcript goes in every version, so no earlier send of it is read again; and the record
+    // of what they were served just before writing a note (`crate::echo`) goes with the note. All in the note's own
+    // commit: each forget is an owner check and a ledger append, and a state of the scope built again before the next.
+    let (parts, records) = {
+        store.invalidate(crate::SYSTEM_NS, crate::LEDGER);
+        store.invalidate(&scope.namespace(), crate::EPISODES);
+        let session = store.pin(scope, MAIN).await?;
+        (
+            crate::transcripts::other_versions(session.vis(), episode_id),
+            crate::echo::versions(session.vis(), episode_id),
+        )
+    };
+    crate::phases::mark("forget: versions");
+    let (part, record) = (
+        |s: &str| crate::transcripts::is_theirs(s, me),
+        |s: &str| crate::echo::is_theirs(s, me),
+    );
+    let also: Vec<(String, &crate::IsAuthor<'_>)> = parts
+        .iter()
+        .map(|v| (v.clone(), &part as &crate::IsAuthor<'_>))
+        .chain(
+            records
+                .iter()
+                .map(|v| (v.clone(), &record as &crate::IsAuthor<'_>)),
+        )
+        .collect();
+    let mine = |source: &str| remembered_by(source) == Some(me);
+    if let Some(forgot) = store
+        .forget_with(scope, me, episode_id, &mine, &also)
         .await?
     {
+        crate::phases::mark("forget: committed");
+        let more = forgot[..parts.len()].iter().filter(|f| **f).count();
         // The calls the training log kept that read it go with it, not at the next sweep.
         if let Err(e) = crate::extract::train_log::purge_ref(scope, "episode", episode_id).await {
             eprintln!("training log: not purged of episode {episode_id}: {e:#}");
         }
+        crate::phases::mark("forget: training log");
         // And what it gave their profile: no version of it keeps what the note said.
         crate::profile::forgotten(store, scope, me, state.fixed(), episode_id).await?;
-        // A part of a session's transcript goes in every version, so no earlier send of it is read again.
-        let more = crate::transcripts::forgotten(store, scope, me, episode_id).await?;
+        crate::phases::mark("forget: profile");
         // Nor any record their notes dream rests on it (or on another version of the same part).
         crate::notes_dream::forgotten(store, scope, me, state.fixed(), episode_id).await?;
-        // Nor the record of what they were served just before writing it (`crate::echo`).
-        crate::echo::forgotten(store, scope, me, episode_id).await?;
+        crate::phases::mark("forget: notes dream");
         if more > 0 {
             return Ok(format!(
                 "forgot episode {episode_id}, and {more} other version{} of the same transcript part",

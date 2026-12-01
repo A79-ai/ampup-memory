@@ -3,14 +3,15 @@
 //! builder sees what it did and why, and takes back any one of them:
 //!
 //! - `dream_decisions`: the scope's decisions, newest first, in pages (`limit`, `after`), filtered by `kind` (`end`,
-//!   `link`, `name`, `share`), `status` (`applied`, `waiting`, `undone`, `dismissed`, `released`), `entity` (those
+//!   `link`, `name`, `share`, `prune`), `status` (`applied`, `waiting`, `undone`, `dismissed`, `released`), `entity` (those
 //!   resting on a fact about it) and `since` (decided then or later, µs): what each did in plain words, the facts it
 //!   rests on (only decisions whose facts the caller may read), the model's reason where one was kept, and who
 //!   reviewed it; `total` is how many the filters keep, `counts` the scope's in all (and those applied in the last
 //!   seven days). With it, the newest pass that decided something (`last_pass`), when a pass last ran at all
 //!   (`last_run`: its last commit in the ledger, a change or not, and the pass it was), and whether one is running.
 //! - `undo_dream_decision`: takes back one applied decision: an ended fact is current again, a link or a name is
-//!   gone, a team share is the people's own again. `dismiss_dream_decision` does the same for one waiting.
+//!   gone, a team share is the people's own again, pruned versions are back (within [`crate::prune::undo_window`]).
+//!   `dismiss_dream_decision` does the same for one waiting.
 //!   `apply_dream_decision` applies one waiting (or one undone or dismissed before, or one the dream released once
 //!   what it rests on is readable by its audience again: no pass decides it again, its parts being weighed). A
 //!   released share stays released: what it rests on was forgotten or deleted.
@@ -173,6 +174,8 @@ struct Decision {
     readable: bool,
     /// A shared note's words, while it is shared.
     text: Option<String>,
+    /// A prune's record (ids and sizes, [`crate::prune`]); null for any other kind.
+    pruned: Value,
     /// What keeps a pass from deciding it again ([`dream::block_of`]).
     block: Option<String>,
     review: Option<Value>,
@@ -182,6 +185,14 @@ impl Decision {
     /// What may be done with it now: as its status allows, except that a released share stays released. A share is
     /// released when what it rests on was forgotten or deleted, and applying one isn't checked against its parts.
     fn allows(&self, action: Action) -> bool {
+        // A prune is undone, once, while its versions' text is kept: none waits, and none is applied by a person.
+        if self.kind == "prune" {
+            return self.status == Status::Applied
+                && action == Action::Undo
+                && self.pruned["until"]
+                    .as_i64()
+                    .is_some_and(|t| crate::now_micros() < t);
+        }
         self.status.allows(action) && !(self.status == Status::Released && self.kind == "share")
     }
 }
@@ -340,12 +351,14 @@ fn is_share(source: &str) -> bool {
         || crate::facts_share::is_source(source)
 }
 
-/// Whether an episode is a dream's record of a decision: an ending, a link or a name.
+/// Whether an episode is a dream's record of a decision: an ending, a link, a name or a prune.
 fn decided(e: &Episode) -> bool {
-    e.document
-        .as_deref()
-        .is_some_and(|d| d.starts_with(ENDS) || d.starts_with(DREAM_SAME) || d.starts_with(ALIASES))
-        && e.source.starts_with(dream::SOURCE)
+    e.document.as_deref().is_some_and(|d| {
+        d.starts_with(ENDS)
+            || d.starts_with(DREAM_SAME)
+            || d.starts_with(ALIASES)
+            || d.starts_with(crate::prune::PRUNED)
+    }) && e.source.starts_with(dream::SOURCE)
         && e.source != REVIEW_SOURCE
 }
 
@@ -413,7 +426,7 @@ fn dream_episode(source: &str, document: Option<&str>) -> bool {
     let doc = document.unwrap_or_default();
     (source.starts_with(dream::SOURCE)
         && source != REVIEW_SOURCE
-        && [ENDS, DREAM_SAME, ALIASES]
+        && [ENDS, DREAM_SAME, ALIASES, crate::prune::PRUNED]
             .iter()
             .any(|p| doc.starts_with(p)))
         || is_share(source)
@@ -518,6 +531,8 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
                 let key = e.document.clone().unwrap_or_default();
                 if key.starts_with(ENDS) {
                     ("end", key, vec![("old", "old"), ("by", "by")])
+                } else if key.starts_with(crate::prune::PRUNED) {
+                    ("prune", key, vec![])
                 } else if key.starts_with(DREAM_SAME) {
                     ("link", key, vec![("keep", "keep"), ("dup", "dup")])
                 } else {
@@ -544,8 +559,9 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
             ));
         }
         let all_read = match kind {
-            // A share is the team's (`*`): any member reads it while it stands.
-            "share" => true,
+            // A share is the team's (`*`): any member reads it while it stands. A prune's record holds ids and
+            // sizes only, for the org's admins (who alone list decisions) to undo.
+            "share" | "prune" => true,
             "end" | "link" => fs.len() == 2 && fs.iter().all(|(_, _, r)| *r),
             _ => fs.len() == 1 && fs[0].2,
         };
@@ -570,6 +586,8 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
             id: e.episode_id.clone(),
             block: match kind {
                 "share" => Some(key.clone()),
+                // What no pass prunes again is read from the undone records themselves.
+                "prune" => None,
                 _ => dream::block_of(&key, alias.map(|(_, f, _)| f)),
             },
             key,
@@ -577,6 +595,13 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
             status,
             audience: match kind {
                 "share" => "*".into(),
+                "prune" => b["readers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(","),
                 _ => b["audience"].as_str().unwrap_or_default().to_string(),
             },
             at: b["at"]
@@ -587,6 +612,17 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
             facts: fs,
             readable: all_read,
             text: None,
+            // A copies prune's rows (thousands of ids) aren't held for a list: an undo reads them again.
+            pruned: match kind {
+                "prune" => {
+                    let mut b = b.clone();
+                    if let Some(o) = b.as_object_mut() {
+                        o.remove("rows");
+                    }
+                    b
+                }
+                _ => Value::Null,
+            },
             review,
         });
     }
@@ -688,6 +724,32 @@ fn summary(d: &Decision) -> String {
             ),
             _ => "Gave a thing another name it goes by.".into(),
         },
+        "prune" if crate::search::passages::passage_class(&d.pruned) => {
+            let n = d.pruned["passages"].as_u64().unwrap_or(0);
+            let texts = d.pruned["texts"].as_u64().unwrap_or(0);
+            let mb = d.pruned["bytes"].as_u64().unwrap_or(0) as f64 / 1_048_576.0;
+            let what = if d.pruned["class"] == crate::prune::REPEATED {
+                "word-for-word repeats of what the same source holds elsewhere for the same people"
+            } else {
+                "word-for-word copies of what another source holds for the same people"
+            };
+            format!(
+                "Took {n} passage{} out of search ({mb:.1} MB, {texts} distinct text{}): {what}, which search still \
+                 finds there. The episodes holding them are unchanged.",
+                if n == 1 { "" } else { "s" },
+                if texts == 1 { "" } else { "s" }
+            )
+        }
+        "prune" => {
+            let n = d.pruned["episodes"].as_array().map_or(0, Vec::len);
+            let mb = d.pruned["bytes"].as_u64().unwrap_or(0) as f64 / 1_048_576.0;
+            let passages = d.pruned["passages"].as_u64().unwrap_or(0);
+            format!(
+                "Pruned {n} older version{} of coding sessions' notes, each held whole by a newer version the same \
+                 people read: {mb:.1} MB and {passages} passages no longer searched twice.",
+                if n == 1 { "" } else { "s" }
+            )
+        }
         _ => match &d.text {
             Some(t) => format!("Shared with the whole team: \"{}\"", clip(t)),
             None => "Shared a note with the whole team.".into(),
@@ -724,6 +786,8 @@ fn view(d: &Decision, why: Option<&String>, shared_at: usize) -> Value {
         "audience": d.audience,
         "facts": facts,
         "reviewed": d.review.as_ref().map(|r| json!({"action": r["action"], "by": r["by"], "at": r["at"]})),
+        "undo_until": d.pruned["until"],
+        "prune_class": d.pruned["class"],
         "can_undo": d.allows(Action::Undo),
         "can_apply": d.allows(Action::Apply),
         "can_dismiss": d.allows(Action::Dismiss),
@@ -734,9 +798,9 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     use crate::people::directory::Invalid;
     let kind = req["kind"].as_str().filter(|k| !k.is_empty());
     if let Some(k) = kind
-        && !["end", "link", "name", "share"].contains(&k)
+        && !["end", "link", "name", "share", "prune"].contains(&k)
     {
-        return Err(Invalid("kind is end, link, name or share".into()).into());
+        return Err(Invalid("kind is end, link, name, share or prune".into()).into());
     }
     let statuses: Vec<&str> = match &req["status"] {
         Value::Null => vec![],
@@ -773,7 +837,10 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     // The newest pass that decided something, for the banner: the decisions that name it. Records from before
     // passes were named name none: theirs are those decided within an hour of the newest of them (the gate keeps
     // passes a day apart), a pass being minutes.
-    let dreamt: Vec<&Decision> = all.iter().filter(|d| d.kind != "share").collect();
+    let dreamt: Vec<&Decision> = all
+        .iter()
+        .filter(|d| d.kind != "share" && d.kind != "prune")
+        .collect();
     let newest = dreamt.iter().filter_map(|d| d.pass).max();
     let unnamed = dreamt
         .iter()
@@ -1007,6 +1074,20 @@ async fn review(
             .context("the decision applies, but who applied it wasn't recorded")?;
     } else {
         reviewed.await?;
+        // A prune undone brings its versions (or its passages) back before its record says so: one failing between
+        // them leaves the record standing, to be undone again (and the review keeps the next pass from pruning them
+        // again).
+        if d.kind == "prune" {
+            let record = store
+                .episode_bodies(scope, vec![d.id.clone()])
+                .await?
+                .remove(&d.id)
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .context("the prune's record couldn't be read: undo it again")?;
+            crate::prune::undo(store, scope, who.user(), &record)
+                .await
+                .context("what it pruned is not back: undo it again")?;
+        }
         changed.await.with_context(|| {
             format!(
                 "the decision is still {}: {} it again",

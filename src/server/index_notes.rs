@@ -164,6 +164,23 @@ pub(super) async fn run(ask: Ask) -> Result<Value> {
             Some(o)
         })
         .collect();
+    // Only the notes worth showing: one about the assistant's own tools, or that restates what a tool printed,
+    // spares nobody anything ([`crate::extract::worth`]).
+    let said: Vec<(String, String)> = notes
+        .iter()
+        .map(|n| {
+            (
+                n["title"].as_str().unwrap_or_default().to_string(),
+                n["text"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    let worth = crate::extract::worth::notes_worth(&said).await;
+    let notes: Vec<Value> = notes
+        .into_iter()
+        .zip(worth)
+        .filter_map(|(n, keep)| keep.then_some(n))
+        .collect();
     Ok(json!({
         "notes": notes,
         "model": ask.model,

@@ -1,6 +1,6 @@
 ---
 name: ampup-memory-remember
-description: Write what lasts to the team memory (AmpUp Memory) and forget it again. Use when the user states a preference or corrects you, a decision or procedure is settled, or they ask to remember, note or forget something, and the AmpUp Memory tool remember_memory is available.
+description: Write what lasts to the team memory (AmpUp Memory) and forget it again. Use in the same turn, before you answer, whenever the user states a preference, corrects you (even in passing), picks between options you offered, or settles a decision or procedure, or asks to remember, note or forget something, and the AmpUp Memory tool remember_memory is available. Where no AmpUp Memory hooks run (claude.ai, ChatGPT, Claude Desktop, cloud agents) this call is the only way any of it outlasts the conversation.
 ---
 
 # Remember in AmpUp Memory

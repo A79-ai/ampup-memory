@@ -374,6 +374,11 @@ enum Cmd {
         /// With --notes, only this person (their user id), weighed whatever is new
         #[arg(long, requires = "notes")]
         person: Option<String>,
+        /// Plan the prune instead: what memory holds twice and is no one's content (older versions of a session's
+        /// note that a newer one holds whole, and passages another source holds word for word for the same readers),
+        /// as JSON, with sizes and ids and no text. Needs --dry-run
+        #[arg(long, conflicts_with = "notes", requires = "dry_run")]
+        prune: bool,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -418,6 +423,10 @@ enum Cmd {
         /// With --retire: retire what it lists
         #[arg(long, requires = "retire")]
         apply: bool,
+        /// With --retire: a file of the skills to keep, one slug per line (`#` comments): every other skill is
+        /// retired too, whatever prompt compiled it, and every skill it names stays
+        #[arg(long, requires = "retire")]
+        keep: Option<PathBuf>,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -1591,6 +1600,8 @@ struct CompileHow<'a> {
     /// `--retire`: list (with `apply`, retire) what the current compile no longer stands behind, compiling nothing.
     retire: bool,
     apply: bool,
+    /// `--keep`: with `retire`, the file of the skills to keep; every other one is retired.
+    keep: Option<&'a std::path::Path>,
 }
 
 /// `memstore compile`: the scope's skill library from `sources` (else the scope's own compile sources) on `branch`.
@@ -1653,19 +1664,51 @@ async fn compile(
             .filter(|(_, o)| o.kind.is_some_and(memstore::compile::Kind::folds))
             .map(|(s, o)| (s.clone(), memstore::compile::compiler_id_with(s, &cx, o)))
             .collect();
-        let r = memstore::compile::retire(store, &scope_, &ids, how.apply).await?;
+        let keep = match how.keep {
+            Some(path) => {
+                let text = std::fs::read_to_string(path)
+                    .map_err(|e| anyhow::anyhow!("read {}: {e}", path.display()))?;
+                let slugs: std::collections::BTreeSet<String> = text
+                    .lines()
+                    .map(|l| l.split('#').next().unwrap_or("").trim())
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect();
+                // An empty list would retire every skill.
+                anyhow::ensure!(
+                    !slugs.is_empty(),
+                    "{} names no skill to keep: --keep retires every skill it doesn't name",
+                    path.display()
+                );
+                Some(slugs)
+            }
+            None => None,
+        };
+        let r = memstore::compile::retire(store, &scope_, &ids, keep.as_ref(), how.apply).await?;
+        for slug in &r.unknown {
+            println!("  {slug}: in the keep list, but no skill has it");
+        }
+        if keep.is_some() {
+            println!("{scope}: keeping {} skills the keep list names", r.kept);
+        }
         for (slug, into) in &r.skills {
             if into.is_empty() {
-                println!("  {slug}: no current skill cites its sources");
+                println!("  {slug}: no skill that stays cites its sources");
             } else {
                 println!("  {slug}: folded into {}", into.join(", "));
             }
         }
         let verb = if how.apply { "retired" } else { "would retire" };
+        let which = if keep.is_some() {
+            "skills the keep list doesn't name"
+        } else {
+            "skills an older prompt compiled"
+        };
         println!(
-            "{scope}: {verb} {} skills an older prompt compiled ({} more wait for the current compile to read their sources) and {} versions of documents compiled under goals/",
+            "{scope}: {verb} {} {which} ({} more wait for the current compile to read their sources), {} skill candidates no compile reads again and {} versions of documents compiled under goals/",
             r.skills.len(),
             r.waiting,
+            r.candidates,
             r.goal_versions
         );
         if r.held_for_owners {
@@ -1677,7 +1720,7 @@ async fn compile(
                 "{} episodes retired (kept in the ledger), {} audience indexes written again",
                 r.retired, r.indexes
             );
-        } else if !r.skills.is_empty() || r.goal_versions > 0 {
+        } else if !r.skills.is_empty() || r.candidates > 0 || r.goal_versions > 0 {
             println!("run again with --apply to retire them");
         }
         return Ok(());
@@ -1688,12 +1731,13 @@ async fn compile(
         let r = memstore::compile::run_with(store, &scope_, branch, &sources, &cx, &opts, limit)
             .await?;
         println!(
-            "{scope} on {branch}: {} as {}: {} sources compiled ({} not compile sources), {} skills and {} AIP graphs written, {} dropped, {} failed ({} with the API down); {}",
+            "{scope} on {branch}: {} as {}: {} sources compiled ({} not compile sources), {} skills ({} candidates) and {} AIP graphs written, {} dropped, {} failed ({} with the API down); {}",
             sources.join(","),
             id,
             r.episodes,
             r.skipped,
             r.skills,
+            r.candidates,
             r.aip,
             r.dropped,
             r.failed,
@@ -2214,6 +2258,25 @@ async fn dream_notes(
     Ok(())
 }
 
+/// `dream --prune --dry-run`: what a prune would take out, each candidate a JSON line, then the plan's counts.
+async fn prune_plan(store: &Store, scope: &str) -> Result<()> {
+    let p = memstore::prune::plan(store, &Scope::parse(scope)?).await?;
+    for c in &p.candidates {
+        println!("{}", serde_json::to_string(c)?);
+    }
+    for c in &p.copies {
+        println!("{}", serde_json::to_string(c)?);
+    }
+    for r in &p.restore {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({"restore": r}))?
+        );
+    }
+    eprintln!("{}", p.summary());
+    Ok(())
+}
+
 async fn dream(store: &Store, scope: &str, dry_run: bool, calls: Option<usize>) -> Result<()> {
     let ex =
         memstore::extract::Extractor::dream_from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
@@ -2373,9 +2436,13 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             calls,
             notes,
             person,
+            prune,
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
+            if *prune {
+                return prune_plan(&store, scope).await;
+            }
             if *notes {
                 return dream_notes(&store, scope, *dry_run, *calls, person.as_deref(), true).await;
             }
@@ -2453,6 +2520,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             kind,
             retire,
             apply,
+            keep,
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
@@ -2460,6 +2528,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 kind: kind.as_deref(),
                 retire: *retire,
                 apply: *apply,
+                keep: keep.as_deref(),
             };
             return compile(&store, scope, sources.as_deref(), branch, *limit, how).await;
         }
@@ -3147,12 +3216,14 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             kind,
             retire,
             apply,
+            keep,
             ..
         } => {
             let how = CompileHow {
                 kind: kind.as_deref(),
                 retire,
                 apply,
+                keep: keep.as_deref(),
             };
             compile(&store, &scope, sources.as_deref(), &branch, limit, how).await?
         }
@@ -3292,6 +3363,9 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             branch,
             ..
         } => extract(&store, &scope, &branch, limit, dry_run).await?,
+        Cmd::Dream {
+            scope, prune: true, ..
+        } => prune_plan(&store, &scope).await?,
         Cmd::Dream {
             scope,
             dry_run,

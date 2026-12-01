@@ -338,6 +338,9 @@ pub struct Principal {
 /// A visibility snapshot id and the episodes readable at it.
 type SeenAt = (u64, Arc<roaring::RoaringBitmap>);
 
+/// The episodes of each type, by their ordinals in a state's ACL index ([`Vis::kind_ordinals`]).
+type KindOrdinals = BTreeMap<&'static str, roaring::RoaringBitmap>;
+
 impl Principal {
     pub fn new(user: &str, groups: &[&str]) -> Self {
         Self::from_parts(user.into(), groups.iter().map(|g| g.to_string()).collect())
@@ -527,6 +530,20 @@ fn claims_note(f: &Fact) -> bool {
 /// The ACL of a forgotten episode ([`Store::forget`]): an entry no one holds (`.invalid` is a reserved
 /// domain), so no one reads it.
 pub const FORGOTTEN: &str = "user:forgotten@memstore.invalid";
+
+/// The document keys the engine queues work for its own writer under (an admin's advice request): each record a
+/// version of a document under one of them, written under entries no reader holds ([`auth::no_reader`]), and read
+/// only by the engine, by its key, as it is now (never through a reader's ACL, nor by an answer kept past a loss).
+/// Taking one off its queue once done ([`Store::settle_queued`]) takes nothing from any reader: no loss.
+pub const ENGINE_QUEUES: [&str; 1] = ["advice-requests/"];
+
+/// Whether a version of document `doc` under `acl` is a record of an engine queue ([`ENGINE_QUEUES`]): its key under
+/// one, and every entry of its ACL one no reader holds, not even a reader of everything.
+fn queued_record(doc: Option<&str>, acl: &[String]) -> bool {
+    doc.is_some_and(|d| ENGINE_QUEUES.iter().any(|q| d.starts_with(q)))
+        && !acl.is_empty()
+        && acl.iter().all(|a| auth::no_reader(a))
+}
 
 /// [`Extraction::facts`] of a failed try.
 pub const FAILED_TRY: i64 = -1;
@@ -1292,6 +1309,9 @@ pub struct Vis {
     /// Each committed episode's type (`sales_call`, `slack_thread`, …), origin ([`origin::Origin::of_source`]) and
     /// who said it (a hash of [`origin::sayer`]), as its source names them.
     kinds: Arc<HashMap<String, (&'static str, origin::Origin, u64)>>,
+    /// The episodes of each type, as ordinals of `index` ([`Vis::episode_type_counts`]): made the first time a
+    /// reader's counts are asked of this state, and carried into the next one with its new episodes added.
+    kind_ordinals: Arc<std::sync::OnceLock<KindOrdinals>>,
     /// The episodes that stated each fact again where reconcile kept no fact of theirs ([`corroboration::PREFIX`]),
     /// each with when it happened, whoever reads: a read counts one only for a reader who may read it.
     restated: Arc<HashMap<String, Vec<(i64, String)>>>,
@@ -2823,6 +2843,21 @@ impl Vis {
             false => Arc::new(self.index.extended(new_acls.iter())),
         };
         step("index");
+        // Shared with this state unless an episode was added; else this state's (where they were made) with the
+        // added ones: `index` keeps every ordinal it had and numbers the added after them.
+        let kind_ordinals = match (new_acls.is_empty(), self.kind_ordinals.get()) {
+            (true, _) => self.kind_ordinals.clone(),
+            (false, None) => Arc::default(),
+            (false, Some(before)) => {
+                let mut next = before.clone();
+                for e in new_acls.keys() {
+                    if let (Some((t, ..)), Some(o)) = (kinds.get(e), index.ordinal(e)) {
+                        next.entry(*t).or_default().insert(o);
+                    }
+                }
+                Arc::new(std::sync::OnceLock::from(next))
+            }
+        };
         let acls = match new_acls.is_empty() {
             true => self.acls.clone(),
             false => {
@@ -2853,6 +2888,7 @@ impl Vis {
             restated,
             documents,
             kinds,
+            kind_ordinals,
             retracted,
             superseded: self.superseded.clone(),
             revived: self.revived.clone(),
@@ -3047,6 +3083,9 @@ impl Vis {
     ///
     /// What was kept may hold a replaced version's text, so it goes when that version is deleted, forgotten,
     /// narrowed or aged out later.
+    ///
+    /// A record of an engine queue taken off it ([`Store::settle_queued`]: from entries no reader holds to others
+    /// no reader holds) is no loss either: it took nothing from any reader.
     fn lost_since(&self, prev: &Vis) -> Option<&'static str> {
         let replaced = |e: &str, old: Option<&Vec<String>>| {
             let (Some(source), Some(old)) = (self.superseded.get(e), old) else {
@@ -3095,8 +3134,14 @@ impl Vis {
         if prev.committed.iter().any(|c| !self.committed.contains(c)) {
             return Some("a commit withdrawn");
         }
+        // A record of an engine queue taken off it ([`Store::settle_queued`]) is no loss: no reader held an entry of
+        // its ACL before, nor holds one after.
+        let queued = |e: &str, was: &[String], now: &[String]| {
+            queued_record(prev.documents.of.get(e).map(String::as_str), was)
+                && queued_record(self.documents.of.get(e).map(String::as_str), now)
+        };
         if prev.acls.iter().any(|(e, acl)| match self.acls.get(e) {
-            Some(now) => now != acl,
+            Some(now) => now != acl && !queued(e, acl, now),
             None => !replaced(e, Some(acl)),
         }) {
             return Some("an ACL changed");
@@ -3386,14 +3431,24 @@ impl Vis {
     }
 
     /// How many episodes of each type `who` may read.
+    /// Counted from each type's episodes ([`Vis::kind_ordinals`]) and the reader's, not episode by episode (251k
+    /// lookups on a busy deployment, every session's start).
     pub fn episode_type_counts(&self, who: &Principal) -> BTreeMap<&'static str, usize> {
-        let mut n = BTreeMap::new();
-        for (e, (t, _, _)) in self.kinds.iter() {
-            if self.can_see_episode(e, who) {
-                *n.entry(*t).or_default() += 1;
+        let by_kind = self.kind_ordinals.get_or_init(|| {
+            let mut by_kind = KindOrdinals::new();
+            for (e, (t, _, _)) in self.kinds.iter() {
+                if let Some(o) = self.index.ordinal(e) {
+                    by_kind.entry(*t).or_default().insert(o);
+                }
             }
-        }
-        n
+            by_kind
+        });
+        let seen = self.seen(who);
+        by_kind
+            .iter()
+            .map(|(t, b)| (*t, b.intersection_len(&seen) as usize))
+            .filter(|(_, n)| *n > 0)
+            .collect()
     }
 
     pub fn can_see_episode(&self, episode: &str, who: &Principal) -> bool {
@@ -3885,6 +3940,18 @@ impl Plan {
 type DecodedFiles = HashMap<String, Arc<Vec<RecordBatch>>>;
 /// The tables a visibility state was built from (see `Store::visibility_at`).
 type VisStamp = [Arc<Vec<RecordBatch>>; 8];
+/// Those tables by name, as [`Store::vis_tables`] reads them: a rewrite of any other table (facts, summaries)
+/// leaves every visibility state as it was.
+pub(crate) const VIS_TABLES: [&str; 8] = [
+    LEDGER,
+    EPISODES,
+    QUOTES,
+    SCHEMAS,
+    CLOSURES,
+    RETRACTIONS,
+    RETENTION,
+    governance::TABLE,
+];
 /// Those tables as read ([`Store::vis_tables`]): ledger, episodes, quotes, schemas, closures, retractions,
 /// retention, governance.
 type VisTables = (
@@ -4052,7 +4119,7 @@ impl Session {
             };
             search::IndexPin {
                 facts: pinned(&i.facts, search::config()),
-                passages: pinned(&i.passages, search::passages::config(store)),
+                passages: pinned(&i.passages, search::passages::config_of(store, &i.passages)),
             }
         });
         if pin.heads == self.vis.heads {
@@ -6644,6 +6711,54 @@ impl Store {
         Ok((heads, snap))
     }
 
+    /// The committed, unretracted episodes of the scope on `branch` whose source `of` takes and that the store
+    /// first recorded at or after `since` (microseconds): what arrived lately, whenever it says it happened. An
+    /// episode written again since (a changed ACL, a note kept on it) keeps its first row's time, so rewriting
+    /// an old one never makes it new.
+    pub async fn first_recorded_since(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        since: i64,
+        of: &(dyn Fn(&str) -> bool + Send + Sync),
+    ) -> Result<HashSet<String>> {
+        let ns = scope.namespace();
+        let vis = self.visibility(scope, branch).await?;
+        let snap = self.rows(&ns, EPISODES).await?;
+        // A pass over every episode row, as `episode_heads`' is: off the async workers when large.
+        let rows = snap.rows.iter().map(RecordBatch::num_rows).sum::<usize>();
+        Ok(running::cpu(rows >= running::CPU_ROWS, || {
+            let mut first: HashMap<String, i64> = HashMap::new();
+            for b in snap.rows.iter() {
+                let (commit, id, source) = (
+                    strings(b, "commit_id"),
+                    strings(b, "episode_id"),
+                    strings(b, "source"),
+                );
+                let recorded = timestamps(b, "recorded_at");
+                for i in 0..b.num_rows() {
+                    if !of(&source[i])
+                        || !vis.committed.contains(&commit[i])
+                        || vis.is_retracted(&id[i])
+                    {
+                        continue;
+                    }
+                    // A row with no time recorded is from before rows carried one: old, never lately arrived.
+                    let at = recorded[i].unwrap_or(i64::MIN);
+                    first
+                        .entry(id[i].clone())
+                        .and_modify(|t| *t = (*t).min(at))
+                        .or_insert(at);
+                }
+            }
+            first
+                .into_iter()
+                .filter(|(_, at)| *at >= since)
+                .map(|(id, _)| id)
+                .collect()
+        }))
+    }
+
     /// How far `extractor` has read the episodes `keep` takes on `branch`: how many it has read, and how many
     /// are still to read. Counted from the episodes' heads alone, no body is read.
     pub async fn extraction_progress_on(
@@ -7192,6 +7307,8 @@ impl Store {
     async fn lead_commits(&self) {
         // Listed while it leads, so a stall or a memory jump it causes names it ([`running`]).
         let running = running::running("group commit");
+        // Heavy background work waits while it leads ([`priority::heavy_turn`]).
+        let _committing = priority::Committing::begin();
         let mut guard = LeaderGuard {
             group: self.group.clone(),
             armed: true,
@@ -10319,6 +10436,10 @@ impl Store {
         let store = self.clone();
         let build = async move {
             let _done = FullBuildDone(store.vis_refresh.clone(), key.clone());
+            // A full state of a large org beside the one held: a turn of its own among the heavy background jobs,
+            // and named in a memory jump's line while it builds.
+            let _turn = priority::heavy_turn().await;
+            let _running = running::running(format!("visibility full build {} {}", key.0, key.1));
             let started = Instant::now();
             let (fresh, steps) = match tokio::task::spawn_blocking(full).await {
                 Ok(Ok(built)) => built,
@@ -10838,6 +10959,7 @@ impl Store {
                 restated: Arc::new(restated),
                 documents: Arc::new(documents),
                 kinds: Arc::new(kinds),
+                kind_ordinals: Arc::default(),
                 retracted,
                 superseded,
                 revived,
@@ -11141,8 +11263,11 @@ impl Store {
     /// generation (the same while the table only gains files, a new one once a file it held is gone: an erasure,
     /// a forget or a compaction, by any process). An answer read from the table is the same at the same two.
     pub async fn facts_mark(&self, scope: &Scope) -> Result<(i64, u64)> {
-        let (seq, files) = self.fact_files_at(scope).await?;
-        Ok((seq, query::facts_generation(&scope.namespace(), seq, files)))
+        let (seq, files, kept_since) = self.fact_files_at(scope).await?;
+        Ok((
+            seq,
+            query::facts_generation(&scope.namespace(), seq, files, kept_since),
+        ))
     }
 
     /// The Iceberg snapshot id of table `name` in namespace `ns`, as this server's next read would read it: the
@@ -11231,14 +11356,21 @@ impl Store {
 
     /// The facts table's data files for `scope` by file key, with the sequence number of the snapshot
     /// they're from (0 for none), as one plan holds them: what a later snapshot no longer holds was
-    /// rewritten away.
-    pub async fn fact_files_at(&self, scope: &Scope) -> Result<(i64, Vec<String>)> {
+    /// rewritten away. And since which sequence number the table lost no row, as its newest rewrite records it
+    /// ([`offboard::rows_kept_since`]; none while a file carries a delete file): files gone since a read at it or
+    /// later were merged, not erased.
+    pub async fn fact_files_at(&self, scope: &Scope) -> Result<(i64, Vec<String>, Option<i64>)> {
         let (table, tasks) = self.facts_plan(&scope.namespace()).await?;
         let seq = table
             .metadata()
             .current_snapshot()
             .map_or(0, |s| s.sequence_number());
-        Ok((seq, tasks.iter().map(file_key).collect()))
+        let kept_since = tasks
+            .iter()
+            .all(|t| t.deletes.is_empty())
+            .then(|| offboard::rows_kept_since(&table))
+            .flatten();
+        Ok((seq, tasks.iter().map(file_key).collect(), kept_since))
     }
 
     /// Rows of each of the facts table's current data files, by file key, as its metadata counts them (before
@@ -11256,7 +11388,45 @@ impl Store {
     /// deletes gets a new key, so anything derived from its old rows reads as stale. Metadata
     /// is reused within the staleness window and decoded files are cached until they leave the
     /// current snapshot or get indexed.
+    ///
+    /// A held plan may name a file another process has deleted since: a rewrite (an erasure, a forget, a purge, a
+    /// compaction) deletes the files it replaced at once, and this server serves its plan for up to the hard
+    /// staleness limit while a newer one is read in the background. A read that meets such a file drops the plan
+    /// and reads once more from a plan of the table as it is now, rather than failing every search of the scope
+    /// until the background refresh lands.
     pub async fn fact_files(
+        &self,
+        scope: &Scope,
+        skip: &HashSet<String>,
+    ) -> Result<(HashSet<String>, Vec<(String, Arc<Vec<RecordBatch>>)>)> {
+        match self.fact_files_once(scope, skip).await {
+            Err(e) if missing_data_file(&e) => {
+                let ns = scope.namespace();
+                eprintln!(
+                    "memstore: {ns}: a data file of the facts plan is gone ({}): planning the table again",
+                    e.root_cause()
+                );
+                self.drop_facts_plan(&ns);
+                self.fact_files_once(scope, skip).await
+            }
+            r => r,
+        }
+    }
+
+    /// Forget the facts plan held for `ns`, so the next read plans the table as the catalog has it now. A
+    /// background plan refresh under way doesn't put back the plan it started from.
+    fn drop_facts_plan(&self, ns: &str) {
+        *self
+            .plan_generation
+            .lock()
+            .unwrap()
+            .entry(ns.into())
+            .or_default() += 1;
+        self.plans.lock().unwrap().remove(ns);
+    }
+
+    /// [`Store::fact_files`], from the plan held now.
+    async fn fact_files_once(
         &self,
         scope: &Scope,
         skip: &HashSet<String>,
@@ -11637,14 +11807,37 @@ impl Store {
         scope: &Scope,
         actor: &str,
         episode_id: &str,
-        is_author: impl Fn(&str) -> bool,
+        is_author: impl Fn(&str) -> bool + Sync,
     ) -> Result<bool> {
+        Ok(self
+            .forget_with(scope, actor, episode_id, &is_author, &[])
+            .await?
+            .is_some())
+    }
+
+    /// [`Store::forget`] of `episode_id`, and with it each of `also` (other versions of the same thing, records of
+    /// it) whose own `is_author` accepts every committed row of it, in the same commit: one owner check and one
+    /// ledger append for all of them, not one each. Only when `episode_id` itself is forgotten: else `None`, and
+    /// nothing is. For each of `also`, whether it was forgotten.
+    pub async fn forget_with(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        episode_id: &str,
+        is_author: &IsAuthor<'_>,
+        also: &[(String, &IsAuthor<'_>)],
+    ) -> Result<Option<Vec<bool>>> {
         let _losing = Losing::of(scope.namespace());
         let ns = scope.namespace();
         self.invalidate(SYSTEM_NS, LEDGER);
         self.invalidate(&ns, EPISODES);
         let vis = self.visibility(scope, MAIN).await?;
-        let (mut rows, mut theirs) = (0, true);
+        // Each id's committed rows, and whether its author predicate accepts every one.
+        let mut wanted: HashMap<&str, (&IsAuthor<'_>, usize, bool)> = HashMap::new();
+        for (id, f) in also {
+            wanted.entry(id.as_str()).or_insert((*f, 0, true));
+        }
+        wanted.insert(episode_id, (is_author, 0, true));
         for b in self.rows(&ns, EPISODES).await?.rows.iter() {
             let (commit, id, src) = (
                 strings(b, "commit_id"),
@@ -11652,23 +11845,36 @@ impl Store {
                 strings(b, "source"),
             );
             for i in 0..b.num_rows() {
-                if id[i] == episode_id && vis.committed.contains(&commit[i]) {
-                    rows += 1;
-                    theirs &= is_author(&src[i]);
+                if let Some((f, rows, theirs)) = wanted.get_mut(id[i].as_str())
+                    && vis.committed.contains(&commit[i])
+                {
+                    *rows += 1;
+                    *theirs &= f(&src[i]);
                 }
             }
         }
-        if rows == 0 || !theirs {
-            return Ok(false);
+        let ok = |id: &str| {
+            wanted
+                .get(id)
+                .is_some_and(|(_, rows, theirs)| *rows > 0 && *theirs)
+        };
+        if !ok(episode_id) {
+            return Ok(None);
         }
-        self.change_acl(
-            scope,
-            actor,
-            &AclTarget::Episode(episode_id.to_string()),
-            &[FORGOTTEN.to_string()],
-        )
-        .await?;
-        Ok(true)
+        let flags: Vec<bool> = also
+            .iter()
+            .map(|(id, _)| id != episode_id && ok(id))
+            .collect();
+        let mut targets = vec![AclTarget::Episode(episode_id.to_string())];
+        targets.extend(
+            also.iter()
+                .zip(&flags)
+                .filter(|(_, f)| **f)
+                .map(|((id, _), _)| AclTarget::Episode(id.clone())),
+        );
+        self.change_acl_all(scope, actor, &targets, &[FORGOTTEN.to_string()])
+            .await?;
+        Ok(Some(flags))
     }
 
     /// The version of document `key` that `who` sees on main at `at` (microseconds since the epoch;
@@ -11696,6 +11902,64 @@ impl Store {
         at: Option<i64>,
     ) -> Result<Vec<String>> {
         Ok(self.pin(scope, MAIN).await?.documents(who, prefix, at))
+    }
+
+    /// Of `ids`, each one a newer version only superseded ([`Vis::superseded`]: not deleted, forgotten or aged out
+    /// since), as its newest committed row on main has it (no body), read fresh: what writing it again brings back
+    /// as it was. Others are left out.
+    pub async fn superseded_episodes(
+        &self,
+        scope: &Scope,
+        ids: &HashSet<String>,
+    ) -> Result<HashMap<String, Episode>> {
+        let ns = scope.namespace();
+        self.invalidate(&ns, EPISODES);
+        let vis = self.fresh_visibility(scope, MAIN).await?;
+        let wanted: HashSet<&String> = ids
+            .iter()
+            .filter(|id| vis.superseded().contains_key(*id))
+            .collect();
+        let mut newest: HashMap<String, Episode> = HashMap::new();
+        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
+            let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
+            let rows: Vec<usize> = (0..b.num_rows())
+                .filter(|i| wanted.contains(&id[*i]) && vis.committed.contains(&commit[*i]))
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let (source, have) = (strings(b, "source"), strings(b, "acl"));
+            let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
+            let (about, indexed, document) = (
+                optional_strings(b, "about"),
+                optional_bools(b, "index_text"),
+                optional_strings(b, "document"),
+            );
+            for i in rows {
+                let at = at[i].unwrap_or(i64::MIN);
+                if newest
+                    .get(&id[i])
+                    .is_some_and(|e| e.recorded_at.unwrap_or(i64::MIN) >= at)
+                {
+                    continue;
+                }
+                newest.insert(
+                    id[i].clone(),
+                    Episode {
+                        episode_id: id[i].clone(),
+                        source: source[i].clone(),
+                        occurred_at: occurred[i].unwrap_or_default(),
+                        acl: split_list(&have[i]),
+                        about: about[i].as_deref().map(split_list).unwrap_or_default(),
+                        index_text: indexed[i].unwrap_or(true),
+                        body: vec![],
+                        recorded_at: Some(at),
+                        document: document[i].clone(),
+                    },
+                );
+            }
+        }
+        Ok(newest)
     }
 
     /// Each committed, unretracted episode's newest row on main (its current source, time, subjects and
@@ -11958,6 +12222,46 @@ impl Store {
         acl: &[String],
     ) -> Result<(usize, Vec<Episode>)> {
         let _losing = Losing::of(scope.namespace());
+        self.change_acl_where(scope, actor, targets, acl, &|_| true)
+            .await
+    }
+
+    /// Takes the records of the engine's queues ([`ENGINE_QUEUES`]) that `targets` name off their queue once done:
+    /// each is given to no one ([`FORGOTTEN`]), as [`Store::change_acl_all`] gives an episode, and leaves the
+    /// documents the engine lists. No reader held an entry of its ACL, so no loss is counted, here or by a build
+    /// ([`Vis::lost_since`]). An episode a target names that isn't such a record (one a reader may read, though
+    /// its key is under a queue's) is left as it is: taking it from its readers is a loss, made only through
+    /// [`Store::change_acl_all`]. How many were taken off.
+    pub async fn settle_queued(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        targets: &[AclTarget],
+    ) -> Result<usize> {
+        let queued = |e: &Episode| queued_record(e.document.as_deref(), &e.acl);
+        let (changed, held) = self
+            .change_acl_where(scope, actor, targets, &[FORGOTTEN.to_string()], &queued)
+            .await?;
+        // Given to no one, nothing waits for an owner's approval: one that did is no queued record.
+        anyhow::ensure!(
+            held.is_empty(),
+            "{} queued records of {scope} wait for an owner",
+            held.len()
+        );
+        Ok(changed)
+    }
+
+    /// [`Store::change_acl_or_hold`] of the episodes `targets` name that `keep` passes (as they are now), counting
+    /// no loss: the caller counts the loss of what it takes away ([`Losing`]), or takes away nothing a reader
+    /// reads ([`Store::settle_queued`]).
+    async fn change_acl_where(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        targets: &[AclTarget],
+        acl: &[String],
+        keep: &(dyn Fn(&Episode) -> bool + Sync),
+    ) -> Result<(usize, Vec<Episode>)> {
         // What this store wrote lately and this change may take away is no longer held as written here
         // ([`SentHere`]): the episodes it names, or, naming a source, all of the scope's.
         {
@@ -11994,6 +12298,7 @@ impl Store {
                 ids.contains(e.episode_id.as_str())
                     || others.iter().any(|t| t.matches(&e.episode_id, &e.source))
             })
+            .filter(|e| keep(e))
             .filter(|e| {
                 e.acl
                     .iter()
@@ -13672,6 +13977,8 @@ fn qa_log_schema() -> Result<Schema> {
         // The skills its agent loaded itself (a Claude Code `Skill` call), as a JSON array of their names, read from
         // its transcript as it ended: what a repository's skills are graded by.
         ("skills", false, PrimitiveType::String),
+        // The repository it ran in, by name (its hook's `repo`): what advice learned from it applies to.
+        ("repo", false, PrimitiveType::String),
     ])
 }
 
@@ -14251,15 +14558,19 @@ impl History {
         *FROM_ENV
     }
 
-    /// The snapshots of `table` past the newest `keep` on the current snapshot's line.
+    /// The snapshots of `table` past the newest `keep` on the current snapshot's line, but its newest rewrite's
+    /// ([`offboard::newest_rewrite`]): a reader tells a merge from an erasure by it ([`offboard::rows_kept_since`]),
+    /// however many commits came since. The next rewrite's sweep expires it.
     fn expirable(&self, table: &Table) -> Vec<i64> {
         if self.keep == 0 {
             return vec![];
         }
+        let rewrite = offboard::newest_rewrite(table).map(|s| s.snapshot_id());
         line(table)
             .iter()
             .skip(self.keep)
             .map(|s| s.snapshot_id())
+            .filter(|id| Some(*id) != rewrite)
             .collect()
     }
 }
@@ -14643,6 +14954,9 @@ fn note_ledger_wait(started: Instant) {
     );
 }
 
+/// Whether an episode's source says the one forgetting it wrote it ([`Store::forget_with`]).
+pub type IsAuthor<'a> = dyn Fn(&str) -> bool + Sync + 'a;
+
 /// The longest ledger append of this process since the last call, and start counting again.
 pub fn take_ledger_wait() -> Duration {
     Duration::from_micros(LEDGER_WAIT_MAX_US.swap(0, std::sync::atomic::Ordering::Relaxed))
@@ -14952,6 +15266,16 @@ impl Catalog for PinnedCatalog<'_> {
     async fn update_table(&self, commit: iceberg::TableCommit) -> iceberg::Result<Table> {
         self.inner.update_table(commit).await
     }
+}
+
+/// A read failed on a table data file that is no longer there (another process's rewrite deleted it).
+fn missing_data_file(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<opendal::Error>()
+            .is_some_and(|o| o.kind() == opendal::ErrorKind::NotFound)
+            || c.downcast_ref::<std::io::Error>()
+                .is_some_and(|i| i.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// A commit lost a race on the table's snapshot (the catalog rejected its requirements).

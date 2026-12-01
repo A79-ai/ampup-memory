@@ -18,6 +18,10 @@
 //!    with hooks, plugins or tools, and nothing it runs is kept as a session. What it is given is redacted first.
 //!    It has [`NOTES_WAIT`] to answer; past that it is stopped and the report says the notes timed out.
 //!
+//! 5. Console: where the server names its org's console (`/doctor`'s `console`, or `AMPUP_MEMORY_CONSOLE_URL`), the
+//!    run's counts go there too ([`Console`]): the estimate, then how many sessions were sent. Counts and codes
+//!    alone, so the console can show a person their first index without them saying anything.
+//!
 //! The report is one HTML page (`index.html`, the data in it), written under the client's config directory and
 //! opened in the browser.
 
@@ -246,12 +250,27 @@ pub async fn run(opts: Options) -> Result<()> {
         repeats.len()
     );
 
+    let client = Client::from_env(Duration::from_secs(60));
+    let mut console = Console::of(&client).await;
     if opts.estimate {
-        say_estimate(&sessions, &repeats, &opts);
+        console.run = say_estimate(&sessions, &repeats, &opts);
+        console.tell("estimated", Value::Null).await;
         return Ok(());
     }
-
-    let client = Client::from_env(Duration::from_secs(60));
+    {
+        let here = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
+        let (kept, short) = (
+            sessions.iter().filter(|s| s.kept).count(),
+            sessions.iter().filter(|s| !s.kept && s.short).count(),
+        );
+        console.run = json!({
+            "days": opts.days,
+            "found": sessions.len(),
+            "toSend": sessions.iter().filter(|s| !s.kept && !s.short && s.id != here).count(),
+            "kept": kept,
+            "short": short,
+        });
+    }
     // What the memory holds already, before anything is sent: each connector's sources, how far back they go.
     let held = holdings(&client, since).await;
     let indexed = match opts.send {
@@ -259,7 +278,12 @@ pub async fn run(opts: Options) -> Result<()> {
             skipped: Some("AMPUP_MEMORY_CAPTURE=off".into()),
             ..Default::default()
         },
-        true => send(&client, &sessions).await,
+        true => {
+            console
+                .tell("running", json!({"sent": 0, "failed": 0}))
+                .await;
+            send(&client, &sessions, &console).await
+        }
         false => Indexed {
             skipped: Some("--report-only".into()),
             ..Default::default()
@@ -281,6 +305,46 @@ pub async fn run(opts: Options) -> Result<()> {
     );
     data["holds"] = held.clone();
     let path = write_page(&data)?;
+    if indexed.skipped.is_none() {
+        // The notes' outcome as a code: how many were written, or that they weren't.
+        let unwritten = written.starts_with("not written:");
+        let n = written
+            .split_whitespace()
+            .next()
+            .and_then(|w| w.parse::<u64>().ok())
+            .unwrap_or(0);
+        let total = data["items"].as_array().map_or(0, Vec::len);
+        // What the memory turned out to hold already (an earlier index sent it) wasn't this run's to send.
+        let mut more = json!({
+            "toSend": indexed.sent + indexed.failed,
+            "kept": indexed.already,
+            "sent": indexed.sent,
+            "failed": indexed.failed,
+            "replay": {"repeats": repeats.len(), "tokens": data["respent_tokens"].as_u64().unwrap_or(0)},
+        });
+        if opts.notes > 0 && total > 0 {
+            more["notes"] = json!({
+                "by": match opts.notes_with { NotesWith::Memory => "memory", NotesWith::Claude => "claude" },
+                "written": n,
+                "total": total,
+                "error": match (unwritten, opts.notes_with) {
+                    (false, _) => Value::Null,
+                    (true, NotesWith::Claude) => json!("sign_in"),
+                    (true, NotesWith::Memory) => json!("failed"),
+                },
+            });
+        }
+        // Stopped with sessions unsent and none sent: the run failed; with some sent, it ended short.
+        let state = if indexed.failed > 0 && indexed.sent == 0 {
+            "failed"
+        } else {
+            "done"
+        };
+        if state == "failed" {
+            more["error"] = json!("server");
+        }
+        console.tell(state, more).await;
+    }
 
     // What the command says back.
     let respent = data["respent_tokens"].as_u64().unwrap_or(0);
@@ -345,6 +409,13 @@ pub async fn run(opts: Options) -> Result<()> {
         );
     }
     println!("Report: {}", path.display());
+    if let Some(page) = console
+        .page
+        .as_deref()
+        .filter(|_| indexed.skipped.is_none())
+    {
+        println!("In the console: {page}");
+    }
     if opts.open {
         open(&path);
     }
@@ -681,7 +752,7 @@ fn repeats(sessions: &[Session]) -> Vec<Repeat<'_>> {
 /// What `index` would read, send and spend, said before it runs (`--estimate`): the sessions, those it would send
 /// and those too short to, and the tokens: the notes' (on the model that writes them) and what the memory reads of
 /// the sessions sent (on the memory's own account, whichever writes the notes). About four characters a token.
-fn say_estimate(sessions: &[Session], repeats: &[Repeat], opts: &Options) {
+fn say_estimate(sessions: &[Session], repeats: &[Repeat], opts: &Options) -> Value {
     let here = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
     let todo: Vec<&Session> = sessions
         .iter()
@@ -726,7 +797,131 @@ fn say_estimate(sessions: &[Session], repeats: &[Repeat], opts: &Options) {
         short(notes_out),
         short(sent_chars as u64 / 4)
     );
-    println!("Estimate only: nothing was sent and no notes were written.");
+    println!("Estimate only: no session was sent and no notes were written.");
+    json!({
+        "days": opts.days,
+        "found": sessions.len(),
+        "toSend": todo.len(),
+        "kept": sessions.iter().filter(|s| s.kept).count(),
+        "short": short_n,
+        "tokens": {"read": sent_chars as u64 / 4, "notesIn": notes_in, "notesOut": notes_out},
+    })
+}
+
+/// The org's console, told how a backfill is going so its first-run page can show the estimate and the progress
+/// without the person saying anything: counts and codes alone (never a session's text, a repeat or a note), sent
+/// with the person's own sign-in to the console the server names (`/doctor`'s `console`, else
+/// `AMPUP_MEMORY_CONSOLE_URL`). Nothing is told where no console is known or no org is selected, and telling
+/// never holds a run up or fails it.
+#[derive(Clone)]
+struct Console {
+    /// `<console>/orgs/<org>/onboarding/index`, and the bearer to send it.
+    to: Option<(String, String)>,
+    /// Where the org's console shows the run: its first-run page.
+    page: Option<String>,
+    http: reqwest::Client,
+    /// What every report of this run carries: the days and what was found.
+    run: Value,
+}
+
+/// Whether `url` is this machine's: `http(s)://localhost`, `127.0.0.1` or `[::1]`, with any port and path.
+fn on_this_machine(url: &str) -> bool {
+    let rest = url
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| url.trim().strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // No user-info: `http://localhost@elsewhere` names elsewhere.
+    if authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// How long the console has to take a report.
+const TELL_WAIT: Duration = Duration::from_secs(4);
+
+impl Console {
+    async fn of(client: &Client) -> Self {
+        let mut page = None;
+        let to = async {
+            if client.unsigned_remote() {
+                return None;
+            }
+            let org = client.org.as_deref()?;
+            // The console the server names: it holds this sign-in already. One named here instead
+            // (`AMPUP_MEMORY_CONSOLE_URL`, which anything that sets this process's environment can) is told only
+            // on this machine, so a sign-in never goes to a host the server didn't name.
+            let base = match std::env::var("AMPUP_MEMORY_CONSOLE_URL") {
+                Ok(v) if !v.trim().is_empty() && on_this_machine(&v) => v,
+                _ => tokio::time::timeout(TELL_WAIT, client.get("/doctor"))
+                    .await
+                    .ok()?
+                    .ok()?["console"]
+                    .as_str()?
+                    .to_string(),
+            };
+            // Never in the clear to another machine.
+            if !base.starts_with("https://") && !on_this_machine(&base) {
+                return None;
+            }
+            page = Some(format!(
+                "{}/o/{}/start",
+                base.trim_end_matches('/'),
+                super::path_segment(org)
+            ));
+            let bearer = client.bearer().await.ok()??;
+            Some((
+                format!(
+                    "{}/orgs/{}/onboarding/index",
+                    base.trim_end_matches('/'),
+                    super::path_segment(org)
+                ),
+                bearer,
+            ))
+        }
+        .await;
+        Console {
+            to,
+            page,
+            http: reqwest::Client::builder()
+                .timeout(TELL_WAIT)
+                .user_agent(concat!("ampup-memory-client/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .expect("http client"),
+            run: Value::Null,
+        }
+    }
+
+    /// Reports `state` with this run's counts and `more` laid over them.
+    async fn tell(&self, state: &str, more: Value) {
+        let Some((url, bearer)) = &self.to else {
+            return;
+        };
+        let mut body = self.run.clone();
+        if !body.is_object() {
+            return;
+        }
+        body["state"] = json!(state);
+        if let Some(m) = more.as_object() {
+            for (k, v) in m {
+                body[k] = v.clone();
+            }
+        }
+        let _ = self
+            .http
+            .post(url)
+            .bearer_auth(bearer)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await;
+    }
 }
 
 /// What sending the sessions did.
@@ -764,7 +959,7 @@ const SEND_GIVE_UP: usize = 20;
 /// time. A slow or lost answer is tried again; while the server answers nothing, its sessions wait their turn again
 /// and the sending pauses. Only the day's most, the server answering nothing for [`SEND_DOWN_FOR`], or
 /// [`SEND_GIVE_UP`] refusals in a row stop it.
-async fn send(client: &Client, sessions: &[Session]) -> Indexed {
+async fn send(client: &Client, sessions: &[Session], console: &Console) -> Indexed {
     let mut done = Indexed {
         server: client.url.clone(),
         ..Default::default()
@@ -789,6 +984,8 @@ async fn send(client: &Client, sessions: &[Session]) -> Indexed {
     let client = std::sync::Arc::new(Client::from_env(SEND_WAIT));
     let mut flying = tokio::task::JoinSet::new();
     let (mut refused, mut stopped) = (0, false);
+    // When the console was last told how far the run is.
+    let mut told = std::time::Instant::now();
     // Since when the server has answered nothing, and until when nothing more is sent.
     let (mut down_since, mut paused_until) =
         (None::<std::time::Instant>, std::time::Instant::now());
@@ -865,6 +1062,12 @@ async fn send(client: &Client, sessions: &[Session]) -> Indexed {
             "\rSending sessions to the memory: {}/{total}",
             done.sent + done.failed + done.already - before
         );
+        if told.elapsed() >= Duration::from_secs(2) {
+            told = std::time::Instant::now();
+            console
+                .tell("running", json!({"sent": done.sent, "failed": done.failed}))
+                .await;
+        }
     }
     done.failed += todo.len();
     eprintln!();
@@ -1125,11 +1328,16 @@ fn asked_of(top: &[&Repeat]) -> Vec<Value> {
         .collect()
 }
 
+/// What a repeat must have cost again, in tokens, to be worth a note. Under it there is nothing to spare a later
+/// session: a tool that answers a line (a task list ticked, a status) was called again to do something, not to
+/// learn what it said, and a note about it is noise.
+const NOTE_WORTH: u64 = 200;
+
 /// The repeats worth a note, the most first, at most `max`.
 fn top_of<'a>(repeats: &'a [Repeat<'a>], max: usize) -> Vec<&'a Repeat<'a>> {
     repeats
         .iter()
-        .filter(|r| r.weight() > 0)
+        .filter(|r| r.weight() >= NOTE_WORTH)
         .take(max)
         .collect()
 }

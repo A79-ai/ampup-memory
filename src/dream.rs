@@ -762,10 +762,11 @@ pub async fn last_run(
 }
 
 /// A fact dreamer's pass commits as this actor (and its records have it as their source): `dream:<model>@<version>`,
-/// not a release, a review or the notes' dream.
+/// not a release, a review, the notes' dream or a prune.
 pub(crate) fn pass_actor(a: &str) -> bool {
     a.starts_with(SOURCE)
         && a != REVIEW_SOURCE
+        && a != crate::prune::RECORD_SOURCE
         && !a.starts_with(crate::notes_dream::ACTOR)
         && !a.ends_with(&format!("/{RELEASE}"))
 }
@@ -1668,7 +1669,8 @@ async fn release(
             continue;
         };
         // A person's review rests on no fact and is never released: it is what keeps a pass from deciding again.
-        if source == REVIEW_SOURCE {
+        // Nor is a prune's record (`crate::prune`): it rests on no fact, and it is what undoes the prune.
+        if source == REVIEW_SOURCE || key.starts_with(crate::prune::PRUNED) {
             continue;
         }
         let Some(acl) = v.vis.acls.get(id) else {

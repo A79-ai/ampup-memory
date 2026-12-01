@@ -939,11 +939,16 @@ async fn open_part(base: &str, scope: &Scope, part: Part) -> Result<Option<Datas
 }
 
 /// The index's datasets and the file keys it fully holds. The handles live for the whole
-/// process so their sessions keep index caches; after the staleness window only the latest
-/// version of `files` is checked, and everything is re-opened only when an `update` wrote.
+/// process so their sessions keep index caches; after the staleness window the latest versions of
+/// `files` and of the index manifest are checked, and everything is re-opened when an `update` wrote
+/// or a tidy rewrote the parts (see [`recheck`]).
 struct OpenIndex {
     checked: std::time::Instant,
+    /// When these handles were opened (`checked` moves on each re-check that finds them current).
+    loaded: std::time::Instant,
     files_version: Option<u64>,
+    /// The version of the index manifest (`manifest.lance`) when the handles were last found current.
+    manifest_version: Option<u64>,
     open: Option<Dataset>,
     closed: Option<Dataset>,
     held: Arc<HashSet<String>>,
@@ -960,7 +965,9 @@ impl OpenIndex {
     fn none() -> Self {
         OpenIndex {
             checked: std::time::Instant::now(),
+            loaded: std::time::Instant::now(),
             files_version: None,
+            manifest_version: None,
             open: None,
             closed: None,
             held: Arc::default(),
@@ -1054,7 +1061,9 @@ async fn index_for(store: &Store, scope: &Scope, pin: Option<&IndexPin>) -> Resu
     };
     let o = Arc::new(OpenIndex {
         checked: std::time::Instant::now(),
+        loaded: std::time::Instant::now(),
         files_version: files.as_ref().map(|f| f.version().version),
+        manifest_version: None,
         open: checkout(&dir, c, "open").await?,
         closed: checkout(&dir, c, "closed").await?,
         held: Arc::new(held),
@@ -1065,6 +1074,8 @@ async fn index_for(store: &Store, scope: &Scope, pin: Option<&IndexPin>) -> Resu
 }
 
 async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
+    // Read before the parts: a record that lands after them is seen as a change at the next check.
+    let manifest_version = manifest_version(&base_uri(base, scope)).await?;
     let (open, closed, files) = tokio::try_join!(
         open_part(base, scope, Part::Open),
         open_part(base, scope, Part::Closed),
@@ -1091,7 +1102,9 @@ async fn load_index(base: &str, scope: &Scope) -> Result<OpenIndex> {
     }
     Ok(OpenIndex {
         checked: std::time::Instant::now(),
+        loaded: std::time::Instant::now(),
         files_version: files.as_ref().map(|f| f.version().version),
+        manifest_version,
         open,
         closed,
         held: Arc::new(held),
@@ -1188,7 +1201,91 @@ fn drop_open(drop: impl Fn(&str) -> bool) {
     open.retain(|k, _| !drop(k));
 }
 
-/// The scope's index as it is now: `cached`'s handles when `files` hasn't changed since, else opened again.
+/// The latest version of the manifest of the index in `dir` ([`record_coverage`]); none without one.
+pub(crate) async fn manifest_version(dir: &str) -> Result<Option<u64>> {
+    match open_ds(&format!("{dir}/manifest.lance")).await {
+        Ok(d) => Ok(Some(d.version().version)),
+        Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
+        Err(e) => Err(e).context("open index manifest"),
+    }
+}
+
+/// Whether `open` or `closed` has a newer version than `o` holds (or appeared, or went).
+async fn parts_moved(base: &str, scope: &Scope, o: &OpenIndex) -> Result<bool> {
+    for (held, part) in [(&o.open, Part::Open), (&o.closed, Part::Closed)] {
+        let now = open_part(base, scope, part)
+            .await?
+            .map(|d| d.version().version);
+        if now != held.as_ref().map(|d| d.version().version) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `e` is a read of an index file, or a whole index, that is no longer there: the version the handle
+/// holds was dropped ([`drop_old_versions`]) or the index deleted, by another process.
+pub(crate) fn missing_file(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(
+            c.downcast_ref::<lance::Error>(),
+            Some(lance::Error::NotFound { .. } | lance::Error::DatasetNotFound { .. })
+        ) || c
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|i| i.kind() == std::io::ErrorKind::NotFound)
+    }) || format!("{e:#}").contains("Not found: ")
+}
+
+/// Handles opened this recently are kept even when a read of them finds a file missing: then the newest version
+/// is the one missing files, and opening it again for every read would only add load.
+const RELOAD_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Drop the held handles `matches` names (the current index of a scope, never a pinned one), unless opened in
+/// the last [`RELOAD_AFTER`], so the next read opens the index as it is now. Returns whether any went.
+fn drop_stale(why: &str, matches: impl Fn(&str, &OpenIndex) -> bool) -> bool {
+    let mut open = OPEN.lock().unwrap();
+    let before = open.len();
+    open.retain(|k, o| !(!k.contains("/@") && matches(k, o) && o.loaded.elapsed() >= RELOAD_AFTER));
+    let dropped = open.len() < before;
+    if dropped {
+        DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        eprintln!("memstore: {why}: opening the search index again");
+    }
+    dropped
+}
+
+/// After a read of the scope's current index failed with `e`: when a file it read is no longer there, the held
+/// handles are dropped and the next read opens the index as it is now. Returns whether the read is worth trying
+/// again: no handles opened in the last [`RELOAD_AFTER`] are held (they were dropped, here or by the read's own
+/// fallbacks).
+pub(crate) fn reload_if_missing(store: &Store, scope: &Scope, e: &anyhow::Error) -> bool {
+    if !missing_file(e) {
+        return false;
+    }
+    let uri = base_uri(store.index_base(), scope);
+    drop_stale(&format!("{scope}: {}", e.root_cause()), |k, _| k == uri);
+    !OPEN.lock().unwrap().contains_key(&uri)
+}
+
+/// [`reload_if_missing`] for a read of the part `ds` that failed and that a search did without (its keyword
+/// counts or scorer).
+fn reload_part_if_missing(ds: &Dataset, e: &anyhow::Error) {
+    if missing_file(e) {
+        drop_stale(&format!("{}: {}", ds.uri(), e.root_cause()), |_, o| {
+            [&o.open, &o.closed]
+                .into_iter()
+                .flatten()
+                .any(|d| d.uri() == ds.uri())
+        });
+    }
+}
+
+/// The scope's index as it is now: `cached`'s handles when no part has changed since, else opened again. `files`
+/// moves with every update that wrote; the index manifest with every update or tidy that finished
+/// ([`record_coverage`], [`tidy_night`]), and when it moved the other parts' versions are compared too. A tidy
+/// (merges, compaction, copies dropped) rewrites `open` and `closed` and leaves `files` as it was: a server that
+/// looked at `files` alone kept the versions from before it, and once old versions were dropped an hour later
+/// ([`drop_old_versions`]) every search of the scope failed on index files no longer there, for hours.
 /// One at a time per index: one that waited for its turn takes what the one before it opened, if that one
 /// finished after it asked, rather than open the same version again. Opening a new version loads its keyword
 /// postings first ([`warm_keywords`]), and readers past the hard staleness limit each ran a check of their
@@ -1217,17 +1314,26 @@ async fn recheck(
     }
     let cached = current.or(cached);
     let dropped = DROPPED.load(std::sync::atomic::Ordering::SeqCst);
+    // The manifest version the handles are found current at, when they are.
     let unchanged = match &cached {
-        Some(o) => match open_part(base, scope, Part::Files).await? {
-            Some(f) => Some(f.version().version) == o.files_version,
-            None => o.files_version.is_none(),
-        },
-        None => false,
+        Some(o) => {
+            // The manifest first, as in `load_index`.
+            let manifest = manifest_version(&uri).await?;
+            let files = open_part(base, scope, Part::Files)
+                .await?
+                .map(|f| f.version().version);
+            let same = files == o.files_version
+                && (manifest == o.manifest_version || !parts_moved(base, scope, o).await?);
+            same.then_some(manifest)
+        }
+        None => None,
     };
     let fresh = Arc::new(match (cached, unchanged) {
-        (Some(o), true) => OpenIndex {
+        (Some(o), Some(manifest_version)) => OpenIndex {
             checked: std::time::Instant::now(),
+            loaded: o.loaded,
             files_version: o.files_version,
+            manifest_version,
             open: o.open.clone(),
             closed: o.closed.clone(),
             held: o.held.clone(),
@@ -1285,11 +1391,17 @@ pub(crate) fn session() -> Arc<lance::session::Session> {
 static SESSION: std::sync::LazyLock<std::sync::RwLock<Arc<lance::session::Session>>> =
     std::sync::LazyLock::new(|| std::sync::RwLock::new(new_session()));
 
+/// The shared session's index cache, for the memory log ([`memory_report`]).
+static INDEX_CACHE: std::sync::RwLock<Option<Arc<cache::IndexCache>>> =
+    std::sync::RwLock::new(None);
+
 fn new_session() -> Arc<lance::session::Session> {
     let (cache, metadata) = session_budget();
     let hot = index_knob("CACHE_HOT", 50).min(100) as f64 / 100.0;
+    let index = Arc::new(cache::IndexCache::new(cache, hot));
+    *INDEX_CACHE.write().unwrap() = Some(index.clone());
     Arc::new(lance::session::Session::with_index_cache_backend(
-        Arc::new(cache::IndexCache::new(cache, hot)),
+        index,
         metadata,
         Default::default(),
     ))
@@ -1432,7 +1544,7 @@ impl Reuse {
     }
 }
 
-fn text_hash(text: &str) -> [u8; 16] {
+pub(crate) fn text_hash(text: &str) -> [u8; 16] {
     use sha2::{Digest, Sha256};
     Sha256::digest(text.as_bytes())[..16].try_into().unwrap()
 }
@@ -1473,8 +1585,25 @@ pub fn memory_report() -> String {
         let bytes: usize = t.iter().map(|(k, v)| k.len() + v.len() * 4).sum();
         (t.len(), bytes)
     };
+    // The index cache's own count beside the session's measured size (index and metadata caches together): the
+    // weight it holds against its capacity, and of it what vector partitions reserve that Lance doesn't count.
+    let index = INDEX_CACHE
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.held())
+        .map_or(String::new(), |h| {
+            format!(
+                " (index {} of {} MB in {} entries, {} vector partitions reserving {} MB of it)",
+                h.weight >> 20,
+                h.capacity >> 20,
+                h.entries,
+                h.partitions,
+                h.partitions_unseen >> 20
+            )
+        });
     format!(
-        "lance caches {} MB, open indexes {} fact + {passage_open} passage, index rows {} fact + {} keyed + \
+        "lance caches {} MB{index}, open indexes {} fact + {passage_open} passage, index rows {} fact + {} keyed + \
          {passage_rows} passage, held whole {} fact rows {} MB, flat vectors {flat_parts} parts {} MB, tail vectors \
          {tail_vecs} ({} MB), tail chunks {tail_eps} episodes ({} MB), tail stems {stems} ({} MB), titles {titles}, \
          query vectors {}",
@@ -1874,8 +2003,28 @@ pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, u
     }
     if merged + compacted + dropped > 0 {
         drop_open(|k| k == base_uri(base, scope));
+        let mut versions = BTreeMap::new();
+        for (part, name) in [(Part::Open, "open"), (Part::Closed, "closed")] {
+            if let Some(d) = open_part(base, scope, part).await? {
+                versions.insert(name.to_string(), d.version().version);
+            }
+        }
+        record_tidied(&base_uri(base, scope), versions).await?;
     }
     Ok((merged, compacted, dropped))
+}
+
+/// Record in the manifest of the index in `dir` the versions a tidy left its parts at (`versions`, the rest as
+/// the newest record has them), under the newest record's heads: the rows cover the same commits. Servers holding
+/// the index open take the manifest's move as their cue to open the new versions ([`recheck`]), and old versions
+/// are kept by when the records name them ([`drop_old_versions`]).
+pub(crate) async fn record_tidied(dir: &str, versions: BTreeMap<String, u64>) -> Result<()> {
+    let Some(last) = coverage(dir).await?.pop() else {
+        return Ok(());
+    };
+    let mut all = last.versions.clone();
+    all.extend(versions);
+    record_coverage(dir, last.heads, all, last.config).await
 }
 
 /// How many segments each index of `ds` has.
@@ -2003,10 +2152,13 @@ pub(crate) async fn drop_duplicates(ds: &mut Dataset, key: &[&str]) -> Result<us
 /// Deletes the versions of an index part that stopped being current more than
 /// `AMPUP_MEMORY_INDEX_KEEP_VERSIONS_SECS` ago (an hour), and the files only they used: every update leaves one
 /// behind, with the index files a compaction or merge replaced (a production facts index: 942 versions, 94
-/// GB of index files over 2 GB of rows). A reader is pinned to the version of `part` its index manifest (in
-/// `dir`) names, and reopens as the manifest moves on: every version a record of the last hour names, or the
-/// one before them did, is kept, with every version made since the oldest of them. A snapshot's versions are
-/// tagged (`tag_versions`) and kept whatever their age.
+/// GB of index files over 2 GB of rows). Every update and tidy that changes a part records its new version in the
+/// index manifest (in `dir`), and a server holding the index open opens the new versions once the manifest moves
+/// on: it looks each staleness window a read comes in, and no read uses handles older than the hard staleness limit
+/// (a minute) without looking ([`recheck`]). So every version a record of the last hour names, or the one before
+/// them did, is kept, with every version made since the oldest of them. A snapshot's versions are tagged
+/// (`tag_versions`) and kept whatever their age. A reader that still meets a dropped file opens the index again
+/// ([`reload_if_missing`]).
 pub(crate) async fn drop_old_versions(ds: &Dataset, dir: &str, part: &str) {
     let keep = chrono::Duration::seconds(index_knob("KEEP_VERSIONS_SECS", 3_600) as i64);
     let cutoff = (chrono::Utc::now() - keep).timestamp_micros();
@@ -3564,6 +3716,7 @@ pub(crate) async fn fewest(
         Ok(r) => r,
         Err(e) => {
             eprintln!("memstore: a query's terms read in order (no term counts: {e:#})");
+            reload_part_if_missing(ds, &e);
             return first();
         }
     };
@@ -3748,6 +3901,19 @@ pub async fn search(
 /// (the visibility state), the embedding model, and the fact and passage indexes with their index files: one
 /// query of each, for row ids only, so no row is read for anyone.
 pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
+    match warm_once(store, scope).await {
+        // Handles to versions since dropped are opened again, and the touch tried once more.
+        Err(e)
+            if reload_if_missing(store, scope, &e)
+                | passages::reload_if_missing(store, scope, &e) =>
+        {
+            warm_once(store, scope).await
+        }
+        r => r,
+    }
+}
+
+async fn warm_once(store: &Store, scope: &Scope) -> Result<()> {
     let running = crate::running::running(format!("warm {scope}: main's state"));
     store.pin(scope, crate::MAIN).await?;
     // A loop's touch steps aside between its parts while an interactive read is under way (`crate::priority`).
@@ -3852,6 +4018,32 @@ pub async fn search_with(
 /// reads what ranking computed.
 #[allow(clippy::too_many_arguments)]
 pub async fn search_why(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    pin: Option<&IndexPin>,
+    who: &Principal,
+    query: &str,
+    k: usize,
+    valid_at: Option<i64>,
+    filter: Option<&Filter>,
+    rank: Rank,
+    explain: bool,
+) -> Result<(Vec<Hit>, Vec<Miss>)> {
+    let once = || {
+        search_why_once(
+            store, scope, vis, pin, who, query, k, valid_at, filter, rank, explain,
+        )
+    };
+    match once().await {
+        // Handles to versions since dropped are opened again, and the search run once more.
+        Err(e) if pin.is_none() && reload_if_missing(store, scope, &e) => once().await,
+        r => r,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_why_once(
     store: &Store,
     scope: &Scope,
     vis: &crate::Vis,
@@ -4429,6 +4621,7 @@ async fn ranked(
                             eprintln!(
                                 "memstore: keyword scores asked of the index (no scorer: {e:#})"
                             );
+                            reload_part_if_missing(ds, &e);
                             None
                         }
                     }

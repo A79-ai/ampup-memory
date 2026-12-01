@@ -396,6 +396,10 @@ pub enum OrgCmd {
         /// (default: the server's AMPUP_MEMORY_NOTES_DREAM_ON, off)
         #[arg(long)]
         notes_dream: Option<bool>,
+        /// Prune what memory holds twice: an older version of a coding agent's session note that a newer one holds
+        /// whole, retired with undo for 30 days (default: the server's AMPUP_MEMORY_PRUNE, on)
+        #[arg(long)]
+        prune: Option<bool>,
         /// Pick the notes a session is handed with the decisions model on the extraction's route; false keeps
         /// people's notes off it and hands the ones that share a word with the task (default true)
         #[arg(long)]
@@ -1273,6 +1277,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             transcripts,
             instructions,
             notes_dream,
+            prune,
             notes_decide,
             fact_checks,
             reads,
@@ -1334,6 +1339,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 transcripts: *transcripts,
                 instructions: instructions.clone(),
                 notes_dream: *notes_dream,
+                prune: *prune,
                 notes_decide: *notes_decide,
                 fact_checks: *fact_checks,
                 reads: reads.as_deref().map(|r| {

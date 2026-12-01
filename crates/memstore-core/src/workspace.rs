@@ -255,7 +255,7 @@ pub async fn snapshot(
         let reach = store.reachable(&scope, &all).await?;
         let (fdir, pdir) = (
             crate::search::dir_uri(store, &scope),
-            crate::search::passages::dir_uri(store, &scope),
+            crate::search::passages::read_dir_uri(store, &scope).await?,
         );
         let pin = crate::search::IndexPin {
             facts: crate::search::newest_within(&crate::search::coverage(&fdir).await?, &reach),

@@ -42,7 +42,7 @@ pub const SOURCE: &str = crate::TRANSCRIPT_SOURCE;
 /// Where a transcript's parts are kept in versions: `transcripts/<harness>/<session>/<from>`.
 pub const PREFIX: &str = "transcripts/";
 /// The harnesses whose transcripts the hooks read tool calls from.
-const HARNESSES: [&str; 10] = [
+pub(crate) const HARNESSES: [&str; 10] = [
     "claude-code",
     "codex",
     "gemini",
@@ -107,33 +107,30 @@ fn versions<'a>(vis: &'a crate::Vis, key: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// After `author` forgot episode `id` (`forget_memory`): where it is a version of a part of one of their sessions'
-/// transcripts, every other version of that part goes too, so none an earlier send kept (and a send with more
-/// replaced) is read again. Only their own versions. How many it forgot besides `id`.
-pub async fn forgotten(store: &Store, scope: &Scope, author: &str, id: &str) -> Result<usize> {
-    store.invalidate(crate::SYSTEM_NS, "ledger");
-    store.invalidate(&scope.namespace(), crate::EPISODES);
-    let session = store.pin(scope, MAIN).await?;
-    let vis = session.vis();
+/// When `author` forgets episode `id` (`forget_memory`): where it is a version of a part of one of their sessions'
+/// transcripts, every other version of that part goes with it (in the same commit, [`Store::forget_with`]), so none
+/// an earlier send kept (and a send with more replaced) is read again. The other versions not yet forgotten, as
+/// `vis` holds them; [`is_theirs`] says which of them are the author's own to forget.
+pub fn other_versions(vis: &crate::Vis, id: &str) -> Vec<String> {
     let Some(doc) = vis.document_of(id).filter(|d| d.starts_with(PREFIX)) else {
-        return Ok(0);
+        return vec![];
     };
-    let mut n = 0;
-    for v in versions(vis, doc) {
-        let gone = vis
-            .acls
-            .get(v)
-            .is_some_and(|a| a.iter().all(|e| e == crate::FORGOTTEN));
-        if v != id
-            && !gone
-            && store
-                .forget(scope, author, v, |s| author_of(s) == Some(author))
-                .await?
-        {
-            n += 1;
-        }
-    }
-    Ok(n)
+    versions(vis, doc)
+        .into_iter()
+        .filter(|v| {
+            *v != id
+                && !vis
+                    .acls
+                    .get(*v)
+                    .is_some_and(|a| a.iter().all(|e| e == crate::FORGOTTEN))
+        })
+        .map(String::from)
+        .collect()
+}
+
+/// Whether `source` is that of a part of one of `author`'s transcripts ([`other_versions`]).
+pub fn is_theirs(source: &str, author: &str) -> bool {
+    author_of(source) == Some(author)
 }
 
 /// The document a session's part from entry `from` is a version of.

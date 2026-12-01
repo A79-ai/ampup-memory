@@ -49,7 +49,8 @@ export function retryable(e: unknown): boolean {
  * - `mcp`     `{method: "tools/list" | "tools/call", params?}`: one JSON-RPC call to memstore's `/mcp`, answered
  *             as its JSON-RPC reply.
  * - `agent`   `{question, tools, model?, maxToolCalls?, history?}`: an agent answers with those tools
- *             (memstore's `/agent/run`, `max_tool_calls`), and its trace.
+ *             (memstore's `/agent/run`, `max_tool_calls`), and its trace. Streamed (`Transport.stream`), the same
+ *             run is told as it goes.
  * - `admin`   `{op, …}`: an org admin's reads and changes (memstore's `/admin`): `activity` (with `sinceDays`),
  *             `conversation`, `user_facts`, `advice_trail`, `ratify_advice`, `branch_diff`, `merge_branch`,
  *             and `set_activity {on}` (memstore's `set_settings`).
@@ -187,6 +188,17 @@ export interface Transport {
     sel: Selection,
     area: Area,
     body?: Record<string, unknown>,
+  ): Promise<T>;
+  /**
+   * An agent run (`agent`) told as it goes: memstore's `/agent/run` with `stream: true`, whose reply is one JSON
+   * event a line (`readEvents`). `on` gets each event; the promise answers the run as `call` would. Without it,
+   * Ask waits for the whole run.
+   */
+  stream?<T>(
+    sel: Selection,
+    area: "agent",
+    body: Record<string, unknown>,
+    on: (event: RunEvent) => void,
   ): Promise<T>;
   /** Where the slowest pages' last answers are kept between visits; without it, every open reads anew. */
   kept?: KeptAnswers;
@@ -387,3 +399,65 @@ export function given(t: Transport): Resolved {
 
 /** Why a control that changes the memory is off: the caller is a viewer of the org. */
 export const READS_ONLY = "Viewers can't change this memory";
+
+/**
+ * What a streamed agent run tells as it goes (memstore's `/agent/run` with `stream: true`): `tool` (a call starts),
+ * `step` (it ended), `text` (more of the answer), `reset` (the text so far wasn't the answer), `ping`, then `done`
+ * (the run, as unstreamed) or `error`.
+ */
+export type RunEvent = { event: string } & Record<string, unknown>;
+
+/**
+ * A streamed run's reply, read: each event to `on` as its line comes, the run (`done`) as the answer, and an
+ * `ApiError` for `error` or a refusal. A reply that isn't a stream (a server that doesn't stream answers the run
+ * whole) is the run itself.
+ */
+export async function readEvents<T>(res: Response, on: (event: RunEvent) => void): Promise<T> {
+  const streamed = (res.headers.get("content-type") ?? "").includes("ndjson");
+  if (!res.ok || !streamed || !res.body) {
+    const text = await res.text();
+    let data: Record<string, unknown> = {};
+    try {
+      data = text.trim() ? (JSON.parse(text) as Record<string, unknown>) : {};
+    } catch {
+      data = { error: text.slice(0, 500) || res.statusText };
+    }
+    // A reply kept alive by its host (whitespace first) carries its failure in the body.
+    const status = typeof data.status === "number" ? data.status : res.status;
+    if (!res.ok || (typeof data.error === "string" && !("answer" in data)))
+      throw new ApiError(status, typeof data.error === "string" ? data.error : failedWithout(status), data);
+    return data as T;
+  }
+  const reader = res.body.getReader();
+  const text = new TextDecoder();
+  let held = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    held += done ? text.decode() : text.decode(value, { stream: true });
+    const lines = held.split("\n");
+    held = done ? "" : (lines.pop() ?? "");
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let event: RunEvent;
+      try {
+        event = JSON.parse(line) as RunEvent;
+      } catch {
+        continue;
+      }
+      if (event.event === "done") {
+        void reader.cancel().catch(() => {});
+        return event as unknown as T;
+      }
+      if (event.event === "error") {
+        const status = typeof event.status === "number" ? event.status : 500;
+        throw new ApiError(
+          status,
+          typeof event.error === "string" ? event.error : failedWithout(status),
+          event,
+        );
+      }
+      on(event);
+    }
+    if (done) throw new ApiError(502, failedWithout(502), {});
+  }
+}

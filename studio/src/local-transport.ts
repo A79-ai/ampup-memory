@@ -1,5 +1,13 @@
 import type { Selection } from "./memory/types";
-import { ApiError, failedWithout, type Area, type Capabilities, type Transport } from "./transport";
+import {
+  ApiError,
+  failedWithout,
+  readEvents,
+  type Area,
+  type Capabilities,
+  type RunEvent,
+  type Transport,
+} from "./transport";
 
 /**
  * The memory of the server that serves these pages (`ampup-memory serve --local`), on its own routes and from
@@ -64,6 +72,24 @@ export class LocalTransport implements Transport {
       case "skills":
         return this.send<T>("POST", "/skills/review", sel, body);
     }
+  }
+
+  /** An agent run told as it goes (`Transport.stream`): `/agent/run` with `stream: true`. */
+  async stream<T>(
+    sel: Selection,
+    _area: "agent",
+    body: Record<string, unknown>,
+    on: (event: RunEvent) => void,
+  ): Promise<T> {
+    const { maxToolCalls, ...ask } = body;
+    const q =
+      sel.branch && sel.branch !== "main" ? `?branch=${encodeURIComponent(sel.branch)}` : "";
+    const res = await fetch(`${this.base}/agent/run${q}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...ask, max_tool_calls: maxToolCalls, stream: true }),
+    });
+    return readEvents<T>(res, on);
   }
 
   private async send<T>(

@@ -170,7 +170,6 @@ export function GraphSection({
   };
 
   const lit = hover ?? selected;
-  const showEdgeLabels = edges.filter((e) => e.from === lit || e.to === lit).length <= 6;
   const near = useMemo(() => {
     if (!lit) return null;
     const s = new Set<string>([lit]);
@@ -389,18 +388,9 @@ export function GraphSection({
                           key={i}
                           className={`gr-edge ${e.pending ? "gr-pending" : ""} ${on ? "gr-lit" : ""} ${near && !on ? "gr-dim" : ""}`}
                         >
+                          {/* No words on a line: they fell over the entities' names. A selected entity's links are
+                              named in the rail. */}
                           <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} />
-                          {on && showEdgeLabels && (
-                            <text
-                              x={(a.x + b.x) / 2}
-                              y={(a.y + b.y) / 2 - 5 / view.k}
-                              textAnchor="middle"
-                              className="gr-elabel"
-                              style={{ fontSize: 10.5 / view.k }}
-                            >
-                              {e.predicate}
-                            </text>
-                          )}
                         </g>
                       );
                     })}
@@ -440,7 +430,6 @@ export function GraphSection({
                             onPointerEnter={() => setHover(x.id)}
                             onPointerLeave={() => setHover((h) => (h === x.id ? null : h))}
                           >
-                            <title>{name === x.id ? name : `${name}\n${x.id}`}</title>
                             {x.pending.length > 0 && showPending && (
                               <circle className="gr-halo" r={p.r + 6} />
                             )}

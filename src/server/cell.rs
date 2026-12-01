@@ -329,8 +329,12 @@ async fn send(
             }
         };
         let (status, headers) = (res.status(), res.headers().clone());
+        // A streamed agent run's events are passed on as the cell sends them, not once it has sent them all.
+        if status.is_success() && lines(&headers) {
+            return Some((status, headers, Err(relay(url, res))));
+        }
         let body = res.bytes().await.ok()?;
-        Some((status, headers, body))
+        Some((status, headers, Ok(body)))
     };
     let answered = match deadline {
         None => exchange.await,
@@ -356,10 +360,64 @@ async fn send(
     for h in HOP {
         headers.remove(h);
     }
-    let mut r = Response::new(Full::new(body));
+    let mut r = match body {
+        Ok(body) => Response::new(Full::new(body)),
+        // The public port's service sends the events as the body (`agent_run::Streamed`).
+        Err(events) => {
+            let mut r = Response::new(Full::new(Bytes::new()));
+            r.extensions_mut().insert(events);
+            r
+        }
+    };
     *r.status_mut() = status;
     *r.headers_mut() = headers;
     r
+}
+
+/// Whether a reply is a streamed agent run's: one JSON event a line (`application/x-ndjson`).
+fn lines(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("application/x-ndjson"))
+}
+
+/// The cell's streamed reply, its events passed on line by line as they come. When the caller here hangs up, the
+/// next event (a quiet run pings every 10 s) finds nobody to tell, and the cell's reply is dropped, so the cell
+/// stops its run too. A reply cut off mid-run ends with an `error` event.
+fn relay(url: &str, mut res: reqwest::Response) -> super::agent_run::Streamed {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let url = url.to_owned();
+    tokio::spawn(async move {
+        let mut held: Vec<u8> = Vec::new();
+        loop {
+            match res.chunk().await {
+                Ok(Some(chunk)) => {
+                    held.extend_from_slice(&chunk);
+                    while let Some(end) = held.iter().position(|b| *b == b'\n') {
+                        let line: Vec<u8> = held.drain(..=end).collect();
+                        let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line) else {
+                            continue;
+                        };
+                        if tx.send(event).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Ok(None) => return,
+                Err(e) => {
+                    eprintln!("the cell at {url}'s streamed reply was cut off: {e}");
+                    let _ = tx.send(serde_json::json!({
+                        "event": "error",
+                        "error": "this org's server stopped answering: try again",
+                        "status": 502,
+                    }));
+                    return;
+                }
+            }
+        }
+    });
+    super::agent_run::Streamed::new(rx)
 }
 
 /// Whether this server forwards to other cells at all (the default cell, with orgs mapped to other cells).

@@ -865,6 +865,7 @@ const KIND_FILTERS: [DreamKind | "all", string][] = [
   ["link", "Linked"],
   ["name", "Named"],
   ["share", "Shared with team"],
+  ["prune", "Pruned"],
 ];
 
 /** A page at a time of the dream's decisions in some status, with a filter by kind. */
@@ -949,6 +950,7 @@ const DREAM_KIND: Record<DreamKind, { label: string; icon: string }> = {
   link: { label: "Linked", icon: "copy" },
   name: { label: "Named", icon: "entity" },
   share: { label: "Shared with team", icon: "user" },
+  prune: { label: "Pruned", icon: "close" },
 };
 
 const DREAM_STATUS: Record<DreamStatus, [string, string]> = {
@@ -1062,6 +1064,15 @@ export function DreamCard({
             </>
           ) : d.status === "released" ? (
             "Let go by the dream: what it rested on was forgotten or no longer stands."
+          ) : d.kind === "prune" && d.undo_until ? (
+            <span title={d.by}>
+              By the dream ·{" "}
+              {d.can_undo
+                ? `can be undone until ${when(d.undo_until)}`
+                : d.prune_class && d.prune_class !== "superseded_version"
+                  ? "it can no longer be undone"
+                  : "its text is gone for good"}
+            </span>
           ) : (
             <span title={d.by}>{d.kind === "share" ? "By the memory" : "By the dream"}</span>
           )}

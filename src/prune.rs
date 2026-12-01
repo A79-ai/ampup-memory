@@ -1,0 +1,1268 @@
+//! Pruning: the dream step that finds what memory holds twice and is no one's content in its own right, so search,
+//! `get_episode` and the index carry each thing once.
+//!
+//! What counts, kept narrow on purpose (a class is added only once its data shows it is noise):
+//!
+//! - `superseded_version`: an older version of a coding agent's session note. A harness's hook remembers its
+//!   session's note (`<harness>:<repo>:<session>`, [`hook_note`]) again whole each time the session grows: what was
+//!   asked, what the agent said and the files it wrote, from the start. Each send is an episode of its own, so a long
+//!   session leaves every earlier note beside the last one (one session on a production-like deployment left 81, the
+//!   last 1,259 passages long), and search serves the same turns once per version. An older version is pruned only
+//!   when a newer current version of the same source, read by exactly the same people, holds every paragraph of it
+//!   ([`held_in`]: the newer note's header lists more files changed, so its first paragraph may extend the older's),
+//!   and nothing cites it ([`cited`]: a fact, a closure, a summary, a logged answer, feedback, a learned script, or a
+//!   record whose document key names it). The newest version, and any version a newer one doesn't hold whole (a
+//!   shortened long session keeps its start and end only), stay.
+//!
+//! - `copied_passage`: a passage (a chunk of an episode's text, as the passage index holds it) that one source holds
+//!   word for word and another holds too, for exactly the same readers, with the same source kind and subjects: a
+//!   skill or advice document, a system prompt or a tool's schema copied into many sessions' notes, or one
+//!   conversation in two sessions' notes. Of each such text only the newest source's rows stay in the index
+//!   ([`copies`]); the episodes are left whole (`get_episode`, what cites them), only search stops serving the same
+//!   words once per copy. While the prune stands an index update leaves the chunk out of any file it writes again
+//!   ([`crate::search::passages::pruned_copies`]). Once no current row holds a pruned chunk's text for its readers
+//!   (the one that did was forgotten, deleted, retired, or is read by others since), the next pass writes the chunk
+//!   back from its own episode ([`crate::search::passages::restore_rows`]); a chunk whose own episode is gone never
+//!   comes back.
+//!
+//! - `repeated_passage`: the same, within one source: a passage the source holds word for word in another of its
+//!   episodes, or twice in one, for exactly the same readers, source kind and subjects. A note sent again and again
+//!   (a session note a newer version holds, kept because a fact cites it), or a document re-sent whole each time it
+//!   grows, holds most of its text once per send. Of each text only the newest episode's first row stays; the
+//!   episodes are left whole, and the rows go and come back exactly as copies do.
+//!
+//! Never pruned: facts, notes people wrote or asked to be remembered, documents' versions (the engine keeps those
+//! itself), the engine's own records, anything cited, and content whose only copy a reader could read would go.
+//!
+//! [`plan`] says what a pass would prune, by class, with sizes and ids and no text of the memory; `memstore dream
+//! <scope> --prune --dry-run` prints one. The server's sweep ([`sweep`]) plans each scope once a day, and where pruning
+//! is on ([`Mode`], the scope's `prune` setting) applies the plan ([`apply`]):
+//!
+//! - Each pruned version is retired as a newer version retires an older one ([`Store::supersede`]): hidden from every
+//!   reader (search, `get_episode`, Home), its facts none (nothing cites it), and its passages taken out of the index
+//!   at once ([`crate::search::passages::drop_episodes`]). Its body stays where nothing serves it from, for
+//!   [`undo_window`]: written again it is current as before ([`undo`]).
+//! - Each pass records what it pruned for one set of readers as a dream decision (`dream/prune/…`, its body ids and
+//!   sizes only, read by no reader: [`crate::dream::WEIGHED_ACL`]), listed with the dream's other decisions for the
+//!   org's admins, who can undo it within the window. A version an undone decision named is never pruned again.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use futures::StreamExt;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::{
+    AGGREGATES, AclTarget, CLOSURES, EPISODES, Episode, FACTS, FEEDBACK, FORGOTTEN, MAIN, QA_LOG,
+    REMEMBER_SOURCE, Scope, Store,
+};
+
+/// The class of an older version of a session note that a newer one holds whole.
+pub const SUPERSEDED: &str = "superseded_version";
+/// Paragraphs of an older version a newer one may hold other than as a paragraph of its own (a turn the newer
+/// note's paragraphs split differently), each found by a search of the newer body; past this, it isn't held.
+const LOOSE_PARAGRAPHS: usize = 8;
+/// Versions of one note a group keeps in memory to compare older ones with: the newest, and those it doesn't hold.
+const KEEPERS: usize = 4;
+/// Notes read at once.
+const READS: usize = 8;
+/// Ids a plan's log line names, as samples.
+const SAMPLES: usize = 10;
+/// How often the server's sweep plans a scope.
+const PLAN_EVERY: Duration = Duration::from_secs(24 * 3600);
+
+/// Where a prune records what it retired for one set of readers: `dream/prune/<key>`, a hash of the versions and
+/// when (never an episode's id: a key naming one counts as citing it, [`cited`]).
+pub const PRUNED: &str = crate::search::passages::PRUNE_KEY;
+/// The source of a prune's records (an engine source, [`crate::dream::SOURCE`]'s).
+pub const RECORD_SOURCE: &str = crate::search::passages::PRUNE_SOURCE;
+/// Versions one record names at most.
+const PER_RECORD: usize = 500;
+/// Copied passages one record names at most.
+const COPIES_PER_RECORD: usize = 5_000;
+/// The class of a passage another source holds word for word for the same readers ([`copies`]).
+pub const COPIED: &str = crate::search::passages::COPIES;
+/// The class of a passage its own source holds word for word again (in another of its episodes, or twice in one),
+/// for the same readers ([`copies`]).
+pub const REPEATED: &str = crate::search::passages::REPEATS;
+
+/// What the server's sweep does: `AMPUP_MEMORY_PRUNE`, `on` (the default: plan and prune), `dry-run` (plan and log
+/// only) or `off`. A scope's `prune` setting turns pruning on or off for it whatever this says, but for `off`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Off,
+    DryRun,
+    On,
+}
+
+impl Mode {
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("AMPUP_MEMORY_PRUNE")
+            .as_deref()
+            .map(str::trim)
+        {
+            Err(_) | Ok("") | Ok("on") => Ok(Mode::On),
+            Ok("dry-run") => Ok(Mode::DryRun),
+            Ok("off") => Ok(Mode::Off),
+            Ok(other) => anyhow::bail!("AMPUP_MEMORY_PRUNE is on, dry-run or off, not {other:?}"),
+        }
+    }
+}
+
+/// How long a pruned version can be brought back (`AMPUP_MEMORY_PRUNE_UNDO_SECS`, 30 days): its body is kept, read
+/// by nothing, until then.
+pub fn undo_window() -> Duration {
+    let secs = std::env::var("AMPUP_MEMORY_PRUNE_UNDO_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(30 * 86_400);
+    Duration::from_secs(secs)
+}
+
+/// One thing a pass would prune.
+#[derive(Clone, Debug, Serialize)]
+pub struct Candidate {
+    pub class: &'static str,
+    pub episode: String,
+    /// The current episode that holds what this one does, for every reader of it.
+    pub held_by: String,
+    pub bytes: usize,
+    /// The passages the index holds of it.
+    pub passages: usize,
+    /// Who reads it (and its keeper): never printed.
+    #[serde(skip)]
+    pub readers: Vec<String>,
+}
+
+/// What a pass would prune, and why it leaves the rest.
+#[derive(Debug, Default, Serialize)]
+pub struct Plan {
+    pub scope: String,
+    /// Current versions of hook session notes looked at, and the notes (sources) among them with more than one.
+    pub notes: usize,
+    pub versioned: usize,
+    pub candidates: Vec<Candidate>,
+    /// Older versions kept, by why: `cited_<what cites it>`, `readers_differ` (no newer version is read by exactly its readers),
+    /// `not_held` (no newer version holds all of it), `unreadable` (a body that couldn't be read).
+    pub kept: BTreeMap<String, usize>,
+    /// Passages another row holds word for word for the same readers ([`copies`]): another source's
+    /// (`copied_passage`) or its own source's (`repeated_passage`).
+    pub copies: Vec<Copy>,
+    /// Pruned passages to write back: no current row holds their text for their readers any more.
+    pub restore: Vec<Restore>,
+    /// Passages a standing prune names that the index still holds (an apply stopped between its record and its
+    /// drop): dropped again, under the record that names them.
+    pub redrop: Vec<(String, i32)>,
+    /// Rows of copied texts left in the index, by why: `undone` (named by an undone prune).
+    pub copies_kept: BTreeMap<String, usize>,
+    pub elapsed_ms: u128,
+}
+
+/// A passage another row holds word for word for the same readers.
+#[derive(Clone, Debug, Serialize)]
+pub struct Copy {
+    pub class: &'static str,
+    pub episode: String,
+    pub chunk: i32,
+    /// The row kept: the newest source's.
+    pub held_by: String,
+    pub held_chunk: i32,
+    pub bytes: usize,
+    /// The text's key (its hash), never the text.
+    #[serde(skip)]
+    pub key: [u8; 16],
+    #[serde(skip)]
+    pub readers: Vec<String>,
+}
+
+/// A pruned passage to write back, and the record that took it out.
+#[derive(Clone, Debug, Serialize)]
+pub struct Restore {
+    pub episode: String,
+    pub chunk: i32,
+    pub record: String,
+}
+
+impl Plan {
+    /// The plan as counts, sizes and sample ids: what a log line may say (no text, no source).
+    pub fn summary(&self) -> Value {
+        let mut classes: BTreeMap<&str, (usize, usize, usize)> = BTreeMap::new();
+        for c in &self.candidates {
+            let e = classes.entry(c.class).or_default();
+            e.0 += 1;
+            e.1 += c.bytes;
+            e.2 += c.passages;
+        }
+        let classes: serde_json::Map<String, Value> = classes
+            .into_iter()
+            .map(|(k, (n, b, p))| {
+                (
+                    k.to_string(),
+                    json!({"episodes": n, "bytes": b, "passages": p}),
+                )
+            })
+            .collect();
+        let samples: Vec<String> = self
+            .candidates
+            .iter()
+            .take(SAMPLES)
+            .map(|c| format!("{}<{}", short(&c.episode), short(&c.held_by)))
+            .collect();
+        let mut classes = classes;
+        let mut by: BTreeMap<&str, Vec<&Copy>> = BTreeMap::new();
+        for c in &self.copies {
+            by.entry(c.class).or_default().push(c);
+        }
+        for (class, copies) in by {
+            let episodes: HashSet<&str> = copies.iter().map(|c| c.episode.as_str()).collect();
+            let texts: HashSet<&[u8; 16]> = copies.iter().map(|c| &c.key).collect();
+            classes.insert(
+                class.to_string(),
+                json!({"passages": copies.len(), "episodes": episodes.len(), "texts": texts.len(),
+                       "bytes": copies.iter().map(|c| c.bytes).sum::<usize>()}),
+            );
+        }
+        let copy_samples: Vec<String> = self
+            .copies
+            .iter()
+            .step_by((self.copies.len() / SAMPLES).max(1))
+            .take(SAMPLES)
+            .map(|c| format!("{}:{}<{}", short(&c.episode), c.chunk, short(&c.held_by)))
+            .collect();
+        json!({"scope": self.scope, "notes": self.notes, "versioned": self.versioned, "prune": classes,
+               "kept": self.kept, "copies_kept": self.copies_kept, "restore": self.restore.len(),
+               "redrop": self.redrop.len(),
+               "samples": samples, "copy_samples": copy_samples, "elapsed_ms": self.elapsed_ms})
+    }
+}
+
+fn short(id: &str) -> &str {
+    &id[..id.len().min(16)]
+}
+
+/// Whether `source` is a harness hook's session note, `mcp:remember_memory:<author>:<harness>:<repo>:<session>`
+/// (`memstore_client::hook`'s `remember_session`): the source names the note's harness, its repository and its
+/// session. Returns the source (one note's versions share it).
+pub fn hook_note(source: &str) -> bool {
+    let Some(rest) = source
+        .strip_prefix(REMEMBER_SOURCE)
+        .and_then(|r| r.strip_prefix(':'))
+    else {
+        return false;
+    };
+    // The author: a service key's `key:<org>/<name>`, else an email.
+    let rest = match rest.strip_prefix("key:") {
+        Some(k) => k.split_once(':').map(|(_, r)| r),
+        None => rest.split_once(':').map(|(_, r)| r),
+    };
+    let Some((harness, rest)) = rest.and_then(|r| r.split_once(':')) else {
+        return false;
+    };
+    let Some((repo, session)) = rest.rsplit_once(':') else {
+        return false;
+    };
+    crate::transcripts::HARNESSES.contains(&harness)
+        && !repo.is_empty()
+        && session.len() >= 8
+        && session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// A body's paragraphs, as a hook's note separates its turns.
+fn paragraphs(body: &str) -> impl Iterator<Item = &str> {
+    body.split("\n\n").map(str::trim).filter(|p| !p.is_empty())
+}
+
+/// Whether `newer` holds every paragraph of `older`: as one of its own, or, for at most [`LOOSE_PARAGRAPHS`], as
+/// text inside it. The first paragraph (the note's header, with the files changed so far) is held when the newer
+/// one's first paragraph starts with it.
+pub fn held_in(older: &str, newer: &str) -> bool {
+    let own: HashSet<&str> = paragraphs(newer).collect();
+    let first = paragraphs(newer).next().unwrap_or_default();
+    let mut loose = 0;
+    for (i, p) in paragraphs(older).enumerate() {
+        if own.contains(p) || (i == 0 && first.starts_with(p)) {
+            continue;
+        }
+        loose += 1;
+        if loose > LOOSE_PARAGRAPHS || !newer.contains(p) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Of `ids`, those something in `scope` cites, on any branch, committed or not: a fact (`source_episodes`), a
+/// closure, a summary, a logged answer, feedback, a learned script, or an episode whose document key names it (a
+/// record kept about it, as a restatement's is).
+/// Each cited id with the first table that cites it (`document` for a record's key).
+pub async fn cited(
+    store: &Store,
+    scope: &Scope,
+    ids: &HashSet<String>,
+) -> Result<HashMap<String, String>> {
+    let ns = scope.namespace();
+    let mut out: HashMap<String, String> = HashMap::new();
+    for (table, col) in [
+        (FACTS, "source_episodes"),
+        (CLOSURES, "episode_id"),
+        (AGGREGATES, "episodes"),
+        (QA_LOG, "episodes"),
+        (FEEDBACK, "episodes"),
+        (crate::scripts::SCRIPTS, "episodes"),
+    ] {
+        for b in store.side_rows(&ns, table).await?.iter() {
+            if b.column_by_name(col).is_none() {
+                continue;
+            }
+            // A logged answer's kind says what cited it (a session, a search, a decision's reason).
+            let kinds = match b.column_by_name("kind") {
+                Some(_) if table == QA_LOG => crate::optional_strings(b, "kind"),
+                _ => vec![None; b.num_rows()],
+            };
+            for (v, kind) in crate::strings(b, col).into_iter().zip(kinds) {
+                for e in v.split(',') {
+                    let e = e.trim();
+                    if ids.contains(e) {
+                        out.entry(e.to_string()).or_insert_with(|| match &kind {
+                            Some(k) => format!("cited_{table}_{k}"),
+                            None => format!("cited_{table}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for b in store.rows(&ns, EPISODES).await?.rows.iter() {
+        for d in crate::optional_strings(b, "document").into_iter().flatten() {
+            for w in d.split(|c: char| !c.is_ascii_hexdigit()) {
+                if w.len() == 64 && ids.contains(w) {
+                    out.entry(w.to_string())
+                        .or_insert_with(|| "cited_record".to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What a pass over `scope` would prune now (see the module's doc).
+pub async fn plan(store: &Store, scope: &Scope) -> Result<Plan> {
+    let started = Instant::now();
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    let current = store
+        .current_episodes_seen_where(scope, &vis, |source, document| {
+            document.is_none() && hook_note(source)
+        })
+        .await?;
+    let mut by_source: HashMap<&str, Vec<&Episode>> = HashMap::new();
+    for e in current.values() {
+        // One read by no one is no one's copy, and no keeper of one.
+        if e.acl.is_empty() || e.acl.iter().any(|a| a == FORGOTTEN) {
+            continue;
+        }
+        by_source.entry(e.source.as_str()).or_default().push(e);
+    }
+    let mut plan = Plan {
+        scope: scope.to_string(),
+        notes: by_source.values().map(Vec::len).sum(),
+        ..Plan::default()
+    };
+    let mut groups: Vec<Vec<Episode>> = by_source
+        .into_values()
+        .filter(|v| v.len() > 1)
+        .map(|v| {
+            let mut v: Vec<Episode> = v.into_iter().cloned().collect();
+            // Newest first: by when it happened, then by when it was recorded.
+            v.sort_by_key(|e| std::cmp::Reverse((e.occurred_at, e.recorded_at)));
+            v
+        })
+        .collect();
+    groups.sort_by_key(|g| std::cmp::Reverse(g.len()));
+    plan.versioned = groups.len();
+    let older: HashSet<String> = groups
+        .iter()
+        .flat_map(|g| g[1..].iter().map(|e| e.episode_id.clone()))
+        .collect();
+    let cited = cited(store, scope, &older).await?;
+    let chunking = store.chunking();
+    let results: Vec<(Vec<Candidate>, Vec<String>)> = futures::stream::iter(groups)
+        .map(|g| weigh(store, scope, g, &cited, chunking))
+        .buffer_unordered(READS)
+        .collect()
+        .await;
+    for (candidates, kept) in results {
+        plan.candidates.extend(candidates);
+        for k in kept {
+            *plan.kept.entry(k).or_default() += 1;
+        }
+    }
+    plan.candidates
+        .sort_by(|a, b| b.passages.cmp(&a.passages).then(a.episode.cmp(&b.episode)));
+    // What this pass retires holds nothing for the copies: its rows leave the index with it.
+    let retiring: HashSet<String> = plan.candidates.iter().map(|c| c.episode.clone()).collect();
+    copies(store, scope, &vis, &retiring, &mut plan).await?;
+    plan.elapsed_ms = started.elapsed().as_millis();
+    Ok(plan)
+}
+
+/// Who reads `id` now, sorted, if it may stand in for a copy or be one: current, read by someone, and not a version of
+/// a document (the engine keeps those itself).
+fn copy_readers<'a>(vis: &'a crate::Vis, id: &str) -> Option<Vec<&'a str>> {
+    let acl = vis.acls.get(id)?;
+    if acl.is_empty()
+        || acl.iter().all(|a| a == FORGOTTEN)
+        || vis.is_retracted(id)
+        || vis.document_of(id).is_some()
+        || vis.superseded().contains_key(id)
+    {
+        return None;
+    }
+    Some(sorted(acl))
+}
+
+/// The `copied_passage` and `repeated_passage` part of a plan: from every row of the passage index by its text's
+/// key, each text held more than once for exactly the same readers, source kind and subjects keeps one row, the
+/// newest episode's first; every other row of it is a copy (another source's) or a repeat (the kept row's own
+/// source's, in another of its episodes or in the same one). A text no current row holds any more for the readers
+/// of a chunk a standing prune took out gets that chunk back (one per text and readers).
+async fn copies(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+    retiring: &HashSet<String>,
+    plan: &mut Plan,
+) -> Result<()> {
+    use crate::search::passages;
+    let t = passages::text_rows(store, scope).await?;
+    let (_, blocked) = undone(store, scope, vis).await?;
+    // Each episode's readers, source kind and subjects, as a number (`None`: it neither keeps a text nor is a copy).
+    let mut classes = Classes::default();
+    let class: Vec<Option<u32>> = t
+        .episodes
+        .iter()
+        .map(|e| {
+            if retiring.contains(&e.id) {
+                return None;
+            }
+            Some(classes.of(copy_readers(vis, &e.id)?, &e.source_kind, &e.about))
+        })
+        .collect();
+    // Chunks standing prunes took out (still held, when an apply stopped before its drop).
+    let standing = standing_copies(store, scope, vis).await?;
+    let named: HashSet<(&str, i32)> = standing
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().map(|(e, c, _)| (e.as_str(), *c)))
+        .collect();
+    let mut groups: HashMap<([u8; 16], u32), Vec<usize>> = HashMap::new();
+    let mut held_named: Vec<(String, i32)> = vec![];
+    for (i, r) in t.rows.iter().enumerate() {
+        let e = &t.episodes[r.episode as usize].id;
+        if named.contains(&(e.as_str(), r.chunk)) {
+            held_named.push((e.clone(), r.chunk));
+            continue;
+        }
+        if let Some(c) = class[r.episode as usize] {
+            groups.entry((r.key, c)).or_default().push(i);
+        }
+    }
+    // Chunks standing prunes took out whose text no current row holds for their readers: one back per text.
+    let wanted: HashSet<&str> = standing
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().map(|(e, _, _)| e.as_str()))
+        .collect();
+    let meta = passages::episode_meta(store, scope, &wanted).await?;
+    let mut back: HashSet<([u8; 16], u32)> = HashSet::new();
+    for (record, rows) in &standing {
+        for (e, c, k) in rows {
+            let (Some(key), Some((kind, about))) = (unhex(k), meta.get(e)) else {
+                continue;
+            };
+            if blocked.contains(&(e.clone(), *c)) || retiring.contains(e) {
+                continue;
+            }
+            let Some(readers) = copy_readers(vis, e) else {
+                continue;
+            };
+            let g = (key, classes.of(readers, kind, about));
+            if !groups.contains_key(&g) && back.insert(g) {
+                plan.restore.push(Restore {
+                    episode: e.clone(),
+                    chunk: *c,
+                    record: record.clone(),
+                });
+            }
+        }
+    }
+    // The rest of what standing prunes name and the index still holds goes again (one written back is not).
+    let back_rows: HashSet<(&str, i32)> = plan
+        .restore
+        .iter()
+        .map(|r| (r.episode.as_str(), r.chunk))
+        .collect();
+    plan.redrop = held_named
+        .into_iter()
+        .filter(|(e, c)| {
+            !back_rows.contains(&(e.as_str(), *c)) && !blocked.contains(&(e.clone(), *c))
+        })
+        .collect();
+    for ((key, _), rows) in &groups {
+        if rows.len() < 2 {
+            continue;
+        }
+        let keeper = *rows
+            .iter()
+            .max_by_key(|i| {
+                let e = &t.episodes[t.rows[**i].episode as usize];
+                (
+                    e.occurred_at,
+                    e.id.as_str(),
+                    std::cmp::Reverse(t.rows[**i].chunk),
+                )
+            })
+            .expect("a group has rows");
+        let (k, kr) = (&t.episodes[t.rows[keeper].episode as usize], t.rows[keeper]);
+        for i in rows {
+            let (e, r) = (&t.episodes[t.rows[*i].episode as usize], t.rows[*i]);
+            if *i == keeper {
+                continue;
+            }
+            if blocked.contains(&(e.id.clone(), r.chunk)) {
+                *plan.copies_kept.entry("undone".into()).or_default() += 1;
+                continue;
+            }
+            plan.copies.push(Copy {
+                class: if e.source == k.source {
+                    REPEATED
+                } else {
+                    COPIED
+                },
+                episode: e.id.clone(),
+                chunk: r.chunk,
+                held_by: k.id.clone(),
+                held_chunk: kr.chunk,
+                bytes: r.bytes as usize,
+                key: *key,
+                readers: vis.acls[&e.id].clone(),
+            });
+        }
+    }
+    plan.copies
+        .sort_by(|a, b| (&a.episode, a.chunk).cmp(&(&b.episode, b.chunk)));
+    Ok(())
+}
+
+/// Sets of (readers, source kind, subjects), numbered: rows of a text stand in for each other only within one.
+#[derive(Default)]
+struct Classes(HashMap<(Vec<String>, String, Vec<String>), u32>);
+
+impl Classes {
+    fn of(&mut self, readers: Vec<&str>, kind: &str, about: &[String]) -> u32 {
+        let mut about: Vec<String> = about.to_vec();
+        about.sort_unstable();
+        about.dedup();
+        let key = (
+            readers.into_iter().map(str::to_string).collect(),
+            kind.to_string(),
+            about,
+        );
+        let n = self.0.len() as u32;
+        *self.0.entry(key).or_insert(n)
+    }
+}
+
+fn unhex(s: &str) -> Option<[u8; 16]> {
+    let mut out = [0u8; 16];
+    if s.len() != 32 {
+        return None;
+    }
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Each standing `copied_passage` record (the newest version of its document, applying to someone): its id and the
+/// rows it names.
+async fn standing_copies(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+) -> Result<Vec<(String, Vec<(String, i32, String)>)>> {
+    let mut out = vec![];
+    for e in newest_records(store, scope, vis).await? {
+        if e.acl.is_empty() || e.acl.iter().all(|a| a == FORGOTTEN) {
+            continue;
+        }
+        let bodies = store
+            .episode_bodies(scope, vec![e.episode_id.clone()])
+            .await?;
+        let Some(v) = bodies
+            .get(&e.episode_id)
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        else {
+            continue;
+        };
+        let rows = crate::search::passages::copy_rows(&v);
+        if !rows.is_empty() {
+            out.push((e.episode_id.clone(), rows));
+        }
+    }
+    Ok(out)
+}
+
+/// The newest version of each prune record of `scope`.
+async fn newest_records(store: &Store, scope: &Scope, vis: &crate::Vis) -> Result<Vec<Episode>> {
+    let records = store
+        .current_episodes_seen_where(scope, vis, |source, document| {
+            source == RECORD_SOURCE && document.is_some_and(|d| d.starts_with(PRUNED))
+        })
+        .await?;
+    let mut newest: HashMap<String, Episode> = HashMap::new();
+    for e in records.into_values() {
+        let d = e.document.clone().unwrap_or_default();
+        if newest
+            .get(&d)
+            .is_none_or(|n| (n.occurred_at, n.recorded_at) < (e.occurred_at, e.recorded_at))
+        {
+            newest.insert(d, e);
+        }
+    }
+    Ok(newest.into_values().collect())
+}
+
+/// One note's versions, newest first: those older versions a version kept holds whole, and why each other one stays.
+async fn weigh(
+    store: &Store,
+    scope: &Scope,
+    versions: Vec<Episode>,
+    cited: &HashMap<String, String>,
+    chunking: (usize, usize),
+) -> (Vec<Candidate>, Vec<String>) {
+    let (mut out, mut kept) = (vec![], vec![]);
+    let newest = &versions[0];
+    let Some(text) = body(store, scope, &newest.episode_id).await else {
+        kept.extend(versions[1..].iter().map(|_| "unreadable".to_string()));
+        return (out, kept);
+    };
+    let mut keepers: Vec<(&Episode, String)> = vec![(newest, text)];
+    for e in versions.iter().skip(1) {
+        if let Some(by) = cited.get(&e.episode_id) {
+            kept.push(by.clone());
+            continue;
+        }
+        let readers = sorted(&e.acl);
+        let same: Vec<&(&Episode, String)> = keepers
+            .iter()
+            .filter(|(k, _)| sorted(&k.acl) == readers)
+            .collect();
+        if same.is_empty() {
+            kept.push("readers_differ".to_string());
+            continue;
+        }
+        let Some(text) = body(store, scope, &e.episode_id).await else {
+            kept.push("unreadable".to_string());
+            continue;
+        };
+        match same.iter().find(|(_, newer)| held_in(&text, newer)) {
+            Some((k, _)) => out.push(Candidate {
+                class: SUPERSEDED,
+                episode: e.episode_id.clone(),
+                held_by: k.episode_id.clone(),
+                bytes: text.len(),
+                passages: match e.index_text {
+                    true => crate::search::passages::chunks_with(&text, chunking).len(),
+                    false => 0,
+                },
+                readers: readers.iter().map(|r| r.to_string()).collect(),
+            }),
+            None => {
+                kept.push("not_held".to_string());
+                if keepers.len() < KEEPERS {
+                    keepers.push((e, text));
+                }
+            }
+        }
+    }
+    (out, kept)
+}
+
+/// An episode's body as text; None when it can't be read.
+async fn body(store: &Store, scope: &Scope, id: &str) -> Option<String> {
+    let mut b = store
+        .episode_bodies(scope, vec![id.to_string()])
+        .await
+        .ok()?;
+    b.remove(id)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+fn sorted(acl: &[String]) -> Vec<&str> {
+    let mut v: Vec<&str> = acl.iter().map(String::as_str).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// What [`apply`] retired: records written, versions retired, and the index rows that went with them.
+#[derive(Debug, Default, Serialize)]
+pub struct Applied {
+    pub records: usize,
+    pub episodes: usize,
+    pub rows: usize,
+    /// Copied and repeated passages taken out, in how many records, and the index rows that went with them.
+    pub copy_records: usize,
+    pub copies: usize,
+    pub copy_rows: usize,
+    /// The same, by class (`copied_passage`, `repeated_passage`): (records, passages, index rows).
+    pub by_class: BTreeMap<&'static str, (usize, usize, usize)>,
+    /// Pruned passages written back: no current row held their text for their readers any more.
+    pub restored: usize,
+}
+
+/// Prune what `plan` found in `scope`, under the scope's index turn: each candidate still current, read by the same
+/// people as its keeper, cited by nothing and never named by an undone prune, read again now. Per set of readers, a
+/// record first (so nothing is pruned without the decision that undoes it), then the versions retired and their
+/// passages out of the index.
+pub async fn apply(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied> {
+    if plan.candidates.is_empty()
+        && plan.copies.is_empty()
+        && plan.restore.is_empty()
+        && plan.redrop.is_empty()
+    {
+        return Ok(Applied::default());
+    }
+    let turn = crate::server::writer::Turn::acquire(
+        store,
+        &format!("index:{scope}"),
+        chrono::Utc::now() + chrono::Duration::seconds(90),
+    )
+    .await?;
+    let writing = turn.store(store);
+    let done = apply_held(&writing, scope, plan).await;
+    turn.finish(&writing).await;
+    done
+}
+
+async fn apply_held(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied> {
+    let ns = scope.namespace();
+    for t in [
+        EPISODES,
+        FACTS,
+        CLOSURES,
+        AGGREGATES,
+        QA_LOG,
+        FEEDBACK,
+        crate::scripts::SCRIPTS,
+    ] {
+        store.invalidate(&ns, t);
+    }
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    let (blocked, blocked_rows) = undone(store, scope, &vis).await?;
+    let current = store
+        .current_episodes_seen_where(scope, &vis, |source, document| {
+            document.is_none() && hook_note(source)
+        })
+        .await?;
+    let ids: HashSet<String> = plan.candidates.iter().map(|c| c.episode.clone()).collect();
+    let cited = cited(store, scope, &ids).await?;
+    let read_by =
+        |id: &str, readers: &[&str]| current.get(id).is_some_and(|e| sorted(&e.acl) == readers);
+    let mut groups: BTreeMap<Vec<&str>, Vec<&Candidate>> = BTreeMap::new();
+    for c in &plan.candidates {
+        let readers = sorted(&c.readers);
+        if blocked.contains(&c.episode)
+            || cited.contains_key(&c.episode)
+            || !read_by(&c.episode, &readers)
+            || !read_by(&c.held_by, &readers)
+        {
+            continue;
+        }
+        groups.entry(readers).or_default().push(c);
+    }
+    let mut out = Applied::default();
+    for (readers, all) in groups {
+        for part in all.chunks(PER_RECORD) {
+            let at = crate::now_micros();
+            let ids: Vec<String> = part.iter().map(|c| c.episode.clone()).collect();
+            let body = json!({
+                "kind": "prune", "class": SUPERSEDED, "readers": readers, "episodes": ids,
+                "held_by": part.iter().map(|c| c.held_by.as_str()).collect::<Vec<_>>(),
+                "bytes": part.iter().map(|c| c.bytes).sum::<usize>(),
+                "passages": part.iter().map(|c| c.passages).sum::<usize>(),
+                "at": at, "until": at + undo_window().as_micros() as i64,
+            });
+            let mut record = Episode::sourced(
+                RECORD_SOURCE,
+                body.to_string().as_bytes(),
+                &[crate::dream::WEIGHED_ACL],
+            )
+            .without_text_index()
+            .version_of(&format!("{PRUNED}{}", record_key(&ids, at)));
+            record.occurred_at = at;
+            store
+                .commit_derived(scope, RECORD_SOURCE, &[record], &[], &[], &[])
+                .await?;
+            let targets: Vec<AclTarget> = ids.iter().cloned().map(AclTarget::Episode).collect();
+            store.supersede(scope, RECORD_SOURCE, &targets).await?;
+            out.rows += crate::search::passages::drop_episodes(store, scope, &ids).await?;
+            out.records += 1;
+            out.episodes += ids.len();
+        }
+    }
+    restore_copies(store, scope, plan, &mut out).await?;
+    if !plan.redrop.is_empty() {
+        // Still named by a standing record (read under the turn): an undo since gave them back.
+        let vis = store.fresh_visibility(scope, MAIN).await?;
+        let standing: HashSet<(String, i32)> = standing_copies(store, scope, &vis)
+            .await?
+            .into_iter()
+            .flat_map(|(_, rows)| rows.into_iter().map(|(e, c, _)| (e, c)))
+            .collect();
+        let again: Vec<(String, i32)> = plan
+            .redrop
+            .iter()
+            .filter(|r| standing.contains(*r))
+            .cloned()
+            .collect();
+        out.copy_rows += crate::search::passages::drop_rows(store, scope, &again).await?;
+    }
+    apply_copies(store, scope, plan, &blocked_rows, &mut out).await?;
+    if out.episodes > 0 || out.copies > 0 {
+        // What was kept of them goes too (a newer version, or another source, read by the same people, holds it all).
+        crate::count_lost(&ns);
+        crate::kept_answers::changed(&ns, "a prune");
+    }
+    Ok(out)
+}
+
+/// Write back the pruned passages `plan` found no current row holding for their readers, then take them out of the
+/// records that pruned them (a record's next version names the rest), so an update writes them as any other.
+async fn restore_copies(
+    store: &Store,
+    scope: &Scope,
+    plan: &Plan,
+    out: &mut Applied,
+) -> Result<()> {
+    if plan.restore.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<(String, i32)> = plan
+        .restore
+        .iter()
+        .map(|r| (r.episode.clone(), r.chunk))
+        .collect();
+    out.restored += crate::search::passages::restore_rows(store, scope, &rows).await?;
+    let mut by_record: HashMap<&str, HashSet<(&str, i32)>> = HashMap::new();
+    for r in &plan.restore {
+        by_record
+            .entry(r.record.as_str())
+            .or_default()
+            .insert((r.episode.as_str(), r.chunk));
+    }
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    for e in newest_records(store, scope, &vis).await? {
+        // One undone since stands for nothing: it is left as it is.
+        let Some(back) = by_record.get(e.episode_id.as_str()) else {
+            continue;
+        };
+        if e.acl.is_empty() || e.acl.iter().all(|a| a == FORGOTTEN) {
+            continue;
+        }
+        let bodies = store
+            .episode_bodies(scope, vec![e.episode_id.clone()])
+            .await?;
+        let Some(mut body) = bodies
+            .get(&e.episode_id)
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        else {
+            continue;
+        };
+        let rows: Vec<String> = crate::search::passages::copy_rows(&body)
+            .into_iter()
+            .filter(|(ep, c, _)| !back.contains(&(ep.as_str(), *c)))
+            .map(|(ep, c, k)| format!("{ep}:{c}:{k}"))
+            .collect();
+        body["restored"] = json!(body["restored"].as_u64().unwrap_or(0) + back.len() as u64);
+        body["rows"] = json!(rows);
+        let now = crate::now_micros();
+        let acl: Vec<&str> = e.acl.iter().map(String::as_str).collect();
+        let mut again = Episode::sourced(RECORD_SOURCE, body.to_string().as_bytes(), &acl)
+            .without_text_index()
+            .version_of(e.document.as_deref().unwrap_or_default());
+        again.occurred_at = now.max(e.occurred_at + 1);
+        store
+            .commit_derived(scope, RECORD_SOURCE, &[again], &[], &[], &[])
+            .await?;
+    }
+    Ok(())
+}
+
+/// Take out the copied and repeated passages `plan` found, each read again now: its episode and the one kept for it
+/// still current and read by exactly the same people, and never named by an undone prune. Per class and set of
+/// readers, a record first, then the rows out of the index.
+async fn apply_copies(
+    store: &Store,
+    scope: &Scope,
+    plan: &Plan,
+    blocked: &HashSet<(String, i32)>,
+    out: &mut Applied,
+) -> Result<()> {
+    if plan.copies.is_empty() {
+        return Ok(());
+    }
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    let mut groups: BTreeMap<(&'static str, Vec<&str>), Vec<&Copy>> = BTreeMap::new();
+    for c in &plan.copies {
+        let readers = sorted(&c.readers);
+        let same = |id: &str| copy_readers(&vis, id).is_some_and(|r| r == readers);
+        if blocked.contains(&(c.episode.clone(), c.chunk)) || !same(&c.episode) || !same(&c.held_by)
+        {
+            continue;
+        }
+        groups.entry((c.class, readers)).or_default().push(c);
+    }
+    for ((class, readers), all) in groups {
+        for part in all.chunks(COPIES_PER_RECORD) {
+            let at = crate::now_micros();
+            let rows: Vec<String> = part
+                .iter()
+                .map(|c| crate::search::passages::copy_row(&c.episode, c.chunk, &c.key))
+                .collect();
+            let texts: HashSet<&[u8; 16]> = part.iter().map(|c| &c.key).collect();
+            let episodes: HashSet<&str> = part.iter().map(|c| c.episode.as_str()).collect();
+            let body = json!({
+                "kind": "prune", "class": class, "readers": readers, "rows": rows,
+                "texts": texts.len(), "episodes_holding": episodes.len(),
+                "bytes": part.iter().map(|c| c.bytes).sum::<usize>(),
+                "passages": part.len(),
+                "at": at, "until": at + undo_window().as_micros() as i64,
+            });
+            let mut record = Episode::sourced(
+                RECORD_SOURCE,
+                body.to_string().as_bytes(),
+                &[crate::dream::WEIGHED_ACL],
+            )
+            .without_text_index()
+            .version_of(&format!("{PRUNED}{}", record_key(&rows, at)));
+            record.occurred_at = at;
+            store
+                .commit_derived(scope, RECORD_SOURCE, &[record], &[], &[], &[])
+                .await?;
+            let pairs: Vec<(String, i32)> =
+                part.iter().map(|c| (c.episode.clone(), c.chunk)).collect();
+            let dropped = crate::search::passages::drop_rows(store, scope, &pairs).await?;
+            out.copy_rows += dropped;
+            out.copy_records += 1;
+            out.copies += part.len();
+            let e = out.by_class.entry(class).or_default();
+            e.0 += 1;
+            e.1 += part.len();
+            e.2 += dropped;
+        }
+    }
+    Ok(())
+}
+
+/// Undo a prune by its record's body: each version written back exactly as it was ([`restore`]), or each copied or
+/// repeated passage written back into the index from its own episode, under the scope's index turn. Returns how many
+/// came back.
+pub async fn undo(store: &Store, scope: &Scope, actor: &str, record: &Value) -> Result<usize> {
+    if !crate::search::passages::passage_class(record) {
+        let ids: Vec<String> = record["episodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        return restore(store, scope, actor, &ids).await;
+    }
+    let rows: Vec<(String, i32)> = crate::search::passages::copy_rows(record)
+        .into_iter()
+        .map(|(e, c, _)| (e, c))
+        .collect();
+    let turn = crate::server::writer::Turn::acquire(
+        store,
+        &format!("index:{scope}"),
+        chrono::Utc::now() + chrono::Duration::seconds(90),
+    )
+    .await?;
+    let writing = turn.store(store);
+    let back = crate::search::passages::restore_rows(&writing, scope, &rows).await;
+    turn.finish(&writing).await;
+    let back = back?;
+    crate::kept_answers::changed(&scope.namespace(), "a prune undone");
+    Ok(back)
+}
+
+/// A record's key: 32 hex characters of a hash of the versions it names and when.
+fn record_key(ids: &[String], at: i64) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(format!("{}@{at}", ids.join(",")).as_bytes())
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The versions and the copied passages (episode, chunk) an undone prune named: no pass prunes them again. A prune is
+/// undone once a person's review says so (written first) or its record applies to no one.
+async fn undone(
+    store: &Store,
+    scope: &Scope,
+    vis: &crate::Vis,
+) -> Result<(HashSet<String>, HashSet<(String, i32)>)> {
+    let reviewed = format!("{}{PRUNED}", crate::dream::REVIEWED);
+    let eps = store
+        .current_episodes_seen_where(scope, vis, |source, document| {
+            let d = document.unwrap_or_default();
+            (source == RECORD_SOURCE && d.starts_with(PRUNED))
+                || (source == crate::dream::REVIEW_SOURCE && d.starts_with(&reviewed))
+        })
+        .await?;
+    let reviews: Vec<String> = eps
+        .values()
+        .filter(|e| e.source == crate::dream::REVIEW_SOURCE)
+        .map(|e| e.episode_id.clone())
+        .collect();
+    let mut gone: HashSet<String> = eps
+        .values()
+        .filter(|e| e.source == RECORD_SOURCE)
+        .filter(|e| !e.acl.is_empty() && e.acl.iter().all(|a| a == FORGOTTEN))
+        .map(|e| e.episode_id.clone())
+        .collect();
+    for b in store.episode_bodies(scope, reviews).await?.into_values() {
+        let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+        if v["action"] == "undo"
+            && let Some(d) = v["decision"].as_str()
+        {
+            gone.insert(d.to_string());
+        }
+    }
+    let gone: Vec<String> = gone.into_iter().collect();
+    let (mut out, mut rows) = (HashSet::new(), HashSet::new());
+    for part in gone.chunks(256) {
+        for b in store
+            .episode_bodies(scope, part.to_vec())
+            .await?
+            .into_values()
+        {
+            let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+            rows.extend(
+                crate::search::passages::copy_rows(&v)
+                    .into_iter()
+                    .map(|(e, c, _)| (e, c)),
+            );
+            out.extend(
+                v["episodes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string),
+            );
+        }
+    }
+    Ok((out, rows))
+}
+
+/// Bring back the versions `ids` a prune retired, each exactly as it was (its row and body written again, as `actor`):
+/// those still only retired; one deleted or forgotten since stays gone. Fails when the text of one is gone (past
+/// [`undo_window`]). Returns how many came back. The next index update indexes them again.
+pub async fn restore(store: &Store, scope: &Scope, actor: &str, ids: &[String]) -> Result<usize> {
+    let wanted: HashSet<String> = ids.iter().cloned().collect();
+    let rows = store.superseded_episodes(scope, &wanted).await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut bodies = store
+        .episode_bodies(scope, rows.keys().cloned().collect())
+        .await?;
+    let mut back = vec![];
+    for (id, mut e) in rows {
+        let Some(b) = bodies.remove(&id) else {
+            anyhow::bail!("the text of a pruned version is gone: it is past its undo window");
+        };
+        e.body = b;
+        e.recorded_at = None;
+        back.push(e);
+    }
+    store.commit(scope, actor, &back, &[]).await?;
+    crate::kept_answers::changed(&scope.namespace(), "a prune undone");
+    Ok(back.len())
+}
+
+/// Delete the text a prune kept for its undo once [`undo_window`] is over: of each applied record past its window, the
+/// bodies of the versions still retired (one an undo brought back, or a forget took, is left as it is). The record is
+/// written again saying so (`expired`), and stays listed, no longer undoable. Returns the bodies deleted.
+pub async fn expire(store: &Store, scope: &Scope) -> Result<usize> {
+    let vis = store.fresh_visibility(scope, MAIN).await?;
+    let records = store
+        .current_episodes_seen_where(scope, &vis, |source, document| {
+            source == RECORD_SOURCE && document.is_some_and(|d| d.starts_with(PRUNED))
+        })
+        .await?;
+    // Each record's newest version, applied (read by no reader, not by no one).
+    let mut newest: HashMap<&str, &Episode> = HashMap::new();
+    for e in records.values() {
+        let d = e.document.as_deref().unwrap_or_default();
+        if newest.get(d).is_none_or(|n| n.recorded_at < e.recorded_at) {
+            newest.insert(d, e);
+        }
+    }
+    let applied: Vec<&Episode> = newest
+        .into_values()
+        .filter(|e| e.acl.iter().all(|a| a == crate::dream::WEIGHED_ACL) && !e.acl.is_empty())
+        .collect();
+    let (undone, _) = undone(store, scope, &vis).await?;
+    let now = crate::now_micros();
+    let mut deleted = 0;
+    for e in applied {
+        let bodies = store
+            .episode_bodies(scope, vec![e.episode_id.clone()])
+            .await?;
+        let Some(mut body) = bodies
+            .get(&e.episode_id)
+            .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        else {
+            continue;
+        };
+        if body["expired"].is_i64() || body["until"].as_i64().is_none_or(|t| t > now) {
+            continue;
+        }
+        let ids: HashSet<String> = body["episodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|id| !undone.contains(*id))
+            .map(str::to_string)
+            .collect();
+        // Their passages go again too: an apply stopped between retiring them and dropping their rows left those
+        // rows in the index (served to no one, as a retired version is not), and nothing else would drop them.
+        let retired: Vec<String> = store
+            .superseded_episodes(scope, &ids)
+            .await?
+            .into_keys()
+            .collect();
+        deleted += store.drop_superseded_bodies(scope, &ids).await?;
+        if !retired.is_empty() {
+            let turn = crate::server::writer::Turn::acquire(
+                store,
+                &format!("index:{scope}"),
+                chrono::Utc::now() + chrono::Duration::seconds(90),
+            )
+            .await?;
+            let writing = turn.store(store);
+            let dropped = crate::search::passages::drop_episodes(&writing, scope, &retired).await;
+            turn.finish(&writing).await;
+            if dropped? > 0 {
+                eprintln!("prune {scope}: index rows an earlier prune left behind dropped");
+            }
+        }
+        body["expired"] = json!(now);
+        let mut again = Episode::sourced(
+            RECORD_SOURCE,
+            body.to_string().as_bytes(),
+            &[crate::dream::WEIGHED_ACL],
+        )
+        .without_text_index()
+        .version_of(e.document.as_deref().unwrap_or_default());
+        again.occurred_at = now;
+        store
+            .commit_derived(scope, RECORD_SOURCE, &[again], &[], &[], &[])
+            .await?;
+    }
+    if deleted > 0 {
+        crate::count_lost(&scope.namespace());
+        crate::kept_answers::changed(&scope.namespace(), "a prune's undo window closed");
+    }
+    Ok(deleted)
+}
+
+static LOOKED: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> = LazyLock::new(Default::default);
+
+/// The server's step for `scope` (its session sweep, every minute, on the writer): at most once a day a scope, a
+/// plan in the background, logged as counts and ids, and applied where pruning is on ([`Mode`], the scope's
+/// `prune` setting). Never fails the sweep.
+pub fn sweep(store: &Store, scope: &Scope) {
+    // Off plans nothing, but what an earlier prune kept for its undo is still deleted when its window closes.
+    let mode = Mode::from_env().unwrap_or_else(|e| {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("prune is off: {e:#}"));
+        Mode::Off
+    });
+    let key = scope.to_string();
+    {
+        let mut looked = LOOKED.lock().unwrap();
+        if let Some((at, running)) = looked.get(&key)
+            && (*running || at.elapsed() < PLAN_EVERY)
+        {
+            return;
+        }
+        looked.insert(key.clone(), (Instant::now(), true));
+    }
+    let (store, scope) = (store.clone(), scope.clone());
+    let org = scope.org_name().map(str::to_string);
+    tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+        let run = async {
+            let expired = expire(&store, &scope).await?;
+            if expired > 0 {
+                eprintln!(
+                    "prune {scope}: the undo window closed on {expired} versions: their text is deleted"
+                );
+            }
+            if mode == Mode::Off {
+                return Ok(());
+            }
+            let on = crate::people::directory::Directory::behind(&store)
+                .await?
+                .prunes(&scope, mode == Mode::On);
+            // A plan reads every older version of a scope's notes: one heavy job at a time.
+            let _turn = crate::priority::heavy_turn().await;
+            let p = plan(&store, &scope).await?;
+            if p.versioned > 0
+                || !p.copies.is_empty()
+                || !p.restore.is_empty()
+                || !p.redrop.is_empty()
+            {
+                let what = if on { "plan" } else { "dry run" };
+                eprintln!("prune {what} {scope}: {}", p.summary());
+            }
+            if on {
+                let a = apply(&store, &scope, &p).await?;
+                if a.episodes > 0 {
+                    eprintln!(
+                        "prune {scope}: retired {} versions in {} records, {} index rows dropped",
+                        a.episodes, a.records, a.rows
+                    );
+                }
+                for (class, (records, passages, rows)) in &a.by_class {
+                    eprintln!(
+                        "prune {scope}: {class}: took out {passages} passages in {records} records, {rows} index rows \
+                         dropped"
+                    );
+                }
+                if a.copies > 0 || a.restored > 0 {
+                    eprintln!(
+                        "prune {scope}: took out {} copied or repeated passages in {} records, {} index rows dropped; {} \
+                         written back",
+                        a.copies, a.copy_records, a.copy_rows, a.restored
+                    );
+                }
+            }
+            anyhow::Ok(())
+        };
+        if let Err(e) = run.await {
+            eprintln!("prune {scope}: failed: {e:#}");
+        }
+        if let Some(l) = LOOKED.lock().unwrap().get_mut(&key) {
+            l.1 = false;
+        }
+    }));
+}

@@ -30,7 +30,9 @@
 //!   is (their sessions, their own advice, what they own, their standing) stays one reader's.
 //! - A change this server makes to what these read (a conflict resolved, a proposal decided, a dream decision
 //!   undone or applied, an owner set) drops the scope's answers ([`changed`]): its maker's next read is worked out
-//!   on it. Another server's change reaches this one's readers as any write does: within [`STALE`], or on the
+//!   on it. An asker's own end that doesn't count of a session the log showed as counting takes that session only
+//!   from the answers that leave such sessions out (the activity, Home): it drops only those
+//!   ([`ended_not_counting`], [`Kept::leaves_out_uncounted`]). Another server's change reaches this one's readers as any write does: within [`STALE`], or on the
 //!   read after the next for an answer kept however old ([`Kept::however_old`]), or, for an answer worked out ahead,
 //!   once the loop works it out again (within [`AHEAD_FRESH`], see below).
 //! - An answer over a window that ends now (the last 30 days, [`At::windowed`]) is answered as it is for
@@ -405,6 +407,43 @@ pub fn changed(ns: &str, why: &str) {
         .entry(ns.to_string())
         .or_default() += 1;
     eprintln!("kept answers of {ns} worked out again on their next read: {why}");
+    // No one listening is no one to tell.
+    let _ = CHANGES.send(ns.to_string());
+}
+
+/// How many times this server dropped each scope's answers that leave out the sessions that don't count
+/// ([`ended_not_counting`]), beside [`GENERATIONS`].
+static UNCOUNTED: LazyLock<Mutex<HashMap<String, u64>>> = LazyLock::new(Default::default);
+
+/// [`generation`], for an answer that leaves out the sessions that don't count ([`Kept::leaves_out_uncounted`]):
+/// it moves at every [`changed`] and every [`ended_not_counting`] (both only grow, so their sum moves whenever
+/// either does). Read before such an answer kept with [`Kept::put`] is worked out.
+pub fn generation_leaving_out(ns: &str) -> u64 {
+    generation(ns) + UNCOUNTED.lock().unwrap().get(ns).copied().unwrap_or(0)
+}
+
+/// This server logged an end that doesn't count (discarded, empty) of a session of scope namespace `ns` that the
+/// answer log showed as counting before (`why`: what, never whose): what it takes away is that session from the
+/// reads that leave out the sessions that don't count (the activity and Home, built on it), so only the answers
+/// kept of them ([`Kept::leaves_out_uncounted`]) are worked out again on their next read. Every other kept answer
+/// reads the session as it read it before, ended now, as for any row the log grows by: answered while the next is
+/// worked out, never past a loss.
+pub fn ended_not_counting(ns: &str, why: &str) {
+    *UNCOUNTED.lock().unwrap().entry(ns.to_string()).or_default() += 1;
+    eprintln!(
+        "kept answers of {ns} that leave out sessions that don't count worked out again on their next read: {why}"
+    );
+}
+
+/// The namespaces [`changed`] dropped the kept answers of, as it drops them.
+static CHANGES: LazyLock<tokio::sync::broadcast::Sender<String>> =
+    LazyLock::new(|| tokio::sync::broadcast::channel(64).0);
+
+/// The namespaces whose kept answers [`changed`] drops from now on, as it drops them: for what works some of them out
+/// again in the background before their readers come back ([`crate::lessons::again_after_changes`]). A receiver that
+/// falls behind is told it lagged, not given every namespace.
+pub fn changes() -> tokio::sync::broadcast::Receiver<String> {
+    CHANGES.subscribe()
 }
 
 /// An answer being worked out, for the reads that want the same.
@@ -427,6 +466,8 @@ pub struct Kept<T> {
     keepable: fn(&T) -> bool,
     /// Whether [`Kept::get`] answers a kept answer that lost nothing however old it is ([`Kept::however_old`]).
     any_age: bool,
+    /// Whether its answers leave out the sessions that don't count ([`Kept::leaves_out_uncounted`]).
+    leaves_out: bool,
 }
 
 impl<T: Send + Sync + 'static> Kept<T> {
@@ -451,6 +492,26 @@ impl<T: Send + Sync + 'static> Kept<T> {
             stale: STALE,
             keepable,
             any_age: false,
+            leaves_out: false,
+        }
+    }
+
+    /// These answers leave out the sessions that don't count ([`crate::sessions::discarded`]: the activity, and Home
+    /// built on it): an end that doesn't count of a session they may have shown drops them ([`ended_not_counting`]),
+    /// as every [`changed`] does.
+    pub fn leaves_out_uncounted(self) -> Self {
+        Kept {
+            leaves_out: true,
+            ..self
+        }
+    }
+
+    /// The scope's [`generation`] these answers are kept under: [`generation_leaving_out`] for answers that leave out
+    /// the sessions that don't count.
+    fn generation_of(&self, ns: &str) -> u64 {
+        match self.leaves_out {
+            true => generation_leaving_out(ns),
+            false => generation(ns),
         }
     }
 
@@ -481,7 +542,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
         let key = format!("{ns}\n{reader}");
-        let generation = generation(ns);
+        let generation = self.generation_of(ns);
         let ahead = is_ahead();
         // Why the answer is worked out on this read, when it is: a step of the read ([`crate::phases`]).
         let why = {
@@ -673,7 +734,9 @@ impl<T: Send + Sync + 'static> Kept<T> {
     ) -> Option<(Arc<T>, bool, Duration)> {
         let key = format!("{ns}\n{reader}");
         let kept = self.entries.lock().unwrap();
-        let e = kept.get(&key).filter(|e| e.generation == generation(ns))?;
+        let e = kept
+            .get(&key)
+            .filter(|e| e.generation == self.generation_of(ns))?;
         let made = e.made.elapsed();
         let exact = e.at.current(at, made);
         let found = exact || e.at.lost_nothing(at) && made < age;
@@ -681,6 +744,28 @@ impl<T: Send + Sync + 'static> Kept<T> {
             not_sharable();
         }
         found.then(|| (e.answer.clone(), exact, made))
+    }
+
+    /// Whether [`Kept::peek_within`] with `age` could find an answer for `reader` in scope namespace `ns`, told from
+    /// what is held here alone, before any state is read: one kept under the scope's [`generation`], at its loss count
+    /// as it is now, younger than `age`. Why not, otherwise, as a read's step names it. Passing it is no answer:
+    /// [`Kept::peek_within`] still checks the state it was worked out at against main's as it is now.
+    pub fn may_peek(&self, ns: &str, reader: &str, age: Duration) -> Result<(), &'static str> {
+        let key = format!("{ns}\n{reader}");
+        let kept = self.entries.lock().unwrap();
+        let Some(e) = kept.get(&key) else {
+            return Err("none kept");
+        };
+        if e.generation != self.generation_of(ns) {
+            return Err("changed here since");
+        }
+        if e.at.mark.losses != crate::losses(ns) {
+            return Err("a loss counted");
+        }
+        if e.made.elapsed() >= age {
+            return Err("too old");
+        }
+        Ok(())
     }
 
     /// Keeps `answer` for `reader`, worked out at `at` (its mark read before the state it read was pinned) under the
@@ -712,7 +797,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
         let key = format!("{ns}\n{reader}");
-        let generation = generation(ns);
+        let generation = self.generation_of(ns);
         self.worked_out(ns, key, at, generation, false, false, work)
             .await
     }
@@ -721,7 +806,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
     /// the scope changed here since (the answer may not hold the change), or lost something since `at` was marked (it
     /// would never be answered again).
     fn keep(&self, ns: &str, key: String, at: At, generation: u64, answer: Arc<T>, ahead: bool) {
-        if self::generation(ns) != generation
+        if self.generation_of(ns) != generation
             || crate::losses(ns) != at.mark.losses
             || !(self.keepable)(&answer)
         {

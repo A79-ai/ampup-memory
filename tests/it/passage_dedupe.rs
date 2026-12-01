@@ -1,0 +1,352 @@
+//! The passage index holding each text once (`AMPUP_MEMORY_PASSAGE_DEDUPE=on`), end to end: a real `memstore serve`
+//! over HTTP on a local catalog, its passage index built by the update servers run.
+//!
+//! Three episodes of org `acme` hold the same text: two of alice's own notes and one of bob's Slack messages. The
+//! index holds the text once, with its three occurrences. Who reads it is decided per occurrence:
+//! - each person reads it only through an occurrence they may read, and the hit cites that occurrence (its episode
+//!   opens for them); carol, who may read none, never reads it;
+//! - a filter keeps it only when one occurrence the reader may read passes the filter alone: alice's copy never
+//!   lets her read it as bob's Slack message, nor as about bob's deal;
+//! - forgetting one of alice's copies leaves her the other; forgetting both takes it from her, never from bob;
+//! - erasing alice's copies leaves the text held for bob's alone; erasing his takes the text, its vector and its
+//!   occurrences out of the index;
+//! - deleting the org leaves nothing of the index behind.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use memstore::auth::{self, OidcConfig, TokenAuth};
+use memstore::server::{Options, serve_with};
+use memstore::{Episode, Scope, Store, platform};
+use serde_json::{Value, json};
+use sha2::Digest;
+
+use crate::isolation::{ADMIN_KEY, CLIENT_ID, admin, id_token, mcp_call, start_idp, tool_text};
+
+const TAG: &str = "xdedupsharedtext";
+
+static CLIENT: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(reqwest::Client::new);
+
+/// The passages `bearer` finds in acme for the tag with `extra` (the query's filters), as (passage id, source).
+async fn found(s: &str, bearer: &str, extra: Value) -> Vec<(String, String)> {
+    let mut q =
+        json!({"find": "passages", "text": format!("{TAG} release checklist"), "limit": 20});
+    for (k, v) in extra.as_object().unwrap() {
+        q[k] = v.clone();
+    }
+    let (status, raw) = mcp_call(s, "?org=acme", bearer, "query_memory", json!({"query": q})).await;
+    assert_eq!(status, 200, "{raw}");
+    let (text, err) = tool_text(&raw);
+    assert!(!err, "{text}");
+    let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| panic!("{text}"));
+    fn walk(v: &Value, out: &mut Vec<(String, String)>) {
+        match v {
+            Value::Object(o) => {
+                if let (Some(id), Some(snippet)) = (o.get("id"), o.get("snippet"))
+                    && snippet.as_str().is_some_and(|t| t.contains(TAG))
+                {
+                    out.push((
+                        id.as_str().unwrap_or_default().into(),
+                        o["source"].as_str().unwrap_or_default().into(),
+                    ));
+                }
+                o.values().for_each(|v| walk(v, out));
+            }
+            Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    walk(&v, &mut out);
+    out
+}
+
+/// Wait until what `bearer` finds (with `extra`) is the occurrences of `want` (sources), within the servers'
+/// staleness window.
+async fn finds(s: &str, who: &str, bearer: &str, extra: Value, want: &[&str]) {
+    let t = Instant::now();
+    loop {
+        let got = found(s, bearer, extra.clone()).await;
+        let sources: Vec<&str> = got.iter().map(|(_, src)| src.as_str()).collect();
+        if sources == want {
+            return;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(30),
+            "{who} with {extra} found {got:?}, not {want:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Whether `bearer` can open episode `id` and read the tag in it.
+async fn opens(s: &str, bearer: &str, id: &str) -> bool {
+    let (status, raw) = mcp_call(
+        s,
+        "?org=acme",
+        bearer,
+        "get_episode",
+        json!({"episode_id": id}),
+    )
+    .await;
+    assert_eq!(status, 200, "{raw}");
+    let (text, err) = tool_text(&raw);
+    !err && text.contains(TAG)
+}
+
+/// Every file under `root` whose bytes hold `tag` (Parquet rows read uncompressed: [`crate::stored_bytes`]).
+fn files_with(root: &Path, tag: &str) -> Vec<PathBuf> {
+    let mut out = vec![];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if crate::stored_bytes(&p)
+                .is_some_and(|b| b.windows(tag.len()).any(|w| w == tag.as_bytes()))
+            {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// Bring acme's fact and passage indexes up to date, as a server's update does.
+async fn index(store: &Store, scope: &Scope) {
+    memstore::search::update(store, scope).await.unwrap();
+    memstore::search::passages::update(store, scope)
+        .await
+        .unwrap();
+}
+
+fn episode(source: &str, acl: &str, about: &str, at: i64) -> Episode {
+    let body = format!(
+        "{TAG}: the release checklist. Tag the build, run the migration dry run against a copy of production, \
+         and post the change log in the release channel before anyone deploys."
+    );
+    let mut e = Episode::sourced(source, body.as_bytes(), &[acl]);
+    e.about = vec![about.to_string()];
+    e.occurred_at = at;
+    e
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
+    // The layout is chosen in the environment, which no other test may see.
+    if !crate::own_process(
+        "passage_dedupe::a_text_several_people_hold_reaches_each_only_through_their_own_copy",
+    ) {
+        return;
+    }
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_PASSAGE_DEDUPE", "on");
+        // The server's own index update stays out of the way of the test's.
+        std::env::set_var("AMPUP_MEMORY_CATALOG_REFRESH_SECS", "3600");
+    }
+    let issuer = start_idp().await;
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = platform::local(&format!("file://{}", dir.path().display()))
+        .await
+        .unwrap();
+    let index_root = dir.path().join("index");
+    let store = Store::new(catalog.clone()).with_index_base(index_root.display().to_string());
+    store.ensure_scope(&Scope::Org).await.unwrap();
+    let keys = json!([{"id": "platform", "sha256": auth::hex(&sha2::Sha256::digest(ADMIN_KEY.as_bytes())),
+                       "user": "svc:platform", "admin": true}]);
+    let token_auth = TokenAuth::new(Some(&keys.to_string()), None)
+        .unwrap()
+        .allow_local_issuers()
+        .with_oidc(
+            OidcConfig::discover(&issuer, vec![CLIENT_ID.into()])
+                .await
+                .unwrap(),
+        );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(serve_with(
+        port,
+        Scope::Org,
+        vec![],
+        Options {
+            listener: Some(listener),
+            catalog: Some(catalog),
+            index_base: Some(store.index_base().to_string()),
+            token_auth: Some(token_auth),
+            ..Default::default()
+        },
+    ));
+    let s = format!("http://127.0.0.1:{port}");
+    let s = s.as_str();
+    let up = Instant::now();
+    while CLIENT.get(s).send().await.is_err() {
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "server never came up"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for change in [
+        json!({"op": "create_org", "org": "acme", "admin": "alice@acme.com"}),
+        json!({"op": "invite", "org": "acme", "members": [
+            {"user": "bob@acme.com"}, {"user": "carol@acme.com"}]}),
+    ] {
+        admin(s, change).await;
+    }
+    let [alice, bob, carol] =
+        ["alice@acme.com", "bob@acme.com", "carol@acme.com"].map(|u| id_token(&issuer, u));
+
+    // The same text, three times: alice's older and newer notes (only the older about her deal), bob's Slack message.
+    let scope = Scope::org("acme").unwrap();
+    store.ensure_scope(&scope).await.unwrap();
+    let day = 86_400_000_000;
+    let now = memstore::now_micros();
+    let a_old = episode(
+        "note:alice-old",
+        "user:alice@acme.com",
+        "deal:xdupone",
+        now - 3 * day,
+    );
+    let a_new = episode(
+        "note:alice-new",
+        "user:alice@acme.com",
+        "deal:xdupnone",
+        now - 2 * day,
+    );
+    let b = episode("slack:bob", "user:bob@acme.com", "deal:xduptwo", now - day);
+    let ids = [&a_old, &a_new, &b].map(|e| e.episode_id.clone());
+    assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3);
+    store
+        .commit(&scope, "test", &[a_old, a_new, b], &[])
+        .await
+        .unwrap();
+    let [a_old, a_new, b] = ids;
+    index(&store, &scope).await;
+    let v2 = memstore::search::passages::v2::holding;
+    assert_eq!(
+        v2(&store, &scope, TAG).await.unwrap(),
+        (1, 3),
+        "the text is held once, with its three occurrences"
+    );
+    let ns_index = index_root.join(scope.namespace());
+    assert!(
+        !files_with(&ns_index, TAG).is_empty(),
+        "the index's files hold the text (so its absence later means something)"
+    );
+
+    // Each reads it through their own copy, their newest; the hit opens for them and not for the other.
+    finds(s, "alice", &alice, json!({}), &["note:alice-new"]).await;
+    finds(s, "bob", &bob, json!({}), &["slack:bob"]).await;
+    finds(s, "carol", &carol, json!({}), &[]).await;
+    assert!(opens(s, &alice, &a_new).await);
+    assert!(!opens(s, &alice, &b).await, "alice opened bob's message");
+    assert!(opens(s, &bob, &b).await);
+    assert!(!opens(s, &bob, &a_new).await, "bob opened alice's note");
+    assert!(!opens(s, &carol, &a_new).await && !opens(s, &carol, &b).await);
+    let hit = found(s, &alice, json!({})).await;
+    assert!(
+        hit[0].0.starts_with(&a_new[..8]),
+        "alice's hit cites her own newest copy: {hit:?}"
+    );
+
+    // A filter keeps the text only through an occurrence the reader may read that passes it alone.
+    finds(
+        s,
+        "alice",
+        &alice,
+        json!({"evidence": {"source": ["slack"]}}),
+        &[],
+    )
+    .await;
+    finds(s, "alice", &alice, json!({"about": ["deal:xduptwo"]}), &[]).await;
+    finds(
+        s,
+        "alice",
+        &alice,
+        json!({"about": ["deal:xdupone"]}),
+        &["note:alice-old"],
+    )
+    .await;
+    finds(
+        s,
+        "bob",
+        &bob,
+        json!({"evidence": {"source": ["note"]}}),
+        &[],
+    )
+    .await;
+    finds(s, "bob", &bob, json!({"about": ["deal:xdupone"]}), &[]).await;
+    finds(
+        s,
+        "bob",
+        &bob,
+        json!({"evidence": {"source": ["slack"]}}),
+        &["slack:bob"],
+    )
+    .await;
+    finds(
+        s,
+        "carol",
+        &carol,
+        json!({"evidence": {"source": ["slack"]}}),
+        &[],
+    )
+    .await;
+
+    // Alice forgets her newer copy: she reads the older; bob his own.
+    assert!(
+        store
+            .forget(&scope, "alice@acme.com", &a_new, |_| true)
+            .await
+            .unwrap()
+    );
+    finds(s, "alice", &alice, json!({}), &["note:alice-old"]).await;
+    finds(s, "bob", &bob, json!({}), &["slack:bob"]).await;
+    // Her last: the text is gone for her, never for bob.
+    assert!(
+        store
+            .forget(&scope, "alice@acme.com", &a_old, |_| true)
+            .await
+            .unwrap()
+    );
+    finds(s, "alice", &alice, json!({}), &[]).await;
+    finds(s, "bob", &bob, json!({}), &["slack:bob"]).await;
+    assert!(!opens(s, &alice, &a_old).await);
+
+    // Alice's copies erased: the text stays, held for bob's alone.
+    store
+        .erase_episodes(&scope, HashSet::from([a_old.clone(), a_new.clone()]))
+        .await
+        .unwrap();
+    index(&store, &scope).await;
+    assert_eq!(v2(&store, &scope, TAG).await.unwrap(), (1, 1));
+    finds(s, "bob", &bob, json!({}), &["slack:bob"]).await;
+    finds(s, "alice", &alice, json!({}), &[]).await;
+
+    // Bob's erased too: no text, vector or occurrence of it is left in the index.
+    store
+        .erase_episodes(&scope, HashSet::from([b.clone()]))
+        .await
+        .unwrap();
+    index(&store, &scope).await;
+    assert_eq!(v2(&store, &scope, TAG).await.unwrap(), (0, 0));
+    assert_eq!(files_with(&ns_index, TAG), Vec::<PathBuf>::new());
+    finds(s, "bob", &bob, json!({}), &[]).await;
+
+    // The org deleted: nothing of its index is left.
+    let again = episode("note:shared", "*", "deal:xdupone", now);
+    store.commit(&scope, "test", &[again], &[]).await.unwrap();
+    index(&store, &scope).await;
+    assert_eq!(v2(&store, &scope, TAG).await.unwrap(), (1, 1));
+    memstore::offboard::purge_org(&store, "svc:platform", "acme")
+        .await
+        .unwrap();
+    assert_eq!(files_with(&index_root, TAG), Vec::<PathBuf>::new());
+    assert_eq!(v2(&store, &scope, TAG).await.unwrap(), (0, 0));
+}

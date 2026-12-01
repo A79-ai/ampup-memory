@@ -1288,7 +1288,10 @@ impl Store {
         }
         // Most commits touch nothing an owner holds, which is told from the commits' own rows; only those it can't
         // tell are weighed against the scope's whole history. No owner, no change and no evidence either way.
-        if self.touches_nothing_owned(scope, commits, state).await? {
+        if self
+            .touches_nothing_owned(scope, commits, published, state)
+            .await?
+        {
             if governance_oracle() {
                 let full = self
                     .governance_impact_full(scope, commits, published, state)
@@ -1667,32 +1670,7 @@ impl Store {
             };
             // ACL-only changes to an existing episode remain immediate, including documents.
             // Compare every non-ACL metadata field; sharing a document key alone is insufficient.
-            let signature = |b: &RecordBatch, i: usize| {
-                let text = |name: &str| {
-                    b.column_by_name(name)
-                        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
-                        .filter(|c| !c.is_null(i))
-                        .map(|c| c.value(i).to_string())
-                };
-                let time = b
-                    .column_by_name("occurred_at")
-                    .and_then(|c| c.as_any().downcast_ref::<TimestampMicrosecondArray>())
-                    .filter(|c| !c.is_null(i))
-                    .map(|c| c.value(i));
-                let indexed = b
-                    .column_by_name("index_text")
-                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::BooleanArray>())
-                    .filter(|c| !c.is_null(i))
-                    .is_none_or(|c| c.value(i));
-                (
-                    text("episode_id"),
-                    text("source"),
-                    time,
-                    text("about"),
-                    indexed,
-                    text("document"),
-                )
-            };
+            let signature = episode_signature;
             // Only the episodes these commits write again can be ACL-only changes of what main holds.
             let existing: HashSet<_> = if table == EPISODES {
                 let mut out = HashSet::new();
@@ -4003,6 +3981,40 @@ fn cell(c: Option<&StringArray>, i: usize) -> Option<&str> {
     c.filter(|c| !c.is_null(i)).map(|c| c.value(i))
 }
 
+/// What an episode row says but who reads it: its id, source, time, subjects, whether its text is searched and its
+/// document. Two rows of an episode that say the same here differ only in their ACL.
+type EpisodeSignature = (
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    bool,
+    Option<String>,
+);
+
+/// Row `i` of episodes batch `b` as [`EpisodeSignature`] has it.
+fn episode_signature(b: &RecordBatch, i: usize) -> EpisodeSignature {
+    let text = |name: &str| cell(text_column(b, name), i).map(str::to_string);
+    let time = b
+        .column_by_name("occurred_at")
+        .and_then(|c| c.as_any().downcast_ref::<TimestampMicrosecondArray>())
+        .filter(|c| !c.is_null(i))
+        .map(|c| c.value(i));
+    let indexed = b
+        .column_by_name("index_text")
+        .and_then(|c| c.as_any().downcast_ref::<arrow_array::BooleanArray>())
+        .filter(|c| !c.is_null(i))
+        .is_none_or(|c| c.value(i));
+    (
+        text("episode_id"),
+        text("source"),
+        time,
+        text("about"),
+        indexed,
+        text("document"),
+    )
+}
+
 /// The governance state main's ledger holds: its events folded in ledger order.
 fn fold(rows: &[RecordBatch], ledger: &Ledger) -> Result<State> {
     fold_seen(rows, ledger, &ledger.main_visible())
@@ -4596,7 +4608,10 @@ impl Store {
     ///
     /// - nothing in schemas, aggregates or retractions (each may need every owner, or reaches facts by episode);
     /// - every episode written is new (none of its versions was written before: no other reader to widen it to, no
-    ///   document it was) and is either not a document or one person at most reads it;
+    ///   document it was) and is either not a document or one person at most reads it; or it is forgotten (its rows
+    ///   are under [`FORGOTTEN`] alone, so no one reads more of it than before) and each of its rows says all else
+    ///   (source, time, subjects, document, whether its text is searched) as a row of it on main does, so it
+    ///   changes no document either (the full check's ACL-only change);
     /// - no fact written, nor any other version of its id, names an owned entity or cites an episode a fact naming
     ///   one cites (ownership travels with shared evidence);
     /// - every closure or quote written is on a fact that exists, none of whose versions does either.
@@ -4607,6 +4622,7 @@ impl Store {
         &self,
         scope: &Scope,
         commits: &HashSet<String>,
+        published: &HashSet<String>,
         state: &State,
     ) -> Result<bool> {
         let ns = scope.namespace();
@@ -4623,7 +4639,10 @@ impl Store {
         )?;
         let list: Arc<Vec<String>> = Arc::new(state.owners.keys().cloned().collect());
         let commits = commits.clone();
-        tokio::task::spawn_blocking(move || {
+        // Each episode written again under no reader (a forget): what the commits' rows of it say but their ACL, and
+        // each earlier row of it with its commit, matched against main below (the set is too large to hand over).
+        type Forgotten = (HashSet<EpisodeSignature>, Vec<(String, EpisodeSignature)>);
+        let verdict = tokio::task::spawn_blocking(move || -> Option<Vec<Forgotten>> {
             let owned: HashSet<&str> = list.iter().map(String::as_str).collect();
             for (table, rows) in [
                 (SCHEMAS, &schema_rows),
@@ -4631,16 +4650,15 @@ impl Store {
                 (RETRACTIONS, &retraction_rows),
             ] {
                 if !rows_of(&batch_indexes(&ns, table, rows, None), &commits).is_empty() {
-                    return false;
+                    return None;
                 }
             }
-            // Episodes: each new, and private unless it isn't a document.
+            // Episodes: each new, and private unless it isn't a document; or forgotten as main holds it.
             let episodes = batch_indexes(&ns, EPISODES, &episode_rows, None);
-            let mut written: HashMap<&str, (BTreeSet<String>, bool)> = HashMap::new();
+            let mut written: HashMap<&str, (BTreeSet<String>, bool, HashSet<EpisodeSignature>)> =
+                HashMap::new();
             for (b, i) in rows_of(&episodes, &commits) {
-                let Some(id) = cell(text_column(b, "episode_id"), i) else {
-                    return false;
-                };
+                let id = cell(text_column(b, "episode_id"), i)?;
                 let w = written.entry(id).or_default();
                 w.0.extend(
                     split_list(cell(text_column(b, "acl"), i).unwrap_or_default())
@@ -4648,16 +4666,32 @@ impl Store {
                         .map(|a| auth::norm_entry(a)),
                 );
                 w.1 |= cell(text_column(b, "document"), i).is_some();
+                w.2.insert(episode_signature(b, i));
             }
-            for (id, (acl, document)) in &written {
-                let before = rows_with(&episodes, "episode_id", id)
-                    .into_iter()
-                    .any(|(b, i)| {
-                        cell(text_column(b, "commit_id"), i).is_none_or(|c| !commits.contains(c))
-                    });
-                if before || (*document && !at_most_one_reader(acl)) {
-                    return false;
+            let nobody: BTreeSet<String> = BTreeSet::from([auth::norm_entry(FORGOTTEN)]);
+            let mut forgotten: Vec<Forgotten> = vec![];
+            for (id, (acl, document, says)) in written {
+                let earlier: Vec<(String, EpisodeSignature)> =
+                    rows_with(&episodes, "episode_id", id)
+                        .into_iter()
+                        .filter_map(|(b, i)| {
+                            let c = cell(text_column(b, "commit_id"), i).unwrap_or_default();
+                            (!commits.contains(c)).then(|| (c.to_string(), episode_signature(b, i)))
+                        })
+                        .collect();
+                if earlier.is_empty() {
+                    if document && !at_most_one_reader(&acl) {
+                        return None;
+                    }
+                    continue;
                 }
+                // Written before: only a forget, which no one reads (so it lets no one read more than before, private
+                // or not), saying all else as a row main holds does (so it changes no document, source, time or
+                // subjects). The full check finds no owner for such a row.
+                if acl != nobody {
+                    return None;
+                }
+                forgotten.push((says, earlier));
             }
             // Facts: the episodes ownership travels through.
             let facts = batch_indexes(&ns, FACTS, &fact_rows, Some((&list, &owned)));
@@ -4678,26 +4712,32 @@ impl Store {
                 (!rows.is_empty()).then(|| rows.iter().any(|(b, i)| touches(b, *i)))
             };
             for (b, i) in rows_of(&facts, &commits) {
-                let Some(fid) = cell(text_column(b, "fact_id"), i) else {
-                    return false;
-                };
+                let fid = cell(text_column(b, "fact_id"), i)?;
                 if touches(b, i) || versions_touch(fid) != Some(false) {
-                    return false;
+                    return None;
                 }
             }
             for (table, rows) in [(CLOSURES, &closure_rows), (QUOTES, &quote_rows)] {
                 for (b, i) in rows_of(&batch_indexes(&ns, table, rows, None), &commits) {
-                    let Some(fid) = cell(text_column(b, "fact_id"), i) else {
-                        return false;
-                    };
+                    let fid = cell(text_column(b, "fact_id"), i)?;
                     if versions_touch(fid) != Some(false) {
-                        return false;
+                        return None;
                     }
                 }
             }
-            true
+            Some(forgotten)
         })
-        .await
-        .map_err(Into::into)
+        .await?;
+        // Each forgotten episode's rows say what one of its rows on main says.
+        Ok(verdict.is_some_and(|forgotten| {
+            forgotten.iter().all(|(says, earlier)| {
+                let held: HashSet<&EpisodeSignature> = earlier
+                    .iter()
+                    .filter(|(c, _)| published.contains(c))
+                    .map(|(_, s)| s)
+                    .collect();
+                says.iter().all(|s| held.contains(s))
+            })
+        }))
     }
 }

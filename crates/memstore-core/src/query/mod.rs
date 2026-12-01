@@ -29,10 +29,15 @@ pub mod schema;
 pub mod sql;
 mod views;
 
-/// `scope`'s facts generation for a read of its facts table's data `files` at snapshot `seq`
-/// ([`views::facts_generation`]).
-pub(crate) fn facts_generation(scope: &str, seq: i64, files: Vec<String>) -> u64 {
-    views::facts_generation(scope, seq, files)
+/// `scope`'s facts generation for a read of its facts table's data `files` at snapshot `seq`, the table having
+/// lost no row since `kept_since` ([`views::facts_generation`]).
+pub(crate) fn facts_generation(
+    scope: &str,
+    seq: i64,
+    files: Vec<String>,
+    kept_since: Option<i64>,
+) -> u64 {
+    views::facts_generation(scope, seq, files, kept_since)
 }
 
 /// Memory in `scope` (its namespace, on main) lost something: drop the metric answers kept past new
@@ -2802,9 +2807,9 @@ impl Exec<'_> {
         };
         let mut metrics = vec![];
         let mut by_tag: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        let (seq, files) = self.store.fact_files_at(self.session.scope()).await?;
+        let (seq, files, kept_since) = self.store.fact_files_at(self.session.scope()).await?;
         let facts_generation =
-            views::facts_generation(&self.session.scope().namespace(), seq, files);
+            views::facts_generation(&self.session.scope().namespace(), seq, files, kept_since);
         for (name, def) in &schema.metrics {
             if !q.tags.is_empty() && !def.tags.iter().any(|t| q.tags.contains(t)) {
                 continue;

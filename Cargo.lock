@@ -2969,8 +2969,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 [[package]]
 name = "fsst"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de52c5e8a41983a44223740e4322122b5a9111909215ebdb4abd9b3b4cf04a67"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow-array",
  "rand 0.9.5",
@@ -4067,8 +4066,7 @@ dependencies = [
 [[package]]
 name = "lance"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e8dc0a0759fa0fcdbb970eec48ade5d02dbbd255147ff1f7b06d402d2f86b97"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -4141,8 +4139,7 @@ dependencies = [
 [[package]]
 name = "lance-arrow"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bab6e64549f9ad9a6380a35b56d7dca612555a6272c07b3abca84e59ded6f463"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4164,8 +4161,7 @@ dependencies = [
 [[package]]
 name = "lance-arrow-scalar"
 version = "58.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "771f68b04b47f3addf781116f65061808de94b05e1e9411c23c18f32d14ebe79"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4179,8 +4175,7 @@ dependencies = [
 [[package]]
 name = "lance-arrow-stats"
 version = "58.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd47ec33c90bf29f688fd02118e37d3a5ad5c339caa3163f89e417dc0867001f"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4191,8 +4186,7 @@ dependencies = [
 [[package]]
 name = "lance-bitpacking"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38984429670b348e62eda38315a6d01a930c5c5e8b85bbfd8b998e7d1fe6a257"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrayref",
  "crunchy",
@@ -4203,8 +4197,7 @@ dependencies = [
 [[package]]
 name = "lance-core"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3e377ee5bc5118efe5c321ecff0a07ac8f56db6bed16e31304e7d876ddcd96c"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4242,8 +4235,7 @@ dependencies = [
 [[package]]
 name = "lance-datafusion"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7be43992965983ed8238a969b36239093102fdfe6c3dfcaa0007eeb17195ca34"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4274,8 +4266,7 @@ dependencies = [
 [[package]]
 name = "lance-derive"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e847c0e4bf23d21967fe79473d8001309c7351895afb347e1a997d5fadca59fd"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4285,8 +4276,7 @@ dependencies = [
 [[package]]
 name = "lance-encoding"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c04a91e545b505b5e6ec98854c7eadc56689cbc072f138dd26805ef0095e81a"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -4320,8 +4310,7 @@ dependencies = [
 [[package]]
 name = "lance-file"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0393605ef4f2bdd9894950de6c68fd2ca99a1de76d743e52e001177ccd9994f"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -4354,8 +4343,7 @@ dependencies = [
 [[package]]
 name = "lance-index"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21b5e0ccd1b4bffdccbb3b5c989e62eb545587d84b0785da50eda5a4d87d0a5d"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -4422,8 +4410,7 @@ dependencies = [
 [[package]]
 name = "lance-index-core"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f90986278ab82f1f1b1fe43eed060f547e0da0ad98a1038785f055e407fca3db"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4447,8 +4434,7 @@ dependencies = [
 [[package]]
 name = "lance-io"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "224730479e781d24b81a0afecfe230b5b21a86a4f767ba7655b974402d0c67c5"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4488,8 +4474,7 @@ dependencies = [
 [[package]]
 name = "lance-linalg"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84e97d99cab96a320119f2be2c1ccbc4b69e5190c152b9bac96ad902b4409efe"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4504,8 +4489,7 @@ dependencies = [
 [[package]]
 name = "lance-namespace"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eedb0930505992009d9a1b9aefc2e9fde6026fcc1b345211e2a609dace5be022"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4534,8 +4518,7 @@ dependencies = [
 [[package]]
 name = "lance-select"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6cd00ec21363c9449f10409bf5b56e914b807dd9110745f0d616f65c16188ddb"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4550,8 +4533,7 @@ dependencies = [
 [[package]]
 name = "lance-table"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b770bac5033a6b3f11b3e3ffb05f8bce2cfc004ecb7992354af7627fd278747"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4590,8 +4572,7 @@ dependencies = [
 [[package]]
 name = "lance-tokenizer"
 version = "13.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3fec4342e22fa493efec9cc96584efe4cecbdc1ae218d6a40f47b16bd4f1ea13"
+source = "git+https://github.com/A79-ai/lance?rev=c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5#c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5"
 dependencies = [
  "frostem",
  "icu_segmenter",

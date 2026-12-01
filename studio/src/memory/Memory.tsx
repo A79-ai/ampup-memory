@@ -288,6 +288,18 @@ type Section =
   | "goals";
 /** The sections only the org's admins see. Advice is everyone's: a member sees the counts and their own sessions. */
 const ADMIN: Section[] = ["people", "gaps", "branches", "owners"];
+/**
+ * The sections that show the org's schema (its types, on an entity or a proposal), so open only there: anywhere else it
+ * is read only for the Studio's own sidebar's count beside Schema, which a host drawing the sections doesn't show.
+ */
+const SHOWS_SCHEMA: ReadonlySet<Section> = new Set([
+  "explorer",
+  "search",
+  "review",
+  "schema",
+  "skills",
+  "sessions",
+]);
 
 /** The sections that need more of the transport than reading the memory: each hidden where it lacks it. */
 const NEEDS: Partial<Record<Section, keyof Resolved>> = {
@@ -341,7 +353,9 @@ function sectionOf(f: Focus | null, start: Section): Section {
     case "graph":
       return f.kind;
     case "skill":
-      return "skills";
+      // A skill under `skills/` is the Skills page's; one elsewhere (a piece of advice under `advice/`) is read in
+      // the Explorer, beside its folders.
+      return f.path[0] === "skills" ? "skills" : "explorer";
     case "folder":
       return f.path[0] === "skills"
         ? "skills"
@@ -558,6 +572,11 @@ export interface MemoryStudioProps {
   transport: Transport;
   /** The org whose memory is read, as the pages name it (the local server serves one, named as it likes). */
   org: string;
+  /**
+   * What the pages call the org to people (Home's title, the memory picker's "All of …"): a host's display name
+   * for it. Never used to reach the memory, which is always `org`. The org's name unless given.
+   */
+  orgLabel?: string;
   /** Who may read the memory: false shows only the sections that don't (Goals, Handover). */
   canBrowse?: boolean;
   /** The section a link without a view opens on: Home unless given. */
@@ -639,6 +658,7 @@ function Frame({
 export function MemoryStudio({
   transport,
   org,
+  orgLabel,
   canBrowse = true,
   start = "home",
   goals,
@@ -764,9 +784,13 @@ export function MemoryStudio({
   } | null>(null);
   const onHome = section === "home";
   const said = homeSaid?.key === selKey ? homeSaid.h : undefined;
+  // Read where the page shows it, or for the Studio's own sidebar's count; a host drawing the sections isn't told
+  // the count unless the page read it anyway.
   const [schema, retrySchema] = useOrgSchema(
     sel,
-    canBrowse && !(onHome && said !== null),
+    canBrowse &&
+      (SHOWS_SCHEMA.has(section) || !hostNav) &&
+      !(onHome && said !== null),
   );
   const onSummary = useCallback(
     (h: HomeSummary | null) => setHomeSaid({ key: selKey, h }),
@@ -793,9 +817,11 @@ export function MemoryStudio({
     if (searched != null) setQuery(searched);
   }
 
-  // Below 900px the tree is a drawer over the page, closed on every move. Wider, it is a column beside the page
-  // (hosted, shown by the "Folders" button), and stays open while the user moves through it.
-  const [drawer, setDrawer] = useState(false);
+  // Below 900px the tree is a drawer over the page, closed at first and on every move. Wider, it is a column beside
+  // the page (hosted, shown by the "Folders" button), open at first and while the user moves through it.
+  const [drawer, setDrawer] = useState(
+    () => typeof matchMedia === "function" && matchMedia("(min-width: 901px)").matches,
+  );
   // Whether the tree is on screen: always when wide, unless the host draws the sections (then the "Folders" button
   // shows it); narrow, only while its drawer is open. Hidden, it reads nothing.
   const wide = useMedia("(min-width: 901px)");
@@ -869,7 +895,7 @@ export function MemoryStudio({
             choose({ team: e.target.value || undefined, branch: sel.branch })
           }
         >
-          <option value="">All of {org}</option>
+          <option value="">All of {orgLabel || org}</option>
           {sel.team && !teams.includes(sel.team) && (
             <option value={sel.team}>{sel.team}</option>
           )}
@@ -1165,23 +1191,47 @@ export function MemoryStudio({
 
   let body: React.ReactNode;
   if (section === "explorer") {
+    // The folders' drawer: a toggle before the views (hosted: "Show/Hide folder view", pressed while the tree shows,
+    // at the start of the line).
+    const folderToggle = hostNav ? (
+      <button
+        className={`folder-view-btn ${drawer ? "on" : ""}`}
+        aria-expanded={drawer}
+        onClick={() => setDrawer((d) => !d)}
+      >
+        <Icon name={drawer ? "close" : "folder"} size={15} />
+        {drawer ? "Hide folder view" : "Show folder view"}
+      </button>
+    ) : (
+      <button
+        className="icon-btn menu-btn"
+        aria-label={drawer ? "Hide the folders" : "Show the folders"}
+        aria-expanded={drawer}
+        onClick={() => setDrawer((d) => !d)}
+      >
+        <Icon name={drawer ? "close" : "menu"} size={16} />
+      </button>
+    );
     body = (
       <div
         className={`app ${hostNav ? "hosted" : ""} ${drawer ? "drawer-open" : ""}`}
       >
-        {/* One line: where you are (the crumbs), then the search, the folders' toggle and the two views. */}
+        {/* One line: where you are (the crumbs), then the search, the folders' toggle and the two views. Hosted,
+            the toggle leads the line in the crumbs' place, and the memory's root needs no "Memory" crumb. */}
         <header className="bar explorer-bar">
+          {hostNav && folderToggle}
           <div className="bar-title">
-            {crumbs || (
-              <nav className="crumbs" aria-label="Location">
-                <button
-                  className="crumb-on"
-                  onClick={() => go({ kind: "folder", path: [] })}
-                >
-                  Memory
-                </button>
-              </nav>
-            )}
+            {crumbs ||
+              (!hostNav && (
+                <nav className="crumbs" aria-label="Location">
+                  <button
+                    className="crumb-on"
+                    onClick={() => go({ kind: "folder", path: [] })}
+                  >
+                    Memory
+                  </button>
+                </nav>
+              ))}
           </div>
           <button
             className="search-box search-open"
@@ -1195,20 +1245,7 @@ export function MemoryStudio({
             <span>Search facts</span>
             <span className="kbd">⌘K</span>
           </button>
-          {/* The folders' drawer: a quiet toggle before the views. */}
-          <button
-            className="icon-btn menu-btn"
-            aria-label={drawer ? "Hide the folders" : "Show the folders"}
-            aria-expanded={drawer}
-            onClick={() => setDrawer((d) => !d)}
-          >
-            <Icon name={drawer ? "close" : "menu"} size={16} />
-            {hostNav && (
-              <span className="menu-label">
-                {drawer ? "Hide folders" : "Folders"}
-              </span>
-            )}
-          </button>
+          {!hostNav && folderToggle}
           <ExplorerTabs on="tree" go={go} />
         </header>
         {banners}
@@ -1298,7 +1335,7 @@ export function MemoryStudio({
               <Home
                 key={selKey}
                 sel={sel}
-                scope={sel.team ? `Team ${sel.team}` : org}
+                scope={sel.team ? `Team ${sel.team}` : orgLabel || org}
                 me={me?.user}
                 admin={admin}
                 can={can}

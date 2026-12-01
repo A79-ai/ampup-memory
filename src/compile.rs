@@ -42,6 +42,12 @@
 //! kind's prompt (the rest with the one prompt), under a compiler id of its own, so adding a group of sources of
 //! another kind compiles none of another group's again.
 //!
+//! **Candidates.** In a `changes` group a skill is served once it rests on [`SHOWN`] distinct changes (a pull request
+//! with its reviews and threads, or a ticket in all its versions, is one) made at least [`SPREAD_DAYS`] days apart,
+//! first to last: a feature built over a few pull requests in one week isn't a procedure people repeat. Until then it is a candidate, kept under
+//! `skill-candidates/<slug>` ([`CANDIDATES`]): the model sees it with the library and folds later changes into it,
+//! across rounds, and nothing else reads it (no graph, no index line). A skill once served stays served.
+//!
 //! **Rebuilding.** In a `changes` or `conversations` group, skills written under other prompts (before the kind was
 //! set, a changed prompt) from the group's sources aren't shown to the model ([`rebuilt`]): the library is compiled
 //! again from the sources, not from what the old prompts made of them. The old skills are served until
@@ -225,6 +231,74 @@ impl Kind {
 /// The fewest sources a new [`Kind::Conversations`] skill cites: a procedure seen in one conversation isn't yet one
 /// people repeat. A later conversation folds into a skill the library has with one source.
 const RECURS: usize = 2;
+
+/// The fewest distinct changes a [`Kind::Changes`] skill rests on before it is served: a procedure three changes show
+/// may still be one feature's pull requests. Until then it is a candidate ([`CANDIDATES`]): the model sees it and folds
+/// later changes into it, and nothing else reads it. Counted across rounds, since one batch rarely holds four
+/// instances.
+const SHOWN: usize = 4;
+
+/// How far apart, in days, the first and the last of a [`Kind::Changes`] skill's changes must be (each change dated by
+/// its earliest source) before it is served: a feature lands within days, a procedure repeats across weeks.
+const SPREAD_DAYS: i64 = 14;
+
+/// What a candidate needs before it is served: [`SHOWN`] changes over [`SPREAD_DAYS`] days in a changes group; no bar
+/// elsewhere.
+#[derive(Clone, Copy)]
+struct Bar {
+    changes: usize,
+    spread_us: i64,
+}
+
+impl Bar {
+    const NONE: Bar = Bar {
+        changes: 1,
+        spread_us: 0,
+    };
+    const CHANGES: Bar = Bar {
+        changes: SHOWN,
+        spread_us: SPREAD_DAYS * 86_400_000_000,
+    };
+
+    /// Whether a skill resting on `names`, which happened at `at` (`i64::MAX`: not known), clears the bar.
+    fn cleared(self, names: &[String], at: &[i64]) -> bool {
+        let mut first: BTreeMap<&str, i64> = BTreeMap::new();
+        for (n, t) in names.iter().zip(at) {
+            let e = first.entry(record(n)).or_insert(*t);
+            *e = (*e).min(*t);
+        }
+        let known: Vec<i64> = first.values().copied().filter(|t| *t != i64::MAX).collect();
+        let spread = match (known.iter().min(), known.iter().max()) {
+            (Some(a), Some(b)) => b - a,
+            _ => 0,
+        };
+        records(names) >= self.changes && spread >= self.spread_us
+    }
+}
+
+/// Where a skill that doesn't clear [`Bar`] yet waits: `skill-candidates/<slug>`. Outside [`SKILLS`], so
+/// routing, advice, the skills tool, Studio and `compile --retire` never see it; once it rests on enough changes it
+/// is written under [`SKILLS`] and served.
+pub const CANDIDATES: &str = "skill-candidates/";
+
+/// The record a source name is a part of, so its parts and versions count once: a pull request's reviews and review
+/// threads (`github:acme/app#12/reviews`, `…#12/thread/34`) are the pull request (`github:acme/app#12`); every
+/// version of a ticket already has the ticket's name.
+fn record(name: &str) -> &str {
+    match name.find('#') {
+        Some(h) => name[h..].find('/').map_or(name, |s| &name[..h + s]),
+        None => name,
+    }
+}
+
+/// How many distinct records ([`record`]) `names` are.
+fn records<'a>(names: impl IntoIterator<Item = &'a String>) -> usize {
+    names
+        .into_iter()
+        .map(|n| record(n))
+        .collect::<BTreeSet<_>>()
+        .len()
+}
 
 /// The kind `AMPUP_MEMORY_COMPILE_KIND` names, for a scope whose settings name none (a `serve --local` store has no
 /// settings).
@@ -486,6 +560,13 @@ pub(crate) struct Meta {
     #[serde(default)]
     pub(crate) names: Vec<String>,
     compiler: String,
+    /// Kept under [`CANDIDATES`], not served: it doesn't clear [`Bar`] yet. Absent from served skills' meta lines, as
+    /// before candidates existed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    candidate: bool,
+    /// A candidate's: when each source happened (`occurred_at`), as `sources` orders them, for [`Bar`]'s spread.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    at: Vec<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -515,6 +596,8 @@ pub struct Compiled {
     /// Episodes its sources don't select, recorded so they aren't looked at again.
     pub skipped: usize,
     pub skills: usize,
+    /// Skills written as candidates ([`CANDIDATES`]): not served until enough changes show them.
+    pub candidates: usize,
     pub aip: usize,
     /// Skills dropped for citing no source they were given; graphs that failed validation.
     pub dropped: usize,
@@ -714,6 +797,11 @@ fn markdown(meta: &Meta, s: &Skill) -> String {
 /// A skill's document key.
 pub(crate) fn skill_key(slug: &str) -> String {
     format!("{SKILLS}{slug}")
+}
+
+/// A candidate skill's document key ([`CANDIDATES`]).
+fn candidate_key(slug: &str) -> String {
+    format!("{CANDIDATES}{slug}")
 }
 
 /// A skill's AIP graph's document key.
@@ -968,21 +1056,40 @@ fn aip_json(slug: &str, a: &Aip, sources: &[String]) -> Value {
 /// One audience's skills: slug -> (meta, text).
 type Library = BTreeMap<String, (Meta, String)>;
 
-/// The skills the scope has for one audience. Only the skills: a round's C2S reads neither the AIP graphs nor
-/// the index.
-async fn library(store: &Store, scope: &Scope, branch: &str, acl: &[String]) -> Result<Library> {
+/// The skills the scope has for one audience, and its candidates ([`CANDIDATES`]), which the model folds into as it
+/// does into skills. Only those: a round's C2S reads neither the AIP graphs nor the index. Where a slug is both, the
+/// skill is the library's, but for a candidate the `current` compiler wrote beside a skill another prompt wrote: that
+/// skill is rebuilt ([`rebuilt`]), and the candidate is what this compiler folds into until it is served in its place.
+/// A candidate since served (the same prompt's skill) is its skill.
+async fn library(
+    store: &Store,
+    scope: &Scope,
+    branch: &str,
+    acl: &[String],
+    current: Option<&str>,
+) -> Result<Library> {
     let session = store.pin(scope, branch).await?;
     let who = reader(acl);
-    let mut out = BTreeMap::new();
-    for key in session.documents(&who, SKILLS, None) {
-        if is_index(&key) {
-            continue;
-        }
-        if let Some((_, _, body)) = session.document(store, &who, &key, None).await?
-            && let Some((meta, text)) = parse_skill(&body)
-            && meta.acl == acl
-        {
-            out.insert(meta.slug.clone(), (meta, text));
+    let mut out: Library = BTreeMap::new();
+    for prefix in [SKILLS, CANDIDATES] {
+        for key in session.documents(&who, prefix, None) {
+            if is_index(&key) {
+                continue;
+            }
+            if let Some((_, _, body)) = session.document(store, &who, &key, None).await?
+                && let Some((meta, text)) = parse_skill(&body)
+                && meta.acl == acl
+                && meta.candidate == (prefix == CANDIDATES)
+            {
+                let mine =
+                    |m: &Meta| current.is_some_and(|c| prompt_of(&m.compiler) == prompt_of(c));
+                match out.get(&meta.slug) {
+                    Some((skill, _)) if !(mine(&meta) && !mine(skill)) => {}
+                    _ => {
+                        out.insert(meta.slug.clone(), (meta, text));
+                    }
+                }
+            }
         }
     }
     Ok(out)
@@ -1034,6 +1141,12 @@ pub async fn run_with(
         RECURS
     } else {
         1
+    };
+    // A skill of a changes group is served once enough changes over enough time show it, till then a candidate.
+    let bar = if opts.kind == Some(Kind::Changes) {
+        Bar::CHANGES
+    } else {
+        Bar::NONE
     };
     let actor = SOURCE;
     let mut tried = std::collections::HashSet::new();
@@ -1100,11 +1213,12 @@ pub async fn run_with(
             // would leave: kept only if that is the library the next round reads once this one is committed.
             let mut ahead: Option<(Library, Result<Round>)> = None;
             for (k, batch) in batches.iter().enumerate() {
-                let round = match library(store, scope, branch, &acl).await {
+                let round = match library(store, scope, branch, &acl, Some(&id)).await {
                     Ok(lib) => match ahead.take() {
                         Some((guess, r)) if guess == lib => r,
                         _ => {
-                            c2s_round(&template, &acl, batch, lib, cx, &id, rebuilds, recurs).await
+                            c2s_round(&template, &acl, batch, lib, cx, &id, rebuilds, recurs, bar)
+                                .await
                         }
                     },
                     Err(e) => Err(e),
@@ -1117,18 +1231,17 @@ pub async fn run_with(
                 let (result, next) = futures::join!(
                     async {
                         let out = async { finish_round(scope, &acl, cx, round?).await }.await;
-                        if let Ok((docs, skills, aip, dropped)) = &out {
+                        if let Ok((docs, skills, candidates, aip, dropped)) = &out {
                             let mut read = std::mem::take(&mut pending);
-                            read.extend(
-                                batch
-                                    .iter()
-                                    .map(|e| row(e.episode_id.clone(), *skills as i64)),
-                            );
+                            read.extend(batch.iter().map(|e| {
+                                row(e.episode_id.clone(), (*skills + *candidates) as i64)
+                            }));
                             store
                                 .commit_compiled(scope, branch, actor, docs, &read)
                                 .await?;
                             done.episodes += batch.len();
                             done.skills += skills;
+                            done.candidates += candidates;
                             done.aip += aip;
                             done.dropped += dropped;
                         }
@@ -1138,7 +1251,8 @@ pub async fn run_with(
                         let (b, guess) = next?;
                         Some((
                             guess.clone(),
-                            c2s_round(&template, &acl, b, guess, cx, &id, rebuilds, recurs).await,
+                            c2s_round(&template, &acl, b, guess, cx, &id, rebuilds, recurs, bar)
+                                .await,
                         ))
                     }
                 );
@@ -1201,7 +1315,9 @@ impl Round {
 }
 
 /// One batch's C2S round on the library `lib`, with the C2S prompt `template`: the skills it creates or changes,
-/// as documents. A skill the library doesn't have yet must cite at least `recurs` of the batch's sources.
+/// as documents. A skill the library doesn't have yet must cite at least `recurs` of the batch's records ([`record`]).
+/// One that doesn't clear `bar` ([`Bar`]) is a candidate ([`CANDIDATES`]) until later rounds fold enough into it; a
+/// skill already served stays served.
 #[allow(clippy::too_many_arguments)]
 async fn c2s_round(
     template: &str,
@@ -1212,6 +1328,7 @@ async fn c2s_round(
     compiler: &str,
     rebuilds: Option<&[String]>,
     recurs: usize,
+    bar: Bar,
 ) -> Result<Round> {
     // What the model sees of the library, and what an update builds on: not the skills this compiler rebuilds.
     let seen: Library = lib
@@ -1267,6 +1384,10 @@ async fn c2s_round(
         .iter()
         .map(|e| (e.episode_id.clone(), e.source.clone()))
         .collect();
+    let times: HashMap<&str, i64> = batch
+        .iter()
+        .map(|e| (e.episode_id.as_str(), e.occurred_at))
+        .collect();
     let suffix = audience_suffix(acl);
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
     let (mut docs, mut written, mut dropped) = (vec![], vec![], 0);
@@ -1300,7 +1421,7 @@ async fn c2s_round(
             continue;
         }
         let slug = format!("{base}{suffix}");
-        let distinct = cited.iter().collect::<BTreeSet<_>>().len();
+        let distinct = records(cited.iter().filter_map(|c| names.get(c)));
         if !seen.contains_key(&slug) && distinct < recurs {
             dropped += 1;
             continue;
@@ -1312,23 +1433,39 @@ async fn c2s_round(
             Some((m, _)) => (m.sources.clone(), m.sources.clone()),
             None => (vec![], vec![]),
         };
+        // When each source happened, where the candidate recorded it; not known (`i64::MAX`) otherwise.
+        let mut all_at: Vec<i64> = match seen.get(&slug) {
+            Some((m, _)) if m.at.len() == m.sources.len() => m.at.clone(),
+            Some((m, _)) => vec![i64::MAX; m.sources.len()],
+            None => vec![],
+        };
         for c in cited {
             if !all.contains(&c) {
                 all_names.push(names.get(&c).cloned().unwrap_or_else(|| c.clone()));
+                all_at.push(times.get(c.as_str()).copied().unwrap_or(i64::MAX));
                 all.push(c);
             }
         }
+        let candidate = match seen.get(&slug) {
+            Some((m, _)) if !m.candidate => false,
+            _ => !bar.cleared(&all_names, &all_at),
+        };
         let meta = Meta {
             slug: slug.clone(),
             acl: acl.to_vec(),
             sources: all,
             names: all_names,
             compiler: compiler.into(),
+            candidate,
+            at: if candidate { all_at } else { vec![] },
         };
         let text = markdown(&meta, &s);
-        docs.push(
-            Episode::sourced(SOURCE, text.as_bytes(), &entries).version_of(&skill_key(&slug)),
-        );
+        let key = if candidate {
+            candidate_key(&slug)
+        } else {
+            skill_key(&slug)
+        };
+        docs.push(Episode::sourced(SOURCE, text.as_bytes(), &entries).version_of(&key));
         written.push((slug, text, meta.sources));
     }
     Ok(Round {
@@ -1339,13 +1476,15 @@ async fn c2s_round(
     })
 }
 
-/// The rest of a round: each changed skill's AIP graph and the audience's index, added to its documents.
+/// The rest of a round: each changed skill's AIP graph and the audience's index, added to its documents. Candidates
+/// ([`CANDIDATES`]) get neither: they get a graph once served. Returns the documents, the skills and the candidates
+/// written, the graphs, and how many were dropped.
 async fn finish_round(
     scope: &Scope,
     acl: &[String],
     cx: &Extractor,
     round: Round,
-) -> Result<(Vec<Episode>, usize, usize, usize)> {
+) -> Result<(Vec<Episode>, usize, usize, usize, usize)> {
     let Round {
         lib,
         mut docs,
@@ -1353,6 +1492,9 @@ async fn finish_round(
         mut dropped,
     } = round;
     let entries: Vec<&str> = acl.iter().map(String::as_str).collect();
+    let served = |text: &str| parse_skill(text.as_bytes()).is_none_or(|(m, _)| !m.candidate);
+    let (written, candidates): (Vec<_>, Vec<_>) =
+        written.into_iter().partition(|(_, text, _)| served(text));
     // Each changed skill's AIP graph.
     let ax = aip_model(cx).map(|m| cx.with_model(&m));
     let ax = ax.as_ref().unwrap_or(cx);
@@ -1380,9 +1522,10 @@ async fn finish_round(
         }
     }
     if !written.is_empty() {
-        // The audience's routing index, over the library as it now stands.
+        // The audience's routing index, over the skills served as the library now stands.
         let mut lines: BTreeMap<String, String> = lib
             .iter()
+            .filter(|(_, (m, _))| !m.candidate)
             .map(|(slug, (_, text))| (slug.clone(), text.clone()))
             .collect();
         for (slug, text, _) in &written {
@@ -1390,7 +1533,7 @@ async fn finish_round(
         }
         docs.push(index_doc(acl, &lines));
     }
-    Ok((docs, written.len(), aip_n, dropped))
+    Ok((docs, written.len(), candidates.len(), aip_n, dropped))
 }
 
 /// An audience's routing index over its skills (slug -> text), one line per skill: when to use it, its graph.
@@ -1438,10 +1581,18 @@ pub struct Retired {
     pub skills: Vec<(String, Vec<String>)>,
     /// Skills compiled under other prompts with sources the current compiler hasn't read yet: kept for now.
     pub waiting: usize,
+    /// Candidates ([`CANDIDATES`]) no compile reads again: one an older prompt wrote whose every source the current
+    /// compiler has read, or one since served as a skill under the same prompt.
+    pub candidates: usize,
+    /// With a keep list: the skills it kept.
+    pub kept: usize,
+    /// With a keep list: the slugs it names that no skill has (a typo keeps nothing).
+    pub unknown: Vec<String>,
     /// Versions of the documents a compile wrote under `goals/` before skills were compiled per scope: nothing reads
     /// them since.
     pub goal_versions: usize,
-    /// The episodes retired (every version of each skill and its graph, the goal-era versions), when applied.
+    /// The episodes retired (every version of each skill and its graph, of each candidate, the goal-era versions), when
+    /// applied.
     pub retired: usize,
     /// Audiences whose routing index was written again without the retired skills.
     pub indexes: usize,
@@ -1462,10 +1613,15 @@ pub struct Retired {
 /// under the same slug is current again. Each audience whose skills were retired gets its routing index written
 /// again without them. Nothing calls a model. A retirement that facts on owned entities would lose needs their
 /// owners' approval and is refused whole ([`Retired::held_for_owners`]).
+///
+/// With `keep` (slugs, with or without their audience suffix), the skills are chosen by hand instead: every skill it
+/// doesn't name is retired, whatever prompt wrote it and whether or not its sources were read, and every skill it
+/// names stays. Candidates are retired as without it.
 pub async fn retire(
     store: &Store,
     scope: &Scope,
     groups: &[(Vec<String>, String)],
+    keep: Option<&BTreeSet<String>>,
     apply: bool,
 ) -> Result<Retired> {
     let mut out = Retired::default();
@@ -1493,22 +1649,43 @@ pub async fn retire(
     let mut read: HashMap<&str, std::collections::HashSet<String>> = HashMap::new();
     let mut targets: Vec<crate::AclTarget> = vec![];
     let mut audiences: BTreeSet<Vec<String>> = BTreeSet::new();
-    for (_, m) in &skills {
-        let Some((_, id)) = groups.iter().find(|(srcs, id)| rebuilt(m, id, srcs)) else {
-            continue;
-        };
-        if !read.contains_key(id.as_str()) {
-            let r = store.extracted_on(scope, crate::MAIN, id).await?;
-            read.insert(id.as_str(), r);
-        }
-        let done = &read[id.as_str()];
-        if !m
-            .sources
+    let named = |k: &BTreeSet<String>, slug: &str| {
+        k.contains(slug) || k.contains(slug.split('~').next().unwrap_or(slug))
+    };
+    if let Some(k) = keep {
+        out.unknown = k
             .iter()
-            .all(|e| done.contains(e) || session.vis().is_gone(e))
-        {
-            out.waiting += 1;
-            continue;
+            .filter(|s| {
+                !skills
+                    .iter()
+                    .any(|(_, m)| m.slug == **s || m.slug.split('~').next() == Some(s.as_str()))
+            })
+            .cloned()
+            .collect();
+    }
+    for (_, m) in &skills {
+        if let Some(k) = keep {
+            if named(k, &m.slug) {
+                out.kept += 1;
+                continue;
+            }
+        } else {
+            let Some((_, id)) = groups.iter().find(|(srcs, id)| rebuilt(m, id, srcs)) else {
+                continue;
+            };
+            if !read.contains_key(id.as_str()) {
+                let r = store.extracted_on(scope, crate::MAIN, id).await?;
+                read.insert(id.as_str(), r);
+            }
+            let done = &read[id.as_str()];
+            if !m
+                .sources
+                .iter()
+                .all(|e| done.contains(e) || session.vis().is_gone(e))
+            {
+                out.waiting += 1;
+                continue;
+            }
         }
         let mut into: Vec<String> = m
             .sources
@@ -1517,10 +1694,43 @@ pub async fn retire(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        into.retain(|s| *s != m.slug);
+        // With a keep list, where its sources went is a skill that stays.
+        into.retain(|s| *s != m.slug && keep.is_none_or(|k| named(k, s)));
         out.skills.push((m.slug.clone(), into));
         audiences.insert(m.acl.clone());
         for key in [skill_key(&m.slug), aip_key(&m.slug)] {
+            targets.extend(versions_of(session.vis(), &key));
+        }
+    }
+    // Candidates: an older prompt's, once the current compiler has read their sources (what they held is in the
+    // current library or candidates by then); and one the same prompt has since served as a skill.
+    let served: HashMap<&str, &str> = skills
+        .iter()
+        .map(|(_, m)| (m.slug.as_str(), prompt_of(&m.compiler)))
+        .collect();
+    for key in session.engine_documents(CANDIDATES) {
+        let Some(body) = session.engine_document(store, &key).await? else {
+            continue;
+        };
+        let Some((m, _)) = parse_skill(&body) else {
+            continue;
+        };
+        let promoted = served.get(m.slug.as_str()) == Some(&prompt_of(&m.compiler));
+        let stale = match groups.iter().find(|(srcs, id)| rebuilt(&m, id, srcs)) {
+            Some((_, id)) => {
+                if !read.contains_key(id.as_str()) {
+                    let r = store.extracted_on(scope, crate::MAIN, id).await?;
+                    read.insert(id.as_str(), r);
+                }
+                let done = &read[id.as_str()];
+                m.sources
+                    .iter()
+                    .all(|e| done.contains(e) || session.vis().is_gone(e))
+            }
+            None => false,
+        };
+        if promoted || stale {
+            out.candidates += 1;
             targets.extend(versions_of(session.vis(), &key));
         }
     }
@@ -1559,7 +1769,11 @@ pub async fn retire(
     let mut docs = vec![];
     let mut gone: Vec<crate::AclTarget> = vec![];
     for acl in &audiences {
-        let lib = library(store, scope, crate::MAIN, acl).await?;
+        let lib: Library = library(store, scope, crate::MAIN, acl, None)
+            .await?
+            .into_iter()
+            .filter(|(_, (m, _))| !m.candidate)
+            .collect();
         if lib.is_empty() {
             gone.extend(versions_of(
                 store.pin(scope, crate::MAIN).await?.vis(),

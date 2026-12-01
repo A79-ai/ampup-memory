@@ -20,10 +20,11 @@ use std::time::Duration;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::{AclTarget, Episode, FORGOTTEN, MAIN, Scope, Store};
+use crate::{AclTarget, Episode, MAIN, Scope, Store};
 
-/// Where queued requests are kept, a document each: outside `advice/`, which holds the notes.
-pub const PREFIX: &str = "advice-requests/";
+/// Where queued requests are kept, a document each: outside `advice/`, which holds the notes. One of the engine's
+/// queues ([`crate::ENGINE_QUEUES`]): a request marked applied leaves it with no loss counted ([`applied`]).
+pub const PREFIX: &str = crate::ENGINE_QUEUES[0];
 /// Who may read a queued request: no one (no sign-in names an address under `.invalid`). The writer reads it from
 /// storage, and a document one person at most reads publishes nothing an entity's owners would review.
 const ACL: &str = "user:advice-requests@memstore.invalid";
@@ -112,7 +113,8 @@ pub async fn pending(store: &Store, scope: &Scope) -> Result<Vec<(String, Reques
     Ok(out)
 }
 
-/// Marks requests `ids` of `scope` applied: given to no one, so they leave the scope's documents.
+/// Marks requests `ids` of `scope` applied: given to no one, so they leave the scope's documents. No reader could
+/// read one, so it is no loss ([`Store::settle_queued`]): what was kept past new writes is still answered.
 pub async fn applied(store: &Store, scope: &Scope, ids: &[String]) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
@@ -121,8 +123,6 @@ pub async fn applied(store: &Store, scope: &Scope, ids: &[String]) -> Result<()>
         .iter()
         .map(|id| AclTarget::Source(format!("{SOURCE}{id}")))
         .collect();
-    store
-        .change_acl_all(scope, APPLIED, &targets, &[FORGOTTEN.to_string()])
-        .await?;
+    store.settle_queued(scope, APPLIED, &targets).await?;
     Ok(())
 }

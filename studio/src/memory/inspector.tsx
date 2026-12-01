@@ -262,7 +262,7 @@ function Overview({ sel, onFocus }: { sel: Selection; onFocus: (f: Focus) => voi
               facts drawn from them under Entities.
             </EmptyState>
           ) : (
-            <div className="grid">
+            <div className="grid grid-roots">
               {l.children.map((c) => {
                 const r = ROOTS[c.name] ?? {
                   icon: "folder",

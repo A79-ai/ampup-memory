@@ -197,7 +197,46 @@ const RECENT: usize = 3;
 /// ago, so an agent picks up where they left off from their second session on, with no advice learned yet, on a host
 /// with no hooks too. Only the caller's own: the log is read by asker, never another person's work.
 pub async fn recent(store: &Store, scope: &Scope, user: &str, except: &str) -> Vec<Value> {
-    let all = match list(store, scope).await {
+    // What a session must be to be listed, as its newest row says.
+    let listed = |l: &Logged| {
+        l.answer_id != except
+            && l.session.as_ref().is_some_and(|s| s.ended_at.is_some())
+            && !l.question.trim().is_empty()
+            && !automated(l)
+            && !discarded(l)
+    };
+    // Their sessions held for the next flush: a held row stands over the log's, so the log's row of one is read
+    // whatever it says.
+    let (server, ns) = (store.server_id(), scope.namespace());
+    let held = || -> std::collections::HashSet<String> {
+        BUFFER
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((s, n, _), h)| *s == server && *n == ns && h.l.asker == user)
+            .map(|((_, _, id), _)| id.clone())
+            .collect()
+    };
+    // Only their sessions are copied out of the log, not every row of it (83k on a busy deployment), and of those
+    // only the ones it would list (a busy person's every session was copied, 0.2-0.4 s a start), but for the held.
+    // One held only since is read again whatever it says: all of theirs, as rarely as one lands meanwhile.
+    let before = held();
+    let read = list_where(store, scope, |l| {
+        l.kind.as_deref() == Some(KIND)
+            && l.asker == user
+            && (listed(l) || before.contains(&l.answer_id))
+    })
+    .await;
+    let read = match read {
+        Ok(_) if !held().is_subset(&before) => {
+            list_where(store, scope, |l| {
+                l.kind.as_deref() == Some(KIND) && l.asker == user
+            })
+            .await
+        }
+        read => read,
+    };
+    let all = match read {
         Ok(a) => a,
         Err(e) => {
             eprintln!("start_session: reading {user}'s recent sessions failed: {e:#}");
@@ -207,15 +246,7 @@ pub async fn recent(store: &Store, scope: &Scope, user: &str, except: &str) -> V
     let now = crate::now_micros();
     let mut mine: Vec<&Logged> = all
         .iter()
-        .filter(|l| {
-            l.kind.as_deref() == Some(KIND)
-                && l.asker == user
-                && l.answer_id != except
-                && l.session.as_ref().is_some_and(|s| s.ended_at.is_some())
-                && !l.question.trim().is_empty()
-                && !automated(l)
-                && !discarded(l)
-        })
+        .filter(|l| l.kind.as_deref() == Some(KIND) && l.asker == user && listed(l))
         .collect();
     mine.sort_by_key(|l| std::cmp::Reverse(l.session.as_ref().and_then(|s| s.ended_at)));
     mine.into_iter()
@@ -533,10 +564,12 @@ pub async fn start(
     }
     crate::phases::mark("daily cap");
     let since = now_micros() - 86_400_000_000;
-    // Only the named id's entry and this person's sessions are read ([`crate::qa_log::list_where`]).
+    // Only the named id's entry and this person's sessions of the last day are read ([`crate::qa_log::list_where`]):
+    // no other is counted below, and every row of a session holds when it started. A busy person's every session was
+    // copied out of the log, 0.2-0.4 s a start.
     let all = crate::qa_log::list_where(store, scope, None, |l| {
         named == Some(l.answer_id.as_str())
-            || (l.kind.as_deref() == Some(KIND) && l.asker == who.user())
+            || (l.kind.as_deref() == Some(KIND) && l.asker == who.user() && l.asked_at >= since)
     })
     .await?;
     // A named id is new: one the log has (anyone's, of any kind) is never taken over.
@@ -602,6 +635,7 @@ pub async fn start(
             acl: acl.to_vec(),
             thread,
             split: split.map(String::from),
+            repo: crate::advice_route::repo_arg(args).and_then(|r| crate::advice::repo_key(&r)),
             ..Default::default()
         }),
         ..Default::default()
@@ -1147,6 +1181,93 @@ pub async fn name_tasks(
         *counts.entry(l.asker.clone()).or_insert(0) += 1;
         if !dry_run {
             l.question = crate::hook::redact(&head(&ask, MAX_CONTEXT));
+            hold(&mut buffer, store, scope, actor, l);
+        }
+    }
+    drop(buffer);
+    drop(settling);
+    Ok(counts)
+}
+
+/// Ended sessions that name no repository ([`SessionPart::repo`]: started before sessions kept one, or by a client
+/// that sent none), given the one their conversation ran in, as its hook remembered it: a harness's hook remembers
+/// the conversation under `<harness>:<repo>:<conversation id>`, signed by its person, and the session's `thread` is
+/// that conversation id. Only a remembered episode its own person signed names a session's repository. Per person,
+/// how many were given one; a dry run counts them. It reads every person's remembered sources (never their bodies),
+/// so only the platform's operators run it.
+pub async fn tag_repos(
+    store: &Store,
+    scope: &Scope,
+    actor: &str,
+    dry_run: bool,
+) -> Result<BTreeMap<String, usize>> {
+    let untagged = |l: &Logged| {
+        l.session
+            .as_ref()
+            .is_some_and(|s| s.ended_at.is_some() && s.repo.is_none() && s.thread.is_some())
+            && !discarded(l)
+    };
+    // With the rows this server holds still: a session ended a moment ago is tagged too.
+    let logged: Vec<Logged> = list(store, scope)
+        .await?
+        .into_iter()
+        .filter(untagged)
+        .collect();
+    let settling = SETTLING.read().await;
+    // (person, conversation id) → repository, from the sources alone: no body is read.
+    let prefix = format!("{}:", crate::REMEMBER_SOURCE);
+    let all = Principal::new(actor, &[]).reading_all();
+    let pinned = store.pin(scope, MAIN).await?;
+    let mut repos: BTreeMap<(&str, String), String> = BTreeMap::new();
+    let sources = pinned.sourced(store, &all, &[&prefix]).await?;
+    for l in &logged {
+        let Some(thread) = l.session.as_ref().and_then(|s| s.thread.as_deref()) else {
+            continue;
+        };
+        let signed = format!("{prefix}{}:", l.asker);
+        let tail = format!(":{thread}");
+        // A hook's own note on the conversation, not a session's record or anything else it remembered.
+        for (_, source, _) in sources
+            .iter()
+            .filter(|(_, s, _)| crate::keep::hook_session_note(s))
+        {
+            let Some(rest) = source
+                .strip_prefix(signed.as_str())
+                .and_then(|r| r.strip_suffix(tail.as_str()))
+            else {
+                continue;
+            };
+            // `<harness>:<repo>`, a harness's name holding no `:`.
+            if let Some(repo) = rest
+                .split_once(':')
+                .and_then(|(_, r)| crate::advice::repo_key(r))
+            {
+                repos.insert((l.asker.as_str(), thread.to_string()), repo);
+                break;
+            }
+        }
+    }
+    let mut counts = BTreeMap::new();
+    let mut buffer = BUFFER.lock().unwrap();
+    for l in &logged {
+        let Some(thread) = l.session.as_ref().and_then(|s| s.thread.clone()) else {
+            continue;
+        };
+        let Some(repo) = repos.get(&(l.asker.as_str(), thread)) else {
+            continue;
+        };
+        let mut l = match buffer.get(&key(store, scope, &l.answer_id)) {
+            Some(h) => h.l.clone(),
+            None => l.clone(),
+        };
+        if !untagged(&l) {
+            continue;
+        }
+        *counts.entry(l.asker.clone()).or_insert(0) += 1;
+        if !dry_run {
+            if let Some(s) = l.session.as_mut() {
+                s.repo = Some(repo.clone());
+            }
             hold(&mut buffer, store, scope, actor, l);
         }
     }
@@ -3211,6 +3332,8 @@ pub async fn step_advice(
         let Some(note) = Box::pin(served_note(store, scope, who, k)).await? else {
             continue;
         };
+        // Lines learned in another repository alone are that repository's, not this session's.
+        let note = crate::advice::in_session_repo(&note);
         if let Some(w) = crate::advice_route::When::of(&note) {
             whens.insert(k.clone(), w);
         }
@@ -3641,6 +3764,7 @@ pub async fn fire(
 ) -> Result<Fired> {
     let id = l.answer_id.clone();
     let fired = fire_now(store, scope, who, cx, l, event).await?;
+    crate::phases::mark("fired now");
     if fired.op != Op::None {
         return Ok(fired);
     }
@@ -3678,7 +3802,9 @@ async fn fire_now(
     let Some(k) = s.served.last().cloned() else {
         return Ok(none);
     };
-    let Some(note) = served_note(store, scope, who, &k).await? else {
+    let note = served_note(store, scope, who, &k).await?;
+    crate::phases::mark("served note read");
+    let Some(note) = note else {
         return Ok(none);
     };
     let triggers = crate::advice::triggers(&note);

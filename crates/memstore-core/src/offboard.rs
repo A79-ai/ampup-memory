@@ -53,6 +53,12 @@ const SWEEP_PROP: &str = "memstore.sweep-from";
 /// The snapshot a rewrite commits carries this summary property (an id of the run), so a commit whose answer was
 /// lost is recognised.
 const REWRITE_ID_PROP: &str = "memstore.rewrite-id";
+/// ...and this one, the rows its pass dropped.
+const ROWS_REMOVED_PROP: &str = "memstore.rows-removed";
+/// ...and, when it dropped none and read no delete file, this one: the sequence number since which the table lost
+/// no row ([`kept_since_at_commit`]). A reader that saw the table at that sequence or later keeps the facts
+/// generation across the files it replaced ([`rows_kept_since`]): kept answers aren't worked out again for a merge.
+const ROWS_KEPT_SINCE_PROP: &str = "memstore.rows-kept-since";
 /// A rewrite pass names itself on its table with this property (`<prefix><id>` = when it started, ms) before it
 /// writes anything, and its commit takes it off: one left behind is a pass that never landed.
 const PENDING_PREFIX: &str = "memstore.rewrite-pending.";
@@ -214,6 +220,26 @@ struct Rewritten {
     restarts: u32,
     /// Commit tries of the swap (1: the first landed; each more one lost to a writer's commit).
     swap_tries: u32,
+    /// A tail compaction's base, kept as it was: its data files and rows (0 for a whole rewrite).
+    base_files: usize,
+    base_rows: u64,
+}
+
+/// A tail compaction ([`Store::compact_tail`]): the data files of at least `min_base_bytes` (by manifest) are
+/// the base, kept as they are; the rest are merged, if there are at least `min_files` of them.
+#[derive(Clone, Copy, Debug)]
+struct Tail {
+    min_base_bytes: u64,
+    min_files: usize,
+}
+
+/// How a tail compaction splits a table's current snapshot: the manifests kept as they are, with what their live
+/// data files add up to (rows, files, bytes) and their paths, and the paths of the data files merged.
+struct Split {
+    manifests: Vec<iceberg::spec::ManifestFile>,
+    totals: (u64, u64, u64),
+    base: HashSet<String>,
+    tail: HashSet<String>,
 }
 
 /// What [`Store::compact_table`] did: the old table's data files and snapshots, the new table's data files,
@@ -233,6 +259,10 @@ pub struct Compacted {
     pub restarts: u32,
     /// Commit tries of the swap: each one past the first lost to a writer's commit and caught up.
     pub swap_tries: u32,
+    /// A tail compaction's base ([`Store::compact_tail`]), left as it was and never read: its data files and rows.
+    /// The digests count only the rows merged and carried over. 0 for a whole rewrite.
+    pub base_files: usize,
+    pub base_rows: u64,
 }
 
 /// A count of rows and a checksum of their contents that ignores their order and their files: the sum of a
@@ -827,7 +857,10 @@ impl Store {
         Ok(n)
     }
 
-    /// Drop everything this store holds in memory about a table.
+    /// Drop everything this store holds in memory about a table: its rows, the namespace's unindexed facts, and its
+    /// visibility states when the table is one they are built from ([`crate::VIS_TABLES`]). Any other table's
+    /// rewrite (facts, summaries) leaves them: none of their rows is in a state, and dropping them made the next
+    /// read build every state of the namespace again in full.
     fn forget_cached(&self, ns: &str, name: &str) {
         self.invalidate(ns, name);
         self.cache
@@ -836,7 +869,19 @@ impl Store {
             .unwrap()
             .remove(&format!("{ns}.{name}"));
         self.tail.lock().unwrap().remove(ns);
-        self.vis.lock().unwrap().retain(|(n, _), _| n != ns);
+        if crate::VIS_TABLES.contains(&name) {
+            self.vis.lock().unwrap().retain(|(n, _), _| n != ns);
+        }
+    }
+
+    /// After a tail compaction ([`Store::compact_tail`]), which drops no row: the table is reloaded at the next
+    /// read, but its cached rows stay until then, so the reload decodes only the files new to it (the merged one)
+    /// and reuses the base it already holds, as every other server's reload does.
+    fn forget_merged(&self, ns: &str, name: &str) {
+        self.invalidate(ns, name);
+        if crate::VIS_TABLES.contains(&name) {
+            self.vis.lock().unwrap().retain(|(n, _), _| n != ns);
+        }
     }
 
     /// Rewrite `ns.name` keeping only the rows `keep` marks: the rest are gone from every snapshot and
@@ -856,9 +901,54 @@ impl Store {
         keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
     ) -> Result<usize> {
         Ok(self
-            .rewrite(ns, name, keep, false, &quiet)
+            .rewrite(ns, name, keep, false, None, &quiet)
             .await?
             .map_or(0, |r| r.removed))
+    }
+
+    /// Compact only the tail of `scope`'s table `name`: the data files appended since its last compaction, merged
+    /// into one, while the base (every manifest whose live data files are each at least `min_base_bytes`) is
+    /// carried over as it is, never read or rewritten. During the day a scope's facts gain a small file with each
+    /// extraction commit, and a cold read plans them all; a whole rewrite would also make every file, the base
+    /// included, new to the search index. The same swap as [`Store::compact_table`]: one compare-and-set commit,
+    /// writers' commits landing meanwhile carried over, every row kept, the rows merged counted and checksummed as
+    /// read and as written (and the snapshot's merged part read back after the commit), then the replaced snapshots
+    /// expired and the files only they referenced deleted. None when there is no such table, or fewer than
+    /// `min_files` files outside the base, or the table holds delete files (left to the nightly window).
+    pub async fn compact_tail(
+        &self,
+        scope: &Scope,
+        name: &str,
+        min_base_bytes: u64,
+        min_files: usize,
+    ) -> Result<Option<Compacted>> {
+        let tail = Tail {
+            min_base_bytes,
+            min_files: min_files.max(2),
+        };
+        let r = self
+            .rewrite(
+                &scope.namespace(),
+                name,
+                &mut keep_all,
+                true,
+                Some(tail),
+                &quiet,
+            )
+            .await?;
+        Ok(r.map(|r| Compacted {
+            removed: r.removed,
+            files_before: r.files_before,
+            snapshots_before: r.snapshots_before,
+            files_after: r.files_after,
+            before: r.kept,
+            late: r.late,
+            after: r.after,
+            restarts: r.restarts,
+            swap_tries: r.swap_tries,
+            base_files: r.base_files,
+            base_rows: r.base_rows,
+        }))
     }
 
     /// Compact `ns.name`: rewrite it ([`Store::rewrite_table`]) keeping every row, into as few data files as the
@@ -883,7 +973,7 @@ impl Store {
         keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
         progress: Progress<'_>,
     ) -> Result<Option<Compacted>> {
-        let Some(r) = self.rewrite(ns, name, keep, true, progress).await? else {
+        let Some(r) = self.rewrite(ns, name, keep, true, None, progress).await? else {
             return Ok(None);
         };
         Ok(Some(Compacted {
@@ -896,6 +986,8 @@ impl Store {
             after: r.after,
             restarts: r.restarts,
             swap_tries: r.swap_tries,
+            base_files: r.base_files,
+            base_rows: r.base_rows,
         }))
     }
 
@@ -905,13 +997,15 @@ impl Store {
             .with_context(|| format!("load {ident}"))
     }
 
-    /// [`Store::rewrite_table`] (`compact`: also when no row is removed). None when there was nothing to do.
+    /// [`Store::rewrite_table`] (`compact`: also when no row is removed; `tail`: only the tail,
+    /// [`Store::compact_tail`]). None when there was nothing to do.
     async fn rewrite(
         &self,
         ns: &str,
         name: &str,
         keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
         compact: bool,
+        tail: Option<Tail>,
         progress: Progress<'_>,
     ) -> Result<Option<Rewritten>> {
         let nsi = NamespaceIdent::new(ns.into());
@@ -941,7 +1035,7 @@ impl Store {
                 // A rewrite stopped after its commit, before its old files were deleted.
                 self.sweep_rewrite(&ident).await?;
                 match self
-                    .rewrite_pass(&ident, keep, compact && pass == 0, &step)
+                    .rewrite_pass(&ident, keep, compact && pass == 0, tail, &step)
                     .await
                 {
                     Err(e) if e.is::<RewrittenMeanwhile>() && restarts + 1 < MEANWHILE_TRIES => {
@@ -963,7 +1057,12 @@ impl Store {
                 break;
             };
             r.restarts += restarts;
-            self.forget_cached(ns, name);
+            // Nothing dropped by a tail compaction: the rows cached stay until the reload (`forget_merged`).
+            let forget = |s: &Self| match tail {
+                Some(_) => s.forget_merged(ns, name),
+                None => s.forget_cached(ns, name),
+            };
+            forget(self);
             // Tests: a run killed right after the commit, before the replaced files are deleted.
             if std::env::var("AMPUP_MEMORY_STOP_AFTER_REWRITE").is_ok_and(|t| t == name) {
                 anyhow::bail!(
@@ -972,7 +1071,7 @@ impl Store {
             }
             step("sweep: expiring the replaced snapshots, deleting the files only they referenced");
             let swept = self.sweep_rewrite(&ident).await?;
-            self.forget_cached(ns, name);
+            forget(self);
             step(&format!("sweep: deleted {swept} files; done"));
             let again = r.late_dropped > 0;
             out = Some(match out {
@@ -1005,11 +1104,16 @@ impl Store {
     /// lands it) and writes its files under `data/rewrite-<id>/`: if it never lands, its files (copies of rows
     /// that were kept, which a later forget may have to remove) are deleted by it, or, if it can't tell whether
     /// its commit landed or it was killed, by a later sweep ([`Store::sweep_rewrite`]).
+    ///
+    /// With `tail` ([`Store::compact_tail`]), only the data files outside the base are read and replaced: the
+    /// base's manifests are carried over as they are, like those appended since the read, but they are neither read
+    /// nor counted as carried over, and the check after the commit reads only the snapshot's other files.
     async fn rewrite_pass(
         &self,
         ident: &TableIdent,
         keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
         compact: bool,
+        tail: Option<Tail>,
         step: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<Option<Rewritten>> {
         use iceberg::spec::{ManifestContentType, ManifestStatus};
@@ -1017,19 +1121,54 @@ impl Store {
         let Some(read_at) = table.metadata().current_snapshot().cloned() else {
             return Ok(None);
         };
-        let read: HashSet<String> = match crate::manifest_list(&table, &read_at).await? {
-            Some(list) => list
-                .entries()
-                .iter()
-                .map(|m| m.manifest_path.clone())
-                .collect(),
-            None => anyhow::bail!("{ident} is encrypted: it can't be rewritten"),
+        let Some(list) = crate::manifest_list(&table, &read_at).await? else {
+            anyhow::bail!("{ident} is encrypted: it can't be rewritten");
         };
-        let (files, planned) = read_planned(&table, HashMap::new()).await?;
+        // Every manifest read, the base's too: one of them gone by the swap means another rewrite landed.
+        let read: HashSet<String> = list
+            .entries()
+            .iter()
+            .map(|m| m.manifest_path.clone())
+            .collect();
+        let split = match tail {
+            None => None,
+            Some(t) => match split_tail(&table, list.entries(), t).await? {
+                Some(s) => Some(s),
+                None => return Ok(None),
+            },
+        };
+        let (files, planned) = match &split {
+            None => read_planned(&table, HashMap::new()).await?,
+            // The tail's files alone: the base is planned (its files listed), never read.
+            Some(s) => {
+                let (tasks, planned) = crate::plan_full(&table).await?;
+                if tasks.iter().any(|t| !t.deletes.is_empty()) {
+                    return Ok(None);
+                }
+                let tasks: Vec<_> = tasks
+                    .into_iter()
+                    .filter(|t| s.tail.contains(&t.data_file_path))
+                    .collect();
+                anyhow::ensure!(
+                    tasks.len() == s.tail.len(),
+                    "{ident}: its plan lists {} of the {} files outside its base: nothing was changed",
+                    tasks.len(),
+                    s.tail.len()
+                );
+                (
+                    crate::read_tasks(&table, tasks, HashMap::new()).await?,
+                    planned,
+                )
+            }
+        };
         let files_before = files.len();
         let snapshots_before = table.metadata().snapshots().count();
         step(&format!(
-            "read: {files_before} data files, {snapshots_before} snapshots"
+            "read: {files_before} data files, {snapshots_before} snapshots{}",
+            split.as_ref().map_or(String::new(), |s| format!(
+                " (a base of {} files kept as it is)",
+                s.base.len()
+            ))
         ));
         let (rows, removed) = filter_files(files.values(), keep)?;
         // The files read (a key is a data file's path, then its delete files', `|`-separated).
@@ -1037,6 +1176,8 @@ impl Store {
             .keys()
             .flat_map(|k| k.split('|').map(str::to_string))
             .collect();
+        // Rows a delete file took aren't counted in `removed`: such a pass records no kept-since.
+        let read_deletes = files.keys().any(|k| k.contains('|'));
         drop(files);
         if removed == 0 && !compact {
             return Ok(None);
@@ -1170,13 +1311,21 @@ impl Store {
                 .filter(|e| e.status() != ManifestStatus::Deleted)
                 .map(|e| e.data_file())
                 .collect();
+            let (base_manifests, base_totals) = split
+                .as_ref()
+                .map_or((&[][..], (0, 0, 0)), |s| (&s.manifests[..], s.totals));
+            // What the new snapshot holds besides the files written: the base's manifests and those appended since
+            // the read, as they are.
+            let carry: Vec<iceberg::spec::ManifestFile> =
+                base_manifests.iter().chain(&carried).cloned().collect();
             let totals = (
-                late.iter().map(|f| f.record_count()).sum::<u64>(),
-                late.len() as u64,
-                late.iter().map(|f| f.file_size_in_bytes()).sum::<u64>(),
+                base_totals.0 + late.iter().map(|f| f.record_count()).sum::<u64>(),
+                base_totals.1 + late.len() as u64,
+                base_totals.2 + late.iter().map(|f| f.file_size_in_bytes()).sum::<u64>(),
             );
             let replaced = (
                 read.iter()
+                    .filter(|m| !base_manifests.iter().any(|b| &b.manifest_path == *m))
                     .chain(carried.iter().map(|m| &m.manifest_path))
                     .cloned()
                     .collect::<Vec<String>>(),
@@ -1194,16 +1343,19 @@ impl Store {
                     false => abandon(e).await,
                 });
             }
+            let kept_since = (removed == 0 && !read_deletes)
+                .then(|| kept_since_at_commit(&now, read_at.sequence_number()));
             let outcome = self
                 .replace_files(
                     &now,
-                    &carried,
+                    &carry,
                     totals,
                     &written,
-                    removed,
+                    (removed, kept_since),
                     &rewrite_id,
                     attempt,
                     replaced,
+                    split.is_none(),
                 )
                 .await;
             let fresh = match outcome {
@@ -1260,7 +1412,59 @@ impl Store {
         let late_dropped = filter_files(std::iter::once(&Arc::new(late_rows)), keep)?.1;
         // A compaction reads the snapshot it committed back whole: exactly the rows read plus those carried over.
         let after = kept.plus(late_digest);
-        if compact {
+        // A tail compaction reads back all of it but the base, which must be there as it was: its manifests, and
+        // besides them exactly the files written and those carried over.
+        if let Some(s) = &split {
+            let ours = committed
+                .metadata()
+                .snapshots()
+                .find(|snap| {
+                    snap.summary().additional_properties.get(REWRITE_ID_PROP) == Some(&rewrite_id)
+                })
+                .context("the committed snapshot is gone")?;
+            let list = crate::manifest_list(&committed, ours)
+                .await?
+                .context("the table is encrypted")?;
+            let listed: HashSet<&String> =
+                list.entries().iter().map(|m| &m.manifest_path).collect();
+            let mut merged: Vec<iceberg::spec::DataFile> = vec![];
+            for m in list.entries() {
+                if s.manifests
+                    .iter()
+                    .any(|b| b.manifest_path == m.manifest_path)
+                {
+                    continue;
+                }
+                let manifest = m
+                    .load_manifest(committed.file_io())
+                    .await
+                    .with_context(|| format!("read {}", m.manifest_path))?;
+                merged.extend(
+                    manifest
+                        .entries()
+                        .iter()
+                        .filter(|e| e.status() != ManifestStatus::Deleted)
+                        .map(|e| e.data_file().clone()),
+                );
+            }
+            let paths: HashSet<&str> = merged.iter().map(|f| f.file_path()).collect();
+            let expected: HashSet<&str> =
+                written.iter().chain(&late).map(|f| f.file_path()).collect();
+            let base_there = s
+                .manifests
+                .iter()
+                .all(|b| listed.contains(&b.manifest_path));
+            let part = Digest::of(&read_data_files(&committed, template.as_ref(), &merged).await?)?;
+            if !base_there || paths != expected || part != after {
+                self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
+                    .await?;
+                anyhow::bail!(
+                    "the rewritten {ident} holds {part} besides its base (base kept: {base_there}), not the {kept} \
+                     read plus the {late_digest} carried over: its replaced snapshots and files were kept, so it can \
+                     be rolled back to them"
+                );
+            }
+        } else if compact {
             let ours = committed
                 .metadata()
                 .snapshots()
@@ -1301,20 +1505,24 @@ impl Store {
             removed,
             files_before,
             snapshots_before,
-            files_after: written.len() + late.len(),
+            files_after: written.len() + late.len() + split.as_ref().map_or(0, |s| s.base.len()),
             kept,
             late: late_digest,
             after,
             late_dropped,
             restarts: 0,
             swap_tries,
+            base_files: split.as_ref().map_or(0, |s| s.base.len()),
+            base_rows: split.as_ref().map_or(0, |s| s.totals.0),
         }))
     }
 
     /// Commit one snapshot of `table` that holds exactly `files` plus the manifests `carried` (whose data files add
     /// up to `totals`: rows, files, bytes) in place of everything the current one holds, if the table's snapshot is
     /// still `table`'s (a compare-and-set). The same commit takes the pass's pending name off and marks the table
-    /// with a sweep file ([`SWEEP_PROP`]) naming every snapshot it replaces, for [`Store::sweep_rewrite`].
+    /// with a sweep file ([`SWEEP_PROP`]) naming every snapshot it replaces, for [`Store::sweep_rewrite`]. The
+    /// snapshot names the rewrite ([`REWRITE_ID_PROP`]), the rows it dropped ([`ROWS_REMOVED_PROP`]) and, with
+    /// `kept_since`, since when the table lost no row ([`ROWS_KEPT_SINCE_PROP`]).
     ///
     /// iceberg-rust 0.10 has no overwrite action, and its commit types are private, so this is its fast append run
     /// on a copy of `table` whose current snapshot lists only `carried` (a manifest list written for it): the
@@ -1328,10 +1536,11 @@ impl Store {
         carried: &[iceberg::spec::ManifestFile],
         totals: (u64, u64, u64),
         files: &[iceberg::spec::DataFile],
-        removed: usize,
+        (removed, kept_since): (usize, Option<i64>),
         rewrite_id: &str,
         attempt: u32,
         (manifests, data): (Vec<String>, Vec<String>),
+        whole: bool,
     ) -> Result<Replaced> {
         let io = table.file_io();
         let loc = table
@@ -1372,18 +1581,29 @@ impl Store {
             .with_check_duplicate(false)
             .set_commit_uuid(commit_uuid)
             .add_data_files(files.to_vec())
-            .set_snapshot_properties(HashMap::from([
-                (REWRITE_ID_PROP.to_string(), rewrite_id.to_string()),
-                ("memstore.rows-removed".to_string(), removed.to_string()),
-            ]))
+            .set_snapshot_properties(
+                [
+                    (REWRITE_ID_PROP.to_string(), rewrite_id.to_string()),
+                    (ROWS_REMOVED_PROP.to_string(), removed.to_string()),
+                ]
+                .into_iter()
+                .chain(kept_since.map(|k| (ROWS_KEPT_SINCE_PROP.to_string(), k.to_string())))
+                .collect::<HashMap<_, _>>(),
+            )
             .apply(tx)?;
-        let tx = tx
+        let props = tx
             .update_table_properties()
-            .set(SWEEP_PROP.into(), sweep.clone())
-            .set(
+            .set(SWEEP_PROP.into(), sweep.clone());
+        // A tail compaction isn't the table's compaction: a nightly one due by age (`AMPUP_MEMORY_COMPACT_EVERY`)
+        // still runs.
+        let props = match whole {
+            true => props.set(
                 COMPACTED_AT_PROP.into(),
                 chrono::Utc::now().timestamp_millis().to_string(),
-            )
+            ),
+            false => props,
+        };
+        let tx = props
             .remove(format!("{PENDING_PREFIX}{rewrite_id}"))
             .apply(tx)?;
         let catalog = self.catalog();
@@ -2496,16 +2716,49 @@ impl Store {
             .await
     }
 
-    /// Delete the bodies of the episodes `ids` of `ns`, those still there.
+    /// Delete the bodies of those of `ids` in `scope` that a newer version only superseded ([`crate::Vis::superseded`],
+    /// read fresh), and nothing else of them: the text a prune kept for its undo, once the undo is over. Their rows
+    /// stay (ids, sources, times: no text), hidden as they were; one written again is current again with its body.
+    /// Returns how many bodies were deleted (those still there).
+    pub async fn drop_superseded_bodies(
+        &self,
+        scope: &crate::Scope,
+        ids: &HashSet<String>,
+    ) -> Result<usize> {
+        let ns = scope.namespace();
+        self.invalidate(&ns, EPISODES);
+        let vis = self.fresh_visibility(scope, crate::MAIN).await?;
+        let retired: HashSet<String> = ids
+            .iter()
+            .filter(|id| vis.superseded().contains_key(*id))
+            .cloned()
+            .collect();
+        let episodes = self.table(&ns, EPISODES).await?;
+        let io = episodes.file_io();
+        let mut there = HashSet::new();
+        for id in &retired {
+            if io.exists(&body_path(&episodes, id)).await? {
+                there.insert(id.clone());
+            }
+        }
+        self.delete_bodies(&ns, &there).await?;
+        Ok(there.len())
+    }
+
+    /// Delete the bodies of the episodes `ids` of `ns`, those still there. One gone already, or deleted between a
+    /// look and the delete, is what this wants: another erasure of the same episode (a profile fold or notes dream
+    /// erasing a version it wrote as a note it names was forgotten, a scheduled purge) may delete it first. Only a
+    /// body still there after its delete failed fails the erasure.
     async fn delete_bodies(&self, ns: &str, ids: &HashSet<String>) -> Result<()> {
         let episodes = self.table(ns, EPISODES).await?;
         let io = episodes.file_io();
         for id in ids {
             let path = body_path(&episodes, id);
-            if io.exists(&path).await? {
-                io.delete(&path)
-                    .await
-                    .with_context(|| format!("delete the body of episode {id}"))?;
+            if let Err(e) = io.delete(&path).await
+                && io.exists(&path).await?
+            {
+                return Err(anyhow::Error::from(e))
+                    .with_context(|| format!("delete the body of episode {id}"));
             }
         }
         Ok(())
@@ -2598,7 +2851,9 @@ impl Store {
             }
             Ok(k)
         };
-        let r = self.rewrite(ns, name, &mut keep, compact, progress).await?;
+        let r = self
+            .rewrite(ns, name, &mut keep, compact, None, progress)
+            .await?;
         drop(erased);
         if erasing && name == EPISODES {
             crate::search::drop_namespace_index(self, ns).await?;
@@ -2639,6 +2894,8 @@ impl Store {
             after: r.after,
             restarts: r.restarts,
             swap_tries: r.swap_tries,
+            base_files: r.base_files,
+            base_rows: r.base_rows,
         }))
     }
 }
@@ -2888,11 +3145,13 @@ fn filter_files<'a>(
 /// is gone too.
 async fn delete_table_files(table: &iceberg::table::Table) -> Result<()> {
     let io = table.file_io();
+    // Gone already, or deleted by another process between a look and the delete, is fine: only a file still there
+    // after its delete failed fails this.
     let gone = |path: String| async move {
-        if io.exists(&path).await? {
-            io.delete(&path)
-                .await
-                .with_context(|| format!("delete {path}"))?;
+        if let Err(e) = io.delete(&path).await
+            && io.exists(&path).await?
+        {
+            return Err(anyhow::Error::from(e)).with_context(|| format!("delete {path}"));
         }
         anyhow::Ok(())
     };
@@ -2933,6 +3192,76 @@ async fn delete_table_files(table: &iceberg::table::Table) -> Result<()> {
         gone(m.to_string()).await?;
     }
     Ok(())
+}
+
+/// Split `table`'s current snapshot (its manifests, `entries`) for a tail compaction: a manifest whose live data
+/// files are each at least `t.min_base_bytes` is the base, kept as it is; every other one's files are merged. None
+/// when there are fewer than `t.min_files` of those, or the snapshot holds delete files (a whole rewrite at night
+/// folds them in).
+async fn split_tail(
+    table: &iceberg::table::Table,
+    entries: &[iceberg::spec::ManifestFile],
+    t: Tail,
+) -> Result<Option<Split>> {
+    use futures::StreamExt;
+    use iceberg::spec::{DataContentType, ManifestContentType, ManifestStatus};
+    if entries
+        .iter()
+        .any(|m| m.content != ManifestContentType::Data)
+    {
+        return Ok(None);
+    }
+    let io = table.file_io();
+    let loaded: Vec<(iceberg::spec::ManifestFile, iceberg::spec::Manifest)> =
+        futures::stream::iter(entries.iter().cloned().map(|m| async move {
+            let manifest = m
+                .load_manifest(io)
+                .await
+                .with_context(|| format!("read {}", m.manifest_path))?;
+            anyhow::Ok((m, manifest))
+        }))
+        .buffer_unordered(32)
+        .try_collect()
+        .await?;
+    let mut split = Split {
+        manifests: vec![],
+        totals: (0, 0, 0),
+        base: HashSet::new(),
+        tail: HashSet::new(),
+    };
+    for (m, manifest) in loaded {
+        let live: Vec<&iceberg::spec::DataFile> = manifest
+            .entries()
+            .iter()
+            .filter(|e| e.status() != ManifestStatus::Deleted)
+            .map(|e| e.data_file())
+            .collect();
+        if live
+            .iter()
+            .any(|f| f.content_type() != DataContentType::Data)
+        {
+            return Ok(None);
+        }
+        let base = !m.has_deleted_files()
+            && !live.is_empty()
+            && live
+                .iter()
+                .all(|f| f.file_size_in_bytes() >= t.min_base_bytes);
+        let paths = live.iter().map(|f| f.file_path().to_string());
+        if base {
+            split.totals.0 += live.iter().map(|f| f.record_count()).sum::<u64>();
+            split.totals.1 += live.len() as u64;
+            split.totals.2 += live.iter().map(|f| f.file_size_in_bytes()).sum::<u64>();
+            split.base.extend(paths);
+            split.manifests.push(m);
+        } else {
+            split.tail.extend(paths);
+        }
+    }
+    if split.tail.len() < t.min_files {
+        return Ok(None);
+    }
+    Ok(Some(split))
 }
 
 /// `table` as a commit base whose current snapshot lists only `manifests` (a manifest list written for it at `path`),
@@ -2995,6 +3324,58 @@ async fn with_manifests(
         builder = builder.metadata_location(loc);
     }
     Ok(builder.build()?)
+}
+
+/// The newest snapshot of `table` a rewrite committed ([`REWRITE_ID_PROP`]), by sequence number. History keeps it
+/// past [`crate::History::keep`] ([`crate::History::expirable`]): [`rows_kept_since`] reads it.
+pub(crate) fn newest_rewrite(table: &iceberg::table::Table) -> Option<&iceberg::spec::SnapshotRef> {
+    table
+        .metadata()
+        .snapshots()
+        .filter(|s| {
+            s.summary()
+                .additional_properties
+                .contains_key(REWRITE_ID_PROP)
+        })
+        .max_by_key(|s| s.sequence_number())
+}
+
+/// The sequence number a rewrite's snapshot says no row was lost since ([`ROWS_KEPT_SINCE_PROP`]): only on a
+/// rewrite that dropped none.
+fn kept_since_of(snap: &iceberg::spec::Snapshot) -> Option<i64> {
+    let props = &snap.summary().additional_properties;
+    if props.get(ROWS_REMOVED_PROP).map(String::as_str) != Some("0") {
+        return None;
+    }
+    props.get(ROWS_KEPT_SINCE_PROP)?.parse().ok()
+}
+
+/// What a rewrite that drops no row records on its snapshot ([`ROWS_KEPT_SINCE_PROP`]), committing on `now` after
+/// reading the snapshot of sequence number `read_seq`: since when the table lost no row. Only appends land between
+/// the read and the commit (the swap checks it), and only a rewrite removes a data file, so: what the newest
+/// rewrite before says ([`kept_since_of`]), or that rewrite's own snapshot when it says nothing (it dropped rows, or
+/// was made by a binary that doesn't record it), or the read when no rewrite is left in the history.
+fn kept_since_at_commit(now: &iceberg::table::Table, read_seq: i64) -> i64 {
+    match newest_rewrite(now) {
+        Some(r) => kept_since_of(r).unwrap_or(r.sequence_number()),
+        None => read_seq,
+    }
+}
+
+/// Since which sequence number `table` (its current snapshot, as read) lost no row, as its newest rewrite
+/// records it ([`ROWS_KEPT_SINCE_PROP`]): a reader that saw the table at that sequence or later, and finds data
+/// files gone since, knows they were merged, not erased. None (so: maybe lost) when the newest rewrite dropped rows
+/// or says nothing, when another rewrite hasn't finished its sweep ([`SWEEP_PROP`] names it), or when there is no
+/// rewrite in the history.
+pub(crate) fn rows_kept_since(table: &iceberg::table::Table) -> Option<i64> {
+    let r = newest_rewrite(table)?;
+    let id = r.summary().additional_properties.get(REWRITE_ID_PROP)?;
+    if let Some(sweep) = table.metadata().properties().get(SWEEP_PROP)
+        && !sweep.contains(&format!("/sweep-{id}-"))
+    {
+        return None;
+    }
+    kept_since_of(r)
 }
 
 /// Whether `table` has the snapshot of the rewrite `rewrite_id` ([`REWRITE_ID_PROP`]).

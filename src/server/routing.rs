@@ -92,8 +92,9 @@ pub async fn within(
         jobs.retain(|_, (at, _)| at.elapsed() < KEEP);
         jobs.insert(key.clone(), (Instant::now(), rx));
     }
-    // Run on its own task as part of the lookup it was started in (`crate::advice_lookups`).
-    let job = crate::advice_lookups::carry(job);
+    // Run on its own task as part of the lookup it was started in (`crate::advice_lookups`), for the repository its
+    // session runs in (`crate::advice_route::session_repo`): a task-local doesn't cross a spawn.
+    let job = crate::advice_route::carry_repo(crate::advice_lookups::carry(job));
     crate::log_org::spawn(async move {
         let outcome = job.await.map(Arc::new).map_err(|e| format!("{e:#}"));
         if let Err(e) = &outcome {

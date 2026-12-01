@@ -78,7 +78,37 @@ impl std::fmt::Debug for IndexCache {
     }
 }
 
+/// What the index cache holds, for the memory log ([`IndexCache::held`]).
+pub(crate) struct Held {
+    /// The entries' weight, as the cache counts it against its capacity.
+    pub weight: usize,
+    pub capacity: usize,
+    pub entries: usize,
+    /// Vector index partitions held, and the room for chunks they hold that Lance doesn't count ([`unseen_bytes`]).
+    pub partitions: usize,
+    pub partitions_unseen: usize,
+}
+
 impl IndexCache {
+    /// What it holds now: a walk of its entries (handles, no data copied), for the memory log.
+    pub(crate) fn held(&self) -> Held {
+        let (mut partitions, mut partitions_unseen) = (0, 0);
+        for (_, v) in self.cache.iter() {
+            let unseen = unseen_bytes(&v.entry);
+            if unseen > 0 {
+                partitions += 1;
+                partitions_unseen += unseen;
+            }
+        }
+        Held {
+            weight: self.cache.weight() as usize,
+            capacity: self.capacity,
+            entries: self.cache.len(),
+            partitions,
+            partitions_unseen,
+        }
+    }
+
     /// Up to `capacity` bytes, `hot` of it (0 to 1) kept for entries read more than once; one shard, as Lance
     /// sizes its index cache.
     pub(crate) fn new(capacity: usize, hot: f64) -> Self {

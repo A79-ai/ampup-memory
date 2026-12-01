@@ -149,6 +149,9 @@ pub async fn run(
                 as usize,
         ),
     };
+    if session.on_main_now() {
+        asked(session.scope(), reader, &want, limit, days);
+    }
     let full = full_kept(store, session, reader, &want, limit, days).await?;
     crate::phases::mark("lessons read");
     let matching: Vec<&Value> = full
@@ -204,6 +207,7 @@ fn cut_trails(v: &Value, n: usize) -> Value {
 /// Whose lessons a request reads: `space`, `person`'s (only an admin names someone else), and whether as
 /// `advice_usage` lists them (`as_usage`: the team's and the reader's own, everyone's for a reader of everyone's,
 /// or `person`'s; served situations only).
+#[derive(Clone)]
 struct Want {
     space: String,
     person: Option<String>,
@@ -348,10 +352,8 @@ async fn full_kept(
     };
     crate::phases::mark("lessons state");
     let Some(at) = at else {
-        let log = crate::sessions::list(store, session.scope()).await?;
-        crate::phases::mark("lessons sessions");
         return Ok(std::sync::Arc::new(
-            full(store, session, reader, want, limit, since(), &log).await?,
+            full(store, session, reader, want, limit, since()).await?,
         ));
     };
     let key = format!(
@@ -382,19 +384,155 @@ async fn full_kept(
                 who: &who,
                 every_session: every,
             };
-            let log = crate::sessions::list(&store2, session2.scope()).await?;
-            crate::phases::mark("lessons sessions");
-            full(&store2, &session2, reader, &want2, limit, since(), &log).await
+            full(&store2, &session2, reader, &want2, limit, since()).await
         },
     )
     .await
+}
+
+/// A reader's lessons as they asked for them lately on main ([`run`]): worked out again in the background once this
+/// server drops the kept answers of their scope ([`again_after_changes`]).
+#[derive(Clone)]
+struct Asked {
+    scope: crate::Scope,
+    who: Principal,
+    every_session: bool,
+    want: Want,
+    limit: usize,
+    days: Option<u64>,
+    at: std::time::Instant,
+}
+
+/// The lessons asked for lately, by scope and kept answer ([`full_kept`]'s key): at most [`ASKED_MOST`], none older
+/// than [`ASKED_FOR`].
+static ASKED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Asked>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// How long after a reader asked for their lessons a change works them out again for them ([`again_after_changes`]):
+/// a page visited every few hours, or once a day, is answered at once as one visited every minute is.
+const ASKED_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// The most lessons asked for that are worked out again after a change, the latest asked first.
+const ASKED_MOST: usize = 32;
+
+/// Notes that `reader` asked for `want`'s lessons on `scope`'s main as it is now.
+fn asked(scope: &crate::Scope, reader: Reader<'_>, want: &Want, limit: usize, days: Option<u64>) {
+    let key = format!(
+        "{}\n{}\n{}\n{}\n{limit}\n{days:?}",
+        scope.namespace(),
+        crate::kept_answers::reader_key(reader.who),
+        reader.every_session,
+        want.key()
+    );
+    let mut all = ASKED.lock().unwrap();
+    all.insert(
+        key,
+        Asked {
+            scope: scope.clone(),
+            who: reader.who.clone(),
+            every_session: reader.every_session,
+            want: want.clone(),
+            limit,
+            days,
+            at: std::time::Instant::now(),
+        },
+    );
+    all.retain(|_, a| a.at.elapsed() < ASKED_FOR);
+    while all.len() > ASKED_MOST {
+        let Some(oldest) = all.iter().min_by_key(|(_, a)| a.at).map(|(k, _)| k.clone()) else {
+            break;
+        };
+        all.remove(&oldest);
+    }
+}
+
+/// How long after a change its scope's lessons are worked out again: the changes that come together (a batch of
+/// sessions ended) are one.
+const AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// For as long as the server runs: each time this server drops a scope's kept answers ([`crate::kept_answers::changed`]:
+/// a review decided, a row written for another's entry, say), works out again the lessons its
+/// readers asked for in the last [`ASKED_FOR`], as they asked for them, so their next visit is answered from a kept
+/// answer rather than waiting seconds for every person's lessons to be read again. One at a time, each after the
+/// reads someone waits on ([`crate::priority::pause_for_reads`]). Each is worked out from main as it is then, with
+/// `store` read again for each (the server's store as it is then: a store renewed after a removal holds nothing it
+/// removed), and kept under the same key as the reader's own ask: only an ask by the same reader, with every group
+/// they read as and their standing unchanged, is answered from it, and never past a loss, as any kept answer.
+pub async fn again_after_changes(store: impl Fn() -> std::sync::Arc<Store>) {
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+    let mut changes = crate::kept_answers::changes();
+    loop {
+        let mut due: BTreeSet<String> = BTreeSet::new();
+        match changes.recv().await {
+            Ok(ns) => {
+                due.insert(ns);
+            }
+            // Too many to tell apart: every scope asked about lately.
+            Err(RecvError::Lagged(_)) => {
+                due.extend(ASKED.lock().unwrap().values().map(|a| a.scope.namespace()));
+            }
+            Err(RecvError::Closed) => return,
+        }
+        tokio::time::sleep(AGAIN_AFTER).await;
+        loop {
+            match changes.try_recv() {
+                Ok(ns) => {
+                    due.insert(ns);
+                }
+                Err(TryRecvError::Lagged(_)) => {
+                    due.extend(ASKED.lock().unwrap().values().map(|a| a.scope.namespace()));
+                }
+                Err(_) => break,
+            }
+        }
+        for ns in due {
+            let mut asked: Vec<Asked> = ASKED
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|a| a.scope.namespace() == ns && a.at.elapsed() < ASKED_FOR)
+                .cloned()
+                .collect();
+            if asked.is_empty() {
+                continue;
+            }
+            asked.sort_by_key(|a| std::cmp::Reverse(a.at));
+            let started = std::time::Instant::now();
+            let mut made = 0;
+            for a in &asked {
+                crate::priority::pause_for_reads().await;
+                let store = store();
+                let reader = Reader {
+                    who: &a.who,
+                    every_session: a.every_session,
+                };
+                let again = async {
+                    let session =
+                        crate::workspace::read_session(&store, &a.scope, None, None).await?;
+                    full_kept(&store, &session, reader, &a.want, a.limit, a.days).await
+                };
+                match again.await {
+                    Ok(_) => made += 1,
+                    Err(e) => {
+                        eprintln!("lessons of {ns} not worked out again after a change: {e:#}")
+                    }
+                }
+            }
+            eprintln!(
+                "lessons of {ns} worked out again after a change: {made} of {} asked lately, in {} ms",
+                asked.len(),
+                started.elapsed().as_millis()
+            );
+        }
+    }
 }
 
 /// How many people's lessons [`full`] reads at once.
 const PEOPLE_PARALLEL: usize = 8;
 
 /// Every lesson `reader` reads of `want`, each with its trails of the runs and sessions asked at `since` (µs) or
-/// later, as [`Full`] holds them.
+/// later, as [`Full`] holds them. The sessions log and each person's lessons, the team's lessons with their evidence,
+/// and the lessons' recurrence are read side by side: none waits for another.
 async fn full(
     store: &Store,
     session: &Session,
@@ -402,53 +540,88 @@ async fn full(
     want: &Want,
     limit: usize,
     since: i64,
-    log: &[Logged],
 ) -> Result<Full> {
     let me = norm_id(reader.who.user());
     let scope = session.scope();
-    // Whether each lesson stops coming back where it is served ([`crate::advice_recur`]).
-    let recurrence = crate::advice_recur::read(store, scope)
-        .await
-        .unwrap_or_default();
-    let by_id: BTreeMap<&str, &Logged> = log.iter().map(|l| (l.answer_id.as_str(), l)).collect();
-    let people = people_of(log, &me, reader.every_session, want);
     let build_started = std::time::Instant::now();
+    // The sessions log, then each person's map and notes, [`PEOPLE_PARALLEL`] people at a time: an admin reads
+    // everyone's, and one after another they took seconds on a server that hadn't kept the answer yet.
+    let me_ = me.as_str();
+    let people_read = async {
+        let log = crate::sessions::list(store, scope).await?;
+        crate::phases::mark("lessons sessions");
+        let log_took = build_started.elapsed();
+        let people = people_of(&log, me_, reader.every_session, want);
+        let each = futures::stream::iter(people.iter().cloned())
+            .map(|owner: String| async move {
+                // A person's own lessons are written for them alone: read as them (an admin reads them as `notes/`
+                // does).
+                let as_owner = Principal::from_parts(owner.clone(), vec![]);
+                let who = if owner == me_ { reader.who } else { &as_owner };
+                let started = std::time::Instant::now();
+                let (listed, assigned, times) =
+                    crate::advice::listed_assigned(session, store, who, &Space::mine(&owner))
+                        .await?;
+                Ok::<_, anyhow::Error>((owner, listed, assigned, times, started.elapsed()))
+            })
+            .buffered(PEOPLE_PARALLEL)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        Ok::<_, anyhow::Error>((log, log_took, people.len(), each, build_started.elapsed()))
+    };
+    // The team's lessons, with the evidence that ratifies them: none where the team's aren't read.
+    let team_read = async {
+        if !want.team() {
+            return Ok(None);
+        }
+        let team = Space::team();
+        let started = std::time::Instant::now();
+        let (((listed, assigned, times), map_took), (bar, bar_took), (tallies, tallies_took)) = tokio::try_join!(
+            timed(crate::advice::listed_assigned(
+                session, store, reader.who, &team
+            )),
+            timed(crate::sessions::evidence_bar(store, scope)),
+            timed(crate::sessions::evidence(store, scope)),
+        )?;
+        let line = format!(
+            "team in {} ms (map {} ms, notes {} ms for {}, merged notes {} ms for {}, curation {} ms, all of it {} ms; \
+             evidence bar {} ms, tallies {} ms)",
+            started.elapsed().as_millis(),
+            times.map.as_millis(),
+            times.notes.as_millis(),
+            times.notes_read,
+            times.merged.as_millis(),
+            times.merged_read,
+            times.withheld.as_millis(),
+            map_took.as_millis(),
+            bar_took.as_millis(),
+            tallies_took.as_millis(),
+        );
+        Ok::<_, anyhow::Error>(Some((listed, assigned, bar, tallies, line)))
+    };
+    // Whether each lesson stops coming back where it is served ([`crate::advice_recur`]).
+    let recurrence_read = async {
+        crate::advice_recur::read(store, scope)
+            .await
+            .unwrap_or_default()
+    };
+    let (people_read, team_read, recurrence) =
+        tokio::join!(people_read, team_read, recurrence_read);
+    let (log, log_took, people, each, people_took) = people_read?;
+    let team_read = team_read?;
+    let read_took = build_started.elapsed();
+    let trails = Trails::of(&log);
     let mut out: Vec<Value> = vec![];
     let mut owners: BTreeSet<String> = BTreeSet::new();
-    // Each person's map and notes are read [`PEOPLE_PARALLEL`] people at a time: an admin reads everyone's, and
-    // one after another they took seconds on a server that hadn't kept the answer yet.
-    let me_ = me.as_str();
-    let each = futures::stream::iter(people.iter().cloned())
-        .map(|owner: String| async move {
-            // A person's own lessons are written for them alone: read as them (an admin reads them as `notes/`
-            // does).
-            let as_owner = Principal::from_parts(owner.clone(), vec![]);
-            let who = if owner == me_ { reader.who } else { &as_owner };
-            let started = std::time::Instant::now();
-            let (listed, assigned, times) =
-                crate::advice::listed_assigned(session, store, who, &Space::mine(&owner)).await?;
-            Ok::<_, anyhow::Error>((owner, listed, assigned, times, started.elapsed()))
-        })
-        .buffered(PEOPLE_PARALLEL)
-        .collect::<Vec<_>>()
-        .await;
-    let people_took = build_started.elapsed();
     let mut read = PeopleRead::default();
-    for r in each {
-        let (owner, listed, assigned, times, took) = r?;
+    for (owner, listed, assigned, times, took) in each {
         read.add(&owner, times, took);
+        let runs = runs_of(&assigned);
         for l in listed.iter().filter(|l| want.holds(l)) {
-            if let Some(mut v) = lesson(
-                l,
-                Some(&owner),
-                &assigned,
-                log,
-                &by_id,
-                &me,
-                reader,
-                limit,
-                since,
-            ) {
+            if let Some(mut v) = lesson(l, Some(&owner), &runs, &trails, &me, reader, limit, since)
+            {
                 if let Some(r) =
                     recurrence.get(&crate::advice_recur::note_ref(Some(&owner), &l.key))
                 {
@@ -459,56 +632,30 @@ async fn full(
             }
         }
     }
-    let mut team_read: Option<String> = None;
-    if want.team() {
-        let team = Space::team();
-        let team_started = std::time::Instant::now();
-        let (((listed, assigned, times), map_took), (bar, bar_took), (tallies, tallies_took)) = tokio::try_join!(
-            timed(crate::advice::listed_assigned(
-                session, store, reader.who, &team
-            )),
-            timed(crate::sessions::evidence_bar(store, scope)),
-            timed(crate::sessions::evidence(store, scope)),
-        )?;
-        team_read = Some(format!(
-            "team in {} ms (map {} ms, notes {} ms for {}, merged notes {} ms for {}, curation {} ms, all of it {} ms; \
-             evidence bar {} ms, tallies {} ms)",
-            team_started.elapsed().as_millis(),
-            times.map.as_millis(),
-            times.notes.as_millis(),
-            times.notes_read,
-            times.merged.as_millis(),
-            times.merged_read,
-            times.withheld.as_millis(),
-            map_took.as_millis(),
-            bar_took.as_millis(),
-            tallies_took.as_millis(),
-        ));
-        if !listed.is_empty() {
-            for l in listed.iter().filter(|l| want.holds(l)) {
-                if let Some(mut v) =
-                    lesson(l, None, &assigned, log, &by_id, &me, reader, limit, since)
-                {
-                    // Ratified: by an admin, or backed by outcomes or people and past the evidence bar. Every
-                    // lesson listed here is served either way.
-                    let earned = tallies
-                        .get(&l.key)
-                        .cloned()
-                        .unwrap_or_default()
-                        .ratified(bar);
-                    let ratified =
-                        crate::advice::team_ratified(l.approved, l.needs_backing.is_some(), earned);
-                    v["ratified"] = json!(ratified);
-                    if let Some(t) = tallies.get(&l.key) {
-                        let mut e = json!(t);
-                        e["ratified"] = json!(ratified);
-                        v["evidence"] = e;
-                    }
-                    if let Some(r) = recurrence.get(&l.key) {
-                        v["recurrence"] = crate::advice_recur::view(r);
-                    }
-                    out.push(v);
+    let team_line = team_read.as_ref().map(|t| t.4.clone());
+    if let Some((listed, assigned, bar, tallies, _)) = team_read {
+        let runs = runs_of(&assigned);
+        for l in listed.iter().filter(|l| want.holds(l)) {
+            if let Some(mut v) = lesson(l, None, &runs, &trails, &me, reader, limit, since) {
+                // Ratified: by an admin, or backed by outcomes or people and past the evidence bar. Every
+                // lesson listed here is served either way.
+                let earned = tallies
+                    .get(&l.key)
+                    .cloned()
+                    .unwrap_or_default()
+                    .ratified(bar);
+                let ratified =
+                    crate::advice::team_ratified(l.approved, l.needs_backing.is_some(), earned);
+                v["ratified"] = json!(ratified);
+                if let Some(t) = tallies.get(&l.key) {
+                    let mut e = json!(t);
+                    e["ratified"] = json!(ratified);
+                    v["evidence"] = e;
                 }
+                if let Some(r) = recurrence.get(&l.key) {
+                    v["recurrence"] = crate::advice_recur::view(r);
+                }
+                out.push(v);
             }
         }
     }
@@ -516,17 +663,60 @@ async fn full(
     let took = build_started.elapsed();
     if took >= SLOW_BUILD {
         eprintln!(
-            "slow lessons build: {} in {} ms: {}; {}",
+            "slow lessons build: {} in {} ms (read in {} ms, {} lessons with their trails in {} ms): sessions log in {} ms, \
+             {}; {}",
             scope.namespace(),
             took.as_millis(),
-            read.line(people.len(), people_took),
-            team_read.as_deref().unwrap_or("no team")
+            read_took.as_millis(),
+            out.len(),
+            (took - read_took).as_millis(),
+            log_took.as_millis(),
+            read.line(people, people_took),
+            team_line.as_deref().unwrap_or("no team")
         );
     }
     Ok(Full {
         lessons: out,
         owners,
     })
+}
+
+/// The sessions log as the lessons' trails read it: each entry by its id, and the sessions each note was served or
+/// recalled in (a session's that ran no automation), in the log's order. Made once for every lesson: each lesson
+/// looking through the whole log for its sessions took seconds over an org's.
+struct Trails<'a> {
+    by_id: BTreeMap<&'a str, &'a Logged>,
+    served: std::collections::HashMap<&'a str, Vec<&'a Logged>>,
+}
+
+impl<'a> Trails<'a> {
+    fn of(log: &'a [Logged]) -> Trails<'a> {
+        let by_id = log.iter().map(|l| (l.answer_id.as_str(), l)).collect();
+        let mut served: std::collections::HashMap<&str, Vec<&Logged>> = Default::default();
+        for x in log {
+            let Some(s) = x.session.as_ref() else {
+                continue;
+            };
+            if crate::sessions::automated(x) {
+                continue;
+            }
+            let mut keys: BTreeSet<&str> = crate::advice_lookups::recalled(s);
+            keys.extend(s.served.iter().map(String::as_str));
+            for k in keys {
+                served.entry(k).or_default().push(x);
+            }
+        }
+        Trails { by_id, served }
+    }
+}
+
+/// A map's assignments (run to situation) by situation: the runs each was learned from, in the map's order.
+fn runs_of(assigned: &BTreeMap<String, String>) -> BTreeMap<&str, Vec<&str>> {
+    let mut runs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (run, k) in assigned {
+        runs.entry(k.as_str()).or_default().push(run.as_str());
+    }
+    runs
 }
 
 /// A build of the lessons this long says where its time went.
@@ -730,9 +920,8 @@ async fn noted(
 fn lesson(
     l: &Listed,
     owner: Option<&String>,
-    assigned: &BTreeMap<String, String>,
-    log: &[Logged],
-    by_id: &BTreeMap<&str, &Logged>,
+    runs: &BTreeMap<&str, Vec<&str>>,
+    trails: &Trails<'_>,
     me: &str,
     reader: Reader<'_>,
     limit: usize,
@@ -748,14 +937,12 @@ fn lesson(
 
     // Learned from: each run or session the situation's runs came from (a session's graded requests are runs of
     // it, `<session>#<offset>`), with how its runs went.
+    let by_id = &trails.by_id;
     let mut sources: BTreeMap<&str, (Vec<Option<bool>>, Vec<&'static str>)> = BTreeMap::new();
-    for (run, k) in assigned {
-        if k != untagged {
-            continue;
-        }
+    for run in runs.get(untagged).into_iter().flatten().copied() {
         let (id, at) = match run.split_once('#') {
             Some((id, at)) => (id, at.parse::<usize>().ok()),
-            None => (run.as_str(), None),
+            None => (run, None),
         };
         // In a window, only the runs asked in it (one no longer in the log has no time: left out of a window).
         if since > 0 && by_id.get(id).is_none_or(|l| l.asked_at < since) {
@@ -814,16 +1001,17 @@ fn lesson(
     let (mut sessions, mut helped, mut good, mut bad_, mut served_hidden) = (0, 0, 0, 0, 0);
     let mut servees: BTreeSet<String> = BTreeSet::new();
     let mut served: Vec<Value> = vec![];
-    for x in log {
+    for x in trails
+        .served
+        .get(l.key.as_str())
+        .into_iter()
+        .flatten()
+        .copied()
+    {
         let Some(s) = x.session.as_ref() else {
             continue;
         };
-        if x.asked_at < since
-            || crate::sessions::automated(x)
-            || !(s.served.contains(&l.key)
-                || crate::advice_lookups::recalled(s).contains(l.key.as_str()))
-            || owner.is_some_and(|o| norm_id(x.asker.trim()) != *o)
-        {
+        if x.asked_at < since || owner.is_some_and(|o| norm_id(x.asker.trim()) != *o) {
             continue;
         }
         sessions += 1;

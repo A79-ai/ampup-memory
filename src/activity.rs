@@ -484,6 +484,9 @@ pub(crate) fn entry(l: &Logged) -> Value {
         if let Some(t) = &s.split {
             v["session"]["split"] = json!(t);
         }
+        if let Some(r) = &s.repo {
+            v["session"]["repo"] = json!(r);
+        }
     }
     v
 }

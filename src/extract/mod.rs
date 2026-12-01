@@ -61,6 +61,9 @@
 //! - `AMPUP_MEMORY_EXTRACT_PARALLEL`: requests in flight at once (default 8).
 //! - `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1` (or `on`, `true`): also extract the episodes the schema's `extract` section
 //!   doesn't name, with the prompt below. Unset, only what it names (and starter documents) is extracted.
+//! - `AMPUP_MEMORY_EXTRACT_JUDGE=off`: keep every fact a session's record gives. Unset, a decisions model on the
+//!   route extraction takes keeps only those worth a person's memory ([`worth`]): not a status true for an hour,
+//!   not what a session looked up about others, nothing private.
 //! - `AMPUP_MEMORY_MODEL_CACHE`: where replies are kept by the request that asked for them, so a request asked again
 //!   (a store rebuilt from the same inputs) costs nothing ([`cache`]).
 
@@ -80,6 +83,7 @@ pub mod goals;
 pub mod llm;
 mod statements;
 pub mod train_log;
+pub mod worth;
 
 use crate::{Closure, Episode, Extraction, FAILED_TRY, Fact, MAIN, Principal, Scope, Store};
 
@@ -996,6 +1000,105 @@ impl Extractor {
         Ok(v)
     }
 
+    /// [`Extractor::chat`], streamed: the reply's text goes to `on_text` as the model writes it, and the reply is
+    /// put back together as `chat` answers it (its message's content and tool calls, and its usage).
+    pub(crate) async fn chat_stream(
+        &self,
+        mut body: Value,
+        mut on_text: impl FnMut(&str) + Send,
+    ) -> Result<Value> {
+        if !matches!(self.api, Api::OpenAi | Api::Ollama) || self.batch {
+            return Err(Refused(format!(
+                "{} takes no tool calls here: an agent runs on an OpenAI-compatible backend (openrouter)",
+                self.backend
+            ))
+            .into());
+        }
+        let base = match self.api {
+            Api::Ollama => format!("{}/v1", self.url),
+            _ => self.url.clone(),
+        };
+        body["model"] = json!(self.model);
+        body["stream"] = json!(true);
+        // The usage comes in a last chunk of its own.
+        body["stream_options"] = json!({"include_usage": true});
+        model_gate()?;
+        let key = match &self.auth {
+            Auth::Key(k) => k.clone(),
+            Auth::Google => Some(google_token().await?),
+        };
+        let url = format!("{base}/chat/completions");
+        let mut res = self
+            .post(&url, &body, key.as_deref())
+            .send()
+            .await
+            .map_err(|e| anyhow::Error::new(e).context(format!("POST {url}")))?;
+        let status = res.status();
+        if !status.is_success() {
+            let text = res.text().await.unwrap_or_default();
+            return Err(Self::failed(&url, status, &text));
+        }
+        // Server-sent events: `data: {chunk}` lines (and comments, which keep the connection alive), `[DONE]` last.
+        let (mut buf, mut text) = (Vec::<u8>::new(), String::new());
+        let (mut calls, mut usage) = (Vec::<Value>::new(), Value::Null);
+        while let Some(chunk) = res
+            .chunk()
+            .await
+            .map_err(|e| anyhow::Error::new(e).context(format!("reading {url}")))?
+        {
+            buf.extend_from_slice(&chunk);
+            while let Some(end) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=end).collect();
+                let line = String::from_utf8_lossy(&line);
+                let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<Value>(data) else {
+                    continue;
+                };
+                // A failure part way (the provider's), in the stream itself.
+                if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+                    return Err(anyhow::anyhow!("{url}: {}", e));
+                }
+                if !v["usage"].is_null() {
+                    usage = v["usage"].clone();
+                }
+                let delta = &v["choices"][0]["delta"];
+                if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
+                    text.push_str(t);
+                    on_text(t);
+                }
+                // A tool call comes in pieces, by its index: its id and name first, its arguments in parts.
+                for c in delta["tool_calls"].as_array().into_iter().flatten() {
+                    let i = c["index"].as_u64().unwrap_or(0) as usize;
+                    while calls.len() <= i {
+                        calls.push(json!({"id": "", "type": "function", "function": {"name": "", "arguments": ""}}));
+                    }
+                    let call = &mut calls[i];
+                    if let Some(id) = c["id"].as_str() {
+                        call["id"] = json!(id);
+                    }
+                    for part in ["name", "arguments"] {
+                        if let Some(more) = c["function"][part].as_str() {
+                            let had = call["function"][part]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string();
+                            call["function"][part] = json!(had + more);
+                        }
+                    }
+                }
+            }
+        }
+        let mut message = json!({"role": "assistant", "content": text});
+        if !calls.is_empty() {
+            message["tool_calls"] = json!(calls);
+        }
+        let v = json!({"choices": [{"message": message}], "usage": usage});
+        self.count(&v, false);
+        Ok(v)
+    }
+
     /// The model's reply to one prompt.
     pub(crate) async fn complete(&self, prompt: &str) -> Result<String> {
         self.complete_with(prompt, 16000).await
@@ -1449,8 +1552,8 @@ impl Extractor {
         matches!(stop.as_str(), Some("stop" | "end_turn" | "stop_sequence"))
     }
 
-    /// One synchronous call: the reply's JSON, and its body as the API sent it.
-    async fn send(&self, url: &str, body: &Value, key: Option<&str>) -> Result<(Value, String)> {
+    /// A request to the API: `body` as JSON, with the headers this API and key take.
+    fn post(&self, url: &str, body: &Value, key: Option<&str>) -> reqwest::RequestBuilder {
         let mut req = HTTP
             .post(url)
             .header("content-type", "application/json")
@@ -1469,6 +1572,28 @@ impl Extractor {
                     .header("anthropic-version", "2023-06-01"),
             };
         }
+        req
+    }
+
+    /// A reply that isn't a success, as an error: down (the API failing or busy, or refusing our key, account or
+    /// model's name: for whoever runs memstore to fix) or refused (this request's fault).
+    fn failed(url: &str, status: reqwest::StatusCode, text: &str) -> anyhow::Error {
+        let msg = format!(
+            "{url}: {status}: {}",
+            text.chars().take(300).collect::<String>()
+        );
+        let down = status.is_server_error()
+            || matches!(status.as_u16(), 401 | 402 | 403 | 404 | 408 | 429);
+        if down {
+            anyhow::anyhow!(msg)
+        } else {
+            Refused(msg).into()
+        }
+    }
+
+    /// One synchronous call: the reply's JSON, and its body as the API sent it.
+    async fn send(&self, url: &str, body: &Value, key: Option<&str>) -> Result<(Value, String)> {
+        let req = self.post(url, body, key);
         let down = |e: reqwest::Error| anyhow::Error::new(e).context(format!("POST {url}"));
         let res = match req.try_clone().expect("a string body clones").send().await {
             Ok(r) => r,
@@ -1495,20 +1620,10 @@ impl Extractor {
         let status = res.status();
         let text = res.text().await?;
         if !status.is_success() {
-            let msg = format!(
-                "{url}: {status}: {}",
-                text.chars().take(300).collect::<String>()
-            );
             // Down, not the episode's fault: the API failing or busy, and also refusing our key, our account
             // (out of credit) or the model's name. Those are fixed by whoever runs memstore; counted against
             // the episodes, every episode would be given up on within a few rounds.
-            let down = status.is_server_error()
-                || matches!(status.as_u16(), 401 | 402 | 403 | 404 | 408 | 429);
-            return Err(if down {
-                anyhow::anyhow!(msg)
-            } else {
-                Refused(msg).into()
-            });
+            return Err(Self::failed(url, status, &text));
         }
         let v = serde_json::from_str(&text)
             .map_err(|_| Refused(format!("{url}: the reply is not JSON")))?;
@@ -2643,8 +2758,27 @@ fn extract_sessions() -> Sessions {
 
 /// How old a session's record may be and still be read for facts: turning [`Sessions::Ended`] on reads the last week's
 /// sessions, not every one a scope ever kept (older ones carry what hooks added before they were kept out, and
-/// would cost a model call each).
+/// would cost a model call each). A record the store first took in that week counts whenever its session ran
+/// ([`arrived_records`]): a person indexing their past sessions (`ampup-memory-client index`) sends each dated when
+/// it happened, and those are read as they land.
 const SESSION_RECORD_DAYS: i64 = 7;
+
+/// The records of sessions `scope` first took in the last [`SESSION_RECORD_DAYS`], whenever the sessions ran: what
+/// [`ended_record`] reads beside the week's own. By when the store first recorded each, so an old record written
+/// again (its readers changed, a note kept on it) is not among them. Empty where sessions aren't read as the
+/// default reads them, and where the store can't say (nothing more is read then, never more).
+async fn arrived_records(store: &Store, scope: &Scope) -> HashSet<String> {
+    if extract_sessions() != Sessions::Ended {
+        return HashSet::new();
+    }
+    let since = crate::now_micros() - SESSION_RECORD_DAYS * 86_400_000_000;
+    store
+        .first_recorded_since(scope, MAIN, since, &|source| {
+            session_record(source) && !crate::transcripts::is_transcript(source)
+        })
+        .await
+        .unwrap_or_default()
+}
 
 /// Whether `source` is a session's record, the one [`Sessions::Ended`] reads: a session's, not its conversation so far.
 /// (It matches a transcript's part too: only [`ended_record`], which keeps those out, reads with it.)
@@ -2653,12 +2787,14 @@ fn session_record(source: &str) -> bool {
 }
 
 /// Whether goal-blind extraction reads `ep` as the default reads sessions ([`Sessions::Ended`]): the record of one
-/// that ended in the last [`SESSION_RECORD_DAYS`], never a transcript, which [`typed`] would otherwise turn away.
-fn ended_record(ep: &Episode) -> bool {
+/// that ended in the last [`SESSION_RECORD_DAYS`], or that the scope first took then (`arrived`,
+/// [`arrived_records`]), never a transcript, which [`typed`] would otherwise turn away.
+fn ended_record(ep: &Episode, arrived: &HashSet<String>) -> bool {
     extract_sessions() == Sessions::Ended
         && session_record(&ep.source)
         && !crate::transcripts::is_transcript(&ep.source)
-        && crate::now_micros() - ep.occurred_at < SESSION_RECORD_DAYS * 86_400_000_000
+        && (crate::now_micros() - ep.occurred_at < SESSION_RECORD_DAYS * 86_400_000_000
+            || arrived.contains(&ep.episode_id))
         && crate::episode_types::of(ep).is_some()
 }
 
@@ -2712,7 +2848,7 @@ pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
     // ([`ended_record`]), never by a schema's contract nor where the scope's admins turned extraction off.
     if session_source(&ep.source) && extract_sessions() != Sessions::All {
         static SAID: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
-        if !ended_record(ep) && SAID.lock().unwrap().insert(scope.namespace()) {
+        if !ended_record(ep, &HashSet::new()) && SAID.lock().unwrap().insert(scope.namespace()) {
             eprintln!(
                 "extract {scope}: this session episode isn't extracted (the first: source {:?}; \
                  AMPUP_MEMORY_EXTRACT_SESSIONS={:?})",
@@ -2806,13 +2942,14 @@ pub async fn reads(store: &Store, scope: &Scope, eps: &[Episode]) -> Result<Hash
     if out.len() < eps.len()
         && let Some(only) = unclaimed(store, scope).await?
     {
+        let arrived = arrived_records(store, scope).await;
         out.extend(
             eps.iter()
                 .filter(|e| {
                     !claimed(e)
                         && !e.source.starts_with("goal:")
                         && (only.as_ref().is_none_or(|ids| starter(e, ids)) && typed(scope, e)
-                            || ended_record(e))
+                            || ended_record(e, &arrived))
                 })
                 .map(|e| e.episode_id.clone()),
         );
@@ -3048,11 +3185,16 @@ async fn run_with(
     // Episodes the schema's `extract` section names are its to extract. A goal's old document is about the
     // memory, not memory: nothing reads it for facts. `only` narrows it further (to the starter documents, where
     // nothing else is extracted), and `records` adds the records of sessions that ended.
+    let arrived = match records {
+        true => arrived_records(store, scope).await,
+        false => HashSet::new(),
+    };
+    let arrived = &arrived;
     let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| {
         !goals::claimed(active.first(), e)
             && !e.source.starts_with("goal:")
             && (only.is_none_or(|ids| starter(e, ids)) && typed(scope, e)
-                || records && ended_record(e))
+                || records && ended_record(e, arrived))
     };
     // The facts the engine extracted (any model), for reconcile's repeat check, grown as this run commits, and
     // whether reconcile may record facts that disagree as in conflict ([`crate::conflicts`]): read once there is
@@ -3102,6 +3244,7 @@ async fn run_with(
                 [
                     "goals/",
                     crate::compile::SKILLS,
+                    crate::compile::CANDIDATES,
                     crate::compile::AIP,
                     crate::profile::PREFIX,
                     crate::notes_dream::PREFIX,
@@ -3155,10 +3298,25 @@ async fn run_with(
                 // Told what memory holds where it helps most: what records of what happened go under, and a
                 // session's record, which says again what its sessions were told and served.
                 let known = match offer {
-                    None if what_happened() || ended_record(&ep) => known(store, scope, &ep).await,
+                    None if what_happened() || ended_record(&ep, arrived) => {
+                        known(store, scope, &ep).await
+                    }
                     _ => Known::default(),
                 };
                 let r = log.run(ex.found(schema, offer, listing, &ep, &known)).await;
+                // A session's record says much that is true for an hour: only what a decisions model judges
+                // worth a person's memory is kept ([`worth`]). Its other refusals go with the facts when none
+                // is left, so a record with nothing worth keeping is read, not tried again.
+                let r = match r {
+                    Ok((facts, codes, why, misses)) if ended_record(&ep, arrived) => {
+                        let facts = worth::keeping(&ep.episode_id, facts).await;
+                        match facts.is_empty() {
+                            true => Ok((facts, vec![], None, misses)),
+                            false => Ok((facts, codes, why, misses)),
+                        }
+                    }
+                    r => r,
+                };
                 log.verdict(match &r {
                     Ok((facts, refused, why, _)) => {
                         json!({"facts_kept": facts.len(), "facts_refused": refused.len(), "why_refused": why})
