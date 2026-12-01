@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AmpUp Memory options</title>
+  <link rel="stylesheet" href="ui.css">
+  <style>
+    main { max-width: 620px; margin: 0 auto; padding: 24px 16px 48px; }
+    label { display: block; font-weight: 600; margin: 16px 0 4px; }
+    .row { display: flex; gap: 8px; margin-top: 16px; }
+    section { margin-top: 28px; border-top: 1px solid var(--line); padding-top: 12px; }
+    h2 { font-size: 14px; margin: 0 0 6px; }
+    pre { background: var(--card); border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px; overflow-x: auto; font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1><img src="icons/icon-32.png" alt="">AmpUp Memory</h1>
+    <p class="muted">Your own memory in the browser. The extension talks to the server you set here, and nowhere else.</p>
+
+    <form id="form">
+      <label for="url">Server</label>
+      <input type="url" id="url" placeholder="http://127.0.0.1:8081" required>
+      <div class="hint">Your memory's keyed port (<code>serve ... --keyed-port PORT</code>): a personal server's is its port + 1, 8081 by default. Its own port (8080) answers no browser extension.</div>
+
+      <label for="key">Key</label>
+      <input type="password" id="key" placeholder="msk_..." autocomplete="off" spellcheck="false">
+      <div class="hint">A reader, writer or held key of your memory. It stays in this browser's local storage and is never synced.</div>
+
+      <div class="row">
+        <button class="primary" type="submit" id="save">Save and test</button>
+        <button type="button" id="test">Test</button>
+      </div>
+      <p class="status" id="status" role="status"></p>
+      <p class="hint" id="hint"></p>
+    </form>
+
+    <section>
+      <h2>Making a key</h2>
+      <p class="muted">On the machine your memory runs on, make a key through its local port, then paste it above:</p>
+      <pre id="mint">ampup-memory apikey create --local-server http://127.0.0.1:8080 --name browser --role writer</pre>
+      <p class="muted">A writer key keeps what you send at once. With <code>--held</code> (a reader key, on engines that have held keys)
+        what you send waits for your approval in Studio first. A reader key searches only.</p>
+    </section>
+
+    <section>
+      <h2>This browser's origin</h2>
+      <p class="muted">A server refuses browser origins it isn't told about. If the test says so, start it with:</p>
+      <pre id="origin"></pre>
+    </section>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>
