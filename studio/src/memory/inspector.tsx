@@ -931,7 +931,7 @@ function EpisodePane({
             <div className="card">
               {session ? (
                 <SessionChat
-                  all={steps(e.body)}
+                  all={steps(e.body).slice(1)}
                   harness={session.harness}
                   person={e.source.split(":").find((p) => p.includes("@")) ?? ""}
                 />

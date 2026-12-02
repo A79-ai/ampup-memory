@@ -171,14 +171,14 @@ export function harnessMark(text: string): "compacted" | "interrupted" | null {
 
 /** A condensed session's first lines, as the memstore client writes them: `<Harness> session <id> in <repo>.` and,
  * when the agent changed files, `Files changed: <path>, <path>`. Null for any other text. */
-export function sessionHead(t: string): { harness: string; files: string[]; lines: number } | null {
+export function sessionHead(t: string): { harness: string; files: string[] } | null {
   const m = /^(.+?) session \S+ in [^\n]*\.\n(?:Files changed: ([^\n]*)\n)?/.exec(t);
   if (!m) return null;
   const files = (m[2] ?? "")
     .split(", ")
     .map((f) => f.trim())
     .filter(Boolean);
-  return { harness: m[1]!, files, lines: m[2] == null ? 1 : 2 };
+  return { harness: m[1]!, files };
 }
 
 /** The client's heading (`Session <id>` or `Run <id>`, `Task: …`, its advice, `Trace:`) is the session's, shown apart: the steps begin
@@ -213,7 +213,8 @@ export function steps(t: string): Step[] {
   const out: Step[] = [];
   const last = () => out[out.length - 1];
   let blank = true;
-  for (const l of session ? lines.slice(session.lines) : withoutHeader(lines)) {
+  // A session's heading stays its first step, as the Traces page has always shown it.
+  for (const l of session ? lines : withoutHeader(lines)) {
     const afterBlank = blank;
     blank = !l.trim();
     const m = head.exec(l);
