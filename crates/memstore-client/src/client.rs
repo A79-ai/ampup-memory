@@ -51,6 +51,39 @@ pub struct Context {
     pub team: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// The person named this org at sign-in (`join --org`, or made it with `--create-org`): it is the one used,
+    /// ahead of AMPUP_MEMORY_URL and AMPUP_MEMORY_ORG in the environment ([`chosen_over_env`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chosen: bool,
+}
+
+/// The environment variables that name a memory: where, whose, and the token for it.
+pub const MEMORY_VARS: [&str; 4] = [
+    "AMPUP_MEMORY_URL",
+    "AMPUP_MEMORY_ORG",
+    "AMPUP_MEMORY_TEAM",
+    "AMPUP_MEMORY_TOKEN",
+];
+
+/// Whether `ctx`, an org the person named at sign-in, sets aside the memory the environment names
+/// ([`MEMORY_VARS`]): an explicit choice comes before an inherited setting (a desktop app's, a shell profile's, an
+/// admin's), unless the environment names that same org on that same server.
+pub fn chosen_over_env(ctx: &Context) -> bool {
+    let (true, Some(server), Some(org)) = (ctx.chosen, ctx.get("server"), ctx.get("org")) else {
+        return false;
+    };
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let same = var("AMPUP_MEMORY_URL").is_some_and(|u| u.trim_end_matches('/') == server)
+        && var("AMPUP_MEMORY_ORG").is_none_or(|o| o == org);
+    !same
+}
+
+/// Set by the plugin's login when the org it passes came from AMPUP_MEMORY_ORG, not from the person.
+pub const ORG_FROM_ENV_VAR: &str = "AMPUP_MEMORY_LOGIN_ORG_FROM_ENV";
+
+/// Whether `join`'s org was named by the person (not filled in from the environment).
+fn named_by_person(org: Option<&str>) -> bool {
+    org.is_some() && std::env::var(ORG_FROM_ENV_VAR).is_err()
 }
 
 impl Context {
@@ -881,6 +914,7 @@ pub async fn join(
     create_org: bool,
 ) -> Result<()> {
     let server = server.trim_end_matches('/');
+    let chosen = named_by_person(org) || create_org;
     let opts = LoginOptions {
         no_browser,
         org: org.map(String::from),
@@ -939,7 +973,7 @@ pub async fn join(
                             .unwrap_or(false);
                         if make {
                             let org = make_own_org(server, url, &creds, no_browser).await?;
-                            return use_context(server, &org, team);
+                            return use_context(server, &org, team, true);
                         }
                     } else if create_org {
                         anyhow::bail!(
@@ -986,7 +1020,7 @@ pub async fn join(
             creds.user
         );
     }
-    use_context(server, &org, team)
+    use_context(server, &org, team, chosen)
 }
 
 /// `ampup-memory-client join <server> --org <org> --api-key <key>`: signs in to `server` with a personal API key,
@@ -1000,6 +1034,7 @@ pub async fn join_with_key(
     key: &str,
 ) -> Result<()> {
     let server = server.trim_end_matches('/');
+    let chosen = named_by_person(org);
     let c = Credentials::api_key(server, key).await?;
     println!("Signed in to {server} as {} (API key)", c.user);
     let org = match org {
@@ -1031,7 +1066,7 @@ pub async fn join_with_key(
             }
         }
     };
-    use_context(server, &org, team)
+    use_context(server, &org, team, chosen)
 }
 
 /// The org of the caller's (`/me`) that `named` selects: one of that name, else the one that has it as an alias.
@@ -1048,33 +1083,47 @@ pub fn member_org(me: &Value, named: &str) -> Option<String> {
     })
 }
 
-/// Add a context for `org` (and `team`) on `server` and switch to it.
-fn use_context(server: &str, org: &str, team: Option<&str>) -> Result<()> {
+/// Add a context for `org` (and `team`) on `server` and switch to it; `chosen`, the person named the org, so it
+/// comes before the memory the environment names ([`chosen_over_env`]).
+fn use_context(server: &str, org: &str, team: Option<&str>, chosen: bool) -> Result<()> {
     let mut ctx = Context::default();
     ctx.set("server", Some(server))?;
     ctx.set("org", Some(org))?;
     ctx.set("team", team)?;
+    ctx.chosen = chosen;
     let name = ctx.default_name();
     let mut config = Config::load()?;
-    config.put_context(&name, ctx);
+    config.put_context(&name, ctx.clone());
     config.save()?;
     println!("Switched to context {name}");
-    // A terminal whose environment names a server (and org) keeps using it whatever the CLI signed in to.
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    if let Some(url) = var("AMPUP_MEMORY_URL") {
-        let here = var("AMPUP_MEMORY_ORG");
-        if url.trim_end_matches('/') != server || here.as_deref().is_some_and(|h| h != org) {
-            println!(
-                "Not used in this terminal: it is set up to use {} (AMPUP_MEMORY_URL{} in its environment), so Claude Code \
-                 started from it keeps using that. Start Claude Code from a terminal without them to use {org}.",
-                here.as_deref().unwrap_or(url.as_str()),
-                if here.is_some() {
-                    ", AMPUP_MEMORY_ORG"
-                } else {
-                    ""
-                }
-            );
-        }
+    let Some(url) = var("AMPUP_MEMORY_URL") else {
+        return Ok(());
+    };
+    let here = var("AMPUP_MEMORY_ORG");
+    if url.trim_end_matches('/') == server && here.as_deref().is_none_or(|h| h == org) {
+        return Ok(());
+    }
+    let named = here.as_deref().unwrap_or(url.as_str());
+    match chosen {
+        // Named by the person: it is used from now on, in sessions already running too, ahead of the environment.
+        true => println!(
+            "In use now, here too: {org} comes before {named} (AMPUP_MEMORY_URL{} in this environment)",
+            if here.is_some() {
+                ", AMPUP_MEMORY_ORG"
+            } else {
+                ""
+            }
+        ),
+        false => println!(
+            "Not used in this terminal: it is set up to use {named} (AMPUP_MEMORY_URL{} in its environment). Name the \
+             org to use it instead: /ampup-memory:login --org {org} (the CLI: join {server} --org {org})",
+            if here.is_some() {
+                ", AMPUP_MEMORY_ORG"
+            } else {
+                ""
+            }
+        ),
     }
     Ok(())
 }

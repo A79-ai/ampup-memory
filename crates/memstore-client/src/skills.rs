@@ -73,8 +73,9 @@ pub(crate) fn found(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(out)
 }
 
-/// `skills push`: imports the skills under `paths`; `dry_run` lists them and sends nothing.
-pub async fn push(paths: &[PathBuf], dry_run: bool) -> Result<()> {
+/// `skills push`: imports the skills under `paths`; `dry_run` lists them and sends nothing. A skill the memory has
+/// already from a connected repository, or compiled, is skipped and said, unless `allow_duplicates`.
+pub async fn push(paths: &[PathBuf], dry_run: bool, allow_duplicates: bool) -> Result<()> {
     let mut files: Vec<(String, String)> = vec![];
     for root in paths {
         let found = found(root)?;
@@ -107,7 +108,7 @@ pub async fn push(paths: &[PathBuf], dry_run: bool) -> Result<()> {
         return Ok(());
     }
     let client = Client::from_env(Duration::from_secs(120));
-    let done = import(&client, files).await?;
+    let done = import(&client, files, allow_duplicates).await?;
     for (word, list) in [
         ("imported", &done.imported),
         ("updated ", &done.updated),
@@ -120,34 +121,56 @@ pub async fn push(paths: &[PathBuf], dry_run: bool) -> Result<()> {
     for (path, why) in &done.refused {
         println!("refused  {path}: {why}");
     }
-    let tally = [
+    for (path, why) in &done.skipped {
+        println!("skipped  {path}: {why}");
+    }
+    for (name, path) in &done.copies {
+        println!(
+            "copy     {name} ({path}): the memory has this skill already too; each is graded and revised alone"
+        );
+    }
+    let (imported, updated, unchanged) = (
         done.imported.len(),
         done.updated.len(),
         done.unchanged.len(),
-        done.refused.len(),
-    ];
-    let [imported, updated, unchanged, refused] = tally;
-    println!("{imported} imported, {updated} updated, {unchanged} unchanged, {refused} refused");
+    );
+    let (skipped, refused) = (done.skipped.len(), done.refused.len());
+    println!(
+        "{imported} imported, {updated} updated, {unchanged} unchanged, {skipped} skipped as already there, {refused} refused"
+    );
+    if skipped > 0 {
+        println!(
+            "A skipped skill is the memory's already: use that one, or push again with --allow-duplicates for a copy."
+        );
+    }
     if refused > 0 {
         bail!("{refused} skills were refused");
     }
     Ok(())
 }
 
-/// What an import did: each skill imported, updated or unchanged (its name and the path it was sent as), and each
-/// file refused (its path and why).
+/// What an import did: each skill imported, updated or unchanged (its name and the path it was sent as), each file
+/// skipped as a skill the memory has already as another kind (its path and why, naming that one), each file refused
+/// (its path and why), and each skill imported as a copy of one there (`allow_duplicates`: its name and path).
 #[derive(Default)]
 pub(crate) struct Imported {
     pub imported: Vec<(String, String)>,
     pub updated: Vec<(String, String)>,
     pub unchanged: Vec<(String, String)>,
+    pub skipped: Vec<(String, String)>,
     pub refused: Vec<(String, String)>,
+    pub copies: Vec<(String, String)>,
 }
 
 /// Imports `files` (each its path as shown and its text) into the memory as its skills, a request at a time
 /// ([`PER_REQUEST`] skills, [`REQUEST_BYTES`]): the memory's `/skills/review` `import`; a skill someone else imported is
-/// refused unless the caller is an admin.
-pub(crate) async fn import(client: &Client, files: Vec<(String, String)>) -> Result<Imported> {
+/// refused unless the caller is an admin. A skill the memory has already from a connected repository, or compiled, is
+/// skipped (`skipped`), unless `allow_duplicates` imports it as a copy (`copies`).
+pub(crate) async fn import(
+    client: &Client,
+    files: Vec<(String, String)>,
+    allow_duplicates: bool,
+) -> Result<Imported> {
     let mut done = Imported::default();
     let mut batch: Vec<Value> = vec![];
     let mut bytes = 0;
@@ -158,7 +181,10 @@ pub(crate) async fn import(client: &Client, files: Vec<(String, String)>) -> Res
         let answer = client
             .post(
                 "/skills/review",
-                &json!({"op": "import", "skills": std::mem::take(batch)}),
+                &json!({
+                    "op": "import", "skills": std::mem::take(batch),
+                    "duplicates": if allow_duplicates { "import" } else { "skip" },
+                }),
             )
             .await?;
         let named = |part: &str| -> Vec<(String, String)> {
@@ -177,13 +203,18 @@ pub(crate) async fn import(client: &Client, files: Vec<(String, String)>) -> Res
         done.imported.extend(named("imported"));
         done.updated.extend(named("updated"));
         done.unchanged.extend(named("unchanged"));
-        done.refused
-            .extend(answer["refused"].as_array().into_iter().flatten().map(|s| {
-                (
-                    s["path"].as_str().unwrap_or("?").to_string(),
-                    s["why"].as_str().unwrap_or("?").to_string(),
-                )
-            }));
+        // A refusal naming the skill there is a skip: that one is the memory's already.
+        for s in answer["refused"].as_array().into_iter().flatten() {
+            let line = (
+                s["path"].as_str().unwrap_or("?").to_string(),
+                s["why"].as_str().unwrap_or("?").to_string(),
+            );
+            match s["duplicate_of"].is_array() {
+                true => done.skipped.push(line),
+                false => done.refused.push(line),
+            }
+        }
+        done.copies.extend(named("duplicates"));
         Ok(())
     };
     for (shown, body) in files {

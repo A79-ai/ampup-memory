@@ -218,10 +218,34 @@ jobs:
         if: hashFiles('deploy/iam/check_permissions.py') != ''
         run: python3 deploy/iam/check_permissions.py
 
-  # ampup-memory-client on Windows, what the Claude Code plugin runs there (the server isn't built for Windows):
-  # it builds and passes clippy, and the binary is kept for a day, for a run of the plugin on a Windows machine.
-  windows-client:
-    name: Windows client
+  # The plugin's Windows launcher (plugins/ampup-memory/bin/ampup-memory-client.exe) is committed and reaches users
+  # as it is: a pull request that changes it or what builds it must show it is the build of
+  # crates/ampup-memory-launcher, built reproducibly (.cargo/config.toml), stripped, with no PDB. Only then: the bytes
+  # also follow the runner's MSVC toolset, which changes under pull requests that touch none of it. A Linux job
+  # decides, so a Windows runner starts only for those pull requests; the client's Windows clippy and build run with
+  # a client release (release.yml's windows-client).
+  launcher-changed:
+    name: Windows launcher changed?
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - id: diff
+        run: |
+          if git diff --quiet "origin/$GITHUB_BASE_REF...HEAD" -- crates/ampup-memory-launcher plugins/ampup-memory/bin/ampup-memory-client.exe .cargo/config.toml rust-toolchain.toml; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"; echo "the launcher and what builds it are unchanged"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  windows-launcher:
+    name: Windows launcher is the build of its source
+    needs: launcher-changed
+    if: needs.launcher-changed.outputs.changed == 'true'
     runs-on: windows-2022
     defaults:
       run:
@@ -230,28 +254,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install the pinned toolchain
         run: rustup toolchain install && rustc -V
-      - run: cargo clippy -p memstore-client -p ampup-memory-launcher --all-targets --locked -- -D warnings
-      # As the release builds it (release.yml).
-      - run: cargo build --release --locked --bin ampup-memory-client
-      - run: target/release/ampup-memory-client.exe --version
-      # It must run on a fresh Windows, which has no Visual C++ runtime: the runner has one, so running it here
-      # can't tell. The C runtime is linked in (.cargo/config.toml), so no import names its DLL.
-      - name: Needs no Visual C++ runtime
-        run: |
-          if grep -aqiE 'vcruntime[0-9]*\.dll|msvcp[0-9]*\.dll' target/release/ampup-memory-client.exe; then
-            echo "::error::ampup-memory-client.exe imports the Visual C++ runtime: a fresh Windows can't start it"; exit 1
-          fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ampup-memory-client-x86_64-pc-windows-msvc
-          path: target/release/ampup-memory-client.exe
-          retention-days: 1
-      # The plugin's Windows launcher (plugins/ampup-memory/bin/ampup-memory-client.exe) is committed: in a pull request
-      # that changes it or what builds it, it must be the build of crates/ampup-memory-launcher, built reproducibly
-      # (.cargo/config.toml), stripped, with no PDB. Only then: the bytes also follow the runner's MSVC toolset, which
-      # changes under pull requests that touch none of it.
       - name: The plugin's Windows launcher is the build of its source
-        if: github.event_name == 'pull_request'
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
           CARGO_PROFILE_RELEASE_OPT_LEVEL: z
@@ -259,10 +262,6 @@ jobs:
           CARGO_PROFILE_RELEASE_PANIC: abort
           CARGO_PROFILE_RELEASE_LTO: "true"
         run: |
-          git fetch -q --depth=1 origin "$GITHUB_BASE_REF"
-          if git diff --quiet FETCH_HEAD -- crates/ampup-memory-launcher plugins/ampup-memory/bin/ampup-memory-client.exe .cargo/config.toml rust-toolchain.toml; then
-            echo "the launcher and what builds it are unchanged"; exit 0
-          fi
           cargo build -p ampup-memory-launcher --release --locked
           built=target/release/ampup-memory-launcher.exe
           ls -l "$built"; sha256sum "$built" plugins/ampup-memory/bin/ampup-memory-client.exe

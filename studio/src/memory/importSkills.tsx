@@ -11,11 +11,17 @@ import { Icon } from "./ui";
 
 /** What an import did with each file. */
 type Done = { path: string; name: string; key: string };
+/** A skill of the same name the memory has already as another kind (a connected repository's, or compiled). */
+type There = { key: string; origin: string; name: string; repo?: string | null; path?: string | null };
+/** A file refused: why, and, for one the memory has already, the skill there (`duplicate_of`). */
+type Refused = { path: string; why: string; name?: string; duplicate_of?: There[] };
 type Imported = {
   imported: Done[];
   updated: Done[];
   unchanged: Done[];
-  refused: { path: string; why: string }[];
+  refused: Refused[];
+  /** Imported as copies anyway (`duplicates: "import"`), beside the skill there. */
+  duplicates?: { path: string; name: string; duplicate_of: There[] }[];
 };
 
 /** Largest SKILL.md the memory takes, and most files one import sends (memstore's `MAX_IMPORT_BYTES`, `MAX_IMPORT`). */
@@ -31,9 +37,10 @@ type Picked = { path: string; body: string; size: number };
 const isSkill = (f: File, fromFolder: boolean) =>
   fromFolder ? /(^|\/)SKILL\.md$/i.test(f.webkitRelativePath || f.name) : /\.md$/i.test(f.name);
 
-/** `skills` imported, a request at a time: what became of each. */
-async function importAll(sel: Selection, skills: Picked[]): Promise<Imported> {
-  const out: Imported = { imported: [], updated: [], unchanged: [], refused: [] };
+/** `skills` imported, a request at a time: what became of each. A skill the memory has already as another kind is
+ * refused, naming that one, unless `copies` asks for a copy anyway. */
+async function importAll(sel: Selection, skills: Picked[], copies = false): Promise<Imported> {
+  const out: Imported = { imported: [], updated: [], unchanged: [], refused: [], duplicates: [] };
   let batch: Picked[] = [];
   let bytes = 0;
   const send = async () => {
@@ -41,11 +48,13 @@ async function importAll(sel: Selection, skills: Picked[]): Promise<Imported> {
     const r = await call<Imported>(sel, "skills", {
       op: "import",
       skills: batch.map(({ path, body }) => ({ path, body })),
+      duplicates: copies ? "import" : "skip",
     });
     out.imported.push(...r.imported);
     out.updated.push(...r.updated);
     out.unchanged.push(...r.unchanged);
     out.refused.push(...r.refused);
+    out.duplicates!.push(...(r.duplicates ?? []));
     batch = [];
     bytes = 0;
   };
@@ -109,6 +118,8 @@ function Upload({ sel, onImported }: { sel: Selection; onImported: () => void })
   const [skipped, setSkipped] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState<Imported | null>(null);
+  // The files refused as skills the memory has already, kept to import as copies on request.
+  const [dups, setDups] = useState<Picked[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [over, setOver] = useState(false);
   const files = useRef<HTMLInputElement | null>(null);
@@ -143,8 +154,33 @@ function Upload({ sel, onImported }: { sel: Selection; onImported: () => void })
     setError(null);
     importAll(sel, picked)
       .then((r) => {
+        const already = new Set(r.refused.filter((x) => x.duplicate_of?.length).map((x) => x.path));
+        setDups(picked.filter((p) => already.has(p.path)));
         setDone(r);
         setPicked([]);
+        if (r.imported.length || r.updated.length) onImported();
+      })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setBusy(false));
+  };
+  // "Import a copy anyway": the duplicates alone, as copies beside the skill there.
+  const copies = () => {
+    setBusy(true);
+    setError(null);
+    importAll(sel, dups, true)
+      .then((r) => {
+        setDone((was) =>
+          was
+            ? {
+                imported: [...was.imported, ...r.imported],
+                updated: [...was.updated, ...r.updated],
+                unchanged: [...was.unchanged, ...r.unchanged],
+                refused: [...was.refused.filter((x) => !x.duplicate_of?.length), ...r.refused],
+                duplicates: [...(was.duplicates ?? []), ...(r.duplicates ?? [])],
+              }
+            : r,
+        );
+        setDups([]);
         if (r.imported.length || r.updated.length) onImported();
       })
       .catch((e: Error) => setError(e.message))
@@ -234,6 +270,7 @@ function Upload({ sel, onImported }: { sel: Selection; onImported: () => void })
       )}
       {error && <p className="rs-error">{error}</p>}
       {done && <Result r={done} />}
+      {done && dups.length > 0 && <Already r={done} busy={busy} onCopies={copies} />}
       <div className="is-actions">
         <button
           type="button"
@@ -256,13 +293,22 @@ function Result({ r }: { r: Imported }) {
     ...r.imported.map((d): [string, string, string] => ["Imported", d.name, d.path]),
     ...r.updated.map((d): [string, string, string] => ["New version", d.name, d.path]),
     ...r.unchanged.map((d): [string, string, string] => ["Unchanged", d.name, d.path]),
-    ...r.refused.map((d): [string, string, string] => ["Refused", d.path, d.why]),
+    ...r.refused
+      .filter((d) => !d.duplicate_of?.length)
+      .map((d): [string, string, string] => ["Refused", d.path, d.why]),
+    ...(r.duplicates ?? []).map((d): [string, string, string] => [
+      "Copy",
+      d.name,
+      `beside ${d.duplicate_of.map(where).join(", ")}`,
+    ]),
   ];
+  const already = r.refused.filter((d) => d.duplicate_of?.length).length;
   return (
     <div className="is-result" role="status">
       <strong>
         {r.imported.length} imported · {r.updated.length} updated · {r.unchanged.length} unchanged
-        {r.refused.length > 0 && ` · ${r.refused.length} refused`}
+        {already > 0 && ` · ${already} already in this memory`}
+        {r.refused.length - already > 0 && ` · ${r.refused.length - already} refused`}
       </strong>
       <ul>
         {lines.map(([what, name, more], i) => (
@@ -272,6 +318,43 @@ function Result({ r }: { r: Imported }) {
           </li>
         ))}
       </ul>
+    </div>
+  );
+}
+
+/** Where a skill of the same name is already: a repository's file, or a compiled skill. */
+const where = (t: There) => (t.repo && t.path ? `${t.repo} · ${t.path}` : `compiled skill ${t.name}`);
+
+/** The files refused as skills the memory has already: each with the one there to use instead, and a way to import
+ * them as copies anyway (two skills of one name, each graded and revised alone). */
+function Already({ r, busy, onCopies }: { r: Imported; busy: boolean; onCopies: () => void }) {
+  const dups = r.refused.filter((d) => d.duplicate_of?.length);
+  return (
+    <div className="is-result is-already" role="status">
+      <strong>
+        {dups.length} {dups.length === 1 ? "skill is" : "skills are"} already in this memory
+      </strong>
+      <p className="muted rs-small">
+        Use the one there: its sessions, votes and revisions are already that skill&apos;s. A copy would be a second
+        skill of the same name, graded and revised on its own, and its uses counted on both.
+      </p>
+      <ul>
+        {dups.map((d) => (
+          <li key={d.path}>
+            <code>{d.name ?? d.path}</code>{" "}
+            {d.duplicate_of!.map((t) => (
+              <a key={t.key} className="rs-small" href={`#/repo-skills/${encodeURIComponent(t.key)}`}>
+                Use {where(t)}
+              </a>
+            ))}
+          </li>
+        ))}
+      </ul>
+      <div className="is-actions">
+        <button type="button" className="btn" disabled={busy} onClick={onCopies}>
+          {busy ? "Importing…" : `Import ${dups.length === 1 ? "a copy" : "copies"} anyway`}
+        </button>
+      </div>
     </div>
   );
 }

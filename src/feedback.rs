@@ -244,6 +244,68 @@ pub async fn tallies(
         .collect())
 }
 
+/// Moves each person's newest vote on `from` to `to`, resting on `episodes`, as they gave it: an imported skill retired
+/// for its repository's twin ([`crate::skill_review`]) leaves its votes to that one. A vote someone gave `to` since is
+/// theirs to keep. Answers how many moved.
+pub(crate) async fn move_votes(
+    store: &Store,
+    scope: &Scope,
+    from: &str,
+    to: &str,
+    episodes: &[String],
+) -> Result<usize> {
+    let rows = store.side_rows(&scope.namespace(), FEEDBACK).await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let vis = store.visibility(scope, MAIN).await?;
+    // The newest vote of each person on each of the two: (when, who as given, signal, reason).
+    type Newest = BTreeMap<String, (i64, String, String, Option<String>)>;
+    let (mut on_from, mut on_to): (Newest, Newest) = Default::default();
+    for b in rows.iter() {
+        let (commit, fact, giver, signal, eps) = (
+            strings(b, "commit_id"),
+            strings(b, "fact_id"),
+            strings(b, "giver"),
+            strings(b, "signal"),
+            strings(b, "episodes"),
+        );
+        let (reason, at) = (optional_strings(b, "reason"), timestamps(b, "recorded_at"));
+        for i in 0..b.num_rows() {
+            let into = match fact[i].as_str() {
+                f if f == from => &mut on_from,
+                f if f == to => &mut on_to,
+                _ => continue,
+            };
+            if !vis.committed.contains(&commit[i])
+                || split_list(&eps[i]).iter().any(|e| vis.is_gone(e))
+            {
+                continue;
+            }
+            let t = at[i].unwrap_or_default();
+            let key = crate::auth::norm_id(&giver[i]);
+            if into.get(&key).is_some_and(|(seen, ..)| *seen >= t) {
+                continue;
+            }
+            into.insert(
+                key,
+                (t, giver[i].clone(), signal[i].clone(), reason[i].clone()),
+            );
+        }
+    }
+    let mut moved = 0;
+    for (key, (t, giver, signal, reason)) in on_from {
+        if on_to.get(&key).is_some_and(|(since, ..)| *since >= t) {
+            continue;
+        }
+        store
+            .write_feedback(scope, &giver, to, &signal, reason.as_deref(), episodes)
+            .await?;
+        moved += 1;
+    }
+    Ok(moved)
+}
+
 /// The feedback table's reads and writes on a [`Store`] (an inherent impl until the store moved to memstore-core).
 pub(crate) trait StoreFeedback {
     async fn write_feedback(

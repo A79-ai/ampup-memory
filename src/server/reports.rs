@@ -61,7 +61,31 @@ pub struct Report {
     /// ([`crate::usage::with_cells`]). None from the default cell, an older process, or before its first measure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored: Option<crate::usage::Measured>,
+    /// How the advice in its cell's orgs' sessions worked out, as it last counted it ([`measure_cell`]): written,
+    /// as `stored` is, by a process of a cell other than the default one, for the sender's advice
+    /// ([`crate::telemetry::advice`]). None from the default cell, an older process, before its first count, or when
+    /// it doesn't read (the rest of the report still does).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "leniently"
+    )]
+    pub advice: Option<crate::telemetry::CellAdvice>,
 }
+
+/// A field that doesn't read as `T` reads as None, so the report around it still does.
+fn leniently<'de, D, T>(d: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
+}
+
+/// The advice in this cell's orgs' sessions, as [`measure_cell`] last counted it.
+static CELL_ADVICE: std::sync::Mutex<Option<crate::telemetry::CellAdvice>> =
+    std::sync::Mutex::new(None);
 
 impl Report {
     pub fn fresh(&self, now: DateTime<Utc>) -> bool {
@@ -172,6 +196,11 @@ pub async fn run(state: Arc<State>, every: Duration) {
             org_tokens: crate::limits::book(),
             stored: crate::usage::METER
                 .last_measured()
+                .filter(|_| !super::cell::is_default()),
+            advice: CELL_ADVICE
+                .lock()
+                .unwrap()
+                .clone()
                 .filter(|_| !super::cell::is_default()),
         };
         match write(&store, &report).await {
@@ -376,9 +405,11 @@ async fn read_org_limits(store: &crate::Store) {
 
 /// On a cell other than the default one, measure what its orgs hold (facts, and bytes of episode and fact files:
 /// [`crate::telemetry::stored`]) every `every`, the first soon after start, as this process's gauges, which its
-/// report carries to the sender ([`Report::stored`]). The sender's own cell is measured by the sender with its
-/// inventory; another cell's orgs it can't open, so without this their storage was never counted. Only the cell's
-/// own orgs: a person's own memory is every cell's, and the sender's count holds it.
+/// report carries to the sender ([`Report::stored`]); and count how the advice in their sessions worked out
+/// ([`crate::telemetry::cell_advice`]), which it carries the same way ([`Report::advice`]). The sender's own cell is
+/// measured by the sender with its inventory and advice; another cell's orgs it can't open, so without this their
+/// storage and advice were never counted. Only the cell's own orgs: a person's own memory is every cell's, and the
+/// sender's count holds it.
 pub async fn measure_cell(state: Arc<State>, every: Duration) {
     let mut wait = Duration::from_secs(10).min(every);
     loop {
@@ -390,6 +421,14 @@ pub async fn measure_cell(state: Arc<State>, every: Duration) {
             Ok(by_org) => crate::usage::METER.gauges(by_org),
             Err(e) => eprintln!(
                 "reports: cell {}'s stored facts and bytes not measured (kept as last measured): {}",
+                super::cell::me(),
+                super::writer::redacted(&e)
+            ),
+        }
+        match crate::telemetry::cell_advice(&store, mine).await {
+            Ok(a) => *CELL_ADVICE.lock().unwrap() = Some(a),
+            Err(e) => eprintln!(
+                "reports: cell {}'s advice not counted (kept as last counted): {}",
                 super::cell::me(),
                 super::writer::redacted(&e)
             ),
@@ -440,6 +479,7 @@ pub async fn standalone<T>(
             usage_by_org: Some(book),
             org_tokens,
             stored: None,
+            advice: None,
         };
         if let Err(e) = write(store, &report).await {
             eprintln!(

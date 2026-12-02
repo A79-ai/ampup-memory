@@ -563,6 +563,22 @@
     font-size: var(--t-sm);
     margin: 0;
   }
+  .rs-copy {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s3);
+    padding: var(--s3);
+    margin: var(--s3) 0;
+  }
+  .rs-copy p {
+    margin: 4px 0 0;
+  }
+  .rs-copy-actions {
+    display: flex;
+    gap: var(--s2);
+  }
   .rs-error {
     color: var(--error);
     font-size: var(--t-sm);
@@ -1557,6 +1573,15 @@
   }
   .is-refused .is-what {
     color: var(--error);
+  }
+  .is-already {
+    border: 1px solid var(--line);
+  }
+  .is-already li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--s2);
   }
   .is-actions {
     display: flex;

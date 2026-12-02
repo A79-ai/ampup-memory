@@ -131,7 +131,14 @@ fn now_secs() -> u64 {
 /// id): a quick `get_episode` never waits behind a slow search. Everything else is answered in order.
 pub async fn bridge() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
-    let client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)));
+    let mut client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)));
+    // A sign-in made while the agent runs (`/ampup-memory:login --org <org>`) is used from the next message on.
+    let config_at = || {
+        std::fs::metadata(crate::client::config_dir().join("config.json"))
+            .and_then(|m| m.modified())
+            .ok()
+    };
+    let mut seen = config_at();
     // The agent may start its MCP server before its session's start hook runs: where the memory is the local server
     // by default, the bridge starts it too, and its first answer (`initialize`) waits for a start under way, so the
     // agent doesn't find the memory down for the whole session.
@@ -165,6 +172,11 @@ pub async fn bridge() -> Result<()> {
         };
         let id = msg.get("id").filter(|id| !id.is_null()).cloned();
         let tool_call = msg["method"] == "tools/call";
+        let now = config_at();
+        if now != seen {
+            seen = now;
+            client = std::sync::Arc::new(Client::from_env(Duration::from_secs(120)));
+        }
         let (client, out) = (client.clone(), out.clone());
         let answer = async move {
             let answer = match client.send("/mcp", &msg).await {
@@ -237,7 +249,6 @@ impl Client {
     /// A `AMPUP_MEMORY_TOKEN` without `AMPUP_MEMORY_URL` is ignored: it was meant for some server, not necessarily the
     /// context's, and is never sent to one it wasn't given with.
     pub fn from_env(timeout: Duration) -> Self {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
         let personal = crate::local::personal();
         // Personal mode reads no context: a sign-in saved to a team's server isn't where this person's memory is.
         let config = match personal {
@@ -245,6 +256,12 @@ impl Client {
             false => crate::client::Config::load().ok(),
         };
         let ctx = config.as_ref().map(|c| c.context());
+        // An org the person named at sign-in sets aside the memory the environment names.
+        let chosen = ctx.as_ref().is_some_and(crate::client::chosen_over_env);
+        let var = |k: &str| match chosen && crate::client::MEMORY_VARS.contains(&k) {
+            true => None,
+            false => std::env::var(k).ok().filter(|v| !v.trim().is_empty()),
+        };
         let ctx_get = |k: &str| ctx.as_ref().and_then(|c| c.get(k)).map(str::to_string);
         let ctx_server = ctx_get("server").map(|s| s.trim_end_matches('/').to_string());
         let url = var("AMPUP_MEMORY_URL")
@@ -275,11 +292,16 @@ impl Client {
         let from = match var("AMPUP_MEMORY_URL") {
             Some(_) => "AMPUP_MEMORY_URL".to_string(),
             None if ctx_server.is_some() => format!(
-                "context {} in {}",
+                "context {}{} in {}",
                 config
                     .as_ref()
                     .and_then(|c| c.current_name())
                     .unwrap_or_else(|| "default".into()),
+                match chosen {
+                    true =>
+                        " (named at sign-in, ahead of AMPUP_MEMORY_URL/AMPUP_MEMORY_ORG in the environment)",
+                    false => "",
+                },
                 crate::client::config_dir().display()
             ),
             None if personal => "personal mode (no AMPUP_MEMORY_URL)".into(),

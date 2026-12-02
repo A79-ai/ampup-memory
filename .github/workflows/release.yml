@@ -294,6 +294,11 @@ jobs:
       - name: Install the pinned toolchain
         if: startsWith(github.ref, 'refs/tags/client-v')
         run: rustup toolchain install && rustc -V
+      # Windows-only code is checked here, not in pull requests' CI (ci.yml), which starts a Windows runner only for
+      # a change to the committed launcher.
+      - name: Clippy on Windows
+        if: startsWith(github.ref, 'refs/tags/client-v')
+        run: cargo clippy -p memstore-client -p ampup-memory-launcher --all-targets --locked -- -D warnings
       - name: Build
         if: startsWith(github.ref, 'refs/tags/client-v')
         env:

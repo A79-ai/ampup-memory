@@ -29,6 +29,15 @@
 //! source deleted, a session's transcript forgotten, or the skill's version retracted hides it at once; the erasure
 //! that follows deletes it too (memstore-core's `records_naming`, which reads `rests_on` in its body).
 //!
+//! **A repository's skill comes first.** An imported skill of the same name as a connected repository's ([`Twins`]) is
+//! hidden from whoever reads the repository's (the Skills list says the repository's has a copy, and a lookup by name
+//! answers the repository's), and a session in that repository counts toward the
+//! repository's alone ([`Skill::twin_repos`]). The team sync still hands the copy out: a repository's skill is on disk
+//! only in a checkout of it, and the copy is what agents load everywhere else. What becomes of a copy is an admin's,
+//! never the engine's (a retirement is for good): one that differs is merged into the repository as a revision (a pull
+//! request, [`merge_copy`]), and either kind is retired ([`retire_copy`]), its votes moving to the repository's, with
+//! how often it was used outside the repository in front of them.
+//!
 //! **When.** An admin asks for one (`/skills/review`, `review`), and `serve` reviews by itself ([`round`]) in every
 //! org that doesn't turn it off (its `skill_review` setting), a skill only once there is new evidence since its last
 //! review ([`due`]): [`ENOUGH_USES`] sessions, a session that failed, a new vote against it, or the skill changed since
@@ -231,6 +240,11 @@ pub struct Skill {
     pub at: i64,
     #[serde(skip)]
     pub body: String,
+    /// An imported skill's twins: the repositories whose own skill of its name the reader reads ([`mark_twins`]).
+    /// Theirs comes first: for that reader the imported one is hidden, and a session in such a repository counts
+    /// toward the repository's skill alone.
+    #[serde(skip)]
+    pub twin_repos: Vec<String>,
 }
 
 impl Skill {
@@ -261,6 +275,7 @@ impl Skill {
                 episode_id,
                 at,
                 body: text,
+                twin_repos: vec![],
             });
         }
         // Named by its key (what agents load it by, as the memory delivers it); its frontmatter's own name, where it
@@ -278,6 +293,7 @@ impl Skill {
                 episode_id,
                 at,
                 body: text,
+                twin_repos: vec![],
             });
         }
         let slug = key.strip_prefix(crate::compile::SKILLS)?;
@@ -303,6 +319,7 @@ impl Skill {
             episode_id,
             at,
             body: skill,
+            twin_repos: vec![],
         })
     }
 
@@ -337,10 +354,14 @@ impl Skill {
                             .is_some_and(|mine| mine.eq_ignore_ascii_case(r))
                     })
             }),
-            Origin::Imported => s
-                .skills
-                .iter()
-                .any(|u| handed(u).is_none() && same_skill(u, &self.name)),
+            // Not a session in a repository whose own skill of the name is its twin: that one is the repository's.
+            Origin::Imported => s.skills.iter().any(|u| {
+                handed(u).is_none()
+                    && same_skill(u, &self.name)
+                    && u.split_once('@').is_none_or(|(_, r)| {
+                        !self.twin_repos.iter().any(|t| t.eq_ignore_ascii_case(r))
+                    })
+            }),
             Origin::Compiled => s
                 .skills
                 .iter()
@@ -348,6 +369,36 @@ impl Skill {
                 .any(|u| handed(u) == Some(self.name.as_str())),
         }
     }
+}
+
+/// The name a repository's skill and an imported one are matched by: a compiled skill's slug without its `~<hash>`,
+/// any case.
+fn twin_key(name: &str) -> String {
+    name.split('~').next().unwrap_or(name).to_ascii_lowercase()
+}
+
+/// Marks each imported skill in `skills` with its twins among `repos`: the repositories whose own skill of its name
+/// is there ([`Skill::twin_repos`]). `repos` is what the same reader reads, so a repository they don't read is never
+/// one.
+fn mark_twins(skills: &mut [Skill], repos: &[Skill]) {
+    let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for r in repos.iter().filter(|r| r.origin == Origin::Repo) {
+        if let Some(repo) = &r.repo {
+            let v = by.entry(twin_key(&r.name)).or_default();
+            if !v.contains(repo) {
+                v.push(repo.clone());
+            }
+        }
+    }
+    for s in skills.iter_mut().filter(|s| s.origin == Origin::Imported) {
+        s.twin_repos = by.get(&twin_key(&s.name)).cloned().unwrap_or_default();
+    }
+}
+
+/// Whether two skills' texts are the same file: its lines and words, whatever line endings or edges.
+fn same_text(a: &str, b: &str) -> bool {
+    let norm = |t: &str| t.replace("\r\n", "\n").trim().to_string();
+    norm(a) == norm(b)
 }
 
 /// Documents read at once when listing skills: a library holds hundreds, each its own read from storage.
@@ -393,6 +444,14 @@ pub async fn skills_of(
         .flatten()
         .collect();
     out.sort_by(|a, b| (a.origin.rank(), &a.name, &a.key).cmp(&(b.origin.rank(), &b.name, &b.key)));
+    // Imported skills know their twins among the repositories' skills this reader reads.
+    if origin.is_none_or(|o| o == Origin::Imported) {
+        let repos = match origin {
+            None => out.clone(),
+            Some(_) => Box::pin(listed(session, store, who, Some(Origin::Repo), false)).await?,
+        };
+        mark_twins(&mut out, &repos);
+    }
     Ok(out)
 }
 
@@ -484,6 +543,14 @@ pub async fn listed(
         }
     }
     out.sort_by(|a, b| (a.origin.rank(), &a.name, &a.key).cmp(&(b.origin.rank(), &b.name, &b.key)));
+    // Imported skills know their twins among the repositories' skills this reader reads.
+    if origin.is_none_or(|o| o == Origin::Imported) {
+        let repos = match (origin, proposed_only) {
+            (None, false) => out.clone(),
+            _ => Box::pin(listed(session, store, who, Some(Origin::Repo), false)).await?,
+        };
+        mark_twins(&mut out, &repos);
+    }
     Ok(out)
 }
 
@@ -510,16 +577,25 @@ pub async fn find(
         || wanted.starts_with(IMPORTED)
         || wanted.starts_with(crate::compile::SKILLS)
     {
-        return Ok(match session.document(store, who, wanted, None).await? {
+        let mut found = match session.document(store, who, wanted, None).await? {
             Some((id, at, body)) => Skill::of(wanted, id, at, &body),
             None => None,
-        });
+        };
+        if let Some(s) = found.as_mut().filter(|s| s.origin == Origin::Imported) {
+            let repos = listed(session, store, who, Some(Origin::Repo), false).await?;
+            mark_twins(std::slice::from_mut(s), &repos);
+        }
+        return Ok(found);
     }
     let mut named: Vec<Skill> = skills(session, store, who)
         .await?
         .into_iter()
         .filter(|s| s.name.eq_ignore_ascii_case(wanted))
         .collect();
+    // A repository's skill comes before an imported twin of it.
+    if named.iter().any(|s| s.origin == Origin::Repo) {
+        named.retain(|s| s.twin_repos.is_empty());
+    }
     if named.len() > 1 {
         let keys: Vec<&str> = named.iter().map(|s| s.key.as_str()).collect();
         return Err(Ambiguous(format!(
@@ -1018,7 +1094,14 @@ async fn list_now(
     let all = sessions(store, scope).await?;
     crate::phases::mark("skills sessions");
     let read_sessions = t.elapsed();
-    let skills = listed(session, store, who, origin, proposed_only).await?;
+    let mut skills = listed(session, store, who, origin, proposed_only).await?;
+    // An imported skill whose repository's own skill this reader reads isn't listed: theirs is, saying it has a copy.
+    let hidden: Vec<Skill> = skills
+        .iter()
+        .filter(|s| !s.twin_repos.is_empty())
+        .cloned()
+        .collect();
+    skills.retain(|s| s.twin_repos.is_empty());
     crate::phases::mark("skills read");
     let read = t.elapsed();
     let graded = grade_many(store, scope, who, &skills, &all).await?;
@@ -1046,7 +1129,18 @@ async fn list_now(
         .iter()
         .zip(&graded)
         .zip(&proposals)
-        .map(|((s, (g, _)), p)| row(s, g, p))
+        .map(|((s, (g, _)), p)| {
+            let mut v = row(s, g, p);
+            if s.origin == Origin::Repo
+                && let Some(h) = hidden.iter().find(|h| {
+                    twin_key(&h.name) == twin_key(&s.name)
+                        && s.repo.as_ref().is_some_and(|r| h.twin_repos.contains(r))
+                })
+            {
+                v["imported_copy"] = json!(h.key);
+            }
+            v
+        })
         .collect())
 }
 
@@ -1565,6 +1659,8 @@ pub fn import_name(path: &str, body: &str) -> Option<String> {
 /// The imported skills `who` may read, each in full: what a person's coding agent is given to load (the client
 /// writes them where it loads skills from) and the `skills` tool serves.
 pub async fn imported(session: &Session, store: &Store, who: &Principal) -> Result<Vec<Skill>> {
+    // Every one, a repository skill's twin too: a repository's skill is on disk only in a checkout of it, and the copy
+    // is what the agent loads everywhere else (a session in the repository counts toward the repository's alone).
     skills_of(session, store, who, Some(Origin::Imported)).await
 }
 
@@ -1621,17 +1717,31 @@ pub fn as_loaded(skill: &Skill) -> String {
     format!("---\n{}\n---\n{rest}", lines.join("\n"))
 }
 
+/// What an import does with a file whose skill the memory has already as another kind: a connected repository's, or
+/// one it compiled, that the importer reads (one they don't read is never named to them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnDuplicate {
+    /// Refused, naming the skill there: the importer uses that one (its uses, votes and revisions are already that
+    /// skill's), or imports a copy anyway.
+    Skip,
+    /// Imported all the same, said beside it (`duplicates`): two skills of one name, each graded and revised alone.
+    Import,
+}
+
 /// Imports `files` (each a `SKILL.md`'s path where it was, and its text) as skills everyone who reads `scope` reads,
 /// by `who`, who reads it (`admin` when they are an admin of it): each the newest version of `imported-skills/<name>` ([`import_name`]), unless it is
 /// the version there already. Answers what became of each: `imported` (new), `updated` (a new version),
 /// `unchanged`, and `refused` with why. Nothing is written where nothing is new. A skill someone else imported last
-/// is updated by an admin alone: a member's import reaches everyone's agents, so it never replaces another's.
+/// is updated by an admin alone: a member's import reaches everyone's agents, so it never replaces another's. A skill
+/// the memory has already as another kind is refused, naming it, unless `on_duplicate` says to import it anyway
+/// ([`OnDuplicate`]).
 pub async fn import(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     admin: bool,
     files: &[(String, String)],
+    on_duplicate: OnDuplicate,
 ) -> Result<Value> {
     if files.is_empty() || files.len() > MAX_IMPORT {
         return Err(Refused(format!(
@@ -1642,6 +1752,16 @@ pub async fn import(
     }
     let session = store.pin(scope, crate::MAIN).await?;
     let now = now_micros();
+    // The skills of other kinds the importer reads, by the name an import is compared by.
+    let mut there: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for s in listed(&session, store, who, None, false).await? {
+        if s.origin != Origin::Imported {
+            there.entry(twin_key(&s.name)).or_default().push(json!({
+                "key": s.key, "origin": s.origin, "name": s.name, "repo": s.repo, "path": s.path,
+            }));
+        }
+    }
+    let mut duplicates = vec![];
     let (mut imported, mut updated, mut unchanged, mut refused) = (vec![], vec![], vec![], vec![]);
     let mut seen = BTreeSet::new();
     let mut eps = vec![];
@@ -1669,6 +1789,30 @@ pub async fn import(
                 "another file in this import is the skill {name} too"
             )));
             continue;
+        }
+        if let Some(same) = there.get(&twin_key(&name)) {
+            let said: Vec<String> = same
+                .iter()
+                .map(|d| match (d["repo"].as_str(), d["path"].as_str()) {
+                    (Some(r), Some(p)) => format!("{r}'s {p}"),
+                    _ => format!("the compiled skill {}", d["name"].as_str().unwrap_or("")),
+                })
+                .collect();
+            match on_duplicate {
+                OnDuplicate::Skip => {
+                    refused.push(json!({
+                        "path": path, "name": name, "duplicate_of": same,
+                        "why": format!(
+                            "{name} is already a skill here ({}): use that one, or import a copy anyway",
+                            said.join(", ")
+                        ),
+                    }));
+                    continue;
+                }
+                OnDuplicate::Import => {
+                    duplicates.push(json!({"path": path, "name": name, "duplicate_of": same}))
+                }
+            }
         }
         let key = format!("{IMPORTED}{name}");
         let current = session.document(store, who, &key, None).await?;
@@ -1709,9 +1853,10 @@ pub async fn import(
         store.commit(scope, who.user(), &eps, &[]).await?;
         crate::kept_answers::changed(&scope.namespace(), "skills imported");
     }
-    Ok(
-        json!({"imported": imported, "updated": updated, "unchanged": unchanged, "refused": refused}),
-    )
+    Ok(json!({
+        "imported": imported, "updated": updated, "unchanged": unchanged, "refused": refused,
+        "duplicates": duplicates,
+    }))
 }
 
 /// The repository skill `key` names, read as the engine (for the org's connector, which reads no memory).
@@ -1721,6 +1866,174 @@ pub async fn by_key(store: &Store, scope: &Scope, key: &str) -> Result<Option<Sk
     }
     let session = store.pin_lagging(scope, crate::MAIN).await?;
     find(&session, store, &engine(), key).await
+}
+
+/// A connected repository's skill and an imported twin of it (the same name), as one reader reads both, read whole:
+/// the repository's comes first ([`Skill::twin_repos`]).
+pub struct Twins {
+    pub repo: Skill,
+    pub imported: Skill,
+    /// Whether the imported copy's text is the repository's file as it is.
+    pub same: bool,
+}
+
+/// The twins `key_or_name` names (either one's key, or their name), as `who` reads both: None when it names no pair.
+/// An imported skill whose name more than one repository's skill has is refused: which one it goes with is named by
+/// that repository skill's key.
+pub async fn twins(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    key_or_name: &str,
+) -> Result<Option<Twins>> {
+    let Some(skill) = find(session, store, who, key_or_name).await? else {
+        return Ok(None);
+    };
+    let (repo_key, imported_key) = match skill.origin {
+        Origin::Compiled => return Ok(None),
+        Origin::Repo => {
+            let copies = listed(session, store, who, Some(Origin::Imported), false).await?;
+            let Some(c) = copies.into_iter().find(|c| {
+                twin_key(&c.name) == twin_key(&skill.name)
+                    && skill
+                        .repo
+                        .as_ref()
+                        .is_some_and(|r| c.twin_repos.contains(r))
+            }) else {
+                return Ok(None);
+            };
+            (skill.key.clone(), c.key)
+        }
+        Origin::Imported => {
+            let repos: Vec<Skill> = listed(session, store, who, Some(Origin::Repo), false)
+                .await?
+                .into_iter()
+                .filter(|r| twin_key(&r.name) == twin_key(&skill.name))
+                .collect();
+            match repos.as_slice() {
+                [] => return Ok(None),
+                [r] => (r.key.clone(), skill.key.clone()),
+                many => {
+                    let keys: Vec<&str> = many.iter().map(|r| r.key.as_str()).collect();
+                    return Err(Refused(format!(
+                        "{} is a skill in {} repositories: name the one it goes with by its key ({})",
+                        skill.name,
+                        many.len(),
+                        keys.join(", ")
+                    ))
+                    .into());
+                }
+            }
+        }
+    };
+    let (Some(repo), Some(imported)) = (
+        find(session, store, who, &repo_key).await?,
+        find(session, store, who, &imported_key).await?,
+    ) else {
+        return Ok(None);
+    };
+    let same = same_text(&repo.body, &imported.body);
+    Ok(Some(Twins {
+        repo,
+        imported,
+        same,
+    }))
+}
+
+/// Retires the imported copy of a repository's skill, an admin's decision (never the engine's): each person's newest
+/// vote on it moves to the repository's ([`crate::feedback::move_votes`]), and every version of it is retracted, by
+/// `by`, for good. The copy goes from everyone's agents with it (the team sync), where a repository's skill loads only
+/// in a checkout of the repository, which is why its page says how often it was used elsewhere first. Answers what it
+/// did.
+pub async fn retire_copy(store: &Store, scope: &Scope, by: &str, t: &Twins) -> Result<Value> {
+    let moved = crate::feedback::move_votes(
+        store,
+        scope,
+        &target(&t.imported),
+        &target(&t.repo),
+        std::slice::from_ref(&t.repo.episode_id),
+    )
+    .await?;
+    let session = store.pin(scope, crate::MAIN).await?;
+    let versions: Vec<crate::AclTarget> = session
+        .vis()
+        .document_versions(&t.imported.key)
+        .into_iter()
+        .filter(|(k, _)| *k == t.imported.key)
+        .flat_map(|(_, ids)| {
+            ids.into_iter()
+                .map(|i| crate::AclTarget::Episode(i.to_string()))
+        })
+        .collect();
+    let retracted = store.retract_all(scope, by, &versions).await?;
+    crate::kept_answers::changed(
+        &scope.namespace(),
+        "an imported skill retired for its repository's",
+    );
+    eprintln!(
+        "skills {scope}: {} retired for {} by {by}: {} versions, {moved} votes moved",
+        t.imported.key,
+        t.repo.key,
+        retracted.len()
+    );
+    Ok(json!({
+        "retired": t.imported.key, "kept": t.repo.key, "versions": retracted.len(), "votes_moved": moved,
+    }))
+}
+
+/// Merges an imported copy's text into its repository: a revision of the repository's skill whose text is the copy's,
+/// proposed by `who` (an admin), which the org's connector opens as a pull request once approved, as any revision is.
+/// Once it is merged the two are the same file, and the copy is the admin's to retire. Answers the proposal as `get`
+/// serves it.
+pub async fn merge_copy(store: &Store, scope: &Scope, who: &Principal, t: &Twins) -> Result<Value> {
+    if t.same {
+        return Err(Refused(format!(
+            "{} is the same file as {}: nothing to merge, retire the copy instead",
+            t.imported.key, t.repo.key
+        ))
+        .into());
+    }
+    let before = current(store, scope, &t.repo).await?;
+    let open_pr = before
+        .as_ref()
+        .map(|p| p["pr"].clone())
+        .filter(|pr| pr["state"] == "open");
+    let rejected = before
+        .as_ref()
+        .and_then(|p| p["rejected"].as_array().cloned())
+        .unwrap_or_default();
+    let proposal = json!({
+        "skill_key": t.repo.key,
+        "skill_name": t.repo.name,
+        "skill_episode": t.repo.episode_id,
+        "origin": t.repo.origin,
+        "repo": t.repo.repo,
+        "path": t.repo.path,
+        "verdict": "revise",
+        "summary": format!(
+            "The team's imported copy of {}, merged into the repository's file: its text replaces this one.",
+            t.repo.name
+        ),
+        "changes": [format!("{} takes the text of the imported skill {}", t.repo.path.as_deref().unwrap_or("SKILL.md"), t.imported.key)],
+        "skill_md": t.imported.body,
+        "evidence": {},
+        "model": "imported copy",
+        "by": who.user(),
+        "proposed_at": now_micros(),
+        // Served only while both are there, and erased with either.
+        "rests_on": [t.repo.episode_id, t.imported.episode_id],
+        "pr": open_pr.unwrap_or(Value::Null),
+        "rejected": rejected,
+    });
+    keep(store, scope, &t.repo, &proposal).await?;
+    crate::kept_answers::changed(
+        &scope.namespace(),
+        "an imported copy proposed into its repository",
+    );
+    let mut p = proposal;
+    p.as_object_mut().map(|o| o.remove("rests_on"));
+    p["stale"] = json!(false);
+    Ok(p)
 }
 
 /// What a scope's round did.

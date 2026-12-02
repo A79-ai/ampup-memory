@@ -1021,6 +1021,21 @@ impl Harness {
             _ => Harness::Other,
         }
     }
+
+    /// Its name, as [`Harness::of`] reads it back.
+    pub fn name(self) -> &'static str {
+        match self {
+            Harness::ClaudeCode => "claude_code",
+            Harness::Codex => "codex",
+            Harness::Gemini => "gemini",
+            Harness::Cursor => "cursor",
+            Harness::Copilot => "copilot",
+            Harness::ClaudeAi => "claude_ai",
+            Harness::Chatgpt => "chatgpt",
+            Harness::Mcp => "mcp",
+            Harness::Other => "other",
+        }
+    }
 }
 
 /// One note's sessions: every judged session it was served in (with what the judge said) or withheld from.
@@ -1069,6 +1084,29 @@ impl NoteId {
         Self(d[..8].iter().map(|b| format!("{b:02x}")).collect())
     }
 
+    /// A note's key, for a process that can't salt it (a cell without the deployment's credential): a SHA-256 over
+    /// the scope's namespace and the note's situation, in hex, which the sender salts into the note's id
+    /// ([`NoteId::of_key`]). Never sent as it is: unsalted, a guess at a situation could be tested against it.
+    pub fn key(ns: &str, situation: &str) -> String {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(ns.as_bytes());
+        h.update(b"\0");
+        h.update(situation.as_bytes());
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The id of the note whose key is `key` ([`NoteId::key`]), salted with `salt`.
+    pub fn of_key(salt: &[u8; 32], key: &str) -> Self {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(salt);
+        h.update(b"key\0");
+        h.update(key.as_bytes());
+        let d = h.finalize();
+        Self(d[..8].iter().map(|b| format!("{b:02x}")).collect())
+    }
+
     /// The salt note ids are made with: the enrolled deployment's own (`crate::deployment::Credential::salt`),
     /// else one of this process's alone (a server that isn't enrolled sends nothing).
     pub fn salt() -> [u8; 32] {
@@ -1105,18 +1143,242 @@ impl From<NoteId> for String {
     }
 }
 
-/// How the advice served in `store`'s sessions worked out, every scope's, as [`Advice`]: note ids salted
-/// with `salt`. `per_org`: each org's totals too ([`Advice::orgs`]), for a control plane that asked for them.
-pub async fn advice(
+/// How the advice served in `store`'s sessions worked out, every scope this process can open, as [`Advice`]: note
+/// ids salted with `salt`. `per_org`: each org's totals too ([`Advice::orgs`]), for a control plane that asked for
+/// them. The orgs of a cell other than this process's (`own_cell`) it can't open: each such cell counts its own
+/// ([`cell_advice`]) and its reports carry them here (`cells`: each report's cell and count). Of each cell only the
+/// newest count within [`crate::usage::CELL_GAUGES_MAX_AGE`] of `now` is taken (every replica of a cell, and every
+/// stopped process's report, carries one: a cell's counts are never added up), and of it only the orgs `cell_of`
+/// places in that cell that aren't counted here already; never `_system`, a person's own memory, which is every
+/// cell's and counted here. The deployment's totals and notes take the same orgs, so they add up to the orgs'.
+pub async fn advice<'a>(
     store: &crate::Store,
     salt: &[u8; 32],
     per_org: bool,
+    own_cell: &str,
+    cells: impl IntoIterator<Item = (&'a str, &'a CellAdvice)>,
+    cell_of: impl Fn(&str) -> &'static str,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> anyhow::Result<Advice> {
+    let w = walk(store, |_| true).await?;
+    let mut by_org = w.orgs;
+    let mut notes: Vec<NoteOutcomes> = w
+        .notes
+        .into_iter()
+        .map(|(_, ns, situation, c)| c.outcomes(NoteId::of(salt, &ns, &situation)))
+        .collect();
+    let mut newest: std::collections::BTreeMap<&str, &CellAdvice> = Default::default();
+    for (cell, c) in cells {
+        if cell == own_cell || now - c.at > crate::usage::CELL_GAUGES_MAX_AGE {
+            continue;
+        }
+        let held = newest.entry(cell).or_insert(c);
+        if c.at > held.at {
+            *held = c;
+        }
+    }
+    for (cell, c) in newest {
+        let taken: std::collections::BTreeSet<&str> = c
+            .orgs
+            .iter()
+            .map(|o| o.org.as_str())
+            .filter(|org| {
+                *org != crate::usage::SYSTEM && cell_of(org) == cell && !by_org.contains_key(*org)
+            })
+            .collect();
+        for o in c.orgs.iter().filter(|o| taken.contains(o.org.as_str())) {
+            let to = by_org.entry(o.org.clone()).or_default();
+            add_sessions(&mut to.sessions, &o.sessions);
+            add_notes(&mut to.notes, &o.notes);
+            for (h, n) in &o.by_harness {
+                *to.by_harness.entry(Harness::of(h)).or_default() += n;
+            }
+        }
+        notes.extend(
+            c.notes
+                .iter()
+                .filter(|n| taken.contains(n.org.as_str()))
+                .map(|n| n.counts.outcomes(NoteId::of_key(salt, &n.key))),
+        );
+    }
     let mut a = Advice::default();
-    let mut orgs: std::collections::BTreeMap<String, OrgAdvice> = Default::default();
+    for o in by_org.values() {
+        add_sessions(&mut a.sessions, &o.sessions);
+        for (h, n) in &o.by_harness {
+            *a.sessions_by_harness.entry(*h).or_default() += n;
+        }
+    }
+    notes.sort_by(|x, y| {
+        (y.served + y.withheld)
+            .cmp(&(x.served + x.withheld))
+            .then(x.note.cmp(&y.note))
+    });
+    notes.truncate(Advice::MAX);
+    a.notes = notes;
+    if per_org {
+        // Orgs that never had a session say nothing; the busiest first, should there be more than one payload holds.
+        a.orgs = busiest(by_org.into_iter().map(|(org, o)| OrgAdvice {
+            org,
+            sessions: o.sessions,
+            notes: o.notes,
+        }));
+    }
+    Ok(a)
+}
+
+/// The orgs that had a session, the most sessions first, at most [`Advice::MAX_ORGS`].
+fn busiest(orgs: impl Iterator<Item = OrgAdvice>) -> Vec<OrgAdvice> {
+    let mut v: Vec<OrgAdvice> = orgs.filter(|o| o.sessions.started > 0).collect();
+    v.sort_by(|x, y| {
+        y.sessions
+            .started
+            .cmp(&x.sessions.started)
+            .then(x.org.cmp(&y.org))
+    });
+    v.truncate(Advice::MAX_ORGS);
+    v
+}
+
+/// How the advice served in the sessions of a cell's own orgs worked out, as one of its processes counted them
+/// ([`cell_advice`]): what its report carries to the process that sends telemetry, which can't open those orgs
+/// ([`advice`]). Never sent as it is: notes are named by a key the sender salts into their id ([`NoteId::of_key`]),
+/// never by their situation, and harnesses by [`Harness`]'s name.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellAdvice {
+    pub at: chrono::DateTime<chrono::Utc>,
+    /// Each org that had a session, the busiest first, at most [`Advice::MAX_ORGS`].
+    pub orgs: Vec<CellOrg>,
+    /// The notes served or withheld in a judged session, the most served first, at most [`Advice::MAX`].
+    pub notes: Vec<CellNote>,
+}
+
+/// One org's sessions in a [`CellAdvice`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellOrg {
+    pub org: String,
+    pub sessions: SessionTotals,
+    /// Sessions by the client they ran in, by [`Harness`]'s name.
+    pub by_harness: std::collections::BTreeMap<String, u64>,
+    pub notes: NoteTotals,
+}
+
+/// One note's sessions in a [`CellAdvice`]: its org, and its key ([`NoteId::key`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellNote {
+    pub org: String,
+    pub key: String,
+    #[serde(flatten)]
+    pub counts: NoteCounts,
+}
+
+/// A note's counts, as [`NoteOutcomes`] holds them beside its id.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteCounts {
+    pub people: u64,
+    pub served: u64,
+    pub applied: u64,
+    pub helped: u64,
+    pub not_helped: u64,
+    pub served_succeeded: u64,
+    pub served_failed: u64,
+    pub withheld: u64,
+    pub withheld_succeeded: u64,
+    pub withheld_failed: u64,
+}
+
+impl NoteCounts {
+    fn outcomes(&self, note: NoteId) -> NoteOutcomes {
+        NoteOutcomes {
+            note,
+            people: self.people,
+            served: self.served,
+            applied: self.applied,
+            helped: self.helped,
+            not_helped: self.not_helped,
+            served_succeeded: self.served_succeeded,
+            served_failed: self.served_failed,
+            withheld: self.withheld,
+            withheld_succeeded: self.withheld_succeeded,
+            withheld_failed: self.withheld_failed,
+        }
+    }
+}
+
+/// How the advice served in the sessions of the scopes `keep` takes worked out, per org, as [`CellAdvice`], now:
+/// what a cell other than the sender's counts of its own orgs, for its reports.
+pub async fn cell_advice(
+    store: &crate::Store,
+    keep: impl Fn(&crate::Scope) -> bool,
+) -> anyhow::Result<CellAdvice> {
+    let at = chrono::Utc::now();
+    let w = walk(store, keep).await?;
+    let mut notes: Vec<CellNote> = w
+        .notes
+        .into_iter()
+        .map(|(org, ns, situation, counts)| CellNote {
+            org,
+            key: NoteId::key(&ns, &situation),
+            counts,
+        })
+        .collect();
+    notes.sort_by(|x, y| {
+        (y.counts.served + y.counts.withheld)
+            .cmp(&(x.counts.served + x.counts.withheld))
+            .then(x.key.cmp(&y.key))
+    });
+    notes.truncate(Advice::MAX);
+    let mut orgs: Vec<CellOrg> = w
+        .orgs
+        .into_iter()
+        .filter(|(_, o)| o.sessions.started > 0)
+        .map(|(org, o)| CellOrg {
+            org,
+            sessions: o.sessions,
+            by_harness: o
+                .by_harness
+                .into_iter()
+                .map(|(h, n)| (h.name().to_string(), n))
+                .collect(),
+            notes: o.notes,
+        })
+        .collect();
+    orgs.sort_by(|x, y| {
+        y.sessions
+            .started
+            .cmp(&x.sessions.started)
+            .then(x.org.cmp(&y.org))
+    });
+    orgs.truncate(Advice::MAX_ORGS);
+    Ok(CellAdvice { at, orgs, notes })
+}
+
+/// One org's sessions as [`walk`] adds them up.
+#[derive(Default)]
+struct Walked {
+    sessions: SessionTotals,
+    by_harness: Counts<Harness>,
+    notes: NoteTotals,
+}
+
+/// Every note's counts, with its org, its scope's namespace and its situation.
+type WalkedNotes = Vec<(String, String, String, NoteCounts)>;
+
+/// What [`walk`] counted: each org's sessions, and every note's.
+struct Walk {
+    orgs: std::collections::BTreeMap<String, Walked>,
+    notes: WalkedNotes,
+}
+
+/// The sessions of the scopes `keep` takes, each org's added up (a person's own memory is `_system`'s), and every
+/// note served or withheld in a judged one. A scope that doesn't read is left out and said, as from the inventory;
+/// an error only when none read.
+async fn walk(store: &crate::Store, keep: impl Fn(&crate::Scope) -> bool) -> anyhow::Result<Walk> {
+    let mut w = Walk {
+        orgs: Default::default(),
+        notes: vec![],
+    };
     let mut failed = Failed::default();
-    for scope in store.scopes().await? {
-        // A scope that doesn't read is left out, as from the inventory.
+    for scope in store.scopes().await?.into_iter().filter(|s| keep(s)) {
         let o = match crate::sessions::outcomes(store, &scope).await {
             Ok(o) => {
                 failed.read += 1;
@@ -1127,38 +1389,26 @@ pub async fn advice(
                 continue;
             }
         };
-        let totals = SessionTotals {
-            started: o.started,
-            open: o.open,
-            ended_by_agent: o.ended_by_agent,
-            ended_idle: o.ended_idle,
-            judged: o.judged,
-            unscored: o.unscored,
-            holdout: o.holdout,
-        };
-        add_sessions(&mut a.sessions, &totals);
+        let name = crate::usage::org_or_system(scope.org_name());
+        let org = w.orgs.entry(name.clone()).or_default();
+        add_sessions(
+            &mut org.sessions,
+            &SessionTotals {
+                started: o.started,
+                open: o.open,
+                ended_by_agent: o.ended_by_agent,
+                ended_idle: o.ended_idle,
+                judged: o.judged,
+                unscored: o.unscored,
+                holdout: o.holdout,
+            },
+        );
         for (h, n) in o.by_harness {
-            *a.sessions_by_harness.entry(Harness::of(&h)).or_default() += n;
+            *org.by_harness.entry(Harness::of(&h)).or_default() += n;
         }
-        let org = per_org.then(|| {
-            let name = crate::usage::org_or_system(scope.org_name());
-            let org = orgs.entry(name.clone()).or_insert_with(|| OrgAdvice {
-                org: name,
-                ..Default::default()
-            });
-            add_sessions(&mut org.sessions, &totals);
-            org
-        });
-        let mut notes = NoteTotals::default();
         let ns = scope.namespace();
         for (situation, (n, people)) in o.notes {
-            notes.served += n.served as u64;
-            notes.applied += n.applied as u64;
-            notes.helped += n.helped as u64;
-            notes.not_helped += n.not_helped as u64;
-            notes.withheld += n.withheld as u64;
-            a.notes.push(NoteOutcomes {
-                note: NoteId::of(salt, &ns, &situation),
+            let c = NoteCounts {
                 people: people.len() as u64,
                 served: n.served as u64,
                 applied: n.applied as u64,
@@ -1169,37 +1419,30 @@ pub async fn advice(
                 withheld: n.withheld as u64,
                 withheld_succeeded: n.withheld_succeeded as u64,
                 withheld_failed: n.withheld_failed as u64,
-            });
-        }
-        if let Some(org) = org {
-            let t = &mut org.notes;
-            t.served += notes.served;
-            t.applied += notes.applied;
-            t.helped += notes.helped;
-            t.not_helped += notes.not_helped;
-            t.withheld += notes.withheld;
+            };
+            add_notes(
+                &mut org.notes,
+                &NoteTotals {
+                    served: c.served,
+                    applied: c.applied,
+                    helped: c.helped,
+                    not_helped: c.not_helped,
+                    withheld: c.withheld,
+                },
+            );
+            w.notes.push((name.clone(), ns.clone(), situation, c));
         }
     }
-    a.notes.sort_by(|x, y| {
-        (y.served + y.withheld)
-            .cmp(&(x.served + x.withheld))
-            .then(x.note.cmp(&y.note))
-    });
-    a.notes.truncate(Advice::MAX);
-    // Orgs that never had a session say nothing; the busiest first, should there be more than one payload holds.
-    a.orgs = orgs
-        .into_values()
-        .filter(|o| o.sessions.started > 0)
-        .collect();
-    a.orgs.sort_by(|x, y| {
-        y.sessions
-            .started
-            .cmp(&x.sessions.started)
-            .then(x.org.cmp(&y.org))
-    });
-    a.orgs.truncate(Advice::MAX_ORGS);
     failed.check()?;
-    Ok(a)
+    Ok(w)
+}
+
+fn add_notes(to: &mut NoteTotals, t: &NoteTotals) {
+    to.served += t.served;
+    to.applied += t.applied;
+    to.helped += t.helped;
+    to.not_helped += t.not_helped;
+    to.withheld += t.withheld;
 }
 
 fn add_sessions(to: &mut SessionTotals, t: &SessionTotals) {

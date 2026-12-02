@@ -491,6 +491,12 @@ fn mcp_url(url: Option<&str>, org: Option<&str>) -> String {
         true => None,
         false => crate::client::Config::load().ok().map(|c| c.context()),
     };
+    // An org the person named at sign-in sets aside the memory the environment names, as the hooks do.
+    let chosen = ctx.as_ref().is_some_and(crate::client::chosen_over_env);
+    let var = |k: &str| match chosen && crate::client::MEMORY_VARS.contains(&k) {
+        true => None,
+        false => var(k),
+    };
     let ctx_get = |k: &str| ctx.as_ref().and_then(|c| c.get(k)).map(str::to_string);
     let ctx_server = ctx_get("server").map(|s| s.trim_end_matches('/').to_string());
     let base = url

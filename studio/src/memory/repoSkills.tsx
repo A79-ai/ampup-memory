@@ -101,6 +101,16 @@ type Detail = Omit<Summary, "proposal"> & {
   body: string;
   proposal: Proposal | null;
   may_review: boolean;
+  /** A repository's skill the team imported a copy of too (both read by this reader): the copy, and whether it is the
+   * same file. The repository's comes first: the copy is hidden from this reader's list. */
+  imported_copy?: {
+    key: string;
+    same: boolean;
+    at: number;
+    /** Sessions outside the repository that used the copy (there, it is the one on disk), and their people. */
+    uses_outside?: number;
+    people_outside?: number;
+  };
   uses?: { sessions: Use[]; daily: Day[] };
   versions?: Version[];
 };
@@ -625,6 +635,61 @@ function Kpi({
         {label}
       </span>
     </div>
+  );
+}
+
+/** The team imported a copy of this repository skill too: the repository's comes first. The same file, the copy can
+ * go; a different one, an admin merges its text into the repository (a pull request) or keeps the repository's. */
+function ImportedCopy({
+  d,
+  busy,
+  onRetire,
+  onMerge,
+}: {
+  d: Detail;
+  busy: boolean;
+  onRetire: () => void;
+  onMerge: () => void;
+}) {
+  const c = d.imported_copy!;
+  return (
+    <section className="card rs-copy" role="status">
+      <div>
+        <strong>
+          {c.same
+            ? "The team also imported this skill, word for word"
+            : "The team also imported a different version of this skill"}
+        </strong>
+        <p className="muted rs-small">
+          This repository&apos;s file comes first: the copy is hidden from your list and isn&apos;t counted for sessions in
+          this repository. Agents still load the copy everywhere else, since this file is only on disk in a checkout of
+          the repository.{" "}
+          {c.same
+            ? "The copy is the same file, so retiring it loses nothing but its reach outside this repository."
+            : "Merge its text into the repository with a pull request, or keep the repository's and retire the copy."}{" "}
+          <a href={`#/repo-skills/${encodeURIComponent(c.key)}`}>See the imported copy</a>
+        </p>
+        {d.may_review && (
+          <p className="muted rs-small">
+            {`Used ${c.uses_outside ?? 0} ${(c.uses_outside ?? 0) === 1 ? "time" : "times"} outside this repository`}
+            {c.people_outside ? ` by ${c.people_outside} ${c.people_outside === 1 ? "person" : "people"}` : ""}
+            . Retiring it is for good: it goes from everyone&apos;s agents outside this repository, and its votes move here.
+          </p>
+        )}
+      </div>
+      {d.may_review && (
+        <div className="rs-copy-actions">
+          {!c.same && (
+            <button type="button" className="btn btn-primary" disabled={busy} onClick={onMerge}>
+              <Icon name="branch" size={13} /> Merge into the repository
+            </button>
+          )}
+          <button type="button" className="btn" disabled={busy} onClick={onRetire}>
+            {c.same ? "Retire the copy" : "Keep the repository's"}
+          </button>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -1182,6 +1247,27 @@ function SkillPage({
       .catch((e: Error) => setError(e.message))
       .finally(() => setOpening(false));
   };
+  // An imported copy of this repository skill, taken care of: retired (this one stays, with its votes), or its text
+  // proposed into the repository as a revision, shown at once to open as a pull request.
+  const [copyBusy, setCopyBusy] = useState(false);
+  const copyOp = (op: "retire_copy" | "merge_copy") => {
+    setCopyBusy(true);
+    setError(null);
+    call<{ proposal?: Proposal }>(sel, "skills", { op, skill })
+      .then((r) => {
+        if (op === "merge_copy" && r.proposal) {
+          setD((was) => (was ? { ...was, proposal: r.proposal! } : was));
+          setShowReview(true);
+        }
+        return call<Detail>(sel, "skills", { op: "get", skill }).then((v) =>
+          setD((was) =>
+            op === "merge_copy" && r.proposal ? { ...v, proposal: r.proposal! } : v,
+          ),
+        );
+      })
+      .catch((e: Error) => setError(e.message))
+      .finally(() => setCopyBusy(false));
+  };
   const review = () => {
     setReviewing(true);
     setError(null);
@@ -1265,6 +1351,14 @@ function SkillPage({
         </p>
       )}
       {error && <p className="rs-error">{error}</p>}
+      {d.imported_copy && (
+        <ImportedCopy
+          d={d}
+          busy={copyBusy}
+          onRetire={() => copyOp("retire_copy")}
+          onMerge={() => copyOp("merge_copy")}
+        />
+      )}
       <div className="rs-tabs rs-page-tabs" role="tablist">
         {(
           [

@@ -23,6 +23,8 @@ export interface Step {
   /** For a tool call: its full name (`mcp__plugin_memstore_memstore__get_advice`) and its result. */
   tool?: string;
   result?: string;
+  /** For a file the agent wrote: its path, with what it wrote as `result`. */
+  path?: string;
 }
 
 /** The filters, in the order they're offered, with what each is called on the page. */
@@ -72,7 +74,13 @@ const ROLE: [RegExp, Kind][] = [
   [/^(tool[ _]?result|result|function[ _]?result|observation|output)$/i, "tool"],
   [/^(system|note)$/i, "system"],
 ];
-const roleOf = (label: string): Kind | undefined => ROLE.find(([re]) => re.test(label.trim()))?.[1];
+/** Who a label is. In a condensed session the harness named in its first line speaks as its name or that name's
+ * first words (`Claude` for Claude Code), so every harness the client knows reads as the assistant. */
+const roleOf = (label: string, harness?: string): Kind | undefined => {
+  const l = label.trim();
+  if (harness && (harness === l || harness.startsWith(`${l} `))) return "assistant";
+  return ROLE.find(([re]) => re.test(l))?.[1];
+};
 
 /** A call's step, its kind by its tool, an error once its result says so. */
 function call(tool: string, args: string, result?: string): Step {
@@ -152,6 +160,27 @@ export function harnessSaid(text: string): boolean {
   );
 }
 
+/** What a harness's words mark in the conversation: its context compacted (the summary follows), the person
+ * interrupting, or neither (a tool loaded, a skill's text), which marks nothing. */
+export function harnessMark(text: string): "compacted" | "interrupted" | null {
+  const t = text.trim();
+  if (t.startsWith("This session is being continued")) return "compacted";
+  if (t.startsWith("[Request interrupted")) return "interrupted";
+  return null;
+}
+
+/** A condensed session's first lines, as the memstore client writes them: `<Harness> session <id> in <repo>.` and,
+ * when the agent changed files, `Files changed: <path>, <path>`. Null for any other text. */
+export function sessionHead(t: string): { harness: string; files: string[] } | null {
+  const m = /^(.+?) session \S+ in [^\n]*\.\n(?:Files changed: ([^\n]*)\n)?/.exec(t);
+  if (!m) return null;
+  const files = (m[2] ?? "")
+    .split(", ")
+    .map((f) => f.trim())
+    .filter(Boolean);
+  return { harness: m[1]!, files };
+}
+
 /** The client's heading (`Session <id>` or `Run <id>`, `Task: …`, its advice, `Trace:`) is the session's, shown apart: the steps begin
  * after it. */
 function withoutHeader(lines: string[]): string[] {
@@ -166,6 +195,11 @@ function withoutHeader(lines: string[]): string[] {
  * the next line as `    -> <result>` (`-> error: …` when it failed), and `[…]` where a long one was cut. JSON
  * lines of messages are read too, and lines that start with a speaker (`Assistant:`, `[tool] …`); anything else
  * is one step.
+ *
+ * A session that starts with its heading ([`sessionHead`]) is read by the shape the client writes it in: its turns
+ * are `User:` and the harness's own name, each after a blank line, and `<Agent> wrote <path>:` holds what the
+ * agent wrote to a file, to the next turn. A line inside a turn that merely looks like a label (`Note: …`) stays
+ * in it.
  */
 export function steps(t: string): Step[] {
   const lines = t.split("\n");
@@ -175,9 +209,30 @@ export function steps(t: string): Step[] {
     if (out.length) return out;
   }
   const head = /^\s*(?:\[([A-Za-z _]{2,24})\]|([A-Za-z][A-Za-z ]{1,23})\s*:)\s?(.*)$/;
+  const session = sessionHead(t);
   const out: Step[] = [];
   const last = () => out[out.length - 1];
-  for (const l of withoutHeader(lines)) {
+  let blank = true;
+  // A session's heading stays its first step, as the Traces page has always shown it.
+  for (const l of session ? lines : withoutHeader(lines)) {
+    const afterBlank = blank;
+    blank = !l.trim();
+    const m = head.exec(l);
+    const label = m ? (m[1] ?? m[2])! : "";
+    const said = m ? roleOf(label, session?.harness) : undefined;
+    const kind = !session || (afterBlank && (said === "user" || said === "assistant")) ? said : undefined;
+    const wrote = !session || afterBlank ? /^(.+?) wrote (\S.*):$/.exec(l) : null;
+    const writes = wrote && roleOf(wrote[1]!, session?.harness) === "assistant" ? wrote[2]! : null;
+    const prev = last();
+    // A file's text runs to the next turn, whatever its lines look like.
+    if (prev?.path != null && !kind && writes == null && l.trim() !== "[…]") {
+      prev.result = `${prev.result ?? ""}\n${l}`;
+      continue;
+    }
+    if (writes != null) {
+      out.push({ kind: "tool", label: "Write", tool: "Write", text: writes, path: writes, result: "" });
+      continue;
+    }
     // A call is indented, but the trace's first line can lose its indent: there it is a call when its
     // arguments are JSON.
     const tool = /^\s+tool (\S+)(?: (.*))?$/.exec(l) ?? /^tool (\S+)(?: (\{.*))?$/.exec(l);
@@ -186,7 +241,6 @@ export function steps(t: string): Step[] {
       continue;
     }
     const res = /^\s+-> ?(.*)$/.exec(l);
-    const prev = last();
     if (res && prev?.tool && prev.result == null) {
       Object.assign(prev, call(prev.tool, prev.text, res[1] ?? ""));
       continue;
@@ -195,9 +249,6 @@ export function steps(t: string): Step[] {
       out.push({ kind: "system", label: "cut", text: "The middle of this conversation was cut." });
       continue;
     }
-    const m = head.exec(l);
-    const label = m ? (m[1] ?? m[2])! : "";
-    const kind = m ? roleOf(label) : undefined;
     if (kind === "user" && harnessSaid(m![3] ?? ""))
       out.push({ kind: "system", label: HARNESS, text: m![3] ?? "" });
     else if (kind) out.push({ kind, label: label.trim(), text: m![3] ?? "" });
@@ -205,7 +256,11 @@ export function steps(t: string): Step[] {
     else if (l.trim()) out.push({ kind: "text", label: "", text: l });
   }
   return out
-    .map((s) => ({ ...s, text: s.text.trim() }))
+    .map((s) => ({
+      ...s,
+      text: s.text.trim(),
+      ...(s.path != null ? { result: (s.result ?? "").trim() } : {}),
+    }))
     .filter((s) => s.text || s.tool || s.result);
 }
 

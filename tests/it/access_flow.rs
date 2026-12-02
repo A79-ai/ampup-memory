@@ -391,9 +391,11 @@ async fn a_channel_going_private_removes_its_history_from_non_members() {
     let feed = async |token: Option<&str>, body: Value| env.post("/acl", token, body).await;
     let change = json!({"source_prefix": "slack:C05:", "acl": private});
 
-    // Only an admin key may send the feed; everything else is refused and changes nothing.
-    for token in [None, Some(APP_KEY), Some(ben.as_str())] {
-        assert_eq!(feed(token, change.clone()).await.0, 401, "{token:?}");
+    // Only an admin may send the feed (the operator's key, or an org's admin or own ingest key in its own memory):
+    // anyone else is refused and changes nothing, without a credential as one that isn't the memory's (401), with
+    // one that may read but not change who reads (403).
+    for (token, status) in [(None, 401), (Some(APP_KEY), 403), (Some(ben.as_str()), 403)] {
+        assert_eq!(feed(token, change.clone()).await.0, status, "{token:?}");
     }
     assert!(env.can_read(&ben, &history[0].episode_id).await);
     // A malformed change is rejected whole.

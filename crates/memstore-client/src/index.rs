@@ -590,7 +590,9 @@ async fn save_skills(client: &Client, sessions: &[Session]) -> String {
         return "none in these projects' .claude/skills".into();
     }
     let found = files.len();
-    match crate::skills::import(client, files).await {
+    // One the memory has already from a connected repository (the project's own, connected), or compiled, is skipped:
+    // that one is the team's already.
+    match crate::skills::import(client, files, false).await {
         Ok(done) => {
             let mut line = format!(
                 "{found} found in these projects' .claude/skills: {} imported as the team's, {} updated, {} unchanged",
@@ -598,6 +600,12 @@ async fn save_skills(client: &Client, sessions: &[Session]) -> String {
                 done.updated.len(),
                 done.unchanged.len()
             );
+            if !done.skipped.is_empty() {
+                line.push_str(&format!(
+                    ", {} skipped as the memory's already (from a connected repository, or compiled)",
+                    done.skipped.len()
+                ));
+            }
             if let Some((path, why)) = done.refused.first() {
                 line.push_str(&format!("; {} refused ({path}: {why})", done.refused.len()));
             }

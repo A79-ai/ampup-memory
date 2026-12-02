@@ -2912,4 +2912,149 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     }
     let (status, body) = post(&s, "/skills/review", feed, &json!({"op": "connector_list"})).await;
     assert_eq!(status, 200, "{body}");
+
+    // An import of a skill the memory has already names the one there only to someone who reads it: Bob's
+    // `ship-release` is refused, pointing at the repository's (his to read), while his `rotate-keys` is imported, his
+    // answer saying nothing of Alice's skill of that name.
+    let file = |name: &str| json!({"path": format!("{name}/SKILL.md"), "body": format!("# {name}\n\nBob's way.\n")});
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &json!({"op": "import", "skills": [file("ship-release"), file("rotate-keys")]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["refused"][0]["path"], "ship-release/SKILL.md",
+        "{body}"
+    );
+    assert_eq!(
+        body["refused"][0]["duplicate_of"][0]["key"],
+        "repo-skills/acme/app/.claude/skills/ship-release/SKILL.md",
+        "{body}"
+    );
+    assert_eq!(body["imported"][0]["name"], "rotate-keys", "{body}");
+    assert_eq!(body["refused"].as_array().unwrap().len(), 1, "{body}");
+    assert!(
+        !body
+            .to_string()
+            .contains("repo-skills/acme/app/.claude/skills/rotate-keys"),
+        "{body}"
+    );
+
+    // The team imports copies of both repository skills anyway (an admin, asking for the copy). A reader of the
+    // repository's comes to it first: Bob reads `ship-release`'s, so his list has it once, saying it has a copy, and
+    // only an admin retires the copy. Alice's `rotate-keys` he doesn't read: its copy stays his, and nothing he reads
+    // names her skill.
+    let file = |name: &str| json!({"path": format!("{name}/SKILL.md"), "body": format!("# {name}\n\nThe team's way.\n")});
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &alice,
+        &json!({"op": "import", "skills": [file("ship-release"), file("rotate-keys")], "duplicates": "import"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &list).await;
+    assert_eq!(status, 200, "{body}");
+    let rows: Vec<(&str, &str, &Value)> = body["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| ["ship-release", "rotate-keys"].contains(&r["name"].as_str().unwrap()))
+        .map(|r| {
+            (
+                r["name"].as_str().unwrap(),
+                r["origin"].as_str().unwrap(),
+                &r["imported_copy"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "ship-release",
+                "repo",
+                &json!("imported-skills/ship-release")
+            ),
+            ("rotate-keys", "imported", &Value::Null)
+        ],
+        "{body}"
+    );
+    assert!(
+        !body
+            .to_string()
+            .contains("repo-skills/acme/app/.claude/skills/rotate-keys"),
+        "{body}"
+    );
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &json!({"op": "get", "skill": "imported-skills/rotate-keys"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body
+            .to_string()
+            .contains("repo-skills/acme/app/.claude/skills/rotate-keys"),
+        "{body}"
+    );
+    let retire = json!({"op": "retire_copy", "skill": "ship-release"});
+    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &retire).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("admins"), "{body}");
+    // Alice reads two repositories' `ship-release`: by name it is ambiguous, and by its key she retires the copy.
+    let (status, body) = post(&s, "/skills/review?org=acme", &alice, &retire).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("name one by its key"), "{body}");
+    let retire = json!({"op": "retire_copy", "skill": "repo-skills/acme/app/.claude/skills/ship-release/SKILL.md"});
+    let (status, body) = post(&s, "/skills/review?org=acme", &alice, &retire).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["retired"], "imported-skills/ship-release", "{body}");
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &json!({"op": "get", "skill": "imported-skills/ship-release"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    // Who reads a source's episodes changes for its org's admin or its org's own ingest key in its own memory (what a
+    // connector sends when an admin changes a source's readers, for what it wrote before), never for a member, and
+    // never over a source family too wide, the server's own sources, one episode, or another org's memory.
+    let to_all = |prefix: &str| json!({"source_prefix": prefix, "acl": ["group:acme.all"]});
+    let rotate = "github:acme/app#skill/.claude/skills/rotate-keys/";
+    let (status, body) = post(&s, "/acl?org=acme", &bob, &to_all(rotate)).await;
+    assert_eq!(status, 403, "{body}");
+    // Too wide a family, and the server's own records: agents' notes and people's sessions (`mcp:`), dreams' links.
+    for wide in ["github:", "mcp:remember_memory:", "dream:links:"] {
+        let (status, body) = post(&s, "/acl?org=acme", feed, &to_all(wide)).await;
+        assert_eq!(status, 403, "{wide}: {body}");
+    }
+    let (status, body) = post(
+        &s,
+        "/acl?org=acme",
+        feed,
+        &json!({"episode_id": "0".repeat(64), "acl": ["group:acme.all"]}),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    // Globex's own key changes only globex's memory: nothing of acme's.
+    let (status, body) = post(&s, "/acl?org=acme", globex_feed, &to_all(rotate)).await;
+    assert!(status != 200 || body["changed"] == 0, "{status} {body}");
+    let get_rotate =
+        json!({"op": "get", "skill": "repo-skills/acme/app/.claude/skills/rotate-keys/SKILL.md"});
+    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &get_rotate).await;
+    assert_eq!(status, 400, "Alice's skill is still hers: {body}");
+    // Acme's own key opens Alice's skill to everyone in acme: Bob reads it.
+    let (status, body) = post(&s, "/acl?org=acme", feed, &to_all(rotate)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["changed"].as_u64().unwrap_or(0) >= 1, "{body}");
+    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &get_rotate).await;
+    assert_eq!(status, 200, "{body}");
 }
