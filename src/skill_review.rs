@@ -1717,17 +1717,31 @@ pub fn as_loaded(skill: &Skill) -> String {
     format!("---\n{}\n---\n{rest}", lines.join("\n"))
 }
 
+/// What an import does with a file whose skill the memory has already as another kind: a connected repository's, or
+/// one it compiled, that the importer reads (one they don't read is never named to them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnDuplicate {
+    /// Refused, naming the skill there: the importer uses that one (its uses, votes and revisions are already that
+    /// skill's), or imports a copy anyway.
+    Skip,
+    /// Imported all the same, said beside it (`duplicates`): two skills of one name, each graded and revised alone.
+    Import,
+}
+
 /// Imports `files` (each a `SKILL.md`'s path where it was, and its text) as skills everyone who reads `scope` reads,
 /// by `who`, who reads it (`admin` when they are an admin of it): each the newest version of `imported-skills/<name>` ([`import_name`]), unless it is
 /// the version there already. Answers what became of each: `imported` (new), `updated` (a new version),
 /// `unchanged`, and `refused` with why. Nothing is written where nothing is new. A skill someone else imported last
-/// is updated by an admin alone: a member's import reaches everyone's agents, so it never replaces another's.
+/// is updated by an admin alone: a member's import reaches everyone's agents, so it never replaces another's. A skill
+/// the memory has already as another kind is refused, naming it, unless `on_duplicate` says to import it anyway
+/// ([`OnDuplicate`]).
 pub async fn import(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     admin: bool,
     files: &[(String, String)],
+    on_duplicate: OnDuplicate,
 ) -> Result<Value> {
     if files.is_empty() || files.len() > MAX_IMPORT {
         return Err(Refused(format!(
@@ -1738,6 +1752,16 @@ pub async fn import(
     }
     let session = store.pin(scope, crate::MAIN).await?;
     let now = now_micros();
+    // The skills of other kinds the importer reads, by the name an import is compared by.
+    let mut there: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for s in listed(&session, store, who, None, false).await? {
+        if s.origin != Origin::Imported {
+            there.entry(twin_key(&s.name)).or_default().push(json!({
+                "key": s.key, "origin": s.origin, "name": s.name, "repo": s.repo, "path": s.path,
+            }));
+        }
+    }
+    let mut duplicates = vec![];
     let (mut imported, mut updated, mut unchanged, mut refused) = (vec![], vec![], vec![], vec![]);
     let mut seen = BTreeSet::new();
     let mut eps = vec![];
@@ -1765,6 +1789,30 @@ pub async fn import(
                 "another file in this import is the skill {name} too"
             )));
             continue;
+        }
+        if let Some(same) = there.get(&twin_key(&name)) {
+            let said: Vec<String> = same
+                .iter()
+                .map(|d| match (d["repo"].as_str(), d["path"].as_str()) {
+                    (Some(r), Some(p)) => format!("{r}'s {p}"),
+                    _ => format!("the compiled skill {}", d["name"].as_str().unwrap_or("")),
+                })
+                .collect();
+            match on_duplicate {
+                OnDuplicate::Skip => {
+                    refused.push(json!({
+                        "path": path, "name": name, "duplicate_of": same,
+                        "why": format!(
+                            "{name} is already a skill here ({}): use that one, or import a copy anyway",
+                            said.join(", ")
+                        ),
+                    }));
+                    continue;
+                }
+                OnDuplicate::Import => {
+                    duplicates.push(json!({"path": path, "name": name, "duplicate_of": same}))
+                }
+            }
         }
         let key = format!("{IMPORTED}{name}");
         let current = session.document(store, who, &key, None).await?;
@@ -1805,9 +1853,10 @@ pub async fn import(
         store.commit(scope, who.user(), &eps, &[]).await?;
         crate::kept_answers::changed(&scope.namespace(), "skills imported");
     }
-    Ok(
-        json!({"imported": imported, "updated": updated, "unchanged": unchanged, "refused": refused}),
-    )
+    Ok(json!({
+        "imported": imported, "updated": updated, "unchanged": unchanged, "refused": refused,
+        "duplicates": duplicates,
+    }))
 }
 
 /// The repository skill `key` names, read as the engine (for the org's connector, which reads no memory).

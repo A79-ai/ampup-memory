@@ -1574,6 +1574,15 @@
   .is-refused .is-what {
     color: var(--error);
   }
+  .is-already {
+    border: 1px solid var(--line);
+  }
+  .is-already li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--s2);
+  }
   .is-actions {
     display: flex;
     justify-content: flex-end;

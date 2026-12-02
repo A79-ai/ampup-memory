@@ -10514,7 +10514,15 @@ async fn skill_review_op(
                 })
                 .collect::<Option<_>>()
                 .ok_or_else(|| bad("each skill is {path, body}, both strings"))?;
-            rs::import(store, scope, who, may_review, &files)
+            // A skill the memory has already as another kind is refused, unless the importer asks for a copy anyway.
+            let on_duplicate = match args["duplicates"].as_str() {
+                Some("import") => rs::OnDuplicate::Import,
+                None | Some("skip") => rs::OnDuplicate::Skip,
+                Some(other) => {
+                    return Err(bad(&format!("duplicates is skip or import, not {other:?}")));
+                }
+            };
+            rs::import(store, scope, who, may_review, &files, on_duplicate)
                 .await
                 .map_err(refused)
         }

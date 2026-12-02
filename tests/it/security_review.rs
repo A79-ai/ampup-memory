@@ -2913,15 +2913,46 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     let (status, body) = post(&s, "/skills/review", feed, &json!({"op": "connector_list"})).await;
     assert_eq!(status, 200, "{body}");
 
-    // The team imports copies of both repository skills. A reader of the repository's comes to it first: Bob reads
-    // `ship-release`'s, so his list has it once, saying it has a copy, and only an admin retires the copy. Alice's
-    // `rotate-keys` he doesn't read: its copy stays his, and nothing he reads names her skill.
+    // An import of a skill the memory has already names the one there only to someone who reads it: Bob's
+    // `ship-release` is refused, pointing at the repository's (his to read), while his `rotate-keys` is imported, his
+    // answer saying nothing of Alice's skill of that name.
+    let file = |name: &str| json!({"path": format!("{name}/SKILL.md"), "body": format!("# {name}\n\nBob's way.\n")});
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &json!({"op": "import", "skills": [file("ship-release"), file("rotate-keys")]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["refused"][0]["path"], "ship-release/SKILL.md",
+        "{body}"
+    );
+    assert_eq!(
+        body["refused"][0]["duplicate_of"][0]["key"],
+        "repo-skills/acme/app/.claude/skills/ship-release/SKILL.md",
+        "{body}"
+    );
+    assert_eq!(body["imported"][0]["name"], "rotate-keys", "{body}");
+    assert_eq!(body["refused"].as_array().unwrap().len(), 1, "{body}");
+    assert!(
+        !body
+            .to_string()
+            .contains("repo-skills/acme/app/.claude/skills/rotate-keys"),
+        "{body}"
+    );
+
+    // The team imports copies of both repository skills anyway (an admin, asking for the copy). A reader of the
+    // repository's comes to it first: Bob reads `ship-release`'s, so his list has it once, saying it has a copy, and
+    // only an admin retires the copy. Alice's `rotate-keys` he doesn't read: its copy stays his, and nothing he reads
+    // names her skill.
     let file = |name: &str| json!({"path": format!("{name}/SKILL.md"), "body": format!("# {name}\n\nThe team's way.\n")});
     let (status, body) = post(
         &s,
         "/skills/review?org=acme",
         &alice,
-        &json!({"op": "import", "skills": [file("ship-release"), file("rotate-keys")]}),
+        &json!({"op": "import", "skills": [file("ship-release"), file("rotate-keys")], "duplicates": "import"}),
     )
     .await;
     assert_eq!(status, 200, "{body}");

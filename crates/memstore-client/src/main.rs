@@ -198,6 +198,10 @@ enum SkillsCmd {
         /// List what would be imported, and send nothing
         #[arg(long)]
         dry_run: bool,
+        /// Import a skill the memory already has from a connected repository, or compiled, as a copy anyway (by
+        /// default it is skipped, naming the one there to use instead)
+        #[arg(long)]
+        allow_duplicates: bool,
     },
 }
 
@@ -324,8 +328,13 @@ async fn run() -> Result<()> {
         }
         Cmd::Stats => hook::stats().await,
         Cmd::Skills {
-            what: SkillsCmd::Push { paths, dry_run },
-        } => skills::push(&paths, dry_run).await,
+            what:
+                SkillsCmd::Push {
+                    paths,
+                    dry_run,
+                    allow_duplicates,
+                },
+        } => skills::push(&paths, dry_run, allow_duplicates).await,
         Cmd::Export { what } => hook::obsidian::run(&what).await,
         Cmd::Update => {
             update::now(VERSION).await;
