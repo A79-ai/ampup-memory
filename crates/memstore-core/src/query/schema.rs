@@ -494,6 +494,18 @@ pub fn builtin(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The earlier versions of built-in schema `name`, as each shipped (`schemas/past/`): a memory whose schema is one of
+/// them, unchanged, has the built-in and nothing of its own, so the engine moves it to the newest version.
+pub fn builtin_past(name: &str) -> &'static [&'static str] {
+    match name {
+        "personal" => &[
+            include_str!("../../../../schemas/past/personal-v1.json"),
+            include_str!("../../../../schemas/past/personal-v2.json"),
+        ],
+        _ => &[],
+    }
+}
+
 pub const BUILTIN: &[&str] = &[
     "sales",
     "engineering",

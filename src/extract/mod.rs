@@ -3183,6 +3183,9 @@ pub async fn run_only_on(
     if only.is_empty() {
         return Ok(Run::default());
     }
+    if branch == MAIN {
+        goals::upgrade_builtin(store, scope).await;
+    }
     let active: Vec<goals::Contract> = goals::contract_on(store, scope, branch)
         .await?
         .into_iter()
@@ -3199,6 +3202,9 @@ pub async fn run_on(
     ex: &Extractor,
     limit: usize,
 ) -> Result<Run> {
+    if branch == MAIN {
+        goals::upgrade_builtin(store, scope).await;
+    }
     let active: Vec<goals::Contract> = goals::contract_on(store, scope, branch)
         .await?
         .into_iter()

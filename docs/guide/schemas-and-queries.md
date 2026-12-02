@@ -35,9 +35,12 @@ default, where a newer value replaces the older; or `many`, where values accumul
   the same shape works. `personal` is one person's own memory: `person:me` (the person whose memory it is) and the
   people they know, with their occupation, employer, home, relation to them, preferences, health, routines, goals,
   opinions, events and what they own, plus the places, organizations, projects and topics in their life, read from
-  their AI assistants' chat histories (`chatgpt:`, `claude:`, `gemini:`, the person's own turns only) and their notes
-  (`file:`). On `serve --local`, its one caller sets it with `POST /admin {"op": "set_schema", "schema": "personal",
-  "if_unset": true}`.
+  their AI assistants' chat histories (`chatgpt:`, `claude:`, `gemini:`, the person's own turns only), their notes
+  (`file:`, and what their coding agents and devices remembered), what they pasted or uploaded in Studio, and what
+  the apps they connected remembered once approved. Their profile, notes-dream records and the repo instructions their
+  coding tools imported are not read with it. On `serve --local`, its one caller sets it with
+  `POST /admin {"op": "set_schema", "schema": "personal", "if_unset": true}`. A memory whose schema is an earlier
+  built-in version, unchanged, moves to the newest at its first extraction after an upgrade.
 
 ```bash
 ampup-memory schema list                                      # the built-in schemas

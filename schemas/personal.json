@@ -1,6 +1,6 @@
 {
   "name": "personal",
-  "version": 2,
+  "version": 3,
   "description": "One person's own memory: who they are and what holds in their life (their work, home and health, the people they know, their routines, preferences, beliefs and plans, and what happened to them), from their conversations with AI assistants, their notes, and what the apps they connected remember for them.",
   "mode": "open",
   "default_type": "topic",
@@ -56,10 +56,12 @@
     "A routine, preference, goal or plan they state again in other words, or that changed, replaces the older one: read what holds now, and a fact's history (as_of) for what held before."
   ],
   "extract": {
-    "sources": {"prefixes": ["chatgpt:", "claude:", "gemini:", "file:", "mcp:remember_memory:service caller:app:"]},
+    "sources": {"prefixes": ["chatgpt:", "claude:", "gemini:", "file:", "mcp:remember_memory:service caller:"]},
     "writer": {"id": "person:me"},
     "outcomes": true,
     "reconcile": true,
-    "facts_per_episode": 30
+    "facts_per_episode": 30,
+    "facts_per_1000_chars": 40,
+    "conflicts": true
   }
 }
