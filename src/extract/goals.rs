@@ -21,7 +21,8 @@
 //!   the episode (`as_of_source`). A day resolves to its start, but a `valid_from` on the episode's own day (in
 //!   its zone) is the episode's time: a change told today began no earlier than it was told, and taken at
 //!   midnight it would sort before what was said earlier that day, which it corrects;
-//! - caps the facts at `extract.facts_per_episode`, and adds the engine's facts (who was invited, who spoke);
+//! - caps the facts at `extract.facts_per_episode`, or `extract.facts_per_1000_chars` for each 1,000 characters
+//!   the model read where that is more ([`Contract::cap`]), and adds the engine's facts (who was invited, who spoke);
 //! - drops a row that says nothing: no predicate, or a value that is empty or a placeholder (`null`, `n/a`, `tbd`,
 //!   only punctuation) ([`says_nothing`]);
 //! - writes an email's item that repeats, word for word, one an earlier email about the same deal opened (a
@@ -100,6 +101,8 @@ pub struct Contract {
     pub statement: String,
     pub sources: Sources,
     pub facts_per_episode: Option<u32>,
+    /// More facts for a longer text: this many per 1,000 characters the model reads, where that is more.
+    pub facts_per_1000_chars: Option<u32>,
     pub aggregates: Option<Aggregates>,
     /// Which episodes it writes what the text reports happened for (`extract.outcomes`).
     pub outcomes: schema::Outcomes,
@@ -110,6 +113,21 @@ pub struct Contract {
     /// Whether its reads are reconciled with what memory holds (`extract.reconcile`): repeats dropped, what a fact
     /// replaces ended.
     pub reconcile: bool,
+}
+
+impl Contract {
+    /// The most facts one episode whose model-read text is `units` may write: `facts_per_episode`, or
+    /// `facts_per_1000_chars` for each 1,000 characters of that text where that comes to more. None set: no cap.
+    pub(super) fn cap(&self, units: &[Unit]) -> usize {
+        let chars: usize = units.iter().map(|u| u.text.chars().count()).sum();
+        let by_length = self
+            .facts_per_1000_chars
+            .map(|n| (chars * n as usize).div_ceil(1000));
+        match (self.facts_per_episode.map(|n| n as usize), by_length) {
+            (None, None) => usize::MAX,
+            (a, b) => a.unwrap_or(0).max(b.unwrap_or(0)),
+        }
+    }
 }
 
 /// How the schema is named in ledger actors: `schema:<name>`.
@@ -135,6 +153,7 @@ pub fn schema_contract(schema: &Schema, version: u32) -> Option<Contract> {
         statement,
         sources: x.sources.clone(),
         facts_per_episode: x.facts_per_episode,
+        facts_per_1000_chars: x.facts_per_1000_chars,
         aggregates: x.aggregates.clone(),
         outcomes: x.outcomes.clone(),
         style: x.style.clone(),
@@ -255,6 +274,7 @@ impl Offer {
             statement: format!("What schema {} records.", base.name),
             sources: Default::default(),
             facts_per_episode: x.and_then(|x| x.facts_per_episode),
+            facts_per_1000_chars: x.and_then(|x| x.facts_per_1000_chars),
             aggregates: None,
             outcomes: Default::default(),
             style: x.and_then(|x| x.style.clone()),
@@ -1330,11 +1350,7 @@ fn settle(
             handles.insert(h, format!("{ty}:{ep8}#{n}"));
         }
     }
-    let cap = offer
-        .contract
-        .facts_per_episode
-        .map(|n| n as usize)
-        .unwrap_or(usize::MAX);
+    let cap = offer.contract.cap(units);
     for r in rows {
         // `code` says why in a word, for logs: `why` may quote the text, and stays in the report.
         let drop = |code: &str, why: String| json!({"row": r, "code": code, "why": why});
@@ -1542,7 +1558,7 @@ fn settle(
         if facts.len() >= cap {
             dropped.push(drop(
                 "over_budget",
-                format!("past the schema's facts_per_episode of {cap}"),
+                format!("past the schema's cap of {cap} facts for this episode"),
             ));
             continue;
         }

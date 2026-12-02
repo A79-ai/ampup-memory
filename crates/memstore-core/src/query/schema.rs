@@ -111,6 +111,11 @@ pub struct Extract {
     /// Facts each episode may write at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts_per_episode: Option<u32>,
+    /// Facts each episode may write per 1,000 characters of the text the model reads, where that comes to more
+    /// than `facts_per_episode`: a long note or conversation states more than a short one, and keeps every fact it
+    /// states. The model writes them all in one reply either way, so the cap saves no call: it stops a runaway reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts_per_1000_chars: Option<u32>,
     /// How what it extracts is summarised per subject (GM4): the entity type summarised (`deal`), which
     /// predicates feed which elements of a methodology, what statuses items take. Status is derived there, never
     /// extracted; the brief (`get_brief`) reads the result.
@@ -543,6 +548,11 @@ impl Schema {
             ensure!(
                 x.facts_per_episode != Some(0),
                 "schema {}: extract.facts_per_episode must be at least 1",
+                self.name
+            );
+            ensure!(
+                x.facts_per_1000_chars != Some(0),
+                "schema {}: extract.facts_per_1000_chars must be at least 1",
                 self.name
             );
             if let Some(a) = &x.aggregates {

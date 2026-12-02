@@ -91,7 +91,8 @@ characters, occurs in the text.
 
 - `sources` takes `prefixes`, entity types the episodes are `about`, and `from` / `to` times. `"sources": {}` is
   every episode.
-- `facts_per_episode` caps one episode's facts.
+- `facts_per_episode` caps one episode's facts; `facts_per_1000_chars` raises the cap for a longer text, to that many
+  for each 1,000 characters the model reads.
 - `"outcomes": true` (or a list of source prefixes) also asks for what the text reports happened, dated.
 - `"reconcile": true` reconciles what the model reads with what memory holds, as goal-blind reads are: a repeat is
   dropped, and a fact whose value replaces a known one of the same subject and attribute (a routine, a plan, a job

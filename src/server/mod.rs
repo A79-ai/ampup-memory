@@ -1419,8 +1419,8 @@ pub async fn serve_with(
                         let read = crate::extract::run_added(&store, scope, &ex, 50);
                         match crate::log_org::with(scope.org_name(), read).await {
                             Ok(r) if r.episodes + r.failed > 0 => eprintln!(
-                                "extracted what was added to {scope} in {:.1}s: {} episodes, {} facts ({} refused by the schema), {} ended, {} failed",
-                                asked.elapsed().as_secs_f64(), r.episodes, r.facts, r.refused, r.closed, r.failed
+                                "extracted what was added to {scope} in {:.1}s: {} episodes, {} facts ({}), {} ended, {} failed",
+                                asked.elapsed().as_secs_f64(), r.episodes, r.facts, r.dropped(), r.closed, r.failed
                             ),
                             Ok(_) => {}
                             Err(e) => eprintln!("extraction of what was added to {scope} failed: {e:#}"),
@@ -1481,9 +1481,9 @@ pub async fn serve_with(
                                     quiet = false;
                                     // Facts found and every one refused: an error, not a quiet round.
                                     eprintln!(
-                                        "{}extracted {scope}: {} episodes, {} facts ({} refused by the schema), {} ended, {} in conflict, {} failed ({} with the API down)",
+                                        "{}extracted {scope}: {} episodes, {} facts ({}), {} ended, {} in conflict, {} failed ({} with the API down)",
                                         if r.facts == 0 && r.refused > 0 { "ERROR " } else { "" },
-                                        r.episodes, r.facts, r.refused, r.closed, r.conflicts, r.failed, r.unavailable
+                                        r.episodes, r.facts, r.dropped(), r.closed, r.conflicts, r.failed, r.unavailable
                                     );
                                 }
                                 // Labelled by an org the directory holds, else `-`, and refusals by why (a drop's
@@ -17001,6 +17001,7 @@ async fn doctor_report(
         // summarises: its version (the n-th schema set), its sources, whether it writes outcomes.
         "schema_extract": crate::extract::goals::session_schema_contract(&session).map(|c| json!({
             "version": c.version, "sources": c.sources, "facts_per_episode": c.facts_per_episode,
+            "facts_per_1000_chars": c.facts_per_1000_chars,
             "outcomes": c.outcomes, "summarises": c.aggregates.as_ref().map(|a| a.subject.clone()),
         })),
     }))

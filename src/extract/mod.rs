@@ -2817,6 +2817,19 @@ impl Run {
         self.misses.extend(o.misses.iter().cloned());
     }
 
+    /// The facts dropped, for a log line: how many and why (`20 dropped: 18 over_budget, 2 no_quote`).
+    pub fn dropped(&self) -> String {
+        if self.refused_by.is_empty() {
+            return format!("{} dropped", self.refused);
+        }
+        let why: Vec<String> = self
+            .refused_by
+            .iter()
+            .map(|(code, n)| format!("{n} {code}"))
+            .collect();
+        format!("{} dropped: {}", self.refused, why.join(", "))
+    }
+
     /// Count facts dropped, one per code: why each was.
     pub(crate) fn refuse<'a>(&mut self, codes: impl IntoIterator<Item = &'a str>) {
         for code in codes {
