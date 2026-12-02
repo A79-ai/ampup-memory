@@ -7891,7 +7891,10 @@ async fn handle(
         return Ok(reply(
             StatusCode::OK,
             // `admin`: may manage orgs (an admin key, or an operator; the control plane's operator screens).
-            json!({"user": who.user(), "groups": who.groups(), "admin": superuser || via.operator, "scope": scope,
+            // `super_admin`: an admin of every org as the platform's engineer (the directory's `access`), whatever
+            // each org's member list says, so the console can say why rather than show a role no one gave them.
+            json!({"user": who.user(), "groups": who.groups(), "admin": superuser || via.operator,
+                   "super_admin": super_admin_reads(&via), "scope": scope,
                    "refused": refused, "memberships": memberships, "names": names, "profile": profile,
                    "signed_in_for": via.orgs, "provider_groups": via.groups, "api_key": via.key,
                    "auth0_orgs": auth0_orgs, "pending": pending, "signin": signin, "org": org,
