@@ -481,11 +481,12 @@ fn prune(doc: &mut Value, key: &str) {
 
 /// The server's MCP endpoint, naming the org and team (`AMPUP_MEMORY_ORG`, `AMPUP_MEMORY_TEAM`) and scope
 /// (`AMPUP_MEMORY_SCOPE`) when set, so the org's own servers answer it. The server is `url`, else
-/// `AMPUP_MEMORY_URL`, else the server of the context `join` made (with its org and team), else the local one (at
-/// [`crate::local::url`]); the org is `org` where given. In personal mode ([`crate::local::personal`]) the saved
-/// sign-in is skipped, as the hooks skip it: the server is `url`, else `AMPUP_MEMORY_URL`, else the local one, and
+/// `AMPUP_MEMORY_URL`, else the server of the context `join` made (with its org and team), else
+/// [`crate::local::default_server`]; none is an error. The org is `org` where given. In personal mode
+/// ([`crate::local::personal`]) the saved sign-in is skipped, as the hooks skip it: the server is `url`, else
+/// `AMPUP_MEMORY_URL`, else the local one, and
 /// a server on this machine gets no org, team or scope from the environment.
-fn mcp_url(url: Option<&str>, org: Option<&str>) -> String {
+fn mcp_url(url: Option<&str>, org: Option<&str>) -> Result<String> {
     let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let ctx = match crate::local::personal() {
         true => None,
@@ -503,7 +504,8 @@ fn mcp_url(url: Option<&str>, org: Option<&str>) -> String {
         .map(String::from)
         .or_else(|| var("AMPUP_MEMORY_URL"))
         .or_else(|| ctx_server.clone())
-        .unwrap_or_else(crate::local::url);
+        .or_else(crate::local::default_server)
+        .context("no server to write in: pass --url <server>, or sign in first with `join <server> --org <org>`")?;
     let base = base.trim_end_matches('/');
     // The context's org and team name them on the context's own server only.
     let theirs = |k: &str| match ctx_server.as_deref() == Some(base) {
@@ -529,10 +531,10 @@ fn mcp_url(url: Option<&str>, org: Option<&str>) -> String {
     .into_iter()
     .filter_map(|(param, v)| v.map(|v| format!("{param}={v}")))
     .collect();
-    match query.is_empty() {
+    Ok(match query.is_empty() {
         true => format!("{base}/mcp"),
         false => format!("{base}/mcp?{}", query.join("&")),
-    }
+    })
 }
 
 /// How the agent reaches the memory's MCP server.
@@ -624,7 +626,7 @@ pub fn apply_with(
             let entry = match signed_in {
                 true => json!({"type": "stdio", "command": exe(), "args": ["mcp"]}),
                 false => with_bearer(
-                    json!({"type": "http", "url": mcp_url(url, org)}),
+                    json!({"type": "http", "url": mcp_url(url, org)?}),
                     token.as_deref(),
                 ),
             };
@@ -646,7 +648,7 @@ pub fn apply_with(
             if !remove {
                 let entry = match signed_in {
                     true => stdio.clone(),
-                    false => with_bearer(json!({"httpUrl": mcp_url(url, org)}), token.as_deref()),
+                    false => with_bearer(json!({"httpUrl": mcp_url(url, org)?}), token.as_deref()),
                 };
                 servers.insert(MCP_SERVER.into(), entry);
             }
@@ -670,7 +672,7 @@ pub fn apply_with(
             let entry = match signed_in {
                 true => stdio.clone(),
                 false => {
-                    let mut e = json!({"url": mcp_url(url, org), "transport": "http"});
+                    let mut e = json!({"url": mcp_url(url, org)?, "transport": "http"});
                     if token.is_some() {
                         e["headers"] =
                             json!({"Authorization": format!("Bearer ${{env:{}}}", token_var())});
@@ -701,7 +703,7 @@ pub fn apply_with(
             let entry = match signed_in {
                 true => stdio.clone(),
                 false => {
-                    let mut e = json!({"url": mcp_url(url, org)});
+                    let mut e = json!({"url": mcp_url(url, org)?});
                     if token.is_some() {
                         e["headers"] =
                             json!({"Authorization": format!("Bearer ${{{}}}", token_var())});
@@ -728,7 +730,7 @@ pub fn apply_with(
                 true => json!({"type": "local", "command": [exe(), "mcp"], "enabled": true}),
                 false => {
                     let mut e =
-                        json!({"type": "remote", "url": mcp_url(url, org), "enabled": true});
+                        json!({"type": "remote", "url": mcp_url(url, org)?, "enabled": true});
                     if token.is_some() {
                         e["headers"] =
                             json!({"Authorization": format!("Bearer {{env:{}}}", token_var())});
@@ -746,7 +748,7 @@ pub fn apply_with(
             let path = xdg_config(&home).join("amp/settings.json");
             let entry = match signed_in {
                 true => stdio.clone(),
-                false => with_bearer(json!({"url": mcp_url(url, org)}), token.as_deref()),
+                false => with_bearer(json!({"url": mcp_url(url, org)?}), token.as_deref()),
             };
             let changed = set_server(
                 &path,
@@ -760,7 +762,7 @@ pub fn apply_with(
         Harness::Hermes => {
             let mcp = match signed_in {
                 true => McpEntry::Stdio,
-                false => McpEntry::Url(mcp_url(url, org), token.clone()),
+                false => McpEntry::Url(mcp_url(url, org)?, token.clone()),
             };
             for (path, changed, what) in hermes(&home, url, org, mcp, remove, dry)? {
                 done(path, changed, &what);
@@ -769,7 +771,7 @@ pub fn apply_with(
         Harness::Cline => {
             let mcp = match signed_in {
                 true => McpEntry::Stdio,
-                false => McpEntry::Url(mcp_url(url, org), token.clone()),
+                false => McpEntry::Url(mcp_url(url, org)?, token.clone()),
             };
             for (path, changed, what) in cline(&home, url, org, mcp, remove, dry)? {
                 done(path, changed, &what);
@@ -790,14 +792,14 @@ pub fn apply_with(
                 true => json!({"command": exe(), "args": ["mcp"], "transport": "stdio"}),
                 false => match &token {
                     Some(_) => with_bearer(
-                        json!({"url": mcp_url(url, org), "transport": "http"}),
+                        json!({"url": mcp_url(url, org)?, "transport": "http"}),
                         token.as_deref(),
                     ),
                     // A server on this machine takes no sign-in; another one, OpenHands' own (OAuth).
-                    None => match on_this_machine(&mcp_url(url, org)) {
-                        true => json!({"url": mcp_url(url, org), "transport": "http"}),
+                    None => match on_this_machine(&mcp_url(url, org)?) {
+                        true => json!({"url": mcp_url(url, org)?, "transport": "http"}),
                         false => {
-                            json!({"url": mcp_url(url, org), "transport": "http", "auth": "oauth"})
+                            json!({"url": mcp_url(url, org)?, "transport": "http", "auth": "oauth"})
                         }
                     },
                 },
@@ -823,7 +825,7 @@ pub fn apply_with(
             let path = xdg_config(&home).join("zed/settings.json");
             let entry = match (signed_in, &token) {
                 (true, _) => json!({"command": exe(), "args": ["mcp"], "env": {}}),
-                (false, t) => with_bearer(json!({"url": mcp_url(url, org)}), t.as_deref()),
+                (false, t) => with_bearer(json!({"url": mcp_url(url, org)?}), t.as_deref()),
             };
             let before = match std::fs::read_to_string(&path) {
                 Ok(t) => t,
@@ -863,7 +865,7 @@ pub fn apply_with(
                 (false, t) => format!(
                     "{{enabled: true, type: streamable_http, name: {MCP_SERVER}, description: {description}, uri: {}, \
                      headers: {{{}}}, envs: {{}}, env_keys: [], timeout: 300}}",
-                    q(&mcp_url(url, org)),
+                    q(&mcp_url(url, org)?),
                     t.as_ref()
                         .map(|t| format!("Authorization: {}", q(&format!("Bearer {t}"))))
                         .unwrap_or_default()
@@ -918,7 +920,7 @@ pub fn apply_with(
                     args.push("mcp");
                     t["args"] = toml_edit::value(args);
                 } else {
-                    t["url"] = toml_edit::value(mcp_url(url, org));
+                    t["url"] = toml_edit::value(mcp_url(url, org)?);
                     t["bearer_token_env_var"] = toml_edit::value(token_var().as_ref());
                 }
                 servers.insert(MCP_SERVER, toml_edit::Item::Table(t));
@@ -935,7 +937,7 @@ pub fn apply_with(
             if !remove {
                 let mut entry = match signed_in {
                     true => stdio.clone(),
-                    false => json!({"httpUrl": mcp_url(url, org)}),
+                    false => json!({"httpUrl": mcp_url(url, org)?}),
                 };
                 if let Some(t) = &token {
                     entry["headers"] = json!({"Authorization": format!("Bearer {t}")});
@@ -965,7 +967,7 @@ pub fn apply_with(
             let path = home.join(".gemini/config/mcp_config.json");
             let entry = match signed_in {
                 true => stdio.clone(),
-                false => with_bearer(json!({"url": mcp_url(url, org)}), token.as_deref()),
+                false => with_bearer(json!({"url": mcp_url(url, org)?}), token.as_deref()),
             };
             let changed = set_server(
                 &path,
@@ -994,7 +996,7 @@ pub fn apply_with(
                     MCP_SERVER.into(),
                     match signed_in {
                         true => stdio.clone(),
-                        false => json!({"url": mcp_url(url, org),
+                        false => json!({"url": mcp_url(url, org)?,
                                         "headers": {"Authorization": format!("Bearer ${{env:{}}}", token_var())}}),
                     },
                 );
@@ -1040,7 +1042,7 @@ pub fn apply_with(
                     true => {
                         json!({"type": "local", "command": exe(), "args": ["mcp"], "tools": ["*"]})
                     }
-                    false => json!({"type": "http", "url": mcp_url(url, org), "tools": ["*"]}),
+                    false => json!({"type": "http", "url": mcp_url(url, org)?, "tools": ["*"]}),
                 };
                 if let Some(t) = &token {
                     entry["headers"] = json!({"Authorization": format!("Bearer {t}")});
@@ -1508,7 +1510,7 @@ fn continue_mcp(
             ),
             (false, t) => format!(
                 "{{name: {MCP_SERVER}, type: streamable-http, url: {}{}}}",
-                yaml_quoted(&mcp_url(url, org)),
+                yaml_quoted(&mcp_url(url, org)?),
                 t.map(|t| format!(
                     ", requestOptions: {{headers: {{Authorization: {}}}}}",
                     yaml_quoted(&format!("Bearer {t}"))
@@ -1543,7 +1545,7 @@ fn continue_mcp(
             &path,
             "mcpServers",
             Some(with_bearer(
-                json!({"type": "http", "url": mcp_url(url, org)}),
+                json!({"type": "http", "url": mcp_url(url, org)?}),
                 token,
             )),
             dry,

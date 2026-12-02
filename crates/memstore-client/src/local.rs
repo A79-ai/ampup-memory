@@ -1,5 +1,6 @@
-//! The local server (`ampup-memory serve --local` on 127.0.0.1:[`port`]): where the hooks go when nobody named a
-//! server or signed in to one, and always in personal mode ([`personal`]). A session's start (or the MCP bridge, which an agent may start first) starts it when
+//! The local server (`ampup-memory serve --local` on 127.0.0.1:[`port`]): the memory in personal mode ([`personal`])
+//! alone. Elsewhere the memory is the server named or signed in to, else the plugin's own ([`default_server`]); a
+//! local server is used only where a URL names it. A session's start (or the MCP bridge, which an agent may start first) starts it when
 //! nothing answers there ([`autostart`]), so nobody keeps a terminal open for it. Started as
 //! `serve --local --background`, it serves the same directory (`~/.ampup-memory`) with the same model (`llm.json`
 //! there) and the same settings ([`carried_env`]) as `ampup-memory service install`'s service, so either one
@@ -63,6 +64,22 @@ fn personal_var() -> Option<bool> {
         "0" | "off" | "false" | "no" => Some(false),
         _ => None,
     }
+}
+
+/// Set by the plugin's launcher to the plugin's own server: the memory where nothing names a server and nobody
+/// signed in to one.
+pub const DEFAULT_SERVER_VAR: &str = "AMPUP_MEMORY_DEFAULT_SERVER";
+
+/// The memory where neither `AMPUP_MEMORY_URL` nor a sign-in names a server: in personal mode the local server, else
+/// the plugin's own ([`DEFAULT_SERVER_VAR`]), else none (the person names one with `join`).
+pub fn default_server() -> Option<String> {
+    if personal() {
+        return Some(url());
+    }
+    std::env::var(DEFAULT_SERVER_VAR)
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// Personal mode: one person's memory, on this machine alone. On where [`PERSONAL_VAR`] says so, else where the
@@ -465,32 +482,26 @@ pub fn started_line(model: &Model) -> Option<String> {
     }
 }
 
-/// The session's line where the server isn't installed: how to install it, said once at the start. Windows has no
-/// server build: there the memory is a team's server, signed in to.
+/// The session's line in personal mode where the local server isn't installed: how to install it, said once at the
+/// start. Windows has no server build: there personal mode can't run, and the memory is a team's server.
 pub fn install_hint() -> String {
     if cfg!(windows) {
         return format!(
-            "AmpUp Memory is off in this session: no one is signed in to a team's memory on this machine, and its \
-             local server (`{}`) doesn't run on Windows. Tell the user once, briefly: sign in to their team's server \
-             with /ampup-memory:login <server> --org <org> (or {} in a terminal). Then carry on with their request.",
+            "AmpUp Memory is off in this session: personal mode is on, and its local server (`{}`) doesn't run on \
+             Windows. Tell the user once, briefly: turn personal mode off ({PERSONAL_VAR}=0, or delete {} in {}) \
+             and sign in to their team's memory with /ampup-memory:login. Then carry on with their request.",
             crate::naming::BIN,
-            crate::client::sign_in_hint()
+            PERSONAL_FILE,
+            data_dir().display()
         );
     }
     format!(
-        "AmpUp Memory is off in this session: the memory is a local server (http://127.0.0.1:{}) and the \
-         server, `{}`, isn't installed on this machine (the plugin installs only the client). Tell the user once, \
-         briefly: install it with `uv tool install ampup-memory-cli` or `curl -fsSL \
+        "AmpUp Memory is off in this session: personal mode is on, so the memory is a local server \
+         (http://127.0.0.1:{}), and the server, `{}`, isn't installed on this machine (the plugin installs only the \
+         client). Tell the user once, briefly: install it with `uv tool install ampup-memory-cli` or `curl -fsSL \
          https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh` and the next session starts \
-         it{}. Then carry on with their request.",
+         it. Then carry on with their request.",
         port(),
         crate::naming::BIN,
-        match personal() {
-            true => String::new(),
-            false => format!(
-                ", or sign in to a team's server with /ampup-memory:login (or {} in a terminal)",
-                crate::client::sign_in_hint()
-            ),
-        }
     )
 }

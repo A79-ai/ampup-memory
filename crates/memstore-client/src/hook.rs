@@ -233,7 +233,6 @@ pub struct Client {
     /// Where `url` came from, for `status`: AMPUP_MEMORY_URL, or which context in which config directory.
     from: String,
     /// Nothing named a server (no AMPUP_MEMORY_URL, no CLI context): `url` is the local server's default.
-    by_default: bool,
     /// Built on the first request: building one loads the system's root certificates (about 90 ms on macOS),
     /// which a hook with nothing to send (most tool calls, most Stops) never pays.
     http: std::sync::OnceLock<reqwest::Client>,
@@ -264,9 +263,12 @@ impl Client {
         };
         let ctx_get = |k: &str| ctx.as_ref().and_then(|c| c.get(k)).map(str::to_string);
         let ctx_server = ctx_get("server").map(|s| s.trim_end_matches('/').to_string());
+        // Nothing named and nobody signed in: the plugin's own server (in personal mode, the local one); with none,
+        // no server, and every call says to sign in.
         let url = var("AMPUP_MEMORY_URL")
             .or_else(|| ctx_server.clone())
-            .unwrap_or_else(crate::local::url)
+            .or_else(crate::local::default_server)
+            .unwrap_or_default()
             .trim_end_matches('/')
             .to_string();
         // `AMPUP_MEMORY_ORG` (and `AMPUP_MEMORY_TEAM`) name them with `AMPUP_MEMORY_URL`; the context's select only on the
@@ -305,9 +307,9 @@ impl Client {
                 crate::client::config_dir().display()
             ),
             None if personal => "personal mode (no AMPUP_MEMORY_URL)".into(),
-            None => "the default (no AMPUP_MEMORY_URL, no CLI context)".into(),
+            None if url.is_empty() => "nothing (no AMPUP_MEMORY_URL, no sign-in)".into(),
+            None => "the plugin's own server (no AMPUP_MEMORY_URL, no sign-in)".into(),
         };
-        let by_default = var("AMPUP_MEMORY_URL").is_none() && ctx_server.is_none();
         let given = var("AMPUP_MEMORY_TOKEN");
         if given.is_some() && var("AMPUP_MEMORY_URL").is_none() {
             eprintln!(
@@ -333,7 +335,6 @@ impl Client {
             scope,
             hooks: var("AMPUP_MEMORY_HOOKS"),
             from,
-            by_default,
             http: std::sync::OnceLock::new(),
             timeout,
         }
@@ -357,11 +358,15 @@ impl Client {
         matches!(self.auth, Auth::Fixed(None)) && !self.on_this_machine()
     }
 
-    /// Whether the memory is the local server only because nothing named another: the one a session's start
-    /// starts where nothing answers ([`crate::local::autostart`]). A local URL someone set is theirs to run, but in
-    /// personal mode, where the local server is the memory, one at the local port is started too.
+    /// Whether the memory is personal mode's local server, the one a session's start starts where nothing answers
+    /// ([`crate::local::autostart`]). A local URL someone set outside personal mode is theirs to run.
     fn local_by_default(&self) -> bool {
-        (self.by_default || crate::local::personal()) && self.url == crate::local::url()
+        crate::local::personal() && self.url == crate::local::url()
+    }
+
+    /// Whether any server is named: `AMPUP_MEMORY_URL`, a sign-in, the plugin's own or personal mode's.
+    fn has_server(&self) -> bool {
+        !self.url.is_empty()
     }
 
     /// Whether the server is on this machine (`serve --local`), which needs no sign-in.
@@ -422,6 +427,26 @@ impl Client {
         body: Option<&Value>,
     ) -> Result<Option<Value>> {
         let url = match scope {
+            _ if !self.has_server() => {
+                return Err(Unreached(
+                    format!(
+                        "no AmpUp Memory server named: sign in to the team's with {}",
+                        crate::client::sign_in_hint()
+                    ),
+                    None,
+                )
+                .into());
+            }
+            // Nobody signed in to a server elsewhere: nothing is sent to it (a prompt, a transcript, a note), as the
+            // person never chose to send it there; every call waits for the sign-in.
+            _ if self.unsigned_remote() => {
+                return Err(SignedOut(format!(
+                    "nobody is signed in to {}: sign in with {}",
+                    self.url,
+                    crate::client::sign_in_hint()
+                ))
+                .into());
+            }
             Some(sc) => format!("{}{path}?scope={sc}", self.url),
             None => format!("{}{path}", self.url),
         };
@@ -655,7 +680,6 @@ impl Client {
             scope: field("scope"),
             hooks: None,
             from: "the outbox".into(),
-            by_default: false,
             http: std::sync::OnceLock::new(),
             timeout,
         }
@@ -2688,6 +2712,11 @@ fn host_of(url: &str) -> String {
 pub async fn status_report() -> Result<()> {
     let client = Client::from_env(Duration::from_secs(15));
     let row = |k: &str, v: &str| println!("  {k:<11} {v}");
+    if !client.has_server() {
+        println!("AmpUp Memory · not signed in");
+        row("Fix", "sign in: /ampup-memory:login <server> --org <org>");
+        return Ok(());
+    }
     let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
     let started = std::time::Instant::now();
     // One more try on a slow answer: a status shouldn't say "down" over one slow request.
@@ -2840,6 +2869,11 @@ fn ago_text(secs: u64) -> String {
 }
 
 async fn report(client: &Client) -> Result<()> {
+    if !client.has_server() {
+        println!("AmpUp Memory: no server named (no AMPUP_MEMORY_URL, no sign-in)");
+        println!("sign in: {}", crate::client::sign_in_hint());
+        anyhow::bail!("no AmpUp Memory server named");
+    }
     let listed = client
         .post(
             "/mcp",
@@ -2850,7 +2884,9 @@ async fn report(client: &Client) -> Result<()> {
         Ok(v) => v,
         Err(e) => {
             // Down is no answer at all; an answer that's an error (401, 403) is a server refusing this caller.
-            let how = if format!("{e:#}").contains("no AmpUp Memory server at") {
+            let how = if client.unsigned_remote() {
+                "not signed in (nothing is sent to it until you are)"
+            } else if format!("{e:#}").contains("no AmpUp Memory server at") {
                 "down"
             } else {
                 "up, but it refused this caller"
@@ -2860,7 +2896,9 @@ async fn report(client: &Client) -> Result<()> {
                 client.url, client.from
             );
             println!("calling as {}", client.caller().await);
-            if how != "down" {
+            if client.unsigned_remote() {
+                println!("sign in: {}", crate::client::sign_in_hint());
+            } else if how != "down" {
                 println!("sign in again: {}", crate::client::sign_in_hint());
             } else if client.on_this_machine() {
                 let auto = match client.local_by_default() {
@@ -3389,6 +3427,14 @@ fn recalled_or_none(recalled: Result<Option<String>>) -> Option<String> {
 
 /// What a session's start says when nobody is signed in to the team's server ([`Client::unsigned_remote`]).
 fn sign_in_hint(client: &Client) -> String {
+    if !client.has_server() {
+        return format!(
+            "AmpUp Memory (the team memory) is off here: no server is named and nobody is signed in on this \
+             machine. Tell the user once, briefly, to run /ampup-memory:login <server> --org <org> (or {} in a \
+             terminal), then carry on with their request.",
+            crate::client::sign_in_hint()
+        );
+    }
     format!(
         "AmpUp Memory (the team memory) is off here: nobody is signed in to {} on this machine. Tell the user \
          once, briefly, to run /ampup-memory:login (or {} in a terminal), then carry on with their request.",
