@@ -205,12 +205,21 @@ pub async fn facts(
             ids: Arc::new(ids),
         }));
     }
-    let found = if all.is_empty() {
-        session.read(store, who, None).await?
+    // With nothing to narrow on, a page reads every fact the caller may: a listing of every fact as the Explorer's
+    // are, so it waits its turn as they do ([`crate::browse::whole_listing_turn`]), and holds each fact shared with
+    // the store's decoded rows rather than a copy of every one ([`Session::read_shared`]).
+    let (found, _turn): (Vec<Arc<Fact>>, _) = if all.is_empty() {
+        let turn = crate::browse::whole_listing_turn().await;
+        let rows = store.fact_rows(&session.scope().namespace()).await?;
+        let found = crate::running::cpu(rows.len() >= crate::running::CPU_ROWS, || {
+            session.read_decoded(&rows, who, None)
+        });
+        (found, turn)
     } else {
-        session
+        let found = session
             .read_where(store, who, &Filter::And(all), None)
-            .await?
+            .await?;
+        (found.into_iter().map(Arc::new).collect(), None)
     };
     // What follows passes over every fact read, seconds of CPU on a large org (Home's week reads a month of them): off
     // the async workers ([`crate::running::cpu`]).
@@ -225,7 +234,7 @@ pub async fn facts(
 /// [`facts`]' page of `found`, on this thread.
 #[allow(clippy::too_many_arguments)]
 fn page_of(
-    found: Vec<Fact>,
+    found: Vec<Arc<Fact>>,
     session: &Session,
     who: &Principal,
     req: &Value,
@@ -242,7 +251,7 @@ fn page_of(
             .clone()
             .unwrap_or_else(|| f.entity.split_once(':').map_or("_", |(t, _)| t).to_string())
     };
-    let mut facts: Vec<Fact> = once_each(found)
+    let mut facts: Vec<Arc<Fact>> = once_each(found)
         .into_iter()
         .filter(|f| notes || !crate::is_note_fact(f))
         .filter(|f| types.is_empty() || types.contains(&type_of(f)))
@@ -270,7 +279,7 @@ fn page_of(
             .collect::<Vec<_>>()
     });
     // A total order: newest first (or oldest), ties by id.
-    let order = |a: &Fact, b: &Fact| {
+    let order = |a: &Arc<Fact>, b: &Arc<Fact>| {
         let by_time = if oldest {
             a.valid_from.cmp(&b.valid_from)
         } else {

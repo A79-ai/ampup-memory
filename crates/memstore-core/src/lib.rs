@@ -21,6 +21,7 @@ pub mod cell;
 pub mod conflicts;
 pub mod corroboration;
 pub mod episode_types;
+pub mod fact_rows;
 pub mod freshness;
 pub mod governance;
 pub mod limits;
@@ -318,6 +319,7 @@ impl std::fmt::Display for Scope {
     }
 }
 
+pub use fact_rows::{DecodedFact, FactRows};
 pub use memstore_client::{check_name, naming};
 pub(crate) use retry::with_retries;
 pub use retry::{is_transient, wait_hint};
@@ -1200,6 +1202,8 @@ struct Cache {
     loading: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Per scope: its ledger as last read from the cached ledger table ([`Store::ledger_held`]).
     ledgers: Mutex<HashMap<String, HeldLedger>>,
+    /// Per scope: its facts table's rows decoded, shared by the reads of every fact ([`fact_rows`]).
+    facts: fact_rows::Held,
 }
 
 /// A scope's [`Ledger`], read from one cached snapshot of the ledger table (its rows held, so their batches' addresses
@@ -3486,6 +3490,25 @@ impl Vis {
         f
     }
 
+    /// [`Vis::annotate`] of a fact shared with others ([`crate::fact_rows`]): the same fact when this reader's
+    /// annotation changes nothing in it, else an annotated copy of its own.
+    pub fn annotate_shared(&self, f: &Arc<Fact>, who: &Principal) -> Arc<Fact> {
+        let quote = match f.quote {
+            None => self.quotes.get(&f.fact_id),
+            Some(_) => None,
+        };
+        let valid_to = self.valid_to(f, who);
+        if quote.is_none() && valid_to == f.valid_to {
+            return f.clone();
+        }
+        let mut own = Fact::clone(f);
+        if let Some(q) = quote {
+            own.quote = Some(q.clone());
+        }
+        own.valid_to = valid_to;
+        Arc::new(own)
+    }
+
     /// When the fact stops being true for this reader: its stored `valid_to`, or an earlier end
     /// from the newest committed closure whose episode the reader can see (a later closure
     /// corrects an earlier one). A closure the reader can't see is ignored for them, so it can
@@ -4207,8 +4230,38 @@ impl Session {
         who: &Principal,
         valid_at: Option<i64>,
     ) -> Result<Vec<Fact>> {
-        let facts = store.rows(&self.scope.namespace(), FACTS).await?;
-        Ok(self.read_rows(&facts.rows, who, valid_at))
+        Ok(self
+            .read_shared(store, who, valid_at)
+            .await?
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect())
+    }
+
+    /// [`Session::read`] without a copy of each fact: each is the store's decoded row ([`Store::fact_rows`]),
+    /// shared with every other reader, unless this reader's view of it differs ([`Vis::annotate_shared`]).
+    pub async fn read_shared(
+        &self,
+        store: &Store,
+        who: &Principal,
+        valid_at: Option<i64>,
+    ) -> Result<Vec<Arc<Fact>>> {
+        let rows = store.fact_rows(&self.scope.namespace()).await?;
+        Ok(self.read_decoded(&rows, who, valid_at))
+    }
+
+    /// [`Session::read_shared`] of rows already decoded ([`Store::fact_rows`]): those the principal may read, as
+    /// they read them.
+    pub fn read_decoded(
+        &self,
+        rows: &FactRows,
+        who: &Principal,
+        valid_at: Option<i64>,
+    ) -> Vec<Arc<Fact>> {
+        rows.iter()
+            .filter(|(commit, f)| self.vis.allows(commit, f, who, valid_at))
+            .map(|(_, f)| self.vis.annotate_shared(f, who))
+            .collect()
     }
 
     /// [`Session::read`] of the facts table's rows as already read (`rows`: [`Store::rows`] of its facts).
@@ -5299,9 +5352,10 @@ impl Store {
             .map(|(ns, (t, x))| format!("{ns} {}+{} MB", t >> 20, x >> 20))
             .collect();
         format!(
-            "tables {} MB, index tail {} MB, vis states {}, plans {} (largest: {})",
+            "tables {} MB, index tail {} MB, {}, vis states {}, plans {} (largest: {})",
             tables >> 20,
             tail >> 20,
+            self.cache.facts.report(),
             self.vis.lock().unwrap().len(),
             self.plans.lock().unwrap().len(),
             top.join(", ")
@@ -5444,6 +5498,7 @@ impl Store {
             .entry(ns.to_string())
             .or_default() += 1;
         self.tail.lock().unwrap().remove(ns);
+        self.cache.facts.evict(ns);
         self.no_side_table
             .lock()
             .unwrap()
@@ -11319,11 +11374,7 @@ impl Store {
     /// as fresh for every reader, without first marking the cached rows stale as [`Store::invalidate`] does: that
     /// sends every other reader of the table to the catalog meanwhile, each waiting for its own load, and a check
     /// that runs on every commit (the publication gate) then kept an org's tables from ever serving warm.
-    pub(crate) async fn side_rows_now(
-        &self,
-        ns: &str,
-        name: &str,
-    ) -> Result<Arc<Vec<RecordBatch>>> {
+    pub async fn side_rows_now(&self, ns: &str, name: &str) -> Result<Arc<Vec<RecordBatch>>> {
         let key = format!("{ns}.{name}");
         let known = self.cache.entries.lock().unwrap().contains_key(&key);
         if !known {

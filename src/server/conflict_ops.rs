@@ -234,10 +234,20 @@ async fn add_fact(
 async fn check(store: &Store, who: &Principal, scope: &Scope) -> Result<Value> {
     let session = store.pin(scope, MAIN).await?;
     let schema = session.schema();
-    let mut facts = session.read(store, who, Some(i64::MAX)).await?;
-    facts.retain(|f| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f));
-    facts.sort_by(|a, b| (b.valid_from, &b.fact_id).cmp(&(a.valid_from, &a.fact_id)));
-    facts.truncate(MAX_CHECKED);
+    // Every fact the admin may read, valid now: a read of every fact as the Explorer's listings are, so it waits its
+    // turn as they do ([`crate::browse::whole_listing_turn`]), and holds each fact shared with the store's decoded
+    // rows rather than a copy of every one ([`crate::Session::read_decoded`]).
+    let facts: Vec<Arc<Fact>> = {
+        let _turn = crate::browse::whole_listing_turn().await;
+        let rows = store.fact_rows(&scope.namespace()).await?;
+        crate::running::cpu(rows.len() >= crate::running::CPU_ROWS, || {
+            let mut facts = session.read_decoded(&rows, who, Some(i64::MAX));
+            facts.retain(|f| f.valid_to.is_none() && conflicts::one_value(schema.as_deref(), f));
+            facts.sort_by(|a, b| (b.valid_from, &b.fact_id).cmp(&(a.valid_from, &a.fact_id)));
+            facts.truncate(MAX_CHECKED);
+            facts
+        })
+    };
     let ids: Vec<String> = facts
         .iter()
         .filter_map(|f| f.source_episodes.first().cloned())

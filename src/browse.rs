@@ -411,8 +411,8 @@ impl Narrow {
         store: &Store,
         session: &Session,
         who: &Principal,
-        mut facts: Vec<Fact>,
-    ) -> Result<Vec<Fact>> {
+        mut facts: Vec<Arc<Fact>>,
+    ) -> Result<Vec<Arc<Fact>>> {
         if !self.from.is_empty() {
             let from: std::collections::HashSet<String> = episodes(store, session, who)
                 .await?
@@ -619,7 +619,7 @@ static WHOLE_LISTINGS: std::sync::LazyLock<Option<tokio::sync::Semaphore>> =
 /// Kept only while a listing that joined it is worked out: none of it outlives them.
 #[derive(Default)]
 struct Pass {
-    facts: tokio::sync::OnceCell<Arc<Vec<Fact>>>,
+    facts: tokio::sync::OnceCell<Arc<Vec<Arc<Fact>>>>,
     episodes: tokio::sync::OnceCell<Arc<Vec<Ep>>>,
 }
 
@@ -659,7 +659,7 @@ impl Pass {
         store: &Store,
         session: &Session,
         who: &Principal,
-    ) -> Result<Arc<Vec<Fact>>> {
+    ) -> Result<Arc<Vec<Arc<Fact>>>> {
         let mut read = false;
         let got = self
             .facts
@@ -699,7 +699,7 @@ impl Pass {
 /// A turn at working out a listing of every fact or episode ([`WHOLE_LISTINGS`]), held while it is worked out: none
 /// with no cap. A wait for one is marked in the phases of the request, or of the background work it is
 /// ([`crate::kept_answers`] logs slow work with its phases).
-async fn whole_listing_turn() -> Option<tokio::sync::SemaphorePermit<'static>> {
+pub(crate) async fn whole_listing_turn() -> Option<tokio::sync::SemaphorePermit<'static>> {
     let turns = WHOLE_LISTINGS.as_ref()?;
     if let Ok(turn) = turns.try_acquire() {
         return Some(turn);
@@ -930,8 +930,11 @@ async fn ls(
         Some("entities") => {
             // Named from every fact the caller may read, the narrowing aside: a name from another source is still
             // theirs to read.
-            let names = |facts: &[Fact]| match path.len() == 2 {
-                true => crate::query::schema::display_names(facts, crate::now_micros()),
+            let names = |facts: &[Arc<Fact>]| match path.len() == 2 {
+                true => crate::query::schema::display_names(
+                    facts.iter().map(|f| &**f),
+                    crate::now_micros(),
+                ),
                 false => Default::default(),
             };
             // Narrowed, its own read (the narrowing keeps what it reads); else the pass's.
@@ -1265,7 +1268,7 @@ fn split_entity(e: &str) -> (&str, &str) {
 }
 
 /// Visible facts by entity (type, key).
-fn by_entity(facts: &[Fact]) -> BTreeMap<(&str, &str), Vec<&Fact>> {
+fn by_entity(facts: &[Arc<Fact>]) -> BTreeMap<(&str, &str), Vec<&Fact>> {
     let mut out: BTreeMap<(&str, &str), Vec<&Fact>> = BTreeMap::new();
     for f in facts {
         out.entry(split_entity(&f.entity)).or_default().push(f);
@@ -1305,17 +1308,19 @@ fn by_source(
 /// Every fact the caller may read, over all valid time (history included), once each: a corpus loaded
 /// twice into one catalog commits each fact twice, under the same id.
 /// The facts `entities/` files: every one the caller may read but the notes', which `notes` lists.
-pub(crate) async fn facts(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
-    // As [`Session::read`], its two steps marked apart: the table's rows (kept by the store), then each decoded.
-    let rows = store
-        .rows(&session.scope().namespace(), crate::FACTS)
-        .await?;
-    crate::phases::mark("facts table read");
+pub(crate) async fn facts(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+) -> Result<Vec<Arc<Fact>>> {
+    // As [`Session::read_shared`]: the table's rows decoded once for every reader (kept by the store), then those
+    // this reader may read, each shared rather than copied.
+    let rows = store.fact_rows(&session.scope().namespace()).await?;
     // Seconds of CPU on a large org: off the async workers ([`crate::running::cpu`]).
-    let many = rows.rows.iter().map(|b| b.num_rows()).sum::<usize>() >= crate::running::CPU_ROWS;
+    let many = rows.len() >= crate::running::CPU_ROWS;
     let facts = crate::running::cpu(many, || {
-        let read = session.read_rows(&rows.rows, who, None);
-        crate::phases::mark("facts decoded");
+        let read = session.read_decoded(&rows, who, None);
+        crate::phases::mark("facts read");
         let mut facts = once_each(read);
         facts.retain(|f| !crate::is_note_fact(f));
         facts
@@ -1324,10 +1329,17 @@ pub(crate) async fn facts(store: &Store, session: &Session, who: &Principal) -> 
     Ok(facts)
 }
 
-/// Each fact once, by id.
-pub(crate) fn once_each(mut facts: Vec<Fact>) -> Vec<Fact> {
-    let mut seen = std::collections::HashSet::new();
-    facts.retain(|f| seen.insert(f.fact_id.clone()));
+/// Each fact once, by id: the first of each.
+pub(crate) fn once_each<F: std::borrow::Borrow<Fact>>(mut facts: Vec<F>) -> Vec<F> {
+    let keep: Vec<bool> = {
+        let mut seen = std::collections::HashSet::new();
+        facts
+            .iter()
+            .map(|f| seen.insert(f.borrow().fact_id.as_str()))
+            .collect()
+    };
+    let mut keep = keep.into_iter();
+    facts.retain(|_| keep.next().unwrap_or(false));
     facts
 }
 

@@ -365,7 +365,7 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
         }
         let origin = crate::origin::of_fact(f, |e| vis.episode_origin(e)).unwrap_or(Origin::Agent);
         backers.push(Backer {
-            fact: f.clone(),
+            fact: Fact::clone(f),
             person: crate::people::directory::user_id(owner),
             origin,
         });

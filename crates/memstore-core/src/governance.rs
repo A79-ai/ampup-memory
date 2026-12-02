@@ -3198,12 +3198,13 @@ impl Store {
             .collect();
         let key = |f: &Fact| format!("{}.{}", f.entity, f.predicate);
         let now = self.now();
-        let decoded: Vec<(String, Fact)> = self
-            .governance_rows(scope, FACTS)
-            .await?
-            .iter()
-            .flat_map(|b| decode_facts(b, "source_episodes"))
-            .collect();
+        // Shared with the store's decoded rows ([`Store::fact_rows_of`]), not a copy of every fact.
+        let decoded = self
+            .fact_rows_of(
+                &scope.namespace(),
+                &self.governance_rows(scope, FACTS).await?,
+            )
+            .await;
         // Main's ends, by fact.
         let mut ended: HashSet<String> = HashSet::new();
         let mut branch_ends: Vec<Closure> = Vec::new();
@@ -3233,17 +3234,17 @@ impl Store {
         let current: Vec<&Fact> = decoded
             .iter()
             .filter(|(c, f)| {
-                main.contains(c)
+                main.contains(&**c)
                     && !vis.withheld(f)
                     && !ended.contains(&f.fact_id)
                     && f.valid_to.is_none_or(|t| t > now)
             })
-            .map(|(_, f)| f)
+            .map(|(_, f)| &**f)
             .collect();
         let mut facts: Vec<Fact> = decoded
             .iter()
-            .filter(|(c, _)| own.contains(c))
-            .map(|(_, f)| f.clone())
+            .filter(|(c, _)| own.contains(&**c))
+            .map(|(_, f)| Fact::clone(f))
             .collect();
         // When each side's statement on a conflicting key happened: the latest evidence it cites.
         let mut cited: Vec<String> = facts
@@ -3335,7 +3336,7 @@ impl Store {
         // is not proposed as extraction's.
         let on_branch: BTreeSet<&str> = decoded
             .iter()
-            .filter(|(c, _)| written.contains(c))
+            .filter(|(c, _)| written.contains(&**c))
             .map(|(_, f)| f.fact_id.as_str())
             .collect();
         let wanted: BTreeSet<&str> = facts.iter().map(|f| f.fact_id.as_str()).collect();
@@ -3765,14 +3766,15 @@ impl Store {
         let ledger = self.governance_ledger(scope).await?;
         let state = self.governance_state(scope, &ledger).await?;
         let main = ledger.main_visible();
-        let decoded: Vec<_> = self
-            .governance_rows(scope, FACTS)
-            .await?
-            .iter()
-            .flat_map(|b| decode_facts(b, "source_episodes"))
-            .collect();
+        // Shared with the store's decoded rows ([`Store::fact_rows_of`]), not a copy of every fact.
+        let decoded = self
+            .fact_rows_of(
+                &scope.namespace(),
+                &self.governance_rows(scope, FACTS).await?,
+            )
+            .await;
         let mut versions: HashMap<&str, Vec<&Fact>> = HashMap::new();
-        for f in decoded.iter().map(|(_, f)| f).chain(facts) {
+        for f in decoded.iter().map(|(_, f)| &**f).chain(facts) {
             versions.entry(f.fact_id.as_str()).or_default().push(f);
         }
         // The episodes one person alone reads: what only they read needs no owner ([`private_episodes`]).
@@ -3785,8 +3787,8 @@ impl Store {
             &private,
             decoded
                 .iter()
-                .filter(|(c, _)| main.contains(c))
-                .map(|(_, f)| f)
+                .filter(|(c, _)| main.contains(&**c))
+                .map(|(_, f)| &**f)
                 .chain(facts),
         );
         let protected = |id: &str| {

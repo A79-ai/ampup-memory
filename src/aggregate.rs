@@ -43,9 +43,8 @@ use crate::extract::goals::{Contract, SCHEMA};
 use crate::query::schema::Aggregates;
 use crate::query::schema::Card;
 use crate::{
-    AGG_REQUESTS, AGGREGATES, EPISODES, FACTS, Fact, Ledger, MAIN, OnConflict, Principal, Scope,
-    Session, Store, Vis, append, decode_facts, now_micros, optional_strings, split_list, strings,
-    timestamps, ts,
+    AGG_REQUESTS, AGGREGATES, EPISODES, Fact, Ledger, MAIN, OnConflict, Principal, Scope, Session,
+    Store, Vis, append, now_micros, optional_strings, split_list, strings, timestamps, ts,
 };
 
 /// Bumped when the summariser's prompt changes meaning: part of every aggregator's name.
@@ -128,7 +127,8 @@ pub(crate) struct Ep {
 /// The engine's view of a scope on main: committed, unretracted episodes, and the facts citing them.
 pub(crate) struct View {
     pub(crate) episodes: Vec<Ep>,
-    pub(crate) facts: Vec<Fact>,
+    /// Each shared with the store's decoded rows ([`Store::fact_rows`]), not a copy.
+    pub(crate) facts: Vec<Arc<Fact>>,
 }
 
 /// The aggregate tables' reads and writes on a [`Store`] (an inherent impl until the store moved to memstore-core).
@@ -159,15 +159,10 @@ impl StoreAggregates for Store {
         let (vis, eps, facts) = tokio::try_join!(
             self.visibility(scope, MAIN),
             self.rows(&ns, EPISODES),
-            self.rows(&ns, FACTS)
+            self.fact_rows(&ns)
         )?;
         // A pass over every episode and every fact: off the async workers on a large org ([`crate::running::cpu`]).
-        let rows = eps
-            .rows
-            .iter()
-            .chain(facts.rows.iter())
-            .map(|b| b.num_rows())
-            .sum::<usize>();
+        let rows = eps.rows.iter().map(|b| b.num_rows()).sum::<usize>() + facts.len();
         Ok(crate::running::cpu(
             rows >= crate::running::CPU_ROWS,
             || {
@@ -193,18 +188,16 @@ impl StoreAggregates for Store {
                     }
                 }
                 let mut out = vec![];
-                for b in facts.rows.iter() {
-                    for (commit, f) in decode_facts(b, "source_episodes") {
-                        // A value a merge set aside for the other side's never held on main: left out, or the newest
-                        // version would be it and the value kept would read as superseded.
-                        if vis.committed.contains(&commit)
-                            && !vis.withheld(&f)
-                            && !vis.closed_by_merge(&f.fact_id)
-                            && !f.source_episodes.is_empty()
-                            && f.source_episodes.iter().all(|e| episodes.contains_key(e))
-                        {
-                            out.push(f);
-                        }
+                for (commit, f) in facts.iter() {
+                    // A value a merge set aside for the other side's never held on main: left out, or the newest
+                    // version would be it and the value kept would read as superseded.
+                    if vis.committed.contains(&**commit)
+                        && !vis.withheld(f)
+                        && !vis.closed_by_merge(&f.fact_id)
+                        && !f.source_episodes.is_empty()
+                        && f.source_episodes.iter().all(|e| episodes.contains_key(e))
+                    {
+                        out.push(f.clone());
                     }
                 }
                 View {
@@ -1106,7 +1099,7 @@ async fn summarise_scope(
                     .facts
                     .iter()
                     .filter(|f| f.source_episodes.iter().all(|e| ids.contains(e.as_str())))
-                    .cloned()
+                    .map(|f| Fact::clone(f))
                     .collect();
                 let flagged = flags(&vis, a, &facts, schema.as_deref(), &catalogs, now);
                 attempted(scope, &subject, &audience, now);
