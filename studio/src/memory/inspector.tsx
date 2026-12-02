@@ -5,7 +5,7 @@ import { ApiError, browse, call, keptBrowse, keptSearch, search } from "./api";
 import { ago, day, entityName, humanize, named, short, sourceKind, sourceTitle, when } from "./format";
 import { EntityLink, entityRef, FactText, Layout } from "./layouts";
 import { Markdown } from "./markdown";
-import { fileGroups, sessionOf, type SessionEvent } from "./session";
+import { HARNESS, harnessMark, sessionHead, shortTool, steps, type Step } from "../studio/traceSteps";
 import { useOrgLabel } from "./orgLabel";
 import { offSchemaOrigin, type OrgType } from "./schema";
 import { shapeOf } from "./shape";
@@ -858,7 +858,7 @@ function EpisodePane({
     <Loading s={s} retry={retry} rows={6}>
       {(e) => {
         const k = sourceKind(e.source);
-        const session = sessionOf(e.body);
+        const session = sessionHead(e.body);
         return (
           <section>
             <div className="head">
@@ -931,7 +931,8 @@ function EpisodePane({
             <div className="card">
               {session ? (
                 <SessionChat
-                  events={session.events}
+                  all={steps(e.body)}
+                  harness={session.harness}
                   person={e.source.split(":").find((p) => p.includes("@")) ?? ""}
                 />
               ) : (
@@ -997,34 +998,85 @@ function FilesChanged({ paths }: { paths: string[] }) {
   );
 }
 
-/** An agent session as a chat: the person's turns on the right, the agent's on the left, a speaker's run of turns
- * grouped, and what the harness did between them (a compaction, an interruption, a cut) as markers. */
-function SessionChat({ events, person }: { events: SessionEvent[]; person: string }) {
-  const runs: { k: "user" | "agent"; items: SessionEvent[] }[] = [];
+/** Initials for an avatar: a name's first two words' first letters, or a single word's first two. */
+const initials = (name: string) => {
+  const w = name.trim().split(/\s+/);
+  return (w.length > 1 ? w[0]![0]! + w[1]![0]! : (w[0] ?? "").slice(0, 2)) || "?";
+};
+
+/** A session's changed files, grouped by where they live: the project most are in (shown from its root), an agent's
+ * scratchpad, and anywhere else (home shown as `~`). */
+function fileGroups(paths: string[]) {
+  // ponytail: a project is the second folder under home (~/Desktop/<repo>); deeper layouts land in "elsewhere".
+  const ROOT = /^(\/(?:Users|home)\/[^/]+\/[^/.][^/]*\/[^/]+)\//;
+  const counts = new Map<string, number>();
+  for (const p of paths) {
+    const r = ROOT.exec(p)?.[1];
+    if (r) counts.set(r, (counts.get(r) ?? 0) + 1);
+  }
+  const root = [...counts].sort((a, b) => b[1] - a[1])[0]?.[0];
+  const project: string[] = [];
+  const scratch: string[] = [];
+  const other: string[] = [];
+  for (const p of paths) {
+    if (root && p.startsWith(`${root}/`)) project.push(p.slice(root.length + 1));
+    else if (p.includes("/scratchpad/")) scratch.push(p.replace(/^.*\/scratchpad\//, ""));
+    else other.push(p.replace(/^\/(?:Users|home)\/[^/]+/, "~"));
+  }
+  const group = (label: string, list: string[]) => ({
+    label,
+    files: list.sort().map((full) => {
+      const at = full.lastIndexOf("/") + 1;
+      return { full, dir: full.slice(0, at), name: full.slice(at) };
+    }),
+  });
+  return [
+    group(`${root?.split("/").pop() ?? ""}/`, project),
+    group("scratchpad/", scratch),
+    group("elsewhere", other),
+  ].filter((g) => g.files.length);
+}
+
+const withoutReminders = (t: string) =>
+  t.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "").trim();
+
+/** An agent session's steps as a chat: the person's turns on the right, the agent's (its words and the tools it
+ * ran, a file it wrote) on the left, a speaker's run grouped, and what the harness did between them (a
+ * compaction, an interruption) and a cut as markers. */
+function SessionChat({ all, harness, person }: { all: Step[]; harness: string; person: string }) {
   const out: React.ReactNode[] = [];
+  let run = null as { user: boolean; items: Step[] } | null;
   const flush = () => {
-    const r = runs.pop();
-    if (!r) return;
+    if (!run) return;
+    const { user, items } = run;
+    run = null;
     out.push(
-      <div key={out.length} className={`chat-run chat-${r.k}`}>
-        {r.k === "agent" && <span className="avatar">AI</span>}
+      <div key={out.length} className={`chat-run chat-${user ? "user" : "agent"}`}>
+        {!user && (
+          <span className="avatar" title={harness}>
+            {initials(harness)}
+          </span>
+        )}
         <div className="chat-bubbles">
-          {r.items.map((ev, i) =>
-            ev.k === "wrote" ? (
+          {items.map((s, i) =>
+            s.tool ? (
               <details key={i} className="chat-wrote">
                 <summary>
-                  Wrote <span className="mono">{ev.path}</span>
+                  {s.path != null ? "Wrote" : shortTool(s.tool)}{" "}
+                  <span className="mono">{s.path ?? s.text.slice(0, 120)}</span>
                 </summary>
-                <pre className="code">{ev.text}</pre>
+                <pre className="code">
+                  {s.path != null ? s.result : [s.text, s.result].filter(Boolean).join("\n→ ")}
+                </pre>
               </details>
             ) : (
               <div key={i} className="chat-bubble">
-                <Markdown text={"text" in ev ? ev.text : ""} />
+                <Markdown text={user ? withoutReminders(s.text) : s.text} />
               </div>
             ),
           )}
         </div>
-        {r.k === "user" && (
+        {user && (
           <span className="avatar" title={person || undefined}>
             {person.slice(0, 2) || "U"}
           </span>
@@ -1032,30 +1084,32 @@ function SessionChat({ events, person }: { events: SessionEvent[]; person: strin
       </div>,
     );
   };
-  for (const ev of events) {
-    const side = ev.k === "user" ? "user" : ev.k === "agent" || ev.k === "wrote" ? "agent" : null;
-    if (side) {
-      if (runs[0]?.k !== side) {
-        flush();
-        runs.push({ k: side, items: [] });
-      }
-      runs[0]!.items.push(ev);
+  for (const s of all) {
+    if (s.kind === "system") {
+      const mark = s.label === HARNESS ? harnessMark(s.text) : s.label === "cut" ? "cut" : null;
+      if (!mark) continue;
+      flush();
+      out.push(
+        mark === "compacted" ? (
+          <details key={out.length} className="chat-compact">
+            <summary className="chat-marker">Context compacted · summary</summary>
+            <pre className="code">{withoutReminders(s.text)}</pre>
+          </details>
+        ) : (
+          <div key={out.length} className="chat-marker">
+            {mark === "interrupted" ? "Request interrupted" : "Middle of a long session left out"}
+          </div>
+        ),
+      );
       continue;
     }
-    flush();
-    if (ev.k === "compact")
-      out.push(
-        <details key={out.length} className="chat-compact">
-          <summary className="chat-marker">Context compacted · summary</summary>
-          <pre className="code">{ev.text}</pre>
-        </details>,
-      );
-    else
-      out.push(
-        <div key={out.length} className="chat-marker">
-          {ev.k === "interrupt" ? "Request interrupted" : "Middle of a long session left out"}
-        </div>,
-      );
+    const user = s.kind === "user";
+    if (user && !withoutReminders(s.text)) continue;
+    if (run?.user !== user) {
+      flush();
+      run = { user, items: [] };
+    }
+    run!.items.push(s);
   }
   flush();
   return <div className="card-pad chat">{out}</div>;
