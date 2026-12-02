@@ -14142,13 +14142,25 @@ async fn telemetry_inventory(state: &State) -> Result<crate::telemetry::Envelope
     })
 }
 
-/// The advice payload, counted now (`crate::telemetry::advice`): each org's totals too once the control plane asked
-/// for rows per org.
+/// The advice payload, counted now (`crate::telemetry::advice`): this cell's, and each other cell's orgs' from that
+/// cell's newest count in its reports; each org's totals too once the control plane asked for rows per org.
 async fn telemetry_advice(state: &State) -> Result<crate::telemetry::Envelope> {
     use crate::telemetry::{CONTRACT, DeploymentId, Envelope, NoteId, Payload};
     let store = state.store.read().unwrap().clone();
     let per_org = state.per_org.load(std::sync::atomic::Ordering::Relaxed);
-    let advice = crate::telemetry::advice(&store, &NoteId::salt(), per_org).await?;
+    let others = others_reports(state).await;
+    let advice = crate::telemetry::advice(
+        &store,
+        &NoteId::salt(),
+        per_org,
+        cell::me(),
+        others
+            .iter()
+            .filter_map(|r| Some((r.cell.as_str(), r.advice.as_ref()?))),
+        cell::of_org,
+        chrono::Utc::now(),
+    )
+    .await?;
     Ok(Envelope {
         contract: CONTRACT,
         deployment: DeploymentId::from_env()?,
