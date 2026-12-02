@@ -3070,11 +3070,13 @@ const FACT_COLUMNS: &[&str] = &[
     "tags",
 ];
 
-/// A fact row of an index part, decoded: its data file, commit, the fact and its embedding.
+/// A fact row of an index part, decoded: its data file, commit, the fact and its embedding. The data file and commit
+/// are held once per batch decoded, and the fact is shared with the facts table's decoded rows when they hold the same
+/// row ([`crate::fact_rows::share`]).
 struct FactRow {
-    file: String,
-    commit: String,
-    fact: Fact,
+    file: Arc<str>,
+    commit: Arc<str>,
+    fact: Arc<Fact>,
     vec: Option<Vec<f32>>,
 }
 
@@ -3227,13 +3229,16 @@ fn decode_vecs(b: &RecordBatch) -> Result<Vec<Vec<f32>>> {
         .collect())
 }
 
-/// The bytes a decoded fact row takes in memory, about (its strings and lists, and the row itself).
+/// The bytes a decoded fact row takes in memory, about (its fact's strings and lists, the fact, and the row itself; its
+/// data file and commit are each held once for many rows). A fact shared with the facts table's decoded rows is
+/// counted here in full, and not there ([`crate::fact_rows`]), so that it counts once.
 fn row_bytes(r: &FactRow) -> usize {
     let f = &r.fact;
     let opt = |s: &Option<String>| s.as_ref().map_or(0, |s| s.capacity());
     std::mem::size_of::<FactRow>()
-        + r.file.capacity()
-        + r.commit.capacity()
+        // The fact's allocation, with the Arc's counts.
+        + std::mem::size_of::<Fact>()
+        + 16
         + f.fact_id.capacity()
         + f.entity.capacity()
         + f.predicate.capacity()
@@ -3269,11 +3274,24 @@ fn hold_rows(ds: &Dataset) {
 }
 
 fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
-    let file = crate::strings(b, "data_file");
+    // Each data file once for the batch: a row's is its whole key (path and delete files).
+    let mut files: HashMap<String, Arc<str>> = HashMap::new();
+    let file: Vec<Arc<str>> = crate::strings(b, "data_file")
+        .into_iter()
+        .map(|f| match files.get(&f) {
+            Some(held) => held.clone(),
+            None => {
+                let held: Arc<str> = Arc::from(f.as_str());
+                files.insert(f, held.clone());
+                held
+            }
+        })
+        .collect();
     let vecs = b
         .column_by_name("vec")
         .map(|c| c.as_fixed_size_list().clone());
-    Ok(crate::decode_facts(b, "sources")
+    let (rows, _) = crate::fact_rows::share(crate::decode_facts(b, "sources"));
+    Ok(rows
         .into_iter()
         .enumerate()
         .map(|(i, (commit, fact))| FactRow {
@@ -3422,8 +3440,8 @@ pub async fn scan_each(
             let rows = keyed_rows(ds, ids.clone()).await?;
             for id in &ids {
                 let r = &rows[id];
-                if current.contains(&r.file) && filter.matches(&r.fact) {
-                    each(r.commit.clone(), r.fact.clone());
+                if current.contains(&*r.file) && filter.matches(&r.fact) {
+                    each(r.commit.to_string(), Fact::clone(&r.fact));
                 }
             }
             continue;
@@ -4925,7 +4943,7 @@ async fn ranked(
     let take = |rows: &[(Arc<FactRow>, Option<f32>)], signal: Option<usize>| {
         let mut prepared = prepared.lock().unwrap();
         for (row, x) in rows {
-            if !current.contains(&row.file) {
+            if !current.contains(&*row.file) {
                 continue;
             }
             let known = known.get(&(Arc::as_ptr(row) as usize)).copied();
@@ -5595,8 +5613,8 @@ pub async fn key_lookup(store: &Store, scope: &Scope, key: Key<'_>) -> Result<Ve
             let r = &rows[id];
             // Re-check the real fields: a value containing the separator could otherwise
             // make one key column value collide with another key's.
-            if current.contains(&r.file) && key.matches(&r.fact) {
-                out.push((r.commit.clone(), r.fact.clone()));
+            if current.contains(&*r.file) && key.matches(&r.fact) {
+                out.push((r.commit.to_string(), Fact::clone(&r.fact)));
             }
         }
     }

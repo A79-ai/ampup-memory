@@ -16,8 +16,15 @@
 //! They are held within a budget of their own ([`budget`]), never the table cache's: a decode never makes the table
 //! cache drop a scope's tables. Past it, the scopes read least recently lose their decoded rows first, never the one
 //! being read.
+//!
+//! The search index holds a copy of the same rows (`search::rows`: every row of its parts held whole), decoded from
+//! the index's own files. Both decodes pass their facts through one pool ([`share`]): a fact decoded while an equal
+//! one is held by either is that one, so a row held by both is held once. The pool only ever hands a decoder a fact
+//! equal to the one it just decoded itself, never answers a read, and keeps nothing alive (its entries are weak):
+//! each holder keeps its own invalidation, and every reader its own filters, exactly as before.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -27,6 +34,89 @@ use crate::{Fact, Store, decode_facts};
 
 /// One row of the facts table as stored: the commit that wrote it, and its fact as written (no reader's view of it).
 pub type DecodedFact = (Arc<str>, Arc<Fact>);
+
+/// Every fact decoded from a row of the facts table or of the search index and held by someone now, by a hash of what
+/// tells one row from another (its commit, id and end), held weakly ([`share`]). A dead entry still pins its fact's
+/// allocation (not its strings, about 400 bytes), so they are swept: once there are twice as many entries as were live
+/// at the last sweep, and at a memory report that finds more than a tenth of them dead.
+struct Pool {
+    by: HashMap<u64, Weak<Fact>>,
+    /// Entries live after the last sweep.
+    swept: usize,
+}
+
+static POOL: std::sync::LazyLock<Mutex<Pool>> = std::sync::LazyLock::new(|| {
+    Mutex::new(Pool {
+        by: HashMap::new(),
+        swept: 0,
+    })
+});
+
+impl Pool {
+    fn sweep(&mut self) {
+        self.by.retain(|_, w| w.strong_count() > 0);
+        if self.by.capacity() > 2 * self.by.len() {
+            self.by.shrink_to_fit();
+        }
+        self.swept = self.by.len();
+    }
+}
+
+/// `decoded` (one batch of rows, of the facts table or of the search index, as [`decode_facts`] gives them) as shared
+/// rows: each commit id held once for the batch, and each fact the one another decode already holds when that one is
+/// equal to it (the same row, decoded from the table or from the index), else this one, shared in turn. Only a fact
+/// equal in every field is shared, so what a reader of either decode sees is what it would have decoded itself.
+/// Returns the rows and the bytes of the batch's commit ids.
+pub(crate) fn share(decoded: Vec<(String, Fact)>) -> (Vec<DecodedFact>, usize) {
+    let mut commits: HashMap<String, Arc<str>> = HashMap::new();
+    // Built into a vector of its own size: collected from `decoded` in place, it would keep that one's far larger
+    // buffer (a whole fact per row) for these two pointers per row.
+    let mut rows: Vec<DecodedFact> = Vec::with_capacity(decoded.len());
+    let mut pool = POOL.lock().unwrap();
+    for (c, f) in decoded {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (c.as_str(), f.fact_id.as_str(), f.valid_to).hash(&mut h);
+        let key = h.finish();
+        let fact = match pool.by.get(&key).and_then(Weak::upgrade) {
+            Some(held) if *held == f => held,
+            _ => {
+                let fact = Arc::new(f);
+                pool.by.insert(key, Arc::downgrade(&fact));
+                fact
+            }
+        };
+        let c = match commits.get(&c) {
+            Some(c) => c.clone(),
+            None => {
+                let shared: Arc<str> = Arc::from(c.as_str());
+                commits.insert(c, shared.clone());
+                shared
+            }
+        };
+        rows.push((c, fact));
+    }
+    if pool.by.len() > 2 * pool.swept.max(1 << 16) {
+        pool.sweep();
+    }
+    let bytes = commits.keys().map(|c| c.len() + 16).sum();
+    (rows, bytes)
+}
+
+/// The pool's entries and roughly the bytes its map takes, for the memory log: swept first when every 64th entry says
+/// more than a tenth are dead.
+pub(crate) fn pool_report() -> (usize, usize) {
+    let mut pool = POOL.lock().unwrap();
+    let (mut n, mut dead) = (0, 0);
+    for w in pool.by.values().step_by(64) {
+        n += 1;
+        dead += usize::from(w.strong_count() == 0);
+    }
+    if dead * 10 > n {
+        pool.sweep();
+    }
+    // A key, a weak pointer and a control byte a slot.
+    (pool.by.len(), pool.by.capacity() * 17)
+}
 
 /// Every row of one snapshot of a namespace's facts table, decoded, in the snapshot's order.
 pub struct FactRows {
@@ -76,10 +166,6 @@ struct Decoded {
 impl Decoded {
     fn bytes(&self) -> usize {
         self.chunks.values().map(|c| c.bytes).sum()
-    }
-
-    fn rows(&self) -> usize {
-        self.chunks.values().map(|c| c.rows.len()).sum()
     }
 }
 
@@ -143,18 +229,41 @@ impl Held {
         }
     }
 
-    /// What is held, for the server's memory log.
+    /// What is held, for the server's memory log. A fact the search index's rows hold too ([`share`]) is sized there,
+    /// not here, so it counts once: estimated from every 20th fact, and a fact held by anyone else (a read under way)
+    /// counts as shared until they let it go.
     pub(crate) fn report(&self) -> String {
-        let mut by = self.by_ns.lock().unwrap();
-        prune(&mut by);
-        let (rows, bytes) = by
-            .values()
-            .fold((0, 0), |(r, b), d| (r + d.rows(), b + d.bytes()));
-        crate::metrics::sized_part("decoded facts", bytes);
+        // The chunks taken out under the lock (a handle on each), then sampled without it.
+        let (scopes, chunks) = {
+            let mut by = self.by_ns.lock().unwrap();
+            prune(&mut by);
+            let chunks: Vec<(Arc<Vec<DecodedFact>>, usize)> = by
+                .values()
+                .flat_map(|d| d.chunks.values().map(|c| (c.rows.clone(), c.bytes)))
+                .collect();
+            (by.len(), chunks)
+        };
+        let (mut rows, mut bytes, mut shared) = (0, 0, 0);
+        for (held, b) in &chunks {
+            let (mut n, mut others) = (0, 0);
+            for (_, f) in held.iter().step_by(20) {
+                n += 1;
+                // Held by someone besides this chunk.
+                others += usize::from(Arc::strong_count(f) > 1);
+            }
+            rows += held.len();
+            bytes += b;
+            shared += (b * others).checked_div(n).unwrap_or(0);
+        }
+        let (pooled, pool_bytes) = pool_report();
+        crate::metrics::sized_part("decoded facts", bytes - shared.min(bytes));
+        crate::metrics::sized_part("shared facts pool", pool_bytes);
         format!(
-            "decoded facts {} scopes {rows} rows ~{} MB",
-            by.len(),
-            bytes >> 20
+            "decoded facts {scopes} scopes {rows} rows ~{} MB (~{} MB of it the search index's rows too, sized there), \
+             shared facts pool {pooled} ({} MB)",
+            bytes >> 20,
+            shared >> 20,
+            pool_bytes >> 20
         )
     }
 }
@@ -207,32 +316,16 @@ fn fact_bytes(f: &Fact) -> usize {
         + std::mem::size_of::<DecodedFact>()
 }
 
-/// `b` decoded, each commit id held once per batch.
+/// `b` decoded, each commit id held once per batch and each fact shared with the search index's copy ([`share`]).
 fn decode(b: &RecordBatch) -> Chunk {
-    let mut commits: HashMap<String, Arc<str>> = HashMap::new();
-    let decoded = decode_facts(b, "source_episodes");
-    // Built into a vector of its own size: collected from `decoded` in place, it would keep that one's far larger
-    // buffer (a whole fact per row) for these two pointers per row.
-    let mut rows: Vec<DecodedFact> = Vec::with_capacity(decoded.len());
-    for (c, f) in decoded {
-        let c = match commits.get(&c) {
-            Some(c) => c.clone(),
-            None => {
-                let shared: Arc<str> = Arc::from(c.as_str());
-                commits.insert(c, shared.clone());
-                shared
-            }
-        };
-        rows.push((c, Arc::new(f)));
-    }
+    let (rows, commit_bytes) = share(decode_facts(b, "source_episodes"));
     // Every 20th fact sized, as the answer log's decoded rows are.
     let (mut n, mut sampled) = (0, 0);
     for (_, f) in rows.iter().step_by(20) {
         n += 1;
         sampled += fact_bytes(f);
     }
-    let bytes = (sampled * rows.len()).checked_div(n).unwrap_or(0)
-        + commits.keys().map(|c| c.len() + 16).sum::<usize>();
+    let bytes = (sampled * rows.len()).checked_div(n).unwrap_or(0) + commit_bytes;
     Chunk {
         columns: b.columns().iter().map(Arc::downgrade).collect(),
         rows: Arc::new(rows),

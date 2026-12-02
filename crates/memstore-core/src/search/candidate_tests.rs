@@ -11,7 +11,7 @@ fn row(commit: &str, value: &str, vector: Option<Vec<f32>>) -> Arc<FactRow> {
     Arc::new(FactRow {
         file: "current-file".into(),
         commit: commit.into(),
-        fact,
+        fact: Arc::new(fact),
         vec: vector,
     })
 }
@@ -49,7 +49,7 @@ fn repeated_lists_prepare_each_physical_row_once_and_keep_each_lists_distance() 
         ] {
             for row in &rows {
                 // Independent uncached reference: fixed 2-D query [1, 1].
-                let expected = (row.commit == "visible").then(|| {
+                let expected = (&*row.commit == "visible").then(|| {
                     let distance = if keyword {
                         row.vec
                             .as_ref()
