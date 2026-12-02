@@ -4777,11 +4777,20 @@ struct PendingCommit {
     scope: Scope,
     branch: String,
     actor: String,
-    episodes: Vec<Episode>,
+    /// Shared with the caller where it asked for that ([`Store::commit_shared`]), copied otherwise.
+    episodes: Arc<[Episode]>,
     facts: Vec<Fact>,
     extractions: Vec<Extraction>,
     closures: Vec<Closure>,
     done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
+    /// Whose catalog loads its commit counts as ([`crate::loads::caller`]), and whether that caller is a request
+    /// someone waits on: the leader runs in a task of its own, which keeps no caller's name.
+    caller: &'static str,
+    request: bool,
+    /// Dropped before it starts if its caller has gone by then ([`Store::commit_shared`]'s, a bulk write its sender
+    /// sends again when it hears nothing). Any other commit lands once queued, whoever is left to hear it: a hook's
+    /// session end gives up waiting long before a slow commit lands, and counts on it landing.
+    leave_if_gone: bool,
     /// Its room under the deployment cap, counted once this commit lands and given back if it fails.
     capped: Option<workspace::CapReservation>,
     /// Its room under its workspace's caps, held until it settles.
@@ -4859,8 +4868,8 @@ async fn timed<F: std::future::Future<Output = Result<()>>>(
 const SLOW_COMMIT: Duration = Duration::from_secs(2);
 
 /// The group-commit leader's hold on the queue. The leader runs in a task of its own, so a caller that
-/// goes away (an HTTP client that disconnects) cancels neither its commit nor the ones queued with it.
-/// Disarmed when the leader stops with the queue empty; a leader that stops otherwise (a panic) drops
+/// goes away (an HTTP client that disconnects) cancels neither its commit nor the ones queued with it, but for a
+/// bulk write still waiting its turn ([`Store::commit_shared`]), dropped when the leader takes it. Disarmed when the leader stops with the queue empty; a leader that stops otherwise (a panic) drops
 /// whatever is still queued, so those writers hear it at once rather than waiting for the next commit
 /// to lead, and any lock a queued commit holds (the deployment cap's) is released.
 struct LeaderGuard {
@@ -6253,6 +6262,23 @@ impl Store {
         self.commit_on(scope, MAIN, actor, episodes, facts).await
     }
 
+    /// [`Store::commit`] of episodes the commit queue holds without copying them: a bulk write (an ingest of record
+    /// bodies) is held once while it waits for its turn. The caller keeps them to read on.
+    pub async fn commit_shared(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        episodes: Arc<[Episode]>,
+        facts: &[Fact],
+    ) -> Result<String> {
+        episode_types::check_stored(&episodes)?;
+        let id = self
+            .commit_shared_full(scope, MAIN, actor, episodes, facts, &[], &[], None, true)
+            .await?;
+        self.content_written(scope);
+        Ok(id)
+    }
+
     /// Same as [`Store::commit`], on a named branch. Every episode must be of an episode type
     /// ([`episode_types::check`]), but for the engine's own documents: nothing untyped is committed.
     pub async fn commit_on(
@@ -6832,6 +6858,36 @@ impl Store {
         closures: &[Closure],
         adds: Option<&schema::Schema>,
     ) -> Result<String> {
+        self.commit_shared_full(
+            scope,
+            branch,
+            actor,
+            episodes.into(),
+            facts,
+            extractions,
+            closures,
+            adds,
+            false,
+        )
+        .await
+    }
+
+    /// [`Store::commit_full`] of episodes the caller shares with the commit queue rather than copies into it: a
+    /// large batch (an ingest of record bodies) is held once while it waits for its turn, not twice.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_shared_full(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        shared: Arc<[Episode]>,
+        facts: &[Fact],
+        extractions: &[Extraction],
+        closures: &[Closure],
+        adds: Option<&schema::Schema>,
+        leave_if_gone: bool,
+    ) -> Result<String> {
+        let episodes: &[Episode] = &shared;
         let _writes = RequestWrites::to(scope);
         self.check_fence()?;
         validate_write(episodes, facts)?;
@@ -6883,7 +6939,7 @@ impl Store {
                 scope: scope.clone(),
                 branch: branch.to_string(),
                 actor: actor.to_string(),
-                episodes: episodes.to_vec(),
+                episodes: shared.clone(),
                 facts: facts.to_vec(),
                 extractions: extractions.to_vec(),
                 closures: closures.to_vec(),
@@ -6892,6 +6948,9 @@ impl Store {
                 _workspace,
                 fence: self.fence.clone(),
                 queued_at: Instant::now(),
+                caller: crate::loads::caller(),
+                request: crate::loads::is_request(),
+                leave_if_gone,
             });
             !std::mem::replace(&mut g.leading, true)
         };
@@ -7362,6 +7421,20 @@ impl Store {
                 }
                 std::mem::take(&mut g.queue)
             };
+            // A bulk write whose caller went away while it waited (an ingest whose client disconnected) is dropped
+            // before it starts, with what it holds: its sender heard nothing, so sends it again, and an episode's id is
+            // its content's, so one that did land is held as sent and not written again. One under way lands.
+            let (batch, gone): (Vec<_>, Vec<_>) = batch
+                .into_iter()
+                .partition(|p| !(p.leave_if_gone && p.done.is_closed()));
+            if !gone.is_empty() {
+                eprintln!(
+                    "group commit: {} queued commits ({} episodes) dropped, their callers gone",
+                    gone.len(),
+                    gone.iter().map(|p| p.episodes.len()).sum::<usize>()
+                );
+            }
+            drop(gone);
             // A commit whose store may no longer write (its server lost the writer lease while it waited
             // its turn) is refused now, not written.
             let (batch, refused): (Vec<_>, Vec<_>) = batch
@@ -7373,6 +7446,12 @@ impl Store {
             if batch.is_empty() {
                 continue;
             }
+            // Its loads count as its callers' (a request's when any of them is one), and never wait out the pacing
+            // or a pause meant for background loops: every commit queued meanwhile waits on this one.
+            let caller = match batch.iter().any(|p| p.request) {
+                true => "request",
+                false => batch[0].caller,
+            };
             let ids: Vec<String> = batch
                 .iter()
                 .map(|_| uuid::Uuid::new_v4().to_string())
@@ -7385,10 +7464,10 @@ impl Store {
                 .unwrap_or_default();
             let mut took = CommitTimes::default();
             let started = Instant::now();
-            let result = self
-                .commit_batch(&batch, &ids, &mut took)
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let result =
+                crate::loads::committing(caller, self.commit_batch(&batch, &ids, &mut took))
+                    .await
+                    .map_err(|e| format!("{e:#}"));
             took.say(&batch, waited, started.elapsed(), result.is_ok());
             // An owner's refusal is one commit's, not its batch's: the others (another org's write, say) are
             // committed again one at a time, and only what the owner holds is refused. Each under a new id: the
@@ -7400,10 +7479,13 @@ impl Store {
                     for (p, id) in batch.iter().zip(ids.iter_mut()) {
                         *id = uuid::Uuid::new_v4().to_string();
                         each.push(
-                            self.commit_batch(
-                                std::slice::from_ref(p),
-                                std::slice::from_ref(id),
-                                &mut CommitTimes::default(),
+                            crate::loads::committing(
+                                caller,
+                                self.commit_batch(
+                                    std::slice::from_ref(p),
+                                    std::slice::from_ref(id),
+                                    &mut CommitTimes::default(),
+                                ),
                             )
                             .await
                             .map_err(|e| format!("{e:#}")),
@@ -7541,7 +7623,7 @@ impl Store {
                 return None;
             }
             let own: HashSet<&str> = p.episodes.iter().map(|e| e.episode_id.as_str()).collect();
-            for e in &p.episodes {
+            for e in p.episodes.iter() {
                 if e.document.is_some()
                     || episode_types::engine_source(&e.source)
                     || !ids.insert(e.episode_id.as_str())
@@ -7597,12 +7679,48 @@ impl Store {
         let started = Instant::now();
         // Where a slow append went ([`LedgerSteps`]), said once it lands or fails.
         let mut steps = LedgerSteps::default();
+        // Per scope: its ledger as the last attempt read it ([`Ledger::fingerprint`]), when every owner check of its
+        // commits passed there. The ledger table holds every scope's commits, so most lost compare-and-sets are
+        // another scope's append: this scope's ledger is then the one checked, and with it everything the check
+        // reads (the governance events, proposals and approvals are commits on it; every table row it weighs is a
+        // commit's, and a commit's rows are written before its ledger row). The checks are not run again for it.
+        // A scope whose ledger moved is checked again in full, as is every scope after the ledger was rewritten.
+        let mut passed: HashMap<String, [u8; 32]> = HashMap::new();
+        let oracle = governance::governance_oracle();
         for attempt in 0u32.. {
             steps.attempts = attempt + 1;
             let at = Instant::now();
             let snap = self.ledger_now().await?;
             steps.snapshot += at.elapsed();
             let mut ledgers: HashMap<&str, Ledger> = HashMap::new();
+            // Each scope this batch commits to main in, its ledger as read now, before the batch's rows go on it.
+            let mut prints: HashMap<&str, [u8; 32]> = HashMap::new();
+            for (_, ns, branch, _, _) in entries {
+                if *branch == MAIN && !prints.contains_key(ns.as_str()) {
+                    let ledger = ledgers
+                        .entry(ns.as_str())
+                        .or_insert_with(|| self.ledger_of(&snap.rows, ns));
+                    prints.insert(ns.as_str(), ledger.fingerprint());
+                }
+            }
+            // The scopes whose checks passed on their ledger as it still is. Under the governance oracle they are run
+            // again all the same, and one refused where it was kept is said and fails the commit.
+            let kept: HashSet<&str> = prints
+                .iter()
+                .filter(|(ns, p)| passed.get(**ns) == Some(*p))
+                .map(|(ns, _)| *ns)
+                .collect();
+            if attempt > 0 {
+                steps.kept += kept.len() as u32;
+                steps.moved += prints
+                    .keys()
+                    .filter(|ns| passed.contains_key(**ns) && !kept.contains(**ns))
+                    .count() as u32;
+            }
+            let skip: HashSet<&str> = match oracle {
+                true => HashSet::new(),
+                false => kept.clone(),
+            };
             // One owner check per scope for all of the batch's commits to main: when none of them touches what an
             // owner holds (the usual case), that one check clears them all, not one check each inside this
             // compare-and-set. Otherwise each is checked on its own below, so only the commit an owner holds is
@@ -7619,6 +7737,10 @@ impl Store {
                 }
             }
             for (ns, (scope, ids)) in &to_main {
+                if skip.contains(*ns) {
+                    cleared.insert(ns);
+                    continue;
+                }
                 if ids.len() < 2 {
                     continue;
                 }
@@ -7664,6 +7786,15 @@ impl Store {
                     steps.checked(ns, at.elapsed(), timed.marks);
                     if checked.is_err() {
                         steps.say(started.elapsed(), "refused");
+                        if kept.contains(ns.as_str()) {
+                            eprintln!(
+                                "governance oracle: commit {id} in {ns} passed its owner check, was refused on the same \
+                                 ledger after a lost compare-and-set"
+                            );
+                            anyhow::bail!(
+                                "governance oracle: an owner check kept over a retry was refused when run again"
+                            );
+                        }
                     }
                     checked?;
                 }
@@ -7694,6 +7825,9 @@ impl Store {
                 ("recorded_at", ts(times)),
                 ("parents", s(parents)),
             ];
+            // Every check run here passed (a refusal returned above): kept for the next attempt.
+            let passed_now: HashMap<String, [u8; 32]> =
+                prints.iter().map(|(ns, p)| (ns.to_string(), *p)).collect();
             let at = Instant::now();
             let appended = self
                 .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
@@ -7705,9 +7839,18 @@ impl Store {
                     steps.say(started.elapsed(), "landed");
                     return Ok(());
                 }
-                // A lost race, or the ledger renamed aside by a rewrite under this commit.
+                // A lost race, or the ledger renamed aside by a rewrite under this commit. A rewrite may change
+                // what a scope holds without a ledger row of its own: every check is run again after one.
                 Err(e)
-                    if attempt < 200 && (is_commit_conflict(&e) || self.ledger_aside().await) =>
+                    if attempt < 200 && {
+                        let lost = is_commit_conflict(&e);
+                        let aside = !lost && self.ledger_aside().await;
+                        passed = match lost {
+                            true => passed_now,
+                            false => HashMap::new(),
+                        };
+                        lost || aside
+                    } =>
                 {
                     let ms = 5
                         + (uuid::Uuid::new_v4().as_u128() % 50) as u64
@@ -8147,23 +8290,22 @@ impl Store {
             // Same body, same path: rewriting it is idempotent. Bounded concurrency: a large
             // batch must not open thousands of connections to the object store at once.
             // Owned inputs per future (not a closure over borrows) keep the commit future
-            // `Send` for every lifetime, so it can be spawned.
-            let writes: Vec<_> = episodes
-                .iter()
-                .map(|e| {
-                    let (io, path) = (table.file_io().clone(), body_path(&table, &e.episode_id));
-                    let (id, body) = (e.episode_id.clone(), Bytes::from(e.body.clone()));
-                    async move {
-                        with_retries(|| async {
-                            io.new_output(path.clone())?
-                                .write(body.clone())
-                                .await
-                                .with_context(|| format!("write body of episode {id}"))
-                        })
-                        .await
-                    }
-                })
-                .collect();
+            // `Send` for every lifetime, so it can be spawned. Each body is copied for its write as the write
+            // starts, so at most as many copies as writes under way are held, never the whole batch's at once.
+            let writes = (0..episodes.len()).map(|i| {
+                let e = episodes[i];
+                let (io, path) = (table.file_io().clone(), body_path(&table, &e.episode_id));
+                let (id, body) = (e.episode_id.clone(), Bytes::from(e.body.clone()));
+                async move {
+                    with_retries(|| async {
+                        io.new_output(path.clone())?
+                            .write(body.clone())
+                            .await
+                            .with_context(|| format!("write body of episode {id}"))
+                    })
+                    .await
+                }
+            });
             futures::stream::iter(writes)
                 .buffer_unordered(64)
                 .try_collect::<Vec<_>>()
@@ -13354,6 +13496,36 @@ impl Ledger {
         Ledger::of(rows)
     }
 
+    /// A digest of its rows: two reads of a scope's ledger with the same digest hold the same commits, branches,
+    /// parents and times, so anything worked out from one holds for the other. Taken over the rows sorted, since a
+    /// read of the ledger table may list the same rows in another order (its files are held by name, unordered).
+    fn fingerprint(&self) -> [u8; 32] {
+        let mut rows: Vec<&LedgerRow> = self.rows.iter().collect();
+        rows.sort_unstable_by(|a, b| {
+            (&a.commit_id, &a.branch, &a.parents, a.recorded_at).cmp(&(
+                &b.commit_id,
+                &b.branch,
+                &b.parents,
+                b.recorded_at,
+            ))
+        });
+        let mut h = Sha256::new();
+        h.update((rows.len() as u64).to_le_bytes());
+        for r in rows {
+            for s in [&r.commit_id, &r.branch] {
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            h.update((r.parents.len() as u64).to_le_bytes());
+            for p in &r.parents {
+                h.update((p.len() as u64).to_le_bytes());
+                h.update(p.as_bytes());
+            }
+            h.update(r.recorded_at.to_le_bytes());
+        }
+        h.finalize().into()
+    }
+
     fn of(rows: Vec<LedgerRow>) -> Ledger {
         Ledger {
             rows,
@@ -15003,6 +15175,10 @@ struct LedgerSteps {
     snapshot: Duration,
     owners: Duration,
     append: Duration,
+    /// On the attempts after the first, the scopes whose owner checks were kept (their ledger unchanged) and those
+    /// checked again (their ledger moved).
+    kept: u32,
+    moved: u32,
     /// The slowest owner check's scope, its steps as ms since it began, and how long it took.
     slowest: Option<(String, String, u128)>,
 }
@@ -15029,8 +15205,15 @@ impl LedgerSteps {
             }
             _ => String::new(),
         };
+        let retried = match self.attempts > 1 {
+            true => format!(
+                ", owner checks kept on {} retries of a scope, run again on {} (the scope's ledger moved)",
+                self.kept, self.moved
+            ),
+            false => String::new(),
+        };
         eprintln!(
-            "ledger append {how} in {} ms over {} attempts: snapshot {} ms, ledger rows and heads {} ms, owner checks {} ms, append {} ms{slowest}",
+            "ledger append {how} in {} ms over {} attempts: snapshot {} ms, ledger rows and heads {} ms, owner checks {} ms, append {} ms{retried}{slowest}",
             took.as_millis(),
             self.attempts,
             self.snapshot.as_millis(),

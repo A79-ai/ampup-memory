@@ -58,6 +58,7 @@ pub mod studio;
 mod tenants;
 mod unsubscribe;
 mod upload;
+mod write_budget;
 pub mod writer;
 
 /// Rebuild the catalog this often (`AMPUP_MEMORY_CATALOG_REFRESH_SECS`, default 300): inside SPCS its session
@@ -4595,6 +4596,8 @@ async fn ingest_episodes(
         crate::episode_types::check(&ep).map_err(|e| bad(format!("episodes[{i}]: {e:#}")))?;
         episodes.push(ep);
     }
+    // The episodes hold all the request said: its parsed form goes now, not after the commit it would wait through.
+    drop(req);
     let store = state.store.read().unwrap().clone();
     // The first write to a fresh deployment creates its tables; a failure is retried on the next one. An
     // org's or team's scope was made when the request resolved it.
@@ -4624,26 +4627,33 @@ async fn ingest_episodes(
     // What main holds already just as sent (a connector sending its records again) isn't written again: taken,
     // with nothing to write. Each write of one would make the next read look again at what it holds.
     let as_is = store.held_as_is(scope, &episodes, &replaces).await?;
-    let (same, mut episodes): (Vec<Episode>, Vec<Episode>) = episodes
+    let (same, episodes): (Vec<Episode>, Vec<Episode>) = episodes
         .into_iter()
         .partition(|e| as_is.same.contains(&e.episode_id));
+    // Shared with the commit queue while they wait their turn, not copied into it.
+    let mut episodes: std::sync::Arc<[Episode]> = episodes.into();
     if !episodes.is_empty()
-        && let Err(e) = store.commit(scope, actor, &episodes, &[]).await
+        && let Err(e) = store
+            .commit_shared(scope, actor, episodes.clone(), &[])
+            .await
     {
         if !crate::governance::OwnerApprovalRequired::refused(&e) {
             return Err(refused(e));
         }
-        let all = std::mem::take(&mut episodes);
-        for ep in all {
+        let mut landed = Vec::with_capacity(episodes.len());
+        for ep in episodes.iter() {
             match store
-                .commit(scope, actor, std::slice::from_ref(&ep), &[])
+                .commit(scope, actor, std::slice::from_ref(ep), &[])
                 .await
             {
-                Ok(_) => episodes.push(ep),
-                Err(e) if crate::governance::OwnerApprovalRequired::refused(&e) => held.push(ep),
+                Ok(_) => landed.push(ep.clone()),
+                Err(e) if crate::governance::OwnerApprovalRequired::refused(&e) => {
+                    held.push(ep.clone())
+                }
                 Err(e) => return Err(refused(e)),
             }
         }
+        episodes = landed.into();
         // The readers a held one drops lose it now; only the widening waits.
         if !held.is_empty() {
             store.revoke_held(scope, actor, &held).await?;
@@ -7155,6 +7165,26 @@ async fn handle(
             req.headers().clone(),
         )
     });
+    // A write is charged its body's size (or what its route may take, where the length isn't said) before the body is
+    // read, and holds it until answered ([`write_budget`]); one that finds no room is answered 429, unread.
+    let writes = ingest
+        || remember_route
+        || learn_route
+        || transcripts_route
+        || (sessions_route && path == "/sessions/end");
+    let _admitted = match writes {
+        true => {
+            let said = req
+                .headers()
+                .get(hyper::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+            match write_budget::admit(&path, said.unwrap_or(max_body)).await {
+                Some(a) => Some(a),
+                None => return Ok(write_budget::full()),
+            }
+        }
+        false => None,
+    };
     let body = http_body_util::Limited::new(req.into_body(), max_body)
         .collect()
         .await;
