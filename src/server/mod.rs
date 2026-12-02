@@ -833,6 +833,11 @@ pub async fn serve_with(
         };
         state.background("sources", crate::sources::run(dir, acl, write));
     }
+    // What held keys wrote and is due (a session of an auto-approved app open 6 hours) is approved on a timer too, not
+    // only when the next held write arrives (`held`).
+    if state.held.is_some() && state.loopback_only {
+        state.background("held", held::sweep_every(state.clone()));
+    }
     if let Some(outbox) = crate::telemetry::Outbox::from_env()? {
         // The last limits answered hold until the control plane answers again.
         if let Some(l) = outbox.saved_limits() {

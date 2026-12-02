@@ -24,11 +24,13 @@
 //! have written it: a note at once (dated then), a session at its end, or once it has been open [`OPEN_AUTO_HOURS`]
 //! hours (an app may never end one). What the check flags waits for the person. Turning it on approves what already
 //! waits from that app the same way, but for sessions still open under that age. Sessions open that long are found
-//! lazily: on the next held write of any app's and the next `held_list` or `held_auto`.
+//! every [`SWEEP_EVERY`] ([`sweep_every`]), and on the next held write of any app's and the next `held_list` or
+//! `held_auto`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -46,6 +48,8 @@ const SESSION: &str = "session";
 const AUTO_FILE: &str = "auto.json";
 /// How long an app's held session may stay open before it is approved automatically, where its app's writes are.
 pub(super) const OPEN_AUTO_HOURS: i64 = 6;
+/// How often a local server looks for what waits and is due ([`sweep_every`]).
+const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
 /// Which apps' writes are approved automatically (`held_auto`): every app's, or those named (held keys' names).
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -751,6 +755,30 @@ fn check_later(state: &Arc<State>, store: &Store, who: &Principal, via: &SignIn,
         }
         q.release(&item.id);
     });
+}
+
+/// [`sweep`] every [`SWEEP_EVERY`], as the local caller, for as long as the server runs: a session of an app whose
+/// writes are approved automatically is approved once it has been open [`OPEN_AUTO_HOURS`] hours, without waiting
+/// for another held write or a `held_list`. A local server's alone (`serve --local`, which keeps the queue).
+pub(super) async fn sweep_every(state: Arc<State>) {
+    // The local caller, as a request on the local port is (`SignIn::local_admin`).
+    let groups: Vec<&str> = state.groups.iter().map(String::as_str).collect();
+    let who = Principal::new(super::SERVICE_PRINCIPAL, &groups);
+    let via = SignIn {
+        local_admin: state.scope.org_name().map(String::from),
+        ..Default::default()
+    };
+    loop {
+        tokio::time::sleep(SWEEP_EVERY).await;
+        if !state.writer.holds() {
+            continue;
+        }
+        let store = state.store.read().unwrap().clone();
+        let (approved, _flagged) = sweep(&state, &store, &who, &via).await;
+        for id in approved {
+            eprintln!("held: {id} approved automatically");
+        }
+    }
 }
 
 /// [`sweep`] in the background, where the person approves some app's writes automatically: an app's call doesn't

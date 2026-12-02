@@ -15,6 +15,7 @@
 //! - `front/local/`: the leaf the local CA issued (`leaf.pem`, `leaf.key` 0600).
 //! - `front/acme/`: the ACME account (`account.json`, 0600), the certificate (`cert.pem`, `key.pem` 0600) and what
 //!   happened last (`state.json`: when it was issued, when it renews, the last error).
+//! - `held/notified.json`: the flagged held writes already told of ([`crate::held`]), beside the engine's queue.
 
 pub mod acme;
 pub mod ca;
@@ -479,6 +480,8 @@ pub fn serve(flags: ServeFlags) -> Result<()> {
     let _lock = take_lock(&dir)?;
     // The front keeps the engine serving: started when it isn't (after a reboot), again when it stops.
     crate::supervise::spawn(dir.clone());
+    // Each held write the engine's check flagged is told of once.
+    crate::held::spawn(dir.clone(), engine_port);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

@@ -17,6 +17,7 @@ pub mod apps;
 mod engine;
 mod files;
 pub mod front;
+mod held;
 pub mod oauth;
 mod origins;
 mod supervise;
@@ -45,6 +46,8 @@ It runs as its own process, never inside `serve`, and only on a data directory s
 (personal.json). It also keeps the engine serving: it starts it when it isn't (after a reboot) and again when it
 stops, with backoff, in a clean environment with the keyed port; it stands aside while a backup, restore, import or
 setup holds the start lock, and where the engine's own launchd or systemd service serves the directory.
+It tells you of each write a paired app sent that the engine's safety check flagged, once (a notification on macOS,
+a log line; `ampup-memory held list` shows it).
 Flags given are saved in <dir>/front.json, so `front` alone (and the launchd agent) runs with them.
 --install writes the launchd agent and says how to load it; it doesn't serve.";
 
