@@ -221,14 +221,17 @@ pub async fn facts(
             .await?;
         (found.into_iter().map(Arc::new).collect(), None)
     };
+    crate::phases::mark("facts read");
     // What follows passes over every fact read, seconds of CPU on a large org (Home's week reads a month of them): off
     // the async workers ([`crate::running::cpu`]).
     let many = found.len() >= crate::running::CPU_ROWS;
-    crate::running::cpu(many, || {
+    let page = crate::running::cpu(many, || {
         page_of(
             found, session, who, req, &eps, notes, &types, &text, oldest, &after, limit,
         )
-    })
+    });
+    crate::phases::mark("page cut");
+    page
 }
 
 /// [`facts`]' page of `found`, on this thread.

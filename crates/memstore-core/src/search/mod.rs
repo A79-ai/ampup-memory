@@ -3396,6 +3396,16 @@ fn keyed(filter: &Filter) -> bool {
     }
 }
 
+/// The episodes a row must cite to match `filter`: its own [`Filter::Cites`], or one of the conditions it ands
+/// together. None where citing isn't required of every match (under an `Or` or a `Not`).
+fn cites_of(filter: &Filter) -> Option<&Cited> {
+    match filter {
+        Filter::Cites(c) => Some(c),
+        Filter::And(fs) => fs.iter().find_map(cites_of),
+        _ => None,
+    }
+}
+
 /// Every fact row matching `filter`, as (commit id, fact), before visibility filtering: from the
 /// index (the filter as a prefilter, served by its scalar indexes) for files it holds that are
 /// still current, and from the unindexed tail in memory. With `history`, superseded rows (the
@@ -3437,6 +3447,44 @@ pub async fn scan_each(
                 .into_iter()
                 .map(|(id, _)| id)
                 .collect();
+            let rows = keyed_rows(ds, ids.clone()).await?;
+            for id in &ids {
+                let r = &rows[id];
+                if current.contains(&*r.file) && filter.matches(&r.fact) {
+                    each(r.commit.to_string(), Fact::clone(&r.fact));
+                }
+            }
+            continue;
+        }
+        if let Some(cited) = cites_of(filter) {
+            // SQL can't say "cites one of these episodes" (its `sources` is a list in a string), so the prefilter
+            // passes every row and each would be decoded whole to be checked: every fact of a large org, 20-30 s for
+            // a person's own facts (`browse facts` with `source`). Only `sources` is read instead, the citing rows
+            // picked out here, and just those taken (from memory, as [`keyed`] scans' are).
+            let mut scan = ds.scan();
+            scan.filter(&sql)?.project(&["sources"])?.with_row_id();
+            let mut batches = scan.try_into_stream().await?;
+            let mut ids = vec![];
+            while let Some(b) = batches.try_next().await? {
+                let (Some(sources), Some(row)) = (
+                    b.column_by_name("sources")
+                        .map(|c| c.as_string::<i32>().clone()),
+                    b.column_by_name("_rowid").and_then(|c| {
+                        c.as_any()
+                            .downcast_ref::<arrow_array::UInt64Array>()
+                            .cloned()
+                    }),
+                ) else {
+                    anyhow::bail!("a scan of sources returned no sources or row ids");
+                };
+                for i in 0..b.num_rows() {
+                    if !sources.is_null(i)
+                        && sources.value(i).split(',').any(|e| cited.ids.contains(e))
+                    {
+                        ids.push(row.value(i));
+                    }
+                }
+            }
             let rows = keyed_rows(ds, ids.clone()).await?;
             for id in &ids {
                 let r = &rows[id];
