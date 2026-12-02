@@ -662,6 +662,7 @@ pub async fn serve_with(
     metrics.register(Box::new(routing::SLOW_ROUTES.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
+    metrics.register_memory();
     metrics.register(Box::new(crate::metrics::WRITER_LEASE_HELD.clone()));
     metrics.register(Box::new(crate::metrics::WRITER_LEASE_FAILING.clone()));
     metrics.register(Box::new(crate::metrics::LEDGER_DATA_FILES.clone()));
@@ -2117,6 +2118,18 @@ pub async fn serve_with(
     {
         tokio::spawn(crate::running::watch_jumps(allocated, jump_mb << 20));
     }
+    // Past `AMPUP_MEMORY_SHED_HIGH_PERCENT` (default 85) of the memory limit, optional work is shed until memory in use
+    // is back under `AMPUP_MEMORY_SHED_LOW_PERCENT` (default 75) (`crate::running::shed`).
+    if let Some((high, low)) = crate::running::pressure_marks() {
+        eprintln!(
+            "memory pressure marks: optional work is shed past {} MB until under {} MB",
+            high >> 20,
+            low >> 20
+        );
+        tokio::spawn(crate::running::watch_pressure(
+            crate::metrics::memory_for_pressure,
+        ));
+    }
     // A stall of the async runtime of `AMPUP_MEMORY_STALL_MS` (default 1000) or more, with why and what ran then
     // (`crate::running`); 0 turns it off.
     let stall_ms = std::env::var("AMPUP_MEMORY_STALL_MS")
@@ -2133,14 +2146,27 @@ pub async fn serve_with(
                 let store = st.store.read().unwrap().clone();
                 // A walk of every buffer held: seconds on a large org, on a thread of its own, never an async worker's.
                 let line = tokio::task::spawn_blocking(move || {
-                    format!(
-                        "memory: {} | store: {} | search: {} | {} | {}",
+                    let line = format!(
+                        "memory: {} | store: {} | search: {} | {} | {} | {} | {}",
                         crate::metrics::process_memory(),
                         store.memory_report(),
                         search::memory_report(),
                         crate::qa_log::memory_report(),
-                        crate::sessions::memory_report()
-                    )
+                        crate::sessions::memory_report(),
+                        crate::advice_route::memory_report(),
+                        write_budget::memory_report()
+                    );
+                    // What the holders above add up to, against what is in use: the rest is what no holder names.
+                    let sized = crate::metrics::sized_total();
+                    match crate::metrics::memory_in_use() {
+                        Some(used) => format!(
+                            "{line} | sized {} MB of {} MB in use ({} MB not sized)",
+                            sized >> 20,
+                            used >> 20,
+                            used.saturating_sub(sized) >> 20
+                        ),
+                        None => format!("{line} | sized {} MB", sized >> 20),
+                    }
                 })
                 .await;
                 if let Ok(line) = line {
@@ -5308,6 +5334,12 @@ fn skipped(skip: &[String], org: &str) -> bool {
 /// limit ([`Store::refreshing_after`]), not every table past `AMPUP_MEMORY_MAX_STALENESS_MS`: touching every scope
 /// ever selected, every table each time, spent a catalog's read quota on orgs nobody read (staging, Nov 2026: 2,800
 /// table loads a minute against a 3,000 limit, its test orgs among them).
+/// Whether keep-warm leaves a scope's search unwarmed while the index cache is full (`AMPUP_MEMORY_KEEP_WARM_FULL_CACHE`:
+/// `skip`, the default, or `run`).
+fn keep_warm_skips_full_cache() -> bool {
+    std::env::var("AMPUP_MEMORY_KEEP_WARM_FULL_CACHE").map_or(true, |v| v.trim() != "run")
+}
+
 fn keep_warm_every() -> Option<Duration> {
     let secs = std::env::var("AMPUP_MEMORY_KEEP_WARM_SECS")
         .ok()
@@ -5394,8 +5426,18 @@ async fn keep_warm(st: Arc<State>) {
         return;
     };
     let mut advice_at: HashMap<Scope, Instant> = HashMap::new();
+    // Per scope: whether its search was last said to be left unprobed for a full index cache, and when (a change is
+    // said at most once a minute, so a cache at the edge of full doesn't flip the line every round).
+    let mut search_skipped: HashMap<Scope, (bool, Instant)> = HashMap::new();
+    // The index cache's evictions at the last round: a full cache that evicted since is churning, and stays so while
+    // it is full (a round that probed nothing evicted nothing, and isn't a reason to probe again).
+    let mut evicted_at = search::index_cache_churn().map_or(0, |c| c.2);
+    let mut churning = false;
     loop {
         tokio::time::sleep(every).await;
+        let evicted_now = search::index_cache_churn().map_or(0, |c| c.2);
+        churning = search::index_cache_full() && (churning || evicted_now > evicted_at);
+        evicted_at = evicted_now;
         let store = st.store.read().unwrap().clone();
         let mut scopes: Vec<Scope> = vec![st.scope.clone()];
         {
@@ -5428,6 +5470,10 @@ async fn keep_warm(st: Arc<State>) {
             keep_counts_fresh(&store, keep_warm_idle());
         }
         for scope in scopes {
+            // Not while memory is short (`crate::running::shed`): the next round touches it.
+            if crate::running::shed("keep_warm") {
+                break;
+            }
             // Each step waits while a Studio page or an agent's read is under way, a while at most
             // (`crate::priority`): touched a little later, never skipped.
             crate::priority::pause_for_reads().await;
@@ -5435,9 +5481,33 @@ async fn keep_warm(st: Arc<State>) {
             // passages and episode files, a GB for a few seconds.
             let _turn = crate::priority::heavy_turn().await;
             let t = Instant::now();
+            // Its search's index probes and passages not while the index cache is full and evicting
+            // (`AMPUP_MEMORY_KEEP_WARM_FULL_CACHE=run` probes anyway): what they would load evicts what searches hold,
+            // and a busy server's warm working set larger than the cache was decoded and evicted again every round.
+            // Main is still pinned, new index versions opened and the tail embedded ([`search::warm_unprobed`]).
+            let skip_search = churning && keep_warm_skips_full_cache();
+            let said = search_skipped.get(&scope).copied();
+            if skip_search != said.is_some_and(|(s, _)| s)
+                && said.is_none_or(|(_, at)| at.elapsed() >= Duration::from_secs(60))
+            {
+                search_skipped.insert(scope.clone(), (skip_search, Instant::now()));
+                match (skip_search, search::index_cache_churn()) {
+                    (true, Some((weight, capacity, evicted, _))) => eprintln!(
+                        "keep-warm of {scope}: its search indexes aren't probed while the index cache is full and \
+                         evicting ({} of {} MB, {evicted} entries evicted since start)",
+                        weight >> 20,
+                        capacity >> 20
+                    ),
+                    _ => eprintln!("keep-warm of {scope}: its search indexes are probed again"),
+                }
+            }
             let running = crate::running::running(format!("keep-warm {scope}: search"));
             let touched = async {
-                search::warm(&store, &scope).await?;
+                if skip_search {
+                    search::warm_unprobed(&store, &scope).await?;
+                } else {
+                    search::warm(&store, &scope).await?;
+                }
                 crate::priority::pause_for_reads().await;
                 running.step(format!("keep-warm {scope}: qa_log"));
                 crate::qa_log::warm(&store, &scope).await
@@ -6460,7 +6530,9 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
     // Reloading every cached table only matters when a cached copy can outlive a refresh: with the hard staleness
     // limit shorter than the refresh, a read past it reloads through this catalog anyway, and a reload of every
     // table of every org at each refresh spent read quota on tables no one asked for again.
-    if store.hard_staleness() >= catalog_refresh() {
+    // Not while memory is short (`crate::running::shed`): a reload holds a table's old copy and its new one at once,
+    // and a read past the hard limit reloads what it reads anyway.
+    if store.hard_staleness() >= catalog_refresh() && !crate::running::shed("rewarm") {
         let rewarm = store.clone();
         tokio::spawn(crate::loads::by(
             "rewarm",
@@ -9888,6 +9960,18 @@ async fn handle(
                 }
                 Err(e) if e.is::<crate::browse::NotFound>() => {
                     reply(StatusCode::NOT_FOUND, json!({"error": e.to_string()}))
+                }
+                // A listing of everything, not started while memory is short (`crate::running::shed`).
+                Err(e) if e.is::<crate::running::Shed>() => {
+                    let mut r = reply(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        json!({"error": e.to_string(), "retry_after_secs": crate::running::SHED_RETRY_SECS}),
+                    );
+                    r.headers_mut().insert(
+                        hyper::header::RETRY_AFTER,
+                        hyper::header::HeaderValue::from(crate::running::SHED_RETRY_SECS),
+                    );
+                    r
                 }
                 Err(e) => match e.downcast_ref::<crate::browse::BadRequest>() {
                     Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
@@ -13863,6 +13947,7 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
     let ok = *state.index_ok.lock().unwrap();
     let since = ok.unwrap_or(state.started);
     state.metrics.index_lag.set(since.elapsed().as_secs_f64());
+    state.metrics.scraped_memory();
     Response::builder()
         .header("content-type", "text/plain; version=0.0.4")
         .body(Full::new(Bytes::from(state.metrics.render())))

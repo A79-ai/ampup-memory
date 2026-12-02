@@ -130,14 +130,20 @@ pub(super) const OCC_COLUMNS: &[&str] = &[
     "key",
 ];
 
-/// Occurrences read from the index, by row id (`AMPUP_MEMORY_INDEX_PASSAGE_OCC_ROWS`): a few hundred bytes each.
+/// Occurrences read from the index, by row id (`AMPUP_MEMORY_INDEX_PASSAGE_OCC_ROWS`, and its bytes
+/// `AMPUP_MEMORY_INDEX_PASSAGE_OCC_ROWS_BYTES`: by default those rows at 512 bytes, or 1% of the container's memory if
+/// that is less): a few hundred bytes each.
 static OCC_ROWS: std::sync::LazyLock<search::rows::RowCache<Occ>> =
     std::sync::LazyLock::new(|| {
-        search::rows::RowCache::new(search::index_knob("PASSAGE_OCC_ROWS", 200_000))
+        let (rows, bytes) = search::rows_cap("PASSAGE_OCC_ROWS", 200_000, 512, 0.01);
+        search::rows::RowCache::new(rows, bytes, |o| {
+            o.file.len() + o.key.len() + passage_bytes(&o.passage)
+        })
     });
 
 /// Texts read from the index, by row id, as (key, text): as many as the first layout's rows
-/// (`AMPUP_MEMORY_INDEX_PASSAGE_ROWS`), which a server reading this layout no longer fills.
+/// (`AMPUP_MEMORY_INDEX_PASSAGE_ROWS`, and its bytes `AMPUP_MEMORY_INDEX_PASSAGE_ROWS_BYTES`), which a server reading
+/// this layout no longer fills.
 /// Scopes whose last update of this layout stopped at its budget with chunks left (see [`unfinished`]).
 static UNFINISHED: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
@@ -150,7 +156,8 @@ pub fn unfinished(scope: &Scope) -> bool {
 
 static TEXT_ROWS: std::sync::LazyLock<search::rows::RowCache<(String, String)>> =
     std::sync::LazyLock::new(|| {
-        search::rows::RowCache::new(search::index_knob("PASSAGE_ROWS", ROWS_MAX))
+        let (rows, bytes) = search::rows_cap("PASSAGE_ROWS", ROWS_MAX, 2 << 10, 0.03);
+        search::rows::RowCache::new(rows, bytes, |(k, t)| k.len() + t.len() + 112)
     });
 
 pub(super) fn decode_occ(b: &RecordBatch) -> Vec<Occ> {
@@ -207,6 +214,11 @@ fn decode_text(b: &RecordBatch) -> Vec<(String, String)> {
 /// Rows held in memory, for the memory log: (texts, occurrences).
 pub fn held() -> (usize, usize) {
     (TEXT_ROWS.len(), OCC_ROWS.len())
+}
+
+/// The bytes of [`held`]'s texts and occurrences.
+pub fn held_bytes() -> (usize, usize) {
+    (TEXT_ROWS.bytes(), OCC_ROWS.bytes())
 }
 
 pub(super) fn clear_rows() {

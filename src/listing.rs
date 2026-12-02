@@ -209,7 +209,7 @@ pub async fn facts(
     // are, so it waits its turn as they do ([`crate::browse::whole_listing_turn`]), and holds each fact shared with
     // the store's decoded rows rather than a copy of every one ([`Session::read_shared`]).
     let (found, _turn): (Vec<Arc<Fact>>, _) = if all.is_empty() {
-        let turn = crate::browse::whole_listing_turn().await;
+        let turn = crate::browse::whole_listing_turn().await?;
         let rows = store.fact_rows(&session.scope().namespace()).await?;
         let found = crate::running::cpu(rows.len() >= crate::running::CPU_ROWS, || {
             session.read_decoded(&rows, who, None)

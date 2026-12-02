@@ -160,10 +160,43 @@ pub fn probe(scan: &mut lance::dataset::scanner::Scanner) {
 /// Most unindexed facts one search embeds (see `search_with`).
 pub const TAIL_EMBED_MAX: usize = 500;
 /// Vectors of unindexed facts and passages by text, so repeated searches don't re-embed the same
-/// tail. Cleared when it passes TAIL_CACHE_MAX entries (about 1.5 KB each).
-static TAIL_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<f32>>>> =
+/// tail, with their bytes ([`vector_bytes`]). Cleared when it passes TAIL_CACHE_MAX entries (about 6 KB each at
+/// 1536 dimensions) or [`tail_cache_bytes`].
+static TAIL_CACHE: std::sync::LazyLock<std::sync::Mutex<VectorsByText>> =
     std::sync::LazyLock::new(Default::default);
 const TAIL_CACHE_MAX: usize = 50_000;
+/// Vectors by their text, and the bytes they take ([`vector_bytes`]).
+type VectorsByText = (HashMap<String, Vec<f32>>, usize);
+
+/// The most bytes the tail's vectors take (`AMPUP_MEMORY_INDEX_TAIL_VECTORS_BYTES`): [`TAIL_CACHE_MAX`] at 6 KB each,
+/// or a fiftieth of the container's memory if that is less.
+fn tail_cache_bytes() -> usize {
+    static BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        index_knob(
+            "TAIL_VECTORS_BYTES",
+            crate::metrics::sized(TAIL_CACHE_MAX * (6 << 10), 0.02),
+        )
+    });
+    *BYTES
+}
+
+/// The bytes a vector kept by its text takes in memory, about: the text, the floats and the map's entry.
+pub fn vector_bytes(text: &str, v: &[f32]) -> usize {
+    text.len() + std::mem::size_of_val(v) + 64
+}
+
+/// A cap on a cache of index rows ([`rows::RowCache`]) in rows and bytes: the rows from
+/// `AMPUP_MEMORY_INDEX_<rows_knob>` (else `rows`), the bytes from `AMPUP_MEMORY_INDEX_<rows_knob>_BYTES`, else those
+/// rows at `per_row` bytes each, or `share` of the container's memory if that is less ([`crate::metrics::sized`]).
+/// Rows of about `per_row` behave as the row cap alone did; larger ones are held within the bytes.
+pub(crate) fn rows_cap(rows_knob: &str, rows: usize, per_row: usize, share: f64) -> (usize, usize) {
+    let rows = index_knob(rows_knob, rows);
+    let bytes = index_knob(
+        &format!("{rows_knob}_BYTES"),
+        crate::metrics::sized(rows.saturating_mul(per_row), share),
+    );
+    (rows, bytes)
+}
 /// Held by the search embedding tail text the cache lacks, so searches that arrive meanwhile wait
 /// for its vectors instead of each embedding the same text.
 static TAIL_EMBEDDING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
@@ -174,7 +207,8 @@ static TAIL_EMBEDDING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 pub async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
     // What's cached now, copied: a search may clear the cache while another embeds.
     let cached = |texts: &[String]| -> (HashMap<String, Vec<f32>>, Vec<String>) {
-        let cache = TAIL_CACHE.lock().unwrap();
+        let guard = TAIL_CACHE.lock().unwrap();
+        let cache = &guard.0;
         let have: HashMap<String, Vec<f32>> = texts
             .iter()
             .filter_map(|t| cache.get(t).map(|v| (t.clone(), v.clone())))
@@ -199,11 +233,19 @@ pub async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
             .cloned()
             .zip(embed(missing.clone()).await?)
             .collect();
-        let mut cache = TAIL_CACHE.lock().unwrap();
-        if cache.len() + fresh.len() > TAIL_CACHE_MAX {
+        let mut guard = TAIL_CACHE.lock().unwrap();
+        let (cache, bytes) = &mut *guard;
+        let adding: usize = fresh.iter().map(|(t, v)| vector_bytes(t, v)).sum();
+        if cache.len() + fresh.len() > TAIL_CACHE_MAX || *bytes + adding > tail_cache_bytes() {
             cache.clear();
+            *bytes = 0;
         }
-        cache.extend(fresh.iter().map(|(t, v)| (t.clone(), v.clone())));
+        for (t, v) in &fresh {
+            if let Some(old) = cache.insert(t.clone(), v.clone()) {
+                *bytes = bytes.saturating_sub(vector_bytes(t, &old));
+            }
+            *bytes += vector_bytes(t, v);
+        }
         have.extend(fresh);
     }
     Ok(texts.iter().map(|t| have[t].clone()).collect())
@@ -1578,13 +1620,33 @@ fn new_caches() {
 /// open fact and passage indexes, decoded index rows, flat-scanned embeddings and query vectors.
 pub fn memory_report() -> String {
     let (passage_open, passage_rows) = passages::held();
+    let passage_bytes = passages::held_bytes();
     let (flat_parts, flat_bytes) = rows::flat_held();
     let ((tail_eps, tail_bytes), (stems, stem_bytes), titles) = passages::tail_held();
     let (tail_vecs, tail_vec_bytes) = {
         let t = TAIL_CACHE.lock().unwrap();
-        let bytes: usize = t.iter().map(|(k, v)| k.len() + v.len() * 4).sum();
-        (t.len(), bytes)
+        (t.0.len(), t.1)
     };
+    let lance = session().size_bytes() as usize;
+    let (fact_vecs, fact_vec_bytes) = (FACT_VECS.len(), FACT_VECS.bytes());
+    let (keyed, keyed_bytes) = (KEYED_ROWS.len(), KEYED_ROWS.bytes());
+    let (whole_rows, whole_bytes) = KEYED_ROWS.resident();
+    crate::metrics::LANCE_CACHE_BYTES.set(lance as i64);
+    for (holder, bytes) in [
+        ("lance caches", lance),
+        ("fact vectors", fact_vec_bytes),
+        ("keyed rows", keyed_bytes),
+        ("fact rows held whole", whole_bytes),
+        ("passage rows", passage_bytes.0),
+        ("passage texts", passage_bytes.1),
+        ("passage occurrences", passage_bytes.2),
+        ("flat vectors", flat_bytes),
+        ("tail vectors", tail_vec_bytes),
+        ("tail chunks", tail_bytes),
+        ("tail stems", stem_bytes),
+    ] {
+        crate::metrics::sized_part(holder, bytes);
+    }
     // The index cache's own count beside the session's measured size (index and metadata caches together): the
     // weight it holds against its capacity, and of it what vector partitions reserve that Lance doesn't count.
     let index = INDEX_CACHE
@@ -1594,25 +1656,30 @@ pub fn memory_report() -> String {
         .map(|c| c.held())
         .map_or(String::new(), |h| {
             format!(
-                " (index {} of {} MB in {} entries, {} vector partitions reserving {} MB of it)",
+                " (index {} of {} MB in {} entries, {} vector partitions reserving {} MB of it; {} entries ({} MB) \
+                 evicted since start)",
                 h.weight >> 20,
                 h.capacity >> 20,
                 h.entries,
                 h.partitions,
-                h.partitions_unseen >> 20
+                h.partitions_unseen >> 20,
+                h.evicted,
+                h.evicted_bytes >> 20
             )
         });
     format!(
-        "lance caches {} MB{index}, open indexes {} fact + {passage_open} passage, index rows {} fact + {} keyed + \
-         {passage_rows} passage, held whole {} fact rows {} MB, flat vectors {flat_parts} parts {} MB, tail vectors \
-         {tail_vecs} ({} MB), tail chunks {tail_eps} episodes ({} MB), tail stems {stems} ({} MB), titles {titles}, \
-         query vectors {}",
-        session().size_bytes() >> 20,
+        "lance caches {} MB{index}, open indexes {} fact + {passage_open} passage, index rows {fact_vecs} fact ({} MB) \
+         + {keyed} keyed ({} MB) + {passage_rows} passage ({} MB rows, {} MB texts, {} MB occurrences), held whole \
+         {whole_rows} fact rows {} MB, flat vectors {flat_parts} parts {} MB, tail vectors {tail_vecs} ({} MB), tail \
+         chunks {tail_eps} episodes ({} MB), tail stems {stems} ({} MB), titles {titles}, query vectors {}",
+        lance >> 20,
         OPEN.lock().unwrap().len(),
-        FACT_VECS.len(),
-        KEYED_ROWS.len(),
-        KEYED_ROWS.resident().0,
-        KEYED_ROWS.resident().1 >> 20,
+        fact_vec_bytes >> 20,
+        keyed_bytes >> 20,
+        passage_bytes.0 >> 20,
+        passage_bytes.1 >> 20,
+        passage_bytes.2 >> 20,
+        whole_bytes >> 20,
         flat_bytes >> 20,
         tail_vec_bytes >> 20,
         tail_bytes >> 20,
@@ -3070,11 +3137,14 @@ mod candidate_tests;
 /// its stored embedding. The rest of such a row comes from [`KEYED_ROWS`], so only this one column is read from
 /// storage for it (a take reads each column apart: on a production deployment a take of every column cost about what
 /// one without the embedding did). 6 KB each at 1536 dimensions, so at most a few hundred MB.
-/// `AMPUP_MEMORY_INDEX_FACT_ROWS` overrides.
+/// `AMPUP_MEMORY_INDEX_FACT_ROWS` overrides the rows, `AMPUP_MEMORY_INDEX_FACT_ROWS_BYTES` the bytes (by default those
+/// rows at 6 KB, or 3% of the container's memory if that is less: [`rows_cap`]).
 const FACT_ROWS_MAX: usize = 100_000;
 
-static FACT_VECS: std::sync::LazyLock<rows::RowCache<Vec<f32>>> =
-    std::sync::LazyLock::new(|| rows::RowCache::new(index_knob("FACT_ROWS", FACT_ROWS_MAX)));
+static FACT_VECS: std::sync::LazyLock<rows::RowCache<Vec<f32>>> = std::sync::LazyLock::new(|| {
+    let (rows, bytes) = rows_cap("FACT_ROWS", FACT_ROWS_MAX, 6 << 10, 0.03);
+    rows::RowCache::new(rows, bytes, |v| std::mem::size_of_val(v.as_slice()) + 72)
+});
 
 /// Whether a search's keyword hits in an index part are scored by vector from the part's vector index rather than
 /// from their stored embeddings (`AMPUP_MEMORY_RANK_KEYWORD_VECS_FROM_INDEX`, on): only a part with a vector index.
@@ -3223,7 +3293,9 @@ fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
 /// Fact rows read by an entity's, a key's or some facts' ids ([`keyed`] scans, [`key_lookup`]), and a search's
 /// candidates (the rows a ranked list names, [`ranked`]), without the embedding: a search's groups read every fact of
 /// their entities, thousands for a big deal, and the embedding, which only ranking uses, is most of a row (a few KB
-/// of about 4). About 1 KB each, so at most a few hundred MB. `AMPUP_MEMORY_INDEX_KEYED_ROWS` overrides.
+/// of about 4). About 1 KB each, so at most a few hundred MB. `AMPUP_MEMORY_INDEX_KEYED_ROWS` overrides the rows,
+/// `AMPUP_MEMORY_INDEX_KEYED_ROWS_BYTES` the bytes (by default those rows at 1 KB, or 2% of the container's memory if
+/// that is less: [`rows_cap`]).
 ///
 /// Each index part a read reaches is also held whole ([`hold_rows`], within [`resident_budget`]): its fragments read
 /// once, in order, in the background, and then every row of the part is answered from memory. A search's rows are a
@@ -3235,8 +3307,10 @@ fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
 /// next hold; deleting an index clears it all ([`forget_cached`]).
 const KEYED_ROWS_MAX: usize = 200_000;
 
-static KEYED_ROWS: std::sync::LazyLock<rows::RowCache<FactRow>> =
-    std::sync::LazyLock::new(|| rows::RowCache::new(index_knob("KEYED_ROWS", KEYED_ROWS_MAX)));
+static KEYED_ROWS: std::sync::LazyLock<rows::RowCache<FactRow>> = std::sync::LazyLock::new(|| {
+    let (rows, bytes) = rows_cap("KEYED_ROWS", KEYED_ROWS_MAX, 1 << 10, 0.02);
+    rows::RowCache::new(rows, bytes, row_bytes)
+});
 
 /// The rows `ids` of index part `ds` without their embeddings (see [`KEYED_ROWS`]), by id.
 async fn keyed_rows(ds: &Dataset, ids: Vec<u64>) -> Result<HashMap<u64, Arc<FactRow>>> {
@@ -3916,19 +3990,66 @@ pub async fn search(
 /// (the visibility state), the embedding model, and the fact and passage indexes with their index files: one
 /// query of each, for row ids only, so no row is read for anyone.
 pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
-    match warm_once(store, scope).await {
+    warming(store, scope, true).await
+}
+
+/// [`warm`] without the index probes and the passages' warm-up: main's state is pinned, newer index versions are
+/// opened and the tail is embedded, but no index file is read into the index cache. For a keep-warm round against a
+/// full cache, where what the probes load evicts what searches hold.
+pub async fn warm_unprobed(store: &Store, scope: &Scope) -> Result<()> {
+    warming(store, scope, false).await
+}
+
+async fn warming(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
+    let before = index_cache_churn();
+    let warmed = warm_inner(store, scope, probes).await;
+    // A warm against a full index cache evicts what other reads hold to load what it reads: said, at most once a
+    // minute, so the memory log shows the churn.
+    if let (Some((_, _, n0, b0)), Some((weight, capacity, n1, b1))) = (before, index_cache_churn())
+        && n1 > n0
+    {
+        static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut said = SAID.lock().unwrap();
+        if said.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+            *said = Some(std::time::Instant::now());
+            eprintln!(
+                "warm {scope}: the index cache is full ({} of {} MB): {} entries ({} MB) were evicted while it ran",
+                weight >> 20,
+                capacity >> 20,
+                n1 - n0,
+                (b1 - b0) >> 20
+            );
+        }
+    }
+    warmed
+}
+
+/// The shared index cache's weight and capacity, and the entries (and bytes) it evicted since the process started:
+/// cheap, for a round of work to see what it evicted.
+pub fn index_cache_churn() -> Option<(usize, usize, u64, u64)> {
+    INDEX_CACHE.read().unwrap().as_ref().map(|c| c.churn())
+}
+
+/// Whether the shared index cache is full: within a twentieth of its capacity, so anything more read into it
+/// evicts something held.
+pub fn index_cache_full() -> bool {
+    index_cache_churn().is_some_and(|(weight, capacity, _, _)| weight >= capacity - capacity / 20)
+}
+
+async fn warm_inner(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
+    match warm_once(store, scope, probes).await {
         // Handles to versions since dropped are opened again, and the touch tried once more.
         Err(e)
             if reload_if_missing(store, scope, &e)
                 | passages::reload_if_missing(store, scope, &e) =>
         {
-            warm_once(store, scope).await
+            warm_once(store, scope, probes).await
         }
         r => r,
     }
 }
 
-async fn warm_once(store: &Store, scope: &Scope) -> Result<()> {
+async fn warm_once(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
     let running = crate::running::running(format!("warm {scope}: main's state"));
     store.pin(scope, crate::MAIN).await?;
     // A loop's touch steps aside between its parts while an interactive read is under way (`crate::priority`).
@@ -3954,6 +4075,9 @@ async fn warm_once(store: &Store, scope: &Scope) -> Result<()> {
         if !texts.is_empty() && texts.len() <= TAIL_EMBED_MAX {
             crate::log_org::with(scope.org_name(), embed_tail_or_none(&texts)).await;
         }
+    }
+    if !probes {
+        return Ok(());
     }
     let keyword = keyword_queries(&fact_terms(query), false, None)?;
     for ds in [&index.open, &index.closed].into_iter().flatten() {
@@ -5606,7 +5730,7 @@ pub async fn drop_namespace_index(store: &Store, ns: &str) -> Result<()> {
         "bad namespace {ns:?}"
     );
     let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
-    TAIL_CACHE.lock().unwrap().clear();
+    *TAIL_CACHE.lock().unwrap() = Default::default();
     remove_dir(&dir).await
 }
 

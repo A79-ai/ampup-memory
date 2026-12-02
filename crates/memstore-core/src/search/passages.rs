@@ -482,13 +482,28 @@ const COLUMNS: &[&str] = &[
 ];
 
 /// Passage rows read from the index (see `search::rows`), with their data file: a chunk of text each (about
-/// 1 KB), so at most some tens of MB. `AMPUP_MEMORY_INDEX_PASSAGE_ROWS` overrides.
+/// 1 KB), so at most some tens of MB. `AMPUP_MEMORY_INDEX_PASSAGE_ROWS` overrides the rows,
+/// `AMPUP_MEMORY_INDEX_PASSAGE_ROWS_BYTES` the bytes (by default those rows at 2 KB, or 3% of the container's memory
+/// if that is less: [`search::rows_cap`]).
 const ROWS_MAX: usize = 50_000;
 
 static ROWS: std::sync::LazyLock<search::rows::RowCache<(String, Passage)>> =
     std::sync::LazyLock::new(|| {
-        search::rows::RowCache::new(search::index_knob("PASSAGE_ROWS", ROWS_MAX))
+        let (rows, bytes) = search::rows_cap("PASSAGE_ROWS", ROWS_MAX, 2 << 10, 0.03);
+        search::rows::RowCache::new(rows, bytes, |(file, p)| file.len() + passage_bytes(p))
     });
+
+/// The bytes a decoded passage takes in memory, about: its strings, its list and the row itself.
+pub(super) fn passage_bytes(p: &Passage) -> usize {
+    std::mem::size_of::<Passage>()
+        + p.episode_id.len()
+        + p.source.len()
+        + p.source_kind.len()
+        + p.text.len()
+        + p.about.iter().map(|a| a.len() + 24).sum::<usize>()
+        // The map entry and its Arc.
+        + 64
+}
 
 fn decode(b: &RecordBatch) -> Vec<(String, Passage)> {
     let s = |n: &str| crate::strings(b, n);
@@ -2205,6 +2220,13 @@ pub fn tail_held() -> ((usize, usize), (usize, usize), usize) {
 pub fn held() -> (usize, usize) {
     let (texts, occurrences) = v2::held();
     (OPEN.lock().unwrap().len(), ROWS.len() + texts + occurrences)
+}
+
+/// The bytes of passage rows held from the index: the first layout's rows, the deduplicated layout's texts and its
+/// occurrences.
+pub fn held_bytes() -> (usize, usize, usize) {
+    let (texts, occurrences) = v2::held_bytes();
+    (ROWS.bytes(), texts, occurrences)
 }
 
 /// Take every passage of `ids` out of `scope`'s index now: versions a newer one holds whole that a prune retired

@@ -150,6 +150,7 @@ impl Held {
         let (rows, bytes) = by
             .values()
             .fold((0, 0), |(r, b), d| (r + d.rows(), b + d.bytes()));
+        crate::metrics::sized_part("decoded facts", bytes);
         format!(
             "decoded facts {} scopes {rows} rows ~{} MB",
             by.len(),

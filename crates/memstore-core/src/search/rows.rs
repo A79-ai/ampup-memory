@@ -27,9 +27,11 @@ use lance::dataset::scanner::Scanner;
 /// (part uri, fragment id, a hash of the fragment's files): whose rows are the same in every version holding it.
 type Frag = (String, u64, u64);
 
-/// One generation of [`RowCache`]: rows by fragment and row id, and how many.
+/// One generation of [`RowCache`]: rows by fragment and row id, how many, and their bytes (as the cache's `size`
+/// counts them).
 struct Gen<T> {
     rows: usize,
+    bytes: usize,
     by: HashMap<Frag, HashMap<u64, Arc<T>>>,
 }
 
@@ -37,19 +39,23 @@ impl<T> Default for Gen<T> {
     fn default() -> Self {
         Gen {
             rows: 0,
+            bytes: 0,
             by: HashMap::new(),
         }
     }
 }
 
-/// Decoded rows of index parts, by fragment and row id: at most `max` rows, the least recently read dropped first.
-/// Two generations: rows are added to the newer, a row read from the older moves to the newer, and once the newer
-/// holds half of `max` it becomes the older and the older is dropped. A row read in the last `max / 2` reads stays.
+/// Decoded rows of index parts, by fragment and row id: at most `max` rows and `max_bytes` bytes (each row's as `size`
+/// counts it), the least recently read dropped first. Two generations: rows are added to the newer, a row read from
+/// the older moves to the newer, and once the newer holds half of either bound it becomes the older and the older is
+/// dropped. A row read in the last `max / 2` reads (or the last `max_bytes / 2` bytes of them) stays.
 ///
 /// Besides those, whole fragments can be held ([`RowCache::hold`]): every row of a part's fragments, read once in
 /// order, kept until the fragment leaves the part. Those rows are answered from memory before the generations.
 pub struct RowCache<T> {
     max: usize,
+    max_bytes: usize,
+    size: fn(&T) -> usize,
     held: Mutex<(Gen<T>, Gen<T>)>,
     /// Bumped (under `held`) by [`RowCache::clear`]: a take that began before keeps its rows out of the cache.
     cleared: AtomicU64,
@@ -120,9 +126,12 @@ impl<T> RowCache<T> {
         self.len() == 0
     }
 
-    pub fn new(max: usize) -> Self {
+    /// At most `max` rows and `max_bytes` bytes, a row's bytes as `size` counts them.
+    pub fn new(max: usize, max_bytes: usize, size: fn(&T) -> usize) -> Self {
         RowCache {
             max,
+            max_bytes,
+            size,
             held: Mutex::new(Default::default()),
             cleared: Default::default(),
             resident: Mutex::new(Default::default()),
@@ -141,11 +150,19 @@ impl<T> RowCache<T> {
         Ok(self.get_counted(ds, ids, columns, decode).await?.0)
     }
 
-    /// Room in the newer generation for `n` more rows: once it holds half of `max`, it becomes the older one.
-    fn room(&self, held: &mut (Gen<T>, Gen<T>), n: usize) {
-        if held.0.rows + n > self.max / 2 {
+    /// Room in the newer generation for `n` more rows of `bytes`: once it would hold half of `max` or of
+    /// `max_bytes`, it becomes the older one.
+    fn room(&self, held: &mut (Gen<T>, Gen<T>), n: usize, bytes: usize) {
+        if held.0.rows + n > self.max / 2 || held.0.bytes + bytes > self.max_bytes / 2 {
             held.1 = std::mem::take(&mut held.0);
         }
+    }
+
+    /// Bytes of the rows the generations hold now (as `size` counts them), the fragments held whole aside
+    /// ([`RowCache::resident`]): for the memory log.
+    pub fn bytes(&self) -> usize {
+        let held = self.held.lock().unwrap();
+        held.0.bytes + held.1.bytes
     }
 
     /// [`RowCache::get`], with how many distinct rows were not in memory and so taken from `ds`.
@@ -182,6 +199,7 @@ impl<T> RowCache<T> {
                     have.insert(id, r.clone());
                 } else if let Some(r) = held.1.by.get_mut(frag).and_then(|p| p.remove(&id)) {
                     held.1.rows -= 1;
+                    held.1.bytes = held.1.bytes.saturating_sub((self.size)(&r));
                     have.insert(id, r.clone());
                     moved.push((frag, id, r));
                 } else {
@@ -189,8 +207,10 @@ impl<T> RowCache<T> {
                 }
             }
             // Read again: the rows move to the newer generation.
-            self.room(&mut held, moved.len());
+            let bytes: usize = moved.iter().map(|(_, _, r)| (self.size)(r)).sum();
+            self.room(&mut held, moved.len(), bytes);
             held.0.rows += moved.len();
+            held.0.bytes += bytes;
             for (frag, id, r) in moved {
                 held.0.by.entry(frag.clone()).or_default().insert(id, r);
             }
@@ -221,18 +241,15 @@ impl<T> RowCache<T> {
                     .iter()
                     .filter_map(|(id, r)| frags.get(&(id >> 32)).map(|f| (f, *id, r.clone())))
                     .collect();
-                self.room(&mut held, keep.len());
+                let bytes: usize = keep.iter().map(|(_, _, r)| (self.size)(r)).sum();
+                self.room(&mut held, keep.len(), bytes);
                 for (frag, id, r) in keep {
-                    if held
-                        .0
-                        .by
-                        .entry(frag.clone())
-                        .or_default()
-                        .insert(id, r)
-                        .is_none()
-                    {
-                        held.0.rows += 1;
+                    let n = (self.size)(&r);
+                    match held.0.by.entry(frag.clone()).or_default().insert(id, r) {
+                        None => held.0.rows += 1,
+                        Some(old) => held.0.bytes = held.0.bytes.saturating_sub((self.size)(&old)),
                     }
+                    held.0.bytes += n;
                 }
             }
             have.extend(rows);

@@ -698,16 +698,22 @@ impl Pass {
 
 /// A turn at working out a listing of every fact or episode ([`WHOLE_LISTINGS`]), held while it is worked out: none
 /// with no cap. A wait for one is marked in the phases of the request, or of the background work it is
-/// ([`crate::kept_answers`] logs slow work with its phases).
-pub(crate) async fn whole_listing_turn() -> Option<tokio::sync::SemaphorePermit<'static>> {
-    let turns = WHOLE_LISTINGS.as_ref()?;
+/// ([`crate::kept_answers`] logs slow work with its phases). None is started while memory is short: a
+/// [`crate::running::Shed`] error, which a request answers 429.
+pub(crate) async fn whole_listing_turn() -> Result<Option<tokio::sync::SemaphorePermit<'static>>> {
+    if crate::running::shed("whole_listing") {
+        return Err(crate::running::Shed.into());
+    }
+    let Some(turns) = WHOLE_LISTINGS.as_ref() else {
+        return Ok(None);
+    };
     if let Ok(turn) = turns.try_acquire() {
-        return Some(turn);
+        return Ok(Some(turn));
     }
     // Never closed, so acquire can't fail.
     let turn = turns.acquire().await.unwrap();
     crate::phases::mark("listing turn waited");
-    Some(turn)
+    Ok(Some(turn))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -738,7 +744,7 @@ async fn ls(
     let _turn = match path.first().map(String::as_str) {
         Some("entities") if path.len() < 3 => {
             crate::phases::mark("ls entities");
-            whole_listing_turn().await
+            whole_listing_turn().await?
         }
         Some(listing @ ("notes" | "sessions" | "sources")) => {
             crate::phases::mark(match listing {
@@ -746,7 +752,7 @@ async fn ls(
                 "sessions" => "ls sessions",
                 _ => "ls sources",
             });
-            whole_listing_turn().await
+            whole_listing_turn().await?
         }
         _ => None,
     };
@@ -1450,7 +1456,10 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
             match got {
                 Ok(counts) => keep_root(&mut kept, key, state, main, Some(counts), false),
                 Err(e) => {
-                    eprintln!("root counts: {}: {e:#}", session.scope().namespace());
+                    // Not started while memory is short: counted, not logged each time.
+                    if !e.is::<crate::running::Shed>() {
+                        eprintln!("root counts: {}: {e:#}", session.scope().namespace());
+                    }
                     // Counts kept from before still answer; a first count that failed is tried again on the
                     // next read.
                     match kept.get(&key).map(|c| c.counts.is_some()) {
@@ -1589,7 +1598,7 @@ async fn engine_path(
 async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result<Counts> {
     // It reads every fact and every episode, as the listings do ([`Pass`], [`WHOLE_LISTINGS`]).
     let pass = Pass::join(session, who);
-    let _turn = whole_listing_turn().await;
+    let _turn = whole_listing_turn().await?;
     let read_eps = async {
         let eps = pass.episodes(store, session, who).await?;
         let notes = notes(store, session, who, &eps).await?.len();

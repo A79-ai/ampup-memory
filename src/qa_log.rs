@@ -1464,6 +1464,10 @@ pub fn memory_report() -> String {
         .iter()
         .flat_map(|p| p.picks.iter().filter_map(|p| p.merged.as_ref()))
         .collect();
+    let merged_bytes: usize = merged.iter().map(|l| logged_bytes(l)).sum();
+    // Only what qa_log alone holds: the Arrow the table cache holds too is sized under its tables.
+    crate::metrics::sized_part("qa_log arrow", only);
+    crate::metrics::sized_part("qa_log decoded", decoded + merged_bytes);
     format!(
         "qa_log {} scopes {rows} rows, decoded ~{} MB of {} MB (largest {} {} MB), {} entries with PRs or a review \
          ~{} MB, arrow held only here {} MB (and {} MB the table cache holds, counted under its tables)",
@@ -1473,7 +1477,7 @@ pub fn memory_report() -> String {
         largest.1,
         largest.0 >> 20,
         merged.len(),
-        merged.iter().map(|l| logged_bytes(l)).sum::<usize>() >> 20,
+        merged_bytes >> 20,
         only >> 20,
         shared >> 20,
     )

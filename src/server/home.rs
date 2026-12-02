@@ -1564,6 +1564,10 @@ fn refresh(ns: &str, key: &str) {
     else {
         return;
     };
+    // Not while memory is short (`crate::running::shed`): the kept answer is served, and a later ask works it out.
+    if crate::running::shed("home_ahead") {
+        return;
+    }
     let id = (ns.to_string(), key.to_string());
     if !REFRESHING.lock().unwrap().insert(id.clone()) {
         return;
@@ -1651,6 +1655,10 @@ pub(super) async fn prime(
 async fn ahead_loop(ns: String) {
     loop {
         tokio::time::sleep(LOOK_EVERY).await;
+        // Not while memory is short (`crate::running::shed`): the next look works them out.
+        if crate::running::shed("home_ahead") {
+            continue;
+        }
         let mut readers: Vec<(String, Watched)> = {
             let mut all = WATCHED.lock().unwrap();
             let Some(readers) = all.get_mut(&ns) else {
@@ -1947,7 +1955,11 @@ fn quiet(what: &str, req: &Value, e: anyhow::Error) -> anyhow::Error {
         || e.is::<crate::browse::BadRequest>();
     if !refused {
         crate::kept_answers::not_sharable();
-        eprintln!("home: {what} {} not read: {e:#}", req["op"]);
+        // A part left out because memory was short: this Home is served, not kept, and said in the shed count.
+        match e.is::<crate::running::Shed>() {
+            true => crate::kept_answers::part_shed(),
+            false => eprintln!("home: {what} {} not read: {e:#}", req["op"]),
+        }
     }
     e
 }

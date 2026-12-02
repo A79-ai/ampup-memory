@@ -1222,6 +1222,68 @@ struct HeldLedger {
 /// Owners folded from a held ledger and the governance table's rows they were folded with.
 type HeldOwners = (Arc<Vec<RecordBatch>>, Arc<Vec<governance::Owner>>);
 
+/// What the memory log sizes of a held ledger: its rows and the governance rows its owners were read with, the
+/// ledger, main's view of it and its owners' bytes.
+type HeldLedgerParts = (
+    Vec<RecordBatch>,
+    Arc<Ledger>,
+    Option<Arc<HashSet<String>>>,
+    usize,
+);
+
+/// The bytes a set of commit ids takes, about: every 20th id sized, and each entry's own room.
+fn id_set_bytes(set: &HashSet<String>) -> usize {
+    let (mut n, mut bytes) = (0, 0);
+    for id in set.iter().step_by(20) {
+        n += 1;
+        bytes += id.len();
+    }
+    set.len() * (bytes.checked_div(n).unwrap_or(0) + 40)
+}
+
+impl Ledger {
+    /// The bytes this ledger's decoded rows and what was worked out from them take, about, for the memory log: every
+    /// 20th row sized, the commit graph and main's view once each (a graph shared with another ledger, by address in
+    /// `seen`, counts once).
+    fn approx_bytes(&self, seen: &mut HashSet<usize>) -> usize {
+        let (mut n, mut sampled) = (0, 0);
+        for r in self.rows.iter().step_by(20) {
+            n += 1;
+            sampled += r.commit_id.len()
+                + r.branch.len()
+                + r.parents.iter().map(|p| p.len() + 24).sum::<usize>();
+        }
+        let rows = self.rows.len()
+            * (std::mem::size_of::<LedgerRow>() + sampled.checked_div(n).unwrap_or(0));
+        let base = self.base.lock().unwrap().as_ref().map(|(g, _)| g.clone());
+        let graphs = self.graph.get().cloned().into_iter().chain(base);
+        let mut graph = 0;
+        for g in graphs {
+            if !seen.insert(Arc::as_ptr(&g) as *const () as usize) {
+                continue;
+            }
+            // Each name once (an `Arc<str>` in `names` and the map's key), its number, its parents.
+            let names: usize = g.names.iter().step_by(20).map(|s| s.len()).sum::<usize>() * 20;
+            graph += names
+                + g.names.len() * 64
+                + g.parents.iter().map(|p| p.len() * 4 + 24).sum::<usize>()
+                + g.named.values().map(|s| s.len() * 8 + 48).sum::<usize>()
+                + g.heads
+                    .values()
+                    .flatten()
+                    .map(|h| h.len() + 24)
+                    .sum::<usize>();
+        }
+        let main = self.main.get().map_or(0, |m| {
+            match seen.insert(Arc::as_ptr(m) as *const () as usize) {
+                true => id_set_bytes(m),
+                false => 0,
+            }
+        });
+        rows + graph + main
+    }
+}
+
 impl Cache {
     fn loading(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.loading
@@ -5322,6 +5384,24 @@ impl Store {
                 )
             })
             .collect();
+        // The held ledgers: their rows (mostly the cached ledger table's, so counted once with it), the decoded ledger
+        // and what was worked out from it, and the owners folded from it with the governance rows they were read with.
+        let ledgers: Vec<HeldLedgerParts> = self
+            .cache
+            .ledgers
+            .lock()
+            .unwrap()
+            .values()
+            .map(|h| {
+                let mut rows: Vec<RecordBatch> = h.rows.iter().cloned().collect();
+                let mut owners = 0;
+                if let Some((gov, o)) = &h.owners {
+                    rows.extend(gov.iter().cloned());
+                    owners = o.len() * (std::mem::size_of::<governance::Owner>() + 96);
+                }
+                (rows, h.ledger.clone(), h.visible.clone(), owners)
+            })
+            .collect();
         let tails: Vec<(String, Vec<RecordBatch>)> = self
             .tail
             .lock()
@@ -5344,6 +5424,24 @@ impl Store {
         }
         let (tables, tail): (usize, usize) =
             by.values().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let mut graphs = HashSet::new();
+        let held_ledgers: usize = ledgers
+            .iter()
+            .map(|(rows, ledger, visible, owners)| {
+                distinct_bytes(rows.iter(), &mut seen)
+                    + ledger.approx_bytes(&mut graphs)
+                    + visible.as_ref().map_or(0, |v| {
+                        match graphs.insert(Arc::as_ptr(v) as *const () as usize) {
+                            true => id_set_bytes(v),
+                            false => 0,
+                        }
+                    })
+                    + owners
+            })
+            .sum();
+        metrics::sized_part("tables", tables);
+        metrics::sized_part("index tail", tail);
+        metrics::sized_part("held ledgers", held_ledgers);
         let mut top: Vec<_> = by.into_iter().collect();
         top.sort_by_key(|(_, (t, x))| std::cmp::Reverse(t + x));
         let top: Vec<String> = top
@@ -5352,10 +5450,12 @@ impl Store {
             .map(|(ns, (t, x))| format!("{ns} {}+{} MB", t >> 20, x >> 20))
             .collect();
         format!(
-            "tables {} MB, index tail {} MB, {}, vis states {}, plans {} (largest: {})",
+            "tables {} MB, index tail {} MB, {}, held ledgers {} ({} MB), vis states {}, plans {} (largest: {})",
             tables >> 20,
             tail >> 20,
             self.cache.facts.report(),
+            ledgers.len(),
+            held_ledgers >> 20,
             self.vis.lock().unwrap().len(),
             self.plans.lock().unwrap().len(),
             top.join(", ")
@@ -10663,6 +10763,11 @@ impl Store {
     where
         F: FnOnce() -> Result<(Arc<Vis>, BuildSteps)> + Send + 'static,
     {
+        // Put off while memory is short: a later read starts it once it isn't (one overdue for long is built before
+        // it is served, [`vis_full_overdue`]).
+        if running::shed("visibility_full_build") {
+            return;
+        }
         {
             let mut all = self.vis_refresh.lock().unwrap();
             let r = all.entry(key.clone()).or_default();

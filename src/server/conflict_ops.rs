@@ -238,7 +238,8 @@ async fn check(store: &Store, who: &Principal, scope: &Scope) -> Result<Value> {
     // turn as they do ([`crate::browse::whole_listing_turn`]), and holds each fact shared with the store's decoded
     // rows rather than a copy of every one ([`crate::Session::read_decoded`]).
     let facts: Vec<Arc<Fact>> = {
-        let _turn = crate::browse::whole_listing_turn().await;
+        // An admin's check is not shed while memory is short (`crate::running::shed`): it runs without a turn then.
+        let _turn = crate::browse::whole_listing_turn().await.unwrap_or(None);
         let rows = store.fact_rows(&scope.namespace()).await?;
         crate::running::cpu(rows.len() >= crate::running::CPU_ROWS, || {
             let mut facts = session.read_decoded(&rows, who, Some(i64::MAX));

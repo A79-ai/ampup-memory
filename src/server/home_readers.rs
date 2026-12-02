@@ -1027,6 +1027,10 @@ async fn reads_ahead(state: Arc<State>, scope: Scope, every: Duration) {
             }
             continue;
         }
+        // Not while memory is short (`crate::running::shed`): the next round makes them.
+        if crate::running::shed("reads_ahead") {
+            continue;
+        }
         // One heavy background job at a time (`crate::priority::heavy_turn`).
         let _turn = crate::priority::heavy_turn().await;
         let t = Instant::now();
@@ -1192,6 +1196,10 @@ pub(super) async fn prime_readers(
         let (store, scope) = (store.clone(), scope.clone());
         tokio::spawn(crate::loads::by("skills_warm", async move {
             let t = Instant::now();
+            // Not while memory is short (`crate::running::shed`): a visit works them out.
+            if crate::running::shed("skills_warm") {
+                return (Ok(0), t.elapsed());
+            }
             (crate::skill_review::warm(&store, &scope).await, t.elapsed())
         }))
     };
@@ -1219,6 +1227,10 @@ pub(super) async fn prime_readers(
                         dreams_done.clone(),
                     );
                     async move {
+                        // Not while memory is short (`crate::running::shed`): their first ask works it out.
+                        if crate::running::shed("home_prime") {
+                            return;
+                        }
                         // Named in a memory jump's line while it runs; never who.
                         let _running =
                             crate::running::running(format!("prime {scope}: a reader's Home"));

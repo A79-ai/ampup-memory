@@ -90,6 +90,21 @@ fn say_full(route: &str, bytes: usize, b: &Budget) {
     *refused = 0;
 }
 
+/// The write bodies under way (charged against the budget) for the memory log, sized there
+/// ([`crate::metrics::sized_part`]).
+pub(crate) fn memory_report() -> String {
+    let Some(b) = BUDGET.as_ref() else {
+        return "write bodies under way: no budget".to_string();
+    };
+    let held = (b.units as usize - b.room.available_permits()) * UNIT;
+    crate::metrics::sized_part("write bodies under way", held);
+    format!(
+        "write bodies under way {} of {} MB",
+        held >> 20,
+        (b.units as usize * UNIT) >> 20
+    )
+}
+
 /// The answer to a write [`admit`] found no room for: the shape of the server's other busy answers.
 pub(crate) fn full() -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
     let body = serde_json::json!({

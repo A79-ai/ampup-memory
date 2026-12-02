@@ -23,6 +23,8 @@ use lance_index::vector::sq::ScalarQuantizer;
 struct Entry {
     entry: CacheEntry,
     size_bytes: usize,
+    /// Its kind ([`KINDS`]), for the counts of what is evicted.
+    kind: u8,
 }
 
 /// An entry's weight: its declared size and its key, as Lance's own backends count it.
@@ -64,8 +66,101 @@ fn unseen_bytes(entry: &CacheEntry) -> usize {
     }
 }
 
+/// The kinds of entry lookups are counted by (`memstore_lance_index_cache_lookups_total`): vector index partitions, a
+/// vector index's state, full-text postings and positions, scalar index pages, and the rest. The state is a kind of
+/// its own: opening any index by its column alone looks for a vector state first, so a scalar index's open counts a
+/// state miss that says nothing of how well vector partitions are held.
+const KINDS: [&str; 5] = ["vector", "vector_state", "fts", "scalar", "other"];
+
+/// The kind of entry a lookup is for, by its codec's type (`lance.vector.…`, `lance.fts.…`, `lance.scalar.…`), else
+/// by its value where there is one (a vector partition, as [`unseen_bytes`] knows it): an index into [`KINDS`].
+fn kind(codec: Option<&CacheCodec>, entry: Option<&CacheEntry>) -> usize {
+    if let Some(c) = codec {
+        let t = c.type_id();
+        if t == "lance.vector.ivf.IvfState" {
+            return 1;
+        }
+        for (i, prefix) in [
+            (0, "lance.vector."),
+            (2, "lance.fts."),
+            (3, "lance.scalar."),
+        ] {
+            if t.starts_with(prefix) {
+                return i;
+            }
+        }
+    }
+    match entry.is_some_and(|e| unseen_bytes(e) > 0) {
+        true => 0,
+        false => 4,
+    }
+}
+
+/// Each kind's hit and miss counters, resolved once: a lookup is a hot path.
+static LOOKUPS: std::sync::LazyLock<[[prometheus::IntCounter; 2]; KINDS.len()]> =
+    std::sync::LazyLock::new(|| {
+        KINDS.map(|k| {
+            ["hit", "miss"].map(|r| {
+                crate::metrics::LANCE_CACHE_LOOKUPS
+                    .with_label_values(&[k, r])
+                    .clone()
+            })
+        })
+    });
+
+/// Counts a lookup of the kind `codec` (or `entry`) names: held, or not.
+fn looked_up(codec: Option<&CacheCodec>, entry: Option<&CacheEntry>, hit: bool) {
+    LOOKUPS[kind(codec, entry)][usize::from(!hit)].inc();
+}
+
+/// Each kind's eviction counters (entries, bytes), resolved once.
+static EVICTIONS: std::sync::LazyLock<
+    [(prometheus::IntCounter, prometheus::IntCounter); KINDS.len()],
+> = std::sync::LazyLock::new(|| {
+    KINDS.map(|k| {
+        (
+            crate::metrics::LANCE_CACHE_EVICTIONS
+                .with_label_values(&[k])
+                .clone(),
+            crate::metrics::LANCE_CACHE_EVICTED_BYTES
+                .with_label_values(&[k])
+                .clone(),
+        )
+    })
+});
+
+/// Entries the cache evicted (to make room, or too large to keep), and their bytes, since the process started:
+/// what a round of work evicted is the difference across it ([`super::index_cache_churn`]).
+static EVICTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static EVICTED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts what the cache evicts, by kind: churn (a working set larger than the cache, read again and again) shows as
+/// evictions rising with misses.
+#[derive(Clone)]
+struct Evictions;
+
+impl quick_cache::Lifecycle<InternalCacheKey, Entry> for Evictions {
+    type RequestState = ();
+
+    fn begin_request(&self) -> Self::RequestState {}
+
+    fn on_evict(&self, _state: &mut Self::RequestState, _key: InternalCacheKey, val: Entry) {
+        let (n, bytes) = &EVICTIONS[usize::from(val.kind).min(KINDS.len() - 1)];
+        n.inc();
+        bytes.inc_by(val.size_bytes as u64);
+        EVICTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        EVICTED_BYTES.fetch_add(val.size_bytes as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub(crate) struct IndexCache {
-    cache: quick_cache::sync::Cache<InternalCacheKey, Entry, Weigh>,
+    cache: quick_cache::sync::Cache<
+        InternalCacheKey,
+        Entry,
+        Weigh,
+        quick_cache::DefaultHashBuilder,
+        Evictions,
+    >,
     capacity: usize,
 }
 
@@ -87,6 +182,9 @@ pub(crate) struct Held {
     /// Vector index partitions held, and the room for chunks they hold that Lance doesn't count ([`unseen_bytes`]).
     pub partitions: usize,
     pub partitions_unseen: usize,
+    /// Entries evicted since the process started, and their bytes.
+    pub evicted: u64,
+    pub evicted_bytes: u64,
 }
 
 impl IndexCache {
@@ -106,7 +204,19 @@ impl IndexCache {
             entries: self.cache.len(),
             partitions,
             partitions_unseen,
+            evicted: EVICTED.load(std::sync::atomic::Ordering::Relaxed),
+            evicted_bytes: EVICTED_BYTES.load(std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// Its weight and capacity, and the entries (and bytes) evicted since the process started: cheap, no walk.
+    pub(crate) fn churn(&self) -> (usize, usize, u64, u64) {
+        (
+            self.cache.weight() as usize,
+            self.capacity,
+            EVICTED.load(std::sync::atomic::Ordering::Relaxed),
+            EVICTED_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// Up to `capacity` bytes, `hot` of it (0 to 1) kept for entries read more than once; one shard, as Lance
@@ -124,7 +234,7 @@ impl IndexCache {
                 options,
                 Weigh,
                 Default::default(),
-                Default::default(),
+                Evictions,
             ),
             capacity,
         }
@@ -133,8 +243,11 @@ impl IndexCache {
 
 #[async_trait]
 impl CacheBackend for IndexCache {
-    async fn get(&self, key: &InternalCacheKey, _codec: Option<CacheCodec>) -> Option<CacheEntry> {
-        self.cache.get(key).map(|v| v.entry)
+    async fn get(&self, key: &InternalCacheKey, codec: Option<CacheCodec>) -> Option<CacheEntry> {
+        let got = self.cache.get(key).map(|v| v.entry);
+        // A miss here is loaded and inserted by the caller.
+        looked_up(codec.as_ref(), got.as_ref(), got.is_some());
+        got
     }
 
     async fn insert(
@@ -142,24 +255,37 @@ impl CacheBackend for IndexCache {
         key: &InternalCacheKey,
         entry: CacheEntry,
         size_bytes: usize,
-        _codec: Option<CacheCodec>,
+        codec: Option<CacheCodec>,
     ) {
         let size_bytes = size_bytes + unseen_bytes(&entry);
-        self.cache.insert(*key, Entry { entry, size_bytes });
+        let kind = kind(codec.as_ref(), Some(&entry)) as u8;
+        self.cache.insert(
+            *key,
+            Entry {
+                entry,
+                size_bytes,
+                kind,
+            },
+        );
     }
 
     async fn get_or_insert<'a>(
         &self,
         key: &InternalCacheKey,
         loader: Pin<Box<dyn Future<Output = lance::Result<(CacheEntry, usize)>> + Send + 'a>>,
-        _codec: Option<CacheCodec>,
+        codec: Option<CacheCodec>,
     ) -> lance::Result<(CacheEntry, bool)> {
         match self.cache.get_value_or_guard_async(key).await {
-            Ok(v) => Ok((v.entry, true)),
+            Ok(v) => {
+                looked_up(codec.as_ref(), Some(&v.entry), true);
+                Ok((v.entry, true))
+            }
             Err(guard) => {
                 let (entry, size_bytes) = loader.await?;
+                looked_up(codec.as_ref(), Some(&entry), false);
                 let _ = guard.insert(Entry {
                     size_bytes: size_bytes + unseen_bytes(&entry),
+                    kind: kind(codec.as_ref(), Some(&entry)) as u8,
                     entry: entry.clone(),
                 });
                 Ok((entry, false))

@@ -52,10 +52,38 @@ static EMBED_FAILED: Mutex<Option<Instant>> = Mutex::new(None);
 static STEMS: LazyLock<Mutex<HashMap<String, Arc<HashSet<String>>>>> =
     LazyLock::new(Default::default);
 const STEMS_MAX: usize = 50_000;
-/// Each line's vector, by its text: its own cache, so searches (whose tail cache they once shared, and cleared)
-/// never make a routing call embed its library again. Cleared when it passes STEMS_MAX lines.
-static LINE_VECTORS: LazyLock<Mutex<HashMap<String, Arc<Vec<f32>>>>> =
-    LazyLock::new(Default::default);
+/// Lines' vectors by their text, and the bytes they take.
+type LinesByText = (HashMap<String, Arc<Vec<f32>>>, usize);
+/// Each line's vector, by its text, with their bytes ([`crate::search::vector_bytes`]): its own cache, so searches
+/// (whose tail cache they once shared, and cleared) never make a routing call embed its library again. Cleared when
+/// it passes STEMS_MAX lines or [`line_vector_bytes`].
+static LINE_VECTORS: LazyLock<Mutex<LinesByText>> = LazyLock::new(Default::default);
+
+/// The most bytes [`LINE_VECTORS`] takes (`AMPUP_MEMORY_ADVICE_LINE_VECTORS_BYTES`): STEMS_MAX lines at 6 KB each (1536
+/// dimensions), or a fiftieth of the container's memory if that is less.
+fn line_vector_bytes() -> usize {
+    static BYTES: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("AMPUP_MEMORY_ADVICE_LINE_VECTORS_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or_else(|| crate::metrics::sized(STEMS_MAX * (6 << 10), 0.02))
+    });
+    *BYTES
+}
+
+/// What routing holds in memory, for the server's memory log: the lines' vectors and their stems.
+pub fn memory_report() -> String {
+    let (vectors, bytes) = {
+        let v = LINE_VECTORS.lock().unwrap();
+        (v.0.len(), v.1)
+    };
+    crate::metrics::sized_part("advice line vectors", bytes);
+    format!(
+        "advice line vectors {vectors} ({} MB), stems {}",
+        bytes >> 20,
+        STEMS.lock().unwrap().len()
+    )
+}
 
 /// `AMPUP_MEMORY_ADVICE_ROUTE_SHORTLIST`: shortlist above this many lines, to this many (default [`SHORTLIST`]); `0`
 /// never shortlists.
@@ -983,19 +1011,33 @@ pub async fn warm(texts: &[String]) -> anyhow::Result<()> {
 /// Each of `texts`' vectors, from [`LINE_VECTORS`] where they are, the rest embedded and kept there.
 async fn line_vectors(texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
     let missing: Vec<String> = {
-        let cache = LINE_VECTORS.lock().unwrap();
+        let guard = LINE_VECTORS.lock().unwrap();
+        let cache = &guard.0;
         let set: BTreeSet<&String> = texts.iter().filter(|t| !cache.contains_key(*t)).collect();
         set.into_iter().cloned().collect()
     };
     if !missing.is_empty() {
         let fresh = crate::search::embed(missing.clone()).await?;
-        let mut cache = LINE_VECTORS.lock().unwrap();
-        if cache.len() + missing.len() > STEMS_MAX {
+        let mut guard = LINE_VECTORS.lock().unwrap();
+        let (cache, bytes) = &mut *guard;
+        let adding: usize = missing
+            .iter()
+            .zip(&fresh)
+            .map(|(t, v)| crate::search::vector_bytes(t, v))
+            .sum();
+        if cache.len() + missing.len() > STEMS_MAX || *bytes + adding > line_vector_bytes() {
             cache.clear();
+            *bytes = 0;
         }
-        cache.extend(missing.into_iter().zip(fresh.into_iter().map(Arc::new)));
+        for (t, v) in missing.into_iter().zip(fresh) {
+            *bytes += crate::search::vector_bytes(&t, &v);
+            if let Some(old) = cache.insert(t.clone(), Arc::new(v)) {
+                *bytes = bytes.saturating_sub(crate::search::vector_bytes(&t, &old));
+            }
+        }
     }
-    let cache = LINE_VECTORS.lock().unwrap();
+    let guard = LINE_VECTORS.lock().unwrap();
+    let cache = &guard.0;
     texts
         .iter()
         .map(|t| {

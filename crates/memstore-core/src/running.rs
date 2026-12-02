@@ -160,6 +160,113 @@ pub async fn watch_jumps(allocated: fn() -> Option<usize>, jump: usize) {
     }
 }
 
+/// Whether the server sheds optional work now ([`watch_pressure`]): one load, cheap enough for any path.
+static SHEDDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Optional work shed since the server last began shedding, for the line that says it stopped.
+static SHED_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// Seconds a caller told to come back ([`Shed`]) is asked to wait.
+pub const SHED_RETRY_SECS: u64 = 10;
+
+/// Optional work refused while memory is short ([`shed`]): a request for it is answered 429 with `Retry-After`
+/// ([`SHED_RETRY_SECS`]).
+#[derive(Debug)]
+pub struct Shed;
+
+impl std::fmt::Display for Shed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server is short of memory for a moment: try again shortly")
+    }
+}
+
+impl std::error::Error for Shed {}
+
+/// Whether optional work `what` (a fixed name, a metric's label) should not start now: true while memory in use is
+/// past the high-water mark ([`watch_pressure`]), and counted then (`memstore_memory_shed_total`). Only for work that
+/// can be left out or put off: a listing of everything, a kept answer worked out again while the last is served, a
+/// warm, priming, a background build. Never a write already accepted, nor a read with nothing kept to answer it.
+pub fn shed(what: &'static str) -> bool {
+    if !SHEDDING.load(Ordering::Relaxed) {
+        return false;
+    }
+    crate::metrics::MEMORY_SHED.with_label_values(&[what]).inc();
+    SHED_NOW.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// The high- and low-water marks of memory in use, in bytes: `AMPUP_MEMORY_SHED_HIGH_PERCENT` (default 85) and
+/// `AMPUP_MEMORY_SHED_LOW_PERCENT` (default 75) of [`crate::metrics::memory_limit`]. None (never shed) without a
+/// limit, or with the high mark 0.
+pub fn pressure_marks() -> Option<(usize, usize)> {
+    let pct = |name: &str, default: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(default)
+            .min(100)
+    };
+    let limit = crate::metrics::memory_limit()?;
+    let high = pct("AMPUP_MEMORY_SHED_HIGH_PERCENT", 85);
+    let low = pct("AMPUP_MEMORY_SHED_LOW_PERCENT", 75).min(high);
+    (high > 0).then(|| {
+        (
+            (limit as u128 * high as u128 / 100) as usize,
+            (limit as u128 * low as u128 / 100) as usize,
+        )
+    })
+}
+
+/// Every quarter second, the memory in use (`in_use`, in bytes): past the high-water mark ([`pressure_marks`]) the
+/// server sheds optional work ([`shed`]) until it is back under the low-water mark. One line each way. Runs for the
+/// process's life; returns at once where there is no limit or no reading.
+pub async fn watch_pressure(in_use: fn() -> Option<usize>) {
+    let Some((high, low)) = pressure_marks() else {
+        return;
+    };
+    let limit = crate::metrics::memory_limit().unwrap_or(0);
+    let mut since = Instant::now();
+    let mut trimmed = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let Some(bytes) = in_use() else { return };
+        let shedding = SHEDDING.load(Ordering::Relaxed);
+        // While shedding, what the allocator holds free goes back to the system every 5 s: memory in use as the
+        // process's resident memory (no allocator count) otherwise keeps what was freed, and never falls back.
+        if shedding && trimmed.elapsed() >= Duration::from_secs(5) {
+            trimmed = Instant::now();
+            let _ = tokio::task::spawn_blocking(crate::metrics::trim_allocator).await;
+        }
+        if !shedding && bytes >= high {
+            SHED_NOW.store(0, Ordering::Relaxed);
+            SHEDDING.store(true, Ordering::Relaxed);
+            crate::metrics::MEMORY_PRESSURE.set(1);
+            since = Instant::now();
+            eprintln!(
+                "memory pressure: shedding optional work (new whole listings answered 429, kept answers served \
+                 without working them out again, Home priming and ahead, warms, periodic full visibility builds) at \
+                 {} of {} MB (high-water {} MB, until under {} MB); running: {}",
+                bytes >> 20,
+                limit >> 20,
+                high >> 20,
+                low >> 20,
+                now(12)
+            );
+        } else if shedding && bytes < low {
+            SHEDDING.store(false, Ordering::Relaxed);
+            crate::metrics::MEMORY_PRESSURE.set(0);
+            eprintln!(
+                "memory pressure over: optional work resumes at {} of {} MB (low-water {} MB) after {:.1} s, {} \
+                 operations shed",
+                bytes >> 20,
+                limit >> 20,
+                low >> 20,
+                since.elapsed().as_secs_f64(),
+                SHED_NOW.load(Ordering::Relaxed)
+            );
+        }
+    }
+}
+
 /// When the async runtime last ran [`watch_stalls`]'s beat, in ms since [`BORN`]. A request waits for a worker while
 /// none is free, before its own timing starts, so a stall shows in no request's phases, only in every caller's wait.
 static BEAT: AtomicU64 = AtomicU64::new(0);

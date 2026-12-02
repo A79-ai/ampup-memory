@@ -984,6 +984,7 @@ pub fn memory_report() -> String {
                 .sum::<usize>(),
         )
     };
+    crate::metrics::sized_part("sessions held", bytes);
     format!(
         "sessions held {held} ({} MB), tracked {}",
         bytes >> 20,
