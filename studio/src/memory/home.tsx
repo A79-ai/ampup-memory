@@ -400,8 +400,8 @@ export function Home({
   // The facts that took effect this week: how many, on how many entities, and from where.
   const factsGot = useGot(key, each, () =>
     browse<FactsPage>(
-      // As `entities/` counts them: a note's own fact counts under notes.
-      { op: "facts", valid_from: { gte: since }, limit: FACT_SAMPLE, order: "newest", notes: false },
+      // As `entities/` counts them: a note's own fact is one of them.
+      { op: "facts", valid_from: { gte: since }, limit: FACT_SAMPLE, order: "newest" },
       sel,
     ),
   );

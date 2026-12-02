@@ -883,7 +883,8 @@ async fn preferences_are_kept_from_what_people_type() {
         }
     }
 
-    // Her Explorer lists her notes as their facts, titled, no folders; her sessions by day.
+    // Her Explorer lists her notes as the entities their facts are kept on (`entities/note/<key>`), titled by
+    // their first line, with no folder of their own; her sessions by day.
     let names = |v: &Value| -> Vec<String> {
         v["children"]
             .as_array()
@@ -892,7 +893,7 @@ async fn preferences_are_kept_from_what_people_type() {
             .filter_map(|c| c["name"].as_str().map(String::from))
             .collect()
     };
-    let notes = rig.browse(&carol, json!(["notes"])).await;
+    let notes = rig.browse(&carol, json!(["entities", "note"])).await;
     let pinned = notes["children"]
         .as_array()
         .into_iter()
@@ -900,17 +901,26 @@ async fn preferences_are_kept_from_what_people_type() {
         .find(|c| c["title"] == "Pin exact dependency versions, never caret ranges.")
         .unwrap_or_else(|| panic!("her kept note isn't listed: {notes}"))
         .clone();
-    assert!(pinned["fact_id"].is_string(), "{pinned}");
+    assert_eq!(pinned["kind"], "entity", "{pinned}");
     let (status, _) = post(
         &format!("{}/browse", rig.s),
         &carol,
         &[("x-memstore-org", "acme")],
-        &json!({"op": "ls", "path": ["notes", "carol@acme.com"]}),
+        &json!({"op": "ls", "path": ["notes"]}),
     )
     .await;
-    assert_eq!(status, 404, "notes are filed under a person's name again");
-    // Clicking it opens the note, under `notes`, with its fact.
-    let note = pinned["episode_id"].as_str().unwrap().to_string();
+    assert_eq!(status, 404, "notes have a folder of their own again");
+    let root = rig.browse(&carol, json!([])).await;
+    assert!(!names(&root).contains(&"notes".to_string()), "{root}");
+    // Opening the entity shows the note's one fact, citing the note.
+    let held = rig.browse(&carol, pinned["path"].clone()).await;
+    let fact = held["facts"]
+        .as_array()
+        .and_then(|f| f.iter().find(|f| f["predicate"] == "note"))
+        .unwrap_or_else(|| panic!("her note's entity holds no note fact: {held}"))
+        .clone();
+    let note = fact["source_episodes"][0].as_str().unwrap().to_string();
+    // Clicking through opens the note, filed under its entity, with its fact.
     let (status, read) = rig.read(&carol, &note).await;
     assert_eq!(status, 200, "{read}");
     assert!(
@@ -919,7 +929,7 @@ async fn preferences_are_kept_from_what_people_type() {
             .is_some_and(|b| b.contains("Pin exact")),
         "{read}"
     );
-    assert_eq!(read["path"], json!(["notes"]), "{read}");
+    assert_eq!(read["path"], pinned["path"], "{read}");
     assert!(
         read["facts"]
             .as_array()
@@ -937,7 +947,19 @@ async fn preferences_are_kept_from_what_people_type() {
     let alice = rig.token("alice@acme.com");
     rig.admin(json!({"op": "set_settings", "org": "acme", "settings": {"activity": true}}))
         .await;
-    let theirs = rig.browse(&alice, json!(["notes"])).await;
+    // The notes `bearer` may list: none is a 404, as an entity type with nothing to read is.
+    let notes_of = async |bearer: &str| -> Value {
+        let (status, body) = post(
+            &format!("{}/browse", rig.s),
+            bearer,
+            &[("x-memstore-org", "acme")],
+            &json!({"op": "ls", "path": ["entities", "note"]}),
+        )
+        .await;
+        assert!(status == 200 || status == 404, "{status}: {body}");
+        body
+    };
+    let theirs = notes_of(&alice).await;
     assert!(
         !names(&theirs).contains(&pinned["name"].as_str().unwrap().to_string()),
         "alice lists carol's note: {theirs}"
@@ -966,7 +988,7 @@ async fn preferences_are_kept_from_what_people_type() {
     rig.admin(json!({"op": "invite", "org": "acme", "members": [{"user": "dave@acme.com"}]}))
         .await;
     let dave = rig.token("dave@acme.com");
-    let his = rig.browse(&dave, json!(["notes"])).await;
+    let his = notes_of(&dave).await;
     assert!(
         !names(&his).contains(&pinned["name"].as_str().unwrap().to_string()),
         "dave reads carol's notes: {his}"
@@ -984,7 +1006,7 @@ async fn preferences_are_kept_from_what_people_type() {
 
     // Her search finds the note's fact, asked twice (the second answered from what was kept: the same ask of the
     // same memory); asked again right after she forgets the note, it doesn't.
-    let fact_id = pinned["fact_id"].as_str().unwrap().to_string();
+    let fact_id = fact["fact_id"].as_str().unwrap().to_string();
     let ask = json!({"query": "Pin exact dependency versions", "format": "json", "k": 10});
     for _ in 0..2 {
         let (said, failed) = rig.tool(&carol, None, "search_memory", ask.clone()).await;
@@ -1007,7 +1029,7 @@ async fn preferences_are_kept_from_what_people_type() {
             && !said.contains("Pin exact dependency versions, never caret ranges."),
         "carol's search right after she forgot her note finds it: {said}"
     );
-    let mine = rig.browse(&carol, json!(["notes"])).await;
+    let mine = notes_of(&carol).await;
     assert!(
         !names(&mine).contains(&pinned["name"].as_str().unwrap().to_string()),
         "carol lists her forgotten note: {mine}"

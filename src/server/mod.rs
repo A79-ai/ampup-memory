@@ -21179,8 +21179,9 @@ async fn commit_note(
             [one] => *one == format!("user:{}", who.user()) || (state.fixed() && *one == "*"),
             _ => false,
         };
-    // A note is a fact too, citing it alone: read by who reads the note (`crate::note_facts`).
-    let facts = crate::note_facts::facts_of(&eps[..1]);
+    // A note is a fact too, on each thing it names, citing it alone: read by who reads the note
+    // (`crate::note_facts`).
+    let facts = crate::note_facts::facts_for(store, scope, &eps[..1]).await;
     let readers = match (&branch, turn.take()) {
         (Some(b), _) => {
             store.commit_on(scope, b, who.user(), &eps, &facts).await?;

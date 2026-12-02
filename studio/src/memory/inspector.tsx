@@ -218,13 +218,6 @@ const ROOTS: Record<
     note: "Procedures compiled for each goal",
     unit: "skills",
   },
-  notes: {
-    icon: "episode",
-    kind: "k-doc",
-    title: "Notes",
-    note: "What you corrected or settled, by area and topic; what you asked to remember; what the team shares",
-    unit: "notes",
-  },
   advice: {
     icon: "skill",
     kind: "k-skill",

@@ -460,11 +460,12 @@ fn not_held(branch: &str) -> Result<()> {
     Ok(())
 }
 
-/// A note as a fact: the type of the entity every note's fact is about (`note:<id>`), and its one predicate. A
-/// note (what someone asked to be remembered, what the server kept for them, what the team shares) is an episode
-/// with its ACL, and its fact cites it alone: who reads the fact is who reads the note, and a forget, an
-/// offboarding or a retention rule that takes the note takes the fact with it. Engine-written, it fits every
-/// schema ([`query::schema::Schema::normalize`]).
+/// A note as a fact: its one predicate, and the type of the entity a note's fact is about when it names nothing the
+/// memory holds (`note:<id>`). A note (what someone asked to be remembered, what the server kept for them, what the
+/// team shares) is an episode with its ACL, and each of its facts cites it alone: who reads the facts is who reads
+/// the note, and a forget, an offboarding or a retention rule that takes the note takes them with it. A note that
+/// names things the memory holds is kept on each of them ([`note_fact_on`]), else on an entity of its own
+/// ([`note_fact`]). Engine-written, it fits every schema ([`query::schema::Schema::normalize`]).
 pub const NOTE: &str = "note";
 
 /// The fact of note `episode` (its text, from when it was said), about an entity of its own: one note's fact is
@@ -487,7 +488,26 @@ pub fn note_fact(episode_id: &str, text: &str, said_at: i64, tags: Vec<String>) 
     }
 }
 
-/// Whether `f` is a note's fact ([`note_fact`]): exactly its shape, the one note it cites naming its id and entity.
+/// The fact of note `episode` on `entity`, a thing the memory holds that the note names (`topic:ledger_lark`): one
+/// of each such entity's, its id naming the note and the entity, so one note's facts are never each other's, nor
+/// another note's.
+pub fn note_fact_on(
+    episode_id: &str,
+    entity: &str,
+    text: &str,
+    said_at: i64,
+    tags: Vec<String>,
+) -> Fact {
+    Fact {
+        fact_id: format!("{NOTE}:{episode_id}@{entity}"),
+        entity: entity.to_string(),
+        entity_type: entity.split_once(':').map(|(t, _)| t.to_string()),
+        ..note_fact(episode_id, text, said_at, tags)
+    }
+}
+
+/// Whether `f` is a note's fact ([`note_fact`], [`note_fact_on`]): exactly its shape, the one note it cites naming
+/// its id and entity (its own `note:<id>`, or the thing the note names, written into its id).
 /// Nothing else may write it ([`validate_write`]): no writer's fact is listed as a note, or passes a schema as one.
 pub fn is_note_fact(f: &Fact) -> bool {
     is_note_row(&f.fact_id, &f.entity, &f.predicate, &f.source_episodes)
@@ -503,9 +523,15 @@ pub fn is_note_row<S: AsRef<str>>(
     match sources {
         [ep] => {
             let ep = ep.as_ref();
+            let own = format!("{NOTE}:{ep}");
             predicate == NOTE
-                && fact_id == format!("{NOTE}:{ep}")
-                && entity == format!("{NOTE}:{}", &ep[..ep.len().min(16)])
+                && if fact_id == own {
+                    entity == format!("{NOTE}:{}", &ep[..ep.len().min(16)])
+                } else {
+                    fact_id.strip_prefix(&own).and_then(|r| r.strip_prefix('@')) == Some(entity)
+                        && entity.contains(':')
+                        && !entity.starts_with("note:")
+                }
         }
         _ => false,
     }
@@ -525,9 +551,9 @@ pub struct FactRow<'a> {
     pub quote: Option<&'a str>,
 }
 
-/// Whether `f` claims a note's shape: its predicate on a note's entity.
+/// Whether `f` claims a note's shape: its predicate on a note's entity, or under a note's id.
 fn claims_note(f: &Fact) -> bool {
-    f.predicate == NOTE && f.entity.starts_with("note:")
+    f.predicate == NOTE && (f.entity.starts_with("note:") || f.fact_id.starts_with("note:"))
 }
 
 /// The ACL of a forgotten episode ([`Store::forget`]): an entry no one holds (`.invalid` is a reserved
@@ -7847,7 +7873,8 @@ impl Store {
     ///   a change of what it says; a row of a commit not yet landed counts too. Not a version of a document (a new
     ///   version hides the old one from who reads it), nor one of the engine's own records (a dream's decision or a
     ///   review, a conflict's record: each changes what others show);
-    /// - the note facts of those episodes (`note:<episode>`): a fact extraction writes may be an old fact written
+    /// - the note facts of those episodes (`note:<episode>`, `note:<episode>@<entity>`: each a new id, of a
+    ///   predicate kept many-valued wherever a note is kept): a fact extraction writes may be an old fact written
     ///   again under its id, or a newer value of a one-valued predicate, hiding the older;
     /// - the extraction records of those episodes (one of an episode read before may stand for facts retired).
     ///
@@ -16482,7 +16509,7 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
         }
         anyhow::ensure!(
             !claims_note(f) || is_note_fact(f),
-            "fact {}: {NOTE}:<id> {NOTE} is a note's own fact, written with the note",
+            "fact {}: a {NOTE} under a note's id or on {NOTE}:<id> is a note's own fact, written with the note",
             f.fact_id
         );
         anyhow::ensure!(

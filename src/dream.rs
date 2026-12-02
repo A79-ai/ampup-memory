@@ -603,7 +603,10 @@ impl View {
 
     /// A fact a pass weighs: not a name (aliases weigh those), and not one a dream wrote.
     fn weighable(&self, f: &Fact) -> bool {
-        f.predicate != NAME
+        // A note's fact is what its author said, kept on what it names: theirs, never ended or merged with the
+        // team's facts of that thing (the notes' own dream tidies notes, `crate::notes_dream`).
+        !crate::is_note_fact(f)
+            && f.predicate != NAME
             && f.predicate != ALIAS
             && !f.tags.iter().any(|t| t == TAG)
             && !f.source_episodes.is_empty()
