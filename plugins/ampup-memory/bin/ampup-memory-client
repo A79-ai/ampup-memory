@@ -236,12 +236,14 @@ if [ "$1" = login ]; then
     exit 0
   fi
   case " $* " in
-    # An org named, or the person's own to make: AMPUP_MEMORY_ORG doesn't apply.
+    # An org named, or the person's own to make: AMPUP_MEMORY_ORG doesn't apply, now or later (the org named comes
+    # before AMPUP_MEMORY_URL and AMPUP_MEMORY_ORG in the environment, in sessions already running too).
     *" --org "* | *" --create-org "*) exec "$bin" join "$server" "$@" ;;
   esac
   org=${AMPUP_MEMORY_ORG:-${MEMSTORE_ORG:-}}
   if [ -n "$org" ]; then
-    exec "$bin" join "$server" --org "$org" "$@"
+    # The environment's org, not one the person named: it doesn't come before the environment later.
+    AMPUP_MEMORY_LOGIN_ORG_FROM_ENV=1 exec "$bin" join "$server" --org "$org" "$@"
   fi
   exec "$bin" join "$server" "$@"
 fi
