@@ -42,6 +42,7 @@ pub mod retry;
 pub mod running;
 pub mod scripts;
 pub mod search;
+pub mod shared;
 pub mod usage;
 pub mod workspace;
 
@@ -1346,14 +1347,15 @@ impl CacheEntry {
 
 /// What one branch may see: its committed set and the ACL of each committed episode.
 pub struct Vis {
-    pub committed: HashSet<String>,
-    /// Shared with the state it was made from when no episode was added ([`Vis::extended`]), as are the index,
-    /// documents, kinds, conflicts and restatements: a build that only follows the ledger copies none of them.
-    pub acls: Arc<HashMap<String, Vec<String>>>,
+    pub committed: shared::LayeredSet<String>,
+    /// Shared with the state it was made from ([`Vis::extended`]), as is every part of a state but its heads: one
+    /// made from the last copies what changed (a [`shared::Layered`] part, only the entries added since its base),
+    /// never what it holds as it was.
+    pub acls: shared::Layered<String, Vec<String>>,
     /// The same ACLs as per-entry bitmaps over episode ordinals: who may read what, in one bit test.
-    index: Arc<auth::AclIndex>,
+    index: shared::Shared<auth::AclIndex>,
     /// Committed backfilled quotes by fact id (the latest one when a fact was backfilled again).
-    quotes: HashMap<String, String>,
+    quotes: shared::Shared<HashMap<String, String>>,
     /// The branch's schema: the latest committed one, if any.
     pub schema: Option<Arc<schema::Schema>>,
     /// Every schema committed on the branch, oldest first (the last is [`Vis::schema`]): what extraction from
@@ -1361,45 +1363,45 @@ pub struct Vis {
     pub schemas: Vec<Arc<schema::Schema>>,
     /// Committed closures by fact id, newest recorded first: (when it ended, the episode that
     /// shows it).
-    closures: HashMap<String, Vec<(i64, String)>>,
+    closures: shared::Shared<HashMap<String, Vec<(i64, String)>>>,
     /// The committed merge records ([`MERGE_SOURCE`]): a version one closes lost a merge's conflict.
-    merges: HashSet<String>,
+    merges: shared::Shared<HashSet<String>>,
     /// On main, the facts a person's decision approved, each with the window the approval holds
     /// ([`governance::approved_facts`]): see [`Vis::rank`].
-    approved: HashMap<String, (i64, i64)>,
+    approved: shared::Shared<HashMap<String, (i64, i64)>>,
     /// The facts each fact was recorded in conflict with ([`conflicts::PREFIX`]), both ways, whoever reads: a read
     /// serves one only to a reader who may read both facts ([`conflicts::marks`]).
-    conflicts: Arc<HashMap<String, Vec<String>>>,
+    conflicts: shared::Shared<HashMap<String, Vec<String>>>,
     /// Which committed episodes are versions of a document.
-    documents: Arc<Documents>,
+    documents: shared::Shared<Documents>,
     /// Each committed episode's type (`sales_call`, `slack_thread`, …), origin ([`origin::Origin::of_source`]) and
     /// who said it (a hash of [`origin::sayer`]), as its source names them.
-    kinds: Arc<HashMap<String, (&'static str, origin::Origin, u64)>>,
+    kinds: shared::Layered<String, (&'static str, origin::Origin, u64)>,
     /// The episodes of each type, as ordinals of `index` ([`Vis::episode_type_counts`]): made the first time a
     /// reader's counts are asked of this state, and carried into the next one with its new episodes added.
     kind_ordinals: Arc<std::sync::OnceLock<KindOrdinals>>,
     /// The episodes that stated each fact again where reconcile kept no fact of theirs ([`corroboration::PREFIX`]),
     /// each with when it happened, whoever reads: a read counts one only for a reader who may read it.
-    restated: Arc<HashMap<String, Vec<(i64, String)>>>,
+    restated: shared::Shared<HashMap<String, Vec<(i64, String)>>>,
     /// Committed retracted episodes: deleted, superseded and not written since, or aged out. They are left out
     /// of `acls` and `index`, so no reader sees them.
-    retracted: HashSet<String>,
+    retracted: shared::Shared<HashSet<String>>,
     /// The retracted episodes only a newer version superseded, each with its source: written again, each is
     /// current again ([`retracted`]).
-    superseded: HashMap<String, String>,
+    superseded: shared::Shared<HashMap<String, String>>,
     /// Superseded or released episodes written again since, current again, each with the ledger time it came back.
-    revived: HashMap<String, i64>,
+    revived: shared::Shared<HashMap<String, i64>>,
     /// The retracted episodes a delete by prefix took without holding them back (`"hold": false`), each with its
     /// source: a purge deletes them, and written again, each is current again.
-    released: HashMap<String, String>,
+    released: shared::Shared<HashMap<String, String>>,
     /// Facts retracted by id: no reader sees them. (A withdrawn extractor's commits are left out of
     /// `committed` instead, with everything they wrote.)
-    pub retracted_facts: HashSet<String>,
+    pub retracted_facts: shared::Shared<HashSet<String>>,
     /// What committed deletes name (`id:` or `source:` and the name).
-    retraction_targets: HashSet<String>,
+    retraction_targets: shared::Shared<HashSet<String>>,
     /// The sentences people forgot ([`Store::forget_fact`]), as [`forgettable`] gives them, each with whose words
     /// they were ([`origin::sayer_id`]): no reader sees a fact quoting one, or a passage holding one, from that person.
-    forgotten: HashMap<u64, Vec<String>>,
+    forgotten: shared::Shared<HashMap<u64, Vec<String>>>,
     /// The scope's retention policy. Episodes past it are in `retracted`.
     pub retention: retention::Retention,
     /// When the next kept episode ages out (microseconds): this state is stale from then on.
@@ -1408,7 +1410,7 @@ pub struct Vis {
     heads: Vec<String>,
     /// Who made each committed commit (the ledger's actor): `extract:<model>` for the engine's extraction,
     /// the caller for an agent's or a script's write, an import's name.
-    pub actors: HashMap<String, String>,
+    pub actors: shared::Layered<String, String>,
     /// Changes whenever this branch's memory loses something a reader could have read (an episode or fact
     /// retracted, forgotten or aged out, an ACL narrowed, a commit withdrawn, the retention or schema
     /// changed), and only then: new writes keep it. What is kept past new writes (a metric's answer) is
@@ -1417,12 +1419,12 @@ pub struct Vis {
     /// For each source with a superseded version ([`Vis::superseded`]), the ACLs of its versions readers see
     /// now, one per version however often it was written: whether the version that replaced one is readable by
     /// everyone who could read it.
-    source_acls: HashMap<String, Vec<Vec<String>>>,
+    source_acls: shared::Shared<HashMap<String, Vec<Vec<String>>>>,
     /// Each superseded episode's newest ACL here: one forgotten or narrowed since the state before is a loss,
     /// though a newer version replaced it.
-    replaced_acls: HashMap<String, Vec<String>>,
+    replaced_acls: shared::Shared<HashMap<String, Vec<String>>>,
     /// The superseded episodes aged out: what was kept may hold their text, which retention takes away.
-    replaced_aged: HashSet<String>,
+    replaced_aged: shared::Shared<HashSet<String>>,
     /// This scope's ledger rows when the state was built ([`ledger_print`]). The ledger is one table for every
     /// scope, so most of its new rows are other scopes' commits: while this scope's rows and its own tables
     /// are the same, the state is the same and is kept, not built again.
@@ -1435,6 +1437,9 @@ pub struct Vis {
     full_at: Instant,
     /// Which build made this state ([`Vis::build`]): never the same for two states built apart.
     build: u64,
+    /// The heap bytes this state holds of its own, outside its shared parts, counted while it lives
+    /// ([`shared::vis_bytes`]).
+    own: shared::Counted<shared::Bytes>,
 }
 
 /// How long each step of a visibility build took, in milliseconds, for the slow-build line.
@@ -2113,10 +2118,18 @@ pub struct FactsRetracted {
 
 /// Documents kept in versions: each version's document, and each document's versions, newest
 /// first, as (occurred_at, episode id).
+/// Successive states share them as they share their other parts ([`shared::Layered`]).
 #[derive(Clone, Default)]
 struct Documents {
-    of: HashMap<String, String>,
-    versions: HashMap<String, Vec<(i64, String)>>,
+    of: shared::Layered<String, String>,
+    versions: shared::Layered<String, Vec<(i64, String)>>,
+}
+
+impl shared::HeapSize for Documents {
+    /// Its parts are counted where they are made.
+    fn heap(&self) -> usize {
+        0
+    }
 }
 
 impl Documents {
@@ -2158,8 +2171,8 @@ impl Documents {
             v.sort_by(|a, b| b.cmp(a));
         }
         Documents {
-            of: of.into_iter().map(|(id, (d, _))| (id, d)).collect(),
-            versions,
+            of: shared::Layered::new(of.into_iter().map(|(id, (d, _))| (id, d)).collect()),
+            versions: versions.into(),
         }
     }
 
@@ -2184,6 +2197,14 @@ impl Documents {
 }
 
 impl Vis {
+    /// Count the heap bytes this state holds of its own ([`Vis::own`]), outside the parts it shares: once it is
+    /// made.
+    fn counted(&mut self) {
+        use shared::HeapSize;
+        let bytes = self.heads.heap() + self.schemas.heap();
+        self.own = shared::Counted::new(shared::Bytes(bytes));
+    }
+
     /// The heads this state sees from (sorted): two states with the same heads read the same commits.
     pub fn heads(&self) -> &[String] {
         &self.heads
@@ -2679,7 +2700,7 @@ impl Vis {
             .map(batch_id)
             .collect();
         // This scope's new rows on main: every new commit is one, each made on what main held or on another of them.
-        let mut actors = self.actors.clone();
+        let mut new_actors: Vec<(String, String)> = vec![];
         let (mut new_main, mut parents): (HashSet<&str>, HashSet<&str>) = Default::default();
         for b in &ledger {
             let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
@@ -2695,7 +2716,7 @@ impl Vis {
                     continue;
                 }
                 new_main.insert(id.value(i));
-                actors.insert(id.value(i).to_string(), actor.value(i).to_string());
+                new_actors.push((id.value(i).to_string(), actor.value(i).to_string()));
                 if let Some(p) = named.filter(|p| !p.is_null(i)) {
                     parents.extend(
                         p.value(i)
@@ -2722,8 +2743,8 @@ impl Vis {
             .map(str::to_string)
             .collect();
         step("ledger");
-        let mut committed = self.committed.clone();
-        committed.extend(added.commits.iter().cloned());
+        let committed = self.committed.with(added.commits.iter().cloned());
+        let actors = self.actors.with(new_actors);
         step("committed");
         // Every row a build would look at anew: those of the new files, and the new commits' rows wherever they are.
         // A source a delete names, or retention, hides an episode by any of its rows, committed or not.
@@ -2834,16 +2855,15 @@ impl Vis {
             .any(|e| self.documents.of.contains_key(e));
         let documents = match versions.is_empty() && !redated_any {
             true => self.documents.clone(),
-            false => Arc::new(self.documents_after(&versions, &added.rewritten, now, &committed)),
+            false => {
+                shared::shared(self.documents_after(&versions, &added.rewritten, now, &committed))
+            }
         };
         step("documents");
         let replaced_sources: HashSet<&String> = self.superseded.values().collect();
-        // Kinds shared with this state unless an episode was added.
-        let mut kinds = match rows.iter().any(|r| new_acls.contains_key(&r.0)) {
-            true => Arc::new((*self.kinds).clone()),
-            false => self.kinds.clone(),
-        };
-        let (mut merges, mut source_acls) = (self.merges.clone(), self.source_acls.clone());
+        // Kinds, merges and the ACLs of replaced sources: shared with this state, but for what was added.
+        let mut new_kinds = vec![];
+        let (mut new_merges, mut new_source_acls) = (vec![], vec![]);
         let mut records: BTreeSet<&str> = BTreeSet::new();
         // A version written more than once counts once, as a build counts it.
         let mut counted: HashSet<&str> = HashSet::new();
@@ -2852,72 +2872,78 @@ impl Vis {
                 continue;
             };
             if let Some(t) = episode_types::name_of_source(source) {
-                // Not shared here: made above for this state alone.
-                Arc::make_mut(&mut kinds).insert(
+                new_kinds.push((
                     e.clone(),
                     (
                         t,
                         origin::Origin::of_source(source),
                         origin::sayer_id(source),
                     ),
-                );
+                ));
             }
             if source.starts_with(MERGE_SOURCE) {
-                merges.insert(e.clone());
+                new_merges.push(e.clone());
             }
             if source.starts_with(conflicts::SOURCE) {
                 records.insert(e);
             }
             if replaced_sources.contains(source) && counted.insert(e) {
-                source_acls
-                    .entry(source.clone())
-                    .or_default()
-                    .push(acl.clone());
+                new_source_acls.push((source.clone(), acl.clone()));
             }
+        }
+        let kinds = self.kinds.with(new_kinds);
+        let mut merges = self.merges.clone();
+        if !new_merges.is_empty() {
+            shared::edit(&mut merges, |m| m.extend(new_merges));
+        }
+        let mut source_acls = self.source_acls.clone();
+        if !new_source_acls.is_empty() {
+            shared::edit(&mut source_acls, |s| {
+                for (source, acl) in new_source_acls {
+                    s.entry(source).or_default().push(acl);
+                }
+            });
         }
         // A new record of a conflict or a restatement only adds to what is recorded ([`conflicts::recorded`],
         // [`corroboration::recorded`]): its pair, and the earliest record of a restatement.
         step("kinds");
         // Shared with this state unless a record was added.
-        let (mut conflicts, mut restated) = match records.is_empty() {
+        let (conflicts, restated) = match records.is_empty() {
             true => (self.conflicts.clone(), self.restated.clone()),
-            false => (
-                Arc::new((*self.conflicts).clone()),
-                Arc::new((*self.restated).clone()),
-            ),
-        };
-        for r in records {
-            let Some((key, at)) = versions.get(r) else {
-                continue;
-            };
-            let (key, at) = (key.as_str(), *at);
-            if let Some((a, b)) = conflicts::named(key)
-                && a != b
-            {
-                for (x, y) in [(a, b), (b, a)] {
-                    let to = Arc::make_mut(&mut conflicts)
-                        .entry(x.to_string())
-                        .or_default();
-                    if !to.iter().any(|t| t == y) {
-                        to.push(y.to_string());
+            false => {
+                let (mut conflicts, mut restated) =
+                    ((**self.conflicts).clone(), (**self.restated).clone());
+                for r in records {
+                    let Some((key, at)) = versions.get(r) else {
+                        continue;
+                    };
+                    let (key, at) = (key.as_str(), *at);
+                    if let Some((a, b)) = conflicts::named(key)
+                        && a != b
+                    {
+                        for (x, y) in [(a, b), (b, a)] {
+                            let to = conflicts.entry(x.to_string()).or_default();
+                            if !to.iter().any(|t| t == y) {
+                                to.push(y.to_string());
+                            }
+                        }
+                    }
+                    if let Some((fact, episode)) = corroboration::named(key) {
+                        let to = restated.entry(fact.to_string()).or_default();
+                        match to.iter_mut().find(|(_, e)| e == episode) {
+                            Some(seen) => seen.0 = seen.0.min(at),
+                            None => to.push((at, episode.to_string())),
+                        }
                     }
                 }
+                (shared::shared(conflicts), shared::shared(restated))
             }
-            if let Some((fact, episode)) = corroboration::named(key) {
-                let to = Arc::make_mut(&mut restated)
-                    .entry(fact.to_string())
-                    .or_default();
-                match to.iter_mut().find(|(_, e)| e == episode) {
-                    Some(seen) => seen.0 = seen.0.min(at),
-                    None => to.push((at, episode.to_string())),
-                }
-            }
-        }
+        };
         step("conflicts");
         // The ACLs and their index, shared with this state unless an episode was added.
         let index = match new_acls.is_empty() {
             true => self.index.clone(),
-            false => Arc::new(self.index.extended(new_acls.iter())),
+            false => shared::shared(self.index.extended(new_acls.iter())),
         };
         step("index");
         // Shared with this state unless an episode was added; else this state's (where they were made) with the
@@ -2935,23 +2961,18 @@ impl Vis {
                 Arc::new(std::sync::OnceLock::from(next))
             }
         };
-        let acls = match new_acls.is_empty() {
-            true => self.acls.clone(),
-            false => {
-                let mut acls = (*self.acls).clone();
-                acls.extend(new_acls);
-                Arc::new(acls)
-            }
-        };
+        let acls = self.acls.with(new_acls);
         step("acls");
         let mut retracted = self.retracted.clone();
-        retracted.extend(hidden);
+        if !hidden.is_empty() {
+            shared::edit(&mut retracted, |r| r.extend(hidden));
+        }
         let closures = match closed {
-            true => closures_of(&now[CLOSED], &committed),
+            true => shared::shared(closures_of(&now[CLOSED], &committed)),
             false => self.closures.clone(),
         };
         step("closures");
-        let next = Vis {
+        let mut next = Vis {
             committed,
             acls,
             index,
@@ -2985,24 +3006,40 @@ impl Vis {
             built_at: read_at,
             full_at: self.full_at,
             build: next_build(),
+            own: Default::default(),
         };
+        next.counted();
         step("rest");
         Ok((next, steps))
     }
 
     /// [`Vis::extended`]'s documents: this state's, with the versions `versions` added (episode → document and time),
     /// and those of the episodes `rewritten` (sent again) dated again from their newest committed rows in `now`.
+    /// They share this state's, but for the episodes and documents that changed: copied whole only when a document
+    /// lost its last version to another (an episode sent again under another document).
     fn documents_after(
         &self,
         versions: &HashMap<String, (String, i64)>,
         rewritten: &HashSet<String>,
         now: &[Arc<Vec<RecordBatch>>; 8],
-        committed: &HashSet<String>,
+        committed: &impl shared::Holds,
     ) -> Documents {
-        let mut documents = (*self.documents).clone();
+        let held = &self.documents;
+        // What changed: each episode's document, and each document's versions (newest first).
+        let mut of: HashMap<String, String> = HashMap::new();
+        let mut touched: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        fn versions_of<'a>(
+            touched: &'a mut HashMap<String, Vec<(i64, String)>>,
+            held: &Documents,
+            d: &str,
+        ) -> &'a mut Vec<(i64, String)> {
+            touched
+                .entry(d.to_string())
+                .or_insert_with(|| held.versions.get(d).cloned().unwrap_or_default())
+        }
         for (e, (d, at)) in versions {
-            documents.of.insert(e.to_string(), d.to_string());
-            let v = documents.versions.entry(d.to_string()).or_default();
+            of.insert(e.to_string(), d.to_string());
+            let v = versions_of(&mut touched, held, d);
             v.push((*at, e.to_string()));
             v.sort_by(|a, b| b.cmp(a));
         }
@@ -3011,10 +3048,10 @@ impl Vis {
         let redated: HashSet<&str> = rewritten
             .iter()
             .map(String::as_str)
-            .filter(|e| documents.of.contains_key(*e))
+            .filter(|e| of.contains_key(*e) || held.of.contains_key(*e))
             .collect();
         if !redated.is_empty() {
-            let (mut of, mut newest) = (HashMap::new(), HashMap::new());
+            let (mut dated, mut newest) = (HashMap::new(), HashMap::new());
             for b in now[1].iter() {
                 let docs = optional_strings(b, "document");
                 if docs.iter().all(Option::is_none) {
@@ -3029,7 +3066,7 @@ impl Vis {
                         && committed.contains(&commit[i])
                     {
                         Documents::keep(
-                            &mut of,
+                            &mut dated,
                             &mut newest,
                             &id[i],
                             d,
@@ -3039,21 +3076,47 @@ impl Vis {
                     }
                 }
             }
-            for (e, (d, at)) in of {
-                if let Some(was) = documents.of.insert(e.clone(), d.clone())
-                    && let Some(v) = documents.versions.get_mut(&was)
+            for (e, (d, at)) in dated {
+                let was = of.get(&e).or_else(|| held.of.get(&e)).cloned();
+                of.insert(e.clone(), d.clone());
+                if let Some(was) = was
+                    && (touched.contains_key(&was) || held.versions.contains_key(&was))
                 {
-                    v.retain(|(_, x)| *x != e);
-                    if v.is_empty() {
-                        documents.versions.remove(&was);
-                    }
+                    versions_of(&mut touched, held, &was).retain(|(_, x)| *x != e);
                 }
-                let v = documents.versions.entry(d).or_default();
+                let v = versions_of(&mut touched, held, &d);
                 v.push((at, e));
                 v.sort_by(|a, b| b.cmp(a));
             }
         }
-        documents
+        // A document left with no version is no document: rare, and the maps are made anew without it.
+        if touched.values().any(Vec::is_empty) {
+            let mut all_of: HashMap<String, String> = held
+                .of
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            all_of.extend(of);
+            let mut all: HashMap<String, Vec<(i64, String)>> = held
+                .versions
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (d, v) in touched {
+                match v.is_empty() {
+                    true => all.remove(&d),
+                    false => all.insert(d, v),
+                };
+            }
+            return Documents {
+                of: all_of.into(),
+                versions: all.into(),
+            };
+        }
+        Documents {
+            of: held.of.with(of),
+            versions: held.versions.with(touched),
+        }
     }
 
     /// The first way this state differs from `full`, a build of the same tables: what [`Vis::extended`] promises
@@ -3998,7 +4061,7 @@ fn say_not_held(ns: &str, e: &Episode, held: &RowSays, newest_version: bool) {
 /// and time: a build's pick among them isn't one a rewrite can be said to match.
 fn newest_rows(
     episodes: &[RecordBatch],
-    committed: &HashSet<String>,
+    committed: &impl shared::Holds,
     ids: &HashSet<&str>,
 ) -> HashMap<String, Option<RowSays>> {
     let mut newest: HashMap<String, (i64, Option<RowSays>)> = HashMap::new();
@@ -4090,6 +4153,16 @@ type VisTables = (
 type CachedVis = (VisStamp, Arc<Vis>);
 /// Branches' states other than main's a store keeps per scope ([`side_state`]).
 const MAX_SIDE_STATES: usize = 2;
+/// Pinned states a store keeps per scope ([`pinned_state`]): each is built in full, at main's size.
+const MAX_PINNED_STATES: usize = 4;
+/// Pinned states a store builds at once, whatever the scope ([`Store::pinned_builds`]).
+const PINNED_BUILDS: usize = 2;
+
+/// Whether a visibility key's branch is pinned to heads: a page's cursor, a pin or a workspace's snapshot
+/// (`<branch>@<pin>`).
+fn pinned_state(branch: &str) -> bool {
+    branch.contains('@')
+}
 
 /// Whether a visibility key's branch is one other than main: a review's, a proposal's or a session's branch, not
 /// main and not a pinned page of it.
@@ -5039,6 +5112,9 @@ pub struct Store {
     /// or a proposal's branch is built in full, at main's size, so several at once (a burst of writes stales them
     /// all) holds that much memory several times over.
     side_builds: Arc<tokio::sync::Semaphore>,
+    /// At most [`PINNED_BUILDS`] pinned states built at once ([`pinned_state`]): each is built in full, at main's size,
+    /// and a burst of cursors resumed together asks for one per cursor.
+    pinned_builds: Arc<tokio::sync::Semaphore>,
     /// Per visibility key: its background build, while reads are served the last state.
     vis_refresh: Arc<Mutex<HashMap<(String, String), VisRefresh>>>,
     /// Per scope: when memory was last remembered or ingested into it through this store
@@ -5166,6 +5242,7 @@ impl Store {
             vis: Arc::default(),
             vis_builds: Arc::default(),
             side_builds: Arc::new(tokio::sync::Semaphore::new(1)),
+            pinned_builds: Arc::new(tokio::sync::Semaphore::new(PINNED_BUILDS)),
             vis_refresh: Arc::default(),
             written: Arc::default(),
             sent_here: Arc::default(),
@@ -5257,6 +5334,7 @@ impl Store {
         self.vis = other.vis.clone();
         self.vis_builds = other.vis_builds.clone();
         self.side_builds = other.side_builds.clone();
+        self.pinned_builds = other.pinned_builds.clone();
         self.vis_refresh = other.vis_refresh.clone();
         self.written = other.written.clone();
         self.sent_here = other.sent_here.clone();
@@ -5363,8 +5441,9 @@ impl Store {
 
     /// What this store holds in memory, for the server's memory log: per namespace, the distinct Arrow buffer
     /// bytes of its cached tables (decoded files and snapshot rows together, each shared buffer counted once,
-    /// so a snapshot that copies its files shows), the decoded fact files held for the index (`tail`), and the
-    /// counts of visibility states and fact plans. The largest namespaces first.
+    /// so a snapshot that copies its files shows), the decoded fact files held for the index (`tail`), the count of
+    /// visibility states cached with an estimate of what every state alive holds ([`shared::vis_bytes`]: each part
+    /// counted once however many states share it), and the count of fact plans. The largest namespaces first.
     pub fn memory_report(&self) -> String {
         // The batches held, taken out under the locks (each a handle on its buffers), then walked without them: a walk
         // of every buffer of a large org's tables took 2.5 s on staging, and every table read waits on the cache's
@@ -5442,6 +5521,9 @@ impl Store {
         metrics::sized_part("tables", tables);
         metrics::sized_part("index tail", tail);
         metrics::sized_part("held ledgers", held_ledgers);
+        // Every visibility state alive, cached or held by a request, each shared part once.
+        let vis_bytes = shared::vis_bytes();
+        metrics::sized_part("vis states", vis_bytes);
         let mut top: Vec<_> = by.into_iter().collect();
         top.sort_by_key(|(_, (t, x))| std::cmp::Reverse(t + x));
         let top: Vec<String> = top
@@ -5450,13 +5532,14 @@ impl Store {
             .map(|(ns, (t, x))| format!("{ns} {}+{} MB", t >> 20, x >> 20))
             .collect();
         format!(
-            "tables {} MB, index tail {} MB, {}, held ledgers {} ({} MB), vis states {}, plans {} (largest: {})",
+            "tables {} MB, index tail {} MB, {}, held ledgers {} ({} MB), vis states {} (~{} MB), plans {} (largest: {})",
             tables >> 20,
             tail >> 20,
             self.cache.facts.report(),
             ledgers.len(),
             held_ledgers >> 20,
             self.vis.lock().unwrap().len(),
+            vis_bytes >> 20,
             self.plans.lock().unwrap().len(),
             top.join(", ")
         )
@@ -7502,8 +7585,7 @@ impl Store {
                     .filter(|e| added.episodes.contains_key(*e))
                     .collect();
                 if !since.is_empty() {
-                    let committed: HashSet<String> =
-                        vis.committed.union(&added.commits).cloned().collect();
+                    let committed = vis.committed.with(added.commits.iter().cloned());
                     newest.extend(newest_rows(&now[1], &committed, &since));
                 }
             }
@@ -10631,9 +10713,11 @@ impl Store {
         };
         // A branch other than main's waits for any other such branch's build ([`Store::side_builds`]): held by
         // the build itself, below, so a reader giving up mid-build lets no other start beside it.
-        let side = match side_state(&key.1) {
-            true => Some(self.side_builds.clone().acquire_owned().await?),
-            false => None,
+        // A pinned state, likewise, waits while [`PINNED_BUILDS`] others are built.
+        let side = match (side_state(&key.1), pinned_state(&key.1)) {
+            (true, _) => Some(self.side_builds.clone().acquire_owned().await?),
+            (_, true) => Some(self.pinned_builds.clone().acquire_owned().await?),
+            _ => None,
         };
         if waited {
             // A reader that waited for another's build takes the newest state built since it read its tables: one
@@ -11060,7 +11144,8 @@ impl Store {
             None => Err("none cached"),
         };
         let since = self.ledger_since(&ns);
-        let full = move || {
+        // A full build, told whether memory lost anything since `prev`: the state it follows.
+        let full = move |prev: Option<Arc<Vis>>| {
             // How long each step took, for the slow-build line.
             let mut steps: Vec<(&'static str, u128)> = Vec::new();
             let mut last = Instant::now();
@@ -11228,8 +11313,8 @@ impl Store {
                 }
             }
             step("documents and kinds");
-            let conflicts = conflicts::recorded(&documents.versions, &conflict_records);
-            let restated = corroboration::recorded(&documents.versions, &conflict_records);
+            let conflicts = conflicts::recorded(documents.versions.iter(), &conflict_records);
+            let restated = corroboration::recorded(documents.versions.iter(), &conflict_records);
             let mut latest: HashMap<String, (i64, String)> = HashMap::new();
             for b in quotes.rows.iter() {
                 let (commit, fid, q) = (
@@ -11290,40 +11375,42 @@ impl Store {
             step("schemas and closures");
             actors.retain(|c, _| committed.contains(c));
             let mut vis = Vis {
-                committed,
-                index: Arc::new(auth::AclIndex::build(&acls)),
-                acls: Arc::new(acls),
-                quotes: quote_of,
+                committed: committed.into(),
+                index: shared::shared(auth::AclIndex::build(&acls)),
+                acls: acls.into(),
+                quotes: shared::shared(quote_of),
                 schema,
                 schemas,
-                closures,
-                merges,
-                approved,
-                conflicts: Arc::new(conflicts),
-                restated: Arc::new(restated),
-                documents: Arc::new(documents),
-                kinds: Arc::new(kinds),
+                closures: shared::shared(closures),
+                merges: shared::shared(merges),
+                approved: shared::shared(approved),
+                conflicts: shared::shared(conflicts),
+                restated: shared::shared(restated),
+                documents: shared::shared(documents),
+                kinds: kinds.into(),
                 kind_ordinals: Arc::default(),
-                retracted,
-                superseded,
-                revived,
-                released,
-                retracted_facts,
-                retraction_targets,
-                forgotten,
+                retracted: shared::shared(retracted),
+                superseded: shared::shared(superseded),
+                revived: shared::shared(revived),
+                released: shared::shared(released),
+                retracted_facts: shared::shared(retracted_facts),
+                retraction_targets: shared::shared(retraction_targets),
+                forgotten: shared::shared(forgotten),
                 retention,
                 fresh_until,
                 heads,
-                actors,
+                actors: actors.into(),
                 removals: 0,
-                source_acls,
-                replaced_acls,
-                replaced_aged,
+                source_acls: shared::shared(source_acls),
+                replaced_acls: shared::shared(replaced_acls),
+                replaced_aged: shared::shared(replaced_aged),
                 ledger_print: print,
                 built_at: read_at,
                 full_at: read_at,
                 build: next_build(),
+                own: Default::default(),
             };
+            vis.counted();
             vis.removals = match &prev {
                 Some(p) => match vis.lost_since(p) {
                     None => p.removals,
@@ -11344,7 +11431,8 @@ impl Store {
                 if vis_oracle() {
                     // A build of the same tables: the state made from the last one must be the same, nothing more
                     // nor less.
-                    let (fresh, _) = tokio::task::spawn_blocking(full).await??;
+                    let prev = prev.clone();
+                    let (fresh, _) = tokio::task::spawn_blocking(move || full(prev)).await??;
                     // A branch's kept state keeps the print it was built with: the scope's ledger moved, so
                     // the next read checks the branch again ([`Vis::branch_unchanged`]) instead of keeping
                     // it on the print alone.
@@ -11363,7 +11451,10 @@ impl Store {
                         );
                     }
                 } else if full_due && made == "incremental" {
-                    self.full_build_later(key.clone(), stamp.clone(), full);
+                    // Told against the state made from the same tables, cached now, rather than holding the one
+                    // it was made from (a whole state of its own) for as long as the full build waits and runs.
+                    let made = next.clone();
+                    self.full_build_later(key.clone(), stamp.clone(), move || full(Some(made)));
                 }
                 metrics::VIS_BUILDS.with_label_values(&[made]).inc();
                 let took = build_started.elapsed().as_millis();
@@ -11375,7 +11466,8 @@ impl Store {
             }
             Err(why) => {
                 metrics::VIS_BUILDS.with_label_values(&["full"]).inc();
-                let (vis, steps) = tokio::task::spawn_blocking(full).await??;
+                let prev = prev.clone();
+                let (vis, steps) = tokio::task::spawn_blocking(move || full(prev)).await??;
                 (vis, steps, format!("full: {why}"))
             }
         };
@@ -11421,15 +11513,27 @@ impl Store {
             count_loss(&scope_ns, false, prev_removals.is_some());
         }
         let mut cached = self.vis.lock().unwrap();
-        // Pages pin their first page's heads ([`Session::resume`]): keep a few such states per scope, not one
-        // per cursor ever followed.
-        if key.1.contains("@page-") {
-            let paged = cached
-                .keys()
-                .filter(|(n, b)| *n == key.0 && b.contains("@page-"))
-                .count();
-            if paged >= 32 {
-                cached.retain(|(n, b), _| *n != key.0 || !b.contains("@page-"));
+        // Pinned states (a page's cursor, [`Session::resume`]; a pin; a workspace's snapshot) are each built in full,
+        // at main's size. One is served again only from the very tables it was built from, so those of this scope
+        // built from other tables than this state, before it, go whenever a state of the scope is cached; and of the
+        // rest, the newest few. One asked for again is built again from the heads its caller names.
+        cached.retain(|(n, b), (s, v)| {
+            *n != key.0
+                || !pinned_state(b)
+                || *b == key.1
+                || v.built_at > vis.built_at
+                || s.iter().zip(&stamp).all(|(x, y)| Arc::ptr_eq(x, y))
+        });
+        if pinned_state(&key.1) {
+            let mut pins: Vec<((String, String), Instant)> = cached
+                .iter()
+                .filter(|((n, b), _)| *n == key.0 && *b != key.1 && pinned_state(b))
+                .map(|(k, (_, v))| (k.clone(), v.built_at))
+                .collect();
+            pins.sort_by_key(|(_, at)| *at);
+            let over = (pins.len() + 1).saturating_sub(MAX_PINNED_STATES);
+            for (k, _) in pins.into_iter().take(over) {
+                cached.remove(&k);
             }
         }
         // A few branches' states other than main's per scope, the newest built: each is main's size, and one asked
@@ -11446,7 +11550,12 @@ impl Store {
                 cached.remove(&k);
             }
         }
-        cached.insert(key, (stamp, vis.clone()));
+        cached.insert(key.clone(), (stamp, vis.clone()));
+        drop(cached);
+        // What was found of the state this one replaces holds it no longer.
+        if let Some(r) = self.vis_refresh.lock().unwrap().get_mut(&key) {
+            r.checked = None;
+        }
         Ok((vis, Arc::default()))
     }
 
@@ -13734,7 +13843,7 @@ impl Store {
 /// closures table's rows. Which one applies depends on the reader ([`Vis::valid_to`]).
 fn closures_of(
     rows: &[RecordBatch],
-    committed: &HashSet<String>,
+    committed: &impl shared::Holds,
 ) -> HashMap<String, Vec<(i64, String)>> {
     let mut ends: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
     for b in rows {

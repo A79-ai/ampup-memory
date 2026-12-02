@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use roaring::RoaringBitmap;
 
+use crate::shared::{Layered, LayeredVec, Shared, shared};
+
 /// What an ACL id may be made of. Group names from an IdP that don't fit (a space, a colon, a comma) can never
 /// match an ACL entry, and a colon would let a group pose as another kind of entry (`role:`), so they are dropped.
 pub fn is_acl_id(id: &str) -> bool {
@@ -102,21 +104,33 @@ static NEXT_INDEX: AtomicU64 = AtomicU64::new(1);
 
 /// Episode ordinals and, per ACL entry, the bitmap of episodes it grants. Built once per ledger
 /// state (it lives inside the branch's visibility snapshot).
+///
+/// Successive states share what they hold as it was: the ordinals and ids of the episodes they share, and each
+/// entry's bitmap no episode was added to ([`AclIndex::extended`]).
 pub struct AclIndex {
     id: u64,
-    ordinal: HashMap<String, u32>,
+    ordinal: Layered<String, u32>,
     /// Episode ids by ordinal.
-    ids: Vec<String>,
-    by_entry: HashMap<String, RoaringBitmap>,
+    ids: LayeredVec<String>,
+    by_entry: Shared<HashMap<String, Shared<RoaringBitmap>>>,
     cache: Mutex<HashMap<Vec<String>, Arc<RoaringBitmap>>>,
 }
 
+impl crate::shared::HeapSize for AclIndex {
+    /// Its parts are counted where they are made; its memoized visible sets aside, at most [`CACHE_MAX`] of
+    /// them, made as readers ask.
+    fn heap(&self) -> usize {
+        0
+    }
+}
+
 impl AclIndex {
-    pub fn build(acls: &HashMap<String, Vec<String>>) -> Self {
-        let mut ordinal = HashMap::with_capacity(acls.len());
-        let mut ids = Vec::with_capacity(acls.len());
+    pub fn build<'a>(acls: impl IntoIterator<Item = (&'a String, &'a Vec<String>)>) -> Self {
+        let acls: Vec<_> = acls.into_iter().collect();
+        let mut ordinal: HashMap<String, u32> = HashMap::with_capacity(acls.len());
+        let mut ids: Vec<String> = Vec::with_capacity(acls.len());
         let mut by_entry: HashMap<String, RoaringBitmap> = HashMap::new();
-        for (i, (episode, acl)) in acls.iter().enumerate() {
+        for (i, (episode, acl)) in acls.into_iter().enumerate() {
             let o = i as u32;
             ordinal.insert(episode.clone(), o);
             ids.push(episode.clone());
@@ -126,37 +140,52 @@ impl AclIndex {
         }
         AclIndex {
             id: NEXT_INDEX.fetch_add(1, Ordering::Relaxed),
-            ordinal,
-            ids,
-            by_entry,
+            ordinal: ordinal.into(),
+            ids: ids.into(),
+            by_entry: shared(by_entry.into_iter().map(|(e, b)| (e, shared(b))).collect()),
             cache: Mutex::default(),
         }
     }
 
     /// This index with `added` episodes (none of them in it) appended: what [`AclIndex::build`] gives for the
-    /// union, under a new [`AclIndex::id`], so nothing memoized for this snapshot is served for the next.
+    /// union, under a new [`AclIndex::id`], so nothing memoized for this snapshot is served for the next. It shares
+    /// this one's ordinals and ids, and the bitmap of every entry none of the added grants.
     pub fn extended<'a>(
         &self,
         added: impl IntoIterator<Item = (&'a String, &'a Vec<String>)>,
     ) -> Self {
-        let (mut ordinal, mut ids, mut by_entry) = (
-            self.ordinal.clone(),
-            self.ids.clone(),
-            self.by_entry.clone(),
-        );
+        let (mut new_ids, mut granted) = (vec![], HashMap::<String, RoaringBitmap>::new());
         for (episode, acl) in added {
-            debug_assert!(!ordinal.contains_key(episode));
-            let o = ids.len() as u32;
-            ordinal.insert(episode.clone(), o);
-            ids.push(episode.clone());
+            debug_assert!(!self.ordinal.contains_key(episode));
+            let o = (self.ids.len() + new_ids.len()) as u32;
+            new_ids.push(episode.clone());
             for entry in acl {
-                by_entry.entry(norm_entry(entry)).or_default().insert(o);
+                granted.entry(norm_entry(entry)).or_default().insert(o);
             }
         }
+        let mut by_entry = self.by_entry.clone();
+        if !granted.is_empty() {
+            crate::shared::edit(&mut by_entry, |by| {
+                for (entry, added) in granted {
+                    match by.get_mut(&entry) {
+                        Some(b) => crate::shared::edit(b, |b| *b |= added),
+                        None => {
+                            by.insert(entry, shared(added));
+                        }
+                    }
+                }
+            });
+        }
+        let base = self.ids.len() as u32;
         AclIndex {
             id: NEXT_INDEX.fetch_add(1, Ordering::Relaxed),
-            ordinal,
-            ids,
+            ordinal: self.ordinal.with(
+                new_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (e.clone(), base + i as u32)),
+            ),
+            ids: self.ids.with(new_ids),
             by_entry,
             cache: Mutex::default(),
         }
@@ -193,15 +222,15 @@ impl AclIndex {
         let mut seen = RoaringBitmap::new();
         if tokens.iter().any(|t| t == READS_ALL) {
             // Every episode some reader may read: any entry but the engine's own.
-            for (entry, b) in &self.by_entry {
+            for (entry, b) in self.by_entry.iter() {
                 if !no_reader(entry) {
-                    seen |= b;
+                    seen |= &***b;
                 }
             }
         }
         for t in tokens {
             if let Some(b) = self.by_entry.get(t) {
-                seen |= b;
+                seen |= &***b;
             }
         }
         let seen = Arc::new(seen);

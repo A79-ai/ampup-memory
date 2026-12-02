@@ -203,8 +203,8 @@ fn short_label(v: &str) -> bool {
 /// The recorded conflicts, from the committed documents' versions by key: each fact with the facts it was recorded
 /// in conflict with, both ways. Only `records` count, the committed episodes from a [`SOURCE`] source that aren't
 /// retracted: a document a caller files under [`PREFIX`] records nothing.
-pub(crate) fn recorded(
-    documents: &HashMap<String, Vec<(i64, String)>>,
+pub(crate) fn recorded<'a>(
+    documents: impl IntoIterator<Item = (&'a String, &'a Vec<(i64, String)>)>,
     records: &HashSet<String>,
 ) -> HashMap<String, Vec<String>> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
