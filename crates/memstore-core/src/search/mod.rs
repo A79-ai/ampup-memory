@@ -1648,20 +1648,24 @@ pub fn memory_report() -> String {
         crate::metrics::sized_part(holder, bytes);
     }
     // The index cache's own count beside the session's measured size (index and metadata caches together): the
-    // weight it holds against its capacity, and of it what vector partitions reserve that Lance doesn't count.
+    // weight it holds against its capacity, by kind, and of it what vector partitions reserve that Lance doesn't
+    // count.
     let index = INDEX_CACHE
         .read()
         .unwrap()
         .as_ref()
         .map(|c| c.held())
         .map_or(String::new(), |h| {
+            let [vector, state, fts, scalar, other] = h.by_kind.map(|b| b >> 20);
             format!(
-                " (index {} of {} MB in {} entries, {} vector partitions reserving {} MB of it; {} entries ({} MB) \
-                 evicted since start)",
+                " (index {} of {} MB in {} entries: vector {vector} MB ({} partitions, largest {} MB, {} MB of it \
+                 reserved), vector states {state} MB, fts {fts} MB, scalar {scalar} MB, other {other} MB; {} entries \
+                 ({} MB) evicted since start)",
                 h.weight >> 20,
                 h.capacity >> 20,
                 h.entries,
                 h.partitions,
+                h.largest_partition >> 20,
                 h.partitions_unseen >> 20,
                 h.evicted,
                 h.evicted_bytes >> 20
@@ -1900,6 +1904,14 @@ pub enum Tidy {
 /// partitions (no training, unlike a rebuild) and compaction runs one task at a time, so neither needs the
 /// memory a rebuild does.
 ///
+/// The vector index keeps one delta beside its settled segment (`AMPUP_MEMORY_INDEX_MAX_VECTOR_SEGMENTS`, 2): a
+/// second is merged into the first at once. A search probes every partition of every segment, and each partition a segment has is a cache entry
+/// carrying room for 1,024 chunks however few rows it holds (`cache::unseen_bytes`, about 250 KB): a delta
+/// of a few dozen rows over 644 partitions weighed 160 MB in the index cache, and four of them, as an index
+/// waited to merge, 640 MB beside the settled segment, each read from object storage partition by partition on
+/// its first search. Merging the deltas rewrites only their own rows (the settled segment is left alone), a few
+/// seconds at most.
+///
 /// An update's tidy leaves each index's settled segment ([`settled_segments`]: the largest, which the last night's
 /// merged everything into) and the files it covers alone: it merges the newer deltas into one beside it and
 /// compacts only files no settled segment covers. Merging the settled segment too rewrote the whole index every few updates (a production deployment's vector
@@ -1978,9 +1990,14 @@ pub(crate) async fn tidy(ds: &mut Dataset, how: Tidy) -> Result<(usize, bool)> {
         );
     }
     if how == Tidy::Update {
-        let most = index_knob("MAX_DELTAS", 4);
+        // Segments an index may have before its newest are merged, the settled one counted.
+        let (most, most_vec) = (
+            index_knob("MAX_DELTAS", 4),
+            index_knob("MAX_VECTOR_SEGMENTS", 2).max(2),
+        );
         let settled_at = settled_segments(ds).await?;
         for (name, n) in segments(ds).await? {
+            let most = if name == "vec" { most_vec } else { most };
             // Lance merges only the newest segments. With the settled one first, the deltas after it once there are
             // too many; with segments before it (theirs mostly rows cleared since), all of them, once.
             match settled_at.get(&name).map_or(0, |(at, _)| *at) {

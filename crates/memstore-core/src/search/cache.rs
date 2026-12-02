@@ -139,12 +139,23 @@ static EVICTED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 #[derive(Clone)]
 struct Evictions;
 
+thread_local! {
+    /// The key an insert on this thread is writing, while it does: the cache reports the value it replaces as
+    /// evicted, but the key still holds an entry. Lance inserts a vector partition again, the same entry, once a
+    /// filtered search has listed its rows (to count their bytes), so every partition a filtered search loaded
+    /// counted as evicted once while the cache still held it.
+    static INSERTING: std::cell::Cell<Option<InternalCacheKey>> = const { std::cell::Cell::new(None) };
+}
+
 impl quick_cache::Lifecycle<InternalCacheKey, Entry> for Evictions {
     type RequestState = ();
 
     fn begin_request(&self) -> Self::RequestState {}
 
-    fn on_evict(&self, _state: &mut Self::RequestState, _key: InternalCacheKey, val: Entry) {
+    fn on_evict(&self, _state: &mut Self::RequestState, key: InternalCacheKey, val: Entry) {
+        if INSERTING.get() == Some(key) {
+            return;
+        }
         let (n, bytes) = &EVICTIONS[usize::from(val.kind).min(KINDS.len() - 1)];
         n.inc();
         bytes.inc_by(val.size_bytes as u64);
@@ -182,6 +193,11 @@ pub(crate) struct Held {
     /// Vector index partitions held, and the room for chunks they hold that Lance doesn't count ([`unseen_bytes`]).
     pub partitions: usize,
     pub partitions_unseen: usize,
+    /// The largest vector partition held, in bytes: a search pins each partition it scores until it is scored,
+    /// held by the cache or not, so one larger than the cache can keep is read and held again by every search.
+    pub largest_partition: usize,
+    /// The weight held of each kind ([`KINDS`]): vector partitions, vector states, full-text, scalar, the rest.
+    pub by_kind: [usize; KINDS.len()],
     /// Entries evicted since the process started, and their bytes.
     pub evicted: u64,
     pub evicted_bytes: u64,
@@ -190,13 +206,16 @@ pub(crate) struct Held {
 impl IndexCache {
     /// What it holds now: a walk of its entries (handles, no data copied), for the memory log.
     pub(crate) fn held(&self) -> Held {
-        let (mut partitions, mut partitions_unseen) = (0, 0);
+        let (mut partitions, mut partitions_unseen, mut largest_partition) = (0, 0, 0);
+        let mut by_kind = [0; KINDS.len()];
         for (_, v) in self.cache.iter() {
             let unseen = unseen_bytes(&v.entry);
             if unseen > 0 {
                 partitions += 1;
                 partitions_unseen += unseen;
+                largest_partition = largest_partition.max(v.size_bytes);
             }
+            by_kind[usize::from(v.kind).min(KINDS.len() - 1)] += key_bytes() + v.size_bytes;
         }
         Held {
             weight: self.cache.weight() as usize,
@@ -204,6 +223,8 @@ impl IndexCache {
             entries: self.cache.len(),
             partitions,
             partitions_unseen,
+            largest_partition,
+            by_kind,
             evicted: EVICTED.load(std::sync::atomic::Ordering::Relaxed),
             evicted_bytes: EVICTED_BYTES.load(std::sync::atomic::Ordering::Relaxed),
         }
@@ -259,6 +280,7 @@ impl CacheBackend for IndexCache {
     ) {
         let size_bytes = size_bytes + unseen_bytes(&entry);
         let kind = kind(codec.as_ref(), Some(&entry)) as u8;
+        INSERTING.set(Some(*key));
         self.cache.insert(
             *key,
             Entry {
@@ -267,6 +289,7 @@ impl CacheBackend for IndexCache {
                 kind,
             },
         );
+        INSERTING.set(None);
     }
 
     async fn get_or_insert<'a>(
