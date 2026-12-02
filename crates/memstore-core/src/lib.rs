@@ -14734,6 +14734,24 @@ pub(crate) async fn write_data_files(
     dir: Option<&str>,
 ) -> Result<Vec<iceberg::spec::DataFile>> {
     let arrow_schema = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
+    let batch = table_batch(table, arrow_schema, columns)?;
+    // A failed write leaves at most an unreferenced file; write a fresh one.
+    with_retries(|| async {
+        let mut writer = DataFileWriterBuilder::new(data_files_writer(table, dir)?)
+            .build(None)
+            .await?;
+        writer.write(batch.clone()).await?;
+        Ok(writer.close().await?)
+    })
+    .await
+}
+
+/// `columns` as a batch of `table`'s current schema (`arrow_schema`), matched by name as [`append`] takes them.
+pub(crate) fn table_batch(
+    table: &Table,
+    arrow_schema: arrow_schema::SchemaRef,
+    columns: Vec<(&str, ArrayRef)>,
+) -> Result<RecordBatch> {
     let rows = columns.first().map_or(0, |(_, c)| c.len());
     let mut named: HashMap<&str, ArrayRef> = columns.into_iter().collect();
     let ordered = arrow_schema
@@ -14755,30 +14773,31 @@ pub(crate) async fn write_data_files(
             table.identifier()
         );
     }
-    let batch = RecordBatch::try_new(arrow_schema, ordered)?;
-    // A failed write leaves at most an unreferenced file; write a fresh one.
-    with_retries(|| async {
-        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
-            ParquetWriterBuilder::new(
-                data_file_properties(),
-                table.metadata().current_schema().clone(),
-            ),
-            table.file_io().clone(),
-            match dir {
-                Some(d) => DataDir::Under(d.trim_end_matches('/').to_string()),
-                None => DataDir::Default(DefaultLocationGenerator::new(table.metadata())?),
-            },
-            DefaultFileNameGenerator::new(
-                uuid::Uuid::new_v4().to_string(),
-                None,
-                DataFileFormat::Parquet,
-            ),
-        );
-        let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
-        writer.write(batch.clone()).await?;
-        Ok(writer.close().await?)
-    })
-    .await
+    Ok(RecordBatch::try_new(arrow_schema, ordered)?)
+}
+
+/// A rolling writer of new data files of `table` (in `dir`, else its data location), each as big as the writer's
+/// target size allows.
+pub(crate) fn data_files_writer(
+    table: &Table,
+    dir: Option<&str>,
+) -> Result<RollingFileWriterBuilder<ParquetWriterBuilder, DataDir, DefaultFileNameGenerator>> {
+    Ok(RollingFileWriterBuilder::new_with_default_file_size(
+        ParquetWriterBuilder::new(
+            data_file_properties(),
+            table.metadata().current_schema().clone(),
+        ),
+        table.file_io().clone(),
+        match dir {
+            Some(d) => DataDir::Under(d.trim_end_matches('/').to_string()),
+            None => DataDir::Default(DefaultLocationGenerator::new(table.metadata())?),
+        },
+        DefaultFileNameGenerator::new(
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            DataFileFormat::Parquet,
+        ),
+    ))
 }
 
 /// The catalog could not tell whether a commit was applied.

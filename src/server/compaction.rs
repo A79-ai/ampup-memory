@@ -26,7 +26,7 @@
 //!     answer log, feedback, summary requests, workspace snapshots; the directory and its snapshots, installations,
 //!     key usage, the audit log and the usage book): `AMPUP_MEMORY_COMPACT_FILES` (200), by files alone unless
 //!     `AMPUP_MEMORY_COMPACT_EVERY` is set, up to `AMPUP_MEMORY_COMPACT_MAX_FILES` (20,000) and `AMPUP_MEMORY_COMPACT_MAX_BYTES`
-//!     (256 MiB of data files, [`MAX_BYTES`]: a rewrite holds the table's rows in memory). The audit log's rows are
+//!     (256 MiB of data files, [`MAX_BYTES`]: a rewrite's time grows with them). The audit log's rows are
 //!     kept whole: merged, never dropped;
 //!   - past a ceiling it is left alone and logged (`"result":"needs_cli"`; the ledger's sets
 //!     `memstore_ledger_compaction_cli_needed`): `memstore compact-ledger [--aggregates <scope>]` once;
@@ -62,22 +62,22 @@ pub struct Config {
     pub every: Option<Duration>,
     /// Never in the window past this many data files: `memstore compact-ledger` once.
     pub max_files: u64,
-    /// Nor past this many bytes of data files (a rewrite holds the table's rows in memory). None: no limit.
+    /// Nor past this many bytes of data files (a rewrite's time grows with them). None: no limit.
     pub max_bytes: Option<u64>,
 }
 
-/// The most bytes of data files a compaction rewrites, unless `_MAX_BYTES` says otherwise: 256 MiB. A rewrite holds
-/// the table's rows in memory, and the bytes are counted on disk: data files are written with zstd now, about
-/// 4.5x smaller than the rows they hold, so 256 MiB of them is about the 1 GiB of rows in memory this ceiling allowed
-/// when files were written uncompressed. A file written before then counts at its full size, so it is held to less.
+/// The most bytes of data files a compaction rewrites, unless `_MAX_BYTES` says otherwise: 256 MiB. A rewrite once
+/// held the table's rows in memory, and the ceiling was set for that: data files are written with zstd, about 4.5x
+/// smaller than the rows they hold, so 256 MiB of them is about 1 GiB of rows. It reads and writes them a batch at a
+/// time now (`offboard`), so the ceiling bounds how long one rewrite runs and reads back, not what it holds.
 const MAX_BYTES: u64 = 256 << 20;
 
 impl Config {
     /// The ledger's: `AMPUP_MEMORY_LEDGER_COMPACT*`. Its ceiling is a day's commits and more: every write is a ledger
     /// commit and a file, a busy deployment's day is thousands (dev: 1,200 to 6,000), and a ceiling under that
     /// (2,000, set when it was compacted hourly) had the window leave it alone every night from then on, 37,000
-    /// files that a server's start took minutes to read. A rewrite holds its rows in memory, so [`MAX_BYTES`] at most,
-    /// as every other table (dev's 69,000 rows are 105 MB).
+    /// files that a server's start took minutes to read. [`MAX_BYTES`] at most, as every other table (dev's 69,000
+    /// rows are 105 MB).
     pub fn from_env() -> Result<Self> {
         Self::read(
             "AMPUP_MEMORY_LEDGER_COMPACT",
@@ -104,7 +104,7 @@ impl Config {
     /// Every other table's, a scope's or the system's: `AMPUP_MEMORY_COMPACT*`. By files alone unless
     /// `AMPUP_MEMORY_COMPACT_EVERY` is set: a rewrite of a scope's facts or episodes makes every file new to its search
     /// indexes, which are then rebuilt, so it isn't done every night for a few files. At most
-    /// `AMPUP_MEMORY_COMPACT_MAX_BYTES` ([`MAX_BYTES`]) of data files: a rewrite holds the table's rows in memory.
+    /// `AMPUP_MEMORY_COMPACT_MAX_BYTES` ([`MAX_BYTES`]) of data files.
     pub fn tables_from_env() -> Result<Self> {
         Self::read("AMPUP_MEMORY_COMPACT", 200, None, 20_000, Some(MAX_BYTES))
     }
@@ -660,7 +660,7 @@ async fn day_turn(store: &Store, scope: &Scope, c: &Config, tables: &[&str]) -> 
             scope: Some(scope),
             table,
         };
-        // Only a table due takes a heavy job's turn (`crate::priority::heavy_turn`): a rewrite holds the table's rows.
+        // Only a table due takes a heavy job's turn (`crate::priority::heavy_turn`): a rewrite reads and writes it all.
         let now = chrono::Utc::now().timestamp_millis();
         let due = match store.status_listed(t.scope, t.table).await {
             Ok(status) => !matches!(plan(c, &status, now), Plan::Nothing),
