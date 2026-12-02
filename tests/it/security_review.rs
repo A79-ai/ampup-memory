@@ -3023,4 +3023,38 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     )
     .await;
     assert_eq!(status, 400, "{body}");
+
+    // Who reads a source's episodes changes for its org's admin or its org's own ingest key in its own memory (what a
+    // connector sends when an admin changes a source's readers, for what it wrote before), never for a member, and
+    // never over a source family too wide, the server's own sources, one episode, or another org's memory.
+    let to_all = |prefix: &str| json!({"source_prefix": prefix, "acl": ["group:acme.all"]});
+    let rotate = "github:acme/app#skill/.claude/skills/rotate-keys/";
+    let (status, body) = post(&s, "/acl?org=acme", &bob, &to_all(rotate)).await;
+    assert_eq!(status, 403, "{body}");
+    // Too wide a family, and the server's own records: agents' notes and people's sessions (`mcp:`), dreams' links.
+    for wide in ["github:", "mcp:remember_memory:", "dream:links:"] {
+        let (status, body) = post(&s, "/acl?org=acme", feed, &to_all(wide)).await;
+        assert_eq!(status, 403, "{wide}: {body}");
+    }
+    let (status, body) = post(
+        &s,
+        "/acl?org=acme",
+        feed,
+        &json!({"episode_id": "0".repeat(64), "acl": ["group:acme.all"]}),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    // Globex's own key changes only globex's memory: nothing of acme's.
+    let (status, body) = post(&s, "/acl?org=acme", globex_feed, &to_all(rotate)).await;
+    assert!(status != 200 || body["changed"] == 0, "{status} {body}");
+    let get_rotate =
+        json!({"op": "get", "skill": "repo-skills/acme/app/.claude/skills/rotate-keys/SKILL.md"});
+    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &get_rotate).await;
+    assert_eq!(status, 400, "Alice's skill is still hers: {body}");
+    // Acme's own key opens Alice's skill to everyone in acme: Bob reads it.
+    let (status, body) = post(&s, "/acl?org=acme", feed, &to_all(rotate)).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["changed"].as_u64().unwrap_or(0) >= 1, "{body}");
+    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &get_rotate).await;
+    assert_eq!(status, 200, "{body}");
 }

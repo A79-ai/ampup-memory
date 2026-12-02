@@ -4368,10 +4368,58 @@ async fn retract(
 /// went private, a record was reassigned). Body: `{"source_prefix" | "source" | "episode_id": "...",
 /// "acl": ["group:o1.slack.C09"]}`. The new ACL replaces the old one on every episode named; readers it
 /// leaves out lose them on their next read. Answers `{"changed": n}`; replaying a change changes nothing.
-async fn change_acl(state: &State, scope: &Scope, body: &[u8]) -> Result<Value> {
+/// `/acl`: who reads `scope`'s episodes from a source (or a source family, or one episode) from now on, for every
+/// version of them. `limited`: an org's ingest key changing its own memory's, which names only a source or a narrow
+/// source family it may write (never one episode, nor the server's own sources), as its `/retract` does: no more than
+/// it could do by writing those episodes again with other readers.
+async fn change_acl(
+    state: &State,
+    scope: &Scope,
+    body: &[u8],
+    limited: Option<&auth::OrgKey>,
+) -> Result<Value> {
     let req: Value =
         serde_json::from_slice(body).map_err(|_| BadRequest("body is not JSON".into()))?;
     let (target, kind, name) = episode_target(&req)?;
+    if let Some(key) = limited {
+        let refuse = |m: String| -> anyhow::Error { Forbidden(m).into() };
+        match &target {
+            crate::AclTarget::SourcePrefix(p) if !narrow_prefix(p) => {
+                return Err(refuse(format!(
+                    "an ingest key changes readers by a prefix that names a source family and something in it \
+                     (<kind>:<more>), not {p:?}: a wider one is for an admin"
+                )));
+            }
+            // Never what the server files itself: agents' notes and people's sessions, goals, skills, advice, and
+            // its dreams', conflicts' and traces' records ([`RESERVED_SOURCES`], [`ENGINE_SOURCES`]).
+            crate::AclTarget::Source(s) | crate::AclTarget::SourcePrefix(s)
+                if reserved_source(s) || engine_source(s) =>
+            {
+                return Err(refuse(format!(
+                    "{s:?} is under a source the server files itself ({}, {}): an ingest key changes readers only \
+                     of what it may write",
+                    RESERVED_SOURCES.join(", "),
+                    ENGINE_SOURCES.join(", ")
+                )));
+            }
+            crate::AclTarget::Source(s) | crate::AclTarget::SourcePrefix(s)
+                if !key.may_write_source(s) =>
+            {
+                return Err(refuse(format!(
+                    "key {} changes readers only of sources under {}",
+                    key.name,
+                    key.sources.join(", ")
+                )));
+            }
+            crate::AclTarget::Source(_) | crate::AclTarget::SourcePrefix(_) => {}
+            _ => {
+                return Err(refuse(
+                    "an ingest key changes readers of a source or a source family, not one episode"
+                        .into(),
+                ));
+            }
+        }
+    }
     let acl: Vec<String> = req["acl"]
         .as_array()
         .ok_or_else(|| BadRequest("acl is a list of entries".into()))?
@@ -4833,6 +4881,15 @@ fn forget_source_targets(req: &Value) -> Result<(Vec<crate::AclTarget>, String)>
 }
 
 /// Whether `source` is in a family the server owns, by the family before its first `:` (case aside).
+/// Whether `source` is under a family the server files its own records under besides [`RESERVED_SOURCES`]
+/// ([`ENGINE_SOURCES`]: dreams' links, conflicts' records, advice traces).
+fn engine_source(source: &str) -> bool {
+    source.split_once(':').is_some_and(|(f, _)| {
+        let f = f.trim().to_ascii_lowercase();
+        ENGINE_SOURCES.iter().any(|e| e.trim_end_matches(':') == f)
+    })
+}
+
 fn reserved_source(source: &str) -> bool {
     let family = source
         .split_once(':')
@@ -7179,15 +7236,9 @@ async fn handle(
         let (status, v) = retract_reply(done);
         return Ok(reply(status, v));
     }
-    if acl_feed {
-        if let Err(e) = require_admin(&state, caller_token.as_deref()).await {
-            eprintln!("acl change refused: {e:#}");
-            refused(None, "-", 401, audit::Reason::of_401(&e.to_string()));
-            return Ok(reply(
-                StatusCode::UNAUTHORIZED,
-                json!({"error": "unauthorized"}),
-            ));
-        }
+    // `/acl` with the operator's admin key: in the org or team it selects, else the served scope. Any other credential
+    // is authenticated like every caller, and answered once its scope is resolved (below), as `/retract` is.
+    if acl_feed && require_admin(&state, caller_token.as_deref()).await.is_ok() {
         let scope = match Box::pin(retract_scope(
             &state, &view, &req_query, &sel_org, &sel_team,
         ))
@@ -7199,7 +7250,7 @@ async fn handle(
                 return Ok(reply(status, v));
             }
         };
-        return Ok(match change_acl(&state, &scope, &body).await {
+        return Ok(match change_acl(&state, &scope, &body, None).await {
             Ok(v) => reply(StatusCode::OK, v),
             // The rest changed; those that would let others read what an entity's owners must approve first
             // stayed as they were.
@@ -7993,6 +8044,74 @@ async fn handle(
                     )
                 }
             },
+        });
+    }
+    // `/acl` by anyone but the operator (answered above): an admin of the org whose memory the request selected, or that
+    // org's (or team's) ingest key in its own memory, which changes readers only of what it could write
+    // (`change_acl`): what a connector does when an admin changes who reads one of its sources, for what it wrote
+    // before. Nobody else: a member, a writer or reader key, another org's key.
+    if acl_feed {
+        use crate::people::directory::KeyRole;
+        let person = who.clone();
+        let who = who.as_ref().map_or("-", |w| w.user()).to_string();
+        let scope = scope.clone();
+        let own = via.key.as_ref().map(|k| match &k.team {
+            Some(t) => Scope::team(&k.org, t),
+            None => Scope::org(&k.org),
+        });
+        let ingest_key = matches!((&via.key, own), (Some(k), Some(Ok(own)))
+            if k.role == KeyRole::Ingest
+                && own == scope
+                && named_scope(&req_query).is_none()
+                && !matches!(scope, Scope::Org | Scope::User(_)));
+        let org_admin = !ingest_key
+            && via.key.is_none()
+            && named_scope(&req_query).is_none()
+            && match scope.org_name() {
+                Some(org) => {
+                    let store = state.store.read().unwrap().clone();
+                    Box::pin(crate::people::directory::Directory::load(&store))
+                        .await
+                        .is_ok_and(|d| d.is_admin(&who, &via, org))
+                }
+                None => false,
+            };
+        if !ingest_key && !org_admin && !superuser {
+            let why = format!(
+                "{who} may not change readers in {scope}: its admins may, and its own ingest key of what it writes"
+            );
+            eprintln!("refused {path} for {who}: {why} (app {app})");
+            let mine = member_org(&state, None, &via, scope.org_name()).await;
+            refused(mine, &who, 403, audit::Reason::AdminDenied);
+            return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
+        }
+        if !view.is_main() {
+            return Ok(reply(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "a change of readers is on main as it is now: drop the branch and snapshot (at)"}),
+            ));
+        }
+        record_use(&state, person.as_ref(), &via, &scope, "/acl", true).await;
+        let limited = via.key.as_ref().filter(|_| ingest_key);
+        return Ok(match change_acl(&state, &scope, &body, limited).await {
+            Ok(v) => reply(StatusCode::OK, v),
+            Err(e) if e.downcast_ref::<Forbidden>().is_some() => {
+                let Forbidden(m) = e.downcast_ref::<Forbidden>().unwrap();
+                refused(None, &who, 403, audit::Reason::AdminDenied);
+                reply(StatusCode::FORBIDDEN, json!({"error": m}))
+            }
+            Err(e) if crate::governance::OwnerApprovalRequired::refused(&e) => reply(
+                StatusCode::CONFLICT,
+                json!({"error": format!("{e:#}"), "owner_approval_required": true}),
+            ),
+            Err(e) => {
+                eprintln!("acl change in {scope} by {who} failed: {e:#}");
+                let msg = match e.downcast_ref::<BadRequest>() {
+                    Some(b) => b.0.clone(),
+                    None => "bad request or change failed".to_string(),
+                };
+                reply(StatusCode::BAD_REQUEST, json!({"error": msg}))
+            }
         });
     }
     // `/retract` by anyone but the operator (answered above): an admin of the org whose memory the request
