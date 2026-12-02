@@ -33,7 +33,9 @@ enum Cmd {
     /// Sign in to a server as yourself and add a context for an org (and team) there: the one you're in, or
     /// one you choose; in none yet, name the org to ask to join (its admins are emailed to approve)
     Join {
-        server: String,
+        /// The memory's server, or an org's page on its console (`…/o/<org>`, which names the org too). Unnamed:
+        /// AMPUP_MEMORY_URL, else the plugin's own
+        server: Option<String>,
         #[arg(long)]
         org: Option<String>,
         #[arg(long)]
@@ -240,6 +242,7 @@ async fn run() -> Result<()> {
                     local::data_dir().display()
                 );
             }
+            let (server, org) = client::join_target(server.as_deref(), org)?;
             if let Some(key) = api_key {
                 return client::join_with_key(&server, org.as_deref(), team.as_deref(), &key).await;
             }

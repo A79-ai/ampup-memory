@@ -443,6 +443,46 @@ fn claims(jwt: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The server and org `join` signs in to. `addr` is a server's URL, or an org's page on a console
+/// (`https://<host>/o/<org>/…`), whose path names the org where `org` doesn't; the server is the address less that
+/// page (and less a trailing `/mcp`). With no address, `AMPUP_MEMORY_URL`, else the plugin's own server
+/// ([`crate::local::default_server`]).
+pub fn join_target(addr: Option<&str>, org: Option<String>) -> Result<(String, Option<String>)> {
+    let addr = match addr.map(str::trim).filter(|a| !a.is_empty()) {
+        Some(a) => a.to_string(),
+        None => std::env::var("AMPUP_MEMORY_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+            .or_else(crate::local::default_server)
+            .context("name the team's server: join <server> --org <org>")?,
+    };
+    let addr = addr
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    let rest = addr.split_once("://").map_or(addr, |(_, r)| r);
+    let path_at = rest.find('/').map(|i| addr.len() - rest.len() + i);
+    let (mut server, path) = match path_at {
+        Some(i) => (addr[..i].to_string(), &addr[i..]),
+        None => (addr.to_string(), ""),
+    };
+    let mut from_page = None;
+    match path.find("/o/") {
+        Some(i) => {
+            server.push_str(&path[..i]);
+            from_page = path[i + 3..].split('/').next().filter(|o| !o.is_empty());
+        }
+        None => server.push_str(path.strip_suffix("/mcp").unwrap_or(path)),
+    }
+    if let (Some(named), Some(page)) = (org.as_deref(), from_page)
+        && named != page
+    {
+        anyhow::bail!("the address names org {page} and --org names {named}: name one");
+    }
+    Ok((server, org.or(from_page.map(String::from))))
+}
+
 /// Sign in to `server`'s identity provider. Returns who signed in.
 pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credentials> {
     let (mut issuer, mut client_id, mut client_secret) = (
@@ -472,7 +512,16 @@ pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credenti
             "{server}/.well-known/oauth-protected-resource{query}"
         ))
         .await
-        .context("the server didn't say how to sign in; pass --issuer and --client-id")?;
+        .with_context(|| {
+            let plugin = crate::local::default_server()
+                .filter(|d| d.trim_end_matches('/') != server.trim_end_matches('/'))
+                .map(|d| format!(" (the plugin's own is {d}: `join --org <org>` signs in to it)"))
+                .unwrap_or_default();
+            format!(
+                "{server} isn't an AmpUp Memory server: it serves no sign-in. If it's the console's address, name \
+                 the memory's server instead{plugin}"
+            )
+        })?;
         org_provider = meta["memstore_org"].as_str().map(String::from);
         // Only for `--sso`: a sign-in bound to the Organization reaches only people it holds, and an
         // Organization's enterprise connection holds whom the customer says. Everyone else signs in as

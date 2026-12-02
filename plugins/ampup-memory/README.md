@@ -72,11 +72,11 @@ Claude Code starts the MCP server without a shell, so there it runs `bin/ampup-m
 built from [crates/ampup-memory-launcher](../../crates/ampup-memory-launcher) (CI checks the committed one is that
 build), which runs the same script with Git Bash. Without Git for Windows the hooks and the MCP server don't start;
 install it from https://git-scm.com/download/win (or point `CLAUDE_CODE_GIT_BASH_PATH` at its `bash.exe`).
-There the memory is a team's server, signed in to with `/ampup-memory:login`: the local server (`ampup-memory serve
---local`) isn't built for Windows.
+There personal mode doesn't run: its local server (`ampup-memory serve --local`) isn't built for Windows.
 
-With no team server, skip the sign-in: the plugin uses a local server, `http://127.0.0.1:8080`, when nothing else is
-set, and starts it when a session starts (below).
+The memory is the server named or signed in to, else the hosted service (`https://memory-api.ampup.ai`): sign in to
+it with `/ampup-memory:login`. Nothing falls back to a local server; for one on this machine alone, turn on personal
+mode (below), or set `AMPUP_MEMORY_URL` to the server you run.
 
 You don't install the binary yourself. Everything the plugin runs goes through
 [`bin/ampup-memory-client`](bin/ampup-memory-client), which runs `ampup-memory-client` from `~/.local/bin` or your `PATH`
@@ -92,8 +92,8 @@ are emailed a link that approves you (or they run `ampup-memory requests` and `a
 `/ampup-memory:login` gets in. Or, in none yet on a server that offers sign-up, make your own org:
 `/ampup-memory:login --create-org` (`ampup-memory-client join <server> --create-org`, which a terminal also offers
 without the flag). It takes a Google or GitHub sign-in whose email the provider verified; the org is yours, you its
-admin, and the CLI carries on signed in to it. With no server named it signs in to `AMPUP_MEMORY_URL`; with neither, it says the memory is the local server, which
-needs no sign-in. `AMPUP_MEMORY_ORG` names the org for everyone. An organization can set the server and org for everyone, together with
+admin, and the CLI carries on signed in to it. With no server named it signs in to `AMPUP_MEMORY_URL`, else the hosted service; an org's console page
+(`https://memory.ampup.ai/o/<org>`) names the org, and its server is the hosted one. `AMPUP_MEMORY_ORG` names the org for everyone. An organization can set the server and org for everyone, together with
 the plugin itself, in Claude Code's managed settings:
 
 ```json
@@ -119,8 +119,8 @@ ampup-memory-client join https://memory.example.com --org acme
 `ampup-memory setup <server> --org <org>`, from the full `ampup-memory` install, signs in and sets up the other coding agents
 it finds as well.
 
-With no team server named and nobody signed in, the memory is a local server on `http://127.0.0.1:8080`, and you
-don't start it: a session's start (or the MCP server, if Claude Code starts it first) runs
+In personal mode (`AMPUP_MEMORY_PERSONAL=1`, one person's memory on this machine alone) the memory is a local server
+on `http://127.0.0.1:8080`, and you don't start it: a session's start (or the MCP server, if Claude Code starts it first) runs
 `ampup-memory serve --local --background` when nothing answers there, detached, so the session never waits on it.
 Sessions starting together start one. It keeps the memory in `~/.ampup-memory`, logs to
 `~/.ampup-memory/logs/serve.log`, and runs until you stop it or the machine restarts. `AMPUP_MEMORY_AUTOSTART=0`
@@ -144,7 +144,7 @@ OPENROUTER_API_KEY=... ampup-memory service install   # ampup-memory service sta
 
 | Variable | Default | What it does |
 |---|---|---|
-| `AMPUP_MEMORY_URL` | the CLI context's server, else `http://127.0.0.1:8080` | Where the memory is, and the server `/ampup-memory:login` signs in to. |
+| `AMPUP_MEMORY_URL` | the CLI context's server, else the hosted service (in personal mode, `http://127.0.0.1:8080`) | Where the memory is, and the server `/ampup-memory:login` signs in to. |
 | `AMPUP_MEMORY_ORG` | the CLI context's org | The org, with `AMPUP_MEMORY_URL`. |
 | `AMPUP_MEMORY_TOKEN` | the CLI's sign-in to that server | A bearer token to send to `AMPUP_MEMORY_URL` instead (an API key, for CI); ignored without `AMPUP_MEMORY_URL`. |
 | `AMPUP_MEMORY_SCOPE` | the team's | `mine` keeps sessions, notes and recall in your own memory, which only you can read. |

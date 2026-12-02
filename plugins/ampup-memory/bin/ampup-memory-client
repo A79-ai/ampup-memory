@@ -12,10 +12,9 @@
 #
 #   ampup-memory-client <args>   as ampup-memory-client would run them
 #   ampup-memory-client login [<server>] [--org <org>] [--create-org]
-#                                signs in as you (Google, a password): the server defaults to AMPUP_MEMORY_URL,
-#                                else the plugin's own (default_server below; with none, the memory is a local
-#                                server, ampup-memory serve --local on http://127.0.0.1:8080 or the port
-#                                AMPUP_MEMORY_LOCAL_PORT names, which needs no sign-in). The org defaults to AMPUP_MEMORY_ORG, else the one org holding you
+#                                signs in as you (Google, a password): the server is the one named (or the org's
+#                                console page), else AMPUP_MEMORY_URL, else the plugin's own (default_server
+#                                below). The org defaults to AMPUP_MEMORY_ORG, else the one org holding you
 #                                (several: name one; none: name the one to ask to join, or with --create-org,
 #                                where the server offers sign-up, make your own). Not a member of the org yet:
 #                                asks to join it, and its admins are emailed to approve
@@ -32,7 +31,11 @@
 # default_server (an AMPUP_MEMORY_URL set still wins), nothing signs in, and the client isn't updated from here.
 #
 # Each AMPUP_MEMORY_* variable is also read under its old name (MEMSTORE_*) when the new one isn't set.
-default_server=
+default_server=https://memory-api.ampup.ai
+# The client takes the plugin's own server where nothing else names one (crate::local::default_server).
+if [ -n "$default_server" ] && [ -z "${AMPUP_MEMORY_DEFAULT_SERVER:-}" ]; then
+  export AMPUP_MEMORY_DEFAULT_SERVER=$default_server
+fi
 # Every hook runs this, on every tool call: the common path forks nothing (no $(...), no uname), as each fork costs
 # tens of milliseconds in Git Bash on Windows.
 case $0 in
@@ -215,36 +218,28 @@ if [ "$1" = login ]; then
     update "$bin" </dev/null >/dev/null 2>&1
     bin=$(find_bin)
   }
-  # The server is the one named, else AMPUP_MEMORY_URL (an admin can set it and AMPUP_MEMORY_ORG for everyone in
-  # managed settings), else the plugin's own (in personal mode, none). You sign in as yourself: the org is the one
-  # holding you, or the one you name (--org) to ask to join.
-  server=${AMPUP_MEMORY_URL:-${MEMSTORE_URL:-$default_server}}
-  [ -z "$personal" ] || server=${AMPUP_MEMORY_URL:-${MEMSTORE_URL:-}}
-  case "$1" in http*) server=$1; shift ;; esac
-  if [ -z "$server" ]; then
-    # No team server: the hooks and the MCP server use a local one (ampup-memory serve --local), which serves only
-    # this machine and needs no sign-in.
-    if [ -n "$exe" ]; then
-      echo "Name your team's server: /ampup-memory:login <server> --org <org>, or set AMPUP_MEMORY_URL and AMPUP_MEMORY_ORG. On Windows the memory is a team's server: the local one (ampup-memory serve --local) doesn't run there." >&2
-      exit 1
-    fi
-    if [ -n "$personal" ]; then
-      echo "Personal mode is on, so the memory is the local server on this machine (http://127.0.0.1:$port, started by the next session, or with: ampup-memory serve org $port --local --background), which needs no sign-in. To use a team's server instead: AMPUP_MEMORY_PERSONAL=0, then /ampup-memory:login <server> --org <org>."
-      exit 0
-    fi
-    echo "No server named and AMPUP_MEMORY_URL isn't set, so the memory is a local server on this machine (http://127.0.0.1:$port, started with: ampup-memory serve --local), which needs no sign-in. To use your team's server: /ampup-memory:login <server> --org <org>, or set AMPUP_MEMORY_URL and AMPUP_MEMORY_ORG."
-    exit 0
+  # `join` picks the server: the one named (a server's URL, or an org's console page, which names the org too), else
+  # AMPUP_MEMORY_URL (an admin can set it and AMPUP_MEMORY_ORG for everyone in managed settings), else the plugin's
+  # own. In personal mode, with none named, the memory is the local server, which needs no sign-in.
+  if [ -n "$personal" ] && [ -z "${AMPUP_MEMORY_URL:-${MEMSTORE_URL:-}}" ]; then
+    case "$1" in
+      http*) ;;
+      *)
+        echo "Personal mode is on, so the memory is the local server on this machine (http://127.0.0.1:$port, started by the next session, or with: ampup-memory serve org $port --local --background), which needs no sign-in. To use a team's server instead: AMPUP_MEMORY_PERSONAL=0, then /ampup-memory:login."
+        exit 0
+        ;;
+    esac
   fi
+  [ -n "${AMPUP_MEMORY_URL:-}" ] || [ -z "${MEMSTORE_URL:-}" ] || export AMPUP_MEMORY_URL=$MEMSTORE_URL
   case " $* " in
-    # An org named, or the person's own to make: AMPUP_MEMORY_ORG doesn't apply, now or later (the org named comes
-    # before AMPUP_MEMORY_URL and AMPUP_MEMORY_ORG in the environment, in sessions already running too).
-    *" --org "* | *" --create-org "*) exec "$bin" join "$server" "$@" ;;
+    # An org named (by --org, or the console page's address), or the person's own to make: AMPUP_MEMORY_ORG doesn't
+    # apply.
+    *" --org "* | *" --create-org "* | */o/*) exec "$bin" join "$@" ;;
   esac
   org=${AMPUP_MEMORY_ORG:-${MEMSTORE_ORG:-}}
   if [ -n "$org" ]; then
-    # The environment's org, not one the person named: it doesn't come before the environment later.
-    AMPUP_MEMORY_LOGIN_ORG_FROM_ENV=1 exec "$bin" join "$server" --org "$org" "$@"
+    exec "$bin" join --org "$org" "$@"
   fi
-  exec "$bin" join "$server" "$@"
+  exec "$bin" join "$@"
 fi
 exec "$bin" "$@"
