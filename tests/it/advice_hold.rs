@@ -15,7 +15,7 @@ use memstore::{Scope, Store, platform};
 use serde_json::{Value, json};
 use sha2::Digest;
 
-use crate::advice_versions::{doc, model};
+use crate::advice_versions::{doc, learned, model};
 use crate::isolation::{
     ADMIN_KEY, CLIENT_ID, admin, id_token, mcp_call, post, start_idp, tool_text,
 };
@@ -216,6 +216,8 @@ async fn an_admin_holds_a_note_and_a_harness_notice_is_never_a_task() {
         assert!(up.elapsed() < Duration::from_secs(30), "{n}");
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
+    // The note's items are written before the learn lets go of the scope: a release before then is refused.
+    learned(&admin_url).await;
     assert_eq!(served(s, &bob).await, Value::Null);
 
     // Released: served again.

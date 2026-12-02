@@ -217,7 +217,7 @@ async fn trail_until(admin_url: &str, done: impl Fn(&Value) -> bool) -> Value {
 
 /// Waits until acme's learn has finished (`advice_status`): it holds the scope until it has said so, and an op that
 /// changes the map meanwhile is refused as the scope being learned.
-async fn learned(admin_url: &str) {
+pub(crate) async fn learned(admin_url: &str) {
     let up = Instant::now();
     loop {
         let (status, body) = post(
