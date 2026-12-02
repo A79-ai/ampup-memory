@@ -67,10 +67,11 @@ fn flush_every() -> Duration {
 }
 
 /// How many readers' Homes the warm-up works out at once (`AMPUP_MEMORY_PRIME_AT_ONCE`, default 2; 0: none). Each
-/// one's parts hold their own copies of what they read while they are worked out (its sessions out of the answer
-/// log, for its lessons, its advice and its activity): four at once on a large org's server took a GB or more each
-/// over what the warm-up holds after, and a 12 GiB server past its limit before it was ready. However many readers
-/// there are, only this many are worked out at a time: the rest wait their turn.
+/// one's parts hold what they work out while they are worked out: four at once on a large org's server took a GB or
+/// more each over what the warm-up holds after (each then had its own copy of the answer log's sessions, for its
+/// lessons, its advice and its activity, which it now shares: [`crate::qa_log::list`]), and a 12 GiB server past its
+/// limit before it was ready. However many readers there are, only this many are worked out at a time: the rest wait
+/// their turn.
 fn prime_at_once() -> usize {
     std::env::var("AMPUP_MEMORY_PRIME_AT_ONCE")
         .ok()

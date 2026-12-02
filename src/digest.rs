@@ -28,6 +28,7 @@
 //! - **Preview.** `ampup-memory digest preview --person <email>` renders a person's digest without sending it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::{Datelike, TimeZone, Utc};
@@ -157,7 +158,7 @@ pub struct Loaded {
     /// The team it is, for a team's scope.
     pub team: Option<String>,
     session: Session,
-    log: Vec<Logged>,
+    log: Vec<Arc<Logged>>,
 }
 
 impl Loaded {
@@ -171,7 +172,7 @@ impl Loaded {
     }
 
     /// Its answer log, as loaded.
-    pub fn log(&self) -> &[Logged] {
+    pub fn log(&self) -> &[Arc<Logged>] {
         &self.log
     }
 }
@@ -305,9 +306,9 @@ fn is_session(l: &Logged) -> bool {
 }
 
 /// The person's own sessions and runs of the scope's log that count as their activity.
-fn theirs<'a>(log: &'a [Logged], who: &'a Principal) -> impl Iterator<Item = &'a Logged> + 'a {
+fn theirs<'a>(log: &'a [Arc<Logged>], who: &'a Principal) -> impl Iterator<Item = &'a Logged> + 'a {
     let me = crate::auth::acl::norm_id(who.user());
-    log.iter().filter(move |l| {
+    log.iter().map(|l| &**l).filter(move |l| {
         crate::auth::acl::norm_id(&l.asker) == me
             && (is_session(l) || l.kind.as_deref() == Some("run"))
             && !crate::sessions::automated(l)
@@ -997,13 +998,19 @@ fn sent_id(person: &str, week: Week) -> String {
     )
 }
 
-fn row<'a>(log: &'a [Logged], id: &str) -> Option<&'a Logged> {
+/// Whether `l` is a digest's own record: a send or a subscription, all [`unsubscribed`] and [`mark_of`] read.
+pub fn is_digest(l: &Logged) -> bool {
+    l.kind.as_deref() == Some(KIND)
+}
+
+fn row<'a>(log: &'a [Arc<Logged>], id: &str) -> Option<&'a Logged> {
     log.iter()
+        .map(|l| &**l)
         .find(|l| l.answer_id == id && l.kind.as_deref() == Some(KIND))
 }
 
 /// Whether `person` unsubscribed, by the newest row of their subscription in their org's log.
-pub fn unsubscribed(log: &[Logged], person: &str) -> bool {
+pub fn unsubscribed(log: &[Arc<Logged>], person: &str) -> bool {
     row(log, &pref_id(person)).is_some_and(|l| l.answer.as_deref() == Some("off"))
 }
 
@@ -1092,7 +1099,7 @@ impl Mark {
     }
 }
 
-fn mark_of(log: &[Logged], person: &str, week: Week) -> Option<Mark> {
+fn mark_of(log: &[Arc<Logged>], person: &str, week: Week) -> Option<Mark> {
     row(log, &sent_id(person, week))
         .and_then(|l| l.answer.as_deref())
         .and_then(|a| serde_json::from_str(a).ok())
@@ -1102,7 +1109,7 @@ fn mark_of(log: &[Logged], person: &str, week: Week) -> Option<Mark> {
 /// `sending` or `failed`, of any week: the server sends a week's digests only in the day after it, so what is left of
 /// them once that day is over would otherwise stay unsent and unsettled. How many it gave up.
 pub async fn give_up_overdue(store: &Store, home: &Scope, now: i64) -> Result<usize> {
-    let log = crate::qa_log::list(store, home, None).await?;
+    let log = crate::qa_log::list_where(store, home, None, is_digest).await?;
     let mut n = 0;
     for l in &log {
         if l.kind.as_deref() != Some(KIND) {
@@ -1320,7 +1327,7 @@ pub struct Round {
 
 /// The people a server that identifies no one sends to: those its sessions and runs of `week` were recorded for
 /// with an email address.
-pub fn askers(log: &[Logged], week: Week) -> Vec<String> {
+pub fn askers(log: &[Arc<Logged>], week: Week) -> Vec<String> {
     let mut out: BTreeSet<String> = BTreeSet::new();
     for l in log {
         if (is_session(l) || l.kind.as_deref() == Some("run"))
@@ -1346,7 +1353,7 @@ pub async fn send_org(
 ) -> Result<Round> {
     let mut round = Round::default();
     // The org's own log, read fresh, holds its sends and subscriptions.
-    let home = crate::qa_log::list(store, &org.home, None).await?;
+    let home = crate::qa_log::list_where(store, &org.home, None, is_digest).await?;
     let now = crate::now_micros();
     for (person, readable) in &org.people {
         if unsubscribed(&home, person) {
@@ -1678,7 +1685,7 @@ pub async fn preview_in(
         unsubscribe,
         ..Links::from_env()
     };
-    let log = crate::qa_log::list(store, home, None).await?;
+    let log = crate::qa_log::list_where(store, home, None, is_digest).await?;
     Ok(Preview {
         rendered: render(&d, &links),
         digest: d,

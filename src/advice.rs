@@ -129,6 +129,7 @@
 //! ([`Extractor::route_from_env`]); learning reflects long runs with it too (`AMPUP_MEMORY_ADVICE_REFLECT=off` doesn't).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use anyhow::Result;
 use futures::StreamExt;
@@ -903,10 +904,9 @@ fn edit_idle_days() -> i64 {
 /// lines its lookups were routed to ([`crate::advice_lookups`]).
 async fn used_since(store: &Store, scope: &Scope, since: i64) -> Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
-    for l in crate::qa_log::list(store, scope, None).await? {
-        if l.updated_at.max(l.asked_at) < since {
-            continue;
-        }
+    let recent =
+        |l: &crate::qa_log::Logged| l.session.is_some() && l.updated_at.max(l.asked_at) >= since;
+    for l in crate::qa_log::list_where(store, scope, None, recent).await? {
         if let Some(s) = &l.session {
             out.extend(s.served.iter().cloned());
             out.extend(s.withheld.iter().cloned());
@@ -1589,7 +1589,7 @@ async fn runs_and_overrides(
     let mut logged: Vec<_> = crate::sessions::list(store, scope)
         .await?
         .into_iter()
-        .filter(sorts)
+        .filter(|l| sorts(l))
         .filter(|l| only.is_none_or(|u| crate::auth::acl::norm_id(l.asker.trim()) == u))
         .collect();
     logged.reverse();
@@ -1673,13 +1673,15 @@ async fn runs_and_overrides(
                     let (r, why) = pr.clone().expect("an outcome");
                     (r, Source::Outcome, Some(why))
                 }
-                (_, Some(r), _) if reviewed => (r, Source::Person, l.reward_reason),
-                (Some("run"), Some(r), _) if !judged => (r, Source::Outcome, l.reward_reason),
+                (_, Some(r), _) if reviewed => (r, Source::Person, l.reward_reason.clone()),
+                (Some("run"), Some(r), _) if !judged => {
+                    (r, Source::Outcome, l.reward_reason.clone())
+                }
                 // An eval's training session: its caller's reward is the eval's grader, not the agent's word.
                 (_, Some(r), _)
                     if !judged && crate::sessions::split(&l) == Some(crate::sessions::TRAIN) =>
                 {
-                    (r, Source::Outcome, l.reward_reason)
+                    (r, Source::Outcome, l.reward_reason.clone())
                 }
                 (_, _, Some(rating)) => {
                     // The words they rated it with (`reward_run` with `by: "person"`), where they gave some.
@@ -1698,14 +1700,14 @@ async fn runs_and_overrides(
                         )),
                     )
                 }
-                (_, Some(r), _) => (r, Source::Judge, l.reward_reason),
-                (_, None, None) => (-1.0, Source::Judge, l.reward_reason),
+                (_, Some(r), _) => (r, Source::Judge, l.reward_reason.clone()),
+                (_, None, None) => (-1.0, Source::Judge, l.reward_reason.clone()),
             };
             vec![Run {
-                id: l.answer_id,
+                id: l.answer_id.clone(),
                 asker: crate::auth::acl::norm_id(l.asker.trim()),
-                task: l.question,
-                outcome: l.answer,
+                task: l.question.clone(),
+                outcome: l.answer.clone(),
                 right: reward > 0.0,
                 reward,
                 source,
@@ -2088,7 +2090,7 @@ pub(crate) struct ItemTally {
 /// item the agent's actions matched, as the trail always showed it; without, only an item that changed what the
 /// agent did counts, as learning weighs items.
 pub(crate) fn item_tallies(
-    log: &[crate::qa_log::Logged],
+    log: &[Arc<crate::qa_log::Logged>],
     earlier: bool,
 ) -> BTreeMap<(String, String), ItemTally> {
     let mut tally: BTreeMap<(String, String), ItemTally> = BTreeMap::new();
@@ -2163,7 +2165,7 @@ pub async fn trail(
     let map = read_map(&session, store, who, &space).await?;
     let log = crate::qa_log::list(store, scope, None).await?;
     let by_id: BTreeMap<&str, &crate::qa_log::Logged> =
-        log.iter().map(|l| (l.answer_id.as_str(), l)).collect();
+        log.iter().map(|l| (l.answer_id.as_str(), &**l)).collect();
     let Some(m) = &map else {
         return Ok(json!({"notes": [], "map": false}));
     };
@@ -5347,7 +5349,10 @@ async fn learn_space(
     let curating = curate::on(store, scope).await;
     // What the session judge found of each served item (counterfactual verdicts only): which items learning drops or
     // ranks low ([`curb`]), and what the writer and the editor are told of them.
-    let tally = item_tallies(&crate::qa_log::list(store, scope, None).await?, false);
+    let sessions = crate::qa_log::list_where(store, scope, None, |l| {
+        l.session.is_some() && !crate::sessions::automated(l)
+    });
+    let tally = item_tallies(&sessions.await?, false);
     let today = chrono::Utc::now().date_naive();
     let catalog = skills(&session, store, &who).await?;
     let mut done = Learned {

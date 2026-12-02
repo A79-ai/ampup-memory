@@ -104,7 +104,7 @@ async fn ask(state: &State, t: Option<&str>) -> Shown {
     };
     let t = t.unwrap_or_default();
     let store = state.store.read().unwrap().clone();
-    let off = crate::qa_log::list(&store, &scope, None)
+    let off = crate::qa_log::list_where(&store, &scope, None, digest::is_digest)
         .await
         .map(|log| digest::unsubscribed(&log, &u.user))
         .unwrap_or(false);

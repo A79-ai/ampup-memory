@@ -676,8 +676,8 @@ pub async fn worker(
         // Catalog-level access is operator authority. Restore only the identity approved in the record.
         writing.invalidate(crate::SYSTEM_NS, "ledger");
         writing.invalidate(&scope.namespace(), crate::QA_LOG);
-        let raw = crate::qa_log::list(&writing, scope, None).await?.into_iter()
-            .find(|r| r.answer_id == id && r.asker == owner && r.kind.as_deref() == Some(super::KIND))
+        let raw = crate::qa_log::list_where(&writing, scope, None, |r| r.answer_id == id && r.asker == owner && r.kind.as_deref() == Some(super::KIND)).await?.into_iter()
+            .next()
             .context("dream worker record is unavailable")?;
         let job: Job = serde_json::from_str(raw.answer.as_deref().context("dream record is empty")?)?;
         ensure!(job.executions.last().is_some_and(|e| e.name == execution), "stale dream execution");

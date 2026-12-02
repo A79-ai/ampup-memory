@@ -44,6 +44,7 @@
 //! (with any use at all). Never more often than [`EVERY_SKILL`] a skill, nor more than [`PER_ROUND`] a scope a round.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -644,7 +645,7 @@ impl std::fmt::Display for Ambiguous {
 impl std::error::Error for Ambiguous {}
 
 /// The scope's sessions as they stand, read once for every skill graded from them.
-pub async fn sessions(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
+pub async fn sessions(store: &Store, scope: &Scope) -> Result<Vec<Arc<Logged>>> {
     crate::sessions::list(store, scope).await
 }
 
@@ -655,7 +656,7 @@ pub async fn grade<'a>(
     scope: &Scope,
     who: &Principal,
     skill: &Skill,
-    all: &'a [Logged],
+    all: &'a [Arc<Logged>],
 ) -> Result<(Graded, Vec<&'a Logged>)> {
     Ok(
         grade_many(store, scope, who, std::slice::from_ref(skill), all)
@@ -672,7 +673,7 @@ pub async fn grade_many<'a>(
     scope: &Scope,
     who: &Principal,
     skills: &[Skill],
-    all: &'a [Logged],
+    all: &'a [Arc<Logged>],
 ) -> Result<Vec<(Graded, Vec<&'a Logged>)>> {
     let targets: Vec<(String, Vec<String>)> = skills
         .iter()
@@ -687,7 +688,7 @@ pub async fn grade_many<'a>(
             let used = uses.of_skill(skill, all);
             let mut g = uses.outcomes(&used, all);
             g.feedback = tallies.remove(&target(skill)).unwrap_or_default();
-            (g, used.into_iter().map(|i| &all[i]).collect())
+            (g, used.into_iter().map(|i| &*all[i]).collect())
         })
         .collect())
 }
@@ -704,7 +705,7 @@ struct Uses<'a> {
 }
 
 impl<'a> Uses<'a> {
-    fn of(all: &'a [Logged]) -> Self {
+    fn of(all: &'a [Arc<Logged>]) -> Self {
         let mut u = Uses {
             loaded: Default::default(),
             served: Default::default(),
@@ -744,7 +745,7 @@ impl<'a> Uses<'a> {
 
     /// The places of the sessions that used `skill`, in the list's order: those found by its name, each as
     /// [`Skill::used_in`] reads it (a use naming another repository is that repository's).
-    fn of_skill(&self, skill: &Skill, all: &'a [Logged]) -> Vec<usize> {
+    fn of_skill(&self, skill: &Skill, all: &'a [Arc<Logged>]) -> Vec<usize> {
         let found = match skill.origin {
             Origin::Repo | Origin::Imported => self.loaded.get(&skill.name.to_ascii_lowercase()),
             Origin::Compiled => self.served.get(skill.name.as_str()),
@@ -758,7 +759,7 @@ impl<'a> Uses<'a> {
     }
 
     /// What came of the sessions at `used` that used a skill, its votes aside.
-    fn outcomes(&self, used: &[usize], all: &[Logged]) -> Graded {
+    fn outcomes(&self, used: &[usize], all: &[Arc<Logged>]) -> Graded {
         let mut g = Graded {
             uses: used.len(),
             people: used
@@ -1286,7 +1287,7 @@ pub async fn review(
     who: &Principal,
     cx: &crate::extract::Extractor,
     skill: &Skill,
-    all: &[Logged],
+    all: &[Arc<Logged>],
     excerpts: bool,
 ) -> Result<Value> {
     if skill.body.len() > MAX_SKILL {

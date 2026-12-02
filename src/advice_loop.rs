@@ -974,13 +974,13 @@ async fn rewarded_by_person(
     for l in crate::sessions::list(store, scope)
         .await?
         .into_iter()
-        .filter(crate::advice::sorts)
+        .filter(|l| crate::advice::sorts(l))
     {
         let given = crate::advice::given(&l);
         by_person
             .entry(crate::auth::acl::norm_id(l.asker.trim()))
             .or_default()
-            .push((l.answer_id, given));
+            .push((l.answer_id.clone(), given));
     }
     Ok(by_person)
 }
@@ -1139,15 +1139,11 @@ async fn rewarded_runs(store: &Store, scope: &Scope) -> Result<(Vec<String>, usi
         .into_iter()
         .collect();
     let (mut rewarded, mut set_apart) = (vec![], 0);
-    for l in crate::qa_log::list(store, scope, None)
-        .await?
-        .into_iter()
-        .filter(crate::advice::sorts)
-    {
+    for l in crate::qa_log::list_where(store, scope, None, crate::advice::sorts).await? {
         if apart.contains(&crate::auth::acl::norm_id(l.asker.trim())) {
             set_apart += 1;
         } else {
-            rewarded.push(l.answer_id);
+            rewarded.push(l.answer_id.clone());
         }
     }
     Ok((rewarded, set_apart))
@@ -1163,20 +1159,17 @@ pub async fn judge(
     max: usize,
 ) -> Result<Judged> {
     let cutoff = crate::now_micros() - after;
-    let mut todo: Vec<Logged> = crate::qa_log::list(store, scope, None)
-        .await?
-        .into_iter()
-        .filter(|l| {
-            l.kind.as_deref() == Some("run")
-                && l.reward.is_none()
-                && l.rating.is_none()
-                && !l
-                    .reward_reason
-                    .as_deref()
-                    .is_some_and(|r| r.starts_with(JUDGED))
-                && l.asked_at <= cutoff
-        })
-        .collect();
+    let mut todo: Vec<Arc<Logged>> = crate::qa_log::list_where(store, scope, None, |l| {
+        l.kind.as_deref() == Some("run")
+            && l.reward.is_none()
+            && l.rating.is_none()
+            && !l
+                .reward_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(JUDGED))
+            && l.asked_at <= cutoff
+    })
+    .await?;
     todo.reverse();
     todo.truncate(max);
     let mut done = Judged::default();
@@ -1209,7 +1202,7 @@ pub async fn judge(
         );
         calls.push(async move {
             let r = log.run(cx.complete_with(&prompt, 1_000)).await;
-            (l.answer_id, r)
+            (l.answer_id.clone(), r)
         });
     }
     let answers: Vec<(String, Result<String>)> = futures::stream::iter(calls)

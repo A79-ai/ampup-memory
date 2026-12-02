@@ -217,7 +217,7 @@ type Words = std::collections::HashMap<(String, String), (Read, i64, Vec<(i64, S
 /// One session to read: whose, when, where its words are, and its row.
 struct ToRead {
     at: i64,
-    l: crate::qa_log::Logged,
+    l: std::sync::Arc<crate::qa_log::Logged>,
     read: Read,
     eps: Vec<String>,
 }

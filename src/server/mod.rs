@@ -12543,8 +12543,10 @@ async fn directory_change(
         // (`activity_kept`).
         if req["op"] == "activity" && req["id"].is_string() {
             // One entry whole, as a page opens it (the page listed it light).
-            let log = crate::qa_log::list(&store, &scope, None).await?;
-            let one = crate::activity::one(&log, req["id"].as_str().unwrap_or_default());
+            let id = req["id"].as_str().unwrap_or_default();
+            let log =
+                crate::qa_log::list_where(&store, &scope, None, |l| l.answer_id == id).await?;
+            let one = crate::activity::one(&log, id);
             return Ok(json!({"org": org, "scope": scope.to_string(),
                              "entries": one.into_iter().collect::<Vec<_>>()}));
         }

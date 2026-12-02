@@ -246,6 +246,7 @@ pub async fn recent(store: &Store, scope: &Scope, user: &str, except: &str) -> V
     let now = crate::now_micros();
     let mut mine: Vec<&Logged> = all
         .iter()
+        .map(|l| &**l)
         .filter(|l| l.kind.as_deref() == Some(KIND) && l.asker == user && listed(l))
         .collect();
     mine.sort_by_key(|l| std::cmp::Reverse(l.session.as_ref().and_then(|s| s.ended_at)));
@@ -590,7 +591,7 @@ pub async fn start(
                 && !backfill
                 && !backfilled(l)
         })
-        .map(|l| (l.answer_id, l.asked_at))
+        .map(|l| (l.answer_id.clone(), l.asked_at))
         .collect();
     crate::phases::mark("sessions today");
     // An eval's split: `test` anywhere (it only keeps the session from teaching), `train` where the scope runs evals.
@@ -1110,7 +1111,9 @@ pub async fn clear_empty(
     for l in logged {
         let mut l = match buffer.get(&key(store, scope, &l.answer_id)) {
             Some(h) => h.l.clone(),
-            None => l,
+            // Copied only when it is one this clears.
+            None if empty(&l) => Arc::unwrap_or_clone(l),
+            None => continue,
         };
         if !empty(&l) {
             continue;
@@ -1144,11 +1147,7 @@ pub async fn name_tasks(
             && !l.episodes.is_empty()
     };
     let settling = SETTLING.read().await;
-    let logged: Vec<Logged> = crate::qa_log::list(store, scope, None)
-        .await?
-        .into_iter()
-        .filter(taskless)
-        .collect();
+    let logged = crate::qa_log::list_where(store, scope, None, taskless).await?;
     // A session's transcript is its only episode (`end`).
     let bodies = bodies(
         store,
@@ -1164,7 +1163,7 @@ pub async fn name_tasks(
     for l in logged {
         let mut l = match buffer.get(&key(store, scope, &l.answer_id)) {
             Some(h) => h.l.clone(),
-            None => l,
+            None => Arc::unwrap_or_clone(l),
         };
         let Some(ask) = l
             .episodes
@@ -1208,10 +1207,10 @@ pub async fn tag_repos(
             && !discarded(l)
     };
     // With the rows this server holds still: a session ended a moment ago is tagged too.
-    let logged: Vec<Logged> = list(store, scope)
+    let logged: Vec<Arc<Logged>> = list(store, scope)
         .await?
         .into_iter()
-        .filter(untagged)
+        .filter(|l| untagged(l))
         .collect();
     let settling = SETTLING.read().await;
     // (person, conversation id) → repository, from the sources alone: no body is read.
@@ -1258,7 +1257,7 @@ pub async fn tag_repos(
         };
         let mut l = match buffer.get(&key(store, scope, &l.answer_id)) {
             Some(h) => h.l.clone(),
-            None => l.clone(),
+            None => Logged::clone(l),
         };
         if !untagged(&l) {
             continue;
@@ -1959,17 +1958,18 @@ pub fn held_mark(store: &Store, scope: &Scope) -> (usize, u64) {
 
 /// The scope's sessions as they stand: the log's, with the rows held for the next flush over them (an end its
 /// agent made is final, as in the log).
-pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Logged>> {
+pub async fn list(store: &Store, scope: &Scope) -> Result<Vec<Arc<Logged>>> {
     list_where(store, scope, |_| true).await
 }
 
 /// [`list`], only the sessions `keep` keeps, which reads fields every row of a session shares (its id, asker,
-/// kind): only those are copied ([`crate::qa_log::list_where`]).
+/// kind): only those are listed ([`crate::qa_log::list_where`]). The log's entries are shared, never copied; a held
+/// row replaces its entry.
 pub async fn list_where(
     store: &Store,
     scope: &Scope,
     keep: impl Fn(&Logged) -> bool,
-) -> Result<Vec<Logged>> {
+) -> Result<Vec<Arc<Logged>>> {
     let settling = SETTLING.read().await;
     let mut all = crate::qa_log::list_where(store, scope, None, &keep).await?;
     let (server, ns) = (store.server_id(), scope.namespace());
@@ -2010,9 +2010,9 @@ pub async fn list_where(
                     h.reward = l.reward;
                     h.reward_reason = l.reward_reason.clone();
                 }
-                *l = h
+                *l = Arc::new(h)
             }
-            None => all.push(h),
+            None => all.push(Arc::new(h)),
         }
     }
     all.sort_by_key(|l| std::cmp::Reverse(l.asked_at));
@@ -2049,7 +2049,8 @@ pub async fn open_in_thread(
                 && !backfilled(l)
                 && l.session.as_ref().is_some_and(|s| s.ended_at.is_none())
         })
-        .max_by_key(|l| l.asked_at);
+        .max_by_key(|l| l.asked_at)
+        .map(Arc::unwrap_or_clone);
     Ok(open)
 }
 
@@ -2060,7 +2061,8 @@ pub async fn find(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Re
     list_where(store, scope, mine)
         .await?
         .into_iter()
-        .find(mine)
+        .find(|l| mine(l))
+        .map(Arc::unwrap_or_clone)
         .ok_or_else(|| refuse(format!("no session {id} that you started")))
 }
 
@@ -4214,13 +4216,14 @@ pub async fn mark_automated(
     dry_run: bool,
 ) -> Result<BTreeMap<String, usize>> {
     let settling = SETTLING.read().await;
-    let logged = crate::qa_log::list(store, scope, None).await?;
+    let logged =
+        crate::qa_log::list_where(store, scope, None, |l| ids.contains(&l.answer_id)).await?;
     let mut counts = BTreeMap::new();
     let mut buffer = BUFFER.lock().unwrap();
-    for l in logged.into_iter().filter(|l| ids.contains(&l.answer_id)) {
+    for l in logged {
         let mut l = match buffer.get(&key(store, scope, &l.answer_id)) {
             Some(h) => h.l.clone(),
-            None => l,
+            None => Arc::unwrap_or_clone(l),
         };
         if l.session.is_none() || automated(&l) {
             continue;
@@ -4488,7 +4491,7 @@ pub async fn end(
 
 /// The repository of `asker`'s PR `number` a merge named none of (gh run in its checkout): the one their sessions
 /// link a PR of that number in, when it is one.
-fn repo_of(rows: &[Logged], asker: &str, number: u64) -> Option<String> {
+fn repo_of(rows: &[Arc<Logged>], asker: &str, number: u64) -> Option<String> {
     let mut repos: Vec<String> = rows
         .iter()
         .filter(|l| l.asker == asker)
@@ -4512,7 +4515,7 @@ fn reach(
     store: &Store,
     scope: &Scope,
     user: &str,
-    rows: Vec<Logged>,
+    rows: Vec<Arc<Logged>>,
     repo: &str,
     number: u64,
     branch: Option<&str>,
@@ -4520,10 +4523,19 @@ fn reach(
     except: Option<&str>,
 ) -> usize {
     let mut reached = 0;
-    for mut l in rows {
+    for l in rows {
         if l.asker != user || except == Some(l.answer_id.as_str()) {
             continue;
         }
+        // Copied only when a PR of it is the one reached.
+        if !l
+            .session
+            .as_ref()
+            .is_some_and(|s| s.prs.iter().any(|p| p.is(repo, number, branch)))
+        {
+            continue;
+        }
+        let mut l = Arc::unwrap_or_clone(l);
         let Some(s) = l.session.as_mut() else {
             continue;
         };
@@ -4725,7 +4737,7 @@ pub async fn judge(
     who: &Principal,
     cx: &Extractor,
     l: Logged,
-    all: &[Logged],
+    all: &[Arc<Logged>],
     signed: &str,
 ) -> Result<Logged> {
     let s = l.session.as_ref().expect("a session");
@@ -5096,7 +5108,7 @@ fn next_session_within() -> i64 {
 /// session for the same turn); and how long after the last step it came.
 fn next_message<'a>(
     l: &Logged,
-    all: &'a [Logged],
+    all: &'a [Arc<Logged>],
     within: i64,
     same_client: bool,
 ) -> Option<(&'a Logged, i64)> {
@@ -5118,7 +5130,7 @@ fn next_message<'a>(
                 && n.question.trim() != l.question.trim()
         })
         .min_by_key(|n| n.asked_at)
-        .map(|n| (n, (n.asked_at - last).max(0)))
+        .map(|n| (&**n, (n.asked_at - last).max(0)))
 }
 
 /// `us` microseconds, in words.
@@ -5133,7 +5145,7 @@ fn minutes(us: i64) -> String {
 /// What was seen of session `l` after it ended, for the judge ([`JUDGE_RULES`]): what became of the PRs it opened
 /// or pushed to, the person's next message ([`next_message`]) and a rating or reward given to it (not the judge's
 /// own); with the kinds shown. Empty when there is none of these.
-fn after(l: &Logged, all: &[Logged]) -> (String, Vec<&'static str>) {
+fn after(l: &Logged, all: &[Arc<Logged>]) -> (String, Vec<&'static str>) {
     let s = l.session.as_ref().expect("a session");
     let (mut out, mut kinds) = (vec![], vec![]);
     for p in &s.prs {
@@ -5284,7 +5296,7 @@ pub async fn grade_tasks(
     scope: &Scope,
     d: &crate::decide::Decider,
     l: &Logged,
-    all: &[Logged],
+    all: &[Arc<Logged>],
 ) -> Result<Option<bool>> {
     let Some(e) = l.episodes.last() else {
         return Ok(Some(false));
@@ -5535,12 +5547,10 @@ pub async fn sweep(
     let settled = now_micros() - judge_wait().as_micros() as i64;
     // What the served-fact checks do here (`crate::served_checks::Mode`): read once a sweep.
     let fact_checks = crate::served_checks::Mode::of(store, scope).await;
-    let sessions: Vec<Logged> = list(store, scope)
-        .await?
-        .into_iter()
-        .filter(|l| l.kind.as_deref() == Some(KIND))
-        .collect();
-    for l in sessions.iter().cloned() {
+    let sessions: Vec<Arc<Logged>> =
+        list_where(store, scope, |l| l.kind.as_deref() == Some(KIND)).await?;
+    // Each copied only while it is gone over.
+    for l in sessions.iter().map(|l| Logged::clone(l)) {
         // A judge's reward its verdicts no longer give (judged again, or reopened, before the two were kept in
         // step) is dropped, read fresh so a turn landing since isn't undone.
         let mut fixed = l.clone();

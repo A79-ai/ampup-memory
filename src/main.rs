@@ -2083,7 +2083,7 @@ async fn train_log(store: &Store, cmd: TrainLogCmd) -> Result<()> {
 
 async fn qa_log(store: &Store, scope: &str) -> Result<()> {
     for l in memstore::qa_log::list(store, &Scope::parse(scope)?, None).await? {
-        println!("{}", serde_json::to_string(&l)?);
+        println!("{}", serde_json::to_string(&*l)?);
     }
     Ok(())
 }
