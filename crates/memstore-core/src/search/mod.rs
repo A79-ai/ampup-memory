@@ -3314,11 +3314,27 @@ pub async fn scan(
     filter: &Filter,
     history: bool,
 ) -> Result<Vec<(String, Fact)>> {
+    let mut out = vec![];
+    scan_each(store, scope, filter, history, |commit, f| {
+        out.push((commit, f))
+    })
+    .await?;
+    Ok(out)
+}
+
+/// [`scan`], handing each row to `each` as it is read instead of collecting them all: a reader that keeps a little
+/// of each row holds one batch of rows at a time, not every row the filter matches.
+pub async fn scan_each(
+    store: &Store,
+    scope: &Scope,
+    filter: &Filter,
+    history: bool,
+    mut each: impl FnMut(String, Fact),
+) -> Result<()> {
     let index = open_cached(store, scope).await?;
     let (current, tail) = store.fact_files(scope, &index.held).await?;
     let current = index.trusted(current);
     let sql = filter.to_sql();
-    let mut out = vec![];
     let parts = [Some(&index.open), history.then_some(&index.closed)];
     for ds in parts.into_iter().flatten().flatten() {
         if keyed(filter) {
@@ -3333,38 +3349,36 @@ pub async fn scan(
             for id in &ids {
                 let r = &rows[id];
                 if current.contains(&r.file) && filter.matches(&r.fact) {
-                    out.push((r.commit.clone(), r.fact.clone()));
+                    each(r.commit.clone(), r.fact.clone());
                 }
             }
             continue;
         }
-        let batches: Vec<RecordBatch> = ds
+        let mut batches = ds
             .scan()
             .filter(&sql)?
             .project(FACT_COLUMNS)?
             .try_into_stream()
-            .await?
-            .try_collect()
             .await?;
-        for b in &batches {
-            let file = crate::strings(b, "data_file");
-            for (i, row) in crate::decode_facts(b, "sources").into_iter().enumerate() {
-                if current.contains(&file[i]) && filter.matches(&row.1) {
-                    out.push(row);
+        while let Some(b) = batches.try_next().await? {
+            let file = crate::strings(&b, "data_file");
+            for (i, (commit, f)) in crate::decode_facts(&b, "sources").into_iter().enumerate() {
+                if current.contains(&file[i]) && filter.matches(&f) {
+                    each(commit, f);
                 }
             }
         }
     }
     for (_, rows) in &tail {
         for b in rows.iter() {
-            out.extend(
-                crate::decode_facts(b, "source_episodes")
-                    .into_iter()
-                    .filter(|(_, f)| (history || f.valid_to.is_none()) && filter.matches(f)),
-            );
+            for (commit, f) in crate::decode_facts(b, "source_episodes") {
+                if (history || f.valid_to.is_none()) && filter.matches(&f) {
+                    each(commit, f);
+                }
+            }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The facts table's current files as a number: what reads of `scope`'s facts would read now, the index

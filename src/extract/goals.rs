@@ -1144,17 +1144,37 @@ fn nameable(offer: &Offer) -> Vec<String> {
 /// are ([`nameable`]), read once per batch: each episode is shown those its text names ([`Listing::named_in`]), so
 /// the model reuses `deal:northwind_traders` instead of making up `deal:northwind_traders_group` in the next thread.
 /// Listed subjects from which preparing an episode's read ([`prepare`]) runs off the async workers: each subject's
-/// name is stemmed against the text, a tokenizer run per subject.
+/// name is matched against the text, and stemmed first the first time, a tokenizer run per subject.
 const LISTING_CPU: usize = 1_000;
 
 pub(super) struct Listing {
     vis: Arc<crate::Vis>,
-    /// Each subject and the facts that name it (as their entity or their ref value), as (commit, fact).
-    subjects: BTreeMap<String, Vec<(String, Fact)>>,
+    /// Each subject named by a fact (as its entity or its ref value), with what [`Listing::named_in`] reads of
+    /// those facts, never the facts themselves: on a large org (60k subjects) copies of them came to a GB a batch.
+    subjects: BTreeMap<String, Subject>,
+    /// The episodes cited by the facts a reader may be shown ([`Subject::readable`]), each once: where
+    /// [`Listing::cited`] points.
+    episodes: Vec<String>,
+    /// Each set of episodes such a fact cites, each set once, as places in `episodes`.
+    cited: Vec<Box<[u32]>>,
     /// What the scope's org shares with all of it (`group:<org>.all`, [`crate::auth::acl::org_wide`]), where
     /// every reader of the scope holds it ([`super::readers_hold_org_wide`]). None for a user's own scope, and
     /// on a server whose callers may read a scope without the directory.
     org_wide: Option<String>,
+}
+
+/// What a [`Listing`] keeps of one subject.
+struct Subject {
+    /// How many facts name it (one naming it as both its entity and its ref value counts twice).
+    facts: usize,
+    /// The episode sets ([`Listing::cited`]) cited by those of its facts any reader may be shown at all: committed,
+    /// not withheld ([`crate::Vis::withheld`]) and citing at least one episode. A reader may read one of its facts
+    /// ([`crate::Vis::allows`] at any time, in the state the listing was read in) exactly when they see every
+    /// episode of one of these sets.
+    readable: Box<[u32]>,
+    /// Its name's informative words as the index stems them ([`name_words`]): worked out the first time an episode
+    /// is matched against it, off the async workers where the listing is long, and kept for the rest of the batch.
+    words: std::sync::OnceLock<Box<[String]>>,
 }
 
 impl Listing {
@@ -1183,21 +1203,83 @@ impl Listing {
             id.split_once(':')
                 .is_some_and(|(t, _)| types.iter().any(|x| x == t))
         };
-        let mut subjects: BTreeMap<String, Vec<(String, Fact)>> = BTreeMap::new();
-        // ponytail: every current fact of those types and every ref, once per batch (10-50 ms on a small local
-        // store); keep subjects by name word if extraction time shows it.
-        for (commit, f) in crate::search::scan(store, scope, &filter, false).await? {
-            let ids = [Some(f.entity.clone()), f.value_ref.clone()];
-            for id in ids.into_iter().flatten().filter(|id| of_type(id)) {
-                subjects
-                    .entry(id)
-                    .or_default()
-                    .push((commit.clone(), f.clone()));
+        let vis = session.vis_arc().clone();
+        // Each fact is read once, as the scan streams it, and only what `named_in` asks of it is kept: that it
+        // names the subject, and, where some reader may be shown it at all, the episodes it cites (each set once).
+        // What else `Vis::allows` asks of a fact at any time is the same for every reader, so it is asked here.
+        let mut counts: BTreeMap<String, (usize, Vec<u32>)> = BTreeMap::new();
+        let mut episodes: Vec<String> = vec![];
+        let mut places: HashMap<String, u32> = HashMap::new();
+        let mut cited: Vec<Box<[u32]>> = vec![];
+        let mut sets: HashMap<Box<[u32]>, u32> = HashMap::new();
+        crate::search::scan_each(store, scope, &filter, false, |commit, f| {
+            let ids = [Some(&f.entity), f.value_ref.as_ref()];
+            let ids: Vec<&String> = ids.into_iter().flatten().filter(|id| of_type(id)).collect();
+            if ids.is_empty() {
+                return;
             }
-        }
+            let shown = vis.committed.contains(&commit)
+                && !vis.withheld(&f)
+                && !f.source_episodes.is_empty();
+            let set = shown.then(|| {
+                let mut set: Vec<u32> = f
+                    .source_episodes
+                    .iter()
+                    .map(|e| match places.get(e) {
+                        Some(p) => *p,
+                        None => {
+                            episodes.push(e.clone());
+                            let p = (episodes.len() - 1) as u32;
+                            places.insert(e.clone(), p);
+                            p
+                        }
+                    })
+                    .collect();
+                set.sort_unstable();
+                set.dedup();
+                match sets.get(set.as_slice()) {
+                    Some(k) => *k,
+                    None => {
+                        let set = set.into_boxed_slice();
+                        cited.push(set.clone());
+                        let k = (cited.len() - 1) as u32;
+                        sets.insert(set, k);
+                        k
+                    }
+                }
+            });
+            for id in ids {
+                let (n, readable) = match counts.get_mut(id) {
+                    Some(c) => c,
+                    None => counts.entry(id.clone()).or_default(),
+                };
+                *n += 1;
+                if let Some(k) = set
+                    && readable.last() != Some(&k)
+                {
+                    readable.push(k);
+                }
+            }
+        })
+        .await?;
+        let subjects = counts
+            .into_iter()
+            .map(|(id, (facts, mut readable))| {
+                readable.sort_unstable();
+                readable.dedup();
+                let subject = Subject {
+                    facts,
+                    readable: readable.into_boxed_slice(),
+                    words: Default::default(),
+                };
+                (id, subject)
+            })
+            .collect();
         Ok(Some(Listing {
-            vis: session.vis_arc().clone(),
+            vis,
             subjects,
+            episodes,
+            cited,
             org_wide: scope
                 .org_name()
                 .filter(|_| super::readers_hold_org_wide())
@@ -1241,7 +1323,7 @@ impl Listing {
     /// name into a fact the others read. An episode with no ACL lists nothing. People of ours and theirs (a rep, a
     /// contact) are not listed: the connector names them by address, and a bare name must not stand in for it. A
     /// subject is named when the text holds at least half of its name's words, as the index stems them
-    /// ([`name_said_by`]); those the text says more of, then with more facts, first.
+    /// ([`words_said_by`]); those the text says more of, then with more facts, first.
     fn named_in(&self, offer: &Offer, ep: &Episode, text: &str) -> Vec<String> {
         // A forgotten episode lists nothing: its stand-in reader may read every other forgotten episode, and a
         // restore would widen what its facts show.
@@ -1261,6 +1343,15 @@ impl Listing {
         }
         let named = nameable(offer);
         let stems = crate::search::stems(text);
+        let readings: Vec<crate::Reading> =
+            readers.iter().map(|who| self.vis.reading(who)).collect();
+        // A fact every reader may read: each of them sees every episode it cites.
+        let all_read = |set: &u32| {
+            self.cited[*set as usize].iter().all(|e| {
+                let e = &self.episodes[*e as usize];
+                readings.iter().all(|r| r.sees(e).is_some())
+            })
+        };
         let mut hits: Vec<(usize, usize, usize, &String)> = self
             .subjects
             .iter()
@@ -1269,12 +1360,15 @@ impl Listing {
                     .is_some_and(|(t, _)| PERSON_TYPES.contains(&t))
                     && discovered(offer, &named, id, "").as_ref() == Ok(*id)
             })
-            .filter_map(|(id, facts)| {
-                let (share, said) = name_said_by(id.split_once(':')?.1, &stems)?;
-                let readable = facts
+            .filter_map(|(id, s)| {
+                let words = s
+                    .words
+                    .get_or_init(|| name_words(id.split_once(':').map_or("", |(_, n)| n)).into());
+                let (share, said) = words_said_by(words, &stems)?;
+                s.readable
                     .iter()
-                    .any(|(c, f)| readers.iter().all(|who| self.vis.allows(c, f, who, None)));
-                readable.then_some((share, said, facts.len(), id))
+                    .any(all_read)
+                    .then_some((share, said, s.facts, id))
             })
             .collect();
         hits.sort_by(|a, b| {
@@ -1290,18 +1384,21 @@ impl Listing {
     }
 }
 
-/// How far a subject's name (`claude_usage_limits`, `sam_reyes`) is said by a text, given the
-/// text's words as the index stems them: the share (percent) and count of the name's informative words the text
-/// holds, when it holds at least half of them. Stemming makes `limit` say `limits`; half the words makes "Dana
-/// Reyes" say `sam_reyes` and a thread about the Claude usage limit say `claude_usage_limits`, so
-/// the model is shown the id to reuse instead of coining `claude_session_limit` beside it. A name with no
-/// informative word, or one the text says less than half of, is not said.
-pub(super) fn name_said_by(name: &str, stems: &HashSet<String>) -> Option<(usize, usize)> {
-    let words: Vec<String> = name
-        .split('_')
+/// A subject's name's informative words, as the index stems them: what [`words_said_by`] looks for in a text.
+fn name_words(name: &str) -> Vec<String> {
+    name.split('_')
         .filter(|w| crate::search::informative(w))
         .flat_map(crate::search::stems)
-        .collect();
+        .collect()
+}
+
+/// How far a subject's name (`claude_usage_limits`, `sam_reyes`), as its words ([`name_words`]), is said by a text,
+/// given the text's words as the index stems them: the share (percent) and count of the name's informative words the
+/// text holds, when it holds at least half of them. Stemming makes `limit` say `limits`; half the words makes "Dana
+/// Reyes" say `sam_reyes` and a thread about the Claude usage limit say `claude_usage_limits`, so the model is shown
+/// the id to reuse instead of coining `claude_session_limit` beside it. A name with no informative word, or one the
+/// text says less than half of, is not said.
+fn words_said_by(words: &[String], stems: &HashSet<String>) -> Option<(usize, usize)> {
     if words.is_empty() {
         return None;
     }
@@ -1311,8 +1408,13 @@ pub(super) fn name_said_by(name: &str, stems: &HashSet<String>) -> Option<(usize
 
 #[cfg(test)]
 mod listing_tests {
-    use super::name_said_by;
+    use super::{name_words, words_said_by};
     use crate::search::stems;
+    use std::collections::HashSet;
+
+    fn name_said_by(name: &str, text: &HashSet<String>) -> Option<(usize, usize)> {
+        words_said_by(&name_words(name), text)
+    }
 
     #[test]
     fn a_name_is_said_by_half_its_words_stemmed() {
