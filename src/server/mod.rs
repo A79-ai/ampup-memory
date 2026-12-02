@@ -10439,7 +10439,52 @@ async fn skill_review_op(
             v["versions"] = json!(rs::versions(session, store, who, &s).await?);
             v["proposal"] = p.unwrap_or(Value::Null);
             v["may_review"] = json!(may_review);
+            // A repository's skill the team imported a copy of too, both of which this reader reads: the copy, whether
+            // it is the same file, and how often it was used outside the repository (where the copy, not the
+            // repository's, is the one on disk): what retiring it would take away.
+            if s.origin == rs::Origin::Repo
+                && let Ok(Some(t)) = rs::twins(session, store, who, &s.key).await
+            {
+                let (outside, _) = rs::grade(store, scope, who, &t.imported, &all).await?;
+                v["imported_copy"] = json!({
+                    "key": t.imported.key, "same": t.same, "at": t.imported.at,
+                    "uses_outside": outside.uses, "people_outside": outside.people,
+                });
+            }
             Ok(v)
+        }
+        // An imported copy of a repository's skill, taken care of by an admin: retired (the repository's stays, with
+        // the copy's votes), or its text proposed into the repository as a revision (opened as a pull request once
+        // approved).
+        op @ ("retire_copy" | "merge_copy") => {
+            if !may_review {
+                return Err(bad(
+                    "an imported copy is retired or merged by the memory's admins",
+                ));
+            }
+            let wanted = args["skill"].as_str().unwrap_or_default().trim();
+            let found = match rs::twins(session, store, who, wanted).await {
+                Ok(found) => found,
+                // A name more than one skill goes by is named by its key, as `get` says.
+                Err(e) => match e.downcast_ref::<rs::Ambiguous>() {
+                    Some(a) => return Err(bad(&a.to_string())),
+                    None => return Err(refused(e)),
+                },
+            };
+            let Some(t) = found else {
+                return Err(bad(&format!(
+                    "{wanted:?} names no repository skill with an imported copy you read here"
+                )));
+            };
+            match op {
+                "retire_copy" => rs::retire_copy(store, scope, who.user(), &t).await,
+                _ => {
+                    let p = rs::merge_copy(store, scope, who, &t)
+                        .await
+                        .map_err(refused)?;
+                    Ok(json!({"proposal": p}))
+                }
+            }
         }
         // The imported skills the caller may read, each as an agent loads it: what the client writes where Claude Code
         // loads skills from, at a session's start.
@@ -10501,7 +10546,7 @@ async fn skill_review_op(
             Ok(json!({"proposal": p}))
         }
         op => Err(bad(&format!(
-            "op is list, get, review or approve, not {op:?}"
+            "op is list, get, review, approve, import, imported, retire_copy or merge_copy, not {op:?}"
         ))),
     }
 }

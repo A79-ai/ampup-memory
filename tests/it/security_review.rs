@@ -2912,4 +2912,84 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     }
     let (status, body) = post(&s, "/skills/review", feed, &json!({"op": "connector_list"})).await;
     assert_eq!(status, 200, "{body}");
+
+    // The team imports copies of both repository skills. A reader of the repository's comes to it first: Bob reads
+    // `ship-release`'s, so his list has it once, saying it has a copy, and only an admin retires the copy. Alice's
+    // `rotate-keys` he doesn't read: its copy stays his, and nothing he reads names her skill.
+    let file = |name: &str| json!({"path": format!("{name}/SKILL.md"), "body": format!("# {name}\n\nThe team's way.\n")});
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &alice,
+        &json!({"op": "import", "skills": [file("ship-release"), file("rotate-keys")]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &list).await;
+    assert_eq!(status, 200, "{body}");
+    let rows: Vec<(&str, &str, &Value)> = body["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| ["ship-release", "rotate-keys"].contains(&r["name"].as_str().unwrap()))
+        .map(|r| {
+            (
+                r["name"].as_str().unwrap(),
+                r["origin"].as_str().unwrap(),
+                &r["imported_copy"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "ship-release",
+                "repo",
+                &json!("imported-skills/ship-release")
+            ),
+            ("rotate-keys", "imported", &Value::Null)
+        ],
+        "{body}"
+    );
+    assert!(
+        !body
+            .to_string()
+            .contains("repo-skills/acme/app/.claude/skills/rotate-keys"),
+        "{body}"
+    );
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &json!({"op": "get", "skill": "imported-skills/rotate-keys"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body
+            .to_string()
+            .contains("repo-skills/acme/app/.claude/skills/rotate-keys"),
+        "{body}"
+    );
+    let retire = json!({"op": "retire_copy", "skill": "ship-release"});
+    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &retire).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("admins"), "{body}");
+    // Alice reads two repositories' `ship-release`: by name it is ambiguous, and by its key she retires the copy.
+    let (status, body) = post(&s, "/skills/review?org=acme", &alice, &retire).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("name one by its key"), "{body}");
+    let retire = json!({"op": "retire_copy", "skill": "repo-skills/acme/app/.claude/skills/ship-release/SKILL.md"});
+    let (status, body) = post(&s, "/skills/review?org=acme", &alice, &retire).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["retired"], "imported-skills/ship-release", "{body}");
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &json!({"op": "get", "skill": "imported-skills/ship-release"}),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
 }
