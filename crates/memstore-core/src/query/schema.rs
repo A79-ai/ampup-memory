@@ -111,6 +111,11 @@ pub struct Extract {
     /// Facts each episode may write at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts_per_episode: Option<u32>,
+    /// Facts each episode may write per 1,000 characters of the text the model reads, where that comes to more
+    /// than `facts_per_episode`: a long note or conversation states more than a short one, and keeps every fact it
+    /// states. The model writes them all in one reply either way, so the cap saves no call: it stops a runaway reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts_per_1000_chars: Option<u32>,
     /// How what it extracts is summarised per subject (GM4): the entity type summarised (`deal`), which
     /// predicates feed which elements of a methodology, what statuses items take. Status is derived there, never
     /// extracted; the brief (`get_brief`) reads the result.
@@ -141,6 +146,11 @@ pub struct Extract {
     /// aggregation derives. Off (the default), every fact read is kept and nothing is ended.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconcile: bool,
+    /// Whether the scope keeps facts that disagree apart ([`crate::conflicts`]) where its team's or org's
+    /// `conflicts` setting doesn't say: a memory that one server's caller keeps, with no directory to hold the
+    /// setting (a personal memory), turns it on here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflicts: bool,
     /// A cap once set on how many subjects not yet in memory one episode may name:
     /// read so a schema version that set it still parses, never applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -484,6 +494,18 @@ pub fn builtin(name: &str) -> Option<&'static str> {
     }
 }
 
+/// The earlier versions of built-in schema `name`, as each shipped (`schemas/past/`): a memory whose schema is one of
+/// them, unchanged, has the built-in and nothing of its own, so the engine moves it to the newest version.
+pub fn builtin_past(name: &str) -> &'static [&'static str] {
+    match name {
+        "personal" => &[
+            include_str!("../../../../schemas/past/personal-v1.json"),
+            include_str!("../../../../schemas/past/personal-v2.json"),
+        ],
+        _ => &[],
+    }
+}
+
 pub const BUILTIN: &[&str] = &[
     "sales",
     "engineering",
@@ -538,6 +560,11 @@ impl Schema {
             ensure!(
                 x.facts_per_episode != Some(0),
                 "schema {}: extract.facts_per_episode must be at least 1",
+                self.name
+            );
+            ensure!(
+                x.facts_per_1000_chars != Some(0),
+                "schema {}: extract.facts_per_1000_chars must be at least 1",
                 self.name
             );
             if let Some(a) = &x.aggregates {

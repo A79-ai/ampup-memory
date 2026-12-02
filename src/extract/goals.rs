@@ -21,7 +21,8 @@
 //!   the episode (`as_of_source`). A day resolves to its start, but a `valid_from` on the episode's own day (in
 //!   its zone) is the episode's time: a change told today began no earlier than it was told, and taken at
 //!   midnight it would sort before what was said earlier that day, which it corrects;
-//! - caps the facts at `extract.facts_per_episode`, and adds the engine's facts (who was invited, who spoke);
+//! - caps the facts at `extract.facts_per_episode`, or `extract.facts_per_1000_chars` for each 1,000 characters
+//!   the model read where that is more ([`Contract::cap`]), and adds the engine's facts (who was invited, who spoke);
 //! - drops a row that says nothing: no predicate, or a value that is empty or a placeholder (`null`, `n/a`, `tbd`,
 //!   only punctuation) ([`says_nothing`]);
 //! - writes an email's item that repeats, word for word, one an earlier email about the same deal opened (a
@@ -100,6 +101,8 @@ pub struct Contract {
     pub statement: String,
     pub sources: Sources,
     pub facts_per_episode: Option<u32>,
+    /// More facts for a longer text: this many per 1,000 characters the model reads, where that is more.
+    pub facts_per_1000_chars: Option<u32>,
     pub aggregates: Option<Aggregates>,
     /// Which episodes it writes what the text reports happened for (`extract.outcomes`).
     pub outcomes: schema::Outcomes,
@@ -110,6 +113,21 @@ pub struct Contract {
     /// Whether its reads are reconciled with what memory holds (`extract.reconcile`): repeats dropped, what a fact
     /// replaces ended.
     pub reconcile: bool,
+}
+
+impl Contract {
+    /// The most facts one episode whose model-read text is `units` may write: `facts_per_episode`, or
+    /// `facts_per_1000_chars` for each 1,000 characters of that text where that comes to more. None set: no cap.
+    pub(super) fn cap(&self, units: &[Unit]) -> usize {
+        let chars: usize = units.iter().map(|u| u.text.chars().count()).sum();
+        let by_length = self
+            .facts_per_1000_chars
+            .map(|n| (chars * n as usize).div_ceil(1000));
+        match (self.facts_per_episode.map(|n| n as usize), by_length) {
+            (None, None) => usize::MAX,
+            (a, b) => a.unwrap_or(0).max(b.unwrap_or(0)),
+        }
+    }
 }
 
 /// How the schema is named in ledger actors: `schema:<name>`.
@@ -135,6 +153,7 @@ pub fn schema_contract(schema: &Schema, version: u32) -> Option<Contract> {
         statement,
         sources: x.sources.clone(),
         facts_per_episode: x.facts_per_episode,
+        facts_per_1000_chars: x.facts_per_1000_chars,
         aggregates: x.aggregates.clone(),
         outcomes: x.outcomes.clone(),
         style: x.style.clone(),
@@ -181,10 +200,92 @@ pub async fn contract_on(store: &Store, scope: &Scope, branch: &str) -> Result<O
         .and_then(|s| schema_contract(s, history.len() as u32)))
 }
 
+/// Who the ledger says set a built-in schema's newer version ([`upgrade_builtin`]).
+pub const UPGRADE_ACTOR: &str = "memstore:schema-upgrade";
+
+/// Moves `scope`'s main to the newest version of its built-in schema, once a process: where the schema it has is an
+/// earlier version of a built-in exactly as it shipped ([`schema::builtin_past`]), no one changed it, so it is the
+/// built-in and nothing of anyone's, and setting the newest is what its admin would do on upgrading the engine. Only
+/// where the newer is no breaking change ([`Store::set_schema`] checks) and no entity has an owner to review it
+/// ([`crate::schema_change::owned`]). A schema anyone wrote, or changed, is never touched.
+pub async fn upgrade_builtin(store: &Store, scope: &Scope) {
+    static TRIED: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::LazyLock::new(Default::default);
+    if !TRIED.lock().unwrap().insert(scope.namespace()) {
+        return;
+    }
+    match upgraded(store, scope).await {
+        Ok(Some(change)) => eprintln!("extract {scope}: {change}"),
+        Ok(None) => {}
+        Err(e) => eprintln!(
+            "extract {scope}: the built-in schema wasn't moved to its newest version: {e:#}"
+        ),
+    }
+}
+
+async fn upgraded(store: &Store, scope: &Scope) -> Result<Option<String>> {
+    let Some(have) = store.schema(scope, MAIN).await? else {
+        return Ok(None);
+    };
+    let Some(text) = schema::builtin(&have.name) else {
+        return Ok(None);
+    };
+    let newest = Schema::parse(text)?;
+    if newest.version <= have.version {
+        return Ok(None);
+    }
+    let as_set = serde_json::to_value(&*have)?;
+    let shipped = schema::builtin_past(&have.name).iter().any(|past| {
+        Schema::parse(past)
+            .ok()
+            .and_then(|s| serde_json::to_value(&s).ok())
+            .is_some_and(|v| v == as_set)
+    });
+    if !shipped || crate::schema_change::owned(store, scope).await? {
+        return Ok(None);
+    }
+    store
+        .set_schema(scope, MAIN, UPGRADE_ACTOR, &newest, false)
+        .await?;
+    Ok(Some(format!(
+        "schema {} v{} is the built-in as it shipped, so it now uses the built-in's v{}",
+        have.name, have.version, newest.version
+    )))
+}
+
 /// Whether the schema's contract reads this episode: then it is the contract's to extract, and goal-blind
 /// extraction leaves it.
 pub fn claimed(contract: Option<&Contract>, ep: &Episode) -> bool {
-    contract.is_some_and(|c| c.sources.matches(ep))
+    contract.is_some_and(|c| c.claims(ep))
+}
+
+impl Contract {
+    /// Whether this contract reads `ep`: its sources name it, and, where one person writes the episodes
+    /// (`extract.writer`, a personal memory), a note under the remembered-note prefix is theirs to read only if it is
+    /// what they or an app of theirs wrote ([`own_writing`]). Their notes, Studio pastes and approved apps' notes
+    /// share one author on a local server with what the engine and their tools file under it, so the schema can name
+    /// that author and this keeps the rest out.
+    pub fn claims(&self, ep: &Episode) -> bool {
+        self.sources.matches(ep) && (self.writer.is_none() || own_writing(ep))
+    }
+}
+
+/// Whether `ep`, if it is filed under the remembered-note prefix, is something its author wrote, or an app of theirs
+/// wrote and they approved: a note (`<client>:<repo>:note`, or one under a plain source), text they pasted or
+/// uploaded in Studio (`memstore:learn:…`), an approved app's note (`app:<key>:…`). Not what the server files under
+/// their name from what they wrote ([`crate::profile::is_note`]: a profile, a notes dream's records, a session's
+/// record or transcript, a run's trace), nor a file their coding tools imported (a repo's instructions, an agent's
+/// memory file: a starter document, `starter/<repo>/…`), which they never wrote to their memory and which is read
+/// goal-blind as every starter document is. What no extraction reads (a fact they added, a kept preference) is left
+/// out by [`super::typed`]. Any episode under another prefix is.
+fn own_writing(ep: &Episode) -> bool {
+    let Some((_, rest)) = crate::profile::author_of(&ep.source) else {
+        return true;
+    };
+    let imported = ep.document.as_deref().is_some_and(|d| {
+        d.starts_with(crate::extract::STARTER) && !d.starts_with(crate::extract::ADDED)
+    });
+    crate::profile::is_note(rest) && !crate::is_profile_source(&ep.source) && !imported
 }
 
 /// What the schema offers for one episode type: the schema with the type's catalog added.
@@ -255,6 +356,7 @@ impl Offer {
             statement: format!("What schema {} records.", base.name),
             sources: Default::default(),
             facts_per_episode: x.and_then(|x| x.facts_per_episode),
+            facts_per_1000_chars: x.and_then(|x| x.facts_per_1000_chars),
             aggregates: None,
             outcomes: Default::default(),
             style: x.and_then(|x| x.style.clone()),
@@ -1330,11 +1432,7 @@ fn settle(
             handles.insert(h, format!("{ty}:{ep8}#{n}"));
         }
     }
-    let cap = offer
-        .contract
-        .facts_per_episode
-        .map(|n| n as usize)
-        .unwrap_or(usize::MAX);
+    let cap = offer.contract.cap(units);
     for r in rows {
         // `code` says why in a word, for logs: `why` may quote the text, and stays in the report.
         let drop = |code: &str, why: String| json!({"row": r, "code": code, "why": why});
@@ -1542,7 +1640,7 @@ fn settle(
         if facts.len() >= cap {
             dropped.push(drop(
                 "over_budget",
-                format!("past the schema's facts_per_episode of {cap}"),
+                format!("past the schema's cap of {cap} facts for this episode"),
             ));
             continue;
         }
@@ -1768,9 +1866,8 @@ pub(super) async fn run(
             let k = KEY.to_string();
             let who = named(base.as_deref());
             let as_said = said(base.as_deref());
-            let sources = &g.sources;
             let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| {
-                sources.matches(e)
+                g.claims(e)
                     && super::typed(scope, e)
                     && only.is_none_or(|o| o.contains(&e.episode_id))
             };
@@ -2600,9 +2697,8 @@ pub async fn backfill(
             .map(|(pi, po)| (i as f64 * pi + o as f64 * po) / 1_000_000.0)
     };
     let (in0, out0) = ex.usage();
-    let sources = &g.sources;
     let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) =
-        &|e| sources.matches(e) && super::typed(scope, e);
+        &|e| g.claims(e) && super::typed(scope, e);
     let mut offers: HashMap<(u32, &'static str), Arc<Offer>> = HashMap::new();
     let mut left = opts.max_episodes;
     let mut budget = None;

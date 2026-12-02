@@ -2673,6 +2673,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             scope: Some("initech".into()),
             path: Some("/search".into()),
             detail: None,
+            owner: None,
             status: None,
             count: 1,
             reads: 0,
@@ -3095,7 +3096,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     })
     .await;
     // A server whose directory still held the old acme flushes what it recorded for it after the purge
-    // and the new acme's creation: a sign-in, a refusal and a key's use, all this hour.
+    // and the new acme's creation: a sign-in, a refusal, a key's use and a person's, all this hour.
     let old_acme = store
         .directory_events()
         .await
@@ -3114,6 +3115,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         scope: Some("acme".into()),
         path: Some("/search".into()),
         detail: None,
+        owner: None,
         status: None,
         count: 1,
         reads: 1,
@@ -3122,11 +3124,14 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     };
     let mut key_row = late(Kind::Key, "key:acme/dash");
     key_row.at = now.div_euclid(3_600_000_000) * 3_600_000_000;
+    let mut use_row = late(Kind::Use, "alice@acme.com");
+    use_row.at = key_row.at;
     lagging
         .append_audit(&[
             late(Kind::Signin, "alice@acme.com"),
             late(Kind::Refusal, "bob@acme.com"),
             key_row,
+            use_row,
         ])
         .await
         .unwrap();

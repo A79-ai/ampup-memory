@@ -426,6 +426,20 @@ async fn a_file_key_in_an_org_admin_s_name_reads_and_manages_nothing_of_the_org(
     // Alice herself, signed in as a person, still runs her org.
     let (status, body) = post(&s, "/admin", &alice, &changes[0]).await;
     assert_eq!(status, 200, "{body}");
+    // Taking facts back by id over `/admin` is a local server's own caller's: neither the org's admin nor the
+    // operator's key does it here (they run `retract-facts` as the catalog's owner).
+    let retract = json!({"op": "retract_facts", "org": "acme", "fact_ids": ["f1"]});
+    for bearer in [alice.as_str(), ADMIN_KEY] {
+        let (status, body) = post(&s, "/admin", bearer, &retract).await;
+        assert_eq!(status, 403, "retract_facts on a hosted server: {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("local server"),
+            "{body}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1196,6 +1196,9 @@ export function MemoryStudio({
             sel={sel}
             items={held.items}
             days={held.days}
+            auto={held.auto}
+            apps={held.apps}
+            hours={held.hours}
             error={held.error}
             reload={held.reload}
           />

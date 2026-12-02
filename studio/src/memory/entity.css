@@ -40,6 +40,13 @@
   .en-fix {
     font-size: var(--t-xs);
   }
+  .en-remove {
+    display: grid;
+    gap: var(--s2);
+    justify-items: end;
+    max-width: 220px;
+    text-align: right;
+  }
   .en-correct {
     display: grid;
     gap: var(--s2);

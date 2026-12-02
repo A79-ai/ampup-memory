@@ -1,0 +1,65 @@
+{
+  "name": "personal",
+  "version": 2,
+  "description": "One person's own memory: who they are and what holds in their life (their work, home and health, the people they know, their routines, preferences, beliefs and plans, and what happened to them), from their conversations with AI assistants, their notes, and what the apps they connected remember for them.",
+  "mode": "open",
+  "default_type": "topic",
+  "types": {
+    "person": {
+      "description": "Someone. The person whose memory this is is person:me. Anyone else is named as the text names them: person:<first>_<last> (person:priya_shah), or person:<first> when that is all it gives (person:priya).",
+      "predicates": {
+        "relation": {"type": "string", "description": "who they are to the person whose memory this is (sister, partner, manager, friend, doctor); never on person:me"},
+        "occupation": {"type": "string", "description": "their job, role or field (pediatric nurse, retired teacher, student)"},
+        "education": {"type": "text", "card": "many", "description": "a degree, diploma or course they finished or are taking, with the school and the year when said (BA in history, University of Michigan, 2012): one per fact"},
+        "works_at": {"type": "ref", "to": ["organization"], "label": "works at", "inverse": "people", "description": "the employer, school or practice they work or study at now"},
+        "lives_in": {"type": "ref", "to": ["place"], "label": "lives in", "inverse": "residents", "description": "where they live now: a city, or a neighbourhood when that is what is said"},
+        "birthday": {"type": "string", "description": "their birthday as stated (March 3, 1990-03-03)"},
+        "preference": {"type": "text", "card": "many", "description": "something they like, dislike or want done a certain way: food and diet, music, travel, how they like to be spoken to"},
+        "health": {"type": "text", "card": "many", "description": "a condition, allergy, injury, medication, treatment or diet they must keep, as stated"},
+        "routine": {"type": "text", "card": "many", "description": "one thing they do regularly, with how often and when (runs 4 days a week, works night shifts Monday to Wednesday): one routine per fact, so a changed one replaces it"},
+        "goal": {"type": "text", "card": "many", "description": "something they want or plan to do, with when if said (run a marathon in June, save for a house)"},
+        "opinion": {"type": "text", "card": "many", "description": "a belief, value or view they hold"},
+        "event": {"type": "text", "card": "many", "description": "something that happened to them, dated with valid_from (moved to Seattle, started a new job, had knee surgery)"},
+        "owns": {"type": "text", "card": "many", "description": "something they own, use or hold: a car, a pet, a device, an account with a bank or a service (never its number, password or balance)"}
+      }
+    },
+    "place": {
+      "description": "A place in their life: a city, a neighbourhood, their home, a venue, a trail (place:seattle, place:green_lake).",
+      "predicates": {
+        "note": {"type": "text", "card": "many", "description": "what they said of it"}
+      }
+    },
+    "organization": {
+      "description": "A company, school, clinic, team, club or other group in their life (organization:northside_clinic).",
+      "predicates": {
+        "note": {"type": "text", "card": "many", "description": "what they said of it"}
+      }
+    },
+    "project": {
+      "description": "Something with a goal and an end that they are working on or toward: a trip, a renovation, a race, a move, a side project (project:boston_marathon_2026).",
+      "predicates": {
+        "due": {"type": "date", "plan": true, "description": "when it is meant to happen or be done"},
+        "plan": {"type": "text", "card": "many", "description": "one step, booking or arrangement for it"},
+        "note": {"type": "text", "card": "many", "description": "anything else they said of it"}
+      }
+    },
+    "topic": {
+      "description": "Anything else they would look up by name: a hobby, a subject, a tool, a book (topic:sourdough).",
+      "predicates": {
+        "note": {"type": "text", "card": "many", "description": "what they said of it"}
+      }
+    }
+  },
+  "guidance": [
+    "Facts about the person whose memory this is go under person:me, however the text names them; facts about someone they know go under that person, with relation saying who they are to them.",
+    "Record only what the person says of themselves and their world: never what an assistant suggested or concluded, and never a question they asked or a task they asked for.",
+    "A routine, preference, goal or plan they state again in other words, or that changed, replaces the older one: read what holds now, and a fact's history (as_of) for what held before."
+  ],
+  "extract": {
+    "sources": {"prefixes": ["chatgpt:", "claude:", "gemini:", "file:", "mcp:remember_memory:service caller:app:"]},
+    "writer": {"id": "person:me"},
+    "outcomes": true,
+    "reconcile": true,
+    "facts_per_episode": 30
+  }
+}

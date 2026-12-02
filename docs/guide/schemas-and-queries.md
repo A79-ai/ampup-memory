@@ -35,9 +35,12 @@ default, where a newer value replaces the older; or `many`, where values accumul
   the same shape works. `personal` is one person's own memory: `person:me` (the person whose memory it is) and the
   people they know, with their occupation, employer, home, relation to them, preferences, health, routines, goals,
   opinions, events and what they own, plus the places, organizations, projects and topics in their life, read from
-  their AI assistants' chat histories (`chatgpt:`, `claude:`, `gemini:`, the person's own turns only) and their notes
-  (`file:`). On `serve --local`, its one caller sets it with `POST /admin {"op": "set_schema", "schema": "personal",
-  "if_unset": true}`.
+  their AI assistants' chat histories (`chatgpt:`, `claude:`, `gemini:`, the person's own turns only), their notes
+  (`file:`, and what their coding agents and devices remembered), what they pasted or uploaded in Studio, and what
+  the apps they connected remembered once approved. Their profile, notes-dream records and the repo instructions their
+  coding tools imported are not read with it. On `serve --local`, its one caller sets it with
+  `POST /admin {"op": "set_schema", "schema": "personal", "if_unset": true}`. A memory whose schema is an earlier
+  built-in version, unchanged, moves to the newest at its first extraction after an upgrade.
 
 ```bash
 ampup-memory schema list                                      # the built-in schemas
@@ -91,13 +94,16 @@ characters, occurs in the text.
 
 - `sources` takes `prefixes`, entity types the episodes are `about`, and `from` / `to` times. `"sources": {}` is
   every episode.
-- `facts_per_episode` caps one episode's facts.
+- `facts_per_episode` caps one episode's facts; `facts_per_1000_chars` raises the cap for a longer text, to that many
+  for each 1,000 characters the model reads.
 - `"outcomes": true` (or a list of source prefixes) also asks for what the text reports happened, dated.
 - `"reconcile": true` reconciles what the model reads with what memory holds, as goal-blind reads are: a repeat is
   dropped, and a fact whose value replaces a known one of the same subject and attribute (a routine, a plan, a job
   that changed) ends it. For a memory whose texts restate what changed and that no aggregation summarises; off, every
   fact read is kept and nothing is ended.
 - `"writer": {"id": "person:me", "names": [...]}` files every fact about the episodes' one writer under that id.
+- `"conflicts": true` keeps facts that disagree apart where the team's or org's `conflicts` setting doesn't say:
+  for a memory with no directory to hold the setting, such as a personal one a local server keeps.
 - `"style": "statements"` writes each fact as one self-contained sentence under one subject, its predicate a kind
   (`decision`, `commitment`, `plan`, `fix`, …).
 - Each episode is read once per schema version. `ampup-memory backfill <scope>` reads the history with the schema as it
@@ -113,8 +119,12 @@ Every fact has an origin, read from the episodes it cites: `observed` (a record 
 document loaded), `stated` (a person's words: a call, an email, a chat message) or `agent` (an agent's
 `remember_memory` note, a message a bot or an app posted). A fact only an agent wrote never ends one that was
 observed or stated, only another agent's: the model's `supersedes` is kept as `conflicts` where the scope keeps
-them, else as new. Search ranks it a little below what was observed or stated and says so beside it ("an agent
-concluded, 2026-11-12"; `origin` in JSON).
+them, else as new. A note a connected app sent a local server ends only that app's own earlier facts: anything
+another source gave is kept in conflict with it, and so is another value of one answer (a job, a city) whatever the
+model called it. Recorded in conflict, an agent's newer value doesn't replace the older at read time: the older
+stays current, marked with the dispute, until the person settles it (`resolve_conflict`, Studio's Review). Search
+ranks an agent's fact a little below what was observed or stated and says so beside it ("an agent concluded,
+2026-11-12"; `origin` in JSON).
 
 Saying something again is no news. A new fact that gives the value an open fact gives, in the same words or in
 others, is a repeat from any source and however much later: the known fact keeps the time it was first stated, and

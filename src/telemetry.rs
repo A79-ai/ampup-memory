@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 /// The contract's version: raised when a field is added or its meaning changes. 2 added `inventory`,
 /// 3 `alerts`, 4 `usage`, 5 `advice`, 6 `usage`'s `org` (a hosted deployment's rows per org) and
-/// `model_tokens_byok`.
-pub const CONTRACT: u32 = 6;
+/// `model_tokens_byok`, 7 `advice`'s `orgs` (a hosted deployment's totals per org).
+pub const CONTRACT: u32 = 7;
 
 /// One payload a deployment sends.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -865,11 +865,18 @@ pub struct Advice {
     pub sessions_by_harness: Counts<Harness>,
     /// The notes served or withheld in a judged session, the most served first: at most [`Advice::MAX`].
     pub notes: Vec<NoteOutcomes>,
+    /// Each org's totals (contract 7): only from a hosted deployment the control plane asked for rows per org
+    /// (`per_org`), the orgs with the most sessions first, at most [`Advice::MAX_ORGS`]; a person's own memory is
+    /// `_system`'s. Empty, and left out, otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orgs: Vec<OrgAdvice>,
 }
 
 impl Advice {
     /// Most notes one payload carries.
     pub const MAX: usize = 500;
+    /// Most orgs one payload carries.
+    pub const MAX_ORGS: usize = 1000;
 }
 
 /// [`Advice`] as read, checked into one.
@@ -881,6 +888,10 @@ struct AdviceFields {
     sessions_by_harness: Counts<Harness>,
     #[schemars(length(max = 500))]
     notes: Vec<NoteOutcomes>,
+    /// A hosted deployment's totals per org; absent otherwise.
+    #[serde(default)]
+    #[schemars(length(max = 1000))]
+    orgs: Vec<OrgAdvice>,
 }
 
 impl TryFrom<AdviceFields> for Advice {
@@ -889,12 +900,69 @@ impl TryFrom<AdviceFields> for Advice {
         if a.notes.len() > Advice::MAX {
             return Err(format!("advice carries at most {} notes", Advice::MAX));
         }
+        if a.orgs.len() > Advice::MAX_ORGS {
+            return Err(format!("advice carries at most {} orgs", Advice::MAX_ORGS));
+        }
         Ok(Advice {
             sessions: a.sessions,
             sessions_by_harness: a.sessions_by_harness,
             notes: a.notes,
+            orgs: a.orgs,
         })
     }
+}
+
+/// One org's sessions and what the notes served in them did, as [`Advice`] counts the deployment's.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "OrgAdviceFields")]
+#[schemars(with = "OrgAdviceFields")]
+pub struct OrgAdvice {
+    /// The org (`_system`: a person's own memory, no org's).
+    pub org: String,
+    pub sessions: SessionTotals,
+    pub notes: NoteTotals,
+}
+
+/// [`OrgAdvice`] as read, checked into one: `org` an org's name.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "OrgAdvice")]
+struct OrgAdviceFields {
+    #[schemars(regex(pattern = r"^[a-z0-9_]{1,64}$"))]
+    org: String,
+    sessions: SessionTotals,
+    notes: NoteTotals,
+}
+
+impl TryFrom<OrgAdviceFields> for OrgAdvice {
+    type Error = &'static str;
+    fn try_from(f: OrgAdviceFields) -> Result<Self, Self::Error> {
+        if !(1..=64).contains(&f.org.len())
+            || !f
+                .org
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err("an org is 1 to 64 of a-z, 0-9 and _");
+        }
+        Ok(OrgAdvice {
+            org: f.org,
+            sessions: f.sessions,
+            notes: f.notes,
+        })
+    }
+}
+
+/// The notes served or withheld in an org's judged sessions, added up: each serving of a note in a judged session
+/// counts once, as [`NoteOutcomes`] counts them per note.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoteTotals {
+    pub served: u64,
+    pub applied: u64,
+    pub helped: u64,
+    pub not_helped: u64,
+    pub withheld: u64,
 }
 
 /// Sessions by how they stand.
@@ -1038,9 +1106,14 @@ impl From<NoteId> for String {
 }
 
 /// How the advice served in `store`'s sessions worked out, every scope's, as [`Advice`]: note ids salted
-/// with `salt`.
-pub async fn advice(store: &crate::Store, salt: &[u8; 32]) -> anyhow::Result<Advice> {
+/// with `salt`. `per_org`: each org's totals too ([`Advice::orgs`]), for a control plane that asked for them.
+pub async fn advice(
+    store: &crate::Store,
+    salt: &[u8; 32],
+    per_org: bool,
+) -> anyhow::Result<Advice> {
     let mut a = Advice::default();
+    let mut orgs: std::collections::BTreeMap<String, OrgAdvice> = Default::default();
     let mut failed = Failed::default();
     for scope in store.scopes().await? {
         // A scope that doesn't read is left out, as from the inventory.
@@ -1054,19 +1127,36 @@ pub async fn advice(store: &crate::Store, salt: &[u8; 32]) -> anyhow::Result<Adv
                 continue;
             }
         };
-        let t = &mut a.sessions;
-        t.started += o.started;
-        t.open += o.open;
-        t.ended_by_agent += o.ended_by_agent;
-        t.ended_idle += o.ended_idle;
-        t.judged += o.judged;
-        t.unscored += o.unscored;
-        t.holdout += o.holdout;
+        let totals = SessionTotals {
+            started: o.started,
+            open: o.open,
+            ended_by_agent: o.ended_by_agent,
+            ended_idle: o.ended_idle,
+            judged: o.judged,
+            unscored: o.unscored,
+            holdout: o.holdout,
+        };
+        add_sessions(&mut a.sessions, &totals);
         for (h, n) in o.by_harness {
             *a.sessions_by_harness.entry(Harness::of(&h)).or_default() += n;
         }
+        let org = per_org.then(|| {
+            let name = crate::usage::org_or_system(scope.org_name());
+            let org = orgs.entry(name.clone()).or_insert_with(|| OrgAdvice {
+                org: name,
+                ..Default::default()
+            });
+            add_sessions(&mut org.sessions, &totals);
+            org
+        });
+        let mut notes = NoteTotals::default();
         let ns = scope.namespace();
         for (situation, (n, people)) in o.notes {
+            notes.served += n.served as u64;
+            notes.applied += n.applied as u64;
+            notes.helped += n.helped as u64;
+            notes.not_helped += n.not_helped as u64;
+            notes.withheld += n.withheld as u64;
             a.notes.push(NoteOutcomes {
                 note: NoteId::of(salt, &ns, &situation),
                 people: people.len() as u64,
@@ -1081,6 +1171,14 @@ pub async fn advice(store: &crate::Store, salt: &[u8; 32]) -> anyhow::Result<Adv
                 withheld_failed: n.withheld_failed as u64,
             });
         }
+        if let Some(org) = org {
+            let t = &mut org.notes;
+            t.served += notes.served;
+            t.applied += notes.applied;
+            t.helped += notes.helped;
+            t.not_helped += notes.not_helped;
+            t.withheld += notes.withheld;
+        }
     }
     a.notes.sort_by(|x, y| {
         (y.served + y.withheld)
@@ -1088,8 +1186,30 @@ pub async fn advice(store: &crate::Store, salt: &[u8; 32]) -> anyhow::Result<Adv
             .then(x.note.cmp(&y.note))
     });
     a.notes.truncate(Advice::MAX);
+    // Orgs that never had a session say nothing; the busiest first, should there be more than one payload holds.
+    a.orgs = orgs
+        .into_values()
+        .filter(|o| o.sessions.started > 0)
+        .collect();
+    a.orgs.sort_by(|x, y| {
+        y.sessions
+            .started
+            .cmp(&x.sessions.started)
+            .then(x.org.cmp(&y.org))
+    });
+    a.orgs.truncate(Advice::MAX_ORGS);
     failed.check()?;
     Ok(a)
+}
+
+fn add_sessions(to: &mut SessionTotals, t: &SessionTotals) {
+    to.started += t.started;
+    to.open += t.open;
+    to.ended_by_agent += t.ended_by_agent;
+    to.ended_idle += t.ended_idle;
+    to.judged += t.judged;
+    to.unscored += t.unscored;
+    to.holdout += t.holdout;
 }
 
 /// Check payloads against the contract, one JSON object per line (a mirror file, or what a

@@ -1550,10 +1550,14 @@ pub async fn own_matching(
 }
 
 /// Whether a note's own source (what follows its author) is a coding agent's session note, which the hooks file
-/// as `<harness>:<repo>:<session id>`, a UUID.
+/// as `<harness>:<repo>:<session id>`, a UUID. Never a connected app's note a local server approved
+/// (`app:<key>:<source>`), whatever its source ends in: an app that names the note by its conversation's id is
+/// still a note, read for facts and handed as one.
 pub(crate) fn session_note(source: &str) -> bool {
     let last = source.rsplit(':').next().unwrap_or_default();
-    last.len() == 36 && last.chars().filter(|c| *c == '-').count() == 4
+    !source.starts_with("app:")
+        && last.len() == 36
+        && last.chars().filter(|c| *c == '-').count() == 4
 }
 
 /// Whether `source` is a hook's session note (`<signed><harness>:<repo>:<session>`): what a coding session said, kept

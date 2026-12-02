@@ -3261,10 +3261,10 @@ impl Directory {
     }
 
     /// Whether `scope` keeps facts that disagree apart and its reads mark them (`Settings::conflicts`): its team's
-    /// setting, else its org's, else the server's `AMPUP_MEMORY_CONFLICTS` (off unless set), which a scope the
-    /// directory doesn't hold also gets.
-    pub fn marks_conflicts(&self, scope: &crate::Scope) -> bool {
-        self.setting(scope, |s| s.conflicts, crate::conflicts::from_env())
+    /// setting, else its org's, else `default` (the server's `AMPUP_MEMORY_CONFLICTS`, or the scope's schema's
+    /// `extract.conflicts`: [`crate::conflicts::on`]), which a scope the directory doesn't hold also gets.
+    pub fn marks_conflicts(&self, scope: &crate::Scope, default: bool) -> bool {
+        self.setting(scope, |s| s.conflicts, default)
     }
 
     /// Whether advice in `scope` is curated as it is learned (`Settings::advice_curation`): its team's setting,

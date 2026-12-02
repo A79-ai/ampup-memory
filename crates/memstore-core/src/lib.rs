@@ -2034,6 +2034,17 @@ impl Drop for Losing {
     }
 }
 
+/// What [`Store::retract_fact_ids`] did with each id it was asked for.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct FactsRetracted {
+    /// Retracted now: no reader sees it any more.
+    pub retracted: Vec<String>,
+    /// Retracted before.
+    pub already_gone: Vec<String>,
+    /// No fact on main has the id.
+    pub unknown: Vec<String>,
+}
+
 /// Documents kept in versions: each version's document, and each document's versions, newest
 /// first, as (occurred_at, episode id).
 #[derive(Clone, Default)]
@@ -3535,11 +3546,38 @@ impl Vis {
     }
 
     /// How a version of a one-valued attribute ranks at `t`: the newest wins, save that a version a live decision
-    /// approved wins over every version none approves, newer or not (the newest approved one among them). A reader
-    /// ranks only the versions it may read (callers compare what [`Vis::allows`] lets through), so one who can't
-    /// read the approved version gets the newest it can.
-    pub fn rank<'a>(&self, f: &'a Fact, t: i64) -> (bool, i64, &'a str) {
-        (self.approved_at(f, t), f.valid_from, f.fact_id.as_str())
+    /// approved wins over every version none approves, newer or not (the newest approved one among them), and a
+    /// version that only waits ([`Vis::waits`]) loses to every version that doesn't. A reader ranks only the
+    /// versions it may read (callers compare what [`Vis::allows`] lets through), so one who can't read the approved
+    /// version gets the newest it can.
+    pub fn rank<'a>(&self, f: &'a Fact, t: i64) -> (bool, bool, i64, &'a str) {
+        (
+            self.approved_at(f, t),
+            !self.waits(f, t),
+            f.valid_from,
+            f.fact_id.as_str(),
+        )
+    }
+
+    /// Whether `f` waits at `t` behind a value it disputes: only an agent wrote its words ([`origin`]), and it was
+    /// recorded in conflict with a fact that was there before it ([`conflicts`]: the record names that one first),
+    /// which nothing has ended by `t`. An agent's conclusion is no evidence that what was observed or stated
+    /// stopped being true, so its newer value doesn't replace the older at read time: the older stays current, a
+    /// read marks the dispute on it, and the person settles it (`resolve_conflict`, which ends one of the two).
+    pub fn waits(&self, f: &Fact, t: i64) -> bool {
+        let before = self.conflicts_of(&f.fact_id).iter().filter(|o| {
+            self.documents
+                .versions
+                .contains_key(&format!("{}{o}/{}", conflicts::PREFIX, f.fact_id))
+        });
+        let open = |o: &str| {
+            !self.retracted_facts.contains(o)
+                && self
+                    .closures
+                    .get(o)
+                    .is_none_or(|c| c.iter().all(|(end, _)| *end > t))
+        };
+        before.into_iter().any(|o| open(o)) && self.fact_origin(f) == Some(origin::Origin::Agent)
     }
 
     /// Whether, by `t`, a merge set this version aside for the other side's value of its key: a closure the
@@ -6012,7 +6050,7 @@ impl Store {
 
     /// The schema to check a write against: the cached visibility's when there is one (schemas
     /// change rarely, and `set_schema` refreshes this store's cache), else a fresh read.
-    async fn write_schema(
+    pub(crate) async fn write_schema(
         &self,
         scope: &Scope,
         branch: &str,
@@ -12619,6 +12657,52 @@ impl Store {
             .await?;
         let after = self.visibility(scope, MAIN).await?;
         Ok(n_before.saturating_sub(gone(&after)))
+    }
+
+    /// Retract each of `fact_ids` that a reader sees on main now, for every reader, in one commit by `actor` (as
+    /// [`Store::retract_facts`] retracts one). An id main holds no fact under, or one already retracted, writes
+    /// nothing: a mistyped id leaves no standing retraction behind. Says what became of each id.
+    pub async fn retract_fact_ids(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        fact_ids: &[String],
+    ) -> Result<FactsRetracted> {
+        let _losing = Losing::of(scope.namespace());
+        self.ensure_scope(scope).await?;
+        let ns = scope.namespace();
+        let vis = self.visibility(scope, MAIN).await?;
+        let mut asked: Vec<&str> = fact_ids.iter().map(String::as_str).collect();
+        asked.sort();
+        asked.dedup();
+        let facts = self.rows(&ns, FACTS).await?;
+        let mut on_main: HashSet<String> = HashSet::new();
+        for (c, f) in facts
+            .rows
+            .iter()
+            .flat_map(|b| decode_facts(b, "source_episodes"))
+        {
+            if vis.committed.contains(&c) && asked.binary_search(&f.fact_id.as_str()).is_ok() {
+                on_main.insert(f.fact_id);
+            }
+        }
+        let mut done = FactsRetracted::default();
+        for id in asked {
+            let list = if vis.retracted_facts.contains(id) {
+                &mut done.already_gone
+            } else if on_main.contains(id) {
+                &mut done.retracted
+            } else {
+                &mut done.unknown
+            };
+            list.push(id.to_string());
+        }
+        if !done.retracted.is_empty() {
+            let ids: Vec<&str> = done.retracted.iter().map(String::as_str).collect();
+            self.retract_writes(scope, actor, &ids, None).await?;
+            self.visibility(scope, MAIN).await?;
+        }
+        Ok(done)
     }
 
     /// `user` forgets fact `fact_id`, which quotes `quote` from their own words: one commit on main (by

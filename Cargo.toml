@@ -1,7 +1,7 @@
 [workspace]
-members = ["crates/memstore-core", "crates/memstore-client", "crates/ampup-memory-launcher"]
+members = ["crates/memstore-core", "crates/memstore-client", "crates/memstore-front", "crates/ampup-memory-launcher"]
 # `cargo test`, `cargo clippy` and `cargo build` cover every crate.
-default-members = [".", "crates/memstore-core", "crates/memstore-client"]
+default-members = [".", "crates/memstore-core", "crates/memstore-client", "crates/memstore-front"]
 
 # Shared by every crate (`license.workspace = true` and so on).
 [workspace.package]
@@ -45,8 +45,24 @@ lance-tokenizer = "13"
 toml_edit = "0.25"
 shlex = "2"
 http-body-util = "0.1.5"
-hyper = { version = "1.12.0", features = ["server", "http1"] }
-hyper-util = { version = "0.1.21", features = ["tokio"] }
+# The front (crates/memstore-front) is an HTTP/2 server and a client of the engine's keyed port too.
+hyper = { version = "1.12.0", features = ["server", "http1", "http2", "client"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "client-legacy", "http1", "http2", "server", "service"] }
+# The front (crates/memstore-front): its routes, TLS (ring, the one crypto provider it installs), its certificates
+# from ACME or its own local CA, and the LAN addresses that CA's leaf names.
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query"] }
+hex = "0.4.3"
+http = "1.5.0"
+humantime = "2.4.0"
+if-addrs = "0.15.0"
+instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
+ring = "0.17.14"
+rustls = { version = "0.23.45", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8.4"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+x509-parser = "0.18.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 sentry = { version = "0.49.3", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
 sentry-anyhow = "0.49.3"
@@ -120,6 +136,7 @@ dylib = ["dep:memstore-deps"]
 [dependencies]
 memstore-core = { path = "crates/memstore-core" }
 memstore-client = { path = "crates/memstore-client" }
+memstore-front = { path = "crates/memstore-front" }
 memstore-deps = { path = "crates/memstore-deps", optional = true }
 aes-gcm.workspace = true
 base64.workspace = true

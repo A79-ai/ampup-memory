@@ -2435,10 +2435,13 @@ async fn serve(
     // The holdout arm is not served the team's answer, which is recorded as withheld. A person's own note is served
     // there all the same: it is theirs, its effect is not measured against a holdout, and one held back just after
     // it was learned looks to them like memory that didn't learn.
+    // Only a note is recorded as withheld, as only a note is recorded as served ([`serve_team`]): a situation with
+    // procedures alone is held back here all the same, but a session of the other arm routed to it records nothing,
+    // so recording it here would put sessions in the holdout's side of a comparison that the other side has none of.
     let mut withheld = false;
     let found = match found {
         Some(a) if s.arm == HOLDOUT && !a.key.starts_with(crate::advice::MINE_KEY) => {
-            if !s.withheld.contains(&a.key) {
+            if a.note && !s.withheld.contains(&a.key) {
                 s.withheld.push(a.key);
                 changed = true;
             }

@@ -617,6 +617,33 @@ const CHAT_APPS: [(&str, &str, &str, bool); 6] = [
     ("chat", "this app", "chat-app", false),
 ];
 
+/// What `skills export --app <name>` writes for a cloud chat app: its instructions, and, where it takes an uploaded
+/// skill (claude.ai), the skill's SKILL.md.
+pub struct ChatExport {
+    pub instructions: String,
+    pub skill: Option<String>,
+}
+
+/// [`ChatExport`] for the chat app `name` (`claude-ai`, `chatgpt`, `gemini-app`, `muse`, `perplexity`, `chat`): None
+/// for a name that isn't one. `ampup-memory connect --app` prints and saves it.
+pub fn chat_export(name: &str) -> Result<Option<ChatExport>> {
+    if !CHAT_APPS.iter().any(|(n, ..)| *n == name) {
+        return Ok(None);
+    }
+    let (vars, place) = app(name, Path::new("."))?;
+    let Place::Chat(_, skill) = place else {
+        return Ok(None);
+    };
+    Ok(Some(ChatExport {
+        instructions: chat(&vars)?,
+        skill: if skill {
+            Some(chat_skill(&vars)?)
+        } else {
+            None
+        },
+    }))
+}
+
 /// The app `name` names: its vars (the hooks-vs-no-hooks rule left to the agent, Grok Bot's a session a task) and
 /// where it reads them under `base`.
 fn app(name: &str, base: &Path) -> Result<(Vars, Place)> {

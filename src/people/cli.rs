@@ -1826,6 +1826,13 @@ async fn audit(
                 n("reads"),
                 n("writes")
             ),
+            "use" => format!(
+                "{} on {}: {} reads, {} writes in the hour",
+                s("path"),
+                s("scope"),
+                n("reads"),
+                n("writes")
+            ),
             _ => s("detail"),
         };
         println!("{}  {:<7}  {}  {what}", s("at"), s("kind"), s("actor"));

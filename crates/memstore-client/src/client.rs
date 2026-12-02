@@ -1059,6 +1059,23 @@ fn use_context(server: &str, org: &str, team: Option<&str>) -> Result<()> {
     config.put_context(&name, ctx);
     config.save()?;
     println!("Switched to context {name}");
+    // A terminal whose environment names a server (and org) keeps using it whatever the CLI signed in to.
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    if let Some(url) = var("AMPUP_MEMORY_URL") {
+        let here = var("AMPUP_MEMORY_ORG");
+        if url.trim_end_matches('/') != server || here.as_deref().is_some_and(|h| h != org) {
+            println!(
+                "Not used in this terminal: it is set up to use {} (AMPUP_MEMORY_URL{} in its environment), so Claude Code \
+                 started from it keeps using that. Start Claude Code from a terminal without them to use {org}.",
+                here.as_deref().unwrap_or(url.as_str()),
+                if here.is_some() {
+                    ", AMPUP_MEMORY_ORG"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
     Ok(())
 }
 

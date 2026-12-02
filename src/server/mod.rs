@@ -35,9 +35,11 @@ mod decision_ops;
 mod dream_jobs;
 mod dream_review;
 mod episode_page;
+mod fact_retract;
 mod file_keys;
 mod governance;
 mod held;
+mod held_check;
 mod home;
 mod home_readers;
 mod index_notes;
@@ -78,7 +80,9 @@ const MAX_ROWS: usize = 100;
 /// Most facts one search answers (`/search`'s `k`, `search_memory`'s), and how deep its pages reach.
 const MAX_K: usize = 500;
 const MAX_DEPTH: usize = 2000;
-/// Not a valid ACL user id (has a space), so no `user:` entry can ever match it.
+/// Not a valid ACL user id (has a space), so no `user:` entry can ever match it. A local server writes every note
+/// as it, so the built-in `personal` schema names approved apps' notes by it (`mcp:remember_memory:service caller:app:`):
+/// renamed, change that schema too.
 pub(crate) const SERVICE_PRINCIPAL: &str = "service caller";
 
 struct State {
@@ -179,6 +183,9 @@ struct State {
     started: std::time::Instant,
     /// The last inventory payload made (`crate::telemetry::Inventory`), which `GET /telemetry` shows.
     inventory: std::sync::Mutex<Option<crate::telemetry::Envelope>>,
+    /// The control plane last answered `per_org` (a hosted deployment): the advice payload carries each org's
+    /// totals (`crate::telemetry::Advice::orgs`). False before it answers this process.
+    per_org: std::sync::atomic::AtomicBool,
     /// What the control plane last said this deployment may do (`crate::telemetry::Limits`): ingestion
     /// and asks stop while it says so. Kept until its next answer that says otherwise.
     limits: RwLock<crate::telemetry::Limits>,
@@ -737,6 +744,7 @@ pub async fn serve_with(
         index_ok: Default::default(),
         started: std::time::Instant::now(),
         inventory: Default::default(),
+        per_org: Default::default(),
         limits: Default::default(),
         byok: byok_from_env()?,
         ready: Default::default(),
@@ -824,6 +832,11 @@ pub async fn serve_with(
             })
         };
         state.background("sources", crate::sources::run(dir, acl, write));
+    }
+    // What held keys wrote and is due (a session of an auto-approved app open 6 hours) is approved on a timer too, not
+    // only when the next held write arrives (`held`).
+    if state.held.is_some() && state.loopback_only {
+        state.background("held", held::sweep_every(state.clone()));
     }
     if let Some(outbox) = crate::telemetry::Outbox::from_env()? {
         // The last limits answered hold until the control plane answers again.
@@ -1411,8 +1424,8 @@ pub async fn serve_with(
                         let read = crate::extract::run_added(&store, scope, &ex, 50);
                         match crate::log_org::with(scope.org_name(), read).await {
                             Ok(r) if r.episodes + r.failed > 0 => eprintln!(
-                                "extracted what was added to {scope} in {:.1}s: {} episodes, {} facts ({} refused by the schema), {} ended, {} failed",
-                                asked.elapsed().as_secs_f64(), r.episodes, r.facts, r.refused, r.closed, r.failed
+                                "extracted what was added to {scope} in {:.1}s: {} episodes, {} facts ({}), {} ended, {} failed",
+                                asked.elapsed().as_secs_f64(), r.episodes, r.facts, r.dropped(), r.closed, r.failed
                             ),
                             Ok(_) => {}
                             Err(e) => eprintln!("extraction of what was added to {scope} failed: {e:#}"),
@@ -1473,9 +1486,9 @@ pub async fn serve_with(
                                     quiet = false;
                                     // Facts found and every one refused: an error, not a quiet round.
                                     eprintln!(
-                                        "{}extracted {scope}: {} episodes, {} facts ({} refused by the schema), {} ended, {} in conflict, {} failed ({} with the API down)",
+                                        "{}extracted {scope}: {} episodes, {} facts ({}), {} ended, {} in conflict, {} failed ({} with the API down)",
                                         if r.facts == 0 && r.refused > 0 { "ERROR " } else { "" },
-                                        r.episodes, r.facts, r.refused, r.closed, r.conflicts, r.failed, r.unavailable
+                                        r.episodes, r.facts, r.dropped(), r.closed, r.conflicts, r.failed, r.unavailable
                                     );
                                 }
                                 // Labelled by an org the directory holds, else `-`, and refusals by why (a drop's
@@ -7837,7 +7850,12 @@ async fn handle(
     let (who, via, acting) = match (&acting_as, who) {
         (Some(named), Some(w)) => {
             let named_scope = named_scope(&req_query).is_some();
-            let req = (route, path.as_str(), !advice_route);
+            // A tool call is recorded under its tool, as a caller's own is; a message that runs none, under nothing.
+            let used = match path == "/mcp" {
+                true => acting_tool_call(&body, true),
+                false => Some((route, !advice_route)),
+            };
+            let req = (route, path.as_str(), used);
             match acting_for(&state, req, (&w, &via), &scope, named_scope, named).await {
                 Ok((person, as_via)) => {
                     let acting = Some(person.user().to_string());
@@ -7982,6 +8000,7 @@ async fn handle(
     // write (`retract`). Nobody else: a member, a writer or reader key, another org's key.
     if retract_route {
         use crate::people::directory::KeyRole;
+        let person = who.clone();
         let who = who.as_ref().map_or("-", |w| w.user()).to_string();
         let scope = scope.clone();
         let own = via.key.as_ref().map(|k| match &k.team {
@@ -8020,12 +8039,7 @@ async fn handle(
                 json!({"error": "a retract is on main as it is now: drop the branch and snapshot (at)"}),
             ));
         }
-        if let Some(((org, i), key)) = key_caller(&state, &via).await {
-            state
-                .audit
-                .key_use((&org, i), &key, &scope.to_string(), "/retract", true);
-            count_key_use(&state, &via, &org).await;
-        }
+        record_use(&state, person.as_ref(), &via, &scope, "/retract", true).await;
         let limited = via.key.as_ref().filter(|_| ingest_key);
         let done = Box::pin(retract(&state, &scope, &who, &body, limited)).await;
         let (status, v) = retract_reply(done);
@@ -8041,6 +8055,7 @@ async fn handle(
     // they hold).
     if ingest {
         use crate::people::directory::KeyRole;
+        let person = who.clone();
         let who = who.as_ref().map_or("-", |w| w.user()).to_string();
         let own = via.key.as_ref().map(|k| match &k.team {
             Some(t) => Scope::team(&k.org, t),
@@ -8096,12 +8111,7 @@ async fn handle(
                 json!({"error": "ingest writes to main as it is now: drop the branch and snapshot (at)"}),
             ));
         }
-        if let Some(((org, i), key)) = key_caller(&state, &via).await {
-            state
-                .audit
-                .key_use((&org, i), &key, &scope.to_string(), "/ingest", true);
-            count_key_use(&state, &via, &org).await;
-        }
+        record_use(&state, person.as_ref(), &via, &scope, "/ingest", true).await;
         if let Some(r) = stopped(&state, "ingest") {
             return Ok(r);
         }
@@ -8146,22 +8156,34 @@ async fn handle(
             && !(forget_route || close_route || facts_route || learn_route)
         {
             let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            return Ok(match held::note(&state, app, &args) {
-                Ok((id, said)) => reply(
-                    StatusCode::ACCEPTED,
-                    json!({"held": id, "approval": "waiting", "message": said}),
-                ),
-                Err(e) => match e.downcast_ref::<ToolError>() {
-                    Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
-                    None => {
-                        eprintln!("held /remember failed: {e:#}");
-                        reply(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            json!({"error": "the note couldn't be held"}),
-                        )
-                    }
+            let store = state.store.read().unwrap().clone();
+            return Ok(
+                match held::note(&state, &store, &who, &via, app, &args).await {
+                    Ok(held::Noted::Held(id, said)) => reply(
+                        StatusCode::ACCEPTED,
+                        json!({"held": id, "approval": "waiting", "message": said}),
+                    ),
+                    // Its app's writes are approved automatically: written as any other note's.
+                    Ok(held::Noted::Kept {
+                        episode,
+                        readers,
+                        said,
+                    }) => reply(
+                        StatusCode::OK,
+                        json!({"episode_id": episode, "scope": scope.to_string(), "readers": readers, "approval": "automatic", "message": said}),
+                    ),
+                    Err(e) => match e.downcast_ref::<ToolError>() {
+                        Some(m) => reply(StatusCode::BAD_REQUEST, json!({"error": m.0})),
+                        None => {
+                            eprintln!("held /remember failed: {e:#}");
+                            reply(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({"error": "the note couldn't be held"}),
+                            )
+                        }
+                    },
                 },
-            });
+            );
         }
         if !via.may_write() || writes == Writes::No {
             let why = if via.may_write() {
@@ -8172,22 +8194,14 @@ async fn handle(
             eprintln!("refused {path} for {}: {why} (app {app})", who.user());
             return Ok(reply(StatusCode::FORBIDDEN, json!({"error": why})));
         }
-        if let Some(((org, i), key)) = key_caller(&state, &via).await {
-            state.audit.key_use(
-                (&org, i),
-                &key,
-                &scope.to_string(),
-                match (forget_route, close_route, facts_route, learn_route) {
-                    (true, _, _, _) => "/forget",
-                    (_, true, _, _) => "/close",
-                    (_, _, true, _) => "/facts",
-                    (_, _, _, true) => "/learn",
-                    _ => "/remember",
-                },
-                true,
-            );
-            count_key_use(&state, &via, &org).await;
-        }
+        let written = match (forget_route, close_route, facts_route, learn_route) {
+            (true, _, _, _) => "/forget",
+            (_, true, _, _) => "/close",
+            (_, _, true, _) => "/facts",
+            (_, _, _, true) => "/learn",
+            _ => "/remember",
+        };
+        record_use(&state, Some(&who), &via, &scope, written, true).await;
         // These read what they write about (the fact, the cited text): an ingest key, which writes only,
         // may not use them, or their answers would tell it about text it may not read.
         if (close_route || facts_route || learn_route) && !via.may_read() {
@@ -8420,12 +8434,7 @@ async fn handle(
         ))
         .await
         {
-            if let Some(((org, i), key)) = key_caller(&state, &via).await {
-                state
-                    .audit
-                    .key_use((&org, i), &key, &scope.to_string(), route, false);
-                count_key_use(&state, &via, &org).await;
-            }
+            record_use(&state, Some(who), &via, &scope, route, false).await;
             crate::usage::METER.op(crate::usage::Op::Read, who.user());
             return Ok(reply(StatusCode::OK, v));
         }
@@ -8491,21 +8500,31 @@ async fn handle(
         );
         // A branch or snapshot is read-only: no tool writes there.
         let writes = if view.is_main() { writes } else { Writes::No };
-        // A key's use is recorded only for a call `mcp` will run, never one it refuses: an ingest key writes
-        // only through remember_memory, and forget_memory and close_memory read the memory they change, in
-        // the scope itself rather than an inbox.
-        if let Some(((org, i), key)) = key_caller(&state, &via).await
-            && let Some((path, write)) = tool_call(&body)
+        // A key's or a person's use is recorded only for a call `mcp` will run, never one it refuses (as its
+        // dispatch does): an ingest key writes only through remember_memory; forget_memory and close_memory read
+        // the memory they change, in the scope itself rather than an inbox; a session opens where the memory is
+        // written (a held key's in its held queue), and ends there for whoever may write or is held; and runs,
+        // rewards, grades and answers are recorded there by anyone but a viewer.
+        if let Some((path, write)) = tool_call(&body)
+            && (via.may_read() || path == "/mcp remember_memory")
             && match (path, write) {
-                (_, false) => via.may_read(),
+                (_, false) => true,
                 ("/mcp remember_memory", true) => via.may_write() && writes != Writes::No,
-                (_, true) => via.may_write() && via.may_read() && writes == Writes::Scope,
+                ("/mcp start_session", true) => writes == Writes::Scope,
+                ("/mcp end_session", true) => {
+                    writes == Writes::Scope && (via.may_write() || via.held.is_some())
+                }
+                (
+                    "/mcp record_run"
+                    | "/mcp reward_run"
+                    | "/mcp feedback_memory"
+                    | "/mcp log_answer",
+                    true,
+                ) => writes == Writes::Scope && !via.read_only,
+                (_, true) => via.may_write() && writes == Writes::Scope,
             }
         {
-            state
-                .audit
-                .key_use((&org, i), &key, &scope.to_string(), path, write);
-            count_key_use(&state, &via, &org).await;
+            record_use(&state, Some(&who), &via, &scope, path, write).await;
         }
         // search_memory and get_episode also read the scopes this one's `reads` setting names.
         let reads = match tool_call(&body) {
@@ -8548,8 +8567,8 @@ async fn handle(
             began.elapsed(),
         );
         // A tool that read memory and answered: who read what is audited (`audit::Kind::Read`).
-        if let (Some(v), Some((path, false))) = (&answer, tool_call(&body))
-            && !["/mcp skills", "/mcp log_answer", "/mcp get_advice"].contains(&path)
+        if let (Some(v), Some((path, _))) = (&answer, tool_call(&body))
+            && !NO_READ_ROW.contains(&path)
             && v["error"].is_null()
             && v["result"]["isError"] != true
         {
@@ -8589,12 +8608,7 @@ async fn handle(
             json!({"error": format!("{who} is an ingest key: it writes memory, it doesn't read it")}),
         ));
     }
-    if let Some(((org, i), key)) = key_caller(&state, &via).await {
-        state
-            .audit
-            .key_use((&org, i), &key, &scope.to_string(), route, false);
-        count_key_use(&state, &via, &org).await;
-    }
+    record_use(&state, who.as_ref(), &via, &scope, route, false).await;
     if agent_route {
         let who = who.expect("public port");
         let ask = match serde_json::from_slice::<Value>(&body)
@@ -8993,7 +9007,7 @@ async fn handle(
             let store = state.store.read().unwrap().clone();
             let args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
             let done = match path.as_str() {
-                "/sessions/end" => held::end(&state, app, &args),
+                "/sessions/end" => held::end(&state, &store, &who, &via, app, &args).await,
                 _ => {
                     held::start(
                         &state,
@@ -10521,6 +10535,64 @@ async fn key_caller(state: &State, via: &SignIn) -> Option<((String, i64), Strin
     Some((member_org(state, None, via, None).await?, k.user()))
 }
 
+/// Whether this is a person signed in as themselves (an identity-provider token: an MCP client's sign-in, the CLI's,
+/// the console's), whose use the audit counts as theirs (`audit::Kind::Use`). Not a key of any kind, a recorder or
+/// platform key acting for a member (that key's `key` row names them), nor an operator (the operator's view).
+fn own_sign_in(via: &SignIn) -> bool {
+    via.person
+        && via.key.is_none()
+        && !via.recorded
+        && via.platform.is_none()
+        && !operator_reads(via)
+}
+
+/// A request's use of `scope` through `route` (a read, or a `write`), for the audit, once it is let through: a service
+/// key's, per key ([`audit::Recorder::key_use`]), or a person's own sign-in's, per person, in an org they belong to
+/// ([`audit::Recorder::person_use`]; none in their personal memory). A person's org is read from the directory the
+/// request was signed in by ([`Store::directory_behind`]), as a read's is, so the request never waits on it.
+async fn record_use(
+    state: &State,
+    who: Option<&Principal>,
+    via: &SignIn,
+    scope: &Scope,
+    route: &'static str,
+    write: bool,
+) {
+    if let Some(((org, i), key)) = key_caller(state, via).await {
+        // A personal key's use names its owner, the member it was made for.
+        let owner = via.key.as_ref().and_then(|k| k.owner.as_deref());
+        state
+            .audit
+            .key_use((&org, i), &key, owner, &scope.to_string(), route, write);
+        count_key_use(state, via, &org).await;
+        return;
+    }
+    let Some(who) = who.filter(|_| own_sign_in(via)) else {
+        return;
+    };
+    let store = state.store.read().unwrap().clone();
+    let Ok(f) = store.directory_behind().await else {
+        return;
+    };
+    if let Some((org, i)) = member_org_in(&f, Some(who), via, scope.org_name()) {
+        state
+            .audit
+            .person_use((&org, i), who.user(), &scope.to_string(), route, write);
+    }
+}
+
+/// The MCP tools whose calls leave no `read` row: those that only write memory (a note, its removal or end), and those
+/// whose answer serves none of it as a read does (a skill's text, an answer's log, advice, whose serving is counted
+/// apart).
+const NO_READ_ROW: [&str; 6] = [
+    "/mcp remember_memory",
+    "/mcp forget_memory",
+    "/mcp close_memory",
+    "/mcp skills",
+    "/mcp log_answer",
+    "/mcp get_advice",
+];
+
 /// The MCP tool call a request makes: the path it is recorded under (a tool the server doesn't offer is
 /// `/mcp other`, so the audit never holds a caller's text), and whether it writes.
 fn tool_call(body: &[u8]) -> Option<(&'static str, bool)> {
@@ -10531,6 +10603,15 @@ fn tool_call(body: &[u8]) -> Option<(&'static str, bool)> {
     }
     let path = audit::mcp_path(c["params"]["name"].as_str().unwrap_or_default());
     Some((path, audit::MCP_WRITES.contains(&path)))
+}
+
+/// The MCP tool call a recorder key or a platform makes in a member's or a tenant's name, as its `key` row records
+/// it ([`tool_call`]): none for a message that runs no tool (a caller's own use records none either), nor, `acting`
+/// for a member, for a tool `mcp` refuses a key acting for one ([`ACTING_TOOLS`]).
+fn acting_tool_call(body: &[u8], acting: bool) -> Option<(&'static str, bool)> {
+    let (path, write) = tool_call(body)?;
+    let tool = path.strip_prefix("/mcp ").unwrap_or(path);
+    (!acting || ACTING_TOOLS.contains(&tool)).then_some((path, write))
 }
 
 /// The MCP lobby for a person who named no org and whom the directory holds in several orgs or none
@@ -10926,11 +11007,12 @@ fn recorder_refusal<'a>(
 }
 
 /// The member a request names in `x-memstore-as` ([`act_as`]), and how they count as signed in, with the
-/// recorder key's use audited for them (`route`, a `write` or a read); or the answer refusing it (403, a 400 for
-/// a name that is no email, 500 with the directory unavailable), the refusal audited.
+/// recorder key's use audited for them (`used`: the route or MCP tool it is recorded under, and whether it writes;
+/// none, nothing is); or the answer refusing it (403, a 400 for a name that is no email, 500 with the directory
+/// unavailable), the refusal audited under `route`.
 fn acting_for<'a>(
     state: &'a State,
-    (route, path, write): (&'static str, &'a str, bool),
+    (route, path, used): (&'static str, &'a str, Option<(&'static str, bool)>),
     (w, via): (&'a Principal, &'a SignIn),
     scope: &'a Scope,
     named_scope: bool,
@@ -10940,13 +11022,14 @@ fn acting_for<'a>(
         match act_as(state, w, via, scope, named_scope, named).await {
             Ok((person, as_via)) => {
                 if let Some(k) = via.recorder_key()
+                    && let Some((used, write)) = used
                     && let Some((org, i)) = member_org(state, None, via, None).await
                 {
                     state.audit.key_use_as(
                         (&org, i),
                         &k.user(),
                         &scope.to_string(),
-                        route,
+                        used,
                         write,
                         person.user(),
                     );
@@ -11161,6 +11244,8 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "export_org",
     "purge_retracted",
     "retention",
+    // Facts taken back by id while the server runs (`fact_retract`): the local caller's alone.
+    "retract_facts",
     // The org's keys, for the keyed port ([`Options::keyed_port`]): reader and writer keys of the whole org only.
     "create_key",
     "revoke_key",
@@ -11168,6 +11253,8 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "held_list",
     "held_approve",
     "held_reject",
+    "held_auto",
+    "held_check",
 ];
 
 /// The `/admin` ops a provisioner key may send ([`SignIn::provisioner`]). `set_schema` only as its handler
@@ -11654,7 +11741,7 @@ async fn directory_change(
     // What a local server's held keys wrote, waiting for its caller's approval (`held`).
     if matches!(
         req["op"].as_str(),
-        Some("held_list" | "held_approve" | "held_reject")
+        Some("held_list" | "held_approve" | "held_reject" | "held_auto" | "held_check")
     ) {
         return held::admin(state, &store, who, via, &req).await;
     }
@@ -13098,6 +13185,9 @@ async fn directory_change(
         });
         return clearing.await.context("the clear stopped")?;
     }
+    if req["op"] == "retract_facts" {
+        return fact_retract::handle(state, &store, via, &req).await;
+    }
     if req["op"] == "forget_source" {
         // An import undone: an org's admins in their own org, the operator anywhere (`crate::offboard::forget_sources`).
         let actor = Actor {
@@ -13667,6 +13757,9 @@ async fn export_telemetry(
                 }
             }
         }
+        if let Some(p) = outbox.per_org() {
+            state.per_org.store(p, std::sync::atomic::Ordering::Relaxed);
+        }
         if counting.is_none() && std::time::Instant::now() >= inventory_at {
             inventory_at += inventory_every;
             let state = state.clone();
@@ -14049,11 +14142,13 @@ async fn telemetry_inventory(state: &State) -> Result<crate::telemetry::Envelope
     })
 }
 
-/// The advice payload, counted now (`crate::telemetry::advice`).
+/// The advice payload, counted now (`crate::telemetry::advice`): each org's totals too once the control plane asked
+/// for rows per org.
 async fn telemetry_advice(state: &State) -> Result<crate::telemetry::Envelope> {
     use crate::telemetry::{CONTRACT, DeploymentId, Envelope, NoteId, Payload};
     let store = state.store.read().unwrap().clone();
-    let advice = crate::telemetry::advice(&store, &NoteId::salt()).await?;
+    let per_org = state.per_org.load(std::sync::atomic::Ordering::Relaxed);
+    let advice = crate::telemetry::advice(&store, &NoteId::salt(), per_org).await?;
     Ok(Envelope {
         contract: CONTRACT,
         deployment: DeploymentId::from_env()?,
@@ -14127,12 +14222,17 @@ async fn audit_read(
     let Ok(f) = store.directory_behind().await else {
         return;
     };
-    let (org, actor) = match &via.key {
-        Some(k) => (member_org_in(&f, None, via, None), k.user()),
+    let (org, actor, owner) = match &via.key {
+        Some(k) => (
+            member_org_in(&f, None, via, None),
+            k.user(),
+            k.owner.as_deref(),
+        ),
         None => match who {
             Some(w) => (
                 member_org_in(&f, Some(w), via, scope.org_name()),
                 w.user().to_string(),
+                None,
             ),
             None => return,
         },
@@ -14147,9 +14247,15 @@ async fn audit_read(
         true => None,
         false => Some((&org, incarnation)),
     };
-    state
-        .audit
-        .read(org, &actor, &scope.to_string(), route, items, &episodes);
+    state.audit.read(
+        org,
+        &actor,
+        owner,
+        &scope.to_string(),
+        route,
+        items,
+        &episodes,
+    );
 }
 
 /// A service key's use, counted by its org (only an org the directory holds; `-` otherwise) and role.
@@ -15783,7 +15889,11 @@ async fn mcp(
                 }
                 // A held key's writes wait in the held queue for the person's approval (`held`).
                 "remember_memory" if let Some(app) = held => {
-                    held::note(state, app, args).map(|(_, said)| said)
+                    held::note(state, &store, who, via, app, args)
+                        .await
+                        .map(|n| match n {
+                            held::Noted::Held(_, said) | held::Noted::Kept { said, .. } => said,
+                        })
                 }
                 "start_session" if let Some(app) = held => held::start(
                     state,
@@ -15799,7 +15909,9 @@ async fn mcp(
                 .await
                 .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default()),
                 "end_session" if let Some(app) = held => {
-                    held::end(state, app, args).map(|v| v.to_string())
+                    held::end(state, &store, who, via, app, args)
+                        .await
+                        .map(|v| v.to_string())
                 }
                 // Its advice is a reader's, outside any session: nothing is routed into or kept of a held one.
                 "get_advice" if held.is_some() => {
@@ -16894,6 +17006,7 @@ async fn doctor_report(
         // summarises: its version (the n-th schema set), its sources, whether it writes outcomes.
         "schema_extract": crate::extract::goals::session_schema_contract(&session).map(|c| json!({
             "version": c.version, "sources": c.sources, "facts_per_episode": c.facts_per_episode,
+            "facts_per_1000_chars": c.facts_per_1000_chars,
             "outcomes": c.outcomes, "summarises": c.aggregates.as_ref().map(|a| a.subject.clone()),
         })),
     }))

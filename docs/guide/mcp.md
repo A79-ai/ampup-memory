@@ -99,7 +99,9 @@ personal memory goes through the personal server's HTTPS front (which forwards t
 `serve --local --keyed-port`) with a key the local server made (`apikey create --name N --role reader
 --local-server http://127.0.0.1:8080`). Give it a reader key, or a **held** key (`--role reader --held`) where
 its users should also remember: what it writes then waits for the owner's approval (`ampup-memory held`; an
-engine newer than v0.2.25).
+engine newer than v0.2.25). The owner can approve a trusted app's writes automatically (`ampup-memory held auto on
+--app NAME`, or Studio's Waiting page): each is checked first, and what looks planted (instructions to agents, data
+sent away, credentials, shell payloads) still waits for them, flagged.
 
 ### IBM ContextForge
 

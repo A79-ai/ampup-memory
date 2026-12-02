@@ -568,6 +568,7 @@ async fn audit_purge(store: &Store, scope: &Scope, p: Purges, detail: String) ->
             scope: Some(scope.to_string()),
             path: None,
             detail: Some(detail),
+            owner: None,
             status: None,
             count: 1,
             reads: 0,

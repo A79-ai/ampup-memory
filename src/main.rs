@@ -234,6 +234,68 @@ enum Cmd {
     /// (default 14) days
     #[command(subcommand)]
     Held(HeldCmd),
+    /// Import ChatGPT, claude.ai or Gemini conversations, or a folder of notes, into a local memory, so it starts
+    /// out knowing you
+    #[command(
+        long_about = "Import what you already have into a local memory (`serve --local`), so it starts out knowing you:
+  chatgpt  ChatGPT's data export (Settings > Data controls > Export data): the zip, its folder, or conversations.json
+  claude   claude.ai's data export (Settings > Privacy > Export data): the zip(s), their folder, or conversations.json
+  gemini   Gemini Apps activity from Google Takeout (My Activity, only Gemini Apps, as JSON): the zip, its folder,
+           or MyActivity.json
+  folder   A folder of Markdown or text notes, such as an Obsidian vault
+
+Each conversation (or note) becomes one episode, dated when it happened, under a stable source
+(chatgpt:<conversation id>, claude:<uuid>, gemini:<chat id>, file:<folder>/<path>), so importing the same export
+again adds nothing, and a conversation that grew since replaces its older text. Attachments are kept as references
+by name. Where a server owns the directory, they go to it (on --port, else AMPUP_MEMORY_LOCAL_PORT, else personal
+mode's port, else 8080), which keeps serving; where none does, they are written to the directory itself.
+
+Learning from them (extraction) happens in the server afterwards, in the background, with the model saved in
+<dir>/llm.json: the import says roughly what that costs, and with a paid provider asks before a big import (--yes
+doesn't ask)."
+    )]
+    Import {
+        /// What to import
+        #[arg(value_enum)]
+        kind: memstore::import::Kind,
+        /// The export (zip, folder or JSON file), or the folder of notes
+        path: PathBuf,
+        /// The `serve --local` directory [default: ~/.ampup-memory]
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// The port the server that owns the directory serves on
+        #[arg(long)]
+        port: Option<u16>,
+        /// Say what would be imported and what learning from it would cost; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Only what happened on or after this date (2024-03-14)
+        #[arg(long, value_name = "DATE")]
+        since: Option<String>,
+        /// At most this many conversations or notes, the newest first
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Don't ask before a big import with a paid model
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Your model's price, <input>,<output> in dollars per million tokens, for the cost estimate
+        #[arg(long, value_name = "IN,OUT")]
+        price: Option<String>,
+    },
+    /// The front: a personal memory's public door (TLS or Tailscale, OAuth for cloud apps, rate limits), a process of
+    /// its own in front of `serve --local --keyed-port`, which it keeps running
+    #[command(long_about = memstore_front::FRONT_ABOUT)]
+    Front(memstore_front::FrontFlags),
+    /// Connect a cloud app to your memory through the front: open a pairing window, print the URL to add to the app,
+    /// and approve it with the code its browser page shows
+    #[command(long_about = memstore_front::CONNECT_ABOUT)]
+    Connect(memstore_front::ConnectArgs),
+    /// The apps and laptops that reach your memory through the front: `list`, `revoke NAME`, `add --laptop NAME`
+    #[command(subcommand)]
+    Devices(memstore_front::DevicesCmd),
+    /// The front's local CA for the home network: `ca init` once, `ca export` for each device
+    #[command(subcommand)]
+    Ca(memstore_front::CaCmd),
     /// Open the Studio, the web page for looking at your memory, in a browser: the local server's
     /// (`serve --local` or the service) at http://127.0.0.1:<port>/studio/
     Studio {
@@ -542,9 +604,13 @@ enum Cmd {
         fact: Option<String>,
         #[arg(long)]
         extractor: Option<String>,
-        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
-        #[arg(long)]
+        /// A `serve --local` directory, retracted with its server stopped (an extractor's commits need that)
+        #[arg(long, conflicts_with = "local_server")]
         local: Option<PathBuf>,
+        /// A running local server, on its own port (default, when the environment names no catalog: this
+        /// machine's, http://127.0.0.1:8080 or AMPUP_MEMORY_LOCAL_PORT); it keeps serving, and stops serving the fact
+        #[arg(long, value_name = "URL")]
+        local_server: Option<String>,
     },
     /// Merge one subject into another, for every reader: its facts move under the survivor with their sources,
     /// refs to it now name the survivor, its name becomes the survivor's alias, and the old rows are retracted.
@@ -951,6 +1017,17 @@ enum HeldCmd {
     /// Drop it unwritten
     Reject {
         id: String,
+        #[arg(long, value_name = "URL")]
+        local_server: Option<String>,
+    },
+    /// Approve an app's writes automatically, each checked first (none: show which apps' are)
+    Auto {
+        /// on or off
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+        /// The app: its held key's name, with or without `oauth_` (default: every app)
+        #[arg(long, value_name = "NAME")]
+        app: Option<String>,
         #[arg(long, value_name = "URL")]
         local_server: Option<String>,
     },
@@ -1465,7 +1542,10 @@ fn main() -> Result<()> {
     let _ = memstore::metrics::ALLOCATED.set(jemalloc_allocated);
     #[cfg(not(feature = "dylib"))]
     heap_profile::start();
-    let cli = Cli::parse();
+    let cli = match front_command(Cli::parse()) {
+        Ok(cli) => cli,
+        Err(done) => return done,
+    };
     if let Some(c) = &cli.context {
         memstore::people::client::override_context(c);
     }
@@ -1518,6 +1598,25 @@ fn main() -> Result<()> {
         memstore::report::failure("exit", e);
     }
     done
+}
+
+/// The front and its commands (`front`, `connect`, `devices`, `ca`): a process of their own that reaches the engine
+/// over loopback HTTP alone, with its own runtime (the front's), no catalog, no context and no Sentry. Any other
+/// command is handed back.
+fn front_command(cli: Cli) -> std::result::Result<Cli, Result<()>> {
+    let done = match cli.command {
+        Cmd::Front(f) => memstore_front::front(f),
+        Cmd::Connect(a) => memstore_front::connect(a),
+        Cmd::Devices(d) => memstore_front::devices(d),
+        Cmd::Ca(c) => memstore_front::ca(c),
+        _ => return Ok(cli),
+    };
+    Err(match done {
+        Ok(true) => Ok(()),
+        // Said why already (a pairing window that closed with nothing approved).
+        Ok(false) => std::process::exit(1),
+        Err(e) => Err(e),
+    })
 }
 
 /// What to say when no model is configured for extraction (and, through it, aggregation and compiling).
@@ -2467,6 +2566,30 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             };
         }
         Cmd::Studio { port } => return memstore::service::studio(*port).await,
+        Cmd::Import {
+            kind,
+            path,
+            dir,
+            port,
+            dry_run,
+            since,
+            limit,
+            yes,
+            price,
+        } => {
+            return memstore::import::run(memstore::import::Args {
+                kind: *kind,
+                path: path.clone(),
+                dir: dir.clone(),
+                port: *port,
+                dry_run: *dry_run,
+                since: since.clone(),
+                limit: *limit,
+                yes: *yes,
+                price: price.clone(),
+            })
+            .await;
+        }
         Cmd::Held(c) => {
             return match c {
                 HeldCmd::List { local_server, json } => {
@@ -2477,6 +2600,18 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 }
                 HeldCmd::Reject { id, local_server } => {
                     memstore::held_cli::decide(local_server.as_deref(), id, false).await
+                }
+                HeldCmd::Auto {
+                    state,
+                    app,
+                    local_server,
+                } => {
+                    memstore::held_cli::auto(
+                        local_server.as_deref(),
+                        state.as_deref().map(|s| s == "on"),
+                        app.as_deref(),
+                    )
+                    .await
                 }
             };
         }
@@ -3104,7 +3239,23 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             scope,
             fact,
             extractor,
+            local: None,
+            local_server,
+        } if local_server.is_some() || std::env::var_os("AMPUP_MEMORY_PLATFORM").is_none() => {
+            return memstore::retract_cli::run(
+                local_server.as_deref(),
+                scope,
+                fact.as_deref(),
+                extractor.as_deref(),
+            )
+            .await;
+        }
+        Cmd::RetractFacts {
+            scope,
+            fact,
+            extractor,
             local: Some(dir),
+            ..
         } => {
             let store = local_store(dir).await?;
             memstore::shared_answers::install_object_for(&store);
@@ -3558,6 +3709,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::Sources(_)
         | Cmd::Studio { .. }
         | Cmd::Held(_)
+        | Cmd::Import { .. }
+        | Cmd::Front(_)
+        | Cmd::Connect(_)
+        | Cmd::Devices(_)
+        | Cmd::Ca(_)
         | Cmd::Gen { .. }
         | Cmd::Embed { .. }
         | Cmd::Dataset(_)

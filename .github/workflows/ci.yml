@@ -64,8 +64,8 @@ jobs:
                 | select(.kind == null and (.name | startswith("memstore-") | not))
                 | {name, req, features, uses_default_features}] | unique | sort_by(.name)'
           }
-          diff <(deps '["memstore", "memstore-core", "memstore-client"]' | jq '.[]') <(deps '["memstore-deps"]' | jq '.[]') \
-            || { echo "::error file=crates/memstore-deps/Cargo.toml::list every dependency of memstore, memstore-core and memstore-client here (name.workspace = true)"; exit 1; }
+          diff <(deps '["memstore", "memstore-core", "memstore-client", "memstore-front"]' | jq '.[]') <(deps '["memstore-deps"]' | jq '.[]') \
+            || { echo "::error file=crates/memstore-deps/Cargo.toml::list every dependency of memstore, memstore-core, memstore-client and memstore-front here (name.workspace = true)"; exit 1; }
 
   # THIRD-PARTY-NOTICES.txt (in every release archive) must be what .github/scripts/third-party-notices.sh makes of
   # this Cargo.lock: a dependency added, removed or bumped without regenerating it fails here, as does a dependency

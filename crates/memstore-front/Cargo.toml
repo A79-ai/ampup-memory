@@ -1,0 +1,40 @@
+[package]
+name = "memstore-front"
+version = "0.1.0"
+edition = "2024"
+description = "AmpUp Memory's front: a personal memory's public door (TLS, OAuth for cloud apps, pairing, limits, Tailscale)"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+memstore-client = { path = "../memstore-client" }
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+humantime.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+if-addrs.workspace = true
+instant-acme.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tower.workspace = true
+x509-parser.workspace = true
+zip.workspace = true

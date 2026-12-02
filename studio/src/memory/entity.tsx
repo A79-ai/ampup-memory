@@ -3,7 +3,8 @@
 // `/browse {op: "entity"}` (src/entity_page.rs) and the conflict ops of `/review` (src/server/conflict_ops.rs),
 // read as the signed-in person: a fact, an episode, a link or a conflict they can't read isn't here, nor counted.
 import { useEffect, useMemo, useState } from "react";
-import { ApiError } from "./api";
+import { transport } from "../transport";
+import { ApiError, call } from "./api";
 import { addedBy, day, entityName, humanize, personName, sourceKind, sourceTitle, when } from "./format";
 import { fitView, seed, step, type Sim } from "./graphLayout";
 import type { GraphEdge, GraphNode } from "./graphTypes";
@@ -224,6 +225,8 @@ export function EntityFacts({
   // A value naming an entity the reader may read opens it.
   const named = new Set((page.links?.out ?? []).map((l) => l.entity));
   const [fixing, setFixing] = useState<string | null>(null);
+  // A local server's caller may take a wrong fact back, only that fact (`retract_facts`).
+  const mayRemove = admin && transport().capabilities.removeFacts === true;
   // An entity can hold hundreds: the first FEW_FACTS until the reader asks for the rest.
   const [all, setAll] = useState(false);
   const shown = all ? facts : facts.slice(0, FEW_FACTS);
@@ -297,6 +300,9 @@ export function EntityFacts({
                   <button className="link en-fix" onClick={() => setFixing(f.fact_id)}>
                     Correct this
                   </button>
+                )}
+                {mayRemove && fixing !== f.fact_id && (
+                  <Remove f={f} sel={sel} onDone={() => onChanged()} />
                 )}
               </div>
             </div>
@@ -437,6 +443,52 @@ function Correct({
           }`}
       </p>
     </form>
+  );
+}
+
+/**
+ * "Remove this fact": a local server's caller takes a wrong fact back for every reader (`retract_facts`), once they
+ * confirm. Only this fact goes: others drawn from the same source stay.
+ */
+function Remove({ f, sel, onDone }: { f: EntityFact; sel: Selection; onDone: () => void }) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  if (!asking)
+    return (
+      <button className="link en-fix" onClick={() => setAsking(true)}>
+        Remove this fact
+      </button>
+    );
+  return (
+    <div className="en-remove">
+      <span className="rv-small">No one sees it again; other facts from its source stay.</span>
+      <div className="en-correct-row">
+        <button
+          className="btn btn-primary"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            setErr(null);
+            call<{ retracted?: string[]; already_gone?: string[] }>(sel, "admin", {
+              op: "retract_facts",
+              fact_ids: [f.fact_id],
+            })
+              .then(() => onDone())
+              .catch((e: unknown) => {
+                setErr(errorText(e));
+                setBusy(false);
+              });
+          }}
+        >
+          {busy ? "Removing…" : "Remove"}
+        </button>
+        <button type="button" className="btn" disabled={busy} onClick={() => setAsking(false)}>
+          Cancel
+        </button>
+      </div>
+      {err && <p className="rv-small error-text">{err}</p>}
+    </div>
   );
 }
 

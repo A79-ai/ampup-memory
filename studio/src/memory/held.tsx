@@ -1,6 +1,8 @@
 // Waiting: what apps paired to this memory from elsewhere (a chat app in the cloud, say) asked it to remember, held
-// until the person approves it (memstore's `/admin` `held_list`, `held_approve`, `held_reject`). Only a local
-// server's own caller reaches it, on the server's local port: the transport's `held` capability, probed.
+// until the person approves it (memstore's `/admin` `held_list`, `held_approve`, `held_reject`), and which apps'
+// writes are approved automatically (`held_auto`), each checked first: what the check finds suspicious waits here,
+// flagged. Only a local server's own caller reaches it, on the server's local port: the transport's `held`
+// capability, probed.
 //
 // Everything shown here was written by an app, so it is shown as plain text only: React's text, never HTML, with
 // control and direction-changing characters taken out first (`plain`), as `ampup-memory held list` does.
@@ -36,11 +38,32 @@ export interface HeldItem {
   reason?: unknown;
   repo?: unknown;
   reward?: unknown;
+  /** Why it wasn't approved automatically: the safety check found it suspicious. */
+  flag?: HeldFlag;
+}
+
+/** The safety check's finding on an item it held back from automatic approval. */
+export interface HeldFlag {
+  verdict: string;
+  reason: string;
+  /** `rules` or `model`. */
+  by: string;
+  at: string;
+}
+
+/** Which apps' writes are approved automatically. */
+export interface HeldAuto {
+  all: boolean;
+  apps: string[];
 }
 
 interface HeldList {
   held?: HeldItem[];
   expire_after_days?: string;
+  auto?: HeldAuto;
+  /** The held keys' names: the apps paired to this memory. */
+  apps?: string[];
+  open_hours?: number;
 }
 
 /**
@@ -68,12 +91,26 @@ export function plain(s: unknown, lines = true): string {
  * sidebar's count, Home's banner and the page itself. `on`: whether the transport reaches it.
  */
 export function useHeld(sel: Selection, on: boolean) {
-  const [got, setGot] = useState<{ items?: HeldItem[]; days?: string; error?: unknown }>({});
+  const [got, setGot] = useState<{
+    items?: HeldItem[];
+    days?: string;
+    auto?: HeldAuto;
+    apps?: string[];
+    hours?: number;
+    error?: unknown;
+  }>({});
   const key = JSON.stringify([sel.org, sel.team]);
   const load = useCallback(
     () =>
       call<HeldList>(sel, "admin", { op: "held_list" }).then(
-        (r) => setGot({ items: r.held ?? [], days: r.expire_after_days }),
+        (r) =>
+          setGot({
+            items: r.held ?? [],
+            days: r.expire_after_days,
+            auto: r.auto,
+            apps: r.apps,
+            hours: r.open_hours,
+          }),
         (e: unknown) => {
           setGot((g) => ({ ...g, error: e }));
           throw e;
@@ -89,6 +126,9 @@ export function useHeld(sel: Selection, on: boolean) {
   return {
     items: on ? got.items : undefined,
     days: got.days,
+    auto: on ? got.auto : undefined,
+    apps: got.apps,
+    hours: got.hours,
     error: on ? got.error : undefined,
     reload: () => load().catch(() => {}),
   };
@@ -110,12 +150,18 @@ export function Held({
   sel,
   items,
   days,
+  auto,
+  apps,
+  hours,
   error,
   reload,
 }: {
   sel: Selection;
   items: HeldItem[] | undefined;
   days?: string;
+  auto?: HeldAuto;
+  apps?: string[];
+  hours?: number;
   error?: unknown;
   reload: () => Promise<unknown>;
 }) {
@@ -199,6 +245,16 @@ export function Held({
         of it is in your memory yet, and no search or advice serves it, until you approve it here. Rejected, it is
         gone. Unapproved, each is dropped after {days ?? "14"} days.
       </p>
+      {auto && (
+        <AutoApprove
+          sel={sel}
+          auto={auto}
+          apps={[...new Set([...(apps ?? []), ...auto.apps, ...list.map((i) => i.app)])].sort()}
+          hours={hours ?? 6}
+          onSaid={setSaid}
+          reload={reload}
+        />
+      )}
       {said && (
         <p className="held-said" role="status">
           {said}
@@ -347,6 +403,13 @@ function Row({
               {item.state === "open" ? "No transcript yet: the app hasn't ended it." : "No transcript."}
             </div>
           ))}
+        {item.flag && (
+          <p className="held-flag" role="note">
+            <strong>Flagged {plain(item.flag.verdict, false) || "suspicious"}</strong> by the{" "}
+            {item.flag.by === "rules" ? "safety rules" : "model's safety check"}: {plain(item.flag.reason, false).replace(/\.$/, "")}.
+            It is never approved automatically; look before you approve it.
+          </p>
+        )}
         {failed && (
           <p className="st-error" role="alert">
             {failed}
@@ -362,5 +425,89 @@ function Row({
         </button>
       </div>
     </li>
+  );
+}
+
+/** What `held_auto` answers. */
+interface AutoAnswer {
+  auto?: HeldAuto;
+  approved?: string[];
+  flagged?: string[];
+}
+
+/**
+ * Which apps' writes are approved automatically, and the switches: every app, or each app paired to this memory.
+ * Turning one on approves what already waits from it, each write checked first.
+ */
+function AutoApprove({
+  sel,
+  auto,
+  apps,
+  hours,
+  onSaid,
+  reload,
+}: {
+  sel: Selection;
+  auto: HeldAuto;
+  apps: string[];
+  hours: number;
+  onSaid: (s: string) => void;
+  reload: () => Promise<unknown>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const set = async (app: string | null, on: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await call<AutoAnswer>(sel, "admin", { op: "held_auto", on, ...(app ? { app } : {}) });
+      const who = app ? plain(app, false) : "every app";
+      if (on) {
+        const a = r.approved?.length ?? 0;
+        const f = r.flagged?.length ?? 0;
+        onSaid(
+          `${who === "every app" ? "Every app's" : `${who}'s`} writes are approved automatically now. ` +
+            `Approved ${a} that waited` +
+            (f ? `; ${f} flagged by the safety check ${f === 1 ? "waits" : "wait"} for you.` : "."),
+        );
+      } else {
+        onSaid(`${who === "every app" ? "Every app's" : `${who}'s`} writes wait for your approval again.`);
+      }
+      await reload();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="held-auto st-pad-x">
+      <h2>Approve automatically</h2>
+      <p className="st-quiet">
+        An app you trust can skip this page: its notes go into your memory as it sends them, and its sessions when
+        they end (or {hours} hours after they start). Each write is checked first: what looks planted (instructions to
+        your agents, data sent away, credentials, shell commands) waits here, flagged.
+      </p>
+      <label className="held-auto-row">
+        <input type="checkbox" checked={auto.all} disabled={busy} onChange={() => void set(null, !auto.all)} />
+        <span>Every app</span>
+      </label>
+      {apps.map((app) => (
+        <label className="held-auto-row" key={app}>
+          <input
+            type="checkbox"
+            checked={auto.all || auto.apps.includes(app)}
+            disabled={busy || auto.all}
+            onChange={() => void set(app, !auto.apps.includes(app))}
+          />
+          <span className="held-mono">{plain(app, false)}</span>
+        </label>
+      ))}
+      {error && (
+        <p className="st-error" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
   );
 }

@@ -1088,8 +1088,8 @@ impl Exec<'_> {
         )
         .await?;
         out.extend(latest.into_iter().filter_map(|(key, f)| {
-            let superseded = newest.get(&key).is_some_and(|(a, from, id)| {
-                (*a, *from, id.as_str()) > self.session.vis().rank(&f, t)
+            let superseded = newest.get(&key).is_some_and(|(a, c, from, id)| {
+                (*a, *c, *from, id.as_str()) > self.session.vis().rank(&f, t)
             });
             (!superseded).then_some(f)
         }));

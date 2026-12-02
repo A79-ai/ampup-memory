@@ -1,7 +1,7 @@
 {
   "name": "personal",
-  "version": 1,
-  "description": "One person's own memory: who they are and what holds in their life (their work, home and health, the people they know, their routines, preferences, beliefs and plans, and what happened to them), from their conversations with AI assistants and their notes.",
+  "version": 3,
+  "description": "One person's own memory: who they are and what holds in their life (their work, home and health, the people they know, their routines, preferences, beliefs and plans, and what happened to them), from their conversations with AI assistants, their notes, and what the apps they connected remember for them.",
   "mode": "open",
   "default_type": "topic",
   "types": {
@@ -10,6 +10,7 @@
       "predicates": {
         "relation": {"type": "string", "description": "who they are to the person whose memory this is (sister, partner, manager, friend, doctor); never on person:me"},
         "occupation": {"type": "string", "description": "their job, role or field (pediatric nurse, retired teacher, student)"},
+        "education": {"type": "text", "card": "many", "description": "a degree, diploma or course they finished or are taking, with the school and the year when said (BA in history, University of Michigan, 2012): one per fact"},
         "works_at": {"type": "ref", "to": ["organization"], "label": "works at", "inverse": "people", "description": "the employer, school or practice they work or study at now"},
         "lives_in": {"type": "ref", "to": ["place"], "label": "lives in", "inverse": "residents", "description": "where they live now: a city, or a neighbourhood when that is what is said"},
         "birthday": {"type": "string", "description": "their birthday as stated (March 3, 1990-03-03)"},
@@ -55,10 +56,12 @@
     "A routine, preference, goal or plan they state again in other words, or that changed, replaces the older one: read what holds now, and a fact's history (as_of) for what held before."
   ],
   "extract": {
-    "sources": {"prefixes": ["chatgpt:", "claude:", "gemini:", "file:"]},
+    "sources": {"prefixes": ["chatgpt:", "claude:", "gemini:", "file:", "mcp:remember_memory:service caller:"]},
     "writer": {"id": "person:me"},
     "outcomes": true,
     "reconcile": true,
-    "facts_per_episode": 30
+    "facts_per_episode": 30,
+    "facts_per_1000_chars": 40,
+    "conflicts": true
   }
 }

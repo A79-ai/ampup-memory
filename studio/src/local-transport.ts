@@ -31,6 +31,8 @@ export class LocalTransport implements Transport {
     repoSkills: true,
     // What its paired apps wrote, waiting: the server answers its own caller on its local port only.
     held: "probe",
+    // A fact taken back by id: the server answers its own caller on its local port only.
+    removeFacts: true,
   };
 
   /** `base`: where the server answers, when not the pages' own origin (a dev server proxies it instead). */
