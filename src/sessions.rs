@@ -5260,24 +5260,57 @@ fn partial_record(l: &Logged) -> String {
 
 const NEXT_MOVE: &str = "An AI coding agent was given request {n} below (in `requests`) and answered it. From the \
 person's next message, and whether they interrupted the agent before it finished, say how that request went for \
-them.";
+them. Only a message that finds fault with what the agent did for this request corrects it: asking for the same \
+thing again because something changed since (\"review again\" after new commits, \"fix the conflicts again\" after \
+main moved), asking for the next step or something more, approving, asking for an update, or retrying \
+because the reply was cut off or a tool failed, finds no fault.";
 const NEXT_MOVES: [(&str, &str); 3] = [
     (
         "accepted",
-        "the next message approves the result or builds on it: thanks it, says it works or is merged, or goes on \
-         to the next step on top of what the agent did",
+        "the next message approves the result or builds on it: thanks it, says it works or is merged, approves it, \
+         or goes on to the next step on top of what the agent did (\"now deploy it\", \"also do X\", \"push\")",
     ),
     (
         "corrected",
-        "the next message says the result is wrong, incomplete or not what was asked, asks to redo or fix it, \
-         reports it still fails, or stops the agent to change what it is doing",
+        "the next message finds fault with what the agent did for this request: says it is wrong, says something \
+         asked for is missing from it, says it did what wasn't asked, reports it still fails, or stops the agent \
+         because it is going the wrong way",
     ),
     (
         "neither",
-        "the next message starts something unrelated, only adds information, asks about something else, or \
-         doesn't show how the request went",
+        "the next message starts something unrelated or a new task, asks for the same thing again because something \
+         changed since, only adds information or scope, asks for an update, retries after the reply was cut off or \
+         a tool failed, asks about something else, or doesn't show how the request went",
     ),
 ];
+/// The version of the grader's instructions ([`NEXT_MOVE`], [`NEXT_MOVES`]) a session's requests were graded by,
+/// kept on its `tasks` as `v` (none: 1). 2 stopped grading a repeat, a next step, an approval or a retry as a
+/// correction. A session graded by an earlier version is graded again ([`regrade`]).
+const GRADER: u64 = 2;
+
+/// How long after a session ended its requests graded by an earlier [`GRADER`] are graded again:
+/// `AMPUP_MEMORY_REGRADE_DAYS`, default 30. Older grades stand.
+fn regrade_within() -> i64 {
+    let days: i64 = std::env::var("AMPUP_MEMORY_REGRADE_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(30)
+        .max(0);
+    days * 24 * 3600 * 1_000_000
+}
+
+/// Whether a session's grades `tasks` came from the current [`GRADER`].
+fn graded_now(tasks: &Value) -> bool {
+    tasks["v"].as_u64().unwrap_or(1) >= GRADER
+}
+
+/// Whether a session with verdicts `v`, ended at `ended_at` (micros), is to be graded again at `now`: its requests
+/// were graded by an earlier [`GRADER`] and it ended within [`regrade_within`].
+fn regrade(v: &Value, ended_at: Option<i64>, now: i64) -> bool {
+    v.get("tasks").is_some_and(|t| !graded_now(t))
+        && ended_at.is_some_and(|e| now - e <= regrade_within())
+}
+
 /// How sure the decisions model must be of a request's grade for advice to learn from it.
 const SURE_OF_NEXT: f64 = 0.7;
 /// A request's ask, reply and next message, as long as the decisions model reads each.
@@ -5399,10 +5432,13 @@ pub async fn grade_tasks(
     else {
         return Ok(Some(false));
     };
-    if fs.ended_at.is_none() || fresh.episodes != l.episodes || v.get("tasks").is_some() {
+    if fs.ended_at.is_none()
+        || fresh.episodes != l.episodes
+        || v.get("tasks").is_some_and(graded_now)
+    {
         return Ok(Some(false));
     }
-    v["tasks"] = json!({"of": e, "graded": graded});
+    v["tasks"] = json!({"of": e, "graded": graded, "v": GRADER});
     fs.verdicts = Some(v.to_string());
     put(store, scope, &fresh.asker.clone(), fresh);
     Ok(Some(true))
@@ -5459,6 +5495,9 @@ pub struct Swept {
 
 /// Sessions a sweep tries to grade at most ([`grade_tasks`]): a scope's backlog is worked through a sweep at a time.
 const MAX_GRADED: usize = 50;
+/// Sessions a sweep tries to grade again at most, of those an earlier [`GRADER`] graded ([`regrade`]), apart from
+/// [`MAX_GRADED`], so a backlog of them never holds up grading new sessions.
+const MAX_REGRADED: usize = 50;
 /// Sessions a sweep judges again at most of those an earlier judge left unscored ([`judge_again`]), so a scope's
 /// backlog of them is worked through a sweep at a time, and a judge model that is down costs a sweep at most that
 /// many calls.
@@ -5543,7 +5582,7 @@ pub async fn sweep(
         eprintln!("sessions {scope}: no decisions model to grade requests with: {e:#}");
         None
     });
-    let (mut tried, mut rejudged) = (0, 0);
+    let (mut tried, mut rejudged, mut regraded) = (0, 0, 0);
     let before = now_micros() - idle.as_micros() as i64;
     let settled = now_micros() - judge_wait().as_micros() as i64;
     // What the served-fact checks do here (`crate::served_checks::Mode`): read once a sweep.
@@ -5654,30 +5693,35 @@ pub async fn sweep(
         {
             continue;
         }
-        // A judged session of a person's, where advice learns, is graded request by request once.
+        // A judged session of a person's, where advice learns, is graded request by request once, and again where
+        // an earlier grader graded it ([`regrade`]).
         let again = s.verdicts.as_deref().is_some_and(judge_again);
         if let Some(v) = s.verdicts.as_ref().filter(|_| !again) {
-            let ungraded = || {
-                serde_json::from_str::<Value>(v)
-                    .is_ok_and(|v| v.get("unscored").is_none() && v.get("tasks").is_none())
-            };
+            let v = serde_json::from_str::<Value>(v).ok();
+            let scored = v.as_ref().is_some_and(|v| v.get("unscored").is_none());
+            let fresh = scored && v.as_ref().is_some_and(|v| v.get("tasks").is_none());
+            let stale = scored
+                && v.as_ref()
+                    .is_some_and(|v| regrade(v, s.ended_at, now_micros()));
+            let room = (fresh && tried < MAX_GRADED) || (stale && regraded < MAX_REGRADED);
             if let Some(d) = decider
                 .as_ref()
-                .filter(|_| learning && tried < MAX_GRADED && !automated(&l) && ungraded())
+                .filter(|_| learning && room && !automated(&l))
             {
+                // Every try counts toward its cap: a decisions model that keeps failing costs a sweep at most that
+                // many calls, not one per ungraded session in the scope.
+                let count = if fresh { &mut tried } else { &mut regraded };
                 match grade_tasks(store, scope, d, &l, &sessions).await {
                     Ok(Some(true)) => {
-                        // Every try counts toward the cap: a decisions model that keeps failing costs a sweep at
-                        // most that many calls, not one per ungraded session in the scope.
-                        tried += 1;
+                        *count += 1;
                         done.graded += 1;
                         crate::advice_loop::graded(scope, &l.asker);
                     }
-                    Ok(Some(false)) => tried += 1,
+                    Ok(Some(false)) => *count += 1,
                     // Waiting for the person's next message, nothing asked.
                     Ok(None) => {}
                     Err(e) => {
-                        tried += 1;
+                        *count += 1;
                         eprintln!("sessions {scope}: grading {}: {e:#}", l.answer_id)
                     }
                 }
@@ -5962,8 +6006,8 @@ pub fn proof_sessions() -> usize {
 }
 
 /// How session `l` turned out by what a person did, not by the judge's reading of it: the person's rating of it,
-/// else their next moves ([`graded_tasks`]): failed when they corrected any request, succeeded when they accepted
-/// one and corrected none. None when they did neither (a reward the agent gave itself at the end isn't a person's).
+/// else their next moves ([`graded_tasks`], [`by_requests`]): failed when they corrected more requests than they
+/// accepted, succeeded when they accepted at least as many as they corrected. None when they did neither (a reward the agent gave itself at the end isn't a person's).
 pub(crate) fn checked_outcome(l: &Logged) -> Option<bool> {
     // What became of its PRs first: what happened, not anyone's reading of it.
     if let Some((r, _)) = l
@@ -5979,10 +6023,21 @@ pub(crate) fn checked_outcome(l: &Logged) -> Option<bool> {
         _ => {}
     }
     let (_, graded) = graded_tasks(l)?;
-    if graded.iter().any(|(_, _, ok)| !ok) {
-        return Some(false);
+    by_requests(&graded)
+}
+
+/// A session's outcome from its graded requests `(at, to, accepted)`: failed when the person corrected more of
+/// them than they accepted, succeeded when they accepted at least one and corrected no more than they accepted.
+/// One correction in a session whose other requests were accepted is the agent being steered and then getting it
+/// right, not a failed session. None when none was graded either way.
+fn by_requests(graded: &[(usize, usize, bool)]) -> Option<bool> {
+    let accepted = graded.iter().filter(|(_, _, ok)| *ok).count();
+    let corrected = graded.len() - accepted;
+    if corrected > accepted {
+        Some(false)
+    } else {
+        (accepted > 0).then_some(true)
     }
-    graded.iter().any(|(_, _, ok)| *ok).then_some(true)
 }
 
 /// Each situation's evidence from the scope's judged sessions: each person's latest judged session with it
@@ -6053,4 +6108,51 @@ pub async fn evidence(store: &Store, scope: &Scope) -> Result<BTreeMap<String, T
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GRADER, by_requests, regrade, regrade_within};
+    use serde_json::json;
+
+    fn graded(oks: &[bool]) -> Vec<(usize, usize, bool)> {
+        oks.iter()
+            .enumerate()
+            .map(|(i, ok)| (i, i + 1, *ok))
+            .collect()
+    }
+
+    #[test]
+    fn a_session_is_judged_by_its_share_of_corrected_requests() {
+        // Nothing graded either way: no outcome.
+        assert_eq!(by_requests(&[]), None);
+        // Only corrections: failed.
+        assert_eq!(by_requests(&graded(&[false])), Some(false));
+        assert_eq!(by_requests(&graded(&[false, false])), Some(false));
+        // Only accepted: succeeded.
+        assert_eq!(by_requests(&graded(&[true])), Some(true));
+        // Steered once, then accepted: succeeded, not failed by its one correction.
+        assert_eq!(by_requests(&graded(&[false, true])), Some(true));
+        assert_eq!(by_requests(&graded(&[true, false, true, true])), Some(true));
+        // Corrected more than accepted: failed.
+        assert_eq!(by_requests(&graded(&[false, true, false])), Some(false));
+    }
+
+    #[test]
+    fn grades_from_an_earlier_grader_are_redone_while_recent() {
+        let now = 100 * regrade_within();
+        let day = 24 * 3600 * 1_000_000;
+        let old = json!({"tasks": {"of": "e", "graded": []}});
+        let current = json!({"tasks": {"of": "e", "graded": [], "v": GRADER}});
+        let ungraded = json!({"outcome": "succeeded"});
+        // Graded by an earlier grader (no version) and ended recently: graded again.
+        assert!(regrade(&old, Some(now - day), now));
+        // Graded by this grader: not again.
+        assert!(!regrade(&current, Some(now - day), now));
+        // Ended before the window: its grades stand.
+        assert!(!regrade(&old, Some(now - regrade_within() - day), now));
+        // Never graded, or not ended: nothing to grade again.
+        assert!(!regrade(&ungraded, Some(now - day), now));
+        assert!(!regrade(&old, None, now));
+    }
 }
