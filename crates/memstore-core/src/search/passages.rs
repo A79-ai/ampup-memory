@@ -1484,6 +1484,9 @@ async fn search_once(
     // On a production deployment the embedding took 0.3-1 s of a search.
     let sql = rsql;
     let index_ref = &index;
+    // What the vector lists' reranks did since the last round's line (`search::rerank`).
+    let reranked = std::sync::Mutex::new(search::rerank::Reranked::default());
+    let reranked = &reranked;
     let first_list = async |q: Option<&Float32Array>| {
         let Some(ds) = ds.filter(|_| q.is_some() || !fts.is_empty()) else {
             return anyhow::Ok(None);
@@ -1500,7 +1503,8 @@ async fn search_once(
                     }
                     search::probe(scan.nearest("vec", q, search::rerank::fetch(fetch))?);
                     let mut ids = search::rows::ids(scan).await?;
-                    search::rerank::exact(ds, "vec", q, &mut ids, Some(fetch)).await;
+                    let r = search::rerank::exact(ds, "vec", q, &mut ids, Some(fetch)).await;
+                    reranked.lock().unwrap().add(r);
                     ids
                 }
             },
@@ -1596,7 +1600,9 @@ async fn search_once(
                         (Some(ids), _) => ids,
                         (None, Some(q)) => {
                             let mut ids = search::rows::ids(scan).await?;
-                            search::rerank::exact(ds, "vec", q, &mut ids, Some(fetch)).await;
+                            let r =
+                                search::rerank::exact(ds, "vec", q, &mut ids, Some(fetch)).await;
+                            reranked.lock().unwrap().add(r);
                             ids
                         }
                         (None, None) => search::rows::ids(scan).await?,
@@ -1610,6 +1616,10 @@ async fn search_once(
             for (by_vector, l, ms) in &lists {
                 let what = if *by_vector { "vector" } else { "keyword" };
                 round.push_str(&format!(" {what} {ms} ms {} rows,", l.len()));
+            }
+            let r = std::mem::take(&mut *reranked.lock().unwrap());
+            if r.local + r.estimated > 0 {
+                round.push_str(&format!("{r},"));
             }
             let lists: Vec<_> = lists.into_iter().map(|(v, l, _)| (v, l)).collect();
             let ids: Vec<u64> = lists

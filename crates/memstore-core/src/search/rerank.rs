@@ -64,6 +64,14 @@ pub struct Reranked {
     pub estimated: usize,
 }
 
+impl Reranked {
+    /// Adds another rerank's counts.
+    pub fn add(&mut self, other: Reranked) {
+        self.local += other.local;
+        self.estimated += other.estimated;
+    }
+}
+
 impl std::fmt::Display for Reranked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if self.local + self.estimated == 0 {
@@ -188,7 +196,7 @@ pub async fn exact(
 /// list and offsets in the fragment.
 type Job = (PathBuf, usize, Vec<(usize, u64)>);
 /// Candidates read one after another by one blocking task; the groups run at once.
-const READ_GROUP: usize = 32;
+const READ_GROUP: usize = 16;
 
 /// [`exact`]'s distances, in place; the order is left as it was.
 async fn rescore(
@@ -419,7 +427,7 @@ async fn copy_fragment(
 ) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     let parent = path.parent().context("a copy's directory")?;
-    tokio::fs::create_dir_all(parent).await?;
+    part_dir(parent, ds.uri())?;
     let partial = parent.join(format!("{}.partial", uuid::Uuid::new_v4()));
     let result = async {
         let mut out =
@@ -447,6 +455,10 @@ async fn copy_fragment(
             out.write_all(&zero).await?;
         }
         out.flush().await?;
+        // A part dropped while it was copied keeps no copy ([`forget_under`]).
+        if forgotten(ds.uri()) {
+            anyhow::bail!("its part was dropped");
+        }
         tokio::fs::rename(&partial, path).await?;
         anyhow::Ok(())
     }
@@ -497,4 +509,51 @@ fn write_batch(
         *next += 1;
     }
     Ok(())
+}
+
+/// Creates a part's directory, readable by this user alone (the default place is the shared temporary directory),
+/// with the part's URI in it (`uri`), so [`forget_under`] finds it.
+fn part_dir(dir: &Path, uri: &str) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)?;
+    let named = dir.join("uri");
+    if !named.exists() {
+        std::fs::write(named, uri)?;
+    }
+    Ok(())
+}
+
+/// Locations whose parts were dropped while this process ran ([`forget_under`]).
+static FORGOTTEN: std::sync::LazyLock<Mutex<Vec<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Whether the part at `uri` is under a location dropped since the process started.
+fn forgotten(uri: &str) -> bool {
+    FORGOTTEN
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| uri.starts_with(p.as_str()))
+}
+
+/// Removes the copies of every part under `location` (a namespace's index directory, when it is dropped), and keeps
+/// a copy under way there from being put in place. Whether or not reranking is on: copies an earlier run made are
+/// removed too.
+pub fn forget_under(location: &str) {
+    let prefix = format!("{}/", location.trim_end_matches('/'));
+    FORGOTTEN.lock().unwrap().push(prefix.clone());
+    let Ok(parts) = std::fs::read_dir(dir()) else {
+        return;
+    };
+    for part in parts.flatten() {
+        let uri = std::fs::read_to_string(part.path().join("uri")).unwrap_or_default();
+        if uri.starts_with(&prefix)
+            && let Err(e) = std::fs::remove_dir_all(part.path())
+        {
+            eprintln!("memstore: local vectors of {uri} not removed: {e}");
+        }
+    }
 }

@@ -6125,7 +6125,9 @@ pub async fn drop_namespace_index(store: &Store, ns: &str) -> Result<()> {
     );
     let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
     *TAIL_CACHE.lock().unwrap() = Default::default();
-    remove_dir(&dir).await
+    remove_dir(&dir).await?;
+    rerank::forget_under(&dir);
+    Ok(())
 }
 
 #[cfg(test)]
