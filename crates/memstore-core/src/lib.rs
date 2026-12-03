@@ -5670,6 +5670,8 @@ impl Store {
         metrics::sized_part("tables", tables);
         metrics::sized_part("index tail", tail);
         metrics::sized_part("held ledgers", held_ledgers);
+        let check_indexes = governance::indexes_bytes();
+        metrics::sized_part("publication check indexes", check_indexes);
         // Every visibility state alive, cached or held by a request, each shared part once.
         let vis_bytes = shared::vis_bytes();
         metrics::sized_part("vis states", vis_bytes);
@@ -5681,12 +5683,13 @@ impl Store {
             .map(|(ns, (t, x))| format!("{ns} {}+{} MB", t >> 20, x >> 20))
             .collect();
         format!(
-            "tables {} MB, index tail {} MB, {}, held ledgers {} ({} MB), vis states {} (~{} MB), plans {} (largest: {})",
+            "tables {} MB, index tail {} MB, {}, held ledgers {} ({} MB), publication check indexes {} MB, vis states {} (~{} MB), plans {} (largest: {})",
             tables >> 20,
             tail >> 20,
             self.cache.facts.report(),
             ledgers.len(),
             held_ledgers >> 20,
+            check_indexes >> 20,
             self.vis.lock().unwrap().len(),
             vis_bytes >> 20,
             self.plans.lock().unwrap().len(),
@@ -13891,22 +13894,31 @@ impl Ledger {
     /// [`Ledger::from_batches`], on this thread.
     fn from_batches_here(batches: &[RecordBatch], ns: &str) -> Ledger {
         let mut rows = vec![];
+        // Read in place, copying only the scope's own rows: the ledger table holds every scope's commits, and every
+        // commit reads it (copying each column of every row first was most of a commit's memory).
         for b in batches {
             let (id, branch, sc) = (
-                strings(b, "commit_id"),
-                strings(b, "branch"),
-                strings(b, "scope"),
+                string_column(b, "commit_id"),
+                string_column(b, "branch"),
+                string_column(b, "scope"),
             );
             // Rows written before branches existed have no parents column value.
-            let parents = optional_strings(b, "parents");
-            let recorded = timestamps(b, "recorded_at");
+            let parents = b.column_by_name("parents").map(|a| a.as_string::<i32>());
+            let recorded = b
+                .column_by_name("recorded_at")
+                .expect("recorded_at")
+                .as_primitive::<TimestampMicrosecondType>();
             for i in 0..b.num_rows() {
-                if sc[i] == ns {
+                if sc.value(i) == ns {
+                    let parents = parents.filter(|p| !p.is_null(i)).map_or("", |p| p.value(i));
                     rows.push(LedgerRow {
-                        commit_id: id[i].clone(),
-                        branch: branch[i].clone(),
-                        parents: split_list(parents[i].as_deref().unwrap_or("")),
-                        recorded_at: recorded[i].unwrap_or_default(),
+                        commit_id: id.value(i).to_string(),
+                        branch: branch.value(i).to_string(),
+                        parents: split_list(parents),
+                        recorded_at: match recorded.is_null(i) {
+                            true => 0,
+                            false => recorded.value(i),
+                        },
                     });
                 }
             }
@@ -16464,6 +16476,12 @@ pub fn ts(values: impl IntoIterator<Item = Option<i64>>) -> ArrayRef {
 pub fn strings(b: &RecordBatch, col: &str) -> Vec<String> {
     let a = b.column_by_name(col).expect(col).as_string::<i32>();
     (0..a.len()).map(|i| a.value(i).to_string()).collect()
+}
+
+/// A text column of `b` as stored, for a read of its rows that copies only what it keeps ([`strings`] copies every
+/// row).
+pub fn string_column<'a>(b: &'a RecordBatch, col: &str) -> &'a StringArray {
+    b.column_by_name(col).expect(col).as_string::<i32>()
 }
 
 pub fn optional_strings(b: &RecordBatch, col: &str) -> Vec<Option<String>> {

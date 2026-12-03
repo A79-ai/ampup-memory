@@ -294,6 +294,21 @@ static BODIES: LazyLock<Mutex<HashMap<String, Bodies>>> = LazyLock::new(Default:
 /// Episode bodies by id.
 type Bodies = HashMap<String, Arc<Vec<u8>>>;
 
+/// The record bodies [`BODIES`] holds, for the server's memory log.
+pub(super) fn memory_report() -> String {
+    let all = BODIES.lock().unwrap();
+    let (mut n, mut bytes) = (0, 0);
+    for (scope, held) in all.iter() {
+        bytes += scope.capacity();
+        for (id, body) in held {
+            n += 1;
+            bytes += id.capacity() + body.capacity() + 64;
+        }
+    }
+    crate::metrics::sized_part("dream record bodies", bytes);
+    format!("dream record bodies {n} ({} MB)", bytes >> 20)
+}
+
 /// The bodies of `want` (records and reviews, see [`BODIES`]): held ones as held, the rest read now. Only `want`
 /// stays held, so what a list no longer shows is dropped.
 async fn record_bodies(store: &Store, scope: &Scope, want: &[String]) -> Result<Bodies> {

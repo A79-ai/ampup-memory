@@ -758,6 +758,15 @@ impl<T: Send + Sync + 'static> Kept<T> {
         }
     }
 
+    /// How many answers are kept and roughly the bytes they hold, each answer sized by `bytes`, for the memory log.
+    pub fn held(&self, bytes: impl Fn(&T) -> usize) -> (usize, usize) {
+        let kept = self.entries.lock().unwrap();
+        let each = |(key, e): (&String, &Entry<T>)| {
+            key.capacity() + std::mem::size_of::<Entry<T>>() + bytes(&e.answer)
+        };
+        (kept.len(), kept.iter().map(each).sum())
+    }
+
     /// The answer [`Kept::get`] with `lag` would answer at once for `reader` at `at`, if one is kept: nothing is
     /// worked out or started here. With it, whether it was worked out at `at` itself (not only at a state it may be
     /// answered at while the next is worked out) and how old it is.

@@ -1483,6 +1483,16 @@ mod heap_profile;
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// jemalloc's settings, read before the environment's (`_RJEM_MALLOC_CONF`, which overrides any of them): a
+/// background thread returns freed pages to the system as they decay. Without it an arena returns them only when
+/// its own threads next allocate or free, so the arenas of threads gone quiet (a burst's blocking threads, mostly)
+/// kept what they last freed: a large deployment's server held 0.4 to 0.8 GB freed but resident between bursts.
+/// Linux with glibc only: jemalloc has no background threads elsewhere.
+#[cfg(all(not(feature = "dylib"), target_os = "linux", target_env = "gnu"))]
+#[allow(non_upper_case_globals)]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static malloc_conf: &[u8] = b"background_thread:true\0";
+
 /// jemalloc's counters for the memory log: what is allocated, what its pages hold resident, and the
 /// difference, the freed memory it hasn't returned yet.
 /// jemalloc's bytes allocated now, for the memory log's jumps.
@@ -1504,12 +1514,19 @@ fn jemalloc_stats() -> String {
     ) else {
         return ", jemalloc stats unreadable".into();
     };
+    // SAFETY: background_thread is a bool.
+    let purging = unsafe { tikv_jemalloc_ctl::raw::read::<bool>(b"background_thread\0") };
     format!(
-        ", jemalloc allocated {} MB, resident {} MB, free but held {} MB, retained (unmapped) {} MB",
+        ", jemalloc allocated {} MB, resident {} MB, free but held {} MB, retained (unmapped) {} MB, background purge {}",
         allocated >> 20,
         resident >> 20,
         resident.saturating_sub(allocated) >> 20,
-        retained >> 20
+        retained >> 20,
+        match purging {
+            Ok(true) => "on",
+            Ok(false) => "off",
+            Err(_) => "unsupported",
+        }
     )
 }
 

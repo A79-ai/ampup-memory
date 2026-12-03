@@ -461,38 +461,6 @@ fn owners_of(state: &State, f: &Fact) -> BTreeSet<String> {
     .collect()
 }
 
-/// Each episode's ACL in every state the `EPISODES` rows of the commits `within` holds gave it, one per
-/// `recorded_at` (rows recorded at the same instant are one state, their ACLs a union, as
-/// [`Store::current_episodes`] reads them).
-fn acl_states(
-    rows: &[RecordBatch],
-    within: impl Fn(&str) -> bool,
-) -> HashMap<String, Vec<BTreeSet<String>>> {
-    let mut states: HashMap<(String, i64), BTreeSet<String>> = HashMap::new();
-    for b in rows {
-        let (commit, id, acl, at) = (
-            strings(b, "commit_id"),
-            strings(b, "episode_id"),
-            strings(b, "acl"),
-            timestamps(b, "recorded_at"),
-        );
-        for i in 0..b.num_rows() {
-            if !within(&commit[i]) {
-                continue;
-            }
-            states
-                .entry((id[i].clone(), at[i].unwrap_or(i64::MIN)))
-                .or_default()
-                .extend(split_list(&acl[i]).iter().map(|a| auth::norm_entry(a)));
-        }
-    }
-    let mut out: HashMap<String, Vec<BTreeSet<String>>> = HashMap::new();
-    for ((id, _), acl) in states {
-        out.entry(id).or_default().push(acl);
-    }
-    out
-}
-
 /// Who an ACL lets read: its entries but [`FORGOTTEN`], which no one holds.
 fn readers(acl: &BTreeSet<String>) -> BTreeSet<&str> {
     acl.iter()
@@ -510,28 +478,71 @@ fn at_most_one_reader(acl: &BTreeSet<String>) -> bool {
     }
 }
 
-/// The episodes among `states` ([`acl_states`]) that one and the same person at most may read, in every state
-/// they have had: whichever of those visibility resolves (a later state's commit withdrawn, say), no one else
-/// reads them, and handing one to another single reader isn't private (that reader didn't write it).
+/// The episodes that one and the same person at most may read, in every state the `EPISODES` rows of the commits
+/// `within` holds gave them (each `recorded_at`'s ACL, rows recorded at the same instant a union, as
+/// [`Store::current_episodes`] reads them): whichever of those visibility resolves (a later state's commit
+/// withdrawn, say), no one else reads them, and handing one to another single reader isn't private (that reader
+/// didn't write it).
 /// A fact is read only by those who may read every episode it cites, and a closure ends a fact only for those
 /// who may read its episode: what cites one of these reaches one person alone, so it changes nothing the
 /// entity's owners or anyone else reads, and needs no owner (the owners couldn't read its evidence to review it
 /// either). Letting more than one person read such an episode later is what needs them
 /// ([`Store::governance_impact`]).
-fn private_episodes(states: &HashMap<String, Vec<BTreeSet<String>>>) -> HashSet<String> {
-    states
-        .iter()
-        .filter(|(_, acls)| {
-            let all: BTreeSet<String> = acls.iter().flat_map(|a| a.iter().cloned()).collect();
-            at_most_one_reader(&all)
+///
+/// Every state of an episode counts alike, so only who all of them let read is kept per episode, as its rows are
+/// read, with the ids the rows' own ([`at_most_one_reader`] of their union): not each state's ACL, nor a copy of
+/// every column (a large scope's episodes made each check hold a few hundred MB).
+fn private_episodes<'a>(
+    rows: &'a [RecordBatch],
+    within: impl Fn(&str) -> bool,
+) -> HashSet<&'a str> {
+    /// Who an episode's ACLs let read, together: no one yet, one reader, or more.
+    enum Readers {
+        None,
+        One(String),
+        More,
+    }
+    let mut readers: HashMap<&'a str, Readers> = HashMap::new();
+    for b in rows {
+        let (commit, id, acl) = (
+            string_column(b, "commit_id"),
+            string_column(b, "episode_id"),
+            string_column(b, "acl"),
+        );
+        for i in 0..b.num_rows() {
+            if !within(commit.value(i)) {
+                continue;
+            }
+            let r = readers.entry(id.value(i)).or_insert(Readers::None);
+            for a in split_list(acl.value(i)) {
+                let a = auth::norm_entry(&a);
+                if a == FORGOTTEN {
+                    continue;
+                }
+                *r = match std::mem::replace(r, Readers::More) {
+                    Readers::None => Readers::One(a),
+                    Readers::One(one) if one == a => Readers::One(one),
+                    _ => Readers::More,
+                };
+            }
+        }
+    }
+    readers
+        .into_iter()
+        .filter(|(_, r)| match r {
+            Readers::None => true,
+            Readers::One(one) => one.starts_with("user:"),
+            Readers::More => false,
         })
-        .map(|(id, _)| id.clone())
+        .map(|(id, _)| id)
         .collect()
 }
 
 /// Whether fact version `f` cites an episode only one person may read ([`private_episodes`]).
-fn private_fact(private: &HashSet<String>, f: &Fact) -> bool {
-    f.source_episodes.iter().any(|e| private.contains(e))
+fn private_fact(private: &HashSet<&str>, f: &Fact) -> bool {
+    f.source_episodes
+        .iter()
+        .any(|e| private.contains(e.as_str()))
 }
 
 /// Per episode, the owners of the facts among `facts` that cite it. Until producers carry explicit lineage,
@@ -539,7 +550,7 @@ fn private_fact(private: &HashSet<String>, f: &Fact) -> bool {
 /// the first owner assignment. A fact one person alone reads carries none ([`private_episodes`]).
 fn evidence_owners<'a>(
     state: &State,
-    private: &HashSet<String>,
+    private: &HashSet<&str>,
     facts: impl Iterator<Item = &'a Fact>,
 ) -> HashMap<String, BTreeSet<String>> {
     let mut out: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -558,7 +569,7 @@ fn evidence_owners<'a>(
 /// for a version only one person reads ([`private_episodes`]).
 fn required_for(
     state: &State,
-    private: &HashSet<String>,
+    private: &HashSet<&str>,
     evidence: &HashMap<String, BTreeSet<String>>,
     f: &Fact,
 ) -> BTreeSet<String> {
@@ -1351,14 +1362,14 @@ impl Store {
         )?;
         let loaded = started.elapsed();
         // Who reads each episode as main stands, and once these commits land.
-        let private_before =
-            private_episodes(&acl_states(&episode_rows, |c| published.contains(c)));
-        let private = private_episodes(&acl_states(&episode_rows, |c| {
+        let private_before = private_episodes(&episode_rows, |c| published.contains(c));
+        let private = private_episodes(&episode_rows, |c| {
             published.contains(c) || commits.contains(c)
-        }));
-        // Each document version main holds: its key and the entities it is about; and each key's versions.
-        let mut published_docs: HashMap<String, (String, Vec<String>)> = HashMap::new();
-        let mut versions_of: HashMap<String, Vec<String>> = HashMap::new();
+        });
+        // Each document version main holds: its key and the entities it is about; and each key's versions. Borrowed
+        // from the rows, as read, not copied: most of a scope's episodes may be documents.
+        let mut published_docs: HashMap<&str, (&str, Vec<String>)> = HashMap::new();
+        let mut versions_of: HashMap<&str, Vec<&str>> = HashMap::new();
         for b in episode_rows.iter() {
             let (Some(commit), Some(ids), Some(docs)) = (
                 text_column(b, "commit_id"),
@@ -1372,16 +1383,15 @@ impl Store {
                 if docs.is_null(i) || !published.contains(commit.value(i)) {
                     continue;
                 }
-                let (id, key) = (ids.value(i).to_string(), docs.value(i).to_string());
+                let (id, key) = (ids.value(i), docs.value(i));
                 let about = about
                     .filter(|a| !a.is_null(i))
                     .map(|a| split_list(a.value(i)))
                     .unwrap_or_default();
-                versions_of.entry(key.clone()).or_default().push(id.clone());
+                versions_of.entry(key).or_default().push(id);
                 published_docs.insert(id, (key, about));
             }
         }
-        let document_ids: HashSet<String> = published_docs.keys().cloned().collect();
         // What these commits reach beyond their own rows: the episodes whose older versions they retire, the episodes
         // they let more than one person read, and the facts their rows name (by id, by a document key, by what an
         // aggregate cites, or by a closure on what they retire or widen).
@@ -1441,7 +1451,7 @@ impl Store {
             }
         }
         for e in retired.iter().chain(&widened) {
-            if let Some((key, _)) = published_docs.get(e) {
+            if let Some((key, _)) = published_docs.get(e.as_str()) {
                 needed.extend(key_parts(key));
             }
         }
@@ -1710,7 +1720,8 @@ impl Store {
                         CLOSURES | QUOTES | RETRACTIONS => {
                             // A closure from an episode one person alone reads ends the fact for them alone.
                             let private_end = table == CLOSURES
-                                && value("episode_id").is_some_and(|e| private.contains(&e));
+                                && value("episode_id")
+                                    .is_some_and(|e| private.contains(e.as_str()));
                             // A sentence its sayer forgot before any fact held it names no fact
                             // (`crate::sentence_key`): no owner's but theirs.
                             if let Some(fid) =
@@ -1753,7 +1764,7 @@ impl Store {
                                                 .flatten()
                                                 .flat_map(|f| required_for(f)),
                                         );
-                                        if !private.contains(&e) {
+                                        if !private.contains(e.as_str()) {
                                             owners.extend(
                                                 ended
                                                     .get(&e)
@@ -1764,8 +1775,8 @@ impl Store {
                                                     .flat_map(&required_for),
                                             );
                                         }
-                                        if let Some((key, about)) = published_docs.get(&e) {
-                                            owners.extend(document_owners(&e, Some(key), about));
+                                        if let Some((key, about)) = published_docs.get(e.as_str()) {
+                                            owners.extend(document_owners(&e, Some(*key), about));
                                         }
                                         owners.extend(
                                             aggregated.get(&e).cloned().unwrap_or_default(),
@@ -1787,8 +1798,8 @@ impl Store {
                             owners.extend(all_owners.clone());
                         }
                         EPISODES => {
-                            let was_document =
-                                value("episode_id").is_some_and(|id| document_ids.contains(&id));
+                            let was_document = value("episode_id")
+                                .is_some_and(|id| published_docs.contains_key(id.as_str()));
                             let document = value("document").is_some() || was_document;
                             // What the document touches: as this row writes it, and as main held it (a row
                             // dropping a version's document identity changes that document).
@@ -1800,7 +1811,7 @@ impl Store {
                                 let mut owners =
                                     document_owners(e, value("document").as_deref(), &about);
                                 if let Some((key, about)) = published_docs.get(e) {
-                                    owners.extend(document_owners(e, Some(key), about));
+                                    owners.extend(document_owners(e, Some(*key), about));
                                 }
                                 owners
                             };
@@ -1808,7 +1819,7 @@ impl Store {
                             // advice) publishes nothing the owners or anyone else reads, as a fact citing such an
                             // episode doesn't: it needs no owner. Letting others read it later does (below).
                             let private_document =
-                                value("episode_id").is_some_and(|e| private.contains(&e));
+                                value("episode_id").is_some_and(|e| private.contains(e.as_str()));
                             if document
                                 && !private_document
                                 && !existing.contains(&signature(b, i))
@@ -1824,8 +1835,8 @@ impl Store {
                             // for the first time, as a new document's would.
                             if document
                                 && let Some(e) = value("episode_id")
-                                && private_before.contains(&e)
-                                && !private.contains(&e)
+                                && private_before.contains(e.as_str())
+                                && !private.contains(e.as_str())
                             {
                                 let touched = touched(&e);
                                 if !touched.is_empty() {
@@ -1839,8 +1850,8 @@ impl Store {
                             // Narrowing it, handing it to another single reader, or forgetting it stays
                             // immediate.
                             if let Some(e) = value("episode_id")
-                                && private_before.contains(&e)
-                                && !private.contains(&e)
+                                && private_before.contains(e.as_str())
+                                && !private.contains(e.as_str())
                             {
                                 let raw = |f: &Fact| {
                                     crate::governance::required_for(
@@ -3778,10 +3789,8 @@ impl Store {
             versions.entry(f.fact_id.as_str()).or_default().push(f);
         }
         // The episodes one person alone reads: what only they read needs no owner ([`private_episodes`]).
-        let private = private_episodes(&acl_states(
-            &self.governance_rows(scope, EPISODES).await?,
-            |c| main.contains(c),
-        ));
+        let episode_rows = self.governance_rows(scope, EPISODES).await?;
+        let private = private_episodes(&episode_rows, |c| main.contains(c));
         let evidence = evidence_owners(
             &state,
             &private,
@@ -3802,7 +3811,8 @@ impl Store {
         for f in facts.iter().filter(|f| protected(&f.fact_id)) {
             held.extend(f.source_episodes.iter().cloned());
         }
-        let ends_shared = |c: &Closure| !private.contains(&c.episode_id) && protected(&c.fact_id);
+        let ends_shared =
+            |c: &Closure| !private.contains(c.episode_id.as_str()) && protected(&c.fact_id);
         for c in closures.iter().filter(|c| ends_shared(c)) {
             held.insert(c.episode_id.clone());
         }
@@ -4458,8 +4468,9 @@ struct BatchIndex {
     /// The batch's first column, held weakly so its address, the batch's identity ([`batch_id`]), is never reused
     /// while this is kept, without keeping the batch's data alive once the table lets go of it.
     _anchor: std::sync::Weak<dyn Array>,
-    /// The commits its rows belong to.
-    commits: HashSet<String>,
+    /// The commits its rows belong to, hashed ([`id_hash`]): a batch that may hold one of a check's commits is then
+    /// read row by row ([`rows_of`]), so a hash two commits share only reads a batch more.
+    commits: HashSet<u64>,
     /// Its rows' fact or episode ids, hashed ([`id_hash`]).
     ids: HashSet<u64>,
     /// A facts batch's rows naming an owned entity, with the owned entities it was worked out for: each row's index.
@@ -4470,6 +4481,24 @@ struct BatchIndex {
 type TableIndexes = HashMap<(String, &'static str), HashMap<usize, Arc<BatchIndex>>>;
 static INDEXES: std::sync::LazyLock<std::sync::Mutex<TableIndexes>> =
     std::sync::LazyLock::new(Default::default);
+
+/// What the publication check's batch indexes ([`INDEXES`]) hold, for the memory log: each batch's sets and rows,
+/// as the hash tables hold them (a slot per 7/8 of capacity, each its value and a control byte).
+pub(crate) fn indexes_bytes() -> usize {
+    let set = |cap: usize| cap * 8 / 7 * (std::mem::size_of::<u64>() + 1);
+    INDEXES
+        .lock()
+        .unwrap()
+        .values()
+        .flat_map(|t| t.values())
+        .map(|x| {
+            std::mem::size_of::<BatchIndex>()
+                + set(x.commits.capacity())
+                + set(x.ids.capacity())
+                + x.named.as_ref().map_or(0, |(_, rows)| rows.capacity() * 4)
+        })
+        .sum()
+}
 
 /// The id column a table's [`BatchIndex::ids`] hold.
 fn id_column(table: &str) -> &'static str {
@@ -4524,7 +4553,7 @@ fn batch_indexes(
             Some(x) => x.clone(),
             None => {
                 let commits = text_column(b, "commit_id")
-                    .map(|c| (0..b.num_rows()).map(|i| c.value(i).to_string()).collect())
+                    .map(|c| (0..b.num_rows()).map(|i| id_hash(c.value(i))).collect())
                     .unwrap_or_default();
                 let ids = text_column(b, id_column(table))
                     .map(|c| {
@@ -4585,10 +4614,11 @@ fn rows_of<'a>(
     indexes: &'a [(RecordBatch, Arc<BatchIndex>)],
     commits: &HashSet<String>,
 ) -> Vec<(&'a RecordBatch, usize)> {
+    let hashes: Vec<u64> = commits.iter().map(|c| id_hash(c)).collect();
     let mut out = vec![];
     for (b, _) in indexes
         .iter()
-        .filter(|(_, x)| commits.iter().any(|c| x.commits.contains(c)))
+        .filter(|(_, x)| hashes.iter().any(|c| x.commits.contains(c)))
     {
         if let Some(c) = text_column(b, "commit_id") {
             out.extend(

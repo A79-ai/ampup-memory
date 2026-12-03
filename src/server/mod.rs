@@ -2147,14 +2147,16 @@ pub async fn serve_with(
                 // A walk of every buffer held: seconds on a large org, on a thread of its own, never an async worker's.
                 let line = tokio::task::spawn_blocking(move || {
                     let line = format!(
-                        "memory: {} | store: {} | search: {} | {} | {} | {} | {}",
+                        "memory: {} | store: {} | search: {} | {} | {} | {} | {} | {}, {}",
                         crate::metrics::process_memory(),
                         store.memory_report(),
                         search::memory_report(),
                         crate::qa_log::memory_report(),
                         crate::sessions::memory_report(),
                         crate::advice_route::memory_report(),
-                        write_budget::memory_report()
+                        write_budget::memory_report(),
+                        reads::memory_report(),
+                        dream_review::memory_report()
                     );
                     // What the holders above add up to, against what is in use: the rest is what no holder names.
                     let sized = crate::metrics::sized_total();
