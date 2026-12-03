@@ -144,6 +144,10 @@ enum Cmd {
         /// Say how many sessions it would send and the tokens it would take, and do nothing
         #[arg(long)]
         estimate: bool,
+        /// Your own skills (~/.claude/skills) to import as the team's, by folder name, comma-separated (`all`: every
+        /// one `--estimate` lists); none unless named, since the whole org reads what is imported
+        #[arg(long, value_delimiter = ',')]
+        personal_skills: Vec<String>,
         /// Don't open the report in the browser
         #[arg(long)]
         no_open: bool,
@@ -301,6 +305,7 @@ async fn run() -> Result<()> {
             model,
             notes_with,
             estimate,
+            personal_skills,
             no_open,
         } => {
             hook::index::run(hook::index::Options {
@@ -310,6 +315,11 @@ async fn run() -> Result<()> {
                 model,
                 notes_with,
                 estimate,
+                personal_skills: personal_skills
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
                 open: !no_open,
             })
             .await

@@ -34,7 +34,7 @@ fn off() -> bool {
 }
 
 /// Where Claude Code loads a person's own skills from.
-fn skills_dir() -> Option<PathBuf> {
+pub(crate) fn skills_dir() -> Option<PathBuf> {
     match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         Some(d) => Some(PathBuf::from(d).join("skills")),
         None => crate::naming::home_dir().map(|h| h.join(".claude").join("skills")),

@@ -14,8 +14,10 @@
 //!    from it and learns advice from how it went, dated when it happened (its first entry's time, `occurred_at`). Not
 //!    with `AMPUP_MEMORY_CAPTURE=off`, nor `--report-only`.
 //!    Then the skills of the projects those sessions ran in (each checkout's `.claude/skills/<name>/SKILL.md`, still on
-//!    this machine) are imported as the team's, as `skills push` imports them: only the memory's admins may, and for
-//!    anyone else the run says so and goes on. Never one the memory wrote there (the team's) nor AmpUp Memory's own.
+//!    this machine) are imported as the team's, as `skills push` imports them (a member updates only those they
+//!    imported, an admin any). Never one the memory wrote there (the team's) nor AmpUp Memory's own. The person's own
+//!    skills (`~/.claude/skills`) are only listed by `--estimate`, each new to the memory or not, and imported only
+//!    when named (`--personal-skills`): the person is asked first, since the whole org reads what is imported.
 //! 4. Notes: the biggest repeats are handed to Claude through the person's own Claude Code (`claude -p`, which
 //!    signs in as Claude Code does: `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`, else their login), never
 //!    with hooks, plugins or tools, and nothing it runs is kept as a session. What it is given is redacted first.
@@ -55,6 +57,9 @@ pub struct Options {
     pub notes_with: NotesWith,
     /// Say what it would read, send and spend, and do nothing.
     pub estimate: bool,
+    /// The person's own skills (`~/.claude/skills`) to import as the team's, by folder name (`all`: every one
+    /// listed): none unless named.
+    pub personal_skills: Vec<String>,
     /// Open the report in the browser.
     pub open: bool,
 }
@@ -270,6 +275,7 @@ pub async fn run(opts: Options) -> Result<()> {
     let mut console = Console::of(&client).await;
     if opts.estimate {
         console.run = say_estimate(&sessions, &repeats, &opts);
+        say_personal_skills(&client).await;
         console.tell("estimated", Value::Null).await;
         return Ok(());
     }
@@ -310,6 +316,11 @@ pub async fn run(opts: Options) -> Result<()> {
     let skills = match &indexed.skipped {
         None => Some(save_skills(&client, &sessions).await),
         Some(_) => None,
+    };
+    // The person's own skills, only those they chose to import.
+    let personal = match (&indexed.skipped, opts.personal_skills.is_empty()) {
+        (None, false) => Some(save_personal_skills(&client, &opts.personal_skills).await),
+        _ => None,
     };
 
     let (items, written, used) = notes(
@@ -429,6 +440,9 @@ pub async fn run(opts: Options) -> Result<()> {
     say_holdings(&held, opts.days);
     if let Some(line) = &skills {
         println!("Skills: {line}");
+    }
+    if let Some(line) = &personal {
+        println!("Your skills: {line}");
     }
     println!("Notes: {written}");
     if let (Some(i), Some(o)) = (used["in"].as_u64(), used["out"].as_u64()) {
@@ -638,6 +652,143 @@ async fn save_skills(client: &Client, sessions: &[Session]) -> String {
         }
         Err(e) => format!("{found} found in these projects' .claude/skills, not imported: {e:#}"),
     }
+}
+
+/// The person's own skills (`~/.claude/skills`, where Claude Code loads them from), each as its folder's name, the
+/// path it is sent as and its text: never one the memory wrote there (the team's) nor AmpUp Memory's own.
+fn personal_skills() -> Vec<(String, String, String)> {
+    let Some(dir) = super::team_skills::skills_dir() else {
+        return vec![];
+    };
+    let Ok(found) = crate::skills::found(&dir) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for (shown, path) in found {
+        // Only `<name>/SKILL.md`: a skill's own folder, the one Claude Code loads.
+        let Some((name, rest)) = shown.split_once('/') else {
+            continue;
+        };
+        if !rest.eq_ignore_ascii_case("SKILL.md")
+            || path
+                .parent()
+                .is_some_and(|d| d.join(super::team_skills::MARK).exists())
+        {
+            continue;
+        }
+        let Ok(body) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if crate::hook_install::skills::ours(&body) || body.len() > crate::skills::MAX_BYTES {
+            continue;
+        }
+        out.push((name.to_string(), format!("~/.claude/skills/{shown}"), body));
+    }
+    out
+}
+
+/// `--estimate`'s line on the person's own skills: which the memory has no skill of that name yet, and which it
+/// has, so the person can choose which to import (`--personal-skills`). Nothing is sent.
+async fn say_personal_skills(client: &Client) {
+    let mine = personal_skills();
+    if mine.is_empty() {
+        println!("Your skills: none in ~/.claude/skills to import.");
+        return;
+    }
+    let held: Option<HashSet<String>> = client
+        .post("/skills/review", &json!({"op": "list"}))
+        .await
+        .ok()
+        .and_then(|v| {
+            v["skills"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|s| s["name"].as_str().map(str::to_string))
+                    .collect()
+            })
+        });
+    let names = |l: &[&str]| l.join(", ");
+    match held {
+        Some(held) => {
+            let (there, new): (Vec<&str>, Vec<&str>) = mine
+                .iter()
+                .map(|(n, _, _)| n.as_str())
+                .partition(|n| held.contains(*n));
+            println!(
+                "Your skills in ~/.claude/skills: {} not in the memory yet ({}); {} it has a skill of that name already{}. \
+                 None is imported unless you choose it (--personal-skills).",
+                new.len(),
+                if new.is_empty() {
+                    "-".into()
+                } else {
+                    names(&new)
+                },
+                there.len(),
+                if there.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", names(&there))
+                },
+            );
+        }
+        None => {
+            let all: Vec<&str> = mine.iter().map(|(n, _, _)| n.as_str()).collect();
+            println!(
+                "Your skills in ~/.claude/skills: {} ({}). None is imported unless you choose it (--personal-skills).",
+                all.len(),
+                names(&all)
+            );
+        }
+    }
+}
+
+/// Imports the person's own skills that `chosen` names (`all`: every one [`personal_skills`] lists) as the team's:
+/// the line that says what came of it. Never fails the run.
+async fn save_personal_skills(client: &Client, chosen: &[String]) -> String {
+    let every = chosen.iter().any(|c| c == "all");
+    let mine = personal_skills();
+    let unknown: Vec<&str> = chosen
+        .iter()
+        .map(String::as_str)
+        .filter(|c| *c != "all" && !mine.iter().any(|(n, _, _)| n == c))
+        .collect();
+    let files: Vec<(String, String)> = mine
+        .into_iter()
+        .filter(|(n, _, _)| every || chosen.contains(n))
+        .map(|(_, shown, body)| (shown, body))
+        .collect();
+    let mut line = match files.is_empty() {
+        true => "none imported".to_string(),
+        false => match crate::skills::import(client, files, false).await {
+            Ok(done) => {
+                let mut l = format!(
+                    "{} imported as the team's, {} updated, {} unchanged",
+                    done.imported.len(),
+                    done.updated.len(),
+                    done.unchanged.len()
+                );
+                if !done.skipped.is_empty() {
+                    let s: Vec<&str> = done.skipped.iter().map(|(p, _)| p.as_str()).collect();
+                    l.push_str(&format!(
+                        ", {} skipped as the memory's already (from a connected repository, or compiled: {})",
+                        s.len(),
+                        s.join(", ")
+                    ));
+                }
+                for (path, why) in &done.refused {
+                    l.push_str(&format!("; refused {path}: {why}"));
+                }
+                l
+            }
+            Err(e) => format!("not imported: {e:#}"),
+        },
+    };
+    if !unknown.is_empty() {
+        line.push_str(&format!(
+            "; not in ~/.claude/skills: {}",
+            unknown.join(", ")
+        ));
+    }
+    line
 }
 
 /// The session's tool calls in order, each with its repeat key and what it returned.
