@@ -16546,9 +16546,13 @@ async fn mcp(
                     .map(|v| serde_json::to_string_pretty(&v).unwrap_or_default()),
                 "get_brief" => {
                     let subject = args["subject"].as_str().unwrap_or_default();
+                    let since = crate::brief::Since::parse(args["since"].as_str());
                     if !subject.contains(':') {
                         Err(ToolError("subject is an id such as deal:hs-1234567890".into()).into())
+                    } else if let Err(e) = since {
+                        Err(ToolError(e).into())
                     } else {
+                        let since = since.unwrap_or(crate::brief::Since::Recent);
                         let refreshed = match episode_page::flag_arg(args, "refresh") {
                             true => Some(refresh_brief(session, &store, who, subject).await),
                             false => None,
@@ -16561,14 +16565,20 @@ async fn mcp(
                             }
                             _ => None,
                         };
-                        crate::brief::brief(fresh.as_ref().unwrap_or(session), &store, who, subject)
-                            .await
-                            .map(|mut v| {
-                                if let Some(r) = refreshed {
-                                    v["refresh"] = json!(r);
-                                }
-                                serde_json::to_string_pretty(&v).unwrap_or_default()
-                            })
+                        crate::brief::brief_since(
+                            fresh.as_ref().unwrap_or(session),
+                            &store,
+                            who,
+                            subject,
+                            since,
+                        )
+                        .await
+                        .map(|mut v| {
+                            if let Some(r) = refreshed {
+                                v["refresh"] = json!(r);
+                            }
+                            serde_json::to_string_pretty(&v).unwrap_or_default()
+                        })
                     }
                 }
                 _ => return err(-32602, "unknown tool"),
@@ -19916,10 +19926,13 @@ fn brief_tool(kind: &str) -> Value {
         "annotations": {"readOnlyHint": true, "openWorldHint": false},
         "description": format!("Where a {kind} stands, in one read: each element the schema scores, with its score and \
             the facts behind it, the gaps, the open and closed items (commitments, objections, asks) with what was \
-            said about them, and the {kind}'s current facts, each citing the moment it comes from. Read it first \
-            when asked how a {kind} is going or to prepare for one; search for anything it leaves out."),
+            said about them, and the {kind}'s current facts, each citing the moment it comes from. It shows what is \
+            going on now: what still holds (status, owner, amount) whenever it was said, and what happened only from \
+            the last {} days, counting what it left out (older_left_out). Read it first when asked how a {kind} is \
+            going or to prepare for one; search for anything it leaves out.", crate::brief::recent_days()),
         "inputSchema": {"type": "object", "required": ["subject"], "properties": {
             "subject": {"type": "string", "description": format!("The {kind}'s id, {kind}:<name> (list_briefs finds it)")},
+            "since": {"type": "string", "description": "Show what happened from this date (YYYY-MM-DD) on, or all of it (all). Only when asked about the past: by default the brief shows what is going on now"},
             "refresh": {"type": "boolean", "description": "Summarise the subject again first, from what came in since its summary (summarised_at). Summaries are refreshed every hour on their own; this costs a model call, does nothing when nothing is new, and at most once every 5 minutes"},
         }},
     })

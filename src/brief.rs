@@ -6,8 +6,11 @@
 //! Everything in it is what the caller may read: aggregate rows whose every episode they may read, and facts
 //! whose every episode they may read. Facts aggregation marked superseded are left out; stale facts and passed
 //! plans keep their flag. 4000 tokens (about four characters each) cap the brief. The subject's own facts always get a quarter of it (newest first); the summary fits in
-//! the rest, losing closed items first, then evidence beyond the first behind each row. The brief says how
-//! much was left out. Each fact is one compact line (its statement, where it was said, a short quote); its id
+//! the rest, losing closed items first, then evidence beyond the first behind each row, then the open items said
+//! longest ago (`open_items_left_out`). The brief says how much was left out. On a deal, an item whose own facts
+//! put it on another deal is left out (`other_deals_items`), and an element is a gap only where no summary scores
+//! it above its lowest. What happened before the last `AMPUP_MEMORY_BRIEF_RECENT_DAYS` (180) days is left out unless
+//! asked for (`since`): a summary is about what is going on now ([`brief_since`]). Each fact is one compact line (its statement, where it was said, a short quote); its id
 //! leads back to the rest.
 
 use crate::aggregate::StoreAggregates as _;
@@ -60,12 +63,75 @@ fn fact_json(f: &Fact, flag: Option<&String>) -> Value {
     v
 }
 
-/// The brief on `subject`, as `who` may read it in `session`.
+/// How far back a brief looks for what happened, by default: `AMPUP_MEMORY_BRIEF_RECENT_DAYS` (default 180; `0`
+/// looks back without limit).
+pub fn recent_days() -> u32 {
+    std::env::var("AMPUP_MEMORY_BRIEF_RECENT_DAYS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(180)
+}
+
+/// From when a brief shows what happened: the default window ([`recent_days`]), all of it, or from a time (µs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Since {
+    Recent,
+    All,
+    From(i64),
+}
+
+impl Since {
+    /// What a caller asked for: `all`, a date or an RFC 3339 time; nothing, the default window.
+    pub fn parse(s: Option<&str>) -> Result<Since, String> {
+        let Some(s) = s.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Since::Recent);
+        };
+        if s.eq_ignore_ascii_case("all") {
+            return Ok(Since::All);
+        }
+        if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
+            return Ok(Since::From(t.timestamp_micros()));
+        }
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|t| Since::From(t.and_utc().timestamp_micros()))
+            .ok_or_else(|| format!("since is all, a date (YYYY-MM-DD) or a time, not {s:?}"))
+    }
+
+    /// The time before which what happened is left out, at `now` (µs); none, nothing is.
+    fn cutoff(self, now: i64) -> Option<i64> {
+        match self {
+            Since::All => None,
+            Since::From(t) => Some(t),
+            Since::Recent => match recent_days() {
+                0 => None,
+                d => Some(now - i64::from(d) * 86_400_000_000),
+            },
+        }
+    }
+}
+
+/// The brief on `subject`, as `who` may read it in `session`, over the default window ([`Since::Recent`]).
 pub async fn brief(
     session: &Session,
     store: &Store,
     who: &Principal,
     subject: &str,
+) -> Result<Value> {
+    brief_since(session, store, who, subject, Since::Recent).await
+}
+
+/// The brief on `subject` showing what happened from `since` on. What still holds (a link such as a champion, and
+/// each one-valued fact that isn't prose: a status, an owner, an amount) is shown whenever it was said; what happened (items,
+/// prose, many-valued facts) only from `since`, and the brief counts what it left out before it
+/// (`older_left_out`). The scorecard reads all of it.
+pub async fn brief_since(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+    subject: &str,
+    since: Since,
 ) -> Result<Value> {
     let (rows, coverage) = crate::aggregate::current_covering(session, store, who, subject).await?;
     // A summary over fewer episodes than the reader may read: ask for one over all of them (on main, as it is
@@ -108,6 +174,8 @@ pub async fn brief(
     // Where the scope marks freshness (`crate::freshness`), what is stale or overdue now, rather than when the
     // subject was last summarised: it replaces a stored flag but `superseded` and `ended`.
     let now = session.now();
+    let cutoff = since.cutoff(now);
+    let mut older_items = 0;
     let schema = session.vis().schema.clone();
     let schemas: Vec<&crate::query::schema::Schema> = schema.as_deref().into_iter().collect();
     let marking =
@@ -184,18 +252,32 @@ pub async fn brief(
             .into_iter()
             .map(|c| (crate::extract::goals::SCHEMA.to_string(), c))
             .collect();
+    let lowest = |goal: &str| {
+        goals
+            .get(goal)
+            .and_then(|g| g.aggregates.as_ref())
+            .map(|a| a.scale()[0].clone())
+            .unwrap_or_else(|| "none".into())
+    };
+    // An element another summary scores above its lowest isn't a gap: summaries over fewer episodes say less.
+    let scored: std::collections::HashSet<&str> = rows
+        .iter()
+        .filter(|r| r.kind == "element" && r.value != lowest(&r.goal))
+        .map(|r| r.key.as_str())
+        .collect();
     let mut scorecard = vec![];
     let mut gaps = vec![];
-    let (mut open, mut closed) = (vec![], vec![]);
+    // Open items with when they were last said, so the newest are kept when the brief runs out of room.
+    let (mut open, mut closed): (Vec<(i64, Value)>, Vec<Value>) = (vec![], vec![]);
+    // Items whose own facts put them on another deal: summarised here by mistake, left out and counted.
+    let mut elsewhere = 0;
     for r in &rows {
         match r.kind.as_str() {
             "element" => {
-                let lowest = goals
-                    .get(&r.goal)
-                    .and_then(|g| g.aggregates.as_ref())
-                    .map(|a| a.scale()[0].clone())
-                    .unwrap_or_else(|| "none".into());
-                if r.value == lowest {
+                if r.value == lowest(&r.goal)
+                    && !scored.contains(r.key.as_str())
+                    && !gaps.iter().any(|g: &Value| g["element"] == json!(r.key))
+                {
                     gaps.push(json!({"element": r.key, "note": r.note}));
                 }
                 let (ev, more) = evidence(r, &[]);
@@ -215,8 +297,26 @@ pub async fn brief(
                     .filter(|f| ids.contains(&f.entity.as_str()))
                     .collect();
                 item_facts.sort_by_key(|f| f.valid_from);
+                let last_said = item_facts.last().map_or(0, |f| f.valid_from);
                 for f in item_facts {
                     said.insert(f.predicate.to_string(), json!(f.value));
+                }
+                let deal = |p: &str| {
+                    said.get(p)
+                        .and_then(Value::as_str)
+                        .filter(|d| d.starts_with("deal:"))
+                };
+                if subject.starts_with("deal:")
+                    && let Some(d) = deal("for_deal").or_else(|| deal("about"))
+                    && d != subject
+                {
+                    elsewhere += 1;
+                    continue;
+                }
+                // Last said before the window: what happened then, not what is going on now.
+                if cutoff.is_some_and(|c| last_said < c) {
+                    older_items += 1;
+                    continue;
                 }
                 let first = goals
                     .get(&r.goal)
@@ -249,7 +349,7 @@ pub async fn brief(
                     item["more_evidence"] = json!(more);
                 }
                 if first.as_deref() == Some(r.value.as_str()) {
-                    open.push(item);
+                    open.push((last_said, item));
                 } else {
                     closed.push(item);
                 }
@@ -257,7 +357,20 @@ pub async fn brief(
             _ => {}
         }
     }
-    // The subject's own facts, newest first, without those superseded.
+    // What still holds, whenever it was said: a link to someone or something (a champion, the account) and a
+    // one-valued fact that isn't prose (a status, an owner, an amount).
+    let holds = |f: &Fact| {
+        use crate::query::schema::{Card, ValueType};
+        let ty = f.entity.split_once(':').map(|(t, _)| t);
+        schemas.iter().any(|s| {
+            ty.and_then(|t| s.predicate(t, &f.predicate))
+                .is_some_and(|p| {
+                    p.value == ValueType::Ref || (p.card == Card::One && p.value != ValueType::Text)
+                })
+        })
+    };
+    // The subject's own facts, newest first, without those superseded, and what happened before the window.
+    let mut older_facts = 0;
     let mut own: Vec<&Fact> = facts
         .iter()
         .filter(|f| {
@@ -266,6 +379,11 @@ pub async fn brief(
                     .get(f.fact_id.as_str())
                     .is_none_or(|fl| fl.as_str() != "superseded")
         })
+        .filter(|f| {
+            let old = cutoff.is_some_and(|c| f.valid_from < c) && !holds(f);
+            older_facts += usize::from(old);
+            !old
+        })
         .collect();
     own.sort_by_key(|f| std::cmp::Reverse(f.valid_from));
     let mut own: Vec<Value> = own
@@ -273,6 +391,9 @@ pub async fn brief(
         .map(|f| fact_json(f, flags.get(f.fact_id.as_str())))
         .collect();
     let summarised = !rows.is_empty();
+    // The newest said first: when the brief runs out of room, the oldest open items go.
+    open.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let open: Vec<Value> = open.into_iter().map(|(_, item)| item).collect();
     let mut out = json!({
         "subject": subject,
         "summarised": summarised,
@@ -287,6 +408,18 @@ pub async fn brief(
         "closed_items": closed,
         "facts": [],
     });
+    if elsewhere > 0 {
+        out["other_deals_items"] = json!(elsewhere);
+    }
+    if let Some(c) = cutoff.filter(|_| older_items + older_facts > 0) {
+        let before = chrono::DateTime::from_timestamp_micros(c)
+            .map(|t| t.date_naive().to_string())
+            .unwrap_or_default();
+        out["older_left_out"] = json!({
+            "before": before, "items": older_items, "facts": older_facts,
+            "note": "What happened before this date is left out: get_brief with since (a date, or all) shows it.",
+        });
+    }
     if !partial.is_empty() {
         out["partial"] = json!(
             "The summary covers fewer of the subject's episodes than you may read: one over all of them is on its way."
@@ -347,6 +480,19 @@ pub async fn brief(
                     }
                 }
             }
+        }
+        // Still over: the oldest open items go, counted apart so a reader knows the list is cut.
+        let mut over = size(&out).saturating_sub(room);
+        let mut dropped = 0;
+        while over > 0
+            && let Some(item) = out["open_items"].as_array_mut().and_then(Vec::pop)
+        {
+            over = over.saturating_sub(size(&item) + 1);
+            dropped += 1;
+        }
+        if dropped > 0 {
+            out["open_items_left_out"] = json!(dropped);
+            omitted += dropped;
         }
         // Whatever room the summary left goes back to facts.
         let mut total = size(&out) + own.iter().map(|f| size(f) + 1).sum::<usize>();
