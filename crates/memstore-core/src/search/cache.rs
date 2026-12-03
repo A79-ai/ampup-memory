@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use futures::Future;
 use lance::cache::{CacheBackend, CacheCodec, CacheEntry, Context, InternalCacheKey};
 use lance::index::vector::ivf::v2::PartitionEntry;
+use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::flat::index::FlatIndex;
 use lance_index::vector::sq::ScalarQuantizer;
 
@@ -42,7 +43,7 @@ impl quick_cache::Weighter<InternalCacheKey, Entry> for Weigh {
     }
 }
 
-/// What a vector index's partition (IVF_SQ, as every vector index here is) holds beyond the size Lance gives it:
+/// What an IVF_SQ vector index's partition holds beyond the size Lance gives it:
 /// its quantized rows are kept in chunks, with room made for 1,024 of them (and their offsets) however few rows
 /// the partition has, and Lance counts only the chunks. That is about 250 KB a partition, so about 100 MB for an
 /// index of 170k rows (412 partitions) and 300 MB for one of 1.4M (1,186), whether its segment holds every row or
@@ -50,6 +51,13 @@ impl quick_cache::Weighter<InternalCacheKey, Entry> for Weigh {
 /// update had written since its last eviction, each 100 to 300 MB of memory nobody saw (a local store of 170k
 /// passages: 100 MB more per index update, 400 MB after four, with the cache's own size unchanged).
 fn unseen_bytes(entry: &CacheEntry) -> usize {
+    partition(entry).unwrap_or(0)
+}
+
+/// Whether `entry` is a vector index's partition, and if so what it holds that Lance doesn't count: an IVF_SQ
+/// partition's room for chunks ([`unseen_bytes`]); nothing for an IVF_RQ one (`AMPUP_MEMORY_INDEX_RQ_BITS`), whose
+/// codes Lance counts as they are.
+fn partition(entry: &CacheEntry) -> Option<usize> {
     // The chunk Lance keeps (`SQStorageChunk`, private): the batch, the dimension, the row ids and the codes.
     const CHUNK: usize = std::mem::size_of::<RecordBatch>()
         + std::mem::size_of::<usize>()
@@ -60,9 +68,14 @@ fn unseen_bytes(entry: &CacheEntry) -> usize {
         .downcast_ref::<PartitionEntry<FlatIndex, ScalarQuantizer>>()
         .is_some()
     {
-        CHUNKS * CHUNK + (CHUNKS + 1) * std::mem::size_of::<u32>()
+        Some(CHUNKS * CHUNK + (CHUNKS + 1) * std::mem::size_of::<u32>())
+    } else if entry
+        .downcast_ref::<PartitionEntry<FlatIndex, RabitQuantizer>>()
+        .is_some()
+    {
+        Some(0)
     } else {
-        0
+        None
     }
 }
 
@@ -73,7 +86,7 @@ fn unseen_bytes(entry: &CacheEntry) -> usize {
 const KINDS: [&str; 5] = ["vector", "vector_state", "fts", "scalar", "other"];
 
 /// The kind of entry a lookup is for, by its codec's type (`lance.vector.…`, `lance.fts.…`, `lance.scalar.…`), else
-/// by its value where there is one (a vector partition, as [`unseen_bytes`] knows it): an index into [`KINDS`].
+/// by its value where there is one (a vector partition, as [`partition`] knows it): an index into [`KINDS`].
 fn kind(codec: Option<&CacheCodec>, entry: Option<&CacheEntry>) -> usize {
     if let Some(c) = codec {
         let t = c.type_id();
@@ -90,7 +103,7 @@ fn kind(codec: Option<&CacheCodec>, entry: Option<&CacheEntry>) -> usize {
             }
         }
     }
-    match entry.is_some_and(|e| unseen_bytes(e) > 0) {
+    match entry.is_some_and(|e| partition(e).is_some()) {
         true => 0,
         false => 4,
     }
@@ -209,8 +222,7 @@ impl IndexCache {
         let (mut partitions, mut partitions_unseen, mut largest_partition) = (0, 0, 0);
         let mut by_kind = [0; KINDS.len()];
         for (_, v) in self.cache.iter() {
-            let unseen = unseen_bytes(&v.entry);
-            if unseen > 0 {
+            if let Some(unseen) = partition(&v.entry) {
                 partitions += 1;
                 partitions_unseen += unseen;
                 largest_partition = largest_partition.max(v.size_bytes);

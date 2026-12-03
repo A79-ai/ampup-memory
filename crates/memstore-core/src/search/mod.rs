@@ -128,18 +128,87 @@ pub fn recency_bias(at: i64, as_of: Option<i64>) -> f32 {
 }
 /// Parts with at least this many rows get a vector index; smaller ones are scanned.
 pub const VEC_INDEX_ROWS: usize = 20_000;
-/// The vector index a part gets: IVF_SQ, about sqrt(rows) partitions, each vector held as one byte a
-/// dimension. It replaced IVF_FLAT (four bytes a dimension), whose index of a production deployment's facts (868k rows,
-/// 5.3 GB) outgrew the index cache, so each search read it again from object storage: 7–28 s.
+/// The vector index a part gets: about sqrt(rows) partitions, each vector quantized as [`vec_kind`] says.
 pub fn vec_index(rows: usize) -> lance::index::vector::VectorIndexParams {
-    lance::index::vector::VectorIndexParams::with_ivf_sq_params(
-        lance_linalg::distance::MetricType::L2,
+    vec_params(
+        vec_kind(),
         lance_index::vector::ivf::IvfBuildParams::new(((rows as f64).sqrt() as usize).max(1)),
-        Default::default(),
     )
 }
-/// What Lance names the index [`vec_index`] builds; a part whose vector index is another kind is rebuilt.
-pub const VEC_INDEX_KIND: &str = "IVF_SQ";
+
+/// How a vector index quantizes each vector: IVF_SQ, one byte a dimension, or IVF_RQ, `bits` a dimension (RaBitQ:
+/// a rotated sign bit, plus `bits - 1` more for a finer distance).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VecKind {
+    Sq,
+    Rq(u8),
+}
+
+impl std::fmt::Display for VecKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VecKind::Sq => write!(f, "IVF_SQ"),
+            VecKind::Rq(bits) => write!(f, "IVF_RQ ({bits} bits)"),
+        }
+    }
+}
+
+/// The kind vector indexes are built as and converted to (`AMPUP_MEMORY_INDEX_RQ_BITS`: 0, the default, IVF_SQ; 1 to
+/// 9, IVF_RQ with that many bits a dimension). Every process that runs the nightly tidy must be given the same value:
+/// a part whose index is of another kind is built again as this one ([`convert_vectors`]), back to IVF_SQ too.
+///
+/// IVF_SQ replaced IVF_FLAT (four bytes a dimension), whose index of a production deployment's facts (868k rows,
+/// 5.3 GB) outgrew the index cache, so each search read it again from object storage: 7–28 s. Its codes take 1,544
+/// bytes a row at 1,536 dimensions, and a search probes every partition, so a large org's three largest indexes
+/// (1.9M rows) held 3.3–4.3 GB of a serving process's index cache.
+///
+/// IVF_RQ is smaller and quicker, but on its own it ranks further from the exact order than IVF_SQ does, so it is
+/// off. Measured on 115k real 1,536-dimension embeddings, every partition probed:
+/// - index cache a row: IVF_SQ 1,556 bytes plus its chunks' room ([`cache::unseen_bytes`]); IVF_RQ 838 at 4 bits,
+///   450 at 2;
+/// - a search: IVF_SQ 51 ms, IVF_RQ 6–7 ms;
+/// - recall@15 against the exact nearest: IVF_SQ 0.989–0.993, IVF_RQ 0.978 at 4 bits, 0.985 at 5, 0.956 at 2. On
+///   500k synthetic vectors (less structured than embeddings): IVF_SQ 0.968, IVF_RQ 0.888 at 4 bits, 0.939 at 6;
+/// - through `search_memory`, 99 questions against an exact index: the same ten subjects in the same order for 12
+///   with IVF_SQ and 1 with IVF_RQ at 4 bits, 0.959 and 0.904 of the ten subjects shared.
+///
+/// IVF_RQ at 2 bits with the exact distances of twice the rows asked for (`AMPUP_MEMORY_INDEX_REFINE=2`) matched the
+/// exact order in 96 of the 99, but those distances come from the stored vectors, which a store in object storage
+/// reads row by row.
+pub fn vec_kind() -> VecKind {
+    static KIND: std::sync::LazyLock<VecKind> =
+        std::sync::LazyLock::new(|| match index_knob("RQ_BITS", 0) {
+            0 => VecKind::Sq,
+            bits => VecKind::Rq(bits.clamp(
+                lance_index::vector::bq::RABIT_MIN_NUM_BITS as usize,
+                lance_index::vector::bq::RABIT_MAX_NUM_BITS as usize,
+            ) as u8),
+        });
+    *KIND
+}
+
+/// The parameters of a vector index of `kind` with partitions as `ivf` says.
+fn vec_params(
+    kind: VecKind,
+    ivf: lance_index::vector::ivf::IvfBuildParams,
+) -> lance::index::vector::VectorIndexParams {
+    use lance::index::vector::VectorIndexParams;
+    let l2 = lance_linalg::distance::MetricType::L2;
+    match kind {
+        VecKind::Sq => VectorIndexParams::with_ivf_sq_params(l2, ivf, Default::default()),
+        VecKind::Rq(bits) => VectorIndexParams::with_ivf_rq_params(
+            l2,
+            ivf,
+            // The fast rotation: a dense one is a 1,536 x 1,536 matrix held with every partition (3.3 GB of index
+            // cache for 340 partitions), for no better recall.
+            lance_index::vector::bq::RQBuildParams::with_rotation_type(bits, Default::default()),
+        ),
+    }
+}
+
+/// What Lance names the vector index kinds [`vec_params`] builds; a part whose vector index is another kind (an
+/// IVF_FLAT from before) is rebuilt by its next update.
+const VEC_INDEX_KINDS: [&str; 2] = ["IVF_SQ", "IVF_RQ"];
 /// IVF partitions a vector search probes (`AMPUP_MEMORY_INDEX_NPROBES`): all of them. Measured on a copy of a production
 /// 868k facts with 38 real asks and 200 facts as queries: 40 ms, and 0.97 of the exact top 15 (0.99 of the top
 /// 300); probing 320 of 931 partitions took 15 ms but kept 0.935 of an ask's top 15.
@@ -1842,7 +1911,9 @@ pub(crate) async fn build_index(
                 .any(|i| i.fragment_bitmap.as_ref().is_some_and(|b| b.contains(id)))
         })
     };
-    // A vector index of another kind than `vec_index` builds is rebuilt, not extended.
+    // A vector index of a kind `vec_index` never builds is rebuilt, not extended. One of another kind it builds
+    // (IVF_SQ while IVF_RQ is wanted, or the other way) is extended as it is: changing kind reads every row's vector
+    // again, which only the nightly window does ([`convert_vectors`]).
     let stale = !mine.is_empty()
         && matches!(index_type, IndexType::Vector)
         && !ds
@@ -1850,13 +1921,16 @@ pub(crate) async fn build_index(
             .await
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .is_some_and(|s| s["index_type"] == VEC_INDEX_KIND);
+            .is_some_and(|s| VEC_INDEX_KINDS.iter().any(|k| s["index_type"] == *k));
     if !stale && !mine.is_empty() && ds.fragments().iter().all(|f| covered(f.id)) {
         return Ok(());
     }
     let uri = ds.uri().to_string();
     if stale {
-        eprintln!("memstore: rebuilding index {name} of {uri} as {VEC_INDEX_KIND}");
+        eprintln!(
+            "memstore: rebuilding index {name} of {uri} as {}",
+            vec_kind()
+        );
     } else if !mine.is_empty() {
         // Index only the new rows, into a delta beside the existing index. A rebuild trains on every row:
         // for a production deployment's passages (1.2 GiB of vectors) that OOM-killed the 8 GiB server each update.
@@ -1988,6 +2062,11 @@ pub(crate) async fn tidy(ds: &mut Dataset, how: Tidy) -> Result<(usize, bool)> {
             t0.elapsed().as_millis(),
             settled.len()
         );
+    }
+    // Last, once the files are compacted (a vector index built before a compaction is rewritten by it), a vector index
+    // of another kind than the one wanted is built again as that kind.
+    if how == Tidy::Night && convert_vectors(ds).await {
+        merged += 1;
     }
     if how == Tidy::Update {
         // Segments an index may have before its newest are merged, the settled one counted.
@@ -2144,26 +2223,128 @@ async fn merge(ds: &mut Dataset, uri: &str, name: &str, n: usize, take: usize) -
     Ok(())
 }
 
+/// Builds the part's vector index again as the kind wanted ([`vec_kind`]) when it is another (IVF_SQ while
+/// `AMPUP_MEMORY_INDEX_RQ_BITS` asks for IVF_RQ, IVF_RQ of other bits, or IVF_RQ once it is unset), the nightly
+/// window's last step of [`tidy`]. It keeps the index's IVF centroids, so nothing is trained: each row's vector is read
+/// once, assigned to its partition as before and quantized anew. Lance writes the new index beside the old one and
+/// swaps them in one commit, so searches use the old index until the new one is whole, and a build that fails leaves
+/// the old one serving: the night's other work goes on, and the next night tries again. The new index covers the
+/// part's rows as they are, so rows deleted from it are not in it. Returns whether it built one.
+///
+/// Its peak memory hardly grows with the rows: 3.0 GB for 115k rows and 3.7 GB for 500k (12 cores; Lance transforms
+/// a batch of rows per core at once), against 4.1 GB for training IVF_SQ on the 500k from scratch.
+pub(crate) async fn convert_vectors(ds: &mut Dataset) -> bool {
+    let want = vec_kind();
+    let uri = ds.uri().to_string();
+    let have = match vec_model(ds).await {
+        Ok(Some((have, _))) => have,
+        Ok(None) => return false,
+        Err(e) => {
+            eprintln!("memstore: reading index vec of {uri} failed (left as it was): {e:#}");
+            return false;
+        }
+    };
+    if have == Some(want) || have.is_none() {
+        return false;
+    }
+    let t0 = std::time::Instant::now();
+    let done = retrying(&format!("convert index vec of {uri}"), || {
+        let ds = ds.clone();
+        async move {
+            let mut ds = at_newest(ds).await?;
+            // An attempt whose reply was lost may have built it already.
+            let Some((have, centroids)) = vec_model(&ds).await? else {
+                return Ok(ds);
+            };
+            if have == Some(want) {
+                return Ok(ds);
+            }
+            let ivf = lance_index::vector::ivf::IvfBuildParams::try_with_centroids(
+                centroids.len(),
+                Arc::new(centroids),
+            )?;
+            ds.create_index(
+                &["vec"],
+                IndexType::Vector,
+                Some("vec".into()),
+                &vec_params(want, ivf),
+                true,
+            )
+            .await?;
+            Ok(ds)
+        }
+    })
+    .await;
+    match done {
+        Ok(d) => *ds = d,
+        Err(e) => {
+            eprintln!(
+                "memstore: building index vec of {uri} again as {want} failed (left as it was): {e:#}"
+            );
+            return false;
+        }
+    }
+    eprintln!(
+        "memstore: built index vec of {uri} again as {want} (was {}) in {} ms",
+        have.map_or("?".to_string(), |k| k.to_string()),
+        t0.elapsed().as_millis()
+    );
+    true
+}
+
+/// The kind of `ds`'s vector index (None: one [`vec_params`] doesn't build) and its IVF centroids, as its first
+/// segment has them (every segment of an index shares them); None without a vector index.
+async fn vec_model(
+    ds: &Dataset,
+) -> Result<Option<(Option<VecKind>, arrow_array::FixedSizeListArray)>> {
+    use lance::index::DatasetIndexInternalExt;
+    use lance_index::vector::quantizer::Quantizer;
+    let indices = ds.load_indices().await?;
+    let Some(i) = indices.iter().find(|i| i.name == "vec") else {
+        return Ok(None);
+    };
+    let index = ds
+        .open_vector_index("vec", &i.uuid, &lance_index::metrics::NoOpMetricsCollector)
+        .await?;
+    let Some(centroids) = index.ivf_model().centroids.clone() else {
+        return Ok(None);
+    };
+    let kind = match index.quantizer() {
+        Quantizer::Scalar(_) => Some(VecKind::Sq),
+        Quantizer::Rabit(q) => Some(VecKind::Rq(q.num_bits())),
+        _ => None,
+    };
+    Ok(Some((kind, centroids)))
+}
+
 /// Splits the vector index's oversized IVF partitions, the nightly window's last step for a facts index
 /// ([`tidy_night`]). A vector index keeps the centroids it was trained with when its part was small: every row
 /// added since went to the nearest of them, and a merge keeps them. A production deployment's org facts (941k rows)
 /// held 681k rows in one of 69 partitions, a team's 485k of 498k in one: a search probes every partition, so each
 /// is one entry of the index cache, and that one weighed 1.05 GB (0.75 GB). Training the index again
-/// (`create_index`) holds about 22 KB a row, 20 GB for those facts, twice a worker's memory.
+/// (`create_index`) reads every row's vector and trains new centroids on a sample of them; a split reads only the
+/// oversized partitions' rows and their neighbours'.
 ///
 /// Lance's own optimize, with no count of segments to merge, splits each partition past 4 times its target
-/// (8,192 rows for IVF_SQ) into partitions of about the target: new centroids for it trained on 256 of its rows
+/// (8,192 rows for IVF_SQ, 4,096 for IVF_RQ) into partitions of about the target: new centroids for it trained on 256 of its rows
 /// each, then its rows and its 64 nearest partitions' read again 32 MB of vectors at a time and assigned anew.
 /// The SQ codes don't change and every partition is still probed, so a search finds the same rows at the same
 /// distances (rows tied at one distance may come in another order). On 940k rows with 610k in one partition, one
-/// pass took 24 s and peaked at 3.3-4.0 GB, most of it that partition read whole. The rows a split takes from the nearest partitions can leave one of the new partitions oversized in turn, so it goes again,
-/// up to [`SPLIT_PASSES`] times. Partitions that aren't oversized are left as they are (that optimize would
-/// otherwise join small ones): it runs only while the largest partition holds more than
-/// `AMPUP_MEMORY_INDEX_SPLIT_ROWS` rows (default and least that threshold, 32,768; 0 never). A split that fails is
-/// logged, not returned: the index stays as it was until the next night. Returns whether it
-/// split.
+/// pass took 24 s and peaked at 3.3-4.0 GB, most of it that partition read whole. An IVF_RQ index's moved rows are
+/// quantized anew against their new centroids: on 116k rows with 96k in one partition, one pass took 3.3 s, peaked at
+/// 0.68 GB and raised recall@15 from 0.917 to 0.967. The rows a split takes from the nearest partitions can leave
+/// one of the new partitions oversized in turn, so it goes again, up to [`SPLIT_PASSES`] times. Partitions that
+/// aren't oversized are left as they are (that optimize would otherwise join small ones): it runs only while the
+/// largest partition holds more than `AMPUP_MEMORY_INDEX_SPLIT_ROWS` rows (default and least that threshold, 32,768
+/// for IVF_SQ and 16,384 for IVF_RQ; 0 never). A split that fails is logged, not returned: the index stays as it was
+/// until the next night. Returns whether it split.
 pub(crate) async fn split_lopsided(ds: &mut Dataset) -> Result<bool> {
-    let least = lance_index::MAX_PARTITION_SIZE_FACTOR * IndexType::IvfSq.target_partition_size();
+    // Lance splits a partition past 4 times its kind's target: 8,192 rows for IVF_SQ, 4,096 for IVF_RQ.
+    let target = match vec_model(ds).await?.and_then(|(kind, _)| kind) {
+        Some(VecKind::Rq(_)) => IndexType::IvfRq,
+        _ => IndexType::IvfSq,
+    };
+    let least = lance_index::MAX_PARTITION_SIZE_FACTOR * target.target_partition_size();
     let most = match index_knob("SPLIT_ROWS", least) {
         0 => return Ok(false),
         n => n.max(least),
