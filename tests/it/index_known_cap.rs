@@ -1,5 +1,6 @@
-//! An index update after a scope's fact files were all rewritten clears every indexed row and writes them again
-//! with the vectors they had (`search::Reuse`), and the index still holds every fact with its vector.
+//! An index update after a scope's fact files were all rewritten carries the index's rows of the rows the rewrite
+//! kept to the new files (none written again), drops the rest, and the index still holds every kept fact with its
+//! vector.
 
 use arrow_array::cast::AsArray;
 use arrow_array::{BooleanArray, RecordBatch};
@@ -34,8 +35,15 @@ async fn a_rewritten_scope_is_indexed_again_with_its_vectors() {
     drop(store);
     let store = crate::local_store(dir.path()).await;
 
-    assert_eq!(memstore::search::update(&store, &scope).await.unwrap().0, 2);
+    assert_eq!(memstore::search::update(&store, &scope).await.unwrap().0, 0);
     let who = Principal::new("alice", &["all"]);
+    let gone = memstore::search::search(&store, &scope, memstore::MAIN, &who, "renewed", 5, None)
+        .await
+        .unwrap();
+    assert!(
+        gone.iter().all(|h| h.fact.value != "renewed"),
+        "a fact the rewrite left out is carried"
+    );
     let hits = memstore::search::search(&store, &scope, memstore::MAIN, &who, "blocked", 5, None)
         .await
         .unwrap();

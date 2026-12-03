@@ -1006,6 +1006,21 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .await
         .unwrap();
     assert_eq!(written, 0, "passages written again after a compaction");
+    // And of its facts: the fact index carries its rows of the files it replaced too (written again from no table
+    // row), and the facts of the retracted messages stay hidden with them.
+    let compacted = store
+        .rewrite_in(
+            Some(&acme),
+            memstore::FACTS,
+            true,
+            None,
+            &memstore::offboard::quiet,
+        )
+        .await
+        .unwrap();
+    assert!(compacted.is_some(), "acme's facts weren't rewritten");
+    let (written, _) = memstore::search::update(&store, &acme).await.unwrap();
+    assert_eq!(written, 0, "facts written again after a compaction");
     until(
         s,
         "?org=acme",
