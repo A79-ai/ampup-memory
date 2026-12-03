@@ -1591,7 +1591,8 @@ fn main() -> Result<()> {
     };
     // Dropping the runtime would wait for every blocking thread still running, however long: a command that is
     // done (a server told to stop) must not be kept alive by work no one waits for. Ten seconds lets a short
-    // one (a file write) finish.
+    // one (a file write) finish. What the shutdown cuts may panic on its way out; those aren't reported (report.rs).
+    memstore::report::stopping();
     rt.shutdown_timeout(std::time::Duration::from_secs(10));
     // A server or agent that stops on an error (a bad setting at start, say) is a failure too.
     if let Err(e) = &done {

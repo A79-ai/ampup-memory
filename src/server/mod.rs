@@ -2710,6 +2710,22 @@ fn busy(status: StatusCode) -> Response<Full<Bytes>> {
         .unwrap()
 }
 
+/// A route's answer when the catalog or the object store throttled it (BigLake's 429): 503, asked again after the
+/// wait the upstream named ([`memstore_core::wait_hint`]). Not a failure of the server's: reported as a warning
+/// ([`crate::report::failure`]).
+fn throttled_reply(e: &anyhow::Error) -> Response<Full<Bytes>> {
+    let wait = memstore_core::wait_hint(e).as_secs().max(1);
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("content-type", "application/json")
+        .header(hyper::header::RETRY_AFTER, wait)
+        .body(Full::new(Bytes::from(
+            json!({"error": "the catalog is busy: try again shortly", "retry_after_secs": wait})
+                .to_string(),
+        )))
+        .unwrap()
+}
+
 /// Who made a request on the public port.
 struct Authed {
     who: Principal,
@@ -6323,13 +6339,20 @@ fn ingest_reply(done: Result<Value>) -> (StatusCode, Value) {
         Err(e) => match e.downcast_ref::<BadRequest>() {
             Some(b) => (StatusCode::BAD_REQUEST, json!({"error": b.0})),
             None => {
-                // Details stay in the log; the connector retries a 5xx.
+                // Details stay in the log; the connector retries a 5xx (a throttled catalog's 503 after its wait).
                 eprintln!("ingest failed: {e:#}");
                 crate::report::failure("ingest", &e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": "ingest failed"}),
-                )
+                match memstore_core::retry::is_throttled(&e) {
+                    true => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error": "the catalog is busy: try again shortly",
+                               "retry_after_secs": memstore_core::wait_hint(&e).as_secs().max(1)}),
+                    ),
+                    false => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "ingest failed"}),
+                    ),
+                }
             }
         },
     }
@@ -9036,6 +9059,11 @@ async fn handle(
             ) {
                 (Some(r), _) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
                 (_, Some(r)) => reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()})),
+                _ if memstore_core::retry::is_throttled(&e) => {
+                    eprintln!("advice traces throttled: {e:#}");
+                    crate::report::failure("advice_traces", &e);
+                    throttled_reply(&e)
+                }
                 _ => {
                     eprintln!("advice traces failed: {e:#}");
                     crate::report::failure("advice_traces", &e);
@@ -19721,6 +19749,10 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
             )))
             .unwrap();
     }
+    // The org's plan is used up (a session's end commits its transcript): its answer, as `/ingest` gives it.
+    if let Some(l) = crate::limits::LimitReached::of(&e) {
+        return reply(limit_status(l), l.body());
+    }
     match e.downcast_ref::<crate::runs::Refused>() {
         Some(r)
             if r.0.contains("is a key")
@@ -19738,6 +19770,11 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
             json!({"error": r.to_string()}),
         ),
         Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
+        None if memstore_core::retry::is_throttled(&e) => {
+            eprintln!("sessions throttled: {e:#}");
+            crate::report::failure("sessions", &e);
+            throttled_reply(&e)
+        }
         None => {
             eprintln!("sessions failed: {e:#}");
             crate::report::failure("sessions", &e);
