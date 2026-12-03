@@ -33,9 +33,10 @@
 //! read, each trail counting the rest it left out in `cut`: a list shows the newest few, and a read of the lesson
 //! (`key`) the rest, from the same kept answer.
 //!
-//! Counted as the Advice page counts (`/browse {op: "advice_usage"}`): `"days"?: <1 to 3650>` counts only the runs
-//! and sessions asked in the last that many days (all of them when absent), by the same cut `advice_usage` makes, so
-//! a lesson's runs, sessions served and helped, its trails and the `groups` summed from them are that window's.
+//! Counted as the Advice page counts (`/browse {op: "advice_usage"}`): `"days"?: <1 to 3650>` counts only the
+//! sessions asked in the last that many days (all of them when absent), by the same cut `advice_usage` makes, so a
+//! lesson's sessions served and helped, its served-in trail and the `groups` summed from them are that window's. The
+//! runs a lesson was learned from are every one of them, whatever the window: they are where the note came from.
 //! `"as_usage": true` reads the notes `advice_usage` lists: the team's and the reader's own (for a reader of
 //! everyone's, every person's own, so an org's admins and the platform's operator see what the org learned without
 //! naming anyone), or `person`'s own in their place (an admin's view of someone), leaving out conversation
@@ -941,7 +942,8 @@ fn lesson(
     let readable = |asker: &str| reader.every_session || norm_id(asker.trim()) == me;
 
     // Learned from: each run or session the situation's runs came from (a session's graded requests are runs of
-    // it, `<session>#<offset>`), with how its runs went.
+    // it, `<session>#<offset>`), with how its runs went. Every one of them, whatever the window: the note was learned
+    // from them all, and a note rewritten today from runs of last month would read as learned from none.
     let by_id = &trails.by_id;
     let mut sources: BTreeMap<&str, (Vec<Option<bool>>, Vec<&'static str>)> = BTreeMap::new();
     for run in runs.get(untagged).into_iter().flatten().copied() {
@@ -949,10 +951,6 @@ fn lesson(
             Some((id, at)) => (id, at.parse::<usize>().ok()),
             None => (run, None),
         };
-        // In a window, only the runs asked in it (one no longer in the log has no time: left out of a window).
-        if since > 0 && by_id.get(id).is_none_or(|l| l.asked_at < since) {
-            continue;
-        }
         let e = sources.entry(id).or_default();
         let (right, by) = by_id
             .get(id)
@@ -1130,6 +1128,14 @@ fn lesson(
     // A note an org admin wrote rather than one learned from runs: where they said it came from.
     if let Some((label, at)) = &l.admin {
         v["written_by"] = json!({"admin": true, "label": label, "at": at});
+    }
+    // A note a repository seeded from its documents rather than one learned from runs: which repository.
+    if let Some(repo) = &l.seeded {
+        v["seeded_from"] = json!({"repo": repo});
+    }
+    // What last wrote the note, beside its date (`learned_at`, that write's version).
+    if let Some(w) = &l.wrote {
+        v["wrote"] = json!({"by": w.by, "at": w.at, "runs": w.runs});
     }
     Some(v)
 }

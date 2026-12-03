@@ -781,6 +781,34 @@ struct Map {
     /// replaces or removes it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     admin: BTreeMap<String, Pinned>,
+    /// What last wrote each note's text, and when: a note's key → its last write. A page says it beside the note's
+    /// date, which is that write's. Absent for a note last written before writes were recorded.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    wrote: BTreeMap<String, LastWrite>,
+}
+
+/// What last wrote a note's text ([`Map::wrote`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct LastWrite {
+    /// `compiled` (a repository's documents, [`seed`]), `learned` (written whole from runs), `edited` (updated from
+    /// runs), `trial` (a rewrite from runs that did better on its trial), `tidied` (items agents kept doing anyway or
+    /// past the budget dropped, or ids given, with no model call) or `admin` ([`write_admin`]).
+    pub by: String,
+    /// When (µs).
+    pub at: i64,
+    /// How many runs it was written from (`learned`, `edited`, `trial`), else 0.
+    #[serde(default)]
+    pub runs: usize,
+}
+
+impl LastWrite {
+    fn now(by: &str, runs: usize) -> LastWrite {
+        LastWrite {
+            by: by.to_string(),
+            at: crate::now_micros(),
+            runs,
+        }
+    }
 }
 
 /// Who wrote a team note an admin wrote ([`Map::admin`]), and where they said it came from.
@@ -2068,6 +2096,10 @@ pub(crate) struct Listed {
     pub merged_into: Option<String>,
     /// Where an org admin wrote its note ([`write_admin`]): the label they gave where it came from, and when (µs).
     pub admin: Option<(String, i64)>,
+    /// The repository that seeded its note from its documents, while no runs have written it again ([`Map::seeded`]).
+    pub seeded: Option<String>,
+    /// What last wrote its note ([`Map::wrote`]).
+    pub wrote: Option<LastWrite>,
 }
 
 /// What the session judge found of one item of a note ([`crate::sessions`]'s verdicts), across the judged sessions
@@ -2745,6 +2777,8 @@ async fn listed_of(
                 conversation: sit.conversation == Some(true),
                 merged_into: None,
                 admin: map.admin.get(&k).map(|p| (p.label.clone(), p.at)),
+                seeded: map.seeded.get(&k).cloned(),
+                wrote: map.wrote.get(&k).cloned(),
             });
         }
     }
@@ -2771,6 +2805,8 @@ async fn listed_of(
             conversation: false,
             merged_into: Some(format!("{}{}", space.tag(), m.into)),
             admin: None,
+            seeded: None,
+            wrote: None,
         });
     }
     times.merged = started.elapsed();
@@ -4860,6 +4896,7 @@ pub async fn seed(
         );
         map.notes.insert(k.clone(), short_hash(&[&text]));
         map.seeded.insert(k.clone(), repo.to_string());
+        map.wrote.insert(k.clone(), LastWrite::now("compiled", 0));
         now.insert(k);
     }
     // What this repository seeded before and doesn't now: its note goes, and its situation too unless runs are in it.
@@ -5130,6 +5167,7 @@ pub async fn write_admin(
             map.needs_backing.remove(&k);
             map.held.remove(&k);
             map.seeded.remove(&k);
+            map.wrote.insert(k.clone(), LastWrite::now("admin", 0));
             // A situation curation merged into another is one of its own again: its tasks sort here.
             map.merged.remove(&k);
             if dry_run {
@@ -5334,6 +5372,7 @@ async fn learn_space(
             notes,
             seeded: map.seeded,
             admin: map.admin,
+            wrote: map.wrote,
             ..Map::default()
         };
     }
@@ -5616,6 +5655,8 @@ async fn learn_space(
                     if better {
                         map.notes.insert(k.clone(), t.hash.clone());
                         map.written.insert(k.clone(), t.written.clone());
+                        map.wrote
+                            .insert(k.clone(), LastWrite::now("trial", t.written.runs));
                         kept_trials.push((k.clone(), String::from_utf8_lossy(&b).into_owned()));
                         done.trials_kept += 1;
                     } else {
@@ -5973,6 +6014,10 @@ async fn learn_space(
                         .version_of(&space.note(&k)),
                 );
                 stamped.insert(k.clone());
+                map.wrote.insert(
+                    k.clone(),
+                    LastWrite::now(if whole { "learned" } else { "edited" }, w.runs),
+                );
                 done.written.push(Wrote {
                     key: k.clone(),
                     new: !map.notes.contains_key(&k),
@@ -6036,6 +6081,7 @@ async fn learn_space(
     // A note not written again here is kept as every note is written, with no model call: one written before items
     // had ids gets them, and one holding items agents kept doing anyway loses them ([`curb`]; the budget is the
     // writer's to keep). A note an admin held stays as they held it, and one an admin wrote as they wrote it.
+    let mut tidied = vec![];
     for k in map.notes.keys().filter(|k| !stamped.contains(*k)) {
         let Some((_, _, b)) = session.document(store, &who, &space.note(k), None).await? else {
             continue;
@@ -6067,7 +6113,13 @@ async fn learn_space(
                 Episode::sourced(&space.source, text.as_bytes(), &entries)
                     .version_of(&space.note(k)),
             );
+            tidied.push(k.clone());
         }
+    }
+    for k in tidied {
+        // Tidied, not written: how many runs it rests on stays as its last write said.
+        let runs = map.wrote.get(&k).map_or(0, |w| w.runs);
+        map.wrote.insert(k, LastWrite::now("tidied", runs));
     }
     // A seeded note learning wrote again from runs is theirs now: a repository's next seed leaves it be.
     map.seeded.retain(|k, _| !stamped.contains(k));
