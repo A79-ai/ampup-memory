@@ -505,8 +505,7 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
         let Some(mask) = rows_wanted(b, &wanted, &ids) else {
             continue;
         };
-        let b = arrow_select::filter::filter_record_batch(b, &mask)?;
-        for (c, f) in crate::decode_facts(&b, "source_episodes") {
+        for (c, f) in crate::decode_facts_where(b, "source_episodes", &mask)? {
             if !vis.committed.contains(&c) {
                 continue;
             }

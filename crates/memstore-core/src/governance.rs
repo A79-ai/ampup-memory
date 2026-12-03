@@ -3975,8 +3975,7 @@ fn select_facts(
         if mask.true_count() == 0 {
             continue;
         }
-        let kept = arrow_select::filter::filter_record_batch(b, &mask)?;
-        out.extend(decode_facts(&kept, "source_episodes"));
+        out.extend(crate::decode_facts_where(b, "source_episodes", &mask)?);
     }
     Ok(out)
 }

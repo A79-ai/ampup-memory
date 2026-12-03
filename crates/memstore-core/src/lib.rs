@@ -12072,7 +12072,13 @@ impl Store {
                     Ok((k, Arc::new(read_task(table, task).await?)))
                 }
             });
-        let tail = futures::future::try_join_all(reads).await?;
+        // A file the cache keeps without its quote and cite ([`fact_rows`]) handed out with them: the index's build
+        // and the searches of the unindexed tail read its columns in place.
+        let tail: Vec<(String, Arc<Vec<RecordBatch>>)> = futures::future::try_join_all(reads)
+            .await?
+            .into_iter()
+            .map(|(k, b)| (k, fact_rows::restored(&b)))
+            .collect();
         // Unindexed files read from storage: how many, and how long, when it was slow.
         let read_now = read_now.into_inner();
         if t_tail.elapsed() > Duration::from_secs(1) {
@@ -16526,8 +16532,15 @@ fn body_path(episodes: &Table, episode_id: &str) -> String {
 }
 
 /// Facts rows of a batch as (commit id, fact). `sources` names the source-episodes column,
-/// which differs between the Iceberg table and the search index.
+/// which differs between the Iceberg table and the search index. A cached facts batch kept without its quote and
+/// cite gives its rows as decoded with them ([`fact_rows::shed_rows`]).
 pub fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)> {
+    if let Some(rows) = fact_rows::shed_rows(b) {
+        return rows
+            .iter()
+            .map(|(c, f)| (c.to_string(), Fact::clone(f)))
+            .collect();
+    }
     let s = |n: &str| strings(b, n);
     let (commit, fid, ent, pred, val, src) = (
         s("commit_id"),
@@ -16591,6 +16604,27 @@ pub fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)> {
             )
         })
         .collect()
+}
+
+/// [`decode_facts`] of the rows of `b` that `mask` selects (a null selects none), as a filter of the batch would
+/// give them.
+pub fn decode_facts_where(
+    b: &RecordBatch,
+    sources: &str,
+    mask: &arrow_array::BooleanArray,
+) -> Result<Vec<(String, Fact)>> {
+    match fact_rows::shed_rows(b) {
+        Some(rows) => Ok(rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask.is_valid(*i) && mask.value(*i))
+            .map(|(_, (c, f))| (c.to_string(), Fact::clone(f)))
+            .collect()),
+        None => Ok(decode_facts(
+            &arrow_select::filter::filter_record_batch(b, mask)?,
+            sources,
+        )),
+    }
 }
 
 pub fn optional_bools(b: &RecordBatch, col: &str) -> Vec<Option<bool>> {

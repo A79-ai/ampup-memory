@@ -628,8 +628,7 @@ async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<
             if mask.true_count() == 0 {
                 continue;
             }
-            let b = arrow_select::filter::filter_record_batch(b, &mask)?;
-            out.extend(crate::decode_facts(&b, "source_episodes"));
+            out.extend(crate::decode_facts_where(b, "source_episodes", &mask)?);
         }
         Ok(out)
     })

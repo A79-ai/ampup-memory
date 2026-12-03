@@ -92,7 +92,7 @@ impl std::error::Error for Moved {}
 
 /// `b` with only its first column and the columns `keep` names, marked [`SHED`]: the same column arrays, so its
 /// identity and every kept value are the batch's own. None when it keeps every column already.
-fn shed(b: &RecordBatch, keep: &[&str]) -> Option<RecordBatch> {
+pub(crate) fn shed(b: &RecordBatch, keep: &[&str]) -> Option<RecordBatch> {
     if is_shed(b) {
         return None;
     }
@@ -112,6 +112,39 @@ fn shed(b: &RecordBatch, keep: &[&str]) -> Option<RecordBatch> {
         &RecordBatchOptions::new().with_row_count(Some(b.num_rows())),
     )
     .ok()
+}
+
+/// Puts in place of each data file's batches in `e` what `with` makes of them (None: they stay), and in the
+/// snapshot's rows, in their order, each batch as its file's became. `with` keeps each batch's first column, so its
+/// identity ([`batch_id`]) is the batch's own.
+pub(crate) fn replace_batches(
+    e: &mut CacheEntry,
+    mut with: impl FnMut(&[RecordBatch]) -> Option<Vec<RecordBatch>>,
+) {
+    let mut swapped: HashMap<usize, RecordBatch> = HashMap::new();
+    for batches in e.files.values_mut() {
+        let Some(new) = with(batches.as_slice()) else {
+            continue;
+        };
+        for b in &new {
+            swapped.insert(batch_id(b), b.clone());
+        }
+        *batches = Arc::new(new);
+    }
+    if !swapped.is_empty() {
+        e.snap.rows = Arc::new(
+            e.snap
+                .rows
+                .iter()
+                .map(|b| {
+                    swapped
+                        .get(&batch_id(b))
+                        .cloned()
+                        .unwrap_or_else(|| b.clone())
+                })
+                .collect(),
+        );
+    }
 }
 
 impl Store {
@@ -189,44 +222,22 @@ impl Store {
                 decoded.insert(id, d);
             }
         }
-        let mut swapped: HashMap<usize, RecordBatch> = HashMap::new();
-        for batches in e.files.values_mut() {
+        replace_batches(e, |batches| {
             if !batches.iter().all(|b| decoded.contains_key(&batch_id(b))) {
-                continue;
+                return None;
             }
             let shed: Vec<Option<RecordBatch>> = batches.iter().map(|b| shed(b, keep)).collect();
             if shed.iter().all(Option::is_none) {
-                continue;
+                return None;
             }
-            *batches = Arc::new(
+            Some(
                 batches
                     .iter()
                     .zip(shed)
-                    .map(|(b, s)| match s {
-                        Some(s) => {
-                            swapped.insert(batch_id(b), s.clone());
-                            s
-                        }
-                        None => b.clone(),
-                    })
+                    .map(|(b, s)| s.unwrap_or_else(|| b.clone()))
                     .collect(),
-            );
-        }
+            )
+        });
         e.decoded = Arc::new(decoded);
-        // The snapshot's rows in their order, each batch let go of columns as its file's was.
-        if !swapped.is_empty() {
-            e.snap.rows = Arc::new(
-                e.snap
-                    .rows
-                    .iter()
-                    .map(|b| {
-                        swapped
-                            .get(&batch_id(b))
-                            .cloned()
-                            .unwrap_or_else(|| b.clone())
-                    })
-                    .collect(),
-            );
-        }
     }
 }
