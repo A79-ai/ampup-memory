@@ -504,6 +504,363 @@ function Inbox({
   );
 }
 
+/* ---------- by entity ---------- */
+
+/** One thing an entity's card lists: a proposal, a conflict over one attribute, or a dream decision with those that
+ * do exactly the same ([`sameSuggestions`]). */
+type Pending =
+  | { t: "proposal"; p: ProposalSummary }
+  | { t: "conflict"; row: ConflictRow }
+  | { t: "dream"; d: DreamDecision; same: DreamDecision[] };
+type DreamItem = Extract<Pending, { t: "dream" }>;
+
+/** The card of what changes no one thing: a schema, or the memory's passages (a share, a prune). */
+const NO_ENTITY = "";
+
+/** The thing a pending change is about: a proposal's first entity, a conflict's, a decision's (the kept or ended
+ * fact's, where it rests on facts about two). */
+function entityOf(x: Pending): string {
+  if (x.t === "proposal") return x.p.entities[0] ?? NO_ENTITY;
+  if (x.t === "conflict") return x.row.entity;
+  const lead = ["keep", "old", "name", "alias"];
+  const f = x.d.facts.find((f) => lead.includes(f.role)) ?? x.d.facts[0];
+  return f?.entity ?? NO_ENTITY;
+}
+
+/** Pending changes by the thing they change, each thing where its first change comes. */
+export function byEntity<T extends Pending>(items: T[]): [string, T[]][] {
+  const m = new Map<string, T[]>();
+  for (const x of items) {
+    const e = entityOf(x);
+    const l = m.get(e);
+    if (l) l.push(x);
+    else m.set(e, [x]);
+  }
+  return [...m];
+}
+
+/** Decisions as rows: those doing the same as one. */
+const dreamItems = (ds: DreamDecision[]): DreamItem[] =>
+  sameSuggestions(ds).map(([d, ...same]) => ({ t: "dream", d, same }));
+
+/** Applies, dismisses or undoes a row's decision; while it waited, the others doing the same are dismissed with it
+ * (applied, they would only repeat it). Each as it stands after goes to `onDone`. */
+async function decideDream(
+  sel: Selection,
+  x: DreamItem,
+  what: "apply" | "dismiss" | "undo",
+  onDone: (d: DreamDecision) => void,
+) {
+  const call =
+    what === "undo" ? review.undoDream : what === "apply" ? review.applyDream : review.dismissDream;
+  const waited = x.d.status === "waiting";
+  onDone({ ...x.d, ...(await call(sel, x.d.id)) });
+  if (waited)
+    for (const s of x.same.filter((s) => s.status === "waiting" && s.can_dismiss))
+      onDone({ ...s, ...(await review.dismissDream(sel, s.id)) });
+}
+
+/** What a row's change is, in a word, and its mark. */
+function dreamVerb(d: DreamDecision): { icon: string; label: string } {
+  switch (d.kind) {
+    case "end":
+      return { icon: "history", label: "Replaced" };
+    case "link":
+      return { icon: "copy", label: "Duplicate" };
+    case "name":
+      return d.facts.some((f) => f.role === "name")
+        ? { icon: "entity", label: "Name" }
+        : { icon: "entity", label: "Also called" };
+    case "share":
+      return { icon: "user", label: "Shared" };
+    case "prune":
+      return { icon: "close", label: "Pruned" };
+  }
+}
+
+const clip = (s: string, n = 90) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+
+/**
+ * Everything waiting on (or done to) one thing: its name, and a row per change with that change's own actions. A
+ * waiting dream decision's row has Apply and Dismiss, and the card both for all of them; a proposal opens its review;
+ * a conflict opens to be settled.
+ */
+function EntityCard({
+  sel,
+  entity,
+  items,
+  me,
+  schema,
+  onChanged,
+  onDone,
+  onFocus,
+}: {
+  sel: Selection;
+  entity: string;
+  items: Pending[];
+  me?: string;
+  schema?: Map<string, OrgType>;
+  onChanged: () => void;
+  onDone: (d: DreamDecision) => void;
+  onFocus: (f: Focus) => void;
+}) {
+  const [bulk, setBulk] = useState<"apply" | "dismiss" | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const writes = useCanWrite();
+  const waiting = items.filter((x): x is DreamItem => x.t === "dream" && x.d.status === "waiting");
+  const canApply = waiting.filter((x) => x.d.can_apply);
+  const canDismiss = waiting.filter((x) => x.d.can_dismiss);
+  const all = async (what: "apply" | "dismiss") => {
+    setBulk(what);
+    setErr(null);
+    try {
+      for (const x of what === "apply" ? canApply : canDismiss) await decideDream(sel, x, what, onDone);
+      onChanged();
+    } catch (e) {
+      setErr(errorOf(e));
+    } finally {
+      setBulk(null);
+    }
+  };
+  const { type, name } = entityName(entity);
+  const schemaOnly = entity === NO_ENTITY && items.every((x) => x.t === "proposal");
+  return (
+    <div className="card rv-ent">
+      <div className="rv-ent-head">
+        <Icon name={entity ? "entity" : schemaOnly ? "schema" : "database"} size={16} />
+        <div className="rv-ent-name">
+          {entity ? (
+            <>
+              <button className="link rv-ent-title" onClick={() => onFocus(entityFocus(entity))} title={entity}>
+                {name}
+              </button>
+              <span className="muted rv-small mono">
+                {type && `${humanize(type)} · `}
+                {entity}
+              </span>
+            </>
+          ) : (
+            <span className="rv-ent-title">{schemaOnly ? "Schema" : "The memory as a whole"}</span>
+          )}
+        </div>
+        <span className="muted rv-small rv-ent-n">
+          {items.length} {items.length === 1 ? "change" : "changes"}
+        </span>
+        {writes && waiting.length > 1 && (
+          <span className="rv-ent-all">
+            {canDismiss.length > 0 && (
+              <button className="btn" disabled={bulk !== null} onClick={() => all("dismiss")}>
+                {bulk === "dismiss" ? "Dismissing…" : "Dismiss all"}
+              </button>
+            )}
+            {canApply.length > 0 && (
+              <button className="btn" disabled={bulk !== null} onClick={() => all("apply")}>
+                {bulk === "apply" ? "Applying…" : "Apply all"}
+              </button>
+            )}
+          </span>
+        )}
+      </div>
+      <div className="rv-ent-rows">
+        {items.map((x) =>
+          x.t === "proposal" ? (
+            <ProposalRow key={`p:${x.p.id}`} p={x.p} me={me} onFocus={onFocus} />
+          ) : x.t === "conflict" ? (
+            <ConflictRowView
+              key={`c:${x.row.predicate}`}
+              sel={sel}
+              row={x.row}
+              me={me}
+              schema={schema}
+              inEntity
+              onFocus={onFocus}
+            />
+          ) : (
+            <DreamRow
+              key={`d:${x.d.id}`}
+              sel={sel}
+              x={x}
+              entity={entity}
+              me={me}
+              busy={bulk !== null}
+              onChanged={onChanged}
+              onDone={onDone}
+              onFocus={onFocus}
+            />
+          ),
+        )}
+      </div>
+      {err && (
+        <p className="error-text rv-small rv-ent-err" role="alert">
+          {err}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** One dream decision in its thing's card: what it changes, one line of where it comes from and why, and its own
+ * Apply / Dismiss (or Undo, or Apply again once taken back). */
+function DreamRow({
+  sel,
+  x,
+  entity,
+  me,
+  busy: cardBusy,
+  onChanged,
+  onDone,
+  onFocus,
+}: {
+  sel: Selection;
+  x: DreamItem;
+  entity: string;
+  me?: string;
+  busy: boolean;
+  onChanged: () => void;
+  onDone: (d: DreamDecision) => void;
+  onFocus: (f: Focus) => void;
+}) {
+  const { d } = x;
+  const [busy, setBusy] = useState<"undo" | "apply" | "dismiss" | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const writes = useCanWrite();
+  const act = async (what: "undo" | "apply" | "dismiss") => {
+    setBusy(what);
+    setErr(null);
+    try {
+      await decideDream(sel, x, what, onDone);
+      onChanged();
+    } catch (e) {
+      setErr(errorOf(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  const fact = (...roles: string[]) => d.facts.find((f) => roles.includes(f.role));
+  const old = fact("old");
+  const by = fact("by");
+  const keep = fact("keep");
+  const dup = fact("dup");
+  const named = fact("name", "alias");
+  const twice = d.status === "waiting" ? x.same.filter((s) => s.status === "waiting").length : 0;
+  // A fact about another thing than the card's (a link across two things): named, so the row says where.
+  const elsewhere = d.facts.find((f) => entity && f.entity !== entity);
+  const meta: React.ReactNode[] = [];
+  let body: React.ReactNode;
+  if (d.kind === "end" && old && by) {
+    body = (
+      <>
+        <div className="rv-er-old">{old.value}</div>
+        <div>{by.value}</div>
+      </>
+    );
+    meta.push(`${humanize(old.predicate)} · ${when(old.valid_from)} → ${when(by.valid_from)}`);
+  } else if (d.kind === "link" && keep && dup) {
+    body = <div>{keep.value}</div>;
+    meta.push(`${humanize(keep.predicate)} · same as “${clip(dup.value)}”`);
+  } else if (d.kind === "name" && named) {
+    body = <div>{named.value}</div>;
+    meta.push(
+      x.same.some((s) => s.facts.some((f) => f.role !== named.role)) || named.role === "name"
+        ? "its display name, and found by it"
+        : "another name it goes by",
+    );
+  } else {
+    body = <div>{d.summary}</div>;
+  }
+  if (elsewhere)
+    meta.push(
+      <button key="elsewhere" className="link mono" onClick={() => onFocus(entityFocus(elsewhere.entity))}>
+        {elsewhere.entity}
+      </button>,
+    );
+  if (twice > 0) meta.push(`suggested ${twice + 1} times`);
+  if (d.why) meta.push(`Why: ${d.why}`);
+  const v = dreamVerb(d);
+  const [statusWord] = DREAM_STATUS[d.status];
+  return (
+    <div className={`rv-er rv-er-${d.status}`}>
+      <div className="rv-er-kind">
+        <Icon name={v.icon} size={13} /> {v.label}
+      </div>
+      <div className="rv-er-main">
+        <div className="rv-er-body">{body}</div>
+        <div className="muted rv-small rv-er-meta">
+          {meta.map((m, i) => (
+            <span key={i}>
+              {i > 0 && " · "}
+              {m}
+            </span>
+          ))}
+        </div>
+        {d.status !== "waiting" && (
+          <div className="muted rv-small rv-er-meta">
+            {d.reviewed ? (
+              <>
+                {REVIEWED[d.reviewed.action] ?? d.reviewed.action} by <Who user={d.reviewed.by} me={me} />{" "}
+                {ago(d.reviewed.at)}
+              </>
+            ) : d.status === "released" ? (
+              "Let go: what it rested on was forgotten or no longer stands"
+            ) : (
+              <>
+                {statusWord.charAt(0).toUpperCase() + statusWord.slice(1)} by{" "}
+                {d.kind === "share" ? "the memory" : "the dream"} {ago(d.at)}
+                {d.kind === "prune" && d.undo_until && d.can_undo
+                  ? ` · can be undone until ${when(d.undo_until)}`
+                  : ""}
+              </>
+            )}
+          </div>
+        )}
+        {err && (
+          <p className="error-text rv-small" role="alert">
+            {err}
+          </p>
+        )}
+      </div>
+      {writes && (
+        <div className="rv-er-actions">
+          {d.status === "waiting" ? (
+            <>
+              {d.can_dismiss && (
+                <button
+                  className="icon-btn rv-er-btn"
+                  aria-label="Dismiss"
+                  title="Dismiss: the dream won't suggest it again"
+                  disabled={busy !== null || cardBusy}
+                  onClick={() => act("dismiss")}
+                >
+                  <Icon name="close" size={14} />
+                </button>
+              )}
+              {d.can_apply && (
+                <button
+                  className="icon-btn rv-er-btn rv-er-apply"
+                  aria-label="Apply"
+                  title={twice > 0 ? "Apply (once; the repeats are dismissed)" : "Apply"}
+                  disabled={busy !== null || cardBusy}
+                  onClick={() => act("apply")}
+                >
+                  <Icon name="check" size={14} />
+                </button>
+              )}
+            </>
+          ) : d.can_undo ? (
+            <button className="btn" disabled={busy !== null} onClick={() => act("undo")}>
+              <Icon name="history" size={13} /> {busy === "undo" ? "Undoing…" : "Undo"}
+            </button>
+          ) : d.can_apply ? (
+            <button className="btn" disabled={busy !== null} onClick={() => act("apply")}>
+              <Icon name="check" size={13} /> {busy === "apply" ? "Applying…" : "Apply"}
+            </button>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ---------- needs you ---------- */
 
 function NeedsYou({
@@ -551,7 +908,6 @@ function NeedsYou({
   const first = dream.data?.decisions ?? [];
   const fresh = [...first, ...more.pages.filter((d) => !first.some((w) => w.id === d.id))];
   const waiting = [...fresh, ...decided.filter((d) => !fresh.some((w) => w.id === d.id))];
-  const cards = sameSuggestions(waiting);
   const waitingN = Math.max(dream.data?.counts.waiting ?? 0, fresh.length);
   const showMore = () => {
     if (!more.next) return;
@@ -585,89 +941,61 @@ function NeedsYou({
           : "When a change waits for your approval, the dream isn't sure of something, or two sources disagree about what you own, it shows here."}
       </EmptyState>
     );
+  // Everything waiting, by the thing it changes: what waits on the reader as an owner first, then what disagrees about
+  // what they own, then what the dream wasn't sure of.
+  const groups = byEntity<Pending>([
+    ...mine.map((p): Pending => ({ t: "proposal", p })),
+    ...mineToSettle.map((row): Pending => ({ t: "conflict", row })),
+    ...(admin ? dreamItems(waiting) : []),
+  ]);
+  const changesN = mine.length + ownN + (admin ? waitingN : 0);
   return (
     <div className="rv-needs">
-      {(proposalsLoading || mine.length > 0) && (
-        <div className="rv-group">
-          <div className="h-section">Changes waiting for your approval</div>
-          {proposalsLoading ? (
-            <Skeleton rows={2} title={false} />
-          ) : (
-            <div className="card rv-rows">
-              {mine.map((p) => (
-                <ProposalRow key={p.id} p={p} me={me} onFocus={onFocus} />
-              ))}
-            </div>
-          )}
-        </div>
+      {admin && dream.error && !dream.data && (
+        <ErrorState message={dream.error} onRetry={dream.reload} />
       )}
-      {admin && (waiting.length > 0 || !dream.data) && (
-        <div className="rv-group">
-          <div className="h-section">
-            The dream wasn't sure
-            {waitingN > 0 && <span className="count">{waitingN.toLocaleString()}</span>}
-          </div>
+      {loading && groups.length === 0 ? (
+        <Skeleton rows={3} title={false} />
+      ) : (
+        <>
           <p className="muted rv-small rv-group-lede">
-            These aren't applied. Apply one if it's right; dismiss it and the dream won't suggest
-            it again.
-            {waitingN > fresh.length &&
-              ` Showing the newest ${fresh.length.toLocaleString()} of ${waitingN.toLocaleString()}.`}
+            {changesN.toLocaleString()} {changesN === 1 ? "change" : "changes"}, by the thing each changes.
+            Apply or dismiss each on its own, or all of a thing's at once; a dismissed suggestion isn't made
+            again.
+            {admin &&
+              waitingN > fresh.length &&
+              ` Showing the newest ${fresh.length.toLocaleString()} of the dream's ${waitingN.toLocaleString()}.`}
           </p>
-          {dream.error && !dream.data ? (
-            <ErrorState message={dream.error} onRetry={dream.reload} />
-          ) : !dream.data ? (
-            <Skeleton rows={2} title={false} />
-          ) : (
-            <div className="rv-dreams">
-              {cards.map(([d, ...same]) => (
-                <DreamCard
-                  key={d.id}
-                  sel={sel}
-                  d={d}
-                  same={same}
-                  me={me}
-                  onChanged={onChanged}
-                  onDone={(x) => setDecided((ds) => [...ds.filter((y) => y.id !== x.id), x])}
-                  onFocus={onFocus}
-                />
-              ))}
-              {more.next && (
-                <button className="btn rv-more" disabled={more.loading} onClick={showMore}>
-                  {more.loading ? "Loading…" : "Show more"}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-      )}
-      {(!conflicts.data || mineToSettle.length > 0) && (
-        <div className="rv-group">
-          <div className="h-section">
-            Facts that disagree about what you own
-            {ownN > 0 && <span className="count">{ownN.toLocaleString()}</span>}
-            {ownN > mineToSettle.length && (
-              <button className="link rv-small rv-group-more" onClick={() => onSeeConflicts(true)}>
-                all {ownN.toLocaleString()}
+          <div className="rv-ents">
+            {groups.map(([e, items]) => (
+              <EntityCard
+                key={e || "-"}
+                sel={sel}
+                entity={e}
+                items={items}
+                me={me}
+                schema={schema}
+                onChanged={onChanged}
+                onDone={(x) => setDecided((ds) => [...ds.filter((y) => y.id !== x.id), x])}
+                onFocus={onFocus}
+              />
+            ))}
+            {admin && more.next && (
+              <button className="btn rv-more" disabled={more.loading} onClick={showMore}>
+                {more.loading ? "Loading…" : "Show more"}
               </button>
             )}
           </div>
-          {!conflicts.data ? (
-            <Skeleton rows={2} title={false} />
-          ) : (
-            <div className="card rv-rows rv-conflict-rows">
-              {mineToSettle.map((c) => (
-                <ConflictRowView
-                  key={`${c.entity}\u001f${c.predicate}`}
-                  sel={sel}
-                  row={c}
-                  me={me}
-                  schema={schema}
-                  onFocus={onFocus}
-                />
-              ))}
-            </div>
+          {ownN > mineToSettle.length && (
+            <p className="muted rv-small">
+              {ownN.toLocaleString()} conflicts on what you own; this shows the first{" "}
+              {mineToSettle.length}.{" "}
+              <button className="link" onClick={() => onSeeConflicts(true)}>
+                See them all
+              </button>
+            </p>
           )}
-        </div>
+        </>
       )}
       {!loading && others}
     </div>
@@ -932,9 +1260,18 @@ function DreamList({
             : "Once enough new facts arrive, the dream tidies the memory and what it did shows here."}
         </EmptyState>
       ) : (
-        <div className="rv-dreams">
-          {all.map((d) => (
-            <DreamCard key={d.id} sel={sel} d={d} me={me} onChanged={onChanged} onDone={done} onFocus={onFocus} />
+        <div className="rv-ents">
+          {byEntity(dreamItems(all)).map(([e, items]) => (
+            <EntityCard
+              key={e || "-"}
+              sel={sel}
+              entity={e}
+              items={items}
+              me={me}
+              onChanged={onChanged}
+              onDone={done}
+              onFocus={onFocus}
+            />
           ))}
           {next && (
             <button className="btn rv-more" disabled={state.loading} onClick={() => load(next)}>
@@ -975,18 +1312,22 @@ const ROLE: Record<string, string> = {
 const REVIEWED: Record<string, string> = { apply: "Applied", undo: "Undone", dismiss: "Dismissed" };
 
 /**
- * Waiting decisions as cards, in order: those that would do exactly the same (the same kind, on the same things, with
- * the same values, as two notes each giving a thing one alias make) share the first one's card, and stay on it once
- * the card decided them all.
+ * Decisions as rows, in order: those that would do exactly the same (the same kind, on the same things, with the same
+ * values, as two notes each giving a thing one alias make) share the first one's row, and stay on it once the row
+ * decided them all. A name given a thing as its display name and as another name it goes by does the same either way
+ * (a search for it finds the thing): one row, the display name leading.
  */
 export function sameSuggestions(ds: DreamDecision[]): [DreamDecision, ...DreamDecision[]][] {
   const cards: [DreamDecision, ...DreamDecision[]][] = [];
   const byKey = new Map<string, DreamDecision[]>();
   const squash = (v: string) => v.trim().toLowerCase().replace(/[\s_-]+/g, " ");
+  const role = (d: DreamDecision, r: string) => (d.kind === "name" && r === "alias" ? "name" : r);
   for (const d of ds) {
     const key =
       d.facts.length > 0
-        ? [d.kind, ...d.facts.map((f) => `${f.role}\n${f.entity}\n${squash(f.value)}`).sort()].join("\n\n")
+        ? [d.kind, ...d.facts.map((f) => `${role(d, f.role)}\n${f.entity}\n${squash(f.value)}`).sort()].join(
+            "\n\n",
+          )
         : null;
     const card = key === null ? undefined : byKey.get(key);
     if (card) card.push(d);
@@ -996,7 +1337,10 @@ export function sameSuggestions(ds: DreamDecision[]): [DreamDecision, ...DreamDe
       if (key !== null) byKey.set(key, fresh);
     }
   }
-  return cards;
+  return cards.map((c) => {
+    const i = c.findIndex((d) => d.facts.some((f) => f.role === "name"));
+    return i > 0 ? [c[i]!, ...c.filter((_, j) => j !== i)] : c;
+  });
 }
 
 /**
@@ -1400,12 +1744,15 @@ function ConflictRowView({
   row,
   me,
   schema,
+  inEntity = false,
   onFocus,
 }: {
   sel: Selection;
   row: ConflictRow;
   me?: string;
   schema?: Map<string, OrgType>;
+  /** In its entity's card, which names the entity. */
+  inEntity?: boolean;
   onFocus: (f: Focus) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -1432,9 +1779,15 @@ function ConflictRowView({
         <Icon name={open ? "down" : "chevron"} size={13} />
         <div className="list-main">
           <div className="list-title">
-            <span className="mono" title={row.entity}>
-              {row.entity}
-            </span>{" "}
+            {inEntity ? (
+              <span className="rv-er-kind rv-er-kind-inline">
+                <Icon name="compare" size={13} /> Disagree
+              </span>
+            ) : (
+              <span className="mono" title={row.entity}>
+                {row.entity}
+              </span>
+            )}{" "}
             <span className="rv-pred" title={row.predicate}>
               {humanize(row.predicate)}
             </span>
