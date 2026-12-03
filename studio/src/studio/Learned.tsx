@@ -526,25 +526,24 @@ function Trail<T>({
  * the repository's documents it was compiled from, or the admin who wrote it. Never "0 runs": a note with no runs
  * says where it came from instead.
  */
-/** What last wrote a lesson's note, said beside its date: "learned from 11 runs", "tidied by curation". */
+/** What last wrote a lesson's note, said beside its date: "learned from past sessions", "tidied by curation". */
 function lastWrite(l: Lesson, seeded?: string): { text: string; why: string } {
-  const runs = (n: number) => (n ? ` from ${plural(n, "run")}` : " from runs");
   switch (l.wrote?.by) {
     case "compiled":
       return { text: "compiled from the repo's docs", why: `Compiled from ${seeded ?? "a repository"}'s docs and pull requests` };
     case "learned":
-      return { text: `learned${runs(l.wrote.runs)}`, why: "Written whole from the runs of this kind of task" };
+      return { text: "learned from past sessions", why: "Written whole from past sessions of this kind of task" };
     case "edited":
-      return { text: `updated${runs(l.wrote.runs)}`, why: "Updated from the runs of this kind of task" };
+      return { text: "updated from new sessions", why: "Updated from new sessions of this kind of task" };
     case "trial":
       return {
-        text: `rewritten${runs(l.wrote.runs)}`,
-        why: "A rewrite from runs that did better than the advice it replaced, in a trial over real sessions,",
+        text: "rewritten after a trial",
+        why: "A rewrite that did better than the advice it replaced, in a trial over real sessions,",
       };
     case "tidied":
       return {
         text: "tidied by curation",
-        why: "Tidied, with no new runs: items agents were doing anyway, or past its length budget, were dropped",
+        why: "Tidied, with no new sessions: items agents were doing anyway, or past its length budget, were dropped",
       };
     case "admin":
       return { text: "written by an admin", why: "Written by an org admin" };
@@ -567,8 +566,10 @@ function Provenance({
   onToggle: () => void;
 }) {
   const f = l.learned_from;
+  // Counted in sessions, as the trail lists them: a session holds one run per graded request, which read as missing rows.
+  const sessions = f.trail.length + f.more + (f.cut ?? 0) + f.hidden;
   // Runs sorted under its kind of task: they didn't write this note (documents or an admin did), they are runs of it.
-  const since = f.runs ? ` · ${plural(f.runs, "run")} of this task` : "";
+  const since = sessions ? ` · ${plural(sessions, "session")} of this task` : "";
   if (l.written_by || seeded) {
     const text = l.written_by ? `Written by an admin: ${l.written_by.label}` : `Compiled from ${seeded}'s docs and pull requests`;
     const icon = l.written_by ? "notes" : "doc";
@@ -592,17 +593,16 @@ function Provenance({
     return (
       <span className="lr-prov-text">
         <Icon name="history" size={13} />
-        <span>Learned from earlier runs</span>
+        <span>Learned from earlier sessions</span>
       </span>
     );
   return (
     <button className="lr-prov-btn" aria-expanded={open} onClick={onToggle} disabled={!f.trail.length && !f.cut}>
       <Icon name="history" size={13} />
       <span>
-        Learned from <b className="lr-prov-n">{f.runs}</b> {f.runs === 1 ? "run" : "runs"}
+        Learned from <b className="lr-prov-n">{sessions}</b> {sessions === 1 ? "session" : "sessions"}
         {f.people > 1 ? ` · ${f.people} people` : ""}
       </span>
-      <Dots ok={f.right} bad={f.wrong} other={f.runs - f.right - f.wrong} />
       {(f.trail.length > 0 || !!f.cut) && <Icon name="down" size={12} className="lr-prov-chev" />}
     </button>
   );
@@ -730,7 +730,7 @@ function LessonCard({
             whole={whole && (() => whole().then((w) => w?.learned_from.trail))}
             hidden={others(f.hidden, "run")}
             more={f.more}
-            empty="No runs left in the log."
+            empty="No sessions left in the log."
             render={(e) => <FromRow key={e.id} e={e} me={me} onTrace={onTrace} />}
           />
         </div>
