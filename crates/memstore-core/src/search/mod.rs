@@ -165,7 +165,7 @@ impl std::fmt::Display for VecKind {
 ///
 /// IVF_RQ is smaller and quicker, but on its own it ranks further from the exact order than IVF_SQ does, so it is
 /// off. Measured on 115k real 1,536-dimension embeddings, every partition probed:
-/// - index cache a row: IVF_SQ 1,556 bytes plus its chunks' room ([`cache::unseen_bytes`]); IVF_RQ 838 at 4 bits,
+/// - index cache a row: IVF_SQ 1,556 bytes (and its partition's chunk room, until it was given back: [`cache::fit`]); IVF_RQ 838 at 4 bits,
 ///   450 at 2;
 /// - a search: IVF_SQ 51 ms, IVF_RQ 6–7 ms;
 /// - recall@15 against the exact nearest: IVF_SQ 0.989–0.993, IVF_RQ 0.978 at 4 bits, 0.985 at 5, 0.956 at 2. On
@@ -2013,7 +2013,8 @@ pub enum Tidy {
 ///
 /// The vector index keeps one delta beside its settled segment (`AMPUP_MEMORY_INDEX_MAX_VECTOR_SEGMENTS`, 2): a
 /// second is merged into the first at once. A search probes every partition of every segment, and each partition a segment has is a cache entry
-/// carrying room for 1,024 chunks however few rows it holds (`cache::unseen_bytes`, about 250 KB): a delta
+/// carrying room for 1,024 chunks however few rows it holds (`cache::unseen_bytes`, about 250 KB, since given back as
+/// a partition is kept: `cache::fit`): a delta
 /// of a few dozen rows over 644 partitions weighed 160 MB in the index cache, and four of them, as an index
 /// waited to merge, 640 MB beside the settled segment, each read from object storage partition by partition on
 /// its first search. Merging the deltas rewrites only their own rows (the settled segment is left alone), a few
