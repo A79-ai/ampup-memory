@@ -2082,7 +2082,7 @@ pub async fn tidy_night(store: &Store, scope: &Scope) -> Result<(usize, usize, u
         };
         dropped += drop_duplicates(&mut ds, FACT_KEY).await?;
         let (m, c) = tidy(&mut ds, Tidy::Night).await?;
-        merged += m;
+        merged += m + usize::from(split_lopsided(&mut ds).await?);
         compacted += usize::from(c);
     }
     if merged + compacted + dropped > 0 {
@@ -2142,6 +2142,105 @@ async fn merge(ds: &mut Dataset, uri: &str, name: &str, n: usize, take: usize) -
         t0.elapsed().as_millis()
     );
     Ok(())
+}
+
+/// Splits the vector index's oversized IVF partitions, the nightly window's last step for a facts index
+/// ([`tidy_night`]). A vector index keeps the centroids it was trained with when its part was small: every row
+/// added since went to the nearest of them, and a merge keeps them. A production deployment's org facts (941k rows)
+/// held 681k rows in one of 69 partitions, a team's 485k of 498k in one: a search probes every partition, so each
+/// is one entry of the index cache, and that one weighed 1.05 GB (0.75 GB). Training the index again
+/// (`create_index`) holds about 22 KB a row, 20 GB for those facts, twice a worker's memory.
+///
+/// Lance's own optimize, with no count of segments to merge, splits each partition past 4 times its target
+/// (8,192 rows for IVF_SQ) into partitions of about the target: new centroids for it trained on 256 of its rows
+/// each, then its rows and its 64 nearest partitions' read again 32 MB of vectors at a time and assigned anew.
+/// The SQ codes don't change and every partition is still probed, so a search finds the same rows at the same
+/// distances (rows tied at one distance may come in another order). On 940k rows with 610k in one partition, one
+/// pass took 24 s and peaked at 3.3-4.0 GB, most of it that partition read whole. The rows a split takes from the nearest partitions can leave one of the new partitions oversized in turn, so it goes again,
+/// up to [`SPLIT_PASSES`] times. Partitions that aren't oversized are left as they are (that optimize would
+/// otherwise join small ones): it runs only while the largest partition holds more than
+/// `AMPUP_MEMORY_INDEX_SPLIT_ROWS` rows (default and least that threshold, 32,768; 0 never). A split that fails is
+/// logged, not returned: the index stays as it was until the next night. Returns whether it
+/// split.
+pub(crate) async fn split_lopsided(ds: &mut Dataset) -> Result<bool> {
+    let least = lance_index::MAX_PARTITION_SIZE_FACTOR * IndexType::IvfSq.target_partition_size();
+    let most = match index_knob("SPLIT_ROWS", least) {
+        0 => return Ok(false),
+        n => n.max(least),
+    };
+    let uri = ds.uri().to_string();
+    let mut split = false;
+    for pass in 1..=SPLIT_PASSES {
+        let Some(before) = partition_rows(ds)
+            .await?
+            .filter(|(largest, ..)| *largest > most)
+        else {
+            break;
+        };
+        let t0 = std::time::Instant::now();
+        let done = retrying(&format!("split index vec of {uri}"), || {
+            let ds = ds.clone();
+            async move {
+                let mut ds = at_newest(ds).await?;
+                // An attempt whose reply was lost may have split it already.
+                if partition_rows(&ds)
+                    .await?
+                    .is_some_and(|(largest, ..)| largest > most)
+                {
+                    ds.optimize_indices(
+                        &lance_index::optimize::OptimizeOptions::new()
+                            .index_names(vec!["vec".into()]),
+                    )
+                    .await?;
+                }
+                Ok(ds)
+            }
+        })
+        .await;
+        // A failed split leaves the index as it was: the night's other work (the merges already committed, the
+        // passages' tidy) goes on, and the next night tries again.
+        match done {
+            Ok(d) => *ds = d,
+            Err(e) => {
+                eprintln!("memstore: splitting index vec of {uri} failed (left as it was): {e:#}");
+                break;
+            }
+        }
+        split = true;
+        let after = partition_rows(ds).await?.unwrap_or_default();
+        eprintln!(
+            "memstore: split index vec of {uri} (pass {pass}): largest partition {} of {} rows over {} partitions, \
+             now {} of {} over {}, in {} ms",
+            before.0,
+            before.1,
+            before.2,
+            after.0,
+            after.1,
+            after.2,
+            t0.elapsed().as_millis()
+        );
+    }
+    Ok(split)
+}
+/// Most splits of a vector index's partitions a night ([`split_lopsided`]).
+const SPLIT_PASSES: usize = 4;
+
+/// The vector index's largest IVF partition, rows and partitions (the most of any segment's), as its segments'
+/// metadata lists them; None without one.
+async fn partition_rows(ds: &Dataset) -> Result<Option<(usize, usize, usize)>> {
+    use lance::index::DatasetIndexInternalExt;
+    let mut found = None;
+    for i in ds.load_indices().await?.iter().filter(|i| i.name == "vec") {
+        let index = ds
+            .open_vector_index("vec", &i.uuid, &lance_index::metrics::NoOpMetricsCollector)
+            .await?;
+        let partitions = index.ivf_model().num_partitions();
+        let sizes = (0..partitions).map(|p| index.partition_size(p));
+        let (largest, rows) = sizes.fold((0, 0), |(l, r), n| (l.max(n), r + n));
+        let (l, r, p) = found.get_or_insert((0, 0, 0));
+        (*l, *r, *p) = (largest.max(*l), rows.max(*r), partitions.max(*p));
+    }
+    Ok(found)
 }
 
 /// The columns that tell one fact row of the index from another, and one passage row.
