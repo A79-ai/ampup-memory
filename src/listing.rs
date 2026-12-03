@@ -27,13 +27,13 @@
 //! rather than one learned from runs carries `written_by` (`crate::advice::write_admin`): the label they gave.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::browse::{bad, episodes, fact_json, once_each};
+use crate::browse::{bad, episode_sources_where, fact_json, once_each};
 use crate::search::{Cited, Col, Filter, Lit, Op};
 use crate::{Fact, Principal, Session, Store};
 
@@ -158,12 +158,11 @@ pub async fn facts(
     let notes = req["notes"].as_bool() != Some(false);
     let (limit, after) = (limit(req, MAX_FACTS)?, cursor(req)?);
 
-    // The episodes the caller may read, for the sources filter and to say what each fact cites.
-    let eps = episodes(store, session, who).await?;
-    let eps: BTreeMap<String, String> =
-        crate::running::cpu(eps.len() >= crate::running::CPU_ROWS, || {
-            eps.into_iter().map(|e| (e.id, e.source)).collect()
-        });
+    // The episodes table as read, for the sources filter and to say what each fact on the page cites: only the
+    // episodes those need are taken from it ([`episode_sources_where`]), not every one the memory holds.
+    let files = store.episode_files(session.scope()).await?;
+    crate::phases::mark("episode files read");
+    let many_episodes = crate::browse::many_rows(&files);
 
     // What the index can narrow on goes into one filter; the rest is checked on what comes back.
     let mut all = vec![];
@@ -194,12 +193,18 @@ pub async fn facts(
         "ended" => all.push(Filter::NotNull(Col::ValidTo)),
         _ => {}
     }
+    // A source no episode the caller may read came from: none of its facts can be read.
+    let mut no_source = false;
     if !prefixes.is_empty() {
-        let ids: BTreeSet<String> = eps
-            .iter()
-            .filter(|(_, s)| prefixes.iter().any(|p| s.starts_with(p.as_str())))
-            .map(|(id, _)| id.clone())
-            .collect();
+        let ids: BTreeSet<String> = crate::running::cpu(many_episodes, || {
+            episode_sources_where(&files, session, who, |_, s| {
+                prefixes.iter().any(|p| s.starts_with(p.as_str()))
+            })
+        })
+        .into_keys()
+        .collect();
+        crate::phases::mark("source episodes found");
+        no_source = ids.is_empty();
         all.push(Filter::Cites(Cited {
             label: format!("source {}", prefixes.join(" ")),
             ids: Arc::new(ids),
@@ -208,7 +213,9 @@ pub async fn facts(
     // With nothing to narrow on, a page reads every fact the caller may: a listing of every fact as the Explorer's
     // are, so it waits its turn as they do ([`crate::browse::whole_listing_turn`]), and holds each fact shared with
     // the store's decoded rows rather than a copy of every one ([`Session::read_shared`]).
-    let (found, _turn): (Vec<Arc<Fact>>, _) = if all.is_empty() {
+    let (found, _turn): (Vec<Arc<Fact>>, _) = if no_source {
+        (vec![], None)
+    } else if all.is_empty() {
         let turn = crate::browse::whole_listing_turn().await?;
         let rows = store.fact_rows(&session.scope().namespace()).await?;
         let found = crate::running::cpu(rows.len() >= crate::running::CPU_ROWS, || {
@@ -222,12 +229,12 @@ pub async fn facts(
         (found.into_iter().map(Arc::new).collect(), None)
     };
     crate::phases::mark("facts read");
-    // What follows passes over every fact read, seconds of CPU on a large org (Home's week reads a month of them): off
-    // the async workers ([`crate::running::cpu`]).
-    let many = found.len() >= crate::running::CPU_ROWS;
+    // What follows passes over every fact read, seconds of CPU on a large org (Home's week reads a month of them), and
+    // over the episodes table for the page's sources: off the async workers ([`crate::running::cpu`]).
+    let many = found.len() >= crate::running::CPU_ROWS || many_episodes;
     let page = crate::running::cpu(many, || {
         page_of(
-            found, session, who, req, &eps, notes, &types, &text, oldest, &after, limit,
+            found, session, who, req, &files, notes, &types, &text, oldest, &after, limit,
         )
     });
     crate::phases::mark("page cut");
@@ -241,7 +248,7 @@ fn page_of(
     session: &Session,
     who: &Principal,
     req: &Value,
-    eps: &BTreeMap<String, String>,
+    files: &HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
     notes: bool,
     types: &[String],
     text: &Option<String>,
@@ -317,6 +324,12 @@ fn page_of(
                 .map(|f| format!("{}:{}", f.valid_from, f.fact_id))
         })
         .flatten();
+    // The sources of the episodes the page cites, those the caller may read.
+    let cited: HashSet<&str> = facts
+        .iter()
+        .flat_map(|f| f.source_episodes.iter().map(String::as_str))
+        .collect();
+    let eps = episode_sources_where(files, session, who, |e, _| cited.contains(e));
     let page: Vec<Value> = facts
         .iter()
         .map(|f| {

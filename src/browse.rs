@@ -414,13 +414,13 @@ impl Narrow {
         mut facts: Vec<Arc<Fact>>,
     ) -> Result<Vec<Arc<Fact>>> {
         if !self.from.is_empty() {
-            let from: std::collections::HashSet<String> = episodes(store, session, who)
-                .await?
-                .into_iter()
-                .filter(|e| self.from.iter().any(|p| e.source.starts_with(p.as_str())))
-                .map(|e| e.id)
-                .collect();
-            facts.retain(|f| f.source_episodes.iter().any(|e| from.contains(e)));
+            let files = store.episode_files(session.scope()).await?;
+            let from: BTreeMap<String, String> = crate::running::cpu(many_rows(&files), || {
+                episode_sources_where(&files, session, who, |_, s| {
+                    self.from.iter().any(|p| s.starts_with(p.as_str()))
+                })
+            });
+            facts.retain(|f| f.source_episodes.iter().any(|e| from.contains_key(e)));
         }
         if let Some(user) = &self.by {
             let log = crate::qa_log::list(store, session.scope(), None).await?;
@@ -1819,6 +1819,49 @@ pub(crate) fn episodes_in(
         }
     }
     out.into_values().collect()
+}
+
+/// Whether the episodes table as read holds enough rows that a pass over it should leave the async workers
+/// ([`crate::running::cpu`]).
+pub(crate) fn many_rows(
+    files: &std::collections::HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
+) -> bool {
+    files
+        .values()
+        .flat_map(|bs| bs.iter())
+        .map(|b| b.num_rows())
+        .sum::<usize>()
+        >= crate::running::CPU_ROWS
+}
+
+/// The episodes of [`episodes_in`] that `keep` takes, by id and source: each id once, with its source. Rows are
+/// tested as they lie in the table and only those kept are copied out, so a reader that wants a few (a source's, or
+/// the ones a page of facts cites) doesn't pay for a copy of every episode the memory holds.
+pub(crate) fn episode_sources_where(
+    files: &std::collections::HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
+    session: &Session,
+    who: &Principal,
+    keep: impl Fn(&str, &str) -> bool,
+) -> BTreeMap<String, String> {
+    use arrow_array::cast::AsArray;
+    let vis = session.vis();
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for b in files.values().flat_map(|bs| bs.iter()) {
+        let col = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+        let (commit, id, source) = (col("commit_id"), col("episode_id"), col("source"));
+        for i in 0..b.num_rows() {
+            let (e, s) = (id.value(i), source.value(i));
+            if out.contains_key(e)
+                || !keep(e, s)
+                || !vis.committed.contains(commit.value(i))
+                || !vis.can_see_episode(e, who)
+            {
+                continue;
+            }
+            out.insert(e.to_string(), s.to_string());
+        }
+    }
+    out
 }
 
 /// Browsing a [`Store`]'s scopes (an inherent impl until the store moved to memstore-core).

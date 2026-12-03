@@ -3451,8 +3451,10 @@ pub async fn scan_each(
     mut each: impl FnMut(String, Fact),
 ) -> Result<()> {
     let index = open_cached(store, scope).await?;
+    crate::phases::mark("fact index open");
     let (current, tail) = store.fact_files(scope, &index.held).await?;
     let current = index.trusted(current);
+    crate::phases::mark("fact files listed");
     let sql = filter.to_sql();
     let parts = [Some(&index.open), history.then_some(&index.closed)];
     for ds in parts.into_iter().flatten().flatten() {
@@ -3502,7 +3504,9 @@ pub async fn scan_each(
                     }
                 }
             }
+            crate::phases::mark("sources scanned");
             let rows = keyed_rows(ds, ids.clone()).await?;
+            crate::phases::mark("cited rows taken");
             for id in &ids {
                 let r = &rows[id];
                 if current.contains(&*r.file) && filter.matches(&r.fact) {
@@ -3535,6 +3539,7 @@ pub async fn scan_each(
             }
         }
     }
+    crate::phases::mark("fact tail read");
     Ok(())
 }
 
