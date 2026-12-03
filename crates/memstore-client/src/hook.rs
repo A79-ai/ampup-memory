@@ -494,12 +494,7 @@ impl Client {
             && let Some(secs) = daily_cap(&text, retry_after)
         {
             self.back_off(secs);
-            return Err(Capped(format!(
-                "{}{path}: {status}: {}",
-                self.url,
-                text.chars().take(300).collect::<String>()
-            ))
-            .into());
+            return Err(Capped(format!("{}{path}: {status}{}", self.url, said_of(&text))).into());
         }
         // Down, busy, or signed out for now: worth sending again later, not before the memory said (`Retry-After`,
         // or the body's `retry_after_secs`).
@@ -508,21 +503,13 @@ impl Client {
                 serde_json::from_str::<Value>(&text).ok()?["retry_after_secs"].as_u64()
             });
             return Err(Unreached(
-                format!(
-                    "{}{path}: {status}: {}",
-                    self.url,
-                    text.chars().take(300).collect::<String>()
-                ),
+                format!("{}{path}: {status}{}", self.url, said_of(&text)),
                 said,
             )
             .into());
         }
         if !status.is_success() {
-            bail!(
-                "{}{path}: {status}: {}",
-                self.url,
-                text.chars().take(300).collect::<String>()
-            );
+            bail!("{}{path}: {status}{}", self.url, said_of(&text));
         }
         if text.trim().is_empty() {
             return Ok(None);
@@ -6071,4 +6058,21 @@ fn redact_piece(w: &str) -> (String, Named) {
         true => (w.replace(core, "[redacted]"), Named::No),
         false => (w.to_string(), Named::No),
     }
+}
+
+/// What a refusal's body says, for an error line (`: …`, or nothing): its JSON `error`, or its first 300 characters;
+/// never a page of HTML a proxy in front of the memory put in its place, which says nothing the status doesn't.
+fn said_of(text: &str) -> String {
+    let t = text.trim();
+    if let Some(e) = serde_json::from_str::<Value>(t)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_string))
+    {
+        return format!(": {e}");
+    }
+    let head = t.get(..t.len().min(200)).unwrap_or(t).to_ascii_lowercase();
+    if t.is_empty() || head.starts_with('<') || head.contains("<html") {
+        return String::new();
+    }
+    format!(": {}", t.chars().take(300).collect::<String>())
 }
