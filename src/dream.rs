@@ -2742,6 +2742,8 @@ async fn run_names<'a>(
     // This pass's alias groups: each name with the main it joined, and the names each main was given.
     let mut main_of: HashMap<usize, usize> = HashMap::new();
     let mut given: HashSet<(usize, usize)> = HashSet::new();
+    // The names this pass gave, as [`name_block`]s.
+    let mut named: HashSet<String> = HashSet::new();
     let shown_of =
         |n: &Named<'a>| -> Vec<&'a Fact> { n.facts.iter().take(LINES_PER_NAME).copied().collect() };
     let mut asked = vec![];
@@ -2899,8 +2901,14 @@ async fn run_names<'a>(
             for j in todo {
                 let m = &all[j];
                 // A name a person undid or dismissed for this thing, or one waiting for them, isn't given again.
-                if writes.blocked.contains(&name_block(c.id, &m.name)) {
+                let block = name_block(c.id, &m.name);
+                if writes.blocked.contains(&block) {
                     report.refused += 1;
+                    continue;
+                }
+                // Two of its names that read the same (two records each called "acme co webapp") give that name
+                // once: a second would be one more fact, and one more card to review, saying the same.
+                if !named.insert(block) {
                     continue;
                 }
                 // Its own name is its display name (`_name`); another's, another name it goes by (`_alias`).

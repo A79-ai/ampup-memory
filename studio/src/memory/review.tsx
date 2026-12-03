@@ -551,6 +551,7 @@ function NeedsYou({
   const first = dream.data?.decisions ?? [];
   const fresh = [...first, ...more.pages.filter((d) => !first.some((w) => w.id === d.id))];
   const waiting = [...fresh, ...decided.filter((d) => !fresh.some((w) => w.id === d.id))];
+  const cards = sameSuggestions(waiting);
   const waitingN = Math.max(dream.data?.counts.waiting ?? 0, fresh.length);
   const showMore = () => {
     if (!more.next) return;
@@ -618,11 +619,12 @@ function NeedsYou({
             <Skeleton rows={2} title={false} />
           ) : (
             <div className="rv-dreams">
-              {waiting.map((d) => (
+              {cards.map(([d, ...same]) => (
                 <DreamCard
                   key={d.id}
                   sel={sel}
                   d={d}
+                  same={same}
                   me={me}
                   onChanged={onChanged}
                   onDone={(x) => setDecided((ds) => [...ds.filter((y) => y.id !== x.id), x])}
@@ -973,12 +975,38 @@ const ROLE: Record<string, string> = {
 const REVIEWED: Record<string, string> = { apply: "Applied", undo: "Undone", dismiss: "Dismissed" };
 
 /**
+ * Waiting decisions as cards, in order: those that would do exactly the same (the same kind, on the same things, with
+ * the same values, as two notes each giving a thing one alias make) share the first one's card, and stay on it once
+ * the card decided them all.
+ */
+export function sameSuggestions(ds: DreamDecision[]): [DreamDecision, ...DreamDecision[]][] {
+  const cards: [DreamDecision, ...DreamDecision[]][] = [];
+  const byKey = new Map<string, DreamDecision[]>();
+  const squash = (v: string) => v.trim().toLowerCase().replace(/[\s_-]+/g, " ");
+  for (const d of ds) {
+    const key =
+      d.facts.length > 0
+        ? [d.kind, ...d.facts.map((f) => `${f.role}\n${f.entity}\n${squash(f.value)}`).sort()].join("\n\n")
+        : null;
+    const card = key === null ? undefined : byKey.get(key);
+    if (card) card.push(d);
+    else {
+      const fresh: [DreamDecision, ...DreamDecision[]] = [d];
+      cards.push(fresh);
+      if (key !== null) byKey.set(key, fresh);
+    }
+  }
+  return cards;
+}
+
+/**
  * One decision: what it did and why, the facts it rests on, and Undo (or Apply / Dismiss while it waits). Review's
  * lists and an entity's page (the decisions touching it) both show it.
  */
 export function DreamCard({
   sel,
   d: given,
+  same = [],
   me,
   onChanged,
   onDone,
@@ -986,6 +1014,9 @@ export function DreamCard({
 }: {
   sel: Selection;
   d: DreamDecision;
+  /** Waiting decisions that would do exactly what `d` does, from other facts saying the same ([`sameSuggestions`]):
+   * the card shows each fact; Apply applies `d` and dismisses them, Dismiss dismisses all. */
+  same?: DreamDecision[];
   me?: string;
   onChanged: () => void;
   /** The decision as it stands after this card applied, undid or dismissed it. */
@@ -996,25 +1027,28 @@ export function DreamCard({
   const [busy, setBusy] = useState<"undo" | "apply" | "dismiss" | null>(null);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => setD(given), [given]);
-  const act = (what: "undo" | "apply" | "dismiss") => {
+  // The others only while this one waits: once it is acted on, they were too.
+  const rest = d.status === "waiting" ? same.filter((s) => s.can_dismiss) : [];
+  const act = async (what: "undo" | "apply" | "dismiss") => {
     setBusy(what);
     setErr(null);
     const call =
       what === "undo" ? review.undoDream : what === "apply" ? review.applyDream : review.dismissDream;
-    call(sel, d.id).then(
-      (r) => {
-        const next = { ...d, ...r };
-        setD(next);
-        setBusy(null);
-        onDone?.(next);
-        onChanged();
-      },
-      (e: unknown) => {
-        setErr(errorOf(e));
-        setBusy(null);
-      },
-    );
+    try {
+      const next = { ...d, ...(await call(sel, d.id)) };
+      setD(next);
+      onDone?.(next);
+      // Once this one is decided the others are one too many: applied, they would only repeat it; dismissed, they
+      // go with it.
+      for (const s of rest) onDone?.({ ...s, ...(await review.dismissDream(sel, s.id)) });
+      onChanged();
+    } catch (e) {
+      setErr(errorOf(e));
+    } finally {
+      setBusy(null);
+    }
   };
+  const facts = [...d.facts, ...rest.flatMap((s) => s.facts)];
   const k = DREAM_KIND[d.kind];
   const [statusWord, statusClass] = DREAM_STATUS[d.status];
   return (
@@ -1035,9 +1069,15 @@ export function DreamCard({
           <span className="rv-why-label">Why</span> {d.why}
         </div>
       )}
-      {d.facts.length > 0 && (
+      {rest.length > 0 && (
+        <p className="muted rv-small rv-dream-same">
+          The dream suggested this {rest.length + 1} times, once for each fact below that says it.{" "}
+          {d.can_apply ? "Apply keeps one; " : ""}Dismiss drops them all.
+        </p>
+      )}
+      {facts.length > 0 && (
         <div className={`rv-dream-facts rv-df-${d.kind}`}>
-          {d.facts.map((f) => (
+          {facts.map((f) => (
             <div key={`${f.role}:${f.id}`} className={`rv-dfact rv-dfact-${f.role}`}>
               <span className="rv-dfact-role">{ROLE[f.role] ?? f.role}</span>
               <span className="rv-dfact-value">{f.value}</span>

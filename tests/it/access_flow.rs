@@ -1614,6 +1614,76 @@ impl Env {
     }
 }
 
+/// Two records under one name (`repo:acme_co_webapp` and `topic:acme_co_webapp`, both "acme co webapp") that a
+/// dream joins to a third (`repo:webapp`) give that third the name once: one `_alias` fact, one card to review,
+/// not one per record.
+#[tokio::test]
+async fn a_dream_gives_a_name_two_records_share_once() {
+    if !crate::own_process("access_flow::a_dream_gives_a_name_two_records_share_once") {
+        return;
+    }
+    let (url, _) = eager_model().await;
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_DREAM", "openai");
+        std::env::set_var("AMPUP_MEMORY_DREAM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_DREAM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_DREAM_MODEL", "stand-in");
+    }
+    let env = start().await;
+    let eng = "group:o1.eng";
+    env.note(
+        "2026-11-01",
+        "webapp runs the roleplays",
+        eng,
+        &[("repo:webapp", "how_it_works", "runs the roleplays")],
+    )
+    .await;
+    env.note(
+        "2026-11-02",
+        "acme co webapp deploys to gke",
+        eng,
+        &[("repo:acme_co_webapp", "deploy_target", "gke")],
+    )
+    .await;
+    env.note(
+        "2026-11-03",
+        "acme co webapp ships weekly",
+        eng,
+        &[("topic:acme_co_webapp", "decision", "ships weekly")],
+    )
+    .await;
+
+    let ex = memstore::extract::Extractor::dream_from_env()
+        .unwrap()
+        .unwrap();
+    let budget = memstore::dream::Budget::default();
+    let r = memstore::dream::pass(&env.store, &Scope::Org, &ex, &budget, false)
+        .await
+        .unwrap();
+
+    // Every name the pass gave, by the thing it went to: none twice.
+    let mut given: Vec<(String, String)> = r
+        .decisions
+        .iter()
+        .flat_map(|d| d["writes"].as_array().cloned().unwrap_or_default())
+        .filter(|w| w[2] == "_alias" || w[2] == "_name")
+        .map(|w| {
+            let squash = w[3]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .replace(['_', '-'], " ");
+            (w[1].as_str().unwrap().to_string(), squash)
+        })
+        .collect();
+    assert!(!given.is_empty(), "the dream named nothing: {r:?}");
+    let n = given.len();
+    given.sort();
+    given.dedup();
+    assert_eq!(given.len(), n, "a name given twice: {:?}", r.decisions);
+}
+
 /// A dream (`memstore::dream`) reads and changes only what one audience may read, whatever its model says. Two
 /// teams' memories and one person's private note all hold a value for the same thing; a model that wants to end and
 /// merge everything is asked about them. The model is never shown the private note, and never one team's facts with
