@@ -289,6 +289,54 @@ impl<T> RowCache<T> {
         let r = self.resident.lock().unwrap();
         (r.by.values().map(|w| w.rows.len()).sum(), r.bytes)
     }
+
+    /// The rows of `ds` that `keep` takes, by row id (ascending), from the fragments held whole, when every fragment
+    /// of `ds` is held with the deletions it has now applied, so the rows held are the rows a scan of `ds` reads:
+    /// None otherwise (a fragment not held, or rows deleted since one was read), and the caller reads `ds`. Each
+    /// fragment is gone through under the lock on its own, so a pass over a large part never holds it long.
+    pub fn whole_where(
+        &self,
+        ds: &Dataset,
+        keep: impl Fn(&T) -> bool,
+    ) -> Option<Vec<(u64, Arc<T>)>> {
+        if ds.manifest().uses_stable_row_ids() {
+            return None;
+        }
+        let frags = &ds.manifest().fragments;
+        let all: Vec<u64> = frags.iter().map(|f| f.id << 32).collect();
+        let keys = frag_keys(ds, &all);
+        let deletion = |f: &lance::table::format::Fragment| {
+            f.deletion_file.as_ref().map(|d| (d.id, d.read_version))
+        };
+        let held = |r: &Resident<T>, f: &lance::table::format::Fragment| {
+            keys.get(&f.id)
+                .and_then(|k| r.by.get(k))
+                .filter(|w| w.deletion == deletion(f))
+                .is_some()
+        };
+        {
+            let r = self.resident.lock().unwrap();
+            if !frags.iter().all(|f| held(&r, f)) {
+                return None;
+            }
+        }
+        let mut out = vec![];
+        for f in frags.iter() {
+            let r = self.resident.lock().unwrap();
+            if !held(&r, f) {
+                return None;
+            }
+            let w = &r.by[&keys[&f.id]];
+            out.extend(
+                w.rows
+                    .iter()
+                    .filter(|(_, v)| keep(v))
+                    .map(|(id, v)| (*id, v.clone())),
+            );
+        }
+        out.sort_unstable_by_key(|(id, _)| *id);
+        Some(out)
+    }
 }
 
 impl<T: Send + Sync + 'static> RowCache<T> {

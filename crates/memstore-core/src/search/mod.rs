@@ -3476,6 +3476,23 @@ pub async fn scan_each(
             continue;
         }
         if let Some(cited) = cites_of(filter) {
+            // The part's rows are held whole once read ([`hold_rows`]): the citing ones are picked from memory, not
+            // by a scan of the part's `sources` (on a large memory, its column was read from storage on each read).
+            let ids: HashSet<&str> = cited.ids.iter().map(String::as_str).collect();
+            if let Some(rows) = KEYED_ROWS.whole_where(ds, |r| {
+                r.fact
+                    .source_episodes
+                    .iter()
+                    .any(|e| ids.contains(e.as_str()))
+            }) {
+                crate::phases::mark("cited rows held");
+                for (_, r) in &rows {
+                    if current.contains(&*r.file) && filter.matches(&r.fact) {
+                        each(r.commit.to_string(), Fact::clone(&r.fact));
+                    }
+                }
+                continue;
+            }
             // SQL can't say "cites one of these episodes" (its `sources` is a list in a string), so the prefilter
             // passes every row and each would be decoded whole to be checked: every fact of a large org, 20-30 s for
             // a person's own facts (`browse facts` with `source`). Only `sources` is read instead, the citing rows
