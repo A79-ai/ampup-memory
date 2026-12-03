@@ -10643,8 +10643,11 @@ async fn skill_review_op(
             // Whether it is the list as memory stands now: a kept list is answered while the next is worked out
             // when a session, vote or skill came since (`rs::list`), and the page reads it again shortly
             // (`refreshing`), so a session that just ended shows on it.
+            // A page (`limit`) filters by `origin` itself, so it can count every origin for the Studio's type filter.
+            let paging = args["limit"].is_u64();
+            let listed = if paging { None } else { origin };
             let (out, now) =
-                crate::kept_answers::sharable(rs::list(store, session, who, origin, proposed_only))
+                crate::kept_answers::sharable(rs::list(store, session, who, listed, proposed_only))
                     .await;
             let out = out?;
             // A page of it (`limit`, from `offset`), where the caller asks for one: those that `q` names (in their
@@ -10655,8 +10658,12 @@ async fn skill_review_op(
             };
             let mut page = rs::page(
                 &out,
-                args["q"].as_str().unwrap_or_default(),
-                args["attention"].as_bool().unwrap_or(false),
+                rs::PageFilter {
+                    q: args["q"].as_str().unwrap_or_default(),
+                    attention: args["attention"].as_bool().unwrap_or(false),
+                    origin,
+                    source: args["source"].as_str(),
+                },
                 args["offset"].as_u64().unwrap_or(0) as usize,
                 limit.min(200) as usize,
                 may_review,

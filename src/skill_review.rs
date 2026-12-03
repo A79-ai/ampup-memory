@@ -199,14 +199,31 @@ pub fn frontmatter(md: &str) -> (Option<String>, Option<String>) {
         return (None, None);
     }
     let (mut name, mut description) = (None, None);
-    for l in lines {
+    let mut lines = lines.peekable();
+    while let Some(l) = lines.next() {
         if l.trim() == "---" {
             break;
         }
         let Some((k, v)) = l.split_once(':') else {
             continue;
         };
-        let v = v.trim().trim_matches('"').trim_matches('\'').trim();
+        let v = v.trim();
+        // A block scalar (`>`, `|`, `>-` …): its text is the indented lines under it, folded onto one line.
+        let block;
+        let v = if v.len() <= 2 && (v.starts_with('>') || v.starts_with('|')) {
+            let mut parts = vec![];
+            while let Some(n) = lines.next_if(|n| n.starts_with([' ', '\t']) || n.trim().is_empty())
+            {
+                if !n.trim().is_empty() {
+                    parts.push(n.trim());
+                }
+            }
+            block = parts.join(" ");
+            block.as_str()
+        } else {
+            v
+        };
+        let v = v.trim_matches('"').trim_matches('\'').trim();
         if v.is_empty() {
             continue;
         }
@@ -1014,14 +1031,30 @@ fn needs_attention(row: &Value) -> bool {
     p["verdict"] == "revise" && p["stale"] != true && p["pr"]["state"] != "merged"
 }
 
+/// What a [`page`] lists: the rows `q` names, with `attention` only those needing it, and of `origin` and `source`
+/// where they say one.
+pub struct PageFilter<'a> {
+    pub q: &'a str,
+    pub attention: bool,
+    pub origin: Option<Origin>,
+    pub source: Option<&'a str>,
+}
+
 /// A page of a [`list`]: the rows `q` names (in their name, title, description or repository, any case), those
 /// needing attention only with `attention`, in the order the page groups them (a repository's, by repository, then
 /// the compiled ones; the most used first in each, then by name), `limit` of them from `offset`. With the totals the
-/// tabs count: every skill, and those needing attention, of those `q` names.
+/// tabs count: every skill, and those needing attention, of those `q` names. With `origin`, only that origin's, and
+/// with `source`, only that source's (a repository's `OWNER/REPO`, else the origin: `compiled`, `imported`). The count
+/// of each origin (`origin_totals`) is of every one `q` names; of each source (`source_totals`), of those of `origin`;
+/// and the use totals (`uses_total`, …) of those the page lists (before `attention`), for the Studio's tiles.
 pub fn page(
     rows: &[Value],
-    q: &str,
-    attention: bool,
+    PageFilter {
+        q,
+        attention,
+        origin,
+        source,
+    }: PageFilter,
     offset: usize,
     limit: usize,
     may_review: bool,
@@ -1036,6 +1069,42 @@ pub fn page(
             })
     };
     let mut matched: Vec<&Value> = rows.iter().filter(named).collect();
+    let mut origin_totals = serde_json::Map::new();
+    for r in &matched {
+        if let Some(o) = r["origin"].as_str() {
+            let n = origin_totals.get(o).and_then(Value::as_u64).unwrap_or(0);
+            origin_totals.insert(o.to_string(), json!(n + 1));
+        }
+    }
+    if let Some(o) = origin {
+        matched.retain(|r| r["origin"].as_str().and_then(Origin::parse) == Some(o));
+    }
+    let source_of = |r: &Value| -> String {
+        r["repo"]
+            .as_str()
+            .or(r["origin"].as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut source_totals = serde_json::Map::new();
+    for r in &matched {
+        let n = source_totals
+            .get(&source_of(r))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        source_totals.insert(source_of(r), json!(n + 1));
+    }
+    if let Some(src) = source.filter(|s| !s.is_empty()) {
+        matched.retain(|r| source_of(r) == src);
+    }
+    let sum = |k: &str| -> u64 {
+        matched
+            .iter()
+            .map(|r| r["graded"][k].as_u64().unwrap_or(0))
+            .sum()
+    };
+    let (uses_total, recent_total) = (sum("uses"), sum("recent"));
+    let (succeeded_total, failed_total) = (sum("succeeded"), sum("failed"));
     let attention_total = matched.iter().filter(|r| needs_attention(r)).count();
     let total = matched.len();
     if attention {
@@ -1077,6 +1146,12 @@ pub fn page(
         "may_review": may_review,
         "total": total,
         "attention_total": attention_total,
+        "origin_totals": origin_totals,
+        "source_totals": source_totals,
+        "uses_total": uses_total,
+        "recent_total": recent_total,
+        "succeeded_total": succeeded_total,
+        "failed_total": failed_total,
         "repo_total": rows.iter().filter(|r| r["origin"] == "repo").count(),
         "next_offset": (next < shown).then_some(next),
     })
