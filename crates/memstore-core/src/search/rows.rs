@@ -217,6 +217,23 @@ impl<T> RowCache<T> {
         }
         let taken = missing.len();
         if !missing.is_empty() {
+            // Lance's take panics when every row asked for is in a fragment the part no longer has ([`keep_held`]):
+            // an error here instead, naming them.
+            if !ds.manifest().uses_stable_row_ids() {
+                let held: std::collections::HashSet<u64> =
+                    ds.manifest().fragments.iter().map(|f| f.id).collect();
+                let gone = missing
+                    .iter()
+                    .filter(|id| !held.contains(&(*id >> 32)))
+                    .count();
+                anyhow::ensure!(
+                    gone == 0,
+                    "{gone} of {} index rows asked of {} version {} are in fragments it no longer has",
+                    missing.len(),
+                    ds.uri(),
+                    ds.version().version
+                );
+            }
             let batch = ds
                 .take_rows(
                     &missing,
@@ -523,6 +540,77 @@ pub async fn ids(mut scan: Scanner) -> Result<Vec<(u64, Option<f32>)>> {
         }
     }
     Ok(out)
+}
+
+/// Drops from `ids` (a list an index of `ds` answered) the rows of fragments `ds` no longer has, and says how many it
+/// dropped. A vector index of a part has named rows of fragments its version no longer holds (on staging, org:ampup's
+/// facts, December 2026), and Lance's take of rows that are all in such fragments panics (`take.rs`'s
+/// `batches.pop().unwrap()`), failing the search. Those rows can't be read from this version, so they aren't
+/// candidates: the search goes on without them. The first time per part version, what the part and its indexes hold
+/// is logged, to find which index named them.
+pub fn keep_held(ds: &Dataset, ids: &mut Vec<(u64, Option<f32>)>) -> usize {
+    let m = ds.manifest();
+    if m.uses_stable_row_ids() || ids.is_empty() {
+        return 0;
+    }
+    let held: std::collections::HashSet<u64> = m.fragments.iter().map(|f| f.id).collect();
+    let before = ids.len();
+    let mut gone: Vec<u64> = vec![];
+    ids.retain(|(id, _)| {
+        let keep = held.contains(&(id >> 32));
+        if !keep {
+            gone.push(id >> 32);
+        }
+        keep
+    });
+    let dropped = before - ids.len();
+    if dropped > 0 {
+        gone.sort_unstable();
+        gone.dedup();
+        unheld_rows(ds, dropped, gone);
+    }
+    dropped
+}
+
+/// Logs, once per part version, the rows an index named in fragments the part doesn't hold ([`keep_held`]), with the
+/// part's fragments and each index's fragment bitmap.
+fn unheld_rows(ds: &Dataset, dropped: usize, gone: Vec<u64>) {
+    static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<(String, u64)>>> =
+        std::sync::LazyLock::new(Default::default);
+    let key = (ds.uri().to_string(), ds.version().version);
+    if !SEEN.lock().unwrap().insert(key.clone()) {
+        return;
+    }
+    let frags: Vec<u64> = ds.manifest().fragments.iter().map(|f| f.id).collect();
+    let ds = ds.clone();
+    tokio::spawn(async move {
+        use lance::index::DatasetIndexExt;
+        let indexes = match ds.load_indices().await {
+            Ok(ix) => ix
+                .iter()
+                .map(|i| {
+                    let bitmap = i.fragment_bitmap.as_ref().map(|b| {
+                        let ids: Vec<u32> = b.iter().collect();
+                        format!("{ids:?}")
+                    });
+                    format!(
+                        "{} (fields {:?}, version {}, fragments {})",
+                        i.name,
+                        i.fields,
+                        i.dataset_version,
+                        bitmap.unwrap_or_else(|| "unknown".into())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+            Err(e) => format!("not read: {e}"),
+        };
+        eprintln!(
+            "index rows in fragments the part doesn't hold: {} version {}: {dropped} rows named in fragments {gone:?}, \
+             dropped from the search; the part holds fragments {frags:?}; its indexes: {indexes}",
+            key.0, key.1
+        );
+    });
 }
 
 /// A part's embeddings and their row ids, read once per dataset version, when the part has no vector index

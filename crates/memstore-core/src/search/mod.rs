@@ -4625,15 +4625,20 @@ async fn ranked(
             (None, true) => "flat".to_string(),
             (None, false) => "vector".to_string(),
         };
-        let ids = match flat {
+        let mut ids = match flat {
             Some(ids) => ids,
             None => rows::ids(scan).await?,
         };
+        let unheld = rows::keep_held(ds, &mut ids);
         if let Ok(mut l) = slow.lists.lock() {
             l.push(format!(
-                "part {part} {how} {} ms {} rows",
+                "part {part} {how} {} ms {} rows{}",
                 t.elapsed().as_millis(),
-                ids.len()
+                ids.len(),
+                match unheld {
+                    0 => String::new(),
+                    n => format!(" ({n} in fragments the part no longer has, dropped)"),
+                }
             ));
         }
         Ok(ids)
