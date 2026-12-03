@@ -822,7 +822,7 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
             let why = crate::qa_log::Logged {
                 answer_id: ep.episode_id.clone(),
                 asker: crate::keep::SHARER.to_string(),
-                question: format!("{}{}", crate::keep::SHARED_KEY, ep.episode_id),
+                question: format!("{}{}", crate::keep::SHARED_KEY, ep.episode_id).into(),
                 answer: Some(format!(
                     "{} people's own memories showed the same",
                     first.len()

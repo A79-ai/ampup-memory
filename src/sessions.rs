@@ -627,7 +627,7 @@ pub async fn start(
     let l = Logged {
         answer_id: named.map_or_else(|| random.to_string(), String::from),
         asker: who.user().to_string(),
-        question: context,
+        question: context.into(),
         asked_at: now_micros(),
         kind: Some(KIND.into()),
         session: Some(SessionPart {
@@ -1064,7 +1064,7 @@ pub fn name_task(store: &Store, scope: &Scope, who: &Principal, l: &mut Logged, 
     if an_ask(&l.question) || !an_ask(question) {
         return;
     }
-    l.question = crate::hook::redact(&head(question, MAX_CONTEXT));
+    l.question = crate::hook::redact(&head(question, MAX_CONTEXT)).into();
     put(store, scope, who.user(), l.clone());
 }
 
@@ -1180,7 +1180,7 @@ pub async fn name_tasks(
         }
         *counts.entry(l.asker.clone()).or_insert(0) += 1;
         if !dry_run {
-            l.question = crate::hook::redact(&head(&ask, MAX_CONTEXT));
+            l.question = crate::hook::redact(&head(&ask, MAX_CONTEXT)).into();
             hold(&mut buffer, store, scope, actor, l);
         }
     }
@@ -4518,7 +4518,7 @@ pub async fn end(
             .filter(|t| an_ask(t))
             .or_else(|| transcript.as_deref().and_then(first_said))
     {
-        l.question = crate::hook::redact(&head(t, MAX_CONTEXT));
+        l.question = crate::hook::redact(&head(t, MAX_CONTEXT)).into();
     }
     // A session that kept no conversation (a client without hooks whose agent never ended it) keeps the message it
     // was opened with: its request, which the person's next message grades.
@@ -4931,7 +4931,7 @@ pub async fn judge(
                     Some(t) if l.question.trim().is_empty() => {
                         crate::hook::redact(&head(t, MAX_CONTEXT))
                     }
-                    _ => l.question.clone(),
+                    _ => l.question.to_string(),
                 };
                 let ep = transcript_episode(signed, &l.answer_id, &task, &c, None, &s.acl, None);
                 let k = (
@@ -5007,7 +5007,7 @@ pub async fn judge(
         fresh.episodes.push(ep.episode_id);
         crate::session_prs::merge(&mut fs.prs, crate::session_prs::links_in(&c));
         if fresh.question.trim().is_empty() {
-            fresh.question = task;
+            fresh.question = task.into();
         }
     }
     // Its requests' grades, given before it was judged, stay.

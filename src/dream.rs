@@ -1209,7 +1209,7 @@ impl Writes<'_> {
             self.reasons.push(crate::qa_log::Logged {
                 answer_id: id.clone(),
                 asker: self.actor.to_string(),
-                question: key,
+                question: key.into(),
                 answer: Some(why.to_string()),
                 cited: facts.iter().map(|f| f.fact_id.clone()).collect(),
                 episodes,

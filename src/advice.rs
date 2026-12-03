@@ -1734,7 +1734,7 @@ async fn runs_and_overrides(
             vec![Run {
                 id: l.answer_id.clone(),
                 asker: crate::auth::acl::norm_id(l.asker.trim()),
-                task: l.question.clone(),
+                task: l.question.to_string(),
                 outcome: l.answer.clone(),
                 right: reward > 0.0,
                 reward,

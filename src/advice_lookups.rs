@@ -380,8 +380,8 @@ pub fn recall(moment: &str, key: String) -> Lookup {
     }
 }
 
-pub fn keep(lookups: &mut Vec<Lookup>, l: Lookup) {
-    lookups.push(l);
+pub fn keep(lookups: &mut Vec<std::sync::Arc<Lookup>>, l: Lookup) {
+    lookups.push(std::sync::Arc::new(l));
     if lookups.len() > MAX {
         let extra = lookups.len() - MAX;
         lookups.drain(..extra);
