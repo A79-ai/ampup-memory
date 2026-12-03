@@ -51,6 +51,8 @@ interface ServedIn {
   question: string;
   at: number;
   moment: string | null;
+  /** Only its learned preferences were passed on (with a session's first ask), not the lesson routed here. */
+  recalled?: boolean;
   harness: string | null;
   applied: boolean | null;
   helped: boolean | null;
@@ -417,7 +419,11 @@ function ServedRow({ e, me, onTrace }: { e: ServedIn; me: string; onTrace: (id: 
         </div>
         <div className="ap-muted ap-small">
           {who(e.user, me)} · <span title={when(e.at)}>{ago(e.at)}</span>
-          {e.moment ? ` · handed ${MOMENT[e.moment] ?? `at ${e.moment}`}` : ""}
+          {e.recalled
+            ? " · only its preferences passed on"
+            : e.moment
+              ? ` · handed ${MOMENT[e.moment] ?? `at ${e.moment}`}`
+              : ""}
           {e.outcome === "open" ? " · still open" : SAID[e.by] ? ` · ${SAID[e.by]}` : ""}
         </div>
         {prs.length > 0 && (

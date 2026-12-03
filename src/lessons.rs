@@ -8,7 +8,8 @@
 //!   (`imported`) and from which import sources (`imports`, `import:<label>`: `crate::runs::import`);
 //! - **served in**: the sessions it was served in since, each with where in the session it was handed (`start`,
 //!   `prompt`, `stuck`, …), whether the judge found it helped, and how the session went, by the same order of who
-//!   said so.
+//!   said so; `recalled` when it was never routed there and only its learned preferences were passed on (with a
+//!   session's first ask, where they bear on its task: [`crate::advice::own_preferences`]).
 //!
 //! A note an org admin wrote rather than learned from runs (`crate::advice::write_admin`) says so: `written_by`, with
 //! the label they gave where it came from.
@@ -1038,11 +1039,18 @@ fn lesson(
             served_hidden += 1;
             continue;
         }
-        // Where in the session it was handed: the first lookup that served it.
-        let first = s.lookups.iter().find(|k| {
-            crate::advice_lookups::outcome::served(&k.outcome)
-                && (k.key.as_deref() == Some(&l.key) || k.beside.as_deref() == Some(&l.key))
-        });
+        // Where in the session it was handed: the first lookup that routed it there, else the first that only passed
+        // on its learned preferences (`recalled`: handed with a session's first ask, not routed to its task, so the
+        // trail says so rather than calling the lesson served).
+        let handed = |routed: bool| {
+            s.lookups.iter().find(|k| {
+                crate::advice_lookups::outcome::served(&k.outcome)
+                    && (k.outcome == crate::advice_lookups::outcome::RECALLED) != routed
+                    && (k.key.as_deref() == Some(&l.key) || k.beside.as_deref() == Some(&l.key))
+            })
+        };
+        let routed = handed(true);
+        let first = routed.or_else(|| handed(false));
         let prs: Vec<Value> = s
             .prs
             .iter()
@@ -1057,6 +1065,7 @@ fn lesson(
             "question": cut(&x.question),
             "at": first.map_or(x.asked_at, |k| k.at),
             "moment": first.map(|k| k.moment.as_str()),
+            "recalled": first.is_some() && routed.is_none(),
             "harness": s.harness,
             "applied": n.and_then(|n| n["applied"].as_bool()),
             "helped": did_help,

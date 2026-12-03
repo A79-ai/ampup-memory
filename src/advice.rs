@@ -4588,7 +4588,11 @@ pub async fn recalled(
     Ok(out)
 }
 
-/// [`own_preferences`], each with its note's situation key (untagged).
+/// [`own_preferences`], each with its note's situation key (untagged): the ones the most runs back first, then the
+/// ones whose note was written last, each once (the first of those that say the same). Every note is read: taken in
+/// key order and cut at [`OWN_PREFERENCES`], only the notes whose keys sort first (a `client-communication/`
+/// situation) were ever offered to a session (`crate::keep::bearing_on` then picks the ones that bear on its task),
+/// and the rest never were, however many runs backed them.
 async fn own_preferences_keyed(
     session: &crate::Session,
     store: &Store,
@@ -4598,15 +4602,15 @@ async fn own_preferences_keyed(
     let prefix = space.note("");
     let (map, index) = (space.map(), space.index());
     let today = chrono::Utc::now().date_naive();
-    let mut out: Vec<(String, String)> = vec![];
     let keys: Vec<String> = session
         .documents(who, &prefix, None)
         .into_iter()
         .filter(|k| *k != map && *k != index)
         .collect();
+    // (runs that back it, when its note was written, situation, text), in key order.
+    let mut found_all: Vec<(usize, i64, String, String)> = vec![];
     // Their notes read many at once, not one after another (each a read from storage: 0.2-1 s of a session's start
-    // on a busy deployment, for a person with many), and gone over in order as before: once enough are found, the
-    // rest aren't read.
+    // on a busy deployment, for a person with many).
     for chunk in keys.chunks(64) {
         let found = futures::future::join_all(
             chunk
@@ -4615,28 +4619,35 @@ async fn own_preferences_keyed(
         )
         .await;
         for (key, found) in chunk.iter().zip(found) {
-            let Some((_, _, body)) = found? else {
+            let Some((_, at, body)) = found? else {
                 continue;
             };
             let note = served_text(&String::from_utf8_lossy(&body), today);
+            let situation = key.strip_prefix(&prefix).unwrap_or(key);
+            let situation = situation.strip_suffix(TRIAL_SUFFIX).unwrap_or(situation);
             for line in note.lines() {
                 let Some((_, rest)) = line.split_once("[preference]") else {
                     continue;
                 };
+                let (_, cites) = cited(rest);
+                let runs = cites.map_or(0, |(r, _)| r.iter().collect::<BTreeSet<_>>().len());
                 let text = rest.rfind("(runs:").map_or(rest, |at| &rest[..at]).trim();
-                if text.is_empty() || out.iter().any(|(_, o)| crate::keep::says_same(o, text)) {
-                    continue;
-                }
-                let situation = key.strip_prefix(&prefix).unwrap_or(key);
-                let situation = situation
-                    .strip_suffix(TRIAL_SUFFIX)
-                    .unwrap_or(situation)
-                    .to_string();
-                out.push((situation, text.to_string()));
-                if out.len() == OWN_PREFERENCES {
-                    return Ok(out);
+                if !text.is_empty() {
+                    found_all.push((runs, at, situation.to_string(), text.to_string()));
                 }
             }
+        }
+    }
+    // Stable: on a tie of both, key order, as before.
+    found_all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut out: Vec<(String, String)> = vec![];
+    for (_, _, situation, text) in found_all {
+        if out.iter().any(|(_, o)| crate::keep::says_same(o, &text)) {
+            continue;
+        }
+        out.push((situation, text));
+        if out.len() == OWN_PREFERENCES {
+            break;
         }
     }
     Ok(out)
