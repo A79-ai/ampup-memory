@@ -67,12 +67,17 @@ pub(super) fn memory_report() -> String {
     let heap = |n: usize| if n == 0 { 0 } else { n.div_ceil(16) * 16 };
     let text = |s: &String| heap(s.capacity());
     let opt = |o: &Option<String>| o.as_ref().map_or(0, text);
-    let list = |l: &Vec<String>| heap(l.capacity() * 24) + l.iter().map(text).sum::<usize>();
+    // A fact's shared strings, its share of each ([`crate::SharedStr::heap_share`]).
+    let shared = |o: &Option<crate::SharedStr>| o.as_ref().map_or(0, |s| s.heap_share());
+    let list = |l: &Vec<crate::SharedStr>| {
+        heap(l.capacity() * 8) + l.iter().map(|s| s.heap_share()).sum::<usize>()
+    };
     let fact = |f: &Fact| {
-        [&f.fact_id, &f.entity, &f.predicate, &f.value]
+        [&f.fact_id, &f.entity, &f.value]
             .into_iter()
             .map(text)
             .sum::<usize>()
+            + f.predicate.heap_share()
             + list(&f.source_episodes)
             + list(&f.tags)
             + [
@@ -85,7 +90,7 @@ pub(super) fn memory_report() -> String {
                 &f.time_basis,
             ]
             .into_iter()
-            .map(opt)
+            .map(shared)
             .sum::<usize>()
     };
     let hit = |h: &search::Hit| fact(&h.fact) + opt(&h.written_by);
@@ -416,7 +421,7 @@ impl Reads {
         let lists = self.lists(own?, also, "search");
         let sources = self
             .sources(store, &lists, |h: &search::Hit| {
-                h.fact.source_episodes.iter().map(String::as_str).collect()
+                h.fact.source_episodes.iter().map(|s| s.as_str()).collect()
             })
             .await?;
         let all: Vec<(usize, search::Hit)> = match explain {
@@ -429,7 +434,7 @@ impl Reads {
         };
         let merged = dedup(
             merge(lists, |h: &search::Hit| h.score),
-            |h| h.fact.source_episodes.iter().map(String::as_str).collect(),
+            |h| h.fact.source_episodes.iter().map(|s| s.as_str()).collect(),
             |_| None,
             &sources,
         );
@@ -846,9 +851,11 @@ impl Reads {
                 all.iter().map(|f| (f.fact_id.as_str(), *f)).collect();
             marks.retain(|id, _| {
                 by_id.get(id.as_str()).is_some_and(|f| {
-                    f.source_episodes
-                        .iter()
-                        .any(|e| marking.iter().any(|s| s.vis().acls.contains_key(e)))
+                    f.source_episodes.iter().any(|e| {
+                        marking
+                            .iter()
+                            .any(|s| s.vis().acls.contains_key(e.as_str()))
+                    })
                 })
             });
         }
@@ -994,5 +1001,5 @@ fn served_episodes(hits: &[search::Hit]) -> impl Iterator<Item = &str> {
     let own = hits.iter().map(|h| &h.fact);
     let held = hits.iter().flat_map(|h| &h.group);
     own.chain(held)
-        .flat_map(|f| f.source_episodes.iter().map(String::as_str))
+        .flat_map(|f| f.source_episodes.iter().map(|s| s.as_str()))
 }

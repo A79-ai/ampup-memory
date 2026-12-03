@@ -321,7 +321,7 @@ pub async fn check(
         .iter()
         .map(|f| Shown {
             about: f.entity.clone(),
-            attribute: f.predicate.clone(),
+            attribute: f.predicate.to_string(),
             value: f.value.clone(),
         })
         .collect();
@@ -367,7 +367,10 @@ pub async fn check(
                 &f.fact_id,
                 "negative",
                 Some(&reason),
-                &f.source_episodes,
+                &f.source_episodes
+                    .iter()
+                    .map(String::from)
+                    .collect::<Vec<_>>(),
             )
             .await?;
         given += 1;

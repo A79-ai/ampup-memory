@@ -4497,7 +4497,7 @@ async fn export_facts(
             let e = entities.entry(f.entity.clone()).or_default();
             e.1 += 1;
             if e.0.is_none() {
-                e.0 = f.entity_type.clone();
+                e.0 = f.entity_type.as_deref().map(String::from);
             }
             facts.push(json!({
                 "fact_id": f.fact_id, "entity": f.entity, "predicate": f.predicate, "value": f.value,

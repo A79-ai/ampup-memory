@@ -420,7 +420,11 @@ impl Narrow {
                     self.from.iter().any(|p| s.starts_with(p.as_str()))
                 })
             });
-            facts.retain(|f| f.source_episodes.iter().any(|e| from.contains_key(e)));
+            facts.retain(|f| {
+                f.source_episodes
+                    .iter()
+                    .any(|e| from.contains_key(e.as_str()))
+            });
         }
         if let Some(user) = &self.by {
             let log = crate::qa_log::list(store, session.scope(), None).await?;

@@ -143,7 +143,11 @@ pub async fn give(
             fact_id,
             signal,
             reason,
-            &fact.source_episodes,
+            &fact
+                .source_episodes
+                .iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
         )
         .await?;
     Ok(fact_id.to_string())

@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{Episode, Fact};
+use crate::{Episode, Fact, SharedStr};
 
 /// Every type has these: a display name and other names it goes by (`match` searches both).
 pub const NAME: &str = "_name";
@@ -919,9 +919,9 @@ impl Schema {
                 f.entity
                     .split_once(':')
                     .map_or(crate::NOTE, |(t, _)| t)
-                    .to_string(),
+                    .into(),
             );
-            f.value_type = Some("text".to_string());
+            f.value_type = Some("text".into());
             return Ok(());
         }
         let ty = self
@@ -935,7 +935,7 @@ impl Schema {
                 )
             })?
             .to_string();
-        f.entity_type = Some(ty.clone());
+        f.entity_type = Some(ty.as_str().into());
         let Some(pd) = self.predicate(&ty, &f.predicate) else {
             ensure!(
                 self.mode == Mode::Open,
@@ -981,8 +981,11 @@ impl Schema {
             ValueType::Number | ValueType::Money => {
                 // A money value keeps the currency its source gave it (a CRM record's own), else the predicate's.
                 let unit = match pd.value {
-                    ValueType::Money => f.unit.clone().or_else(|| pd.unit.clone()),
-                    _ => pd.unit.clone(),
+                    ValueType::Money => f
+                        .unit
+                        .clone()
+                        .or_else(|| pd.unit.as_deref().map(SharedStr::from)),
+                    _ => pd.unit.as_deref().map(SharedStr::from),
                 };
                 let n = parse_number(&f.value, unit.as_deref())
                     .with_context(|| format!("{}: not a number", what()))?;
@@ -1019,7 +1022,7 @@ impl Schema {
                     what(),
                     pd.to.join(" or ")
                 );
-                f.value_ref = Some(f.value.clone());
+                f.value_ref = Some(f.value.as_str().into());
             }
         }
         Ok(())

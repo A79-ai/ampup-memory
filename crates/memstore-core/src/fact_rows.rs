@@ -187,7 +187,7 @@ pub type DecodedFact = (Arc<str>, Arc<Fact>);
 
 /// Every fact decoded from a row of the facts table or of the search index and held by someone now, by a hash of what
 /// tells one row from another (its commit, id and end), held weakly ([`share`]). A dead entry still pins its fact's
-/// allocation (not its strings, about 400 bytes), so they are swept: once there are twice as many entries as were live
+/// allocation (not its strings, 256 bytes), so they are swept: once there are twice as many entries as were live
 /// at the last sweep, and at a memory report that finds more than a tenth of them dead.
 struct Pool {
     by: HashMap<u64, Weak<Fact>>,
@@ -440,17 +440,22 @@ fn prune(by: &mut HashMap<String, Decoded>) {
     sweep_shed();
 }
 
-/// Roughly how many bytes a decoded fact holds: its allocation (with the Arc's counts) and each of its strings and
-/// lists, each rounded up to the allocator's 16-byte size classes.
-fn fact_bytes(f: &Fact) -> usize {
+/// Roughly how many bytes a decoded fact holds: its allocation (with the Arc's counts), its own strings, and its share
+/// of each string it holds with other facts ([`crate::SharedStr::heap_share`]: summed over the facts holding it, each
+/// counts once), each rounded up to the allocator's 16-byte size classes. The search index's rows are sized with it
+/// too.
+pub(crate) fn fact_heap_bytes(f: &Fact) -> usize {
     let heap = |n: usize| if n == 0 { 0 } else { n.div_ceil(16) * 16 };
     let text = |s: &String| heap(s.capacity());
-    let opt = |o: &Option<String>| o.as_ref().map_or(0, text);
-    let list = |l: &Vec<String>| heap(l.capacity() * 24) + l.iter().map(text).sum::<usize>();
+    let opt = |o: &Option<crate::SharedStr>| o.as_ref().map_or(0, |s| s.heap_share());
+    let list = |l: &Vec<crate::SharedStr>| {
+        heap(l.capacity() * std::mem::size_of::<crate::SharedStr>())
+            + l.iter().map(|s| s.heap_share()).sum::<usize>()
+    };
     heap(std::mem::size_of::<Fact>() + 16)
         + text(&f.fact_id)
         + text(&f.entity)
-        + text(&f.predicate)
+        + f.predicate.heap_share()
         + text(&f.value)
         + list(&f.source_episodes)
         + list(&f.tags)
@@ -461,8 +466,11 @@ fn fact_bytes(f: &Fact) -> usize {
         + opt(&f.unit)
         + opt(&f.cite)
         + opt(&f.time_basis)
-        // The row: its commit and fact pointers.
-        + std::mem::size_of::<DecodedFact>()
+}
+
+/// [`fact_heap_bytes`], with the row's commit and fact pointers.
+fn fact_bytes(f: &Fact) -> usize {
+    fact_heap_bytes(f) + std::mem::size_of::<DecodedFact>()
 }
 
 /// `b` decoded, each commit id held once per batch and each fact shared with the search index's copy ([`share`]): a

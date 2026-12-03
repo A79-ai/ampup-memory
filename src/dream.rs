@@ -103,7 +103,7 @@ use crate::extract::{Extractor, audience, fence, squash, train_log};
 use crate::query::schema::{ALIAS, Card, NAME, ValueType};
 use crate::{
     AclTarget, Closure, DREAM_SAME, EPISODES, Episode, FACTS, FORGOTTEN, Fact, MAIN, Principal,
-    Scope, Store, Vis, now_micros, optional_strings, strings, timestamps,
+    Scope, SharedStr, Store, Vis, now_micros, optional_strings, strings, timestamps,
 };
 
 /// Bumped when a prompt or a rule changes meaning: part of the dreamer's id, so a new version weighs everything
@@ -797,7 +797,8 @@ fn thing(entity: &str) -> String {
 /// An entity's type: the schema's, else the prefix of a typed id, else none.
 fn type_of(f: &Fact) -> String {
     f.entity_type
-        .clone()
+        .as_deref()
+        .map(String::from)
         .unwrap_or_else(|| match f.entity.split_once(':') {
             Some((ty, id)) if !ty.is_empty() && !ty.contains(' ') && !id.is_empty() => {
                 ty.to_string()
@@ -956,7 +957,7 @@ fn joins<'a>(
         {
             out.entry(f.entity.as_str())
                 .or_default()
-                .entry(f.predicate.clone())
+                .entry(f.predicate.to_string())
                 .or_default()
                 .insert(f.value.trim().to_string());
         }
@@ -1201,7 +1202,7 @@ impl Writes<'_> {
         if !why.is_empty() {
             let mut episodes: Vec<String> = facts
                 .iter()
-                .flat_map(|f| f.source_episodes.iter().cloned())
+                .flat_map(|f| f.source_episodes.iter().map(String::from))
                 .collect();
             episodes.sort();
             episodes.dedup();
@@ -1496,7 +1497,7 @@ async fn run_inner(
     let mut entries: BTreeSet<String> = BTreeSet::new();
     for (_, f) in v.facts.iter().filter(|(_, f)| v.weighable(f)) {
         for e in &f.source_episodes {
-            for a in v.vis.acls.get(e).into_iter().flatten() {
+            for a in v.vis.acls.get(e.as_str()).into_iter().flatten() {
                 let a = crate::auth::acl::norm_entry(a);
                 if shared(&a) {
                     entries.insert(a);
@@ -2297,7 +2298,7 @@ async fn run_sweep<'a>(
         }
         let shown: Vec<String> = handles
             .iter()
-            .flat_map(|(_, f)| f.source_episodes.iter().cloned())
+            .flat_map(|(_, f)| f.source_episodes.iter().map(String::from))
             .collect();
         asked.push(async move {
             let reply = cx.ask("dream_sweep", SWEEP, &data, shown).await;
@@ -2767,7 +2768,7 @@ async fn run_names<'a>(
         let shown: Vec<String> = handles
             .iter()
             .flat_map(|(_, j)| shown_of(&all[*j]))
-            .flat_map(|f| f.source_episodes.iter().cloned())
+            .flat_map(|f| f.source_episodes.iter().map(String::from))
             .collect();
         asked.push(async move {
             let reply = cx.ask("dream_names", NAMES, &data, shown).await;
@@ -2877,7 +2878,7 @@ async fn run_names<'a>(
             let mut sources: Vec<String> = members
                 .iter()
                 .flat_map(|j| shown_of(&all[*j]))
-                .flat_map(|f| f.source_episodes.iter().cloned())
+                .flat_map(|f| f.source_episodes.iter().map(String::from))
                 .collect();
             sources.sort();
             sources.dedup();
@@ -2917,8 +2918,8 @@ async fn run_names<'a>(
                                   "fact": f.fact_id, "at": now_micros()});
                 let record =
                     writes.record(cx.entry, key, body, f.valid_from, unsure, &why, &weighed);
-                f.source_episodes = sources.clone();
-                f.source_episodes.push(record);
+                f.source_episodes = sources.iter().map(SharedStr::from).collect();
+                f.source_episodes.push(record.into());
                 wrote.push(json!([f.fact_id, f.entity, f.predicate, f.value]));
                 writes.facts.push(f);
                 if unsure {

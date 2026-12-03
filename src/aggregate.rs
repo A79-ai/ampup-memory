@@ -195,7 +195,9 @@ impl StoreAggregates for Store {
                         && !vis.withheld(f)
                         && !vis.closed_by_merge(&f.fact_id)
                         && !f.source_episodes.is_empty()
-                        && f.source_episodes.iter().all(|e| episodes.contains_key(e))
+                        && f.source_episodes
+                            .iter()
+                            .all(|e| episodes.contains_key(e.as_str()))
                     {
                         out.push(f.clone());
                     }
@@ -651,7 +653,7 @@ fn flags(
     let mut newest: HashMap<(String, String), &Fact> = HashMap::new();
     for f in facts {
         if card_of(schema, catalogs, f) == Card::One {
-            let k = (f.entity.clone(), f.predicate.clone());
+            let k = (f.entity.clone(), f.predicate.to_string());
             if newest
                 .get(&k)
                 .is_none_or(|g| vis.rank(g, i64::MAX) < vis.rank(f, i64::MAX))
@@ -662,14 +664,14 @@ fn flags(
     }
     let day_us = 86_400_000_000i64;
     for f in facts {
-        let k = (f.entity.clone(), f.predicate.clone());
+        let k = (f.entity.clone(), f.predicate.to_string());
         if newest.get(&k).is_some_and(|g| g.fact_id != f.fact_id) {
             out.insert(f.fact_id.clone(), "superseded".into());
         } else if f.valid_to.is_some_and(|t| t <= now) {
             out.insert(f.fact_id.clone(), "ended".into());
-        } else if a.plans.contains(&f.predicate) && f.value_ts.is_some_and(|t| t < now) {
+        } else if a.plans.iter().any(|p| *p == f.predicate) && f.value_ts.is_some_and(|t| t < now) {
             out.insert(f.fact_id.clone(), format!("date passed ({})", f.value));
-        } else if let Some(days) = a.freshness_days.get(&f.predicate) {
+        } else if let Some(days) = a.freshness_days.get(f.predicate.as_str()) {
             let age = (now - f.valid_from) / day_us;
             if age > *days as i64 {
                 out.insert(f.fact_id.clone(), format!("stale: {age} days old"));

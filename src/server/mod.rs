@@ -14996,9 +14996,9 @@ async fn unmentioned(
                     reads.passages(store, who, Some(&name), &any, 5, rank,)
                 );
                 let in_facts = facts?.items.iter().any(|h| {
-                    [&h.fact.entity, &h.fact.value]
+                    [h.fact.entity.as_str(), h.fact.value.as_str()]
                         .into_iter()
-                        .chain(h.fact.quote.as_ref())
+                        .chain(h.fact.quote.as_deref())
                         .any(|t| says(t, &name))
                 });
                 let in_text = passages?.items.iter().any(|p| says(&p.passage.text, &name));
@@ -15287,7 +15287,10 @@ async fn facts(
     // Each fact's feedback, as its readers see it (a tally and the reasons, never who).
     let ids: Vec<(String, Vec<String>)> = found
         .iter()
-        .map(|h| (h.fact.fact_id.clone(), h.fact.source_episodes.clone()))
+        .map(|h| {
+            let sources = h.fact.source_episodes.iter().map(String::from).collect();
+            (h.fact.fact_id.clone(), sources)
+        })
         .collect();
     let tallies = reads.tallies(store, who, &ids).await?;
     // What has gone stale or overdue, where the scope asks (`crate::freshness`): said beside the fact.
@@ -15322,7 +15325,10 @@ async fn facts(
     }
     let gone: Vec<(String, Vec<String>)> = gone
         .into_iter()
-        .map(|h| (h.fact.fact_id, h.fact.source_episodes))
+        .map(|h| {
+            let sources = h.fact.source_episodes.iter().map(String::from).collect();
+            (h.fact.fact_id, sources)
+        })
         .collect();
     // An explanation names where each fact came from: its first episode's source and time, where the caller may
     // read that episode in their own scope.
@@ -15332,7 +15338,7 @@ async fn facts(
                 .iter()
                 .map(|h| &h.fact)
                 .chain(missed.iter().map(|(_, m)| &m.hit.fact))
-                .filter_map(|f| f.source_episodes.first().cloned())
+                .filter_map(|f| f.source_episodes.first().map(String::from))
                 .collect();
             session.episode_sources(store, who, &ids).await?
         }
@@ -15341,7 +15347,7 @@ async fn facts(
     let source_json = |f: &crate::Fact| {
         f.source_episodes.first().and_then(|e| {
             sources
-                .get(e)
+                .get(e.as_str())
                 .map(|(source, at)| json!({"episode_id": e, "source": source, "occurred_at": at}))
         })
     };
@@ -15428,14 +15434,14 @@ async fn facts(
         if snippet_chars > 0
             && let Some(src) = h.fact.source_episodes.first()
         {
-            if !snippets.contains_key(src) && snippets.len() < SNIPPET_EPISODES {
+            if !snippets.contains_key(src.as_str()) && snippets.len() < SNIPPET_EPISODES {
                 // the reader's own access applies: an episode they can't see gives no text
                 let body = reads.episode_body(store, who, src).await?;
                 let text = body
                     .map(|(_, b)| best_window(&String::from_utf8_lossy(&b), query, snippet_chars));
-                snippets.insert(src.clone(), text);
+                snippets.insert(src.to_string(), text);
             }
-            if let Some(Some(t)) = snippets.get(src) {
+            if let Some(Some(t)) = snippets.get(src.as_str()) {
                 v["source_snippet"] = json!(t);
             }
         }
@@ -20638,9 +20644,9 @@ async fn post_facts(
             _ => return Err(ToolError(format!("fact {i}: tags is a list")).into()),
         };
         let mut f = crate::Fact::new(&entity, &predicate, &value);
-        f.tags = tags;
-        f.source_episodes = cited;
-        f.quote = Some(quote.chars().take(300).collect());
+        f.tags = tags.into_iter().map(crate::SharedStr::from).collect();
+        f.source_episodes = cited.into_iter().map(crate::SharedStr::from).collect();
+        f.quote = Some(quote.chars().take(300).collect::<String>().into());
         f.valid_from = valid_from;
         if let Some(s) = &schema {
             s.normalize(&mut f.clone())

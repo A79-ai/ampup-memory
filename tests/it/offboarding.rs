@@ -494,7 +494,7 @@ async fn seed(store: &Store, scope: &Scope, tag: &str) -> String {
 /// A fact extracted from episodes already committed (as extraction would): entity and value carry `tag`.
 async fn extract(store: &Store, scope: &Scope, tag: &str, from: &[&str]) {
     let mut f = Fact::new(&format!("deal:{tag}"), "owner", tag);
-    f.source_episodes = from.iter().map(|s| s.to_string()).collect();
+    f.source_episodes = from.iter().map(|s| (*s).into()).collect();
     store.commit(scope, "extractor", &[], &[f]).await.unwrap();
 }
 
@@ -1436,7 +1436,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .await
         .unwrap();
     let mut gov_fact = Fact::new("deal:xqgov", "owner", "xqgovvalue");
-    gov_fact.source_episodes = vec![gov_note.clone()];
+    gov_fact.source_episodes = vec![gov_note.as_str().into()];
     store
         .commit_on(&acme, "govreview", "agent", &[], &[gov_fact])
         .await
@@ -1782,8 +1782,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let bobs = remember(s, "?org=acme", &bob, sentence).await;
     let quoted = |value: &str, from: &str, quote: &str| {
         let mut f = Fact::new("deal:xqledger", "owner", value);
-        f.source_episodes = vec![from.to_string()];
-        f.quote = Some(quote.to_string());
+        f.source_episodes = vec![from.into()];
+        f.quote = Some(quote.into());
         f
     };
     let oncall = quoted("xqpriya", &note, sentence);
@@ -1798,7 +1798,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         quoted("xqpriyabob", &bobs, sentence),
         {
             let mut both = quoted("xqpriyaboth", &note, sentence);
-            both.source_episodes.push(bobs.clone());
+            both.source_episodes.push(bobs.as_str().into());
             both
         },
     ];

@@ -3124,12 +3124,12 @@ impl Col {
     fn of(self, f: &Fact) -> Option<Lit> {
         match self {
             Col::Entity => Some(Lit::Str(f.entity.clone())),
-            Col::EntityType => f.entity_type.clone().map(Lit::Str),
-            Col::Predicate => Some(Lit::Str(f.predicate.clone())),
+            Col::EntityType => f.entity_type.as_deref().map(|t| Lit::Str(t.into())),
+            Col::Predicate => Some(Lit::Str(f.predicate.to_string())),
             Col::Value => Some(Lit::Str(f.value.clone())),
             Col::ValueNum => f.value_num.map(Lit::Num),
             Col::ValueTs => f.value_ts.map(Lit::Int),
-            Col::ValueRef => f.value_ref.clone().map(Lit::Str),
+            Col::ValueRef => f.value_ref.as_deref().map(|r| Lit::Str(r.into())),
             Col::ValidFrom => Some(Lit::Int(f.valid_from)),
             Col::ValidTo => f.valid_to.map(Lit::Int),
             Col::EKey => Some(Lit::Str(Key::Entity(&f.entity, &f.predicate).text())),
@@ -3538,25 +3538,8 @@ fn decode_vecs(b: &RecordBatch) -> Result<Vec<Vec<f32>>> {
 /// data file and commit are each held once for many rows). A fact shared with the facts table's decoded rows is
 /// counted here in full, and not there ([`crate::fact_rows`]), so that it counts once.
 fn row_bytes(r: &FactRow) -> usize {
-    let f = &r.fact;
-    let opt = |s: &Option<String>| s.as_ref().map_or(0, |s| s.capacity());
     std::mem::size_of::<FactRow>()
-        // The fact's allocation, with the Arc's counts.
-        + std::mem::size_of::<Fact>()
-        + 16
-        + f.fact_id.capacity()
-        + f.entity.capacity()
-        + f.predicate.capacity()
-        + f.value.capacity()
-        + f.source_episodes.iter().map(|s| s.capacity() + 24).sum::<usize>()
-        + f.tags.iter().map(|s| s.capacity() + 24).sum::<usize>()
-        + opt(&f.quote)
-        + opt(&f.entity_type)
-        + opt(&f.value_type)
-        + opt(&f.value_ref)
-        + opt(&f.unit)
-        + opt(&f.cite)
-        + opt(&f.time_basis)
+        + crate::fact_rows::fact_heap_bytes(&r.fact)
         + r.vec.as_ref().map_or(0, |v| v.capacity() * 4)
         // The map entry and its Arc.
         + 48
@@ -3936,7 +3919,7 @@ pub async fn newest_versions(
                 let (approved, current, from, id) = vis.rank(&f, t);
                 (approved, current, from, id.to_string())
             };
-            let key = (f.entity, f.predicate);
+            let key = (f.entity, f.predicate.to_string());
             if !keys.contains(&key) {
                 continue;
             }
@@ -5269,7 +5252,7 @@ async fn ranked(
     let superseded = |f: &Fact, newest: &HashMap<VersionKey, VersionRank>| {
         one(f)
             && newest
-                .get(&(f.entity.clone(), f.predicate.clone()))
+                .get(&(f.entity.clone(), f.predicate.to_string()))
                 .is_some_and(|(a, c, from, id)| (*a, *c, *from, id.as_str()) > vis.rank(f, rank_at))
     };
     // Looks up the keys of one-valued hits not looked up yet; returns how many hits are current.
@@ -5281,7 +5264,7 @@ async fn ranked(
             .unwrap()
             .values()
             .filter(|h| one(&h.fact))
-            .map(|h| (h.fact.entity.clone(), h.fact.predicate.clone()))
+            .map(|h| (h.fact.entity.clone(), h.fact.predicate.to_string()))
             .filter(|key| !looked_up.contains(key))
             .collect();
         if !todo.is_empty() {
@@ -5495,7 +5478,7 @@ async fn ranked(
             h.bm25 = keyword.iter().zip(h.signals).map(|((_, w), s)| w * s).sum();
             h.parts.similarity = h.distance.map(|d| (1.0 - d / 2.0).max(0.0));
             let by = newest
-                .get(&(h.fact.entity.clone(), h.fact.predicate.clone()))
+                .get(&(h.fact.entity.clone(), h.fact.predicate.to_string()))
                 .map(|(_, _, _, id)| id.clone())
                 .unwrap_or_default();
             missed.push(Miss {
@@ -5810,7 +5793,7 @@ async fn ranked(
         grouping.scan_ms += t.elapsed().as_secs_f64() * 1000.0;
         grouping.rows += rows.len();
         for (commit, f) in rows {
-            let key = (f.entity.clone(), f.predicate.clone());
+            let key = (f.entity.clone(), f.predicate.to_string());
             if crate::dream_name(&f)
                 || !vis.allows(&commit, &f, who, valid_at)
                 || filter.is_some_and(|flt| !flt.matches(&f))
@@ -5883,14 +5866,23 @@ async fn ranked(
         let free: HashSet<String> = linked.iter().map(|d| d.fact.fact_id.clone()).collect();
         let dups = std::mem::take(&mut h.group);
         // The facts its own sources cite join it first, not those of what it folded in.
-        let sources: HashSet<&String> = h.fact.source_episodes.iter().take(own).collect();
+        let sources: HashSet<&str> = h
+            .fact
+            .source_episodes
+            .iter()
+            .take(own)
+            .map(|s| s.as_str())
+            .collect();
         let mut more: Vec<(u8, usize, &Fact)> = about
             .get(&h.fact.entity)
             .into_iter()
             .flatten()
             .filter(|f| f.fact_id != h.fact.fact_id && !shown.contains(&f.fact_id))
             .filter_map(|f| {
-                let cited = f.source_episodes.iter().any(|e| sources.contains(e));
+                let cited = f
+                    .source_episodes
+                    .iter()
+                    .any(|e| sources.contains(e.as_str()));
                 let listed = f.predicate == h.fact.predicate;
                 let tier = match (cited, listed) {
                     (true, true) => 0,

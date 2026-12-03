@@ -370,7 +370,7 @@ pub fn passed_plan(schemas: &[&Schema], facts: &[&Fact], at: i64) -> Option<(i64
     }
     newest
         .values()
-        .filter_map(|f| passed(f, at).map(|t| (t, f.predicate.clone())))
+        .filter_map(|f| passed(f, at).map(|t| (t, f.predicate.to_string())))
         .max()
 }
 
@@ -627,7 +627,7 @@ fn passed_and_stale(
                 f.fact_id.clone(),
                 Mark::Overdue {
                     since: *ts,
-                    plan: f.predicate.clone(),
+                    plan: f.predicate.to_string(),
                 },
             );
         }
@@ -636,7 +636,7 @@ fn passed_and_stale(
                 f.fact_id.clone(),
                 Mark::Overdue {
                     since,
-                    plan: last.predicate.clone(),
+                    plan: last.predicate.to_string(),
                 },
             );
         }

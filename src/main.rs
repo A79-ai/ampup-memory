@@ -4236,13 +4236,13 @@ async fn search_batch(
                 let Some(src) = h.fact.source_episodes.first() else {
                     continue;
                 };
-                if snippets.len() >= eps || snippets.contains_key(src) {
+                if snippets.len() >= eps || snippets.contains_key(src.as_str()) {
                     continue;
                 }
                 if let Some(b) = store.episode_body(&scope, &who, src).await? {
                     let text =
                         memstore::server::best_window(&String::from_utf8_lossy(&b), query, chars);
-                    snippets.insert(src.clone(), serde_json::json!(text));
+                    snippets.insert(src.to_string(), serde_json::json!(text));
                 }
             }
         }

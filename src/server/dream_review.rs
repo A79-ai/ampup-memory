@@ -510,7 +510,7 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
                 continue;
             }
             if let Some(r) = f.source_episodes.iter().find(|e| ids.contains(e.as_str())) {
-                named.insert(r.clone(), (c.clone(), f.clone()));
+                named.insert(r.to_string(), (c.clone(), f.clone()));
             }
             if wanted.contains(&f.fact_id) {
                 facts.insert(f.fact_id.clone(), (c, f));
@@ -526,7 +526,7 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
             && !vis.withheld(f)
             && f.source_episodes
                 .iter()
-                .all(|e| eps.get(e).is_some_and(decided) || vis.can_see_episode(e, reader))
+                .all(|e| eps.get(e.as_str()).is_some_and(decided) || vis.can_see_episode(e, reader))
     };
     let mut out = vec![];
     for e in records {

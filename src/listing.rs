@@ -258,7 +258,8 @@ fn page_of(
 ) -> Result<Value> {
     let type_of = |f: &Fact| {
         f.entity_type
-            .clone()
+            .as_deref()
+            .map(String::from)
             .unwrap_or_else(|| f.entity.split_once(':').map_or("_", |(t, _)| t).to_string())
     };
     let mut facts: Vec<Arc<Fact>> = once_each(found)
@@ -327,7 +328,7 @@ fn page_of(
     // The sources of the episodes the page cites, those the caller may read.
     let cited: HashSet<&str> = facts
         .iter()
-        .flat_map(|f| f.source_episodes.iter().map(String::as_str))
+        .flat_map(|f| f.source_episodes.iter().map(|s| s.as_str()))
         .collect();
     let eps = episode_sources_where(files, session, who, |e, _| cited.contains(e));
     let page: Vec<Value> = facts
@@ -344,7 +345,7 @@ fn page_of(
             v["sources"] = json!(
                 f.source_episodes
                     .iter()
-                    .map(|id| json!({"episode_id": id, "source": eps.get(id)}))
+                    .map(|id| json!({"episode_id": id, "source": eps.get(id.as_str())}))
                     .collect::<Vec<_>>()
             );
             v

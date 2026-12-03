@@ -90,13 +90,13 @@ fn batch(facts: &[Fact], ty: &(dyn Fn(&Fact) -> Option<String> + Sync)) -> Resul
         Arc::new(StringArray::from(
             facts
                 .iter()
-                .map(|f| f.value_ref.clone())
+                .map(|f| f.value_ref.as_deref())
                 .collect::<Vec<_>>(),
         )),
         ts(facts.iter().map(|f| Some(f.valid_from)).collect()),
         ts(facts.iter().map(|f| f.valid_to).collect()),
         Arc::new(StringArray::from(
-            facts.iter().map(|f| f.quote.clone()).collect::<Vec<_>>(),
+            facts.iter().map(|f| f.quote.as_deref()).collect::<Vec<_>>(),
         )),
     ];
     Ok(RecordBatch::try_new(table_schema(), cols)?)

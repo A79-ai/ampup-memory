@@ -397,7 +397,7 @@ async fn checked_all(
                 .cited
                 .iter()
                 .filter_map(|id| seen.get(id))
-                .flat_map(|fact| fact.source_episodes.iter().cloned())
+                .flat_map(|fact| fact.source_episodes.iter().map(String::from))
                 .collect();
             Logged {
                 answer_id: uuid::Uuid::new_v4().to_string(),

@@ -808,7 +808,7 @@ pub async fn share(store: &Store, scope: &Scope, model: &Extractor) -> Result<us
             }
             let mut fact = Fact::new(&entity, &predicate, &text).from_episodes(&[&ep]);
             fact.valid_from = from;
-            fact.quote = Some(text.clone());
+            fact.quote = Some(text.as_str().into());
             store
                 .commit(
                     scope,

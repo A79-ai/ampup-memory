@@ -979,7 +979,7 @@ fn a_server_restart_preserves_pending_review_and_partial_approval() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|v| v.as_str().unwrap().to_string())
+            .map(|v| v.as_str().unwrap().into())
             .collect();
         let error = e
             .store

@@ -132,7 +132,7 @@ pub async fn facts_for(store: &Store, scope: &Scope, eps: &[Episode]) -> Vec<Fac
                 entity,
                 &own.value,
                 own.valid_from,
-                own.tags.clone(),
+                own.tags.iter().map(String::from).collect(),
             )
         }));
     }
@@ -200,9 +200,12 @@ pub async fn subjects_named(
     let schema = vis.schema.as_deref();
     let mut subjects: BTreeMap<String, Vec<(String, Fact)>> = BTreeMap::new();
     for (commit, f) in crate::search::scan(store, scope, &filter, false).await? {
-        for id in [Some(f.entity.clone()), f.value_ref.clone()]
-            .into_iter()
-            .flatten()
+        for id in [
+            Some(f.entity.clone()),
+            f.value_ref.as_deref().map(String::from),
+        ]
+        .into_iter()
+        .flatten()
         {
             subjects
                 .entry(id)
@@ -257,7 +260,7 @@ pub async fn backfill(store: &Store, scope: &Scope) -> Result<usize> {
         .facts
         .iter()
         .filter(|f| crate::is_note_fact(f))
-        .flat_map(|f| f.source_episodes.iter().map(String::as_str))
+        .flat_map(|f| f.source_episodes.iter().map(|s| s.as_str()))
         .collect();
     let missing: Vec<(&str, &str, i64)> = view
         .episodes
@@ -398,7 +401,7 @@ pub async fn renote(
         .facts
         .iter()
         .filter(|f| crate::is_note_fact(f))
-        .flat_map(|f| f.source_episodes.iter().map(String::as_str))
+        .flat_map(|f| f.source_episodes.iter().map(|s| s.as_str()))
         .collect();
     // The old notes, by their author.
     let mut old: HashMap<String, Vec<String>> = HashMap::new();

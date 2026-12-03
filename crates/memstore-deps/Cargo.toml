@@ -65,6 +65,7 @@ reqwest.workspace = true
 sentry.workspace = true
 sentry-anyhow.workspace = true
 url.workspace = true
+arcstr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -526,7 +526,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         .await
         .unwrap();
     let mut gov_fact = Fact::new("deal:xqgov", "owner", "xqgovvalue");
-    gov_fact.source_episodes = vec![old.clone()];
+    gov_fact.source_episodes = vec![old.as_str().into()];
     store
         .commit_on(&acme, "govreview", "agent", &[], &[gov_fact])
         .await

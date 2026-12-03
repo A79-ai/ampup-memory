@@ -980,15 +980,19 @@ pub async fn load_into(
                 .map(|f| Fact {
                     fact_id: f.fact_id.clone(),
                     entity: f.entity.clone(),
-                    predicate: f.predicate.clone(),
+                    predicate: f.predicate.as_str().into(),
                     value: f.value.clone(),
                     valid_from: f.valid_from,
                     valid_to: f.valid_to,
-                    source_episodes: f.source_episodes.clone(),
-                    quote: f.quote.clone(),
-                    unit: f.unit.clone(),
-                    cite: f.cite.as_ref().map(|c| c.to_string()),
-                    time_basis: f.time_basis.clone(),
+                    source_episodes: f
+                        .source_episodes
+                        .iter()
+                        .map(crate::SharedStr::from)
+                        .collect(),
+                    quote: f.quote.as_deref().map(crate::SharedStr::from),
+                    unit: f.unit.as_deref().map(crate::SharedStr::from),
+                    cite: f.cite.as_ref().map(|c| c.to_string().into()),
+                    time_basis: f.time_basis.as_deref().map(crate::SharedStr::from),
                     ..Default::default()
                 })
                 .collect();

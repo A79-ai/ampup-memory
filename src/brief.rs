@@ -48,7 +48,7 @@ fn fact_json(f: &Fact, flag: Option<&String>) -> Value {
         v["quote"] = json!(if words.len() > QUOTE_WORDS {
             format!("{} …", words[..QUOTE_WORDS].join(" "))
         } else {
-            q.clone()
+            q.to_string()
         });
     }
     if let Some(b) = f.time_basis.as_deref().filter(|b| *b != "as_of_source") {
@@ -216,7 +216,7 @@ pub async fn brief(
                     .collect();
                 item_facts.sort_by_key(|f| f.valid_from);
                 for f in item_facts {
-                    said.insert(f.predicate.clone(), json!(f.value));
+                    said.insert(f.predicate.to_string(), json!(f.value));
                 }
                 let first = goals
                     .get(&r.goal)

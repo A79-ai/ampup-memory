@@ -578,7 +578,7 @@ async fn seed(store: &Store, scope: &Scope, tag: &str) -> String {
 /// A fact extracted from episodes already committed: entity and value carry `tag`.
 async fn extract(store: &Store, scope: &Scope, tag: &str, from: &[&str]) {
     let mut f = Fact::new(&format!("deal:{tag}"), "owner", tag);
-    f.source_episodes = from.iter().map(|s| s.to_string()).collect();
+    f.source_episodes = from.iter().map(|s| (*s).into()).collect();
     store.commit(scope, "extractor", &[], &[f]).await.unwrap();
 }
 

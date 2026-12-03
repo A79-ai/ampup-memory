@@ -132,7 +132,8 @@ pub fn one_value(schema: Option<&crate::query::schema::Schema>, f: &Fact) -> boo
     }
     let ty = f
         .entity_type
-        .clone()
+        .as_deref()
+        .map(String::from)
         .or_else(|| {
             schema
                 .and_then(|s| s.entity_type(&f.entity))
@@ -261,7 +262,7 @@ pub async fn marks(
     let by_id: HashMap<&str, &Fact> = others.iter().map(|f| (f.fact_id.as_str(), f)).collect();
     let episodes: Vec<String> = others
         .iter()
-        .filter_map(|f| f.source_episodes.first().cloned())
+        .filter_map(|f| f.source_episodes.first().map(String::from))
         .collect();
     let sources = session.episode_sources(store, who, &episodes).await?;
     let mut out: HashMap<String, Conflict> = HashMap::new();
@@ -272,7 +273,7 @@ pub async fn marks(
         let Some((episode, (source, _))) = o
             .source_episodes
             .first()
-            .and_then(|e| Some((e, sources.get(e)?)))
+            .and_then(|e| Some((e, sources.get(e.as_str())?)))
         else {
             continue;
         };
@@ -288,7 +289,7 @@ pub async fn marks(
                 fact_id: o.fact_id.clone(),
                 value: o.value.clone(),
                 since: o.valid_from,
-                episode_id: episode.clone(),
+                episode_id: episode.to_string(),
                 source: source.clone(),
             },
         );

@@ -2121,7 +2121,11 @@ impl Extractor {
         // What the episode's writer was served just before writing it ([`crate::echo`]): a fact of it that only
         // repeats a known fact citing one of those is an echo.
         let served = crate::echo::served(store, scope, ep).await?;
-        let echo = |k: &Fact| k.source_episodes.iter().any(|e| served.contains(e));
+        let echo = |k: &Fact| {
+            k.source_episodes
+                .iter()
+                .any(|e| served.contains(e.as_str()))
+        };
         // And the open facts citing those, of the attributes the episode's facts give: a fact that says what one of
         // them says is an echo even where the model named its thing a little differently.
         let readers = audience(&ep.acl);
@@ -2159,7 +2163,8 @@ impl Extractor {
                 && !k
                     .source_episodes
                     .iter()
-                    .chain(main.restated(&k.fact_id).iter().map(|(_, e)| e))
+                    .map(|e| e.as_str())
+                    .chain(main.restated(&k.fact_id).iter().map(|(_, e)| e.as_str()))
                     .any(|e| main.episode_sayer(e) == Some(mine))
         };
         // The facts every reader of the episode may read, per (entity, predicate), ended ones included.
@@ -2189,7 +2194,7 @@ impl Extractor {
                 });
             }
             let mut c = common.unwrap_or_default();
-            c.retain(|k| !k.source_episodes.contains(&ep.episode_id));
+            c.retain(|k| !k.source_episodes.iter().any(|s| *s == ep.episode_id));
             known.push(c);
         }
         // Where the scope keeps facts that disagree apart, where each known fact was stated: what tells another
@@ -2205,7 +2210,7 @@ impl Extractor {
             let ids: Vec<String> = known
                 .iter()
                 .flatten()
-                .flat_map(|f| f.source_episodes.iter().cloned())
+                .flat_map(|f| f.source_episodes.iter().map(String::from))
                 .collect();
             sources = s.episode_sources(store, who, &ids).await?;
             session = Some(s);
@@ -2213,9 +2218,11 @@ impl Extractor {
         // A known fact from the episode's own source: what that source says later corrects it.
         let same_source = |sources: &std::collections::HashMap<String, (String, i64)>,
                            old: &Fact| {
-            old.source_episodes
-                .iter()
-                .any(|e| sources.get(e).is_some_and(|(s, _)| *s == ep.source))
+            old.source_episodes.iter().any(|e| {
+                sources
+                    .get(e.as_str())
+                    .is_some_and(|(s, _)| *s == ep.source)
+            })
         };
         let mut ask: Vec<(Fact, Vec<Fact>)> = vec![];
         for (f, mut k) in facts.into_iter().zip(known) {
@@ -2290,7 +2297,7 @@ impl Extractor {
         ) {
             let ids: Vec<String> = existing
                 .iter()
-                .flat_map(|f| f.source_episodes.iter().cloned())
+                .flat_map(|f| f.source_episodes.iter().map(String::from))
                 .collect();
             sources = store
                 .pin(scope, MAIN)
@@ -2306,7 +2313,7 @@ impl Extractor {
             let first = f.source_episodes.first()?;
             match *first == ep.episode_id {
                 true => Some(ep.source.as_str()),
-                false => sources.get(first).map(|(s, _)| s.as_str()),
+                false => sources.get(first.as_str()).map(|(s, _)| s.as_str()),
             }
         };
         let mut numbered: Vec<&str> = vec![ep.source.as_str()];
@@ -2335,7 +2342,8 @@ impl Extractor {
             if conflicts {
                 // The words only where they tell two sources' accounts apart: not for what the new text's own
                 // source said before.
-                let words = match f.source_episodes.first() != Some(&ep.episode_id)
+                let words = match f.source_episodes.first().map(|s| s.as_str())
+                    != Some(ep.episode_id.as_str())
                     && source_of(f) == Some(ep.source.as_str())
                 {
                     true => String::new(),
@@ -2361,7 +2369,7 @@ impl Extractor {
         train_log::also_read(
             existing
                 .iter()
-                .flat_map(|f| f.source_episodes.iter().cloned()),
+                .flat_map(|f| f.source_episodes.iter().map(String::from)),
         );
         let fence = fence(&[&facts]);
         let mut prompt = match conflicts {
@@ -2384,10 +2392,11 @@ impl Extractor {
         let same_app = |old: &Fact| {
             app.is_some_and(|a| {
                 !old.source_episodes.is_empty()
-                    && old
-                        .source_episodes
-                        .iter()
-                        .all(|e| sources.get(e).is_some_and(|(s, _)| s.starts_with(a)))
+                    && old.source_episodes.iter().all(|e| {
+                        sources
+                            .get(e.as_str())
+                            .is_some_and(|(s, _)| s.starts_with(a))
+                    })
             })
         };
         enum Verdict<'a> {
@@ -2707,7 +2716,7 @@ fn parse(reply: &str, text: &str, ep: &Episode, what_happened: bool) -> Vec<Fact
         }
         let mut f = Fact::new(&entity_name(&feature), &kind, &value).from_episodes(&[ep]);
         f.valid_from = ep.occurred_at;
-        f.quote = Some(quote.chars().take(300).collect());
+        f.quote = Some(quote.chars().take(300).collect::<String>().into());
         if !out
             .iter()
             .any(|o| o.entity == f.entity && o.predicate == f.predicate && o.value == f.value)
@@ -3571,7 +3580,7 @@ async fn run_with(
         for (ep, facts, refused) in ok {
             let keys: Vec<(String, String)> = facts
                 .iter()
-                .map(|f| (f.entity.clone(), f.predicate.clone()))
+                .map(|f| (f.entity.clone(), f.predicate.to_string()))
                 .collect();
             let w = keys
                 .iter()

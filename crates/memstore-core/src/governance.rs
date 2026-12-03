@@ -557,7 +557,7 @@ fn evidence_owners<'a>(
     for f in facts.filter(|f| !private_fact(private, f)) {
         let required = owners_of(state, f);
         for source in &f.source_episodes {
-            out.entry(source.clone())
+            out.entry(source.to_string())
                 .or_default()
                 .extend(required.clone());
         }
@@ -578,7 +578,7 @@ fn required_for(
     }
     let mut required = owners_of(state, f);
     for source in &f.source_episodes {
-        if let Some(owners) = evidence.get(source) {
+        if let Some(owners) = evidence.get(source.as_str()) {
             required.extend(owners.clone());
         }
     }
@@ -1547,7 +1547,8 @@ impl Store {
                     facts[&f.fact_id].iter().flat_map(&required_for).collect();
                 if !owners.is_empty() {
                     out.owners.extend(owners);
-                    out.evidence.extend(f.source_episodes.clone());
+                    out.evidence
+                        .extend(f.source_episodes.iter().map(String::from));
                     out.changes.push(serde_json::json!({"kind":"fact", "id":f.fact_id,
                             "entity":f.entity,"predicate":f.predicate,"value":f.value,
                             "valid_from":f.valid_from,"valid_to":f.valid_to,"evidence":f.source_episodes}));
@@ -1733,7 +1734,9 @@ impl Store {
                                 owners.extend(versions.iter().flat_map(&required_for));
                                 if !owners.is_empty() {
                                     out.evidence.extend(
-                                        versions.iter().flat_map(|f| f.source_episodes.clone()),
+                                        versions.iter().flat_map(|f| {
+                                            f.source_episodes.iter().map(String::from)
+                                        }),
                                     );
                                 }
                             }
@@ -1863,7 +1866,8 @@ impl Store {
                                 let mut cited: BTreeSet<String> = decoded
                                     .iter()
                                     .filter(|(c, f)| {
-                                        published.contains(c) && f.source_episodes.contains(&e)
+                                        published.contains(c)
+                                            && f.source_episodes.iter().any(|s| *s == e)
                                     })
                                     .flat_map(|(_, f)| raw(f))
                                     .collect();
@@ -2509,7 +2513,7 @@ impl Store {
         let mut held: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
         for b in rows.rows.iter() {
             for (commit, f) in decode_facts(b, "source_episodes") {
-                let key = (f.entity.clone(), f.predicate.clone());
+                let key = (f.entity.clone(), f.predicate.to_string());
                 // `allows` is read now on purpose: what was retracted or forgotten since stays gone, even here.
                 if !wanted.contains(&key)
                     || !at_base.contains(&commit)
@@ -2798,7 +2802,9 @@ impl Store {
         let entities: BTreeSet<String> = facts
             .iter()
             .filter(|f| current(f))
-            .flat_map(|f| std::iter::once(f.entity.clone()).chain(f.value_ref.clone()))
+            .flat_map(|f| {
+                std::iter::once(f.entity.clone()).chain(f.value_ref.as_deref().map(String::from))
+            })
             .collect();
         let mut counts: HashMap<&str, usize> = HashMap::new();
         let mut edges: Vec<GraphEdge> = Vec::new();
@@ -2807,16 +2813,17 @@ impl Store {
             *counts.entry(f.entity.as_str()).or_default() += 1;
             let to = f
                 .value_ref
-                .clone()
+                .as_deref()
+                .map(String::from)
                 .or_else(|| entities.contains(&f.value).then(|| f.value.clone()));
             if let Some(to) = to
                 && to != f.entity
-                && linked.insert((f.entity.clone(), to.clone(), f.predicate.clone()))
+                && linked.insert((f.entity.clone(), to.clone(), f.predicate.to_string()))
             {
                 edges.push(GraphEdge {
                     from: f.entity.clone(),
                     to,
-                    predicate: f.predicate.clone(),
+                    predicate: f.predicate.to_string(),
                     pending: None,
                 });
             }
@@ -3259,19 +3266,19 @@ impl Store {
         // When each side's statement on a conflicting key happened: the latest evidence it cites.
         let mut cited: Vec<String> = facts
             .iter()
-            .flat_map(|f| f.source_episodes.clone())
+            .flat_map(|f| f.source_episodes.iter().map(String::from))
             .collect();
         cited.extend(
             current
                 .iter()
                 .filter(|f| conflicts.contains(&key(f)))
-                .flat_map(|f| f.source_episodes.clone()),
+                .flat_map(|f| f.source_episodes.iter().map(String::from)),
         );
         let times = self.said_at(scope, &cited).await?;
         let said = |f: &Fact| {
             f.source_episodes
                 .iter()
-                .filter_map(|e| times.get(e).copied())
+                .filter_map(|e| times.get(e.as_str()).copied())
                 .max()
                 .unwrap_or(f.valid_from)
         };
@@ -3289,7 +3296,10 @@ impl Store {
                 let by = ours.iter().max_by_key(|f| said(f)).unwrap();
                 let (from, episode) = (
                     by.valid_from,
-                    by.source_episodes.first().cloned().unwrap_or_default(),
+                    by.source_episodes
+                        .first()
+                        .map(String::from)
+                        .unwrap_or_default(),
                 );
                 ends.extend(theirs.iter().map(|f| Closure {
                     fact_id: f.fact_id.clone(),
@@ -3549,7 +3559,7 @@ impl Store {
             c.said_at = c
                 .evidence
                 .iter()
-                .filter_map(|e| times.get(e).copied())
+                .filter_map(|e| times.get(e.as_str()).copied())
                 .max()
                 .unwrap_or(0);
         }
@@ -3808,15 +3818,16 @@ impl Store {
         // The episodes held back: every one a protected fact or closure cites.
         let mut held: BTreeSet<String> = BTreeSet::new();
         for f in facts.iter().filter(|f| protected(&f.fact_id)) {
-            held.extend(f.source_episodes.iter().cloned());
+            held.extend(f.source_episodes.iter().map(String::from));
         }
         let ends_shared =
             |c: &Closure| !private.contains(c.episode_id.as_str()) && protected(&c.fact_id);
         for c in closures.iter().filter(|c| ends_shared(c)) {
             held.insert(c.episode_id.clone());
         }
-        let waits =
-            |f: &Fact| protected(&f.fact_id) || f.source_episodes.iter().any(|e| held.contains(e));
+        let waits = |f: &Fact| {
+            protected(&f.fact_id) || f.source_episodes.iter().any(|e| held.contains(e.as_str()))
+        };
         let ends = |c: &Closure| ends_shared(c) || held.contains(&c.episode_id);
         let (staged, landed): (Vec<Fact>, Vec<Fact>) =
             facts.iter().cloned().partition(|f| waits(f));
