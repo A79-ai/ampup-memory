@@ -244,6 +244,17 @@ const down = (t: Tally) => t.negative + t.very_negative;
 const needsAttention = (p: Row["proposal"]) =>
   !!p && p.verdict === "revise" && !p.stale && p.pr?.state !== "merged";
 
+/** How long an approval waits for the connector to say it opened or updated the pull request: past it, the
+ * approval failed (the file changed since, say) and may be asked again. */
+const PR_WAIT_US = 5 * 60 * 1_000_000;
+
+/** An approval the connector hasn't yet answered with the pull request it opened or updated (the pull request it
+ * last said is from before it), within [`PR_WAIT_US`]. */
+const awaitingPr = (p: Pick<Proposal, "approved" | "pr">) =>
+  !!p.approved &&
+  (p.pr?.at ?? 0) < p.approved.at &&
+  Date.now() * 1000 - p.approved.at < PR_WAIT_US;
+
 /** A proposal's pull request, as a chip linking to it on GitHub. */
 function PrChip({
   pr,
@@ -967,6 +978,7 @@ function ReviewModal({
   const prs = transport().capabilities.skillPrs === true;
   const holds =
     p.pr?.state === "open" && p.pr.holds?.proposed_at === p.proposed_at;
+  const waiting = awaitingPr(p);
   return (
     <Modal
       title="Review changes"
@@ -1028,7 +1040,7 @@ function ReviewModal({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={opening || (Boolean(p.approved) && !p.pr)}
+              disabled={opening || waiting}
               onClick={approve}
               title={
                 p.pr?.state === "closed"
@@ -1039,8 +1051,10 @@ function ReviewModal({
               <Icon name="branch" size={13} />{" "}
               {opening
                 ? "Approving…"
-                : p.approved && !p.pr
-                  ? "Opening a pull request…"
+                : waiting
+                  ? p.pr?.state === "open"
+                    ? "Updating the pull request…"
+                    : "Opening a pull request…"
                   : p.pr?.state === "open"
                     ? "Update pull request"
                     : p.pr?.state === "closed"
@@ -1259,8 +1273,9 @@ function SkillPage({
     call<{ proposal: Proposal }>(sel, "skills", { op: "approve", skill })
       .then((r) => {
         setD((was) => (was ? { ...was, proposal: r.proposal } : was));
-        // The connector opens it in a few seconds: read again every 3 s until the proposal says it has (a minute at
-        // most), so "opening a pull request…" turns into its link without a reload.
+        // The connector opens it in a few seconds, and memstore's reads show it a minute or two later: read again
+        // every 3 s until the proposal says it has (3 minutes at most), so the button's "Opening a pull request…" or
+        // "Updating the pull request…" turns into what came of it without a reload.
         const approvedAt = r.proposal.approved?.at ?? 0;
         let tries = 0;
         const poll = () =>
@@ -1268,11 +1283,11 @@ function SkillPage({
             .then((v) => {
               setD(v);
               const pr = v.proposal?.pr;
-              if (!(pr && (pr.at ?? 0) >= approvedAt) && ++tries < 20)
+              if (!(pr && (pr.at ?? 0) >= approvedAt) && ++tries < 60)
                 setTimeout(poll, 3000);
             })
             .catch(() => {
-              if (++tries < 20) setTimeout(poll, 3000);
+              if (++tries < 60) setTimeout(poll, 3000);
             });
         setTimeout(poll, 3000);
       })
