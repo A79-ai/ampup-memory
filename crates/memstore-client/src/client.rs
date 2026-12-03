@@ -483,6 +483,38 @@ pub fn join_target(addr: Option<&str>, org: Option<String>) -> Result<(String, O
     Ok((server, org.or(from_page.map(String::from))))
 }
 
+/// The server an address signs in to: where the address sends its sign-in metadata elsewhere (an org's console,
+/// which serves no memory itself, redirects it to its memory's server), the server that metadata names
+/// (`resource`, `<server>/mcp`). Else the address as it is: a server reached at another name than its public one
+/// (a port-forward, an internal address) keeps that name.
+pub async fn served_by(server: &str, org: Option<&str>) -> String {
+    let server = server.trim_end_matches('/');
+    let query = org.map(|o| format!("?org={o}")).unwrap_or_default();
+    let url = format!("{server}/.well-known/oauth-protected-resource{query}");
+    let Ok(r) = http().get(&url).send().await else {
+        return server.to_string();
+    };
+    let origin = |u: &reqwest::Url| u.origin().ascii_serialization();
+    let moved = reqwest::Url::parse(&url).is_ok_and(|asked| origin(&asked) != origin(r.url()));
+    if !moved || !r.status().is_success() {
+        return server.to_string();
+    }
+    let named = r
+        .json::<Value>()
+        .await
+        .ok()
+        .and_then(|m| m["resource"].as_str().map(str::to_string))
+        .map(|r| r.trim_end_matches('/').trim_end_matches("/mcp").to_string())
+        .filter(|r| r.starts_with("https://") || r.starts_with("http://"));
+    match named {
+        Some(r) if r != server => {
+            println!("{server} names its memory's server: signing in to {r}");
+            r
+        }
+        _ => server.to_string(),
+    }
+}
+
 /// Sign in to `server`'s identity provider. Returns who signed in.
 pub async fn login(server: Option<&str>, opts: &LoginOptions) -> Result<Credentials> {
     let (mut issuer, mut client_id, mut client_secret) = (
