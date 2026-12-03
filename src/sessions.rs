@@ -2325,7 +2325,8 @@ pub async fn advise(
     // Past the person's day's ceiling on mid-session keeps (a client stuck sending steps), the step's conversation
     // waits for the session's end: its advice still goes out.
     let conversation = conversation.filter(|_| within_day(scope, who.user(), Ceiling::Keeps));
-    let kept = match keep_conversation(store, scope, who, signed, &id, s, conversation).await {
+    let kept = match keep_conversation(store, scope, who, signed, &id, s, conversation, None).await
+    {
         Ok(kept) => kept,
         Err(e) => {
             eprintln!(
@@ -2595,7 +2596,11 @@ pub fn conversation_so_far(source: &str) -> bool {
 }
 
 /// Keeps `conversation` (redacted, its tail) as session `s`'s conversation so far, an episode of the asker's own
-/// signed `signed`; whether there was one to keep.
+/// signed `signed`; whether there was one to keep. A hook's `part` of it (what its transcript gained between two
+/// entries) is kept as a document of its own ([`part_key`]), its start and its end where it runs long, and read
+/// stitched with the session's other parts ([`stitched`]); anything else is the whole conversation, its tail, a new
+/// version of [`conversation_key`].
+#[allow(clippy::too_many_arguments)]
 async fn keep_conversation(
     store: &Store,
     scope: &Scope,
@@ -2604,18 +2609,25 @@ async fn keep_conversation(
     id: &str,
     s: &mut SessionPart,
     conversation: Option<&str>,
+    part: Option<Part>,
 ) -> Result<bool> {
     let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) else {
         return Ok(false);
     };
-    let body = crate::hook::redact(&tail(c, MAX_TRANSCRIPT));
+    let body = crate::hook::redact(&match part {
+        Some(_) => both_ends_of(c, MAX_TRANSCRIPT),
+        None => tail(c, MAX_TRANSCRIPT),
+    });
     let acl: Vec<&str> = s.acl.iter().map(String::as_str).collect();
     let ep = Episode::sourced(
         &format!("{signed}{}{id}:conversation", crate::SESSION_SOURCE),
         body.as_bytes(),
         &acl,
     )
-    .version_of(&conversation_key(id));
+    .version_of(&match part {
+        Some(p) => part_key(id, p),
+        None => conversation_key(id),
+    });
     // The same conversation as last kept (a hook sending it again with nothing said since) is kept already: a
     // write of it again would only make the next read look at what main holds.
     if s.conversation.as_deref() != Some(ep.episode_id.as_str()) {
@@ -2897,8 +2909,106 @@ fn conversation_key(id: &str) -> String {
     format!("sessions/{id}/conversation")
 }
 
+/// A hook's part of a session's conversation: the entries of its harness's transcript it holds, from and to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub from: u64,
+    pub to: u64,
+}
+
+impl Part {
+    /// The part a call names (`conversation_from`, `conversation_to`), when it names one that holds something.
+    pub fn of(args: &Value) -> Option<Part> {
+        let (from, to) = (
+            args["conversation_from"].as_u64()?,
+            args["conversation_to"].as_u64()?,
+        );
+        (from < to).then_some(Part { from, to })
+    }
+}
+
+/// The document part `p` of session `id`'s conversation is a version of: below [`conversation_key`], by its entries,
+/// so a session's parts list in order and a part sent again (from the same entry, to the same or a later one) is a
+/// document beside the one before, which [`stitched`] reads in its place.
+fn part_key(id: &str, p: Part) -> String {
+    format!("{}/{:010}-{:010}", conversation_key(id), p.from, p.to)
+}
+
+/// The most of a part, or of what [`stitched`] reads of a session's parts, that a session's start keeps: the ask and
+/// where the work started.
+const PARTS_HEAD: usize = 5_000;
+
+/// `s` within `max` characters: whole where it fits, else its first [`PARTS_HEAD`] and its end, with a line saying
+/// how much was left out between.
+fn both_ends_of(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let left = n - max;
+    format!(
+        "{}\n[… {left} characters left out …]\n{}",
+        head(s, PARTS_HEAD),
+        s.chars().skip(PARTS_HEAD + left).collect::<String>()
+    )
+}
+
+/// Session `id`'s conversation as its hook's parts hold it ([`part_key`]), read as `who` (None: whatever their ACL,
+/// as an admin reads their people's activity, `crate::activity`): each part once, in order of its entries, the one
+/// reaching furthest where two start at the same entry (a part sent again once more was said), within
+/// [`MAX_TRANSCRIPT`] (its start and its end). None where the session has no part `who` may read.
+pub async fn stitched(
+    store: &Store,
+    scope: &Scope,
+    who: Option<&Principal>,
+    id: &str,
+) -> Result<Option<String>> {
+    let prefix = format!("{}/", conversation_key(id));
+    let pinned = store.pin(scope, MAIN).await?;
+    let vis = pinned.vis();
+    let mut parts: Vec<(u64, u64, &str)> = vis
+        .document_versions(&prefix)
+        .into_iter()
+        .filter_map(|(k, versions)| {
+            let (from, to) = k.strip_prefix(&prefix)?.split_once('-')?;
+            let id = match who {
+                Some(w) => vis.version_at(k, w, None)?.1,
+                // Newest first.
+                None => versions.first().copied()?,
+            };
+            Some((from.parse().ok()?, to.parse().ok()?, id))
+        })
+        .collect();
+    // By start, the furthest reaching first.
+    parts.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    let mut reached: Option<u64> = None;
+    let mut read: Vec<String> = vec![];
+    for (_, to, ep) in parts {
+        // Held already by a part read (one sent again, to fewer entries than another sent from where it starts). One
+        // reaching past it is read whole, though its start was read already: twice is better than a gap.
+        if reached.is_some_and(|r| to <= r) {
+            continue;
+        }
+        reached = Some(to);
+        read.push(ep.to_string());
+    }
+    if read.is_empty() {
+        return Ok(None);
+    }
+    let mut bodies = store.episode_bodies(scope, read.clone()).await?;
+    let text = read
+        .iter()
+        .filter_map(|e| bodies.remove(e))
+        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok((!text.is_empty()).then(|| both_ends_of(&text, MAX_TRANSCRIPT)))
+}
+
 /// Session `id`'s conversation so far as it was last kept, read as its `asker` with the session's `acl` (whom its
-/// conversation is kept to): the newest version of its document ([`conversation_key`]), which outlives the row's
+/// conversation is kept to): its hook's parts stitched ([`stitched`]), else the newest version of its document
+/// ([`conversation_key`]), which outlives the row's
 /// pointer to it. A row can lose that pointer (a step's write that raced a keep, before [`advise`] wrote onto the
 /// row as it stands; a reopen, which leaves it to the next keep) while the conversation itself was kept.
 async fn last_kept(
@@ -2908,6 +3018,20 @@ async fn last_kept(
     acl: &[String],
     id: &str,
 ) -> Result<Option<String>> {
+    let who = reader(asker, acl);
+    // A hook's parts, where it sent them: what it saw of the whole session, ahead of a whole conversation an agent
+    // wrote (a few lines of its own) at a step.
+    if let Some(t) = stitched(store, scope, Some(&who), id).await? {
+        return Ok(Some(t));
+    }
+    Ok(store
+        .document(scope, &who, &conversation_key(id), None)
+        .await?
+        .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned()))
+}
+
+/// A session's `asker` as they read what it kept to `acl` (their groups and roles in it).
+fn reader(asker: &str, acl: &[String]) -> Principal {
     let groups = acl
         .iter()
         .filter_map(|a| {
@@ -2916,11 +3040,7 @@ async fn last_kept(
                 .or_else(|| a.strip_prefix("role:").map(|r| format!("role:{r}")))
         })
         .collect();
-    let who = Principal::from_parts(asker.to_string(), groups);
-    Ok(store
-        .document(scope, &who, &conversation_key(id), None)
-        .await?
-        .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned()))
+    Principal::from_parts(asker.to_string(), groups)
 }
 
 /// Writes `kept` as session `id`'s conversation on its row as it stands now, as fire writes it: a step or an end
@@ -2978,6 +3098,7 @@ pub async fn keep(
     signed: &str,
     id: &str,
     conversation: &str,
+    part: Option<Part>,
 ) -> Result<()> {
     let mut l = Box::pin(find(store, scope, who, id)).await?;
     reopen_idle(&mut l);
@@ -2993,6 +3114,7 @@ pub async fn keep(
         id,
         s,
         Some(conversation),
+        part,
     ))
     .await?
     {
@@ -3585,6 +3707,7 @@ pub async fn revisit(
         &id,
         s,
         conversation,
+        None,
     ))
     .await?
     {
@@ -3731,6 +3854,10 @@ pub struct Fired {
     pub op: Op,
     pub situation: Option<String>,
     pub text: String,
+    /// How far a hook's part of the conversation (`conversation_from`..`conversation_to`) was kept: its next part
+    /// starts there. Only on a stop that sent one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept_to: Option<u64>,
 }
 
 /// Whether a `block` op is served as one: `AMPUP_MEMORY_ADVICE_BLOCK=on`. Off (the default), a block is served
@@ -3775,6 +3902,7 @@ pub fn stopped(l: &Logged) -> Result<Fired> {
         op: Op::None,
         situation: None,
         text: String::new(),
+        kept_to: None,
     })
 }
 
@@ -3806,6 +3934,7 @@ pub async fn fire(
             op: Op::Inform,
             situation: Some(late.situation),
             text: late.text,
+            kept_to: None,
         },
         None => fired,
     })
@@ -3829,6 +3958,7 @@ async fn fire_now(
         op: Op::None,
         situation: None,
         text: String::new(),
+        kept_to: None,
     };
     let Some(k) = s.served.last().cloned() else {
         return Ok(none);
@@ -4046,6 +4176,7 @@ impl Routing {
             op,
             situation: Some(k.clone()),
             text: if op == Op::None { String::new() } else { text },
+            kept_to: None,
         };
         let fire = format!(
             "{}:{}:{k}:{}",
@@ -4325,8 +4456,15 @@ pub async fn end(
     };
     // The transcript given, else the last conversation the session was sent (its episode).
     crate::phases::mark("end: transcript");
-    let transcript = match (text(args, "transcript"), s.conversation.take()) {
+    let pointed = s.conversation.take();
+    // A hook's parts, where it sent them, stitched: the row points at the last alone.
+    let parted = match discard || text(args, "transcript").is_some() {
+        true => None,
+        false => stitched(store, scope, Some(&reader(asker, &s.acl)), &id).await?,
+    };
+    let transcript = match (text(args, "transcript"), pointed) {
         _ if discard => None,
+        _ if parted.is_some() => parted,
         (Some(t), _) => Some(crate::hook::redact(&tail(t, MAX_TRANSCRIPT))),
         // Only ever an episode id (64 hex digits) the session wrote: anything else is no conversation.
         (None, Some(e))

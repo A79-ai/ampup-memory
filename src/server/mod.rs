@@ -9570,6 +9570,7 @@ async fn handle(
                 id,
                 &event,
                 args["conversation_so_far"].as_str(),
+                crate::sessions::Part::of(&args),
                 args["keep"].as_bool() != Some(false),
             ))
             .await
@@ -18651,7 +18652,10 @@ async fn get_advice_tool(
 ) -> Result<String> {
     // A hook's call answers within its wait, whatever its step still waits on (a model, a read): see `advise_tool`.
     // Not the event before a final answer, whose router has its own longer wait (`sessions::final_route_wait`).
-    let until = (hook && !before_final_answer(args)).then(|| Instant::now() + hook_advice_wait());
+    // Nor a stop that sends a part of its conversation: it answers once the part is kept, saying how far
+    // (`kept_to`), so the hook sends the next from there; answered before, the hook would send it again.
+    let until = (hook && !before_final_answer(args) && crate::sessions::Part::of(args).is_none())
+        .then(|| Instant::now() + hook_advice_wait());
     crate::advice_lookups::traced(
         lookup_moment(args),
         Box::pin(advise_tool(
@@ -18703,6 +18707,7 @@ async fn late_or(
             op: crate::sessions::Op::Inform,
             situation: Some(late.situation),
             text: late.text,
+            kept_to: None,
         })
         .unwrap_or(text),
         None => text,
@@ -18738,6 +18743,7 @@ fn nothing_yet(args: &Value) -> String {
             op: crate::sessions::Op::None,
             situation: None,
             text: String::new(),
+            kept_to: None,
         })
         .unwrap_or_default(),
     }
@@ -19216,6 +19222,7 @@ async fn get_advice_step(
                 id,
                 event,
                 conversation,
+                crate::sessions::Part::of(args),
                 args["keep"].as_bool() != Some(false),
             ))
             .await
@@ -19382,7 +19389,10 @@ async fn get_advice_step(
     }
 }
 
-/// An event in session `id`'s run (`crate::sessions::fire`): the op the note it was served says, if any.
+/// An event in session `id`'s run (`crate::sessions::fire`): the op the note it was served says, if any. A hook's
+/// `part` of the conversation (what its transcript gained between two entries) is kept as one, and a stop says how
+/// far it was kept.
+#[allow(clippy::too_many_arguments)]
 async fn session_fire(
     session: &Session,
     store: &Store,
@@ -19390,6 +19400,7 @@ async fn session_fire(
     id: &str,
     event: &crate::sessions::Event,
     conversation: Option<&str>,
+    part: Option<crate::sessions::Part>,
     keep: bool,
 ) -> Result<crate::sessions::Fired> {
     if !via.may_write() {
@@ -19399,11 +19410,13 @@ async fn session_fire(
     let mut l = crate::sessions::active(store, session.scope(), who, id).await?;
     crate::phases::mark("session read");
     recorder_writes(via, &l)?;
-    if event.kind == "stop" {
+    // A stop that sends a part answers once it is kept ([`get_advice_tool`]).
+    if event.kind == "stop" && part.is_none() {
         stop_checked();
     }
     // The conversation so far, with the event (a harness's Stop sends it every few minutes): kept, with no model
     // call, and the row read again so steps that landed while it was kept aren't lost.
+    let mut kept_to = None;
     if let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) {
         let signed = provenance(who, "");
         Box::pin(crate::sessions::keep(
@@ -19413,8 +19426,10 @@ async fn session_fire(
             &signed,
             id,
             c,
+            part,
         ))
         .await?;
+        kept_to = part.map(|p| p.to);
         l = Box::pin(crate::sessions::find(store, session.scope(), who, id)).await?;
         // The person's messages in it: the preferences in them are kept ([`crate::keep`]).
         if keep {
@@ -19422,7 +19437,7 @@ async fn session_fire(
         }
     }
     if event.kind == "stop" {
-        return crate::sessions::stopped(&l);
+        return crate::sessions::stopped(&l).map(|f| crate::sessions::Fired { kept_to, ..f });
     }
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError(NO_ROUTER.into()).into());

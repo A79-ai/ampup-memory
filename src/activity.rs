@@ -628,7 +628,14 @@ pub async fn transcript(
     if !thread.is_empty() {
         v["thread_sessions"] = json!(thread);
     }
+    // An open session whose hook sent its conversation in parts: its row points at the last alone.
+    let open = l.session.as_ref().is_some_and(|s| s.ended_at.is_none());
+    let parted = match open {
+        true => crate::sessions::stitched(store, scope, None, &l.answer_id).await?,
+        false => None,
+    };
     let body = match transcript_of(l).filter(|_| kind_of(l) != "answer") {
+        _ if parted.is_some() => parted,
         Some(e) => store
             .episode_bodies(scope, vec![e.to_string()])
             .await?
