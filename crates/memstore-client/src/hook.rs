@@ -494,12 +494,7 @@ impl Client {
             && let Some(secs) = daily_cap(&text, retry_after)
         {
             self.back_off(secs);
-            return Err(Capped(format!(
-                "{}{path}: {status}: {}",
-                self.url,
-                text.chars().take(300).collect::<String>()
-            ))
-            .into());
+            return Err(Capped(format!("{}{path}: {status}{}", self.url, said_of(&text))).into());
         }
         // Down, busy, or signed out for now: worth sending again later, not before the memory said (`Retry-After`,
         // or the body's `retry_after_secs`).
@@ -508,21 +503,13 @@ impl Client {
                 serde_json::from_str::<Value>(&text).ok()?["retry_after_secs"].as_u64()
             });
             return Err(Unreached(
-                format!(
-                    "{}{path}: {status}: {}",
-                    self.url,
-                    text.chars().take(300).collect::<String>()
-                ),
+                format!("{}{path}: {status}{}", self.url, said_of(&text)),
                 said,
             )
             .into());
         }
         if !status.is_success() {
-            bail!(
-                "{}{path}: {status}: {}",
-                self.url,
-                text.chars().take(300).collect::<String>()
-            );
+            bail!("{}{path}: {status}{}", self.url, said_of(&text));
         }
         if text.trim().is_empty() {
             return Ok(None);
@@ -4217,11 +4204,18 @@ fn transcript_entries(input: &Value, harness: Harness) -> Vec<Value> {
 /// where), as a run.
 fn trace_since(input: &Value, harness: Harness) -> Segment {
     let entries = transcript_entries(input, harness);
-    let from: usize = marker("from", session_of(input))
+    segment(
+        entries.get(session_from(input)..).unwrap_or_default(),
+        harness,
+    )
+}
+
+/// Where in the harness's transcript this harness session's memstore session starts (`open_session` keeps it).
+fn session_from(input: &Value) -> usize {
+    marker("from", session_of(input))
         .and_then(|m| std::fs::read_to_string(m).ok())
         .and_then(|n| n.trim().parse().ok())
-        .unwrap_or(0);
-    segment(entries.get(from..).unwrap_or_default(), harness)
+        .unwrap_or(0)
 }
 
 /// At a SessionStart: a resumed conversation or a compacted one continues the memstore session this harness
@@ -4255,8 +4249,10 @@ fn continued(input: &Value) -> Option<String> {
 /// they were away reopens with their next turn.
 const KEEP_EVERY: Duration = Duration::from_secs(300);
 
-/// The most of the conversation a Stop sends: the server keeps its last 20,000 characters.
+/// The most of the conversation a Stop sends: the server keeps at most 20,000 characters of one send. Past it, its
+/// first [`KEEP_HEAD`] (the ask, where it starts) and its end.
 const KEEP_CHARS: usize = 20_000;
+const KEEP_HEAD: usize = 5_000;
 
 /// Whether this Stop sends the conversation: the session is open and none was sent in the last [`KEEP_EVERY`].
 /// Marks it sent when due, so two Stops close together send it once.
@@ -4275,25 +4271,61 @@ fn keep_due(input: &Value) -> bool {
     !fresh && std::fs::write(&m, "").is_ok()
 }
 
-/// Sends the session's conversation so far (its trace since it started, the end of it) with a Stop event, which
-/// the server keeps with no model call.
+/// Sends what the session's conversation gained since the last part the memory took (its trace from that entry on,
+/// within [`KEEP_CHARS`]) with a Stop event, which the server keeps with no model call: as a part of its own
+/// (`conversation_from`..`conversation_to`, entries of the harness's transcript), stitched with the others where it is
+/// read. A server that keeps parts says how far it took (`kept_to`), and the next Stop sends from there; one from
+/// before parts keeps each send as the whole conversation, so until a server says so, each send is the whole trace
+/// since the session started, as it always was.
 async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Result<()> {
     let Some(id) = session_id(input) else {
         return Ok(());
     };
-    let mut trace = trace_since(input, harness).trace;
+    let entries = transcript_entries(input, harness);
+    let start = session_from(input).min(entries.len());
+    // How far the memory took this session's parts: only this memstore session's, and only within the transcript (one
+    // written anew, shorter, is sent again from the session's start).
+    let taken = marker("keptto", session_of(input))
+        .and_then(|m| std::fs::read_to_string(m).ok())
+        .and_then(|t| {
+            let (sid, to) = t.trim().split_once(' ')?;
+            (sid == id).then(|| to.parse::<usize>().ok()).flatten()
+        })
+        .filter(|to| (start..=entries.len()).contains(to));
+    let from = taken.unwrap_or(start);
+    let to = entries.len();
+    if taken.is_some() && from >= to {
+        return Ok(());
+    }
+    let mut trace = segment(&entries[from..to], harness).trace;
+    let mut part = true;
     if trace.trim().is_empty() {
-        // No transcript to read: what the person typed is its conversation so far.
+        if taken.is_some() {
+            return Ok(());
+        }
+        // No transcript to read: what the person typed is its conversation so far, sent whole as before.
         match said_log(input) {
-            Some(said) => trace = said,
+            Some(said) => (trace, part) = (said, false),
             None => return Ok(()),
         }
     }
-    let n = trace.chars().count();
-    let tail: String = trace.chars().skip(n.saturating_sub(KEEP_CHARS)).collect();
-    let args = json!({"session_id": id, "harness": harness.session_name(), "question": "-", "event": {"kind": "stop"}, "conversation_so_far": redact(&tail)});
+    let mut args = json!({"session_id": id, "harness": harness.session_name(), "question": "-", "event": {"kind": "stop"}, "conversation_so_far": redact(&head_and_tail(&trace, KEEP_CHARS, KEEP_HEAD))});
+    if part {
+        args["conversation_from"] = json!(from);
+        args["conversation_to"] = json!(to);
+    }
     let call = tool_call("get_advice", &args);
     let kept = in_session(client, input, args).await;
+    // Kept as a part: the next Stop sends what comes after it. Waiting in the outbox, it isn't taken yet, and the
+    // next Stop sends from the same entry (the server keeps the longer).
+    if let Ok(answer) = &kept
+        && let Some(to) = serde_json::from_str::<Value>(answer)
+            .ok()
+            .and_then(|v| v["kept_to"].as_u64())
+        && let Some(m) = marker("keptto", session_of(input))
+    {
+        let _ = std::fs::write(m, format!("{id} {to}"));
+    }
     queue_if_unreached(
         client,
         "keep",
@@ -4304,6 +4336,19 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
         kept,
     )?;
     Ok(())
+}
+
+/// `text` within `max` characters: whole where it fits, else its first `head` and its end, with a line saying how
+/// much was left out between.
+fn head_and_tail(text: &str, max: usize, head: usize) -> String {
+    let n = text.chars().count();
+    if n <= max {
+        return text.to_string();
+    }
+    let left = n - max;
+    let first: String = text.chars().take(head).collect();
+    let last: String = text.chars().skip(head + left).collect();
+    format!("{first}\n[… {left} characters left out …]\n{last}")
 }
 
 /// Where the hooks call `get_advice` ([`Client::hook_advice`]).
@@ -4458,7 +4503,8 @@ fn said_log(input: &Value) -> Option<String> {
 /// Drops this harness session's memstore session markers: the next hook opens a new one.
 fn forget_session(input: &Value) {
     for kind in [
-        "session", "advised", "asked", "from", "kept", "opening", "handed", "lined", "said",
+        "session", "advised", "asked", "from", "kept", "keptto", "opening", "handed", "lined",
+        "said",
     ] {
         if let Some(m) = marker(kind, session_of(input)) {
             let _ = std::fs::remove_file(m);
@@ -6071,4 +6117,21 @@ fn redact_piece(w: &str) -> (String, Named) {
         true => (w.replace(core, "[redacted]"), Named::No),
         false => (w.to_string(), Named::No),
     }
+}
+
+/// What a refusal's body says, for an error line (`: …`, or nothing): its JSON `error`, or its first 300 characters;
+/// never a page of HTML a proxy in front of the memory put in its place, which says nothing the status doesn't.
+fn said_of(text: &str) -> String {
+    let t = text.trim();
+    if let Some(e) = serde_json::from_str::<Value>(t)
+        .ok()
+        .and_then(|v| v["error"].as_str().map(str::to_string))
+    {
+        return format!(": {e}");
+    }
+    let head = t.get(..t.len().min(200)).unwrap_or(t).to_ascii_lowercase();
+    if t.is_empty() || head.starts_with('<') || head.contains("<html") {
+        return String::new();
+    }
+    format!(": {}", t.chars().take(300).collect::<String>())
 }

@@ -149,6 +149,19 @@ tokio::task_local! {
     static SHARABLE: Arc<std::sync::atomic::AtomicBool>;
 }
 
+tokio::task_local! {
+    /// Set while an answer is worked out to be kept: whether a part of it was left out because memory was short
+    /// ([`part_shed`]).
+    static PART_SHED: Arc<std::sync::atomic::AtomicBool>;
+}
+
+/// A part of the answer this task is working out was left out because memory was short ([`crate::running::Shed`]):
+/// the answer is served, never kept, so a read once memory is back works it out whole. Nothing outside an answer
+/// being worked out.
+pub fn part_shed() {
+    let _ = PART_SHED.try_with(|f| f.store(true, std::sync::atomic::Ordering::Relaxed));
+}
+
 /// `fut`'s output, and whether it may be shared with other servers under the key of the state it was asked at
 /// ([`crate::shared_answers`]): not when anything it read answered from an earlier state while the next was worked
 /// out, or failed ([`not_sharable`]).
@@ -224,8 +237,11 @@ pub struct At {
 /// identity taken by another) while an answer worked out from them is kept. The log is only ever added to except by
 /// a removal (an offboarding, a retention policy, an erasure, here or on another server), which rewrites the files
 /// it removed rows from: a log that still holds every batch an answer's log held lost nothing since.
+///
+/// Only each batch's first column is held: it is what a batch is known by, and holding it keeps the address from
+/// being reused, while the batch's other columns go when the table cache lets go of them ([`crate::resident`]).
 #[derive(Clone)]
-pub struct Log(Arc<Vec<arrow_array::RecordBatch>>);
+pub struct Log(Arc<Vec<arrow_array::ArrayRef>>);
 
 impl Log {
     /// The log of `scope` as the next read of it would have it.
@@ -236,7 +252,13 @@ impl Log {
     /// Side table `name` of `scope` (one only added to except by a removal, as the log is) as the next read of it
     /// would have it: for [`At::reading`].
     pub async fn read_table(store: &crate::Store, scope: &crate::Scope, name: &str) -> Result<Log> {
-        Ok(Log(store.side_rows(&scope.namespace(), name).await?))
+        let rows = store.side_rows(&scope.namespace(), name).await?;
+        Ok(Log(Arc::new(
+            rows.iter()
+                .filter(|b| b.num_columns() > 0)
+                .map(|b| b.column(0).clone())
+                .collect(),
+        )))
     }
 
     /// Each batch's identity: its first column, shared by every read of the same data file.
@@ -244,8 +266,7 @@ impl Log {
         let mut ids: Vec<usize> = self
             .0
             .iter()
-            .filter(|b| b.num_columns() > 0)
-            .map(|b| Arc::as_ptr(b.column(0)) as *const () as usize)
+            .map(|c| Arc::as_ptr(c) as *const () as usize)
             .collect();
         ids.sort_unstable();
         ids
@@ -446,12 +467,17 @@ pub fn changes() -> tokio::sync::broadcast::Receiver<String> {
     CHANGES.subscribe()
 }
 
+/// What working out an answer came to: the answer, or the failure's message and whether it was a shed
+/// ([`crate::running::Shed`]), so a caller waiting on another's work answers a shed as one.
+type Worked<T> = Result<Arc<T>, (String, bool)>;
+
 /// An answer being worked out, for the reads that want the same.
 struct Running<T> {
     at: At,
     generation: u64,
-    /// Its outcome once worked out (a failure, said).
-    done: watch::Receiver<Option<Result<Arc<T>, String>>>,
+    /// Its outcome once worked out (a failure, said, and whether it was work not started while memory was short:
+    /// [`crate::running::Shed`], which its waiters are answered as such).
+    done: watch::Receiver<Option<Worked<T>>>,
 }
 
 /// One kind of kept answer, by scope and reader.
@@ -578,7 +604,12 @@ impl<T: Send + Sync + 'static> Kept<T> {
                             not_sharable();
                             // Worked out ahead lately: the loop works the next out before it is too old.
                             let renewed = e.renewed.is_some_and(|t| t.elapsed() < AHEAD_FRESH);
-                            if !e.refreshing && !renewed {
+                            // A Studio page's answer, kept however old: while memory is short, served without working
+                            // the next out ([`crate::running::shed`]); a read after it is over does.
+                            if !e.refreshing
+                                && !renewed
+                                && !(self.any_age && crate::running::shed("kept_refresh"))
+                            {
                                 e.refreshing = true;
                                 // Boxed at once, as in [`Kept::worked_out`].
                                 let (job, ns) = (Box::pin(past_endings(work())), ns.to_string());
@@ -680,8 +711,15 @@ impl<T: Send + Sync + 'static> Kept<T> {
                     let (job, ns) = (ahead_if(ahead, job), ns.to_string());
                     let why = if ahead { "ahead" } else { "read" };
                     tokio::spawn(async move {
-                        let got = timed_work(&ns, why, job).await.map(Arc::new);
-                        if let Ok(answer) = &got {
+                        let shed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let got = PART_SHED
+                            .scope(shed.clone(), timed_work(&ns, why, job))
+                            .await
+                            .map(Arc::new);
+                        // Not kept when a part was left out for memory ([`part_shed`]).
+                        if let Ok(answer) = &got
+                            && !shed.load(std::sync::atomic::Ordering::Relaxed)
+                        {
                             self.keep(
                                 &ns,
                                 key.clone(),
@@ -699,7 +737,10 @@ impl<T: Send + Sync + 'static> Kept<T> {
                             running.remove(&key);
                         }
                         drop(running);
-                        let _ = tx.send(Some(got.map_err(|e| format!("{e:#}"))));
+                        let _ =
+                            tx.send(Some(got.map_err(|e| {
+                                (format!("{e:#}"), e.is::<crate::running::Shed>())
+                            })));
                     });
                     rx
                 }
@@ -711,9 +752,19 @@ impl<T: Send + Sync + 'static> Kept<T> {
             .map_err(|_| anyhow!("a kept answer's work stopped before it was worked out"))?;
         match got.as_ref() {
             Some(Ok(answer)) => Ok(answer.clone()),
-            Some(Err(e)) => Err(anyhow!("{e}")),
+            Some(Err((_, true))) => Err(crate::running::Shed.into()),
+            Some(Err((e, false))) => Err(anyhow!("{e}")),
             None => unreachable!("waited for an outcome"),
         }
+    }
+
+    /// How many answers are kept and roughly the bytes they hold, each answer sized by `bytes`, for the memory log.
+    pub fn held(&self, bytes: impl Fn(&T) -> usize) -> (usize, usize) {
+        let kept = self.entries.lock().unwrap();
+        let each = |(key, e): (&String, &Entry<T>)| {
+            key.capacity() + std::mem::size_of::<Entry<T>>() + bytes(&e.answer)
+        };
+        (kept.len(), kept.iter().map(each).sum())
     }
 
     /// The answer [`Kept::get`] with `lag` would answer at once for `reader` at `at`, if one is kept: nothing is

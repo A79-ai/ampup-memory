@@ -1117,7 +1117,7 @@ fn discovered(
 }
 
 /// People an episode may be about: its connector names them, but they say nothing about what else it is about.
-const PERSON_TYPES: [&str; 3] = ["rep", "contact", "user"];
+pub(crate) const PERSON_TYPES: [&str; 3] = ["rep", "contact", "user"];
 
 /// The types an episode's facts may name by what they are: those its schema discovers, and the offered types
 /// that aren't items or people, such as the deal, account or topic the text talks about, whatever the episode is
@@ -1385,7 +1385,7 @@ impl Listing {
 }
 
 /// A subject's name's informative words, as the index stems them: what [`words_said_by`] looks for in a text.
-fn name_words(name: &str) -> Vec<String> {
+pub(crate) fn name_words(name: &str) -> Vec<String> {
     name.split('_')
         .filter(|w| crate::search::informative(w))
         .flat_map(crate::search::stems)
@@ -1398,7 +1398,7 @@ fn name_words(name: &str) -> Vec<String> {
 /// Reyes" say `sam_reyes` and a thread about the Claude usage limit say `claude_usage_limits`, so the model is shown
 /// the id to reuse instead of coining `claude_session_limit` beside it. A name with no informative word, or one the
 /// text says less than half of, is not said.
-fn words_said_by(words: &[String], stems: &HashSet<String>) -> Option<(usize, usize)> {
+pub(crate) fn words_said_by(words: &[String], stems: &HashSet<String>) -> Option<(usize, usize)> {
     if words.is_empty() {
         return None;
     }

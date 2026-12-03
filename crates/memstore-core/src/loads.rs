@@ -28,6 +28,7 @@ use iceberg::{Catalog, NamespaceIdent, TableCommit, TableCreation, TableIdent};
 tokio::task_local! {
     static CALLER: &'static str;
     static LATER: bool;
+    static COMMITTING: ();
 }
 
 /// `fut`, its catalog loads counted as `caller`'s.
@@ -42,6 +43,13 @@ pub fn later<F: Future>(fut: F) -> impl Future<Output = F::Output> {
     CALLER.scope(caller(), LATER.scope(true, fut))
 }
 
+/// `fut`, a group commit's work ([`crate::Store`]'s commit leader), its loads counted as `caller`'s (its callers': a
+/// request when any of them is one) and never paced or paused as a loop's are: every writer queued behind it waits
+/// for it, whoever leads.
+pub async fn committing<F: Future>(caller: &'static str, fut: F) -> F::Output {
+    CALLER.scope(caller, COMMITTING.scope((), fut)).await
+}
+
 /// Who this task's loads count for.
 pub fn caller() -> &'static str {
     CALLER.try_with(|c| *c).unwrap_or("other")
@@ -50,10 +58,11 @@ pub fn caller() -> &'static str {
 /// Until when a loop's loads wait, after the catalog last said its quota is spent.
 static PAUSED: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Whether this caller is a request, waiting on its loads: they never wait (what a request left to the background
-/// does, [`later`]).
-fn is_request() -> bool {
-    caller() == "request" && !LATER.try_with(|l| *l).unwrap_or(false)
+/// Whether this caller is a request, waiting on its loads, or a group commit ([`committing`]): they never wait
+/// (what either left to the background does, [`later`]).
+pub fn is_request() -> bool {
+    let later = LATER.try_with(|l| *l).unwrap_or(false);
+    !later && (caller() == "request" || COMMITTING.try_with(|_| ()).is_ok())
 }
 
 /// A loop's load waits out the pause the last throttled load started.
@@ -83,7 +92,7 @@ const LOOPS: [&str; 7] = [
 
 /// Whether this task is one of the background [`LOOPS`] (its name kept by what it spawned through [`later`]).
 pub fn is_loop() -> bool {
-    LOOPS.contains(&caller())
+    LOOPS.contains(&caller()) && COMMITTING.try_with(|_| ()).is_err()
 }
 
 /// A loop's turn to read a table, within the rate: waited for (and out of any pause) before the table's load lock

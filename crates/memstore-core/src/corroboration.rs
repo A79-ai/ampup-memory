@@ -41,8 +41,8 @@ pub fn named(key: &str) -> Option<(&str, &str)> {
 /// The recorded restatements, from the committed documents' versions by key: each fact with the episodes that stated
 /// it again and when. Only `records` count, the committed episodes from a [`crate::conflicts::SOURCE`] source that
 /// aren't retracted: a document a caller files under [`PREFIX`] records nothing.
-pub(crate) fn recorded(
-    documents: &HashMap<String, Vec<(i64, String)>>,
+pub(crate) fn recorded<'a>(
+    documents: impl IntoIterator<Item = (&'a String, &'a Vec<(i64, String)>)>,
     records: &HashSet<String>,
 ) -> HashMap<String, Vec<(i64, String)>> {
     let mut out: HashMap<String, Vec<(i64, String)>> = HashMap::new();

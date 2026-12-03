@@ -649,8 +649,8 @@ pub async fn from_user_but(
         return Ok(eps.into_iter().map(|e| e.episode_id).collect());
     }
     if !eps.is_empty() {
-        // Each a fact too, theirs alone as the note is (`crate::note_facts`).
-        let facts = crate::note_facts::facts_of(&eps);
+        // Each a fact too, on what it names, theirs alone as the note is (`crate::note_facts`).
+        let facts = crate::note_facts::facts_for(store, scope, &eps).await;
         store.commit(scope, asker, &eps, &facts).await?;
     }
     // Counts only, never what was said or who said it.
@@ -983,7 +983,7 @@ pub async fn share(store: &crate::Store, scope: &crate::Scope, model: &Extractor
             repeated += 1;
             continue;
         }
-        let facts = crate::note_facts::facts_of(std::slice::from_ref(&ep));
+        let facts = crate::note_facts::facts_for(store, scope, std::slice::from_ref(&ep)).await;
         store
             .commit(scope, SHARER, std::slice::from_ref(&ep), &facts)
             .await?;

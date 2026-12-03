@@ -47,8 +47,6 @@ struct Sess {
     ok: Option<bool>,
     /// Whether its person corrected its work, where they accepted or corrected any of it.
     corrected: Option<bool>,
-    /// The judge's reading: succeeded or failed.
-    judged: Option<bool>,
 }
 
 /// Each kind's sessions, by arm: `[advice, holdout]`.
@@ -120,7 +118,6 @@ pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
             },
             "corrected_rate": {"advice": rate(0, &|s| s.corrected), "holdout": rate(1, &|s| s.corrected)},
             "cost_per_success_usd": {"advice": per_win(0), "holdout": per_win(1)},
-            "judge_success_rate": {"advice": rate(0, &|s| s.judged), "holdout": rate(1, &|s| s.judged)},
             "kinds": counted(&kinds, &quality),
         })
     });
@@ -184,15 +181,6 @@ fn read(l: &Logged, since: i64) -> Option<(usize, Option<String>, Sess)> {
     let corrected = crate::sessions::graded_tasks(l)
         .filter(|(_, g)| !g.is_empty())
         .map(|(_, g)| g.iter().any(|(_, _, ok)| !ok));
-    let judged = s
-        .verdicts
-        .as_deref()
-        .and_then(|v| serde_json::from_str::<Value>(v).ok())
-        .and_then(|v| match v["outcome"].as_str() {
-            Some("succeeded") => Some(true),
-            Some("failed") => Some(false),
-            _ => None,
-        });
     Some((
         arm,
         kind,
@@ -202,7 +190,6 @@ fn read(l: &Logged, since: i64) -> Option<(usize, Option<String>, Sess)> {
             turns: usage.map(|u| u.calls()),
             ok: crate::sessions::checked_outcome(l),
             corrected,
-            judged,
         },
     ))
 }

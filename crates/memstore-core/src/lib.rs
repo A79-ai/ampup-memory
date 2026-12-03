@@ -21,6 +21,7 @@ pub mod cell;
 pub mod conflicts;
 pub mod corroboration;
 pub mod episode_types;
+pub mod fact_rows;
 pub mod freshness;
 pub mod governance;
 pub mod limits;
@@ -36,11 +37,13 @@ pub mod platform;
 pub mod priority;
 pub mod query;
 pub mod recent_readers;
+pub mod resident;
 pub mod retention;
 pub mod retry;
 pub mod running;
 pub mod scripts;
 pub mod search;
+pub mod shared;
 pub mod usage;
 pub mod workspace;
 
@@ -318,6 +321,7 @@ impl std::fmt::Display for Scope {
     }
 }
 
+pub use fact_rows::{DecodedFact, FactRows};
 pub use memstore_client::{check_name, naming};
 pub(crate) use retry::with_retries;
 pub use retry::{is_transient, wait_hint};
@@ -457,11 +461,12 @@ fn not_held(branch: &str) -> Result<()> {
     Ok(())
 }
 
-/// A note as a fact: the type of the entity every note's fact is about (`note:<id>`), and its one predicate. A
-/// note (what someone asked to be remembered, what the server kept for them, what the team shares) is an episode
-/// with its ACL, and its fact cites it alone: who reads the fact is who reads the note, and a forget, an
-/// offboarding or a retention rule that takes the note takes the fact with it. Engine-written, it fits every
-/// schema ([`query::schema::Schema::normalize`]).
+/// A note as a fact: its one predicate, and the type of the entity a note's fact is about when it names nothing the
+/// memory holds (`note:<id>`). A note (what someone asked to be remembered, what the server kept for them, what the
+/// team shares) is an episode with its ACL, and each of its facts cites it alone: who reads the facts is who reads
+/// the note, and a forget, an offboarding or a retention rule that takes the note takes them with it. A note that
+/// names things the memory holds is kept on each of them ([`note_fact_on`]), else on an entity of its own
+/// ([`note_fact`]). Engine-written, it fits every schema ([`query::schema::Schema::normalize`]).
 pub const NOTE: &str = "note";
 
 /// The fact of note `episode` (its text, from when it was said), about an entity of its own: one note's fact is
@@ -484,7 +489,26 @@ pub fn note_fact(episode_id: &str, text: &str, said_at: i64, tags: Vec<String>) 
     }
 }
 
-/// Whether `f` is a note's fact ([`note_fact`]): exactly its shape, the one note it cites naming its id and entity.
+/// The fact of note `episode` on `entity`, a thing the memory holds that the note names (`topic:biller_genie`): one
+/// of each such entity's, its id naming the note and the entity, so one note's facts are never each other's, nor
+/// another note's.
+pub fn note_fact_on(
+    episode_id: &str,
+    entity: &str,
+    text: &str,
+    said_at: i64,
+    tags: Vec<String>,
+) -> Fact {
+    Fact {
+        fact_id: format!("{NOTE}:{episode_id}@{entity}"),
+        entity: entity.to_string(),
+        entity_type: entity.split_once(':').map(|(t, _)| t.to_string()),
+        ..note_fact(episode_id, text, said_at, tags)
+    }
+}
+
+/// Whether `f` is a note's fact ([`note_fact`], [`note_fact_on`]): exactly its shape, the one note it cites naming
+/// its id and entity (its own `note:<id>`, or the thing the note names, written into its id).
 /// Nothing else may write it ([`validate_write`]): no writer's fact is listed as a note, or passes a schema as one.
 pub fn is_note_fact(f: &Fact) -> bool {
     is_note_row(&f.fact_id, &f.entity, &f.predicate, &f.source_episodes)
@@ -500,9 +524,15 @@ pub fn is_note_row<S: AsRef<str>>(
     match sources {
         [ep] => {
             let ep = ep.as_ref();
+            let own = format!("{NOTE}:{ep}");
             predicate == NOTE
-                && fact_id == format!("{NOTE}:{ep}")
-                && entity == format!("{NOTE}:{}", &ep[..ep.len().min(16)])
+                && if fact_id == own {
+                    entity == format!("{NOTE}:{}", &ep[..ep.len().min(16)])
+                } else {
+                    fact_id.strip_prefix(&own).and_then(|r| r.strip_prefix('@')) == Some(entity)
+                        && entity.contains(':')
+                        && !entity.starts_with("note:")
+                }
         }
         _ => false,
     }
@@ -522,9 +552,9 @@ pub struct FactRow<'a> {
     pub quote: Option<&'a str>,
 }
 
-/// Whether `f` claims a note's shape: its predicate on a note's entity.
+/// Whether `f` claims a note's shape: its predicate on a note's entity, or under a note's id.
 fn claims_note(f: &Fact) -> bool {
-    f.predicate == NOTE && f.entity.starts_with("note:")
+    f.predicate == NOTE && (f.entity.starts_with("note:") || f.fact_id.starts_with("note:"))
 }
 
 /// The ACL of a forgotten episode ([`Store::forget`]): an entry no one holds (`.invalid` is a reserved
@@ -1173,6 +1203,9 @@ struct CacheEntry {
     loaded: Instant,
     files: HashMap<String, Arc<Vec<RecordBatch>>>,
     planned: Planned,
+    /// The batches of `files` a reader decoded, by their first column's address ([`resident`]): kept with the
+    /// batches, so they go with them.
+    decoded: resident::Decodes,
 }
 
 /// What a cached snapshot's files were planned from, beyond their rows: the manifests its manifest list names,
@@ -1200,6 +1233,8 @@ struct Cache {
     loading: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Per scope: its ledger as last read from the cached ledger table ([`Store::ledger_held`]).
     ledgers: Mutex<HashMap<String, HeldLedger>>,
+    /// Per scope: its facts table's rows decoded, shared by the reads of every fact ([`fact_rows`]).
+    facts: fact_rows::Held,
 }
 
 /// A scope's [`Ledger`], read from one cached snapshot of the ledger table (its rows held, so their batches' addresses
@@ -1218,6 +1253,68 @@ struct HeldLedger {
 /// Owners folded from a held ledger and the governance table's rows they were folded with.
 type HeldOwners = (Arc<Vec<RecordBatch>>, Arc<Vec<governance::Owner>>);
 
+/// What the memory log sizes of a held ledger: its rows and the governance rows its owners were read with, the
+/// ledger, main's view of it and its owners' bytes.
+type HeldLedgerParts = (
+    Vec<RecordBatch>,
+    Arc<Ledger>,
+    Option<Arc<HashSet<String>>>,
+    usize,
+);
+
+/// The bytes a set of commit ids takes, about: every 20th id sized, and each entry's own room.
+fn id_set_bytes(set: &HashSet<String>) -> usize {
+    let (mut n, mut bytes) = (0, 0);
+    for id in set.iter().step_by(20) {
+        n += 1;
+        bytes += id.len();
+    }
+    set.len() * (bytes.checked_div(n).unwrap_or(0) + 40)
+}
+
+impl Ledger {
+    /// The bytes this ledger's decoded rows and what was worked out from them take, about, for the memory log: every
+    /// 20th row sized, the commit graph and main's view once each (a graph shared with another ledger, by address in
+    /// `seen`, counts once).
+    fn approx_bytes(&self, seen: &mut HashSet<usize>) -> usize {
+        let (mut n, mut sampled) = (0, 0);
+        for r in self.rows.iter().step_by(20) {
+            n += 1;
+            sampled += r.commit_id.len()
+                + r.branch.len()
+                + r.parents.iter().map(|p| p.len() + 24).sum::<usize>();
+        }
+        let rows = self.rows.len()
+            * (std::mem::size_of::<LedgerRow>() + sampled.checked_div(n).unwrap_or(0));
+        let base = self.base.lock().unwrap().as_ref().map(|(g, _)| g.clone());
+        let graphs = self.graph.get().cloned().into_iter().chain(base);
+        let mut graph = 0;
+        for g in graphs {
+            if !seen.insert(Arc::as_ptr(&g) as *const () as usize) {
+                continue;
+            }
+            // Each name once (an `Arc<str>` in `names` and the map's key), its number, its parents.
+            let names: usize = g.names.iter().step_by(20).map(|s| s.len()).sum::<usize>() * 20;
+            graph += names
+                + g.names.len() * 64
+                + g.parents.iter().map(|p| p.len() * 4 + 24).sum::<usize>()
+                + g.named.values().map(|s| s.len() * 8 + 48).sum::<usize>()
+                + g.heads
+                    .values()
+                    .flatten()
+                    .map(|h| h.len() + 24)
+                    .sum::<usize>();
+        }
+        let main = self.main.get().map_or(0, |m| {
+            match seen.insert(Arc::as_ptr(m) as *const () as usize) {
+                true => id_set_bytes(m),
+                false => 0,
+            }
+        });
+        rows + graph + main
+    }
+}
+
 impl Cache {
     fn loading(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.loading
@@ -1235,6 +1332,14 @@ pub fn distinct_bytes<'a>(
     batches: impl Iterator<Item = &'a RecordBatch>,
     seen: &mut HashSet<usize>,
 ) -> usize {
+    batches
+        .flat_map(|b| b.columns().iter())
+        .map(|c| distinct_array_bytes(c, seen))
+        .sum()
+}
+
+/// [`distinct_bytes`] of one column.
+fn distinct_array_bytes(c: &ArrayRef, seen: &mut HashSet<usize>) -> usize {
     fn walk(d: &arrow_data::ArrayData, seen: &mut HashSet<usize>) -> usize {
         let mut n = 0;
         let nulls = d.nulls().map(|b| b.buffer());
@@ -1245,10 +1350,72 @@ pub fn distinct_bytes<'a>(
         }
         n + d.child_data().iter().map(|c| walk(c, seen)).sum::<usize>()
     }
-    batches
-        .flat_map(|b| b.columns().iter())
-        .map(|c| walk(&c.to_data(), seen))
-        .sum()
+    walk(&c.to_data(), seen)
+}
+
+/// The cached tables' distinct Arrow bytes, each table's own (`<ns>.<name>`, with its rows), walking every buffer
+/// once ([`distinct_bytes`], sharing `seen`), and, as a line of its own for the memory log, the tables by size with
+/// their largest columns: printed when the total moves by a tenth or more since it was last printed, so what the
+/// `tables` figure is made of is in the log without repeating it every minute.
+fn tables_breakdown(
+    tables: &[(String, Vec<RecordBatch>)],
+    seen: &mut HashSet<usize>,
+) -> (Vec<(String, usize)>, Option<String>) {
+    static LAST: Mutex<usize> = Mutex::new(0);
+    /// A table's key, bytes, rows and bytes by column, largest first.
+    type Sized<'a> = (&'a str, usize, usize, Vec<(String, usize)>);
+    let mut by: Vec<Sized> = tables
+        .iter()
+        .map(|(key, batches)| {
+            let mut cols: HashMap<String, usize> = HashMap::new();
+            // A snapshot's rows share its files' batches: each batch's rows counted once.
+            let mut rows = HashSet::new();
+            let mut n = 0;
+            for b in batches {
+                if b.num_columns() > 0
+                    && rows.insert(Arc::as_ptr(b.column(0)) as *const () as usize)
+                {
+                    n += b.num_rows();
+                }
+                for (f, c) in b.schema().fields().iter().zip(b.columns()) {
+                    *cols.entry(f.name().clone()).or_default() += distinct_array_bytes(c, seen);
+                }
+            }
+            let total = cols.values().sum();
+            let mut cols: Vec<(String, usize)> = cols.into_iter().collect();
+            cols.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+            (key.as_str(), total, n, cols)
+        })
+        .collect();
+    by.sort_by_key(|(_, n, _, _)| std::cmp::Reverse(*n));
+    let sizes = by.iter().map(|(k, n, _, _)| (k.to_string(), *n)).collect();
+    let total: usize = by.iter().map(|(_, n, _, _)| n).sum();
+    {
+        let mut last = LAST.lock().unwrap();
+        if total.abs_diff(*last) * 10 < *last || total < 1 << 20 {
+            return (sizes, None);
+        }
+        *last = total;
+    }
+    let parts: Vec<String> = by
+        .iter()
+        .take_while(|(_, n, _, _)| *n >= 1 << 20)
+        .map(|(key, n, rows, cols)| {
+            let cols: Vec<String> = cols
+                .iter()
+                .take(5)
+                .map(|(c, n)| format!("{c} {}", n >> 20))
+                .collect();
+            format!("{key} {} MB {rows} rows ({})", n >> 20, cols.join(", "))
+        })
+        .collect();
+    let line = format!(
+        "memory tables: {} MB in {} tables: {}",
+        total >> 20,
+        by.len(),
+        parts.join("; ")
+    );
+    (sizes, Some(line))
 }
 
 /// The most decoded table rows the cache holds, in bytes (`AMPUP_MEMORY_CACHE_BYTES`, default 3 GiB or a quarter
@@ -1280,14 +1447,15 @@ impl CacheEntry {
 
 /// What one branch may see: its committed set and the ACL of each committed episode.
 pub struct Vis {
-    pub committed: HashSet<String>,
-    /// Shared with the state it was made from when no episode was added ([`Vis::extended`]), as are the index,
-    /// documents, kinds, conflicts and restatements: a build that only follows the ledger copies none of them.
-    pub acls: Arc<HashMap<String, Vec<String>>>,
+    pub committed: shared::LayeredSet<String>,
+    /// Shared with the state it was made from ([`Vis::extended`]), as is every part of a state but its heads: one
+    /// made from the last copies what changed (a [`shared::Layered`] part, only the entries added since its base),
+    /// never what it holds as it was.
+    pub acls: shared::Layered<String, Vec<String>>,
     /// The same ACLs as per-entry bitmaps over episode ordinals: who may read what, in one bit test.
-    index: Arc<auth::AclIndex>,
+    index: shared::Shared<auth::AclIndex>,
     /// Committed backfilled quotes by fact id (the latest one when a fact was backfilled again).
-    quotes: HashMap<String, String>,
+    quotes: shared::Shared<HashMap<String, String>>,
     /// The branch's schema: the latest committed one, if any.
     pub schema: Option<Arc<schema::Schema>>,
     /// Every schema committed on the branch, oldest first (the last is [`Vis::schema`]): what extraction from
@@ -1295,45 +1463,45 @@ pub struct Vis {
     pub schemas: Vec<Arc<schema::Schema>>,
     /// Committed closures by fact id, newest recorded first: (when it ended, the episode that
     /// shows it).
-    closures: HashMap<String, Vec<(i64, String)>>,
+    closures: shared::Shared<HashMap<String, Vec<(i64, String)>>>,
     /// The committed merge records ([`MERGE_SOURCE`]): a version one closes lost a merge's conflict.
-    merges: HashSet<String>,
+    merges: shared::Shared<HashSet<String>>,
     /// On main, the facts a person's decision approved, each with the window the approval holds
     /// ([`governance::approved_facts`]): see [`Vis::rank`].
-    approved: HashMap<String, (i64, i64)>,
+    approved: shared::Shared<HashMap<String, (i64, i64)>>,
     /// The facts each fact was recorded in conflict with ([`conflicts::PREFIX`]), both ways, whoever reads: a read
     /// serves one only to a reader who may read both facts ([`conflicts::marks`]).
-    conflicts: Arc<HashMap<String, Vec<String>>>,
+    conflicts: shared::Shared<HashMap<String, Vec<String>>>,
     /// Which committed episodes are versions of a document.
-    documents: Arc<Documents>,
+    documents: shared::Shared<Documents>,
     /// Each committed episode's type (`sales_call`, `slack_thread`, …), origin ([`origin::Origin::of_source`]) and
     /// who said it (a hash of [`origin::sayer`]), as its source names them.
-    kinds: Arc<HashMap<String, (&'static str, origin::Origin, u64)>>,
+    kinds: shared::Layered<String, (&'static str, origin::Origin, u64)>,
     /// The episodes of each type, as ordinals of `index` ([`Vis::episode_type_counts`]): made the first time a
     /// reader's counts are asked of this state, and carried into the next one with its new episodes added.
     kind_ordinals: Arc<std::sync::OnceLock<KindOrdinals>>,
     /// The episodes that stated each fact again where reconcile kept no fact of theirs ([`corroboration::PREFIX`]),
     /// each with when it happened, whoever reads: a read counts one only for a reader who may read it.
-    restated: Arc<HashMap<String, Vec<(i64, String)>>>,
+    restated: shared::Shared<HashMap<String, Vec<(i64, String)>>>,
     /// Committed retracted episodes: deleted, superseded and not written since, or aged out. They are left out
     /// of `acls` and `index`, so no reader sees them.
-    retracted: HashSet<String>,
+    retracted: shared::Shared<HashSet<String>>,
     /// The retracted episodes only a newer version superseded, each with its source: written again, each is
     /// current again ([`retracted`]).
-    superseded: HashMap<String, String>,
+    superseded: shared::Shared<HashMap<String, String>>,
     /// Superseded or released episodes written again since, current again, each with the ledger time it came back.
-    revived: HashMap<String, i64>,
+    revived: shared::Shared<HashMap<String, i64>>,
     /// The retracted episodes a delete by prefix took without holding them back (`"hold": false`), each with its
     /// source: a purge deletes them, and written again, each is current again.
-    released: HashMap<String, String>,
+    released: shared::Shared<HashMap<String, String>>,
     /// Facts retracted by id: no reader sees them. (A withdrawn extractor's commits are left out of
     /// `committed` instead, with everything they wrote.)
-    pub retracted_facts: HashSet<String>,
+    pub retracted_facts: shared::Shared<HashSet<String>>,
     /// What committed deletes name (`id:` or `source:` and the name).
-    retraction_targets: HashSet<String>,
+    retraction_targets: shared::Shared<HashSet<String>>,
     /// The sentences people forgot ([`Store::forget_fact`]), as [`forgettable`] gives them, each with whose words
     /// they were ([`origin::sayer_id`]): no reader sees a fact quoting one, or a passage holding one, from that person.
-    forgotten: HashMap<u64, Vec<String>>,
+    forgotten: shared::Shared<HashMap<u64, Vec<String>>>,
     /// The scope's retention policy. Episodes past it are in `retracted`.
     pub retention: retention::Retention,
     /// When the next kept episode ages out (microseconds): this state is stale from then on.
@@ -1342,7 +1510,7 @@ pub struct Vis {
     heads: Vec<String>,
     /// Who made each committed commit (the ledger's actor): `extract:<model>` for the engine's extraction,
     /// the caller for an agent's or a script's write, an import's name.
-    pub actors: HashMap<String, String>,
+    pub actors: shared::Layered<String, String>,
     /// Changes whenever this branch's memory loses something a reader could have read (an episode or fact
     /// retracted, forgotten or aged out, an ACL narrowed, a commit withdrawn, the retention or schema
     /// changed), and only then: new writes keep it. What is kept past new writes (a metric's answer) is
@@ -1351,12 +1519,12 @@ pub struct Vis {
     /// For each source with a superseded version ([`Vis::superseded`]), the ACLs of its versions readers see
     /// now, one per version however often it was written: whether the version that replaced one is readable by
     /// everyone who could read it.
-    source_acls: HashMap<String, Vec<Vec<String>>>,
+    source_acls: shared::Shared<HashMap<String, Vec<Vec<String>>>>,
     /// Each superseded episode's newest ACL here: one forgotten or narrowed since the state before is a loss,
     /// though a newer version replaced it.
-    replaced_acls: HashMap<String, Vec<String>>,
+    replaced_acls: shared::Shared<HashMap<String, Vec<String>>>,
     /// The superseded episodes aged out: what was kept may hold their text, which retention takes away.
-    replaced_aged: HashSet<String>,
+    replaced_aged: shared::Shared<HashSet<String>>,
     /// This scope's ledger rows when the state was built ([`ledger_print`]). The ledger is one table for every
     /// scope, so most of its new rows are other scopes' commits: while this scope's rows and its own tables
     /// are the same, the state is the same and is kept, not built again.
@@ -1369,6 +1537,9 @@ pub struct Vis {
     full_at: Instant,
     /// Which build made this state ([`Vis::build`]): never the same for two states built apart.
     build: u64,
+    /// The heap bytes this state holds of its own, outside its shared parts, counted while it lives
+    /// ([`shared::vis_bytes`]).
+    own: shared::Counted<shared::Bytes>,
 }
 
 /// How long each step of a visibility build took, in milliseconds, for the slow-build line.
@@ -1851,6 +2022,45 @@ fn added_batches<'a>(was: &[RecordBatch], now: &'a [RecordBatch]) -> Option<Vec<
     )
 }
 
+/// The retractions table's place in a [`VisStamp`].
+const RETRACTED: usize = 5;
+
+/// Whether all that the side table `now` holds past `was` is rows of commits the ledger `ledger` holds none of yet:
+/// rows written ahead of their commit, which can land seconds later (a retirement waits for its owner check
+/// between the two). A build reads a retraction only through the commits its ledger holds ([`retracted`],
+/// [`retracted_writes`]), so a build of `now` with this ledger gives what one of `was` gives; once the commit lands
+/// it is a new commit, whose rows count then ([`SIDE_COMMITTED`]). False when a row of `was` is gone (the table
+/// rewritten) or a row's commit can't be read.
+fn only_uncommitted_rows(was: &[RecordBatch], now: &[RecordBatch], ledger: &[RecordBatch]) -> bool {
+    let Some(added) = added_batches(was, now) else {
+        return false;
+    };
+    let commits_of = |b: &RecordBatch| {
+        b.column_by_name("commit_id")
+            .and_then(|c| c.as_string_opt::<i32>())
+            .cloned()
+    };
+    let mut pending: HashSet<String> = HashSet::new();
+    for b in added {
+        let Some(c) = commits_of(b) else {
+            return false;
+        };
+        for i in 0..c.len() {
+            if c.is_null(i) {
+                return false;
+            }
+            pending.insert(c.value(i).to_string());
+        }
+    }
+    // Any scope's row counts: this one's alone would do, but a commit named anywhere isn't waited for.
+    pending.is_empty()
+        || ledger.iter().all(|b| {
+            commits_of(b).is_some_and(|c| {
+                (0..c.len()).all(|i| c.is_null(i) || !pending.contains(c.value(i)))
+            })
+        })
+}
+
 /// [`Store::scope_ledger_label`] of `ns`'s rows in `batches`: `<rows>:<sha256>`, the SHA-256 over each row's own
 /// SHA-256 (every column, each length-prefixed, a null marked apart from any value), sorted.
 fn scope_ledger_label(batches: &[RecordBatch], ns: &str) -> String {
@@ -2047,10 +2257,18 @@ pub struct FactsRetracted {
 
 /// Documents kept in versions: each version's document, and each document's versions, newest
 /// first, as (occurred_at, episode id).
+/// Successive states share them as they share their other parts ([`shared::Layered`]).
 #[derive(Clone, Default)]
 struct Documents {
-    of: HashMap<String, String>,
-    versions: HashMap<String, Vec<(i64, String)>>,
+    of: shared::Layered<String, String>,
+    versions: shared::Layered<String, Vec<(i64, String)>>,
+}
+
+impl shared::HeapSize for Documents {
+    /// Its parts are counted where they are made.
+    fn heap(&self) -> usize {
+        0
+    }
 }
 
 impl Documents {
@@ -2092,8 +2310,8 @@ impl Documents {
             v.sort_by(|a, b| b.cmp(a));
         }
         Documents {
-            of: of.into_iter().map(|(id, (d, _))| (id, d)).collect(),
-            versions,
+            of: shared::Layered::new(of.into_iter().map(|(id, (d, _))| (id, d)).collect()),
+            versions: versions.into(),
         }
     }
 
@@ -2118,6 +2336,14 @@ impl Documents {
 }
 
 impl Vis {
+    /// Count the heap bytes this state holds of its own ([`Vis::own`]), outside the parts it shares: once it is
+    /// made.
+    fn counted(&mut self) {
+        use shared::HeapSize;
+        let bytes = self.heads.heap() + self.schemas.heap();
+        self.own = shared::Counted::new(shared::Bytes(bytes));
+    }
+
     /// The heads this state sees from (sorted): two states with the same heads read the same commits.
     pub fn heads(&self) -> &[String] {
         &self.heads
@@ -2143,7 +2369,8 @@ impl Vis {
     /// `now` is served it; or, when what changed only adds memory, so the state may be served until the next is
     /// built, what was added ([`Added`]). Memory is taken away by a forget or a narrowed ACL (an episode written again), a delete, a
     /// closure, a retention or schema change (a side table), a merge (another branch's commits), or a table
-    /// rewritten; anything the state can't tell apart from those counts as one.
+    /// rewritten; anything the state can't tell apart from those counts as one. A retraction written ahead of its
+    /// commit takes nothing away until the commit lands ([`only_uncommitted_rows`]).
     fn only_added(
         &self,
         ns: &str,
@@ -2165,10 +2392,11 @@ impl Vis {
         endings: bool,
     ) -> std::result::Result<Added, &'static str> {
         let counted = |i: &usize| !(endings && ENDINGS.contains(i));
-        if let Some(i) = (2..8)
-            .filter(counted)
-            .find(|&i| !Arc::ptr_eq(&built_from[i], &now[i]))
-        {
+        // Retraction rows written ahead of their commit take nothing away yet: the commit, when it lands, does.
+        if let Some(i) = (2..8).filter(counted).find(|&i| {
+            !Arc::ptr_eq(&built_from[i], &now[i])
+                && !(i == RETRACTED && only_uncommitted_rows(&built_from[i], &now[i], &now[0]))
+        }) {
             return Err(SIDE_WRITTEN[i - 2]);
         }
         // Those let through only grew: one rewritten (rows taken out of it) is a removal like any other.
@@ -2437,7 +2665,8 @@ impl Vis {
     /// for what takes memory away (a delete, a retraction, a narrowed ACL, retention: main's word holds on every
     /// branch), so what main did since counts, not only the branch's own commits. It is the same state when:
     /// no side table changed (so no closure, retraction, retention, schema, quote or decision, nor one written
-    /// before its commit landed); the ledger and episodes were only appended to; none of the scope's new commits
+    /// before its commit landed), but for retraction rows whose commit isn't in the ledger yet
+    /// ([`only_uncommitted_rows`]); the ledger and episodes were only appended to; none of the scope's new commits
     /// is on this branch; each new commit on main follows only main's commits (no merge brings another branch's
     /// commits to main, where its deletes would hold here); and no new episode row is one of a commit this state
     /// holds (read after its commit), is one this state knows under readers other than those it holds it under (a
@@ -2450,7 +2679,10 @@ impl Vis {
         built_from: &[Arc<Vec<RecordBatch>>; 8],
         now: &[Arc<Vec<RecordBatch>>; 8],
     ) -> std::result::Result<(), &'static str> {
-        if let Some(i) = (2..8).find(|&i| !Arc::ptr_eq(&built_from[i], &now[i])) {
+        if let Some(i) = (2..8).find(|&i| {
+            !Arc::ptr_eq(&built_from[i], &now[i])
+                && !(i == RETRACTED && only_uncommitted_rows(&built_from[i], &now[i], &now[0]))
+        }) {
             return Err(SIDE_WRITTEN[i - 2]);
         }
         let Some(ledger) = added_batches(&built_from[0], &now[0]) else {
@@ -2613,7 +2845,7 @@ impl Vis {
             .map(batch_id)
             .collect();
         // This scope's new rows on main: every new commit is one, each made on what main held or on another of them.
-        let mut actors = self.actors.clone();
+        let mut new_actors: Vec<(String, String)> = vec![];
         let (mut new_main, mut parents): (HashSet<&str>, HashSet<&str>) = Default::default();
         for b in &ledger {
             let text = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
@@ -2629,7 +2861,7 @@ impl Vis {
                     continue;
                 }
                 new_main.insert(id.value(i));
-                actors.insert(id.value(i).to_string(), actor.value(i).to_string());
+                new_actors.push((id.value(i).to_string(), actor.value(i).to_string()));
                 if let Some(p) = named.filter(|p| !p.is_null(i)) {
                     parents.extend(
                         p.value(i)
@@ -2656,8 +2888,8 @@ impl Vis {
             .map(str::to_string)
             .collect();
         step("ledger");
-        let mut committed = self.committed.clone();
-        committed.extend(added.commits.iter().cloned());
+        let committed = self.committed.with(added.commits.iter().cloned());
+        let actors = self.actors.with(new_actors);
         step("committed");
         // Every row a build would look at anew: those of the new files, and the new commits' rows wherever they are.
         // A source a delete names, or retention, hides an episode by any of its rows, committed or not.
@@ -2768,16 +3000,15 @@ impl Vis {
             .any(|e| self.documents.of.contains_key(e));
         let documents = match versions.is_empty() && !redated_any {
             true => self.documents.clone(),
-            false => Arc::new(self.documents_after(&versions, &added.rewritten, now, &committed)),
+            false => {
+                shared::shared(self.documents_after(&versions, &added.rewritten, now, &committed))
+            }
         };
         step("documents");
         let replaced_sources: HashSet<&String> = self.superseded.values().collect();
-        // Kinds shared with this state unless an episode was added.
-        let mut kinds = match rows.iter().any(|r| new_acls.contains_key(&r.0)) {
-            true => Arc::new((*self.kinds).clone()),
-            false => self.kinds.clone(),
-        };
-        let (mut merges, mut source_acls) = (self.merges.clone(), self.source_acls.clone());
+        // Kinds, merges and the ACLs of replaced sources: shared with this state, but for what was added.
+        let mut new_kinds = vec![];
+        let (mut new_merges, mut new_source_acls) = (vec![], vec![]);
         let mut records: BTreeSet<&str> = BTreeSet::new();
         // A version written more than once counts once, as a build counts it.
         let mut counted: HashSet<&str> = HashSet::new();
@@ -2786,72 +3017,78 @@ impl Vis {
                 continue;
             };
             if let Some(t) = episode_types::name_of_source(source) {
-                // Not shared here: made above for this state alone.
-                Arc::make_mut(&mut kinds).insert(
+                new_kinds.push((
                     e.clone(),
                     (
                         t,
                         origin::Origin::of_source(source),
                         origin::sayer_id(source),
                     ),
-                );
+                ));
             }
             if source.starts_with(MERGE_SOURCE) {
-                merges.insert(e.clone());
+                new_merges.push(e.clone());
             }
             if source.starts_with(conflicts::SOURCE) {
                 records.insert(e);
             }
             if replaced_sources.contains(source) && counted.insert(e) {
-                source_acls
-                    .entry(source.clone())
-                    .or_default()
-                    .push(acl.clone());
+                new_source_acls.push((source.clone(), acl.clone()));
             }
+        }
+        let kinds = self.kinds.with(new_kinds);
+        let mut merges = self.merges.clone();
+        if !new_merges.is_empty() {
+            shared::edit(&mut merges, |m| m.extend(new_merges));
+        }
+        let mut source_acls = self.source_acls.clone();
+        if !new_source_acls.is_empty() {
+            shared::edit(&mut source_acls, |s| {
+                for (source, acl) in new_source_acls {
+                    s.entry(source).or_default().push(acl);
+                }
+            });
         }
         // A new record of a conflict or a restatement only adds to what is recorded ([`conflicts::recorded`],
         // [`corroboration::recorded`]): its pair, and the earliest record of a restatement.
         step("kinds");
         // Shared with this state unless a record was added.
-        let (mut conflicts, mut restated) = match records.is_empty() {
+        let (conflicts, restated) = match records.is_empty() {
             true => (self.conflicts.clone(), self.restated.clone()),
-            false => (
-                Arc::new((*self.conflicts).clone()),
-                Arc::new((*self.restated).clone()),
-            ),
-        };
-        for r in records {
-            let Some((key, at)) = versions.get(r) else {
-                continue;
-            };
-            let (key, at) = (key.as_str(), *at);
-            if let Some((a, b)) = conflicts::named(key)
-                && a != b
-            {
-                for (x, y) in [(a, b), (b, a)] {
-                    let to = Arc::make_mut(&mut conflicts)
-                        .entry(x.to_string())
-                        .or_default();
-                    if !to.iter().any(|t| t == y) {
-                        to.push(y.to_string());
+            false => {
+                let (mut conflicts, mut restated) =
+                    ((**self.conflicts).clone(), (**self.restated).clone());
+                for r in records {
+                    let Some((key, at)) = versions.get(r) else {
+                        continue;
+                    };
+                    let (key, at) = (key.as_str(), *at);
+                    if let Some((a, b)) = conflicts::named(key)
+                        && a != b
+                    {
+                        for (x, y) in [(a, b), (b, a)] {
+                            let to = conflicts.entry(x.to_string()).or_default();
+                            if !to.iter().any(|t| t == y) {
+                                to.push(y.to_string());
+                            }
+                        }
+                    }
+                    if let Some((fact, episode)) = corroboration::named(key) {
+                        let to = restated.entry(fact.to_string()).or_default();
+                        match to.iter_mut().find(|(_, e)| e == episode) {
+                            Some(seen) => seen.0 = seen.0.min(at),
+                            None => to.push((at, episode.to_string())),
+                        }
                     }
                 }
+                (shared::shared(conflicts), shared::shared(restated))
             }
-            if let Some((fact, episode)) = corroboration::named(key) {
-                let to = Arc::make_mut(&mut restated)
-                    .entry(fact.to_string())
-                    .or_default();
-                match to.iter_mut().find(|(_, e)| e == episode) {
-                    Some(seen) => seen.0 = seen.0.min(at),
-                    None => to.push((at, episode.to_string())),
-                }
-            }
-        }
+        };
         step("conflicts");
         // The ACLs and their index, shared with this state unless an episode was added.
         let index = match new_acls.is_empty() {
             true => self.index.clone(),
-            false => Arc::new(self.index.extended(new_acls.iter())),
+            false => shared::shared(self.index.extended(new_acls.iter())),
         };
         step("index");
         // Shared with this state unless an episode was added; else this state's (where they were made) with the
@@ -2869,23 +3106,18 @@ impl Vis {
                 Arc::new(std::sync::OnceLock::from(next))
             }
         };
-        let acls = match new_acls.is_empty() {
-            true => self.acls.clone(),
-            false => {
-                let mut acls = (*self.acls).clone();
-                acls.extend(new_acls);
-                Arc::new(acls)
-            }
-        };
+        let acls = self.acls.with(new_acls);
         step("acls");
         let mut retracted = self.retracted.clone();
-        retracted.extend(hidden);
+        if !hidden.is_empty() {
+            shared::edit(&mut retracted, |r| r.extend(hidden));
+        }
         let closures = match closed {
-            true => closures_of(&now[CLOSED], &committed),
+            true => shared::shared(closures_of(&now[CLOSED], &committed)),
             false => self.closures.clone(),
         };
         step("closures");
-        let next = Vis {
+        let mut next = Vis {
             committed,
             acls,
             index,
@@ -2919,24 +3151,40 @@ impl Vis {
             built_at: read_at,
             full_at: self.full_at,
             build: next_build(),
+            own: Default::default(),
         };
+        next.counted();
         step("rest");
         Ok((next, steps))
     }
 
     /// [`Vis::extended`]'s documents: this state's, with the versions `versions` added (episode → document and time),
     /// and those of the episodes `rewritten` (sent again) dated again from their newest committed rows in `now`.
+    /// They share this state's, but for the episodes and documents that changed: copied whole only when a document
+    /// lost its last version to another (an episode sent again under another document).
     fn documents_after(
         &self,
         versions: &HashMap<String, (String, i64)>,
         rewritten: &HashSet<String>,
         now: &[Arc<Vec<RecordBatch>>; 8],
-        committed: &HashSet<String>,
+        committed: &impl shared::Holds,
     ) -> Documents {
-        let mut documents = (*self.documents).clone();
+        let held = &self.documents;
+        // What changed: each episode's document, and each document's versions (newest first).
+        let mut of: HashMap<String, String> = HashMap::new();
+        let mut touched: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        fn versions_of<'a>(
+            touched: &'a mut HashMap<String, Vec<(i64, String)>>,
+            held: &Documents,
+            d: &str,
+        ) -> &'a mut Vec<(i64, String)> {
+            touched
+                .entry(d.to_string())
+                .or_insert_with(|| held.versions.get(d).cloned().unwrap_or_default())
+        }
         for (e, (d, at)) in versions {
-            documents.of.insert(e.to_string(), d.to_string());
-            let v = documents.versions.entry(d.to_string()).or_default();
+            of.insert(e.to_string(), d.to_string());
+            let v = versions_of(&mut touched, held, d);
             v.push((*at, e.to_string()));
             v.sort_by(|a, b| b.cmp(a));
         }
@@ -2945,10 +3193,10 @@ impl Vis {
         let redated: HashSet<&str> = rewritten
             .iter()
             .map(String::as_str)
-            .filter(|e| documents.of.contains_key(*e))
+            .filter(|e| of.contains_key(*e) || held.of.contains_key(*e))
             .collect();
         if !redated.is_empty() {
-            let (mut of, mut newest) = (HashMap::new(), HashMap::new());
+            let (mut dated, mut newest) = (HashMap::new(), HashMap::new());
             for b in now[1].iter() {
                 let docs = optional_strings(b, "document");
                 if docs.iter().all(Option::is_none) {
@@ -2963,7 +3211,7 @@ impl Vis {
                         && committed.contains(&commit[i])
                     {
                         Documents::keep(
-                            &mut of,
+                            &mut dated,
                             &mut newest,
                             &id[i],
                             d,
@@ -2973,21 +3221,47 @@ impl Vis {
                     }
                 }
             }
-            for (e, (d, at)) in of {
-                if let Some(was) = documents.of.insert(e.clone(), d.clone())
-                    && let Some(v) = documents.versions.get_mut(&was)
+            for (e, (d, at)) in dated {
+                let was = of.get(&e).or_else(|| held.of.get(&e)).cloned();
+                of.insert(e.clone(), d.clone());
+                if let Some(was) = was
+                    && (touched.contains_key(&was) || held.versions.contains_key(&was))
                 {
-                    v.retain(|(_, x)| *x != e);
-                    if v.is_empty() {
-                        documents.versions.remove(&was);
-                    }
+                    versions_of(&mut touched, held, &was).retain(|(_, x)| *x != e);
                 }
-                let v = documents.versions.entry(d).or_default();
+                let v = versions_of(&mut touched, held, &d);
                 v.push((at, e));
                 v.sort_by(|a, b| b.cmp(a));
             }
         }
-        documents
+        // A document left with no version is no document: rare, and the maps are made anew without it.
+        if touched.values().any(Vec::is_empty) {
+            let mut all_of: HashMap<String, String> = held
+                .of
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            all_of.extend(of);
+            let mut all: HashMap<String, Vec<(i64, String)>> = held
+                .versions
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for (d, v) in touched {
+                match v.is_empty() {
+                    true => all.remove(&d),
+                    false => all.insert(d, v),
+                };
+            }
+            return Documents {
+                of: all_of.into(),
+                versions: all.into(),
+            };
+        }
+        Documents {
+            of: held.of.with(of),
+            versions: held.versions.with(touched),
+        }
     }
 
     /// The first way this state differs from `full`, a build of the same tables: what [`Vis::extended`] promises
@@ -3486,6 +3760,25 @@ impl Vis {
         f
     }
 
+    /// [`Vis::annotate`] of a fact shared with others ([`crate::fact_rows`]): the same fact when this reader's
+    /// annotation changes nothing in it, else an annotated copy of its own.
+    pub fn annotate_shared(&self, f: &Arc<Fact>, who: &Principal) -> Arc<Fact> {
+        let quote = match f.quote {
+            None => self.quotes.get(&f.fact_id),
+            Some(_) => None,
+        };
+        let valid_to = self.valid_to(f, who);
+        if quote.is_none() && valid_to == f.valid_to {
+            return f.clone();
+        }
+        let mut own = Fact::clone(f);
+        if let Some(q) = quote {
+            own.quote = Some(q.clone());
+        }
+        own.valid_to = valid_to;
+        Arc::new(own)
+    }
+
     /// When the fact stops being true for this reader: its stored `valid_to`, or an earlier end
     /// from the newest committed closure whose episode the reader can see (a later closure
     /// corrects an earlier one). A closure the reader can't see is ignored for them, so it can
@@ -3913,7 +4206,7 @@ fn say_not_held(ns: &str, e: &Episode, held: &RowSays, newest_version: bool) {
 /// and time: a build's pick among them isn't one a rewrite can be said to match.
 fn newest_rows(
     episodes: &[RecordBatch],
-    committed: &HashSet<String>,
+    committed: &impl shared::Holds,
     ids: &HashSet<&str>,
 ) -> HashMap<String, Option<RowSays>> {
     let mut newest: HashMap<String, (i64, Option<RowSays>)> = HashMap::new();
@@ -4005,6 +4298,16 @@ type VisTables = (
 type CachedVis = (VisStamp, Arc<Vis>);
 /// Branches' states other than main's a store keeps per scope ([`side_state`]).
 const MAX_SIDE_STATES: usize = 2;
+/// Pinned states a store keeps per scope ([`pinned_state`]): each is built in full, at main's size.
+const MAX_PINNED_STATES: usize = 4;
+/// Pinned states a store builds at once, whatever the scope ([`Store::pinned_builds`]).
+const PINNED_BUILDS: usize = 2;
+
+/// Whether a visibility key's branch is pinned to heads: a page's cursor, a pin or a workspace's snapshot
+/// (`<branch>@<pin>`).
+fn pinned_state(branch: &str) -> bool {
+    branch.contains('@')
+}
 
 /// Whether a visibility key's branch is one other than main: a review's, a proposal's or a session's branch, not
 /// main and not a pinned page of it.
@@ -4207,8 +4510,38 @@ impl Session {
         who: &Principal,
         valid_at: Option<i64>,
     ) -> Result<Vec<Fact>> {
-        let facts = store.rows(&self.scope.namespace(), FACTS).await?;
-        Ok(self.read_rows(&facts.rows, who, valid_at))
+        Ok(self
+            .read_shared(store, who, valid_at)
+            .await?
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect())
+    }
+
+    /// [`Session::read`] without a copy of each fact: each is the store's decoded row ([`Store::fact_rows`]),
+    /// shared with every other reader, unless this reader's view of it differs ([`Vis::annotate_shared`]).
+    pub async fn read_shared(
+        &self,
+        store: &Store,
+        who: &Principal,
+        valid_at: Option<i64>,
+    ) -> Result<Vec<Arc<Fact>>> {
+        let rows = store.fact_rows(&self.scope.namespace()).await?;
+        Ok(self.read_decoded(&rows, who, valid_at))
+    }
+
+    /// [`Session::read_shared`] of rows already decoded ([`Store::fact_rows`]): those the principal may read, as
+    /// they read them.
+    pub fn read_decoded(
+        &self,
+        rows: &FactRows,
+        who: &Principal,
+        valid_at: Option<i64>,
+    ) -> Vec<Arc<Fact>> {
+        rows.iter()
+            .filter(|(commit, f)| self.vis.allows(commit, f, who, valid_at))
+            .map(|(_, f)| self.vis.annotate_shared(f, who))
+            .collect()
     }
 
     /// [`Session::read`] of the facts table's rows as already read (`rows`: [`Store::rows`] of its facts).
@@ -4777,11 +5110,20 @@ struct PendingCommit {
     scope: Scope,
     branch: String,
     actor: String,
-    episodes: Vec<Episode>,
+    /// Shared with the caller where it asked for that ([`Store::commit_shared`]), copied otherwise.
+    episodes: Arc<[Episode]>,
     facts: Vec<Fact>,
     extractions: Vec<Extraction>,
     closures: Vec<Closure>,
     done: tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
+    /// Whose catalog loads its commit counts as ([`crate::loads::caller`]), and whether that caller is a request
+    /// someone waits on: the leader runs in a task of its own, which keeps no caller's name.
+    caller: &'static str,
+    request: bool,
+    /// Dropped before it starts if its caller has gone by then ([`Store::commit_shared`]'s, a bulk write its sender
+    /// sends again when it hears nothing). Any other commit lands once queued, whoever is left to hear it: a hook's
+    /// session end gives up waiting long before a slow commit lands, and counts on it landing.
+    leave_if_gone: bool,
     /// Its room under the deployment cap, counted once this commit lands and given back if it fails.
     capped: Option<workspace::CapReservation>,
     /// Its room under its workspace's caps, held until it settles.
@@ -4859,8 +5201,8 @@ async fn timed<F: std::future::Future<Output = Result<()>>>(
 const SLOW_COMMIT: Duration = Duration::from_secs(2);
 
 /// The group-commit leader's hold on the queue. The leader runs in a task of its own, so a caller that
-/// goes away (an HTTP client that disconnects) cancels neither its commit nor the ones queued with it.
-/// Disarmed when the leader stops with the queue empty; a leader that stops otherwise (a panic) drops
+/// goes away (an HTTP client that disconnects) cancels neither its commit nor the ones queued with it, but for a
+/// bulk write still waiting its turn ([`Store::commit_shared`]), dropped when the leader takes it. Disarmed when the leader stops with the queue empty; a leader that stops otherwise (a panic) drops
 /// whatever is still queued, so those writers hear it at once rather than waiting for the next commit
 /// to lead, and any lock a queued commit holds (the deployment cap's) is released.
 struct LeaderGuard {
@@ -4915,6 +5257,9 @@ pub struct Store {
     /// or a proposal's branch is built in full, at main's size, so several at once (a burst of writes stales them
     /// all) holds that much memory several times over.
     side_builds: Arc<tokio::sync::Semaphore>,
+    /// At most [`PINNED_BUILDS`] pinned states built at once ([`pinned_state`]): each is built in full, at main's size,
+    /// and a burst of cursors resumed together asks for one per cursor.
+    pinned_builds: Arc<tokio::sync::Semaphore>,
     /// Per visibility key: its background build, while reads are served the last state.
     vis_refresh: Arc<Mutex<HashMap<(String, String), VisRefresh>>>,
     /// Per scope: when memory was last remembered or ingested into it through this store
@@ -5042,6 +5387,7 @@ impl Store {
             vis: Arc::default(),
             vis_builds: Arc::default(),
             side_builds: Arc::new(tokio::sync::Semaphore::new(1)),
+            pinned_builds: Arc::new(tokio::sync::Semaphore::new(PINNED_BUILDS)),
             vis_refresh: Arc::default(),
             written: Arc::default(),
             sent_here: Arc::default(),
@@ -5133,6 +5479,7 @@ impl Store {
         self.vis = other.vis.clone();
         self.vis_builds = other.vis_builds.clone();
         self.side_builds = other.side_builds.clone();
+        self.pinned_builds = other.pinned_builds.clone();
         self.vis_refresh = other.vis_refresh.clone();
         self.written = other.written.clone();
         self.sent_here = other.sent_here.clone();
@@ -5239,8 +5586,9 @@ impl Store {
 
     /// What this store holds in memory, for the server's memory log: per namespace, the distinct Arrow buffer
     /// bytes of its cached tables (decoded files and snapshot rows together, each shared buffer counted once,
-    /// so a snapshot that copies its files shows), the decoded fact files held for the index (`tail`), and the
-    /// counts of visibility states and fact plans. The largest namespaces first.
+    /// so a snapshot that copies its files shows), the decoded fact files held for the index (`tail`), the count of
+    /// visibility states cached with an estimate of what every state alive holds ([`shared::vis_bytes`]: each part
+    /// counted once however many states share it), and the count of fact plans. The largest namespaces first.
     pub fn memory_report(&self) -> String {
         // The batches held, taken out under the locks (each a handle on its buffers), then walked without them: a walk
         // of every buffer of a large org's tables took 2.5 s on staging, and every table read waits on the cache's
@@ -5252,12 +5600,29 @@ impl Store {
             .unwrap()
             .iter()
             .map(|(key, e)| {
-                let ns = key.rsplit_once('.').map_or(key.as_str(), |(n, _)| n);
                 let files = e.files.values().flat_map(|b| b.iter());
                 (
-                    ns.to_string(),
+                    key.clone(),
                     files.chain(e.snap.rows.iter()).cloned().collect(),
                 )
+            })
+            .collect();
+        // The held ledgers: their rows (mostly the cached ledger table's, so counted once with it), the decoded ledger
+        // and what was worked out from it, and the owners folded from it with the governance rows they were read with.
+        let ledgers: Vec<HeldLedgerParts> = self
+            .cache
+            .ledgers
+            .lock()
+            .unwrap()
+            .values()
+            .map(|h| {
+                let mut rows: Vec<RecordBatch> = h.rows.iter().cloned().collect();
+                let mut owners = 0;
+                if let Some((gov, o)) = &h.owners {
+                    rows.extend(gov.iter().cloned());
+                    owners = o.len() * (std::mem::size_of::<governance::Owner>() + 96);
+                }
+                (rows, h.ledger.clone(), h.visible.clone(), owners)
             })
             .collect();
         let tails: Vec<(String, Vec<RecordBatch>)> = self
@@ -5274,14 +5639,42 @@ impl Store {
             .collect();
         let mut seen = HashSet::new();
         let mut by: HashMap<String, (usize, usize)> = HashMap::new();
-        for (ns, batches) in &tables {
-            by.entry(ns.clone()).or_default().0 += distinct_bytes(batches.iter(), &mut seen);
+        let (sizes, line) = tables_breakdown(&tables, &mut seen);
+        if let Some(line) = line {
+            eprintln!("{line}");
+        }
+        for (key, bytes) in sizes {
+            let ns = key.rsplit_once('.').map_or(key.as_str(), |(n, _)| n);
+            by.entry(ns.to_string()).or_default().0 += bytes;
         }
         for (ns, batches) in &tails {
             by.entry(ns.clone()).or_default().1 += distinct_bytes(batches.iter(), &mut seen);
         }
         let (tables, tail): (usize, usize) =
             by.values().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let mut graphs = HashSet::new();
+        let held_ledgers: usize = ledgers
+            .iter()
+            .map(|(rows, ledger, visible, owners)| {
+                distinct_bytes(rows.iter(), &mut seen)
+                    + ledger.approx_bytes(&mut graphs)
+                    + visible.as_ref().map_or(0, |v| {
+                        match graphs.insert(Arc::as_ptr(v) as *const () as usize) {
+                            true => id_set_bytes(v),
+                            false => 0,
+                        }
+                    })
+                    + owners
+            })
+            .sum();
+        metrics::sized_part("tables", tables);
+        metrics::sized_part("index tail", tail);
+        metrics::sized_part("held ledgers", held_ledgers);
+        let check_indexes = governance::indexes_bytes();
+        metrics::sized_part("publication check indexes", check_indexes);
+        // Every visibility state alive, cached or held by a request, each shared part once.
+        let vis_bytes = shared::vis_bytes();
+        metrics::sized_part("vis states", vis_bytes);
         let mut top: Vec<_> = by.into_iter().collect();
         top.sort_by_key(|(_, (t, x))| std::cmp::Reverse(t + x));
         let top: Vec<String> = top
@@ -5290,16 +5683,22 @@ impl Store {
             .map(|(ns, (t, x))| format!("{ns} {}+{} MB", t >> 20, x >> 20))
             .collect();
         format!(
-            "tables {} MB, index tail {} MB, vis states {}, plans {} (largest: {})",
+            "tables {} MB, index tail {} MB, {}, held ledgers {} ({} MB), publication check indexes {} MB, vis states {} (~{} MB), plans {} (largest: {})",
             tables >> 20,
             tail >> 20,
+            self.cache.facts.report(),
+            ledgers.len(),
+            held_ledgers >> 20,
+            check_indexes >> 20,
             self.vis.lock().unwrap().len(),
+            vis_bytes >> 20,
             self.plans.lock().unwrap().len(),
             top.join(", ")
         )
     }
 
-    /// The bytes of decoded table rows each namespace holds in the cache (the system tables aside).
+    /// The bytes of table rows each namespace holds in the cache, as Arrow and as decoded by their readers
+    /// ([`resident`]), the system tables aside.
     fn cached_bytes(&self) -> HashMap<String, usize> {
         let entries = self.cache.entries.lock().unwrap();
         let mut by: HashMap<String, usize> = HashMap::new();
@@ -5310,13 +5709,15 @@ impl Store {
             if ns == SYSTEM_NS {
                 continue;
             }
-            // `snap.rows` shares these batches' buffers: count the files only.
+            // `snap.rows` shares these batches' buffers: count the files only, and what readers decoded of them
+            // (kept with them, [`resident`]).
             let bytes: usize = e
                 .files
                 .values()
                 .flat_map(|b| b.iter())
                 .map(|b| b.get_array_memory_size())
-                .sum();
+                .sum::<usize>()
+                + resident::bytes(e);
             *by.entry(ns.to_string()).or_default() += bytes;
         }
         by
@@ -5435,6 +5836,7 @@ impl Store {
             .entry(ns.to_string())
             .or_default() += 1;
         self.tail.lock().unwrap().remove(ns);
+        self.cache.facts.evict(ns);
         self.no_side_table
             .lock()
             .unwrap()
@@ -6253,6 +6655,23 @@ impl Store {
         self.commit_on(scope, MAIN, actor, episodes, facts).await
     }
 
+    /// [`Store::commit`] of episodes the commit queue holds without copying them: a bulk write (an ingest of record
+    /// bodies) is held once while it waits for its turn. The caller keeps them to read on.
+    pub async fn commit_shared(
+        &self,
+        scope: &Scope,
+        actor: &str,
+        episodes: Arc<[Episode]>,
+        facts: &[Fact],
+    ) -> Result<String> {
+        episode_types::check_stored(&episodes)?;
+        let id = self
+            .commit_shared_full(scope, MAIN, actor, episodes, facts, &[], &[], None, true)
+            .await?;
+        self.content_written(scope);
+        Ok(id)
+    }
+
     /// Same as [`Store::commit`], on a named branch. Every episode must be of an episode type
     /// ([`episode_types::check`]), but for the engine's own documents: nothing untyped is committed.
     pub async fn commit_on(
@@ -6832,6 +7251,36 @@ impl Store {
         closures: &[Closure],
         adds: Option<&schema::Schema>,
     ) -> Result<String> {
+        self.commit_shared_full(
+            scope,
+            branch,
+            actor,
+            episodes.into(),
+            facts,
+            extractions,
+            closures,
+            adds,
+            false,
+        )
+        .await
+    }
+
+    /// [`Store::commit_full`] of episodes the caller shares with the commit queue rather than copies into it: a
+    /// large batch (an ingest of record bodies) is held once while it waits for its turn, not twice.
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_shared_full(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        actor: &str,
+        shared: Arc<[Episode]>,
+        facts: &[Fact],
+        extractions: &[Extraction],
+        closures: &[Closure],
+        adds: Option<&schema::Schema>,
+        leave_if_gone: bool,
+    ) -> Result<String> {
+        let episodes: &[Episode] = &shared;
         let _writes = RequestWrites::to(scope);
         self.check_fence()?;
         validate_write(episodes, facts)?;
@@ -6883,7 +7332,7 @@ impl Store {
                 scope: scope.clone(),
                 branch: branch.to_string(),
                 actor: actor.to_string(),
-                episodes: episodes.to_vec(),
+                episodes: shared.clone(),
                 facts: facts.to_vec(),
                 extractions: extractions.to_vec(),
                 closures: closures.to_vec(),
@@ -6892,6 +7341,9 @@ impl Store {
                 _workspace,
                 fence: self.fence.clone(),
                 queued_at: Instant::now(),
+                caller: crate::loads::caller(),
+                request: crate::loads::is_request(),
+                leave_if_gone,
             });
             !std::mem::replace(&mut g.leading, true)
         };
@@ -7288,8 +7740,7 @@ impl Store {
                     .filter(|e| added.episodes.contains_key(*e))
                     .collect();
                 if !since.is_empty() {
-                    let committed: HashSet<String> =
-                        vis.committed.union(&added.commits).cloned().collect();
+                    let committed = vis.committed.with(added.commits.iter().cloned());
                     newest.extend(newest_rows(&now[1], &committed, &since));
                 }
             }
@@ -7362,6 +7813,20 @@ impl Store {
                 }
                 std::mem::take(&mut g.queue)
             };
+            // A bulk write whose caller went away while it waited (an ingest whose client disconnected) is dropped
+            // before it starts, with what it holds: its sender heard nothing, so sends it again, and an episode's id is
+            // its content's, so one that did land is held as sent and not written again. One under way lands.
+            let (batch, gone): (Vec<_>, Vec<_>) = batch
+                .into_iter()
+                .partition(|p| !(p.leave_if_gone && p.done.is_closed()));
+            if !gone.is_empty() {
+                eprintln!(
+                    "group commit: {} queued commits ({} episodes) dropped, their callers gone",
+                    gone.len(),
+                    gone.iter().map(|p| p.episodes.len()).sum::<usize>()
+                );
+            }
+            drop(gone);
             // A commit whose store may no longer write (its server lost the writer lease while it waited
             // its turn) is refused now, not written.
             let (batch, refused): (Vec<_>, Vec<_>) = batch
@@ -7373,6 +7838,12 @@ impl Store {
             if batch.is_empty() {
                 continue;
             }
+            // Its loads count as its callers' (a request's when any of them is one), and never wait out the pacing
+            // or a pause meant for background loops: every commit queued meanwhile waits on this one.
+            let caller = match batch.iter().any(|p| p.request) {
+                true => "request",
+                false => batch[0].caller,
+            };
             let ids: Vec<String> = batch
                 .iter()
                 .map(|_| uuid::Uuid::new_v4().to_string())
@@ -7385,10 +7856,10 @@ impl Store {
                 .unwrap_or_default();
             let mut took = CommitTimes::default();
             let started = Instant::now();
-            let result = self
-                .commit_batch(&batch, &ids, &mut took)
-                .await
-                .map_err(|e| format!("{e:#}"));
+            let result =
+                crate::loads::committing(caller, self.commit_batch(&batch, &ids, &mut took))
+                    .await
+                    .map_err(|e| format!("{e:#}"));
             took.say(&batch, waited, started.elapsed(), result.is_ok());
             // An owner's refusal is one commit's, not its batch's: the others (another org's write, say) are
             // committed again one at a time, and only what the owner holds is refused. Each under a new id: the
@@ -7400,10 +7871,13 @@ impl Store {
                     for (p, id) in batch.iter().zip(ids.iter_mut()) {
                         *id = uuid::Uuid::new_v4().to_string();
                         each.push(
-                            self.commit_batch(
-                                std::slice::from_ref(p),
-                                std::slice::from_ref(id),
-                                &mut CommitTimes::default(),
+                            crate::loads::committing(
+                                caller,
+                                self.commit_batch(
+                                    std::slice::from_ref(p),
+                                    std::slice::from_ref(id),
+                                    &mut CommitTimes::default(),
+                                ),
                             )
                             .await
                             .map_err(|e| format!("{e:#}")),
@@ -7528,7 +8002,8 @@ impl Store {
     ///   a change of what it says; a row of a commit not yet landed counts too. Not a version of a document (a new
     ///   version hides the old one from who reads it), nor one of the engine's own records (a dream's decision or a
     ///   review, a conflict's record: each changes what others show);
-    /// - the note facts of those episodes (`note:<episode>`): a fact extraction writes may be an old fact written
+    /// - the note facts of those episodes (`note:<episode>`, `note:<episode>@<entity>`: each a new id, of a
+    ///   predicate kept many-valued wherever a note is kept): a fact extraction writes may be an old fact written
     ///   again under its id, or a newer value of a one-valued predicate, hiding the older;
     /// - the extraction records of those episodes (one of an episode read before may stand for facts retired).
     ///
@@ -7541,7 +8016,7 @@ impl Store {
                 return None;
             }
             let own: HashSet<&str> = p.episodes.iter().map(|e| e.episode_id.as_str()).collect();
-            for e in &p.episodes {
+            for e in p.episodes.iter() {
                 if e.document.is_some()
                     || episode_types::engine_source(&e.source)
                     || !ids.insert(e.episode_id.as_str())
@@ -7597,12 +8072,48 @@ impl Store {
         let started = Instant::now();
         // Where a slow append went ([`LedgerSteps`]), said once it lands or fails.
         let mut steps = LedgerSteps::default();
+        // Per scope: its ledger as the last attempt read it ([`Ledger::fingerprint`]), when every owner check of its
+        // commits passed there. The ledger table holds every scope's commits, so most lost compare-and-sets are
+        // another scope's append: this scope's ledger is then the one checked, and with it everything the check
+        // reads (the governance events, proposals and approvals are commits on it; every table row it weighs is a
+        // commit's, and a commit's rows are written before its ledger row). The checks are not run again for it.
+        // A scope whose ledger moved is checked again in full, as is every scope after the ledger was rewritten.
+        let mut passed: HashMap<String, [u8; 32]> = HashMap::new();
+        let oracle = governance::governance_oracle();
         for attempt in 0u32.. {
             steps.attempts = attempt + 1;
             let at = Instant::now();
             let snap = self.ledger_now().await?;
             steps.snapshot += at.elapsed();
             let mut ledgers: HashMap<&str, Ledger> = HashMap::new();
+            // Each scope this batch commits to main in, its ledger as read now, before the batch's rows go on it.
+            let mut prints: HashMap<&str, [u8; 32]> = HashMap::new();
+            for (_, ns, branch, _, _) in entries {
+                if *branch == MAIN && !prints.contains_key(ns.as_str()) {
+                    let ledger = ledgers
+                        .entry(ns.as_str())
+                        .or_insert_with(|| self.ledger_of(&snap.rows, ns));
+                    prints.insert(ns.as_str(), ledger.fingerprint());
+                }
+            }
+            // The scopes whose checks passed on their ledger as it still is. Under the governance oracle they are run
+            // again all the same, and one refused where it was kept is said and fails the commit.
+            let kept: HashSet<&str> = prints
+                .iter()
+                .filter(|(ns, p)| passed.get(**ns) == Some(*p))
+                .map(|(ns, _)| *ns)
+                .collect();
+            if attempt > 0 {
+                steps.kept += kept.len() as u32;
+                steps.moved += prints
+                    .keys()
+                    .filter(|ns| passed.contains_key(**ns) && !kept.contains(**ns))
+                    .count() as u32;
+            }
+            let skip: HashSet<&str> = match oracle {
+                true => HashSet::new(),
+                false => kept.clone(),
+            };
             // One owner check per scope for all of the batch's commits to main: when none of them touches what an
             // owner holds (the usual case), that one check clears them all, not one check each inside this
             // compare-and-set. Otherwise each is checked on its own below, so only the commit an owner holds is
@@ -7619,6 +8130,10 @@ impl Store {
                 }
             }
             for (ns, (scope, ids)) in &to_main {
+                if skip.contains(*ns) {
+                    cleared.insert(ns);
+                    continue;
+                }
                 if ids.len() < 2 {
                     continue;
                 }
@@ -7664,6 +8179,15 @@ impl Store {
                     steps.checked(ns, at.elapsed(), timed.marks);
                     if checked.is_err() {
                         steps.say(started.elapsed(), "refused");
+                        if kept.contains(ns.as_str()) {
+                            eprintln!(
+                                "governance oracle: commit {id} in {ns} passed its owner check, was refused on the same \
+                                 ledger after a lost compare-and-set"
+                            );
+                            anyhow::bail!(
+                                "governance oracle: an owner check kept over a retry was refused when run again"
+                            );
+                        }
                     }
                     checked?;
                 }
@@ -7694,6 +8218,9 @@ impl Store {
                 ("recorded_at", ts(times)),
                 ("parents", s(parents)),
             ];
+            // Every check run here passed (a refusal returned above): kept for the next attempt.
+            let passed_now: HashMap<String, [u8; 32]> =
+                prints.iter().map(|(ns, p)| (ns.to_string(), *p)).collect();
             let at = Instant::now();
             let appended = self
                 .append_own(SYSTEM_NS, LEDGER, &snap.table, columns, OnConflict::Fail)
@@ -7705,9 +8232,18 @@ impl Store {
                     steps.say(started.elapsed(), "landed");
                     return Ok(());
                 }
-                // A lost race, or the ledger renamed aside by a rewrite under this commit.
+                // A lost race, or the ledger renamed aside by a rewrite under this commit. A rewrite may change
+                // what a scope holds without a ledger row of its own: every check is run again after one.
                 Err(e)
-                    if attempt < 200 && (is_commit_conflict(&e) || self.ledger_aside().await) =>
+                    if attempt < 200 && {
+                        let lost = is_commit_conflict(&e);
+                        let aside = !lost && self.ledger_aside().await;
+                        passed = match lost {
+                            true => passed_now,
+                            false => HashMap::new(),
+                        };
+                        lost || aside
+                    } =>
                 {
                     let ms = 5
                         + (uuid::Uuid::new_v4().as_u128() % 50) as u64
@@ -8147,23 +8683,22 @@ impl Store {
             // Same body, same path: rewriting it is idempotent. Bounded concurrency: a large
             // batch must not open thousands of connections to the object store at once.
             // Owned inputs per future (not a closure over borrows) keep the commit future
-            // `Send` for every lifetime, so it can be spawned.
-            let writes: Vec<_> = episodes
-                .iter()
-                .map(|e| {
-                    let (io, path) = (table.file_io().clone(), body_path(&table, &e.episode_id));
-                    let (id, body) = (e.episode_id.clone(), Bytes::from(e.body.clone()));
-                    async move {
-                        with_retries(|| async {
-                            io.new_output(path.clone())?
-                                .write(body.clone())
-                                .await
-                                .with_context(|| format!("write body of episode {id}"))
-                        })
-                        .await
-                    }
-                })
-                .collect();
+            // `Send` for every lifetime, so it can be spawned. Each body is copied for its write as the write
+            // starts, so at most as many copies as writes under way are held, never the whole batch's at once.
+            let writes = (0..episodes.len()).map(|i| {
+                let e = episodes[i];
+                let (io, path) = (table.file_io().clone(), body_path(&table, &e.episode_id));
+                let (id, body) = (e.episode_id.clone(), Bytes::from(e.body.clone()));
+                async move {
+                    with_retries(|| async {
+                        io.new_output(path.clone())?
+                            .write(body.clone())
+                            .await
+                            .with_context(|| format!("write body of episode {id}"))
+                    })
+                    .await
+                }
+            });
             futures::stream::iter(writes)
                 .buffer_unordered(64)
                 .try_collect::<Vec<_>>()
@@ -10334,9 +10869,11 @@ impl Store {
         };
         // A branch other than main's waits for any other such branch's build ([`Store::side_builds`]): held by
         // the build itself, below, so a reader giving up mid-build lets no other start beside it.
-        let side = match side_state(&key.1) {
-            true => Some(self.side_builds.clone().acquire_owned().await?),
-            false => None,
+        // A pinned state, likewise, waits while [`PINNED_BUILDS`] others are built.
+        let side = match (side_state(&key.1), pinned_state(&key.1)) {
+            (true, _) => Some(self.side_builds.clone().acquire_owned().await?),
+            (_, true) => Some(self.pinned_builds.clone().acquire_owned().await?),
+            _ => None,
         };
         if waited {
             // A reader that waited for another's build takes the newest state built since it read its tables: one
@@ -10466,6 +11003,11 @@ impl Store {
     where
         F: FnOnce() -> Result<(Arc<Vis>, BuildSteps)> + Send + 'static,
     {
+        // Put off while memory is short: a later read starts it once it isn't (one overdue for long is built before
+        // it is served, [`vis_full_overdue`]).
+        if running::shed("visibility_full_build") {
+            return;
+        }
         {
             let mut all = self.vis_refresh.lock().unwrap();
             let r = all.entry(key.clone()).or_default();
@@ -10758,7 +11300,8 @@ impl Store {
             None => Err("none cached"),
         };
         let since = self.ledger_since(&ns);
-        let full = move || {
+        // A full build, told whether memory lost anything since `prev`: the state it follows.
+        let full = move |prev: Option<Arc<Vis>>| {
             // How long each step took, for the slow-build line.
             let mut steps: Vec<(&'static str, u128)> = Vec::new();
             let mut last = Instant::now();
@@ -10926,8 +11469,8 @@ impl Store {
                 }
             }
             step("documents and kinds");
-            let conflicts = conflicts::recorded(&documents.versions, &conflict_records);
-            let restated = corroboration::recorded(&documents.versions, &conflict_records);
+            let conflicts = conflicts::recorded(documents.versions.iter(), &conflict_records);
+            let restated = corroboration::recorded(documents.versions.iter(), &conflict_records);
             let mut latest: HashMap<String, (i64, String)> = HashMap::new();
             for b in quotes.rows.iter() {
                 let (commit, fid, q) = (
@@ -10988,40 +11531,42 @@ impl Store {
             step("schemas and closures");
             actors.retain(|c, _| committed.contains(c));
             let mut vis = Vis {
-                committed,
-                index: Arc::new(auth::AclIndex::build(&acls)),
-                acls: Arc::new(acls),
-                quotes: quote_of,
+                committed: committed.into(),
+                index: shared::shared(auth::AclIndex::build(&acls)),
+                acls: acls.into(),
+                quotes: shared::shared(quote_of),
                 schema,
                 schemas,
-                closures,
-                merges,
-                approved,
-                conflicts: Arc::new(conflicts),
-                restated: Arc::new(restated),
-                documents: Arc::new(documents),
-                kinds: Arc::new(kinds),
+                closures: shared::shared(closures),
+                merges: shared::shared(merges),
+                approved: shared::shared(approved),
+                conflicts: shared::shared(conflicts),
+                restated: shared::shared(restated),
+                documents: shared::shared(documents),
+                kinds: kinds.into(),
                 kind_ordinals: Arc::default(),
-                retracted,
-                superseded,
-                revived,
-                released,
-                retracted_facts,
-                retraction_targets,
-                forgotten,
+                retracted: shared::shared(retracted),
+                superseded: shared::shared(superseded),
+                revived: shared::shared(revived),
+                released: shared::shared(released),
+                retracted_facts: shared::shared(retracted_facts),
+                retraction_targets: shared::shared(retraction_targets),
+                forgotten: shared::shared(forgotten),
                 retention,
                 fresh_until,
                 heads,
-                actors,
+                actors: actors.into(),
                 removals: 0,
-                source_acls,
-                replaced_acls,
-                replaced_aged,
+                source_acls: shared::shared(source_acls),
+                replaced_acls: shared::shared(replaced_acls),
+                replaced_aged: shared::shared(replaced_aged),
                 ledger_print: print,
                 built_at: read_at,
                 full_at: read_at,
                 build: next_build(),
+                own: Default::default(),
             };
+            vis.counted();
             vis.removals = match &prev {
                 Some(p) => match vis.lost_since(p) {
                     None => p.removals,
@@ -11042,7 +11587,8 @@ impl Store {
                 if vis_oracle() {
                     // A build of the same tables: the state made from the last one must be the same, nothing more
                     // nor less.
-                    let (fresh, _) = tokio::task::spawn_blocking(full).await??;
+                    let prev = prev.clone();
+                    let (fresh, _) = tokio::task::spawn_blocking(move || full(prev)).await??;
                     // A branch's kept state keeps the print it was built with: the scope's ledger moved, so
                     // the next read checks the branch again ([`Vis::branch_unchanged`]) instead of keeping
                     // it on the print alone.
@@ -11061,7 +11607,10 @@ impl Store {
                         );
                     }
                 } else if full_due && made == "incremental" {
-                    self.full_build_later(key.clone(), stamp.clone(), full);
+                    // Told against the state made from the same tables, cached now, rather than holding the one
+                    // it was made from (a whole state of its own) for as long as the full build waits and runs.
+                    let made = next.clone();
+                    self.full_build_later(key.clone(), stamp.clone(), move || full(Some(made)));
                 }
                 metrics::VIS_BUILDS.with_label_values(&[made]).inc();
                 let took = build_started.elapsed().as_millis();
@@ -11073,7 +11622,8 @@ impl Store {
             }
             Err(why) => {
                 metrics::VIS_BUILDS.with_label_values(&["full"]).inc();
-                let (vis, steps) = tokio::task::spawn_blocking(full).await??;
+                let prev = prev.clone();
+                let (vis, steps) = tokio::task::spawn_blocking(move || full(prev)).await??;
                 (vis, steps, format!("full: {why}"))
             }
         };
@@ -11119,15 +11669,27 @@ impl Store {
             count_loss(&scope_ns, false, prev_removals.is_some());
         }
         let mut cached = self.vis.lock().unwrap();
-        // Pages pin their first page's heads ([`Session::resume`]): keep a few such states per scope, not one
-        // per cursor ever followed.
-        if key.1.contains("@page-") {
-            let paged = cached
-                .keys()
-                .filter(|(n, b)| *n == key.0 && b.contains("@page-"))
-                .count();
-            if paged >= 32 {
-                cached.retain(|(n, b), _| *n != key.0 || !b.contains("@page-"));
+        // Pinned states (a page's cursor, [`Session::resume`]; a pin; a workspace's snapshot) are each built in full,
+        // at main's size. One is served again only from the very tables it was built from, so those of this scope
+        // built from other tables than this state, before it, go whenever a state of the scope is cached; and of the
+        // rest, the newest few. One asked for again is built again from the heads its caller names.
+        cached.retain(|(n, b), (s, v)| {
+            *n != key.0
+                || !pinned_state(b)
+                || *b == key.1
+                || v.built_at > vis.built_at
+                || s.iter().zip(&stamp).all(|(x, y)| Arc::ptr_eq(x, y))
+        });
+        if pinned_state(&key.1) {
+            let mut pins: Vec<((String, String), Instant)> = cached
+                .iter()
+                .filter(|((n, b), _)| *n == key.0 && *b != key.1 && pinned_state(b))
+                .map(|(k, (_, v))| (k.clone(), v.built_at))
+                .collect();
+            pins.sort_by_key(|(_, at)| *at);
+            let over = (pins.len() + 1).saturating_sub(MAX_PINNED_STATES);
+            for (k, _) in pins.into_iter().take(over) {
+                cached.remove(&k);
             }
         }
         // A few branches' states other than main's per scope, the newest built: each is main's size, and one asked
@@ -11144,7 +11706,12 @@ impl Store {
                 cached.remove(&k);
             }
         }
-        cached.insert(key, (stamp, vis.clone()));
+        cached.insert(key.clone(), (stamp, vis.clone()));
+        drop(cached);
+        // What was found of the state this one replaces holds it no longer.
+        if let Some(r) = self.vis_refresh.lock().unwrap().get_mut(&key) {
+            r.checked = None;
+        }
         Ok((vis, Arc::default()))
     }
 
@@ -11177,11 +11744,7 @@ impl Store {
     /// as fresh for every reader, without first marking the cached rows stale as [`Store::invalidate`] does: that
     /// sends every other reader of the table to the catalog meanwhile, each waiting for its own load, and a check
     /// that runs on every commit (the publication gate) then kept an org's tables from ever serving warm.
-    pub(crate) async fn side_rows_now(
-        &self,
-        ns: &str,
-        name: &str,
-    ) -> Result<Arc<Vec<RecordBatch>>> {
+    pub async fn side_rows_now(&self, ns: &str, name: &str) -> Result<Arc<Vec<RecordBatch>>> {
         let key = format!("{ns}.{name}");
         let known = self.cache.entries.lock().unwrap().contains_key(&key);
         if !known {
@@ -13331,27 +13894,66 @@ impl Ledger {
     /// [`Ledger::from_batches`], on this thread.
     fn from_batches_here(batches: &[RecordBatch], ns: &str) -> Ledger {
         let mut rows = vec![];
+        // Read in place, copying only the scope's own rows: the ledger table holds every scope's commits, and every
+        // commit reads it (copying each column of every row first was most of a commit's memory).
         for b in batches {
             let (id, branch, sc) = (
-                strings(b, "commit_id"),
-                strings(b, "branch"),
-                strings(b, "scope"),
+                string_column(b, "commit_id"),
+                string_column(b, "branch"),
+                string_column(b, "scope"),
             );
             // Rows written before branches existed have no parents column value.
-            let parents = optional_strings(b, "parents");
-            let recorded = timestamps(b, "recorded_at");
+            let parents = b.column_by_name("parents").map(|a| a.as_string::<i32>());
+            let recorded = b
+                .column_by_name("recorded_at")
+                .expect("recorded_at")
+                .as_primitive::<TimestampMicrosecondType>();
             for i in 0..b.num_rows() {
-                if sc[i] == ns {
+                if sc.value(i) == ns {
+                    let parents = parents.filter(|p| !p.is_null(i)).map_or("", |p| p.value(i));
                     rows.push(LedgerRow {
-                        commit_id: id[i].clone(),
-                        branch: branch[i].clone(),
-                        parents: split_list(parents[i].as_deref().unwrap_or("")),
-                        recorded_at: recorded[i].unwrap_or_default(),
+                        commit_id: id.value(i).to_string(),
+                        branch: branch.value(i).to_string(),
+                        parents: split_list(parents),
+                        recorded_at: match recorded.is_null(i) {
+                            true => 0,
+                            false => recorded.value(i),
+                        },
                     });
                 }
             }
         }
         Ledger::of(rows)
+    }
+
+    /// A digest of its rows: two reads of a scope's ledger with the same digest hold the same commits, branches,
+    /// parents and times, so anything worked out from one holds for the other. Taken over the rows sorted, since a
+    /// read of the ledger table may list the same rows in another order (its files are held by name, unordered).
+    fn fingerprint(&self) -> [u8; 32] {
+        let mut rows: Vec<&LedgerRow> = self.rows.iter().collect();
+        rows.sort_unstable_by(|a, b| {
+            (&a.commit_id, &a.branch, &a.parents, a.recorded_at).cmp(&(
+                &b.commit_id,
+                &b.branch,
+                &b.parents,
+                b.recorded_at,
+            ))
+        });
+        let mut h = Sha256::new();
+        h.update((rows.len() as u64).to_le_bytes());
+        for r in rows {
+            for s in [&r.commit_id, &r.branch] {
+                h.update((s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            h.update((r.parents.len() as u64).to_le_bytes());
+            for p in &r.parents {
+                h.update((p.len() as u64).to_le_bytes());
+                h.update(p.as_bytes());
+            }
+            h.update(r.recorded_at.to_le_bytes());
+        }
+        h.finalize().into()
     }
 
     fn of(rows: Vec<LedgerRow>) -> Ledger {
@@ -13406,7 +14008,7 @@ impl Store {
 /// closures table's rows. Which one applies depends on the reader ([`Vis::valid_to`]).
 fn closures_of(
     rows: &[RecordBatch],
-    committed: &HashSet<String>,
+    committed: &impl shared::Holds,
 ) -> HashMap<String, Vec<(i64, String)>> {
     let mut ends: HashMap<String, Vec<(i64, i64, String)>> = HashMap::new();
     for b in rows {
@@ -14562,6 +15164,24 @@ pub(crate) async fn write_data_files(
     dir: Option<&str>,
 ) -> Result<Vec<iceberg::spec::DataFile>> {
     let arrow_schema = Arc::new(schema_to_arrow_schema(table.metadata().current_schema())?);
+    let batch = table_batch(table, arrow_schema, columns)?;
+    // A failed write leaves at most an unreferenced file; write a fresh one.
+    with_retries(|| async {
+        let mut writer = DataFileWriterBuilder::new(data_files_writer(table, dir)?)
+            .build(None)
+            .await?;
+        writer.write(batch.clone()).await?;
+        Ok(writer.close().await?)
+    })
+    .await
+}
+
+/// `columns` as a batch of `table`'s current schema (`arrow_schema`), matched by name as [`append`] takes them.
+pub(crate) fn table_batch(
+    table: &Table,
+    arrow_schema: arrow_schema::SchemaRef,
+    columns: Vec<(&str, ArrayRef)>,
+) -> Result<RecordBatch> {
     let rows = columns.first().map_or(0, |(_, c)| c.len());
     let mut named: HashMap<&str, ArrayRef> = columns.into_iter().collect();
     let ordered = arrow_schema
@@ -14583,30 +15203,31 @@ pub(crate) async fn write_data_files(
             table.identifier()
         );
     }
-    let batch = RecordBatch::try_new(arrow_schema, ordered)?;
-    // A failed write leaves at most an unreferenced file; write a fresh one.
-    with_retries(|| async {
-        let rolling = RollingFileWriterBuilder::new_with_default_file_size(
-            ParquetWriterBuilder::new(
-                data_file_properties(),
-                table.metadata().current_schema().clone(),
-            ),
-            table.file_io().clone(),
-            match dir {
-                Some(d) => DataDir::Under(d.trim_end_matches('/').to_string()),
-                None => DataDir::Default(DefaultLocationGenerator::new(table.metadata())?),
-            },
-            DefaultFileNameGenerator::new(
-                uuid::Uuid::new_v4().to_string(),
-                None,
-                DataFileFormat::Parquet,
-            ),
-        );
-        let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
-        writer.write(batch.clone()).await?;
-        Ok(writer.close().await?)
-    })
-    .await
+    Ok(RecordBatch::try_new(arrow_schema, ordered)?)
+}
+
+/// A rolling writer of new data files of `table` (in `dir`, else its data location), each as big as the writer's
+/// target size allows.
+pub(crate) fn data_files_writer(
+    table: &Table,
+    dir: Option<&str>,
+) -> Result<RollingFileWriterBuilder<ParquetWriterBuilder, DataDir, DefaultFileNameGenerator>> {
+    Ok(RollingFileWriterBuilder::new_with_default_file_size(
+        ParquetWriterBuilder::new(
+            data_file_properties(),
+            table.metadata().current_schema().clone(),
+        ),
+        table.file_io().clone(),
+        match dir {
+            Some(d) => DataDir::Under(d.trim_end_matches('/').to_string()),
+            None => DataDir::Default(DefaultLocationGenerator::new(table.metadata())?),
+        },
+        DefaultFileNameGenerator::new(
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            DataFileFormat::Parquet,
+        ),
+    ))
 }
 
 /// The catalog could not tell whether a commit was applied.
@@ -15003,6 +15624,10 @@ struct LedgerSteps {
     snapshot: Duration,
     owners: Duration,
     append: Duration,
+    /// On the attempts after the first, the scopes whose owner checks were kept (their ledger unchanged) and those
+    /// checked again (their ledger moved).
+    kept: u32,
+    moved: u32,
     /// The slowest owner check's scope, its steps as ms since it began, and how long it took.
     slowest: Option<(String, String, u128)>,
 }
@@ -15029,8 +15654,15 @@ impl LedgerSteps {
             }
             _ => String::new(),
         };
+        let retried = match self.attempts > 1 {
+            true => format!(
+                ", owner checks kept on {} retries of a scope, run again on {} (the scope's ledger moved)",
+                self.kept, self.moved
+            ),
+            false => String::new(),
+        };
         eprintln!(
-            "ledger append {how} in {} ms over {} attempts: snapshot {} ms, ledger rows and heads {} ms, owner checks {} ms, append {} ms{slowest}",
+            "ledger append {how} in {} ms over {} attempts: snapshot {} ms, ledger rows and heads {} ms, owner checks {} ms, append {} ms{retried}{slowest}",
             took.as_millis(),
             self.attempts,
             self.snapshot.as_millis(),
@@ -15142,7 +15774,10 @@ async fn install(
             };
             let (files, planned) = match appended {
                 Some(read) => read,
-                None => read_planned(&table, reusable.map(|p| p.files).unwrap_or_default()).await?,
+                None => {
+                    let cached = reusable.as_ref().map(|p| p.files.clone());
+                    read_planned(&table, cached.unwrap_or_default()).await?
+                }
             };
             let rows = files.values().flat_map(|b| b.iter().cloned()).collect();
             (Arc::new(rows), files, planned)
@@ -15170,6 +15805,8 @@ async fn install(
             rows = Arc::new(files.values().flat_map(|b| b.iter().cloned()).collect());
         }
     }
+    // What readers decoded of the batches kept, from the entry held now and the one this load began from.
+    let decoded = resident::carried(&files, [entries.get(&key), reusable.as_ref()]);
     let snap = Snapshot { table, rows };
     // A load that began before an own write doesn't replace the fresh rows that write left (`Store::wrote`): fresh
     // at this generation, they hold every own write so far.
@@ -15191,6 +15828,7 @@ async fn install(
             loaded: Instant::now(),
             files,
             planned,
+            decoded,
         },
     );
     Ok(snap)
@@ -15840,6 +16478,12 @@ pub fn strings(b: &RecordBatch, col: &str) -> Vec<String> {
     (0..a.len()).map(|i| a.value(i).to_string()).collect()
 }
 
+/// A text column of `b` as stored, for a read of its rows that copies only what it keeps ([`strings`] copies every
+/// row).
+pub fn string_column<'a>(b: &'a RecordBatch, col: &str) -> &'a StringArray {
+    b.column_by_name(col).expect(col).as_string::<i32>()
+}
+
 pub fn optional_strings(b: &RecordBatch, col: &str) -> Vec<Option<String>> {
     match b.column_by_name(col) {
         None => vec![None; b.num_rows()],
@@ -16015,7 +16659,7 @@ fn validate_write(episodes: &[Episode], facts: &[Fact]) -> Result<()> {
         }
         anyhow::ensure!(
             !claims_note(f) || is_note_fact(f),
-            "fact {}: {NOTE}:<id> {NOTE} is a note's own fact, written with the note",
+            "fact {}: a {NOTE} under a note's id or on {NOTE}:<id> is a note's own fact, written with the note",
             f.fact_id
         );
         anyhow::ensure!(

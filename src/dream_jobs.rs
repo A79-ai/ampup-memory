@@ -353,7 +353,11 @@ pub async fn create(
     let mut explicit: BTreeSet<String> = sel.episode_ids.iter().cloned().collect();
     if !sel.run_ids.is_empty() || !sel.session_ids.is_empty() {
         store.invalidate(&scope.namespace(), crate::QA_LOG);
-        let logs = crate::qa_log::list(store, scope, None).await?;
+        let logs = crate::qa_log::list_where(store, scope, None, |l| {
+            l.asker == who.user()
+                && (sel.run_ids.contains(&l.answer_id) || sel.session_ids.contains(&l.answer_id))
+        })
+        .await?;
         for (ids, kind) in [(&sel.run_ids, "run"), (&sel.session_ids, "session")] {
             for id in ids {
                 let log = logs
@@ -498,7 +502,9 @@ pub async fn list(store: &Store, scope: &Scope, who: &Principal) -> Result<Vec<J
     }
     let session = store.pin(scope, MAIN).await?;
     let mut jobs = HashMap::<String, Job>::new();
-    for log in crate::qa_log::list(store, scope, None).await? {
+    for log in
+        crate::qa_log::list_where(store, scope, None, |l| l.kind.as_deref() == Some(KIND)).await?
+    {
         if log.kind.as_deref() != Some(KIND)
             || log.asker != who.user()
             || !log
@@ -544,10 +550,9 @@ pub(crate) async fn list_for_admin(
         .into_iter()
         .map(|job| (job.id.clone(), job))
         .collect();
-    for log in crate::qa_log::list(store, scope, None).await? {
-        if log.kind.as_deref() != Some(KIND) {
-            continue;
-        }
+    for log in
+        crate::qa_log::list_where(store, scope, None, |l| l.kind.as_deref() == Some(KIND)).await?
+    {
         let job: Job =
             serde_json::from_str(log.answer.as_deref().context("dream job has no record")?)?;
         if job.request.mode == Mode::Reconcile {

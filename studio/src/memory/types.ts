@@ -13,8 +13,8 @@ export type Child = {
   entity?: string;
   /** A compiled skill's line in its goal's routing index: when it applies. */
   when?: string | null;
-  /** In `notes/`, `sessions/` and `advice/`: what to show for the name (a note's first line, a session's first
-   * request, a piece of advice's situation). */
+  /** In `entities/<type>`, `sessions/` and `advice/`: what to show for the name (an entity's name or a note's first
+   * line, a session's first request, a piece of advice's situation). */
   title?: string;
   /** A piece of advice's standing: `served`, `needs backing`, `held` or `merged`. */
   status?: string;

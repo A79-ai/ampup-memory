@@ -8,6 +8,7 @@ import { Icon, Logo } from "./ui";
 import { useOrgLabel } from "./orgLabel";
 import { Modal } from "./modal";
 import { ImportSkills } from "./importSkills";
+import { useOption } from "./hashOptions";
 
 // Skills (memstore's `/skills/review`): a connected repository's own SKILL.md files and the ones the memory compiled,
 // how the sessions that loaded each one went (what became of their pull requests, the person's next moves), the
@@ -122,6 +123,15 @@ type Paged = {
   total?: number;
   attention_total?: number;
   repo_total?: number;
+  /** How many skills of each origin `q` names (an engine before the type filter sends none). */
+  origin_totals?: Partial<Record<Summary["origin"], number>>;
+  /** How many skills of each source (a repository's `OWNER/REPO`, else `compiled` or `imported`) of the type asked. */
+  source_totals?: Record<string, number>;
+  /** Over the skills listed (of the origin asked for): their uses, those in the last 7 days, and how they went. */
+  uses_total?: number;
+  recent_total?: number;
+  succeeded_total?: number;
+  failed_total?: number;
   next_offset?: number | null;
   /** An answer from before a session, vote or skill that came since, while the server works out the next. */
   refreshing?: boolean;
@@ -205,6 +215,44 @@ export const groupOrder = (a: string, b: string) => {
 /** The origin of a group's skills. */
 export const groupOrigin = (g: string): Summary["origin"] =>
   g === COMPILED ? "compiled" : g === IMPORTED ? "imported" : "repo";
+
+/** The Skills list's type filter (`type` in the link): where a skill comes from, in the words the page uses. */
+const TYPES: { id: Summary["origin"]; label: string }[] = [
+  { id: "repo", label: "GitHub" },
+  { id: "compiled", label: "Extracted" },
+  { id: "imported", label: "Imported" },
+];
+const typeLabel = (o: Summary["origin"]) =>
+  TYPES.find((t) => t.id === o)?.label ?? o;
+/** A skill's source, as the source filter names it: its repository, else its origin. */
+const sourceOf = (s: { repo: string | null; origin: string }) =>
+  s.repo ?? s.origin;
+const sourceLabel = (src: string) =>
+  TYPES.some((t) => t.id === src) ? typeLabel(src as Summary["origin"]) : src;
+/** The sources in the order the filter lists them: the repositories by name, then Imported, then Extracted. */
+const sourceOrder = (a: string, b: string) => {
+  const rank = (x: string) => (x === "compiled" ? 2 : x === "imported" ? 1 : 0);
+  return rank(a) - rank(b) || a.localeCompare(b);
+};
+/** A description that is only a YAML block marker (`>-`, `|`): read by an engine before it unfolds them. */
+const described = (d?: string | null) =>
+  d && !/^[>|][-+]?$/.test(d.trim()) ? d : null;
+
+/** How a skill's graded sessions went, as the Advice page's bar: green went well, red went wrong. */
+function OutcomeBar({ ok, bad }: { ok: number; bad: number }) {
+  const judged = ok + bad;
+  if (!judged) return <span className="ap-bar ap-bar-empty" aria-hidden />;
+  return (
+    <span
+      className="ap-bar"
+      role="img"
+      aria-label={`${ok} went well, ${bad} went wrong`}
+    >
+      <i style={{ width: `${(100 * ok) / judged}%` }} />
+      <u style={{ width: `${(100 * bad) / judged}%` }} />
+    </span>
+  );
+}
 
 const down = (t: Tally) => t.negative + t.very_negative;
 
@@ -301,6 +349,7 @@ function counted(before: string, after: string) {
   return {
     added: lines.filter((l) => l.kind === "+").length,
     removed: lines.filter((l) => l.kind === "-").length,
+
   };
 }
 
@@ -348,7 +397,6 @@ function Diff({ before, after }: { before: string; after: string }) {
     return <div className="rs-diff rs-fold">No changes.</div>;
   return <div className="rs-diff">{rows}</div>;
 }
-
 
 /** A SKILL.md's frontmatter (`---` … `---`), apart from the rest: shown as it is written, not as prose. */
 function frontmatter(body: string): { front: string | null; rest: string } {
@@ -1427,6 +1475,26 @@ export function RepoSkills({
   proposed?: boolean;
 }) {
   const [list, setList] = useState<Row[] | null>(null);
+  // The type filter: a repository's (GitHub), extracted by the memory, or imported; none, every one.
+  const [typeOpt, setType] = useOption("type");
+  const type = TYPES.some((t) => t.id === typeOpt)
+    ? (typeOpt as Summary["origin"])
+    : null;
+  // The source filter: one repository, or the extracted or imported skills; none, every one.
+  const [sourceOpt, setSource] = useOption("source");
+  const source = sourceOpt || null;
+  // Whether the engine filters a page by type and source itself (it says so with its counts of each). One before
+  // it is read whole, once, and filtered here: asking it for one type would work out a new list, slowly.
+  const engineFilters = useRef<boolean | null>(null);
+  const [totals, setTotals] = useState<Pick<
+    Paged,
+    | "origin_totals"
+    | "source_totals"
+    | "uses_total"
+    | "recent_total"
+    | "succeeded_total"
+    | "failed_total"
+  > | null>(null);
   const [mayReview, setMayReview] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState("");
@@ -1441,14 +1509,6 @@ export function RepoSkills({
   const [loading, setLoading] = useState(false);
   // "Import skills" open (an admin's).
   const [importing, setImporting] = useState(false);
-  // The groups (a repository's, the compiled ones) folded shut by hand: their header stays, their skills don't.
-  const [folded, setFolded] = useState<Set<string>>(() => new Set());
-  const fold = (group: string) =>
-    setFolded((f) => {
-      const n = new Set(f);
-      if (!n.delete(group)) n.add(group);
-      return n;
-    });
   const words = q.trim().toLowerCase();
   // The search, once typing pauses: each one reads the first page again.
   const [asked, setAsked] = useState("");
@@ -1463,18 +1523,36 @@ export function RepoSkills({
     tries: number;
     scrolled: boolean;
   }>({ tries: 0, scrolled: false });
-  const readNow = useRef<(offset: number) => Promise<void>>(() => Promise.resolve());
-  const read = (offset: number) => {
+  const readNow = useRef<(offset: number) => Promise<void>>(() =>
+    Promise.resolve(),
+  );
+  const read = (offset: number): Promise<void> => {
     if (offset > 0) again.current.scrolled = true;
     setLoading(true);
-    return call<Paged>(sel, "skills", {
-      op: "list",
-      limit: PAGE,
-      offset,
-      ...(asked ? { q: asked } : {}),
-      ...(proposed ? { attention: true } : {}),
-    })
-      .then((r) => {
+    // An engine before the filters is read whole (it keeps that list; a page of it couldn't list every source).
+    const whole =
+      engineFilters.current === false ||
+      (!!(type || source) && engineFilters.current !== true);
+    return call<Paged>(
+      sel,
+      "skills",
+      whole
+        ? { op: "list" }
+        : {
+            op: "list",
+            limit: PAGE,
+            offset,
+            ...(asked ? { q: asked } : {}),
+            ...(proposed ? { attention: true } : {}),
+            ...(type ? { origin: type } : {}),
+            ...(source ? { source } : {}),
+          },
+    )
+      .then((r): Promise<void> | void => {
+        if (!whole && typeof r.total === "number")
+          engineFilters.current = r.origin_totals !== undefined;
+        if (!whole && engineFilters.current === false) return read(0);
+        if (offset === 0) setTotals(whole ? null : r);
         setList((was) =>
           offset === 0 ? r.skills : [...(was ?? []), ...r.skills],
         );
@@ -1491,7 +1569,12 @@ export function RepoSkills({
         setNext(r.next_offset ?? null);
         setError(null);
         const a = again.current;
-        if (offset === 0 && r.refreshing && !a.scrolled && a.tries < AGAIN_TRIES) {
+        if (
+          offset === 0 &&
+          r.refreshing &&
+          !a.scrolled &&
+          a.tries < AGAIN_TRIES
+        ) {
           a.tries += 1;
           clearTimeout(a.timer);
           a.timer = setTimeout(() => {
@@ -1504,15 +1587,22 @@ export function RepoSkills({
   };
   readNow.current = read;
   useEffect(() => () => clearTimeout(again.current.timer), []);
+  // An engine read whole is searched here: a search doesn't read it again.
+  const searched = engineFilters.current === false ? "" : asked;
+  // Another org, team or branch empties the list while it reads; a search or filter keeps the skills shown (and
+  // the box being typed in) until the next answer replaces them.
+  const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
+  const shownScope = useRef(scope);
   useEffect(() => {
     if (skill) return;
     clearTimeout(again.current.timer);
     again.current = { tries: 0, scrolled: false };
-    setList(null);
+    if (shownScope.current !== scope) setList(null);
+    shownScope.current = scope;
     setNext(null);
     void read(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sel.org, sel.team, sel.branch, skill, proposed, asked]);
+  }, [scope, skill, proposed, searched, type, source]);
   // No repository's skill yet: is the host's connector connected (its first syncs are reading them) or not (connect
   // it)? Asked again with each look below, so the count of repos it syncs follows a connection made just now.
   const noRepoSkills =
@@ -1578,52 +1668,98 @@ export function RepoSkills({
   const all = list ?? [];
   const paged = counts !== null;
   // An engine before paging answered every skill: filtered and counted here, as before.
-  const attention = paged ? [] : all.filter((s) => needsAttention(s.proposal));
-  const shown = paged
+  const ofKind = paged || !type ? all : all.filter((s) => s.origin === type);
+  const ofType =
+    paged || !source ? ofKind : ofKind.filter((s) => sourceOf(s) === source);
+  // Counted as the engine counts a page: of those the search names.
+  const named = paged
     ? all
-    : (proposed ? attention : all).filter(
+    : ofType.filter(
         (s) =>
           !words ||
           [s.name, s.title, s.description, s.repo].some((t) =>
             t?.toLowerCase().includes(words),
           ),
       );
-  const allCount = paged ? counts.total : all.length;
+  const attention = paged
+    ? []
+    : named.filter((s) => needsAttention(s.proposal));
+  const shown = paged ? all : proposed ? attention : named;
+  const allCount = paged ? counts.total : named.length;
   const attentionCount = paged ? counts.attention : attention.length;
-  // Grouped by where each comes from: a repository's own, then what the memory compiled (the engine pages them in
-  // that order).
-  const groups = new Map<string, Row[]>();
-  for (const s of shown)
-    groups.set(groupOf(s), [
-      ...(groups.get(groupOf(s)) ?? []),
-      s,
-    ]);
-  const ordered = [...groups].sort(([a], [b]) =>
-    groupOrder(a, b),
-  );
   const repoSkills = paged
     ? counts.repo
     : all.filter((s) => s.origin === "repo").length;
+  // The tiles: as the engine totals them, else over the skills read so far (an engine before the totals).
+  const sum = (f: (s: Row) => number) => shown.reduce((n, s) => n + f(s), 0);
+  const uses = totals?.uses_total ?? sum((s) => s.graded.uses);
+  const recent = totals?.recent_total ?? sum((s) => s.graded.recent ?? 0);
+  const well = totals?.succeeded_total ?? sum((s) => s.graded.succeeded);
+  const wrong = totals?.failed_total ?? sum((s) => s.graded.failed);
+  const byType = totals?.origin_totals;
+  // The sources the filter offers, with their counts: as the engine counts them, else of the skills read.
+  const bySource: Record<string, number> = { ...(totals?.source_totals ?? {}) };
+  if (!totals?.source_totals)
+    for (const s of ofKind)
+      bySource[sourceOf(s)] = (bySource[sourceOf(s)] ?? 0) + 1;
+  if (source && bySource[source] === undefined) bySource[source] = 0;
+  const sources = Object.keys(bySource).sort(sourceOrder);
+  const open = (s: Row) =>
+    onOpen({
+      kind: proposed ? "skill-proposals" : "repo-skills",
+      skill: s.key,
+    });
   // Skills, but none a repository's: connecting GitHub is offered beside the list, not above it.
-  const sideCard = !proposed && repoSkills === 0 && allCount > 0;
+  const sideCard =
+    !proposed && repoSkills === 0 && allCount > 0 && !type && !source;
   return (
-    <div className="rs-page">
-      <div className="rs-head">
-        <div className="rs-head-main">
-          <h2>Skills</h2>
-          <p className="muted rs-lede">
-            Instructions your agents follow to do a task the same way every
-            time, graded by how their sessions went.
-          </p>
+    <div className="studio ap lr rs-list">
+      <header className="ap-head">
+        <h1>Skills</h1>
+        <span className="ap-muted">
+          Instructions your agents follow to do a task the same way every time,
+          graded by how their sessions went
+        </span>
+        <div className="rs-list-actions">
+          <select
+            className="rs-type"
+            value={type ?? ""}
+            onChange={(e) => {
+              setType(e.target.value || null);
+              setSource(null);
+            }}
+            aria-label="Type of skill"
+          >
+            <option value="">All types</option>
+            {TYPES.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.label}
+                {byType ? ` (${byType[t.id] ?? 0})` : ""}
+              </option>
+            ))}
+          </select>
+          <select
+            className="rs-type"
+            value={source ?? ""}
+            onChange={(e) => setSource(e.target.value || null)}
+            aria-label="Source"
+          >
+            <option value="">All sources</option>
+            {sources.map((src) => (
+              <option key={src} value={src}>
+                {sourceLabel(src)} ({bySource[src]})
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="ap-btn"
+            onClick={() => setImporting(true)}
+          >
+            <Icon name="upload" size={13} /> Import skills
+          </button>
         </div>
-        <button
-          type="button"
-          className="btn btn-primary"
-          onClick={() => setImporting(true)}
-        >
-          <Icon name="upload" size={13} /> Import skills
-        </button>
-      </div>
+      </header>
       {importing && (
         <ImportSkills
           sel={sel}
@@ -1631,154 +1767,177 @@ export function RepoSkills({
           onImported={() => void read(0)}
         />
       )}
-      <div className="rs-toolbar">
-        <div className="rs-pills" role="tablist">
+      {error && <p className="ap-pad ap-error">{error}</p>}
+      {!list && !error && (
+        <p className="ap-pad ap-muted">Reading the skills…</p>
+      )}
+      {list && (
+        <dl className="ap-tiles">
+          <div>
+            <dt>
+              {source
+                ? sourceLabel(source)
+                : type
+                  ? `${typeLabel(type)} skills`
+                  : "Skills"}
+            </dt>
+            <dd>{allCount.toLocaleString()}</dd>
+          </div>
+          <div>
+            <dt>Used</dt>
+            <dd>
+              {uses.toLocaleString()} times{" "}
+              <span className="ap-muted ap-small">
+                {recent.toLocaleString()} in 7 days
+              </span>
+            </dd>
+          </div>
+          <div>
+            <dt>Sessions that went well</dt>
+            <dd>
+              {well + wrong
+                ? `${well.toLocaleString()} of ${(well + wrong).toLocaleString()} · ${Math.round((100 * well) / (well + wrong))}%`
+                : "—"}
+            </dd>
+          </div>
           <button
             type="button"
-            role="tab"
-            aria-selected={!proposed}
-            className={`rs-pill ${!proposed ? "is-on" : ""}`}
+            className={`ap-tile-btn ${proposed ? "on" : ""}`}
+            aria-pressed={proposed}
+            onClick={() =>
+              onOpen({ kind: proposed ? "repo-skills" : "skill-proposals" })
+            }
+          >
+            <dt>Needs attention</dt>
+            <dd>{attentionCount}</dd>
+          </button>
+        </dl>
+      )}
+      <div className="rs-list-bar">
+        <div className="ap-chips">
+          <button
+            className={!proposed ? "on" : ""}
             onClick={() => onOpen({ kind: "repo-skills" })}
           >
-            All <span className="rs-pill-n">{allCount}</span>
+            All
           </button>
           <button
-            type="button"
-            role="tab"
-            aria-selected={proposed}
-            className={`rs-pill ${proposed ? "is-on" : ""}`}
+            className={proposed ? "on" : ""}
             onClick={() => onOpen({ kind: "skill-proposals" })}
           >
-            Needs attention <span className="rs-pill-n">{attentionCount}</span>
+            Needs attention ({attentionCount})
           </button>
         </div>
-        <label className="rs-search">
-          <Icon name="search" size={13} />
-          <input
-            type="search"
-            placeholder="Search skills"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            aria-label="Search skills"
-          />
-        </label>
+        <input
+          type="search"
+          className="rs-list-search"
+          placeholder="Filter skills"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          aria-label="Filter skills"
+        />
       </div>
-      {error && <p className="rs-error">{error}</p>}
-      {!list && !error && <p className="muted">Reading…</p>}
-      {list && !proposed && !words && allCount === 0 && (
-        <NoRepos sel={sel} admin={mayReview} conn={conn} />
-      )}
-      {list && shown.length === 0 && proposed && !words && (
-        <div className="card rs-empty">
-          <Icon name="check" size={18} />
-          <strong>Nothing needs attention</strong>
-          <span className="muted">
-            Skills are reviewed as sessions use them; one shows here when its
-            review proposes a change.
-          </span>
+      {list && !proposed && !words && !type && !source && allCount === 0 && (
+        <div className="lr-list">
+          <NoRepos sel={sel} admin={mayReview} conn={conn} />
         </div>
       )}
-      {list && shown.length === 0 && words && (
-        <p className="muted">No skill matches “{q}”.</p>
+      {list && shown.length === 0 && proposed && !words && (
+        <p className="ap-pad ap-muted">
+          Nothing needs attention. Skills are reviewed as sessions use them; one
+          shows here when its review proposes a change.
+        </p>
       )}
+      {list &&
+        shown.length === 0 &&
+        (words || ((type || source) && !proposed)) && (
+          <p className="ap-pad ap-muted">
+            {words
+              ? `No skill matches “${q}”.`
+              : source
+                ? `No skill from ${sourceLabel(source)} here yet.`
+                : `No ${typeLabel(type!)} skill here yet.`}
+          </p>
+        )}
       {shown.length > 0 && (
         <div className={sideCard ? "rs-list-grid" : undefined}>
-          <div className="rs-table-wrap">
-            <table className="rs-table rs-skills">
-              <thead>
-                <tr>
-                  <th>Name</th>
-                  <th className="rs-right">
-                    Uses <span className="muted">(last 7 days)</span>
-                  </th>
-                  <th className="rs-right">Last used</th>
-                </tr>
-              </thead>
-              {ordered.map(([group, skills]) => (
-                <tbody key={group}>
-                  <tr
-                    className="rs-group"
-                    tabIndex={0}
-                    aria-expanded={!folded.has(group)}
-                    onClick={() => fold(group)}
-                    onKeyDown={(e) => e.key === "Enter" && fold(group)}
+          <div className="lr-list">
+            {shown.map((s) => (
+              <article key={s.key} className="lr-card">
+                <div className="lr-top">
+                  <span className="ap-badge lr-badge-team rs-type-badge">
+                    <SourceMark origin={s.origin} size={12} />{" "}
+                    {s.origin === "repo" && s.repo
+                      ? s.repo
+                      : typeLabel(s.origin)}
+                  </span>
+                  {s.path && (
+                    <span className="ap-muted ap-small rs-card-path">
+                      {s.path}
+                    </span>
+                  )}
+                  {badge(s.proposal)}
+                  <span
+                    className="ap-muted ap-small lr-date"
+                    title={
+                      s.graded.last_used ? when(s.graded.last_used) : undefined
+                    }
                   >
-                    <td colSpan={3}>
-                      <span className={`tree-caret ${folded.has(group) ? "" : "open"}`}>
-                        <Icon name="chevron" size={12} />
+                    {s.graded.last_used
+                      ? `used ${ago(s.graded.last_used)}`
+                      : "Not used yet"}
+                  </span>
+                </div>
+                <h2 className="lr-title">
+                  <button className="lr-title-link" onClick={() => open(s)}>
+                    {s.title ?? s.name}
+                  </button>
+                </h2>
+                {described(s.description) && (
+                  <p className="lr-when rs-card-desc">
+                    {described(s.description)}
+                  </p>
+                )}
+                <div className="rs-card-foot ap-small">
+                  <OutcomeBar ok={s.graded.succeeded} bad={s.graded.failed} />
+                  <span className="ap-muted">
+                    {s.graded.uses
+                      ? `${s.graded.uses} ${s.graded.uses === 1 ? "use" : "uses"} · ${s.graded.recent ?? 0} in 7 days`
+                      : "No uses yet"}
+                  </span>
+                  {s.graded.succeeded + s.graded.failed > 0 && (
+                    <span>
+                      <span className="ap-ok">
+                        {s.graded.succeeded} went well
                       </span>
-                      <SourceMark
-                        origin={groupOrigin(group)}
-                        size={13}
-                      />{" "}
-                      {group} <span className="muted">{skills.length}</span>
-                    </td>
-                  </tr>
-                  {!folded.has(group) && skills.map((s) => (
-                    <tr
-                      key={s.key}
-                      className="rs-skill-row"
-                      tabIndex={0}
-                      onClick={() =>
-                        onOpen({
-                          kind: proposed ? "skill-proposals" : "repo-skills",
-                          skill: s.key,
-                        })
-                      }
-                      onKeyDown={(e) =>
-                        e.key === "Enter" &&
-                        onOpen({
-                          kind: proposed ? "skill-proposals" : "repo-skills",
-                          skill: s.key,
-                        })
-                      }
-                    >
-                      <td>
-                        <div className="rs-name-cell">
-                          <span className="rs-src">
-                            <SourceMark origin={s.origin} size={16} />
-                          </span>
-                          <div>
-                            <div className="rs-row-name">
-                              {s.title ?? s.name} {badge(s.proposal)}
-                            </div>
-                            <div className="muted rs-row-desc">
-                              {s.description ?? s.path ?? `skill:${s.name}`}
-                            </div>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="rs-right rs-nums">
-                        {s.graded.uses > 0 ? (
-                          <>
-                            {s.graded.uses}{" "}
-                            <span className="muted">
-                              ({s.graded.recent ?? 0})
-                            </span>
-                          </>
-                        ) : (
-                          <span className="muted">—</span>
-                        )}
-                      </td>
-                      <td className="rs-right muted">
-                        {s.graded.last_used
-                          ? ago(s.graded.last_used)
-                          : "Not used yet"}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              ))}
-            </table>
+                      <span className="ap-muted"> · </span>
+                      <span className="ap-bad">
+                        {s.graded.failed} went wrong
+                      </span>
+                    </span>
+                  )}
+                  <button
+                    className="ap-link rs-card-open"
+                    onClick={() => open(s)}
+                  >
+                    Open →
+                  </button>
+                </div>
+              </article>
+            ))}
           </div>
           {sideCard && (
-            <NoRepos sel={sel} admin={mayReview} conn={conn} compact />
+            <div className="lr-list">
+              <NoRepos sel={sel} admin={mayReview} conn={conn} compact />
+            </div>
           )}
         </div>
       )}
       {/* Reaching it reads the next page. */}
       <div ref={end} aria-hidden />
-      {loading && list && <p className="muted rs-small">Reading more…</p>}
+      {loading && list && (
+        <p className="ap-pad ap-muted ap-small">Reading more…</p>
+      )}
     </div>
   );
 }

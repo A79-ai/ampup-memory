@@ -37,7 +37,7 @@ use crate::{
     AGG_REQUESTS, AGGREGATES, CLOSURES, DEFAULT_ORG, DIRECTORY, DIRECTORY_SNAPSHOT, EPISODES,
     EXTRACTIONS, FACTS, FEEDBACK, INSTALLATIONS, KEY_USAGE, LEDGER, Ledger, MAIN, QA_LOG, QUOTES,
     RETENTION, RETRACTIONS, SCHEMAS, SYSTEM_NS, Scope, Store, USAGE_HOURS, body_path,
-    optional_strings, read_files, read_planned, strings, timestamps,
+    optional_strings, read_files, strings, timestamps,
 };
 
 /// A table renamed aside while it is rewritten is `<name>__old_<id>`: no table name of the engine holds `__`.
@@ -1137,11 +1137,12 @@ impl Store {
                 None => return Ok(None),
             },
         };
-        let (files, planned) = match &split {
-            None => read_planned(&table, HashMap::new()).await?,
+        // The files are planned here and read as they are written (`stream_rows`), never held whole.
+        let (tasks, planned) = crate::plan_full(&table).await?;
+        let tasks = match &split {
+            None => tasks,
             // The tail's files alone: the base is planned (its files listed), never read.
             Some(s) => {
-                let (tasks, planned) = crate::plan_full(&table).await?;
                 if tasks.iter().any(|t| !t.deletes.is_empty()) {
                     return Ok(None);
                 }
@@ -1155,13 +1156,12 @@ impl Store {
                     tasks.len(),
                     s.tail.len()
                 );
-                (
-                    crate::read_tasks(&table, tasks, HashMap::new()).await?,
-                    planned,
-                )
+                tasks
             }
         };
-        let files_before = files.len();
+        // The files read (a key is a data file's path, then its delete files', `|`-separated).
+        let keys: HashSet<String> = tasks.iter().map(crate::file_key).collect();
+        let files_before = keys.len();
         let snapshots_before = table.metadata().snapshots().count();
         step(&format!(
             "read: {files_before} data files, {snapshots_before} snapshots{}",
@@ -1170,19 +1170,25 @@ impl Store {
                 s.base.len()
             ))
         ));
-        let (rows, removed) = filter_files(files.values(), keep)?;
-        // The files read (a key is a data file's path, then its delete files', `|`-separated).
-        let read_data: Vec<String> = files
-            .keys()
+        let read_data: Vec<String> = keys
+            .iter()
             .flat_map(|k| k.split('|').map(str::to_string))
             .collect();
         // Rows a delete file took aren't counted in `removed`: such a pass records no kept-since.
-        let read_deletes = files.keys().any(|k| k.contains('|'));
-        drop(files);
-        if removed == 0 && !compact {
+        let read_deletes = keys.iter().any(|k| k.contains('|'));
+        drop(keys);
+        // Which rows of each file `keep` marks, worked out on the first read and reused by any later one.
+        let mut masks: Vec<Option<BooleanArray>> = vec![None; tasks.len()];
+        // Not a compaction: whether anything goes is found out first, by a read that writes nothing.
+        if !compact
+            && stream_rows(&table, &tasks, &mut masks, keep, None)
+                .await?
+                .dropped
+                .rows
+                == 0
+        {
             return Ok(None);
         }
-        let kept = Digest::of(&rows)?;
         let rewrite_id = uuid::Uuid::new_v4().simple().to_string();
         let pending = format!("{PENDING_PREFIX}{rewrite_id}");
         let dir = rewrite_dir(&table, &rewrite_id);
@@ -1195,8 +1201,6 @@ impl Store {
             &[],
         )
         .await?;
-        let written = write_batches(&table, &rows, &dir).await?;
-        drop(rows);
         let io = table.file_io().clone();
         // Give up on this pass for sure (nothing of it can land): its files and its name go.
         let abandon = async |why: anyhow::Error| -> anyhow::Error {
@@ -1212,9 +1216,17 @@ impl Store {
                 )),
             }
         };
+        let (written, kept, removed) =
+            match write_rows(&table, &tasks, &mut masks, keep, &dir).await {
+                Ok(w) => w,
+                Err(e) => return Err(abandon(e).await),
+            };
+        drop(masks);
         // Read back: nothing is committed unless the new files hold exactly the rows to keep.
-        let back =
-            Digest::of(&read_data_files(&table, planned.template.as_ref(), &written).await?)?;
+        let back = match digest_files(&table, planned.template.as_ref(), &written).await {
+            Ok(d) => d,
+            Err(e) => return Err(abandon(e).await),
+        };
         if back != kept {
             return Err(abandon(anyhow::anyhow!(
                 "the files written for {ident} hold {back}, not the {kept} to keep: nothing was changed"
@@ -1405,11 +1417,18 @@ impl Store {
         let committed = self.load_fresh(ident).await?;
         let template = match planned.template {
             Some(t) => Some(t),
-            None => read_planned(&committed, HashMap::new()).await?.1.template,
+            None => crate::plan_full(&committed).await?.1.template,
         };
-        let late_rows = read_data_files(&committed, template.as_ref(), &late).await?;
-        let late_digest = Digest::of(&late_rows)?;
-        let late_dropped = filter_files(std::iter::once(&Arc::new(late_rows)), keep)?.1;
+        let late_read = stream_rows(
+            &committed,
+            &scan_tasks(template.as_ref(), &late)?,
+            &mut vec![None; late.len()],
+            keep,
+            None,
+        )
+        .await?;
+        let late_digest = late_read.kept.plus(late_read.dropped);
+        let late_dropped = late_read.dropped.rows;
         // A compaction reads the snapshot it committed back whole: exactly the rows read plus those carried over.
         let after = kept.plus(late_digest);
         // A tail compaction reads back all of it but the base, which must be there as it was: its manifests, and
@@ -1454,7 +1473,7 @@ impl Store {
                 .manifests
                 .iter()
                 .all(|b| listed.contains(&b.manifest_path));
-            let part = Digest::of(&read_data_files(&committed, template.as_ref(), &merged).await?)?;
+            let part = digest_files(&committed, template.as_ref(), &merged).await?;
             if !base_there || paths != expected || part != after {
                 self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
                     .await?;
@@ -1472,16 +1491,19 @@ impl Store {
                     s.summary().additional_properties.get(REWRITE_ID_PROP) == Some(&rewrite_id)
                 })
                 .context("the committed snapshot is gone")?;
-            let batches: Vec<RecordBatch> = committed
+            // Batch by batch, never the whole table at once.
+            let mut batches = committed
                 .scan()
                 .snapshot_id(ours.snapshot_id())
                 .select_all()
                 .build()?
                 .to_arrow()
-                .await?
-                .try_collect()
                 .await?;
-            let whole = Digest::of(&batches)?;
+            let mut whole = Digest::default();
+            while let Some(b) = batches.try_next().await? {
+                whole = whole.plus(Digest::of([&b])?);
+            }
+            drop(batches);
             if whole != after {
                 // Its files stay: the replaced snapshots keep theirs until someone looks.
                 self.update_props(ident, &[], &[SWEEP_PROP.to_string()])
@@ -2632,10 +2654,15 @@ impl Store {
         if !self.catalog().table_exists(&ident).await? {
             return Ok(HashSet::new());
         }
-        let rows = read_files(&self.table(ns, EPISODES).await?, HashMap::new()).await?;
+        // The two columns alone, never the whole table's rows.
+        let rows = crate::scan_rows(
+            &self.table(ns, EPISODES).await?,
+            Some(&["episode_id", "source"]),
+            None,
+        )
+        .await?;
         Ok(rows
-            .values()
-            .flat_map(|v| v.iter())
+            .iter()
             .flat_map(|b| {
                 strings(b, "episode_id")
                     .into_iter()
@@ -2652,10 +2679,14 @@ impl Store {
         if ids.is_empty() || !self.catalog().table_exists(&ident).await? {
             return Ok(0);
         }
-        let rows = read_files(&self.table(ns, FACTS).await?, HashMap::new()).await?;
+        let rows = crate::scan_rows(
+            &self.table(ns, FACTS).await?,
+            Some(&["source_episodes"]),
+            None,
+        )
+        .await?;
         Ok(rows
-            .values()
-            .flat_map(|v| v.iter())
+            .iter()
             .flat_map(|b| strings(b, "source_episodes"))
             .filter(|src| src.split(',').any(|e| ids.contains(e.trim())))
             .count())
@@ -2797,10 +2828,9 @@ impl Store {
         {
             let episodes = self.table(ns, EPISODES).await?;
             e.stored = Some(
-                read_files(&episodes, HashMap::new())
+                crate::scan_rows(&episodes, Some(&["episode_id"]), None)
                     .await?
-                    .values()
-                    .flat_map(|v| v.iter())
+                    .iter()
                     .flat_map(|b| strings(b, "episode_id"))
                     .collect(),
             );
@@ -3122,21 +3152,288 @@ fn profile_cites(body: &[u8]) -> Vec<String> {
     out
 }
 
-/// The rows of `files` `keep` marks, and how many it didn't.
-fn filter_files<'a>(
-    files: impl Iterator<Item = &'a Arc<Vec<RecordBatch>>>,
-    keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
-) -> Result<(Vec<RecordBatch>, usize)> {
-    let (mut kept, mut removed) = (vec![], 0);
-    for b in files.flat_map(|v| v.iter()) {
-        let mask = keep(b)?;
-        let k = arrow_select::filter::filter_record_batch(b, &mask)?;
-        removed += b.num_rows() - k.num_rows();
-        if k.num_rows() > 0 {
-            kept.push(k);
+/// A source file of a rewrite of at most this many bytes and [`WHOLE_FILE_ROWS`] rows is read whole, together with
+/// its neighbours (a ledger's one-commit files are tiny and many); a bigger one is read a batch at a time.
+const WHOLE_FILE_BYTES: u64 = 1 << 20;
+const WHOLE_FILE_ROWS: u64 = 8 << 10;
+
+/// The most bytes and rows of small source files a rewrite reads at once. Rows too: files of repetitive text
+/// compress many times over, so their bytes on disk say little about their rows in memory.
+const WHOLE_GROUP_BYTES: u64 = 16 << 20;
+const WHOLE_GROUP_ROWS: u64 = 32 << 10;
+
+/// Whether a rewrite reads `task`'s file whole ([`WHOLE_FILE_BYTES`]).
+fn small_file(task: &iceberg::scan::FileScanTask) -> bool {
+    task.file_size_in_bytes <= WHOLE_FILE_BYTES
+        && task.record_count.is_some_and(|n| n <= WHOLE_FILE_ROWS)
+}
+
+/// How many times a rewrite's read-and-write is tried when a try fails on something transient.
+const WRITE_TRIES: u32 = 3;
+
+/// What one read of a rewrite's files ([`stream_rows`]) found: the rows kept and the rows dropped.
+struct Streamed {
+    kept: Digest,
+    dropped: Digest,
+}
+
+/// Which rows of one file `keep` marks, as its batches come: the mask a first read of it worked out (`stored`), or
+/// `keep`'s answer for each batch, kept to be stored once the file is read through.
+struct FileMask {
+    stored: Option<BooleanArray>,
+    built: Vec<BooleanArray>,
+    at: usize,
+}
+
+impl FileMask {
+    fn new(stored: Option<BooleanArray>) -> Self {
+        FileMask {
+            stored,
+            built: vec![],
+            at: 0,
         }
     }
-    Ok((kept, removed))
+
+    /// The mask of `b`, the file's next batch, nulls taken as false (as a filter takes them).
+    fn next(
+        &mut self,
+        b: &RecordBatch,
+        keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
+    ) -> Result<BooleanArray> {
+        let n = b.num_rows();
+        let mask = match &self.stored {
+            Some(m) => {
+                anyhow::ensure!(
+                    self.at + n <= m.len(),
+                    "a file read again holds more rows than it did: nothing was changed"
+                );
+                m.slice(self.at, n)
+            }
+            None => {
+                let m = keep(b)?;
+                anyhow::ensure!(m.len() == n, "a keep mask of {} rows for {n}", m.len());
+                let m = match arrow_array::Array::null_count(&m) {
+                    0 => m,
+                    _ => arrow_select::filter::prep_null_mask_filter(&m),
+                };
+                self.built.push(m.clone());
+                m
+            }
+        };
+        self.at += n;
+        Ok(mask)
+    }
+
+    /// The whole file's mask, once it is read through.
+    fn done(self) -> Result<BooleanArray> {
+        match self.stored {
+            Some(m) => {
+                anyhow::ensure!(
+                    self.at == m.len(),
+                    "a file read again holds fewer rows than it did: nothing was changed"
+                );
+                Ok(m)
+            }
+            None => {
+                let parts: Vec<&dyn arrow_array::Array> = self
+                    .built
+                    .iter()
+                    .map(|m| m as &dyn arrow_array::Array)
+                    .collect();
+                Ok(match parts.is_empty() {
+                    true => BooleanArray::from(Vec::<bool>::new()),
+                    false => {
+                        use arrow_array::cast::AsArray;
+                        arrow_select::concat::concat(&parts)?.as_boolean().clone()
+                    }
+                })
+            }
+        }
+    }
+}
+
+/// The batches of one scan task's file as they are decoded, never collected.
+fn task_batches(
+    table: &iceberg::table::Table,
+    task: iceberg::scan::FileScanTask,
+) -> Result<iceberg::scan::ArrowRecordBatchStream> {
+    Ok(table
+        .reader_builder()
+        .build()
+        .read(Box::pin(futures::stream::once(async { Ok(task) })))?
+        .stream())
+}
+
+/// Read `tasks`' files in their order, filter each batch by `keep` (each file's mask is worked out once, on its first
+/// read, and kept in `masks` for any later one, so `keep` sees each row once per pass and every read keeps the same
+/// rows) and hand the rows kept to `out`. A file is read a batch at a time, or, when it is small, whole with its
+/// small neighbours at once, so what is held is a batch or a few small files, never the table.
+async fn stream_rows(
+    table: &iceberg::table::Table,
+    tasks: &[iceberg::scan::FileScanTask],
+    masks: &mut [Option<BooleanArray>],
+    keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
+    mut out: Option<&mut RowWriter>,
+) -> Result<Streamed> {
+    use futures::StreamExt;
+    let mut r = Streamed {
+        kept: Digest::default(),
+        dropped: Digest::default(),
+    };
+    let mut take = async |mask: &mut FileMask, b: RecordBatch| -> Result<()> {
+        let m = mask.next(&b, keep)?;
+        let kept = arrow_select::filter::filter_record_batch(&b, &m)?;
+        if kept.num_rows() < b.num_rows() {
+            let gone =
+                arrow_select::filter::filter_record_batch(&b, &arrow_arith::boolean::not(&m)?)?;
+            r.dropped = r.dropped.plus(Digest::of([&gone])?);
+        }
+        drop(b);
+        if kept.num_rows() > 0 {
+            r.kept = r.kept.plus(Digest::of([&kept])?);
+            if let Some(w) = out.as_deref_mut() {
+                w.write(kept).await?;
+            }
+        }
+        Ok(())
+    };
+    let mut i = 0;
+    while i < tasks.len() {
+        if !small_file(&tasks[i]) {
+            let mut mask = FileMask::new(masks[i].take());
+            let mut batches = task_batches(table, tasks[i].clone())?;
+            while let Some(b) = batches.try_next().await? {
+                take(&mut mask, b).await?;
+            }
+            masks[i] = Some(mask.done()?);
+            i += 1;
+            continue;
+        }
+        let (mut end, mut bytes, mut rows) = (i, 0, 0);
+        while end < tasks.len()
+            && end - i < crate::LOAD_CONCURRENCY
+            && small_file(&tasks[end])
+            && bytes + tasks[end].file_size_in_bytes <= WHOLE_GROUP_BYTES
+            && rows + tasks[end].record_count.unwrap_or_default() <= WHOLE_GROUP_ROWS
+        {
+            bytes += tasks[end].file_size_in_bytes;
+            rows += tasks[end].record_count.unwrap_or_default();
+            end += 1;
+        }
+        let read: Vec<Vec<RecordBatch>> = futures::stream::iter(
+            tasks[i..end]
+                .iter()
+                .cloned()
+                .map(|t| crate::read_task(table, t)),
+        )
+        .buffered(crate::LOAD_CONCURRENCY)
+        .try_collect()
+        .await?;
+        for (j, batches) in read.into_iter().enumerate() {
+            let mut mask = FileMask::new(masks[i + j].take());
+            for b in batches {
+                take(&mut mask, b).await?;
+            }
+            masks[i + j] = Some(mask.done()?);
+        }
+        i = end;
+    }
+    Ok(r)
+}
+
+/// Write the rows of `tasks`' files that `masks` (or `keep`, for a file it doesn't hold yet) marks as new data files of
+/// `table` under `dir`, uncommitted, as they are read ([`stream_rows`]): the files written, the rows kept and how many
+/// went. A try that fails on something transient has its files deleted and is made again, from the masks.
+async fn write_rows(
+    table: &iceberg::table::Table,
+    tasks: &[iceberg::scan::FileScanTask],
+    masks: &mut [Option<BooleanArray>],
+    keep: &mut (dyn FnMut(&RecordBatch) -> Result<BooleanArray> + Send),
+    dir: &str,
+) -> Result<(Vec<iceberg::spec::DataFile>, Digest, usize)> {
+    for attempt in 0u32.. {
+        let mut out = RowWriter::new(table, dir)?;
+        let r = match stream_rows(table, tasks, masks, keep, Some(&mut out)).await {
+            Ok(s) => out
+                .close()
+                .await
+                .map(|written| (written, s.kept, s.dropped.rows)),
+            Err(e) => Err(e),
+        };
+        match r {
+            Err(e) if attempt + 1 < WRITE_TRIES && crate::retry::is_transient(&e) => {
+                table.file_io().delete_prefix(format!("{dir}/")).await?;
+                tokio::time::sleep(crate::retry::backoff(&e, attempt)).await;
+            }
+            r => return r,
+        }
+    }
+    unreachable!()
+}
+
+/// A rewrite's new data files, written a batch at a time through one rolling writer, so they are as few as its
+/// target size allows (512 MB each), however the rows came.
+struct RowWriter {
+    table: iceberg::table::Table,
+    schema: arrow_schema::SchemaRef,
+    dir: String,
+    inner: Option<
+        iceberg::writer::base_writer::data_file_writer::DataFileWriter<
+            iceberg::writer::file_writer::ParquetWriterBuilder,
+            crate::DataDir,
+            iceberg::writer::file_writer::location_generator::DefaultFileNameGenerator,
+        >,
+    >,
+}
+
+impl RowWriter {
+    fn new(table: &iceberg::table::Table, dir: &str) -> Result<Self> {
+        Ok(RowWriter {
+            table: table.clone(),
+            schema: Arc::new(iceberg::arrow::schema_to_arrow_schema(
+                table.metadata().current_schema(),
+            )?),
+            dir: dir.trim_end_matches('/').to_string(),
+            inner: None,
+        })
+    }
+
+    /// Rows read from the table, matched to its current schema by name.
+    async fn write(&mut self, b: RecordBatch) -> Result<()> {
+        use iceberg::writer::{IcebergWriter, IcebergWriterBuilder};
+        let schema = b.schema();
+        let columns = schema
+            .fields()
+            .iter()
+            .zip(b.columns())
+            .map(|(f, c)| (f.name().as_str(), c.clone()))
+            .collect();
+        let batch = crate::table_batch(&self.table, self.schema.clone(), columns)?;
+        if self.inner.is_none() {
+            self.inner = Some(
+                iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder::new(
+                    crate::data_files_writer(&self.table, Some(&self.dir))?,
+                )
+                .build(None)
+                .await?,
+            );
+        }
+        self.inner
+            .as_mut()
+            .expect("opened above")
+            .write(batch)
+            .await?;
+        Ok(())
+    }
+
+    /// The files written; none when no row was.
+    async fn close(self) -> Result<Vec<iceberg::spec::DataFile>> {
+        use iceberg::writer::IcebergWriter;
+        Ok(match self.inner {
+            Some(mut w) => w.close().await?,
+            None => vec![],
+        })
+    }
 }
 
 /// Delete every file `table`'s metadata references (its data files, manifests, manifest lists and metadata
@@ -3479,37 +3776,32 @@ async fn delete_files<'a>(
     Ok(())
 }
 
-/// Write `batches` (rows read from `table`) as new data files of it, uncommitted.
-async fn write_batches(
+/// The [`Digest`] of one scan task's rows, read a batch at a time.
+async fn digest_task(
     table: &iceberg::table::Table,
-    batches: &[RecordBatch],
-    dir: &str,
-) -> Result<Vec<iceberg::spec::DataFile>> {
-    let Some(first) = batches.first() else {
-        return Ok(vec![]);
-    };
-    let all = arrow_select::concat::concat_batches(&first.schema(), batches)?;
-    let schema = all.schema();
-    let columns = schema
-        .fields()
-        .iter()
-        .zip(all.columns())
-        .map(|(f, c)| (f.name().as_str(), c.clone()))
-        .collect();
-    crate::write_data_files(table, columns, Some(dir)).await
+    task: iceberg::scan::FileScanTask,
+) -> Result<Digest> {
+    crate::with_retries(|| async {
+        let mut batches = task_batches(table, task.clone())?;
+        let mut d = Digest::default();
+        while let Some(b) = batches.try_next().await? {
+            d = d.plus(Digest::of([&b])?);
+        }
+        Ok(d)
+    })
+    .await
 }
 
-/// The rows of data files of `table` (none committed yet), read as a planned scan task of it (`template`) reads.
-async fn read_data_files(
-    table: &iceberg::table::Table,
+/// Scan tasks for data files of `table` (none committed yet), as a planned scan task of it (`template`) reads them.
+fn scan_tasks(
     template: Option<&iceberg::scan::FileScanTask>,
     files: &[iceberg::spec::DataFile],
-) -> Result<Vec<RecordBatch>> {
+) -> Result<Vec<iceberg::scan::FileScanTask>> {
     if files.is_empty() {
         return Ok(vec![]);
     }
     let template = template.context("no scan task of the table to read its new files with")?;
-    let tasks = files
+    Ok(files
         .iter()
         .map(|f| iceberg::scan::FileScanTask {
             file_size_in_bytes: f.file_size_in_bytes(),
@@ -3522,12 +3814,28 @@ async fn read_data_files(
             partition: Some(f.partition().clone()),
             ..template.clone()
         })
-        .collect();
-    let read = crate::read_tasks(table, tasks, HashMap::new()).await?;
-    Ok(read
-        .into_values()
-        .flat_map(|v| v.iter().cloned().collect::<Vec<_>>())
         .collect())
+}
+
+/// The [`Digest`] of the rows of data files of `table` (none committed yet, [`scan_tasks`]), read a batch at a time:
+/// small files many at once, a big one alone.
+async fn digest_files(
+    table: &iceberg::table::Table,
+    template: Option<&iceberg::scan::FileScanTask>,
+    files: &[iceberg::spec::DataFile],
+) -> Result<Digest> {
+    use futures::StreamExt;
+    let (big, small): (Vec<_>, Vec<_>) = scan_tasks(template, files)?
+        .into_iter()
+        .partition(|t| !small_file(t));
+    let mut d = futures::stream::iter(small.into_iter().map(|t| digest_task(table, t)))
+        .buffer_unordered(crate::LOAD_CONCURRENCY)
+        .try_fold(Digest::default(), |a, b| async move { Ok(a.plus(b)) })
+        .await?;
+    for t in big {
+        d = d.plus(digest_task(table, t).await?);
+    }
+    Ok(d)
 }
 
 /// Purge every namespace of `org` (its own and its teams') with its search indexes: (namespaces,

@@ -2151,9 +2151,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         "a demoted admin left a tombstone"
     );
     // Out of acme, she is still written down (nothing of hers was deleted); the server's next write of acme's
-    // readers (Bob lists its notes) leaves her out, as every write leaves out who no longer reads the scope.
+    // readers (Bob lists its entities) leaves her out, as every write leaves out who no longer reads the scope.
     written("carol@acme.com", 2);
-    list("?org=acme", &bob, "notes").await;
+    list("?org=acme", &bob, "entities").await;
     written("carol@acme.com", 1);
     written("bob@acme.com", 1);
     admin(

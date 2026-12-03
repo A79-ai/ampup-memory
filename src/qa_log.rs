@@ -252,11 +252,12 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
         let Some(rating) = rating else {
             return Err(refuse("rating an answer needs rating".into()));
         };
-        let Some(was) = list(store, scope, None)
-            .await?
-            .into_iter()
-            .find(|l| l.answer_id == id && l.asker == who.user() && !internal(l))
-        else {
+        let Some(was) = list_where(store, scope, None, |l| {
+            l.answer_id == id && l.asker == who.user() && !internal(l)
+        })
+        .await?
+        .into_iter()
+        .next() else {
             return Err(refuse(format!("no answer {id} that you logged")));
         };
         store
@@ -265,7 +266,7 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
                 who.user(),
                 &Logged {
                     rating: Some(rating),
-                    ..was
+                    ..Arc::unwrap_or_clone(was)
                 },
             )
             .await?;
@@ -844,12 +845,13 @@ pub async fn reward_all(
     }
     entries_cap(store, scope, who, rewards.len()).await?;
     // With the session rows this server still holds: a session open (or ended a moment ago) isn't in the log yet.
-    let mine: BTreeMap<String, Logged> = crate::sessions::list(store, scope)
-        .await?
-        .into_iter()
-        .filter(|l| l.asker == who.user() && matches!(l.kind.as_deref(), Some("run" | "session")))
-        .map(|l| (l.answer_id.clone(), l))
-        .collect();
+    let mine: BTreeMap<String, Arc<Logged>> = crate::sessions::list_where(store, scope, |l| {
+        l.asker == who.user() && matches!(l.kind.as_deref(), Some("run" | "session"))
+    })
+    .await?
+    .into_iter()
+    .map(|l| (l.answer_id.clone(), l))
+    .collect();
     let (mut rows, mut sessions) = (vec![], vec![]);
     for (i, (id, r, reason, person)) in rewards.iter().enumerate() {
         let Some(was) = mine.get(*id) else {
@@ -868,7 +870,7 @@ pub async fn reward_all(
             reward: Some(*r),
             reward_reason: reason.map(String::from),
             rating,
-            ..was.clone()
+            ..Logged::clone(was)
         };
         match was.kind.as_deref() == Some(crate::sessions::KIND) {
             true => sessions.push(row),
@@ -955,11 +957,12 @@ pub async fn review(
     // Fresh, and with the session rows this server holds for its next flush over the log's: a session that has
     // ended here is reviewable before its end is written.
     store.invalidate(&scope.namespace(), QA_LOG);
-    let Some(was) = crate::sessions::list(store, scope)
-        .await?
-        .into_iter()
-        .find(|l| l.answer_id == id && matches!(l.kind.as_deref(), Some("run" | "session")))
-    else {
+    let Some(was) = crate::sessions::list_where(store, scope, |l| {
+        l.answer_id == id && matches!(l.kind.as_deref(), Some("run" | "session"))
+    })
+    .await?
+    .into_iter()
+    .next() else {
         return Err(refuse(format!("no run or session {id:?} in {scope}")));
     };
     if was.session.as_ref().is_some_and(|s| s.ended_at.is_none()) {
@@ -970,7 +973,7 @@ pub async fn review(
     let row = Logged {
         reward: Some(reward),
         reward_reason: Some(format!("{REVIEWED}{reason}")),
-        ..was
+        ..Arc::unwrap_or_clone(was)
     };
     store.write_qa(scope, actor, &row).await?;
     Ok(row)
@@ -1086,20 +1089,19 @@ pub const JUDGED: &str = "judged: ";
 /// Returns the judgements written.
 pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> Result<usize> {
     store.invalidate(&scope.namespace(), QA_LOG);
-    let open: BTreeMap<String, Logged> = list(store, scope, None)
-        .await?
-        .into_iter()
-        .filter(|l| {
-            l.kind.as_deref() == Some("run")
-                && l.reward.is_none()
-                && l.rating.is_none()
-                && !l
-                    .reward_reason
-                    .as_deref()
-                    .is_some_and(|r| r.starts_with(JUDGED))
-        })
-        .map(|l| (l.answer_id.clone(), l))
-        .collect();
+    let open: BTreeMap<String, Arc<Logged>> = list_where(store, scope, None, |l| {
+        l.kind.as_deref() == Some("run")
+            && l.reward.is_none()
+            && l.rating.is_none()
+            && !l
+                .reward_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(JUDGED))
+    })
+    .await?
+    .into_iter()
+    .map(|l| (l.answer_id.clone(), l))
+    .collect();
     let mut written = 0;
     for j in judgements {
         let Some(was) = open.get(&j.run) else {
@@ -1115,7 +1117,7 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
                 &Logged {
                     reward: j.reward,
                     reward_reason: Some(j.reason.clone()),
-                    ..was.clone()
+                    ..Logged::clone(was)
                 },
             )
             .await?;
@@ -1124,7 +1126,9 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
     Ok(written)
 }
 
-/// The log on main, newest answer first, each answer as its newest row; only `goal`'s with one.
+/// The log on main, newest answer first, each answer as its newest row; only `goal`'s with one. Each entry is shared,
+/// not copied: the decoded row itself, or the entry the pass built once where an answer's PRs or review change its
+/// newest row ([`Pick`]), so a listing holds a pointer per answer whoever asks, however often.
 ///
 /// Decoding the log's rows is most of what an activity, lessons or advice read costs, and a page asks for it
 /// several times at once, so the decoded rows are kept per scope, by data file: a write to the log gives a new
@@ -1132,28 +1136,28 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
 /// (committed, not retracted, not erased or forgotten) is applied to them from main's visibility as it is now, in a
 /// pass shared by the calls that read the same state ([`PASSES`]): a later view of it that only knows more reads only
 /// what is new to it, and any other view (a removal's) makes the pass again. Never cached by time.
-pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Vec<Logged>> {
+pub async fn list(store: &Store, scope: &Scope, goal: Option<&str>) -> Result<Vec<Arc<Logged>>> {
     list_where(store, scope, goal, |_| true).await
 }
 
-/// [`list`], only the entries `keep` keeps: each answer's newest row is chosen as `list` chooses it, then kept or
-/// not, and only those kept are copied. A caller after one session or one person's reads only theirs: a listing
-/// copies every entry of the log, which in a large org is a GB, and a session's end read it three times.
+/// [`list`], only the entries `keep` keeps: each answer's entry as `list` gives it (its newest row with its PRs and
+/// review), kept or not, so `list_where(.., f)` is `list(..)` filtered by `f`. A caller after one session, one person's
+/// or one kind's entries lists only those.
 pub async fn list_where(
     store: &Store,
     scope: &Scope,
     goal: Option<&str>,
     keep: impl Fn(&Logged) -> bool,
-) -> Result<Vec<Logged>> {
+) -> Result<Vec<Arc<Logged>>> {
     // Main's last state may serve while the next is built: what was recorded since comes with it, so an entry
     // logged a moment ago is listed, and nothing taken away is.
     let view = store.lagging_view(scope, MAIN).await?;
     crate::phases::mark("qa_log view");
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
     let (decoded, picks) = {
-        // One decode and one pass of a scope's log at a time ([`turn`]); the copy below is each caller's own.
+        // One decode and one pass of a scope's log at a time ([`turn`]); the listing below only shares what they hold.
         let _turn = turn(scope).await;
-        let decoded = decoded(scope, rows);
+        let decoded = decoded(store, scope, rows).await?;
         // A pass over every row of the log, 0.8 s on staging ampup's 83k: off the async workers
         // ([`crate::running::cpu`]).
         let picks = passed(scope, &view, &decoded);
@@ -1171,7 +1175,7 @@ static TURNS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<tokio::sy
 /// nothing decoded yet and decoded the whole log itself (six at once on a server's start, 83k rows each, a GB and
 /// more beside what the decode keeps). In turn, the first decodes and passes, and each after finds what it kept, as
 /// [`decoded`] and [`passed`] check it (the same rows, the same view or one only grown from it), and reads it from
-/// there. Only the decode and the pass are held: not the table's load, nor a caller's copy of what it lists.
+/// there. Only the decode and the pass are held: not the table's load, nor a caller's listing of what they hold.
 async fn turn(scope: &Scope) -> tokio::sync::OwnedMutexGuard<()> {
     let turn = TURNS
         .lock()
@@ -1264,7 +1268,7 @@ fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Vec<Pick>> {
 pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
     let _turn = turn(scope).await;
-    let _ = decoded(scope, rows);
+    decoded(store, scope, rows).await?;
     Ok(())
 }
 
@@ -1277,13 +1281,35 @@ struct Row {
     prs: Option<Vec<crate::session_prs::Pr>>,
     /// A reviewer's grade this row records: (reward, reason).
     review: Option<(f64, String)>,
-    logged: Logged,
+    logged: Arc<Logged>,
 }
 
 /// Each batch's decoded rows, in the snapshot's order.
 type Chunks = Arc<Vec<Arc<Vec<Row>>>>;
-/// The decoded rows per scope, with the snapshot they were decoded from (held, so a pointer is never reused).
-type Decoded = (Arc<Vec<arrow_array::RecordBatch>>, Chunks);
+
+/// The columns of the log's batches its readers other than the decode read from them (the per-day caps, the
+/// session ends, the episodes a pruning checks are cited): once a batch is decoded ([`decoded`]), the table cache
+/// keeps only these (and the commit, its first) of it, the question, answer, conversation, verdicts, lookups and the
+/// rest being read from the decoded rows ([`crate::resident`]). A reader of another column reads the decoded log.
+const KEEP: &[&str] = &[
+    "answer_id",
+    "asker",
+    "kind",
+    "asked_at",
+    "recorded_at",
+    "ended_at",
+    "ended_by",
+    "harness",
+    "episodes",
+];
+
+/// A scope's decoded log as last read, for the memory log: each batch's rows, held weakly (the table cache keeps
+/// them, with the batches they came from: [`crate::resident`]).
+struct Decoded {
+    chunks: Vec<std::sync::Weak<Vec<Row>>>,
+}
+
+/// The decoded log per scope as last read ([`decoded`]), for [`memory_report`].
 static DECODED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Decoded>>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -1309,91 +1335,131 @@ pub fn logged_bytes(l: &Logged) -> usize {
             .map_or(0, |p| serde_json::to_vec(p).map_or(0, |v| v.len()))
 }
 
-/// What the decoded log holds, for the server's memory log: scopes, rows, the snapshots' Arrow bytes (kept
-/// alive here even once the table cache drops them) and the decoded rows' bytes (every 20th row sized).
+/// Roughly how many bytes decoded `rows` hold (every 20th row sized).
+fn rows_bytes(rows: &[Row]) -> usize {
+    let mut sampled = (0, 0);
+    for r in rows.iter().step_by(20) {
+        sampled = (
+            sampled.0 + 1,
+            sampled.1 + logged_bytes(&r.logged) + r.commit.len(),
+        );
+    }
+    (sampled.1 * rows.len()).checked_div(sampled.0).unwrap_or(0)
+}
+
+/// What the decoded log holds, for the server's memory log: scopes, rows, the decoded rows' bytes (kept with the
+/// table cache's batches, [`crate::resident`]) and the entries the passes built of their own ([`Pick`]).
 pub fn memory_report() -> String {
-    let all: Vec<(String, Decoded)> = DECODED
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let (mut rows, mut batches, mut decoded, mut largest) = (0, 0, 0, (0, String::new()));
-    for (name, (b, d)) in &all {
-        let n: usize = d.iter().map(|c| c.len()).sum();
-        let arrow: usize = b.iter().map(|b| b.get_array_memory_size()).sum();
-        let mut sampled = (0, 0);
-        for r in d.iter().flat_map(|c| c.iter()).step_by(20) {
-            sampled = (
-                sampled.0 + 1,
-                sampled.1 + logged_bytes(&r.logged) + r.commit.len(),
-            );
+    // The live chunks taken out under the lock, then sized without it.
+    let all: Vec<(String, Vec<Arc<Vec<Row>>>)> = {
+        let mut held = DECODED.lock().unwrap();
+        // A scope the table cache let go of: its pass goes with it.
+        let gone: Vec<String> = held
+            .iter()
+            .filter(|(_, d)| d.chunks.iter().all(|c| c.strong_count() == 0))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !gone.is_empty() {
+            let mut passes = PASSES.lock().unwrap();
+            for k in &gone {
+                held.remove(k);
+                passes.remove(k);
+            }
         }
-        let bytes = (sampled.1 * n).checked_div(sampled.0).unwrap_or(0);
-        rows += n;
-        batches += arrow;
+        held.iter()
+            .map(|(k, d)| {
+                (
+                    k.clone(),
+                    d.chunks
+                        .iter()
+                        .filter_map(std::sync::Weak::upgrade)
+                        .collect(),
+                )
+            })
+            .collect()
+    };
+    let (mut rows, mut decoded, mut largest) = (0, 0, (0, String::new()));
+    for (name, chunks) in &all {
+        rows += chunks.iter().map(|c| c.len()).sum::<usize>();
+        let bytes: usize = chunks.iter().map(|c| rows_bytes(c)).sum();
         decoded += bytes;
-        if arrow + bytes > largest.0 {
-            largest = (arrow + bytes, name.clone());
+        if bytes > largest.0 {
+            largest = (bytes, name.clone());
         }
     }
+    let passes: Vec<Arc<Passed>> = PASSES.lock().unwrap().values().cloned().collect();
+    let merged: Vec<&Arc<Logged>> = passes
+        .iter()
+        .flat_map(|p| p.picks.iter().filter_map(|p| p.merged.as_ref()))
+        .collect();
+    let merged_bytes: usize = merged.iter().map(|l| logged_bytes(l)).sum();
+    crate::metrics::sized_part("qa_log decoded", decoded + merged_bytes);
     format!(
-        "qa_log {} scopes {rows} rows, arrow {} MB, decoded ~{} MB (largest {} {} MB)",
+        "qa_log {} scopes {rows} rows, decoded ~{} MB (largest {} {} MB; kept with the table cache's batches, which \
+         keep only the columns other readers read), {} entries with PRs or a review ~{} MB",
         all.len(),
-        batches >> 20,
         decoded >> 20,
         largest.1,
-        largest.0 >> 20
+        largest.0 >> 20,
+        merged.len(),
+        merged_bytes >> 20,
     )
 }
 
-/// A batch's identity: its first column, shared by every read of the same data file.
-fn batch_id(b: &arrow_array::RecordBatch) -> usize {
-    Arc::as_ptr(b.column(0)) as *const () as usize
-}
-
-fn decoded(scope: &Scope, rows: Arc<Vec<arrow_array::RecordBatch>>) -> Chunks {
-    let key = scope.to_string();
-    let last = DECODED.lock().unwrap().get(&key).cloned();
-    if let Some((r, d)) = &last
-        && Arc::ptr_eq(r, &rows)
-    {
-        crate::phases::mark("qa_log cached");
-        return d.clone();
-    }
-    // The batches decoded before, by identity: `last` holds their snapshot, so no pointer here is reused meanwhile.
-    let known: HashMap<usize, Arc<Vec<Row>>> = match &last {
-        Some((r, d)) => r.iter().map(batch_id).zip(d.iter().cloned()).collect(),
-        None => HashMap::new(),
+/// The log of `scope` as the table cache holds it now, decoded batch by batch: the batches decoded before (by any
+/// reader) as the cache keeps them, the rest decoded now and kept with their batches, which then keep only [`KEEP`]
+/// ([`Store::decoded`]). Read again when the cache moved past the rows read (a batch that kept only some columns
+/// no longer decoded: [`crate::resident::Moved`]).
+async fn decoded(
+    store: &Store,
+    scope: &Scope,
+    mut rows: Arc<Vec<arrow_array::RecordBatch>>,
+) -> Result<Chunks> {
+    let ns = scope.namespace();
+    let mut tries = 0;
+    let chunks = loop {
+        // A decode of a large log, off the async workers ([`crate::running::cpu`]): sized by the batches with every
+        // column (those not decoded yet), as only those are decoded.
+        let unknown: usize = rows
+            .iter()
+            .filter(|b| !crate::resident::is_shed(b))
+            .map(arrow_array::RecordBatch::num_rows)
+            .sum();
+        // Named in a memory jump's line while it runs.
+        let _running = (unknown > 0)
+            .then(|| crate::running::running(format!("qa_log decode {scope}: {unknown} rows")));
+        let fresh = std::sync::atomic::AtomicUsize::new(0);
+        let got = crate::running::cpu(unknown >= crate::running::CPU_ROWS, || {
+            store.decoded(&ns, QA_LOG, &rows, KEEP, |b| {
+                fresh.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let rows = decode(std::slice::from_ref(b));
+                let bytes = rows_bytes(&rows);
+                (rows, bytes)
+            })
+        });
+        match got {
+            Ok(chunks) => {
+                crate::phases::mark(match fresh.load(std::sync::atomic::Ordering::Relaxed) {
+                    0 => "qa_log cached",
+                    n if n == rows.len() => "qa_log decoded",
+                    _ => "qa_log appended",
+                });
+                break chunks;
+            }
+            Err(moved) if tries >= 3 => return Err(moved.into()),
+            Err(_) => {
+                tries += 1;
+                rows = store.side_rows(&ns, QA_LOG).await?;
+            }
+        }
     };
-    let mut fresh = 0;
-    // A decode of a large log, off the async workers ([`crate::running::cpu`]).
-    let unknown: usize = rows
-        .iter()
-        .filter(|b| !known.contains_key(&batch_id(b)))
-        .map(arrow_array::RecordBatch::num_rows)
-        .sum();
-    // Named in a memory jump's line while it runs.
-    let _running = (unknown > 0)
-        .then(|| crate::running::running(format!("qa_log decode {scope}: {unknown} rows")));
-    let d: Chunks = crate::running::cpu(unknown >= crate::running::CPU_ROWS, || {
-        Arc::new(
-            rows.iter()
-                .map(|b| {
-                    known.get(&batch_id(b)).cloned().unwrap_or_else(|| {
-                        fresh += 1;
-                        Arc::new(decode(std::slice::from_ref(b)))
-                    })
-                })
-                .collect(),
-        )
-    });
-    crate::phases::mark(match fresh == rows.len() {
-        true => "qa_log decoded",
-        false => "qa_log appended",
-    });
-    DECODED.lock().unwrap().insert(key, (rows, d.clone()));
-    d
+    DECODED.lock().unwrap().insert(
+        scope.to_string(),
+        Decoded {
+            chunks: chunks.iter().map(Arc::downgrade).collect(),
+        },
+    );
+    Ok(Arc::new(chunks))
 }
 
 /// Every row of the log, in the order written.
@@ -1448,7 +1514,7 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
                     (Some(r), Some(why)) if why.starts_with(REVIEWED) => Some((r, why.to_string())),
                     _ => None,
                 },
-                logged: Logged {
+                logged: Arc::new(Logged {
                     answer_id: id[i].clone(),
                     asker: asker[i].clone(),
                     goal: g[i].clone(),
@@ -1500,46 +1566,37 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok()),
                     }),
-                },
+                }),
             });
         }
     }
     out
 }
 
-/// An answer as a [`Pass`] chose it: its newest row (by batch and row), with the PRs every row of it holds and its
-/// newest review.
+/// An answer as a [`Pass`] chose it: its newest row (by batch and row), and, only where the PRs every row of it
+/// holds or its newest review change that row, the entry with them, built once for every listing of the pass.
 struct Pick {
     row: (usize, usize),
-    prs: Option<Vec<crate::session_prs::Pr>>,
-    review: Option<(f64, String)>,
+    merged: Option<Arc<Logged>>,
 }
 
-/// The answers of `picks` ([`Pass::picks`]) only `goal`'s with one, and only those `keep` keeps, each copied as its
-/// newest row with its PRs and review: newest first.
+/// The answers of `picks` ([`Pass::picks`]) only `goal`'s with one, and only those `keep` keeps (reading each entry
+/// as listed, its PRs and review in it), newest first: each shared, never copied.
 fn listed(
     chunks: &[Arc<Vec<Row>>],
     picks: &[Pick],
     goal: Option<&str>,
     keep: impl Fn(&Logged) -> bool,
-) -> Vec<Logged> {
+) -> Vec<Arc<Logged>> {
     picks
         .iter()
-        .filter_map(|p| {
-            let l = &chunks[p.row.0][p.row.1].logged;
-            (goal.is_none_or(|g| l.goal.as_deref() == Some(g)) && keep(l)).then_some((p, l))
+        .map(|p| {
+            p.merged
+                .as_ref()
+                .unwrap_or(&chunks[p.row.0][p.row.1].logged)
         })
-        .map(|(p, l)| {
-            let mut l = l.clone();
-            if let (Some(s), Some(prs)) = (l.session.as_mut(), &p.prs) {
-                crate::session_prs::merge(&mut s.prs, prs.clone());
-            }
-            if let Some((r, why)) = &p.review {
-                l.reward = Some(*r);
-                l.reward_reason = Some(why.clone());
-            }
-            l
-        })
+        .filter(|l| goal.is_none_or(|g| l.goal.as_deref() == Some(g)) && keep(l))
+        .cloned()
         .collect()
 }
 
@@ -1636,14 +1693,32 @@ impl Pass {
         let mut out: Vec<(i64, Pick)> = ids
             .into_iter()
             .map(|(id, at)| {
-                (
-                    chunks[at.0][at.1].logged.asked_at,
-                    Pick {
-                        row: at,
-                        prs: self.prs.get(id).cloned(),
-                        review: self.reviews.get(id).map(|(_, _, r, why)| (*r, why.clone())),
-                    },
-                )
+                let l = &chunks[at.0][at.1].logged;
+                // The PRs every row holds, merged into the newest row's ([`crate::session_prs::merge`]), and the
+                // newest review over its reward: an entry of its own only where either changes the row.
+                let prs = match (l.session.as_ref(), self.prs.get(id)) {
+                    (Some(s), Some(prs)) => {
+                        let mut all = s.prs.clone();
+                        crate::session_prs::merge(&mut all, prs.clone());
+                        (all != s.prs).then_some(all)
+                    }
+                    _ => None,
+                };
+                let review = self.reviews.get(id).filter(|(_, _, r, why)| {
+                    l.reward != Some(*r) || l.reward_reason.as_deref() != Some(why.as_str())
+                });
+                let merged = (prs.is_some() || review.is_some()).then(|| {
+                    let mut m = Logged::clone(l);
+                    if let (Some(s), Some(prs)) = (m.session.as_mut(), prs) {
+                        s.prs = prs;
+                    }
+                    if let Some((_, _, r, why)) = review {
+                        m.reward = Some(*r);
+                        m.reward_reason = Some(why.clone());
+                    }
+                    Arc::new(m)
+                });
+                (l.asked_at, Pick { row: at, merged })
             })
             .collect();
         out.sort_by_key(|(asked, _)| std::cmp::Reverse(*asked));

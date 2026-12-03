@@ -261,8 +261,8 @@ async fn listed(store: &Store, scope: &Scope, reader: &Principal) -> Result<List
         l.kind.as_deref() == Some(dream::REASON_KIND) && ids.contains(l.answer_id.as_str())
     })
     .await?
-    .into_iter()
-    .filter_map(|l| l.answer.map(|a| (l.answer_id, a)))
+    .iter()
+    .filter_map(|l| l.answer.clone().map(|a| (l.answer_id.clone(), a)))
     .collect();
     // Worked out away from the request that asked (a kept answer's work), so its steps are said here when slow.
     if started.elapsed() > std::time::Duration::from_secs(1) {
@@ -293,6 +293,21 @@ static BODIES: LazyLock<Mutex<HashMap<String, Bodies>>> = LazyLock::new(Default:
 
 /// Episode bodies by id.
 type Bodies = HashMap<String, Arc<Vec<u8>>>;
+
+/// The record bodies [`BODIES`] holds, for the server's memory log.
+pub(super) fn memory_report() -> String {
+    let all = BODIES.lock().unwrap();
+    let (mut n, mut bytes) = (0, 0);
+    for (scope, held) in all.iter() {
+        bytes += scope.capacity();
+        for (id, body) in held {
+            n += 1;
+            bytes += id.capacity() + body.capacity() + 64;
+        }
+    }
+    crate::metrics::sized_part("dream record bodies", bytes);
+    format!("dream record bodies {n} ({} MB)", bytes >> 20)
+}
 
 /// The bodies of `want` (records and reviews, see [`BODIES`]): held ones as held, the rest read now. Only `want`
 /// stays held, so what a list no longer shows is dropped.
@@ -1107,12 +1122,13 @@ async fn review(
         d.kind
     );
     let after = decisions(store, scope, reader, true).await?.decisions;
-    let reasons: HashMap<String, String> = crate::qa_log::list(store, scope, None)
-        .await?
-        .into_iter()
-        .filter(|l| l.kind.as_deref() == Some(dream::REASON_KIND) && l.answer_id == id)
-        .filter_map(|l| l.answer.map(|a| (l.answer_id, a)))
-        .collect();
+    let reasons: HashMap<String, String> = crate::qa_log::list_where(store, scope, None, |l| {
+        l.kind.as_deref() == Some(dream::REASON_KIND) && l.answer_id == id
+    })
+    .await?
+    .iter()
+    .filter_map(|l| l.answer.clone().map(|a| (l.answer_id.clone(), a)))
+    .collect();
     let shared_at = crate::keep::people_in(store, scope).await;
     Ok(after
         .iter()

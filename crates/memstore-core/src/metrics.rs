@@ -598,6 +598,198 @@ pub static CACHE_BYTES: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new
     .unwrap()
 });
 
+/// The memory in use now (`memory_in_use`): jemalloc's bytes allocated where the server's allocator says it, else
+/// the process's resident memory. Set when scraped.
+pub static ALLOCATED_BYTES: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
+    IntGauge::new(
+        "memstore_allocated_bytes",
+        "Bytes the allocator has handed out (jemalloc's allocated; the process's resident memory where it can't say)",
+    )
+    .unwrap()
+});
+
+/// The memory this process may use ([`memory_limit`]; 0 where none is set). Set when scraped.
+pub static MEMORY_LIMIT_BYTES: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
+    IntGauge::new(
+        "memstore_memory_limit_bytes",
+        "The memory this process may use: AMPUP_MEMORY_MEMORY_BYTES, else its container's limit (0: none)",
+    )
+    .unwrap()
+});
+
+/// What the memory log sized at its last pass, summed ([`sized_part`]): the bytes it names; the rest of
+/// [`ALLOCATED_BYTES`] is what no holder accounts for.
+pub static SIZED_BYTES: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
+    IntGauge::new(
+        "memstore_sized_bytes",
+        "Bytes the memory log's last pass sized, summed over every holder it names",
+    )
+    .unwrap()
+});
+
+/// The shared Lance session's caches (index and metadata), as the memory log's last pass measured them.
+pub static LANCE_CACHE_BYTES: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
+    IntGauge::new(
+        "memstore_lance_cache_bytes",
+        "Bytes the shared Lance session's index and metadata caches hold (at the memory log's last pass)",
+    )
+    .unwrap()
+});
+
+/// Lookups of the shared index cache, by the kind of entry (`vector`, `fts`, `scalar`, `other`) and whether it was
+/// held (`hit`) or loaded (`miss`).
+pub static LANCE_CACHE_LOOKUPS: std::sync::LazyLock<prometheus::IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::IntCounterVec::new(
+            Opts::new(
+                "memstore_lance_index_cache_lookups_total",
+                "Lookups of the shared Lance index cache, by entry kind (vector, vector_state, fts, scalar, other) and result (hit, miss)",
+            ),
+            &["kind", "result"],
+        )
+        .unwrap()
+    });
+
+/// Entries the shared index cache evicted (to make room for others, or too large to keep), by kind: rising with misses,
+/// a working set larger than the cache, read and evicted again and again.
+pub static LANCE_CACHE_EVICTIONS: std::sync::LazyLock<prometheus::IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::IntCounterVec::new(
+            Opts::new(
+                "memstore_lance_index_cache_evictions_total",
+                "Entries the shared Lance index cache evicted, by entry kind (vector, vector_state, fts, scalar, other)",
+            ),
+            &["kind"],
+        )
+        .unwrap()
+    });
+
+/// The bytes of [`LANCE_CACHE_EVICTIONS`]' entries, as the cache weighed them.
+pub static LANCE_CACHE_EVICTED_BYTES: std::sync::LazyLock<prometheus::IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::IntCounterVec::new(
+            Opts::new(
+                "memstore_lance_index_cache_evicted_bytes_total",
+                "Bytes of the entries the shared Lance index cache evicted, by entry kind",
+            ),
+            &["kind"],
+        )
+        .unwrap()
+    });
+
+/// 1 while the server sheds optional work for memory ([`crate::running::shed`]), else 0.
+pub static MEMORY_PRESSURE: std::sync::LazyLock<IntGauge> = std::sync::LazyLock::new(|| {
+    IntGauge::new(
+        "memstore_memory_pressure",
+        "1 while memory in use is past the high-water mark and optional work is shed, until it is back under the low-water mark",
+    )
+    .unwrap()
+});
+
+/// Optional work not started for memory, by what ([`crate::running::shed`]): a fixed set the server names.
+pub static MEMORY_SHED: std::sync::LazyLock<prometheus::IntCounterVec> =
+    std::sync::LazyLock::new(|| {
+        prometheus::IntCounterVec::new(
+            Opts::new(
+                "memstore_memory_shed_total",
+                "Optional work not started while memory was short, by what",
+            ),
+            &["what"],
+        )
+        .unwrap()
+    });
+
+impl Metrics {
+    /// Register the memory gauges and counters.
+    pub fn register_memory(&self) {
+        self.register(Box::new(ALLOCATED_BYTES.clone()));
+        self.register(Box::new(MEMORY_LIMIT_BYTES.clone()));
+        self.register(Box::new(SIZED_BYTES.clone()));
+        self.register(Box::new(LANCE_CACHE_BYTES.clone()));
+        self.register(Box::new(LANCE_CACHE_LOOKUPS.clone()));
+        self.register(Box::new(LANCE_CACHE_EVICTIONS.clone()));
+        self.register(Box::new(LANCE_CACHE_EVICTED_BYTES.clone()));
+        self.register(Box::new(MEMORY_PRESSURE.clone()));
+        self.register(Box::new(MEMORY_SHED.clone()));
+    }
+
+    /// Set what is read when scraped: the memory in use and the limit.
+    pub fn scraped_memory(&self) {
+        if let Some(n) = memory_in_use() {
+            ALLOCATED_BYTES.set(n as i64);
+        }
+        MEMORY_LIMIT_BYTES.set(memory_limit().unwrap_or(0) as i64);
+    }
+}
+
+/// What each holder the memory log sizes held at its last pass, by name ([`sized_part`]).
+static SIZED: std::sync::Mutex<std::collections::BTreeMap<&'static str, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Notes that `holder` (a fixed name) holds `bytes`, as the memory log's pass sized it: [`sized_total`] sums them.
+pub fn sized_part(holder: &'static str, bytes: usize) {
+    SIZED.lock().unwrap().insert(holder, bytes);
+}
+
+/// Every holder's bytes as last sized ([`sized_part`]), summed; set as [`SIZED_BYTES`].
+pub fn sized_total() -> usize {
+    let n = SIZED.lock().unwrap().values().sum();
+    SIZED_BYTES.set(n as i64);
+    n
+}
+
+/// The memory pressure is judged by ([`crate::running::watch_pressure`]): the larger of the allocator's bytes handed
+/// out and the process's resident memory. A memory limit kills on resident memory, which runs above what the
+/// allocator has handed out by what it keeps free and by what isn't allocated through it.
+pub fn memory_for_pressure() -> Option<usize> {
+    let allocated = ALLOCATED.get().and_then(|f| f());
+    match (allocated, resident_bytes()) {
+        (Some(a), Some(r)) => Some(a.max(r)),
+        (a, r) => a.or(r),
+    }
+}
+
+/// The memory in use now: the bytes the allocator has handed out ([`ALLOCATED`], jemalloc's in the server), else the
+/// process's resident memory (Linux, macOS); none where neither can be read.
+pub fn memory_in_use() -> Option<usize> {
+    if let Some(f) = ALLOCATED.get() {
+        return f();
+    }
+    resident_bytes()
+}
+
+#[cfg(target_os = "linux")]
+fn resident_bytes() -> Option<usize> {
+    // statm's second field: resident pages.
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: usize = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf only reads a system setting.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(pages * page.max(4096) as usize)
+}
+
+#[cfg(target_os = "macos")]
+fn resident_bytes() -> Option<usize> {
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into the struct it is given.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTASKINFO,
+            0,
+            &mut info as *mut libc::proc_taskinfo as *mut libc::c_void,
+            size,
+        )
+    };
+    (n == size).then_some(info.pti_resident_size as usize)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn resident_bytes() -> Option<usize> {
+    None
+}
+
 /// The memory this process may use, in bytes: `AMPUP_MEMORY_MEMORY_BYTES`, else its container's limit (cgroup v2
 /// `memory.max`, v1 `memory.limit_in_bytes`); none where neither sets one.
 pub fn memory_limit() -> Option<u64> {
@@ -631,12 +823,22 @@ pub fn sized(default: usize, share: f64) -> usize {
     }
 }
 
-/// Hand the memory glibc's allocator holds free back to the system. A no-op elsewhere.
+/// Hand the memory glibc's allocator (or macOS's) holds free back to the system. A no-op elsewhere.
 pub fn trim_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only returns the allocator's free memory to the system.
     unsafe {
         libc::malloc_trim(0);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: with no zone, every malloc zone returns what it holds free; a goal of 0 is all of it.
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
     }
 }
 

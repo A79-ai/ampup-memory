@@ -139,12 +139,14 @@ const READS: [&str; 7] = ["cat", "sed", "head", "tail", "less", "bat", "nl"];
 /// How a tool result starts where the person or the harness refused the call: no error of the work's.
 const REFUSED: [&str; 6] = [
     "The user doesn't want to proceed",
-    "Permission for this action was denied",
+    "Permission for this",
     "Permission to use",
     "This session is isolated in the worktree",
     "User rejected",
     "[Request interrupted",
 ];
+/// A command's or a tool's answer under this many tokens is a check, not something learned ([`calls_of`]).
+const SMALL_ANSWER: u64 = 150;
 /// A repeat's key, at most this many characters.
 const KEY_MAX: usize = 200;
 /// The steps after an error its cost counts.
@@ -158,6 +160,8 @@ const ARCS_MAX: usize = 3_000;
 
 /// One tool call: its repeat key (none for a call that isn't one, an edit), and what it returned, in tokens.
 struct Call {
+    /// The tool call's id in the transcript: the same in a forked session's copy of it.
+    id: String,
     kind: Option<&'static str>,
     key: String,
     /// What it returned, in tokens: its own output, counted once.
@@ -239,6 +243,13 @@ pub async fn run(opts: Options) -> Result<()> {
         .filter_map(|f| read_session(f, since))
         .collect();
     sessions.sort_by(|a, b| a.start.total_cmp(&b.start));
+    // A forked or branched session's file starts with a copy of the conversation it came from, the same tool calls
+    // by the same ids: those are counted once, in the first session that made them, never as a repeat of themselves.
+    let mut seen: HashSet<String> = HashSet::new();
+    for s in &mut sessions {
+        s.calls
+            .retain(|c| c.id.is_empty() || seen.insert(c.id.clone()));
+    }
     if sessions.is_empty() {
         println!(
             "No Claude Code sessions started in the last {} days in {}: nothing to index.",
@@ -314,6 +325,15 @@ pub async fn run(opts: Options) -> Result<()> {
         &sessions, &repeats, items, &written, &indexed, opts.days, now,
     );
     data["holds"] = held.clone();
+    // Who wrote the notes, for the page to say so truly: nobody, where none was written.
+    let written_n = data["items"]
+        .as_array()
+        .map_or(0, |a| a.iter().filter(|i| i["written"] == true).count());
+    data["notes_by"] = match (written_n, opts.notes_with) {
+        (0, _) => Value::Null,
+        (_, NotesWith::Memory) => json!("memory"),
+        (_, NotesWith::Claude) => json!("claude"),
+    };
     let path = write_page(&data)?;
     if indexed.skipped.is_none() {
         // The notes' outcome as a code: how many were written, or that they weren't.
@@ -507,7 +527,12 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
         .find_map(|e| e["cwd"].as_str())
         .unwrap_or_default()
         .to_string();
-    let repo = super::repo_name(&json!({ "cwd": cwd }));
+    // A Claude Code worktree (`<checkout>/.claude/worktrees/<name>`) removed since is its checkout's repository still.
+    let home = match cwd.split_once("/.claude/worktrees/") {
+        Some((checkout, _)) if !Path::new(&cwd).exists() => checkout,
+        _ => cwd.as_str(),
+    };
+    let repo = super::repo_name(&json!({ "cwd": home }));
     let calls = calls_of(&entries, &cwd);
     let seg = segment(&entries, Harness::ClaudeCode);
     drop(entries);
@@ -644,19 +669,28 @@ fn calls_of(entries: &[Value], cwd: &str) -> Vec<Call> {
                 .and_then(|id| results.get(id))
                 .cloned()
                 .unwrap_or_default();
-            let (kind, key) = match failed {
+            let tok = out.chars().count() as u64 / 4;
+            let (kind, key) = keyed(name, input, cwd);
+            let (kind, key) = match (failed, kind) {
+                // A call that is no repeat when it works (a quick check, the memory's own tools and commands) is no
+                // error of the work's when it fails either.
+                (_, None) => (None, String::new()),
                 // The person, or the harness's permissions, said no: nothing went wrong in the work.
-                true if REFUSED.iter().any(|r| out.trim_start().starts_with(r)) => {
+                (true, _) if REFUSED.iter().any(|r| out.trim_start().starts_with(r)) => {
                     (None, String::new())
                 }
-                true => (Some("err"), signature(&out)),
-                false => keyed(name, input, cwd),
+                (true, _) => (Some("err"), signature(&out)),
+                // A command or a tool that answers a line (a status, a task list ticked, a disk check) was called to
+                // do or check something, not to learn what it said: no lesson to keep, however often it ran.
+                (false, Some("run" | "lookup")) if tok < SMALL_ANSWER => (None, String::new()),
+                (false, kind) => (kind, key),
             };
             let shown = super::compact(input);
             calls.push(Call {
+                id: b["id"].as_str().unwrap_or_default().to_string(),
                 kind: kind.filter(|_| !key.is_empty()),
                 key: clip(&key, KEY_MAX),
-                tok: out.chars().count() as u64 / 4,
+                tok,
                 after: 0,
                 sample: format!("{name} {shown}\n-> {}", clip(&out, SAMPLE_MAX)),
             });
@@ -740,7 +774,11 @@ fn keyed(name: &str, input: &Value, cwd: &str) -> (Option<&'static str>, String)
         }
         n if n.starts_with("mcp__") => {
             let tool = n.rsplit("__").next().unwrap_or(n);
-            match super::transcripts::memory_tool(tool) {
+            // One asked nothing (`{}`) reads where things stand now (a status, a list): no answer that holds.
+            let asked_nothing = input
+                .as_object()
+                .is_none_or(|o| o.values().all(|v| v.is_null()));
+            match super::transcripts::memory_tool(tool) || asked_nothing {
                 true => (None, String::new()),
                 false => (
                     Some("lookup"),
@@ -800,6 +838,15 @@ fn signature(out: &str) -> String {
                 .collect(),
         })
         .collect();
+    // A bare path or a word (`<path>`, `Dockerfile`) says nothing of what went wrong: no error to know again by it.
+    if words
+        .iter()
+        .filter(|w| w.chars().any(char::is_alphabetic) && *w != "<path>")
+        .count()
+        < 3
+    {
+        return String::new();
+    }
     clip(&words.join(" "), 160)
 }
 
@@ -827,6 +874,8 @@ fn repeats(sessions: &[Session]) -> Vec<Repeat<'_>> {
     let mut out: Vec<Repeat> = by
         .into_iter()
         .filter(|(_, v)| v.0.len() > 1)
+        // Re-spending a few dozen tokens is no lesson missed: it is left out of the page and its totals alike.
+        .filter(|(_, v)| v.0.iter().skip(1).map(|s| s.1).sum::<u64>() + v.1 >= NOTE_WORTH)
         .map(|((repo, kind, key), (sessions, after))| Repeat {
             kind,
             key,
@@ -1519,6 +1568,7 @@ async fn notes(
                 if let Some(t) = w["saves_tokens_estimate"].as_u64() {
                     item["saves_tokens_estimate"] = json!(t);
                 }
+                item["written"] = json!(true);
                 n += 1;
             }
             (items, format!("{n} written by {by}."), used)
@@ -1857,9 +1907,12 @@ fn report(
 fn write_page(data: &Value) -> Result<PathBuf> {
     let dir = crate::client::config_dir().join("index");
     std::fs::create_dir_all(&dir)?;
+    // To the second: two runs in a minute (a short window, then a longer one) each keep their page.
+    let now = unix_now();
     let name = format!(
-        "memory-replay-{}.html",
-        time_label(unix_now()).replace([':', ' '], "-")
+        "memory-replay-{}-{:02}.html",
+        time_label(now).replace([':', ' '], "-"),
+        now as i64 % 60
     );
     let path = dir.join(name);
     // `</` can't close the script it sits in.

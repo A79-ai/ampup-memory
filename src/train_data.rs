@@ -73,8 +73,8 @@ fn recent(day: &str) -> bool {
 async fn answers(store: &Store, scope: &Scope) -> Result<HashSet<String>> {
     Ok(crate::qa_log::list(store, scope, None)
         .await?
-        .into_iter()
-        .map(|l| l.answer_id)
+        .iter()
+        .map(|l| l.answer_id.clone())
         .collect())
 }
 

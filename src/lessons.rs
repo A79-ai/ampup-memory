@@ -42,6 +42,7 @@
 //! situations' notes and merged situations' (neither is served as advice). The answer echoes `days` and `as_usage` as it applied them.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use anyhow::Result;
 use futures::StreamExt;
@@ -690,8 +691,12 @@ struct Trails<'a> {
 }
 
 impl<'a> Trails<'a> {
-    fn of(log: &'a [Logged]) -> Trails<'a> {
-        let by_id = log.iter().map(|l| (l.answer_id.as_str(), l)).collect();
+    fn of(log: &'a [Arc<Logged>]) -> Trails<'a> {
+        let by_id = log
+            .iter()
+            .map(|l| &**l)
+            .map(|l| (l.answer_id.as_str(), l))
+            .collect();
         let mut served: std::collections::HashMap<&str, Vec<&Logged>> = Default::default();
         for x in log {
             let Some(s) = x.session.as_ref() else {
@@ -771,7 +776,7 @@ impl PeopleRead {
 /// Whose own lessons a reader reads: their own, or for a reader of everyone's, everyone who ran or asked something
 /// here; only `person`'s where one is named; none for the team's (`space` `team`). The same as `advice_usage` reads
 /// them (`as_usage`): a reader of everyone's who names no one reads every person's own.
-fn people_of(log: &[Logged], me: &str, every_session: bool, want: &Want) -> BTreeSet<String> {
+fn people_of(log: &[Arc<Logged>], me: &str, every_session: bool, want: &Want) -> BTreeSet<String> {
     let person = want.person.as_deref();
     let mut people: BTreeSet<String> = BTreeSet::new();
     if want.space != "team" {
@@ -1226,7 +1231,7 @@ mod tests {
 
     #[test]
     fn a_reader_of_everyones_reads_every_persons_own_as_the_advice_page_does() {
-        let log = [asked("ann@acme.com"), asked("Bob@acme.com ")];
+        let log = [asked("ann@acme.com"), asked("Bob@acme.com ")].map(Arc::new);
         let me = "admin@acme.com";
         // An org's admin or the operator, naming no one: the Advice page lists everyone's, as a bare read does.
         for as_usage in [false, true] {

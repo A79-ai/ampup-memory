@@ -103,7 +103,7 @@ use crate::extract::{Extractor, audience, fence, squash, train_log};
 use crate::query::schema::{ALIAS, Card, NAME, ValueType};
 use crate::{
     AclTarget, Closure, DREAM_SAME, EPISODES, Episode, FACTS, FORGOTTEN, Fact, MAIN, Principal,
-    Scope, Store, Vis, decode_facts, now_micros, optional_strings, strings, timestamps,
+    Scope, Store, Vis, now_micros, optional_strings, strings, timestamps,
 };
 
 /// Bumped when a prompt or a rule changes meaning: part of the dreamer's id, so a new version weighs everything
@@ -545,21 +545,23 @@ struct View {
     vis: Arc<Vis>,
     /// Each committed, unretracted episode: its source, when it occurred, and the document it is a version of.
     eps: HashMap<String, (String, i64, Option<String>)>,
-    /// Every committed fact not retracted by id, with its commit.
-    facts: Vec<(String, Fact)>,
+    /// Every committed fact not retracted by id, with its commit: each shared with the store's decoded rows
+    /// ([`Store::fact_rows`]), not a copy.
+    facts: Vec<crate::DecodedFact>,
 }
 
 async fn view(store: &Store, scope: &Scope) -> Result<View> {
     let ns = scope.namespace();
-    store.invalidate(&ns, EPISODES);
-    store.invalidate(&ns, FACTS);
+    // The tables as the catalog holds them now (the pass's own release among them), read for every reader without
+    // first marking the cached rows stale ([`Store::side_rows_now`]): the facts decoded before are shared, and only
+    // the files added since are decoded ([`Store::fact_rows_of`]).
     let (vis, eps, facts) = tokio::try_join!(
         store.visibility(scope, MAIN),
-        store.rows(&ns, EPISODES),
-        store.rows(&ns, FACTS)
+        store.side_rows_now(&ns, EPISODES),
+        store.side_rows_now(&ns, FACTS)
     )?;
     let mut out: HashMap<String, (String, i64, Option<String>)> = HashMap::new();
-    for b in eps.rows.iter() {
+    for b in eps.iter() {
         let (commit, id, source) = (
             strings(b, "commit_id"),
             strings(b, "episode_id"),
@@ -577,11 +579,13 @@ async fn view(store: &Store, scope: &Scope) -> Result<View> {
             }
         }
     }
-    let facts = facts
-        .rows
+    drop(eps);
+    let facts = store
+        .fact_rows_of(&ns, &facts)
+        .await
         .iter()
-        .flat_map(|b| decode_facts(b, "source_episodes"))
-        .filter(|(c, f)| vis.committed.contains(c) && !vis.withheld(f))
+        .filter(|(c, f)| vis.committed.contains(&**c) && !vis.withheld(f))
+        .cloned()
         .collect();
     Ok(View {
         vis,
@@ -599,7 +603,10 @@ impl View {
 
     /// A fact a pass weighs: not a name (aliases weigh those), and not one a dream wrote.
     fn weighable(&self, f: &Fact) -> bool {
-        f.predicate != NAME
+        // A note's fact is what its author said, kept on what it names: theirs, never ended or merged with the
+        // team's facts of that thing (the notes' own dream tidies notes, `crate::notes_dream`).
+        !crate::is_note_fact(f)
+            && f.predicate != NAME
             && f.predicate != ALIAS
             && !f.tags.iter().any(|t| t == TAG)
             && !f.source_episodes.is_empty()
@@ -1438,6 +1445,8 @@ async fn run_inner(
     .await?
         && !dry_run
     {
+        // The old view goes before the new one is built: never both at once.
+        drop(v);
         v = view(store, scope).await?;
     }
     for d in &report.decisions {
@@ -1458,7 +1467,7 @@ async fn run_inner(
     // When each fact was committed (its newest commit). A fact committed after a part was last weighed is new to it.
     let mut at: HashMap<&str, i64> = HashMap::new();
     for (c, f) in &v.facts {
-        let t = committed_at.get(c.as_str()).copied().unwrap_or_default();
+        let t = committed_at.get(&**c).copied().unwrap_or_default();
         let e = at.entry(f.fact_id.as_str()).or_insert(t);
         *e = (*e).max(t);
     }
@@ -1474,7 +1483,7 @@ async fn run_inner(
     let disputed: HashMap<&str, &Fact> = v
         .facts
         .iter()
-        .map(|(_, f)| f)
+        .map(|(_, f)| &**f)
         .filter(|f| {
             !v.vis.conflicts_of(&f.fact_id).is_empty()
                 && crate::conflicts::one_value(schema.as_deref(), f)
@@ -1661,7 +1670,7 @@ async fn release(
     let by_id: HashMap<&str, (&str, &Fact)> = v
         .facts
         .iter()
-        .map(|(c, f)| (f.fact_id.as_str(), (c.as_str(), f)))
+        .map(|(c, f)| (f.fact_id.as_str(), (&**c, &**f)))
         .collect();
     let mut gone: Vec<(&str, &str, &str)> = vec![];
     // The aliases that stand on their facts, with their readers: weighed against today's rules next.

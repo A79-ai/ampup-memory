@@ -217,7 +217,7 @@ async fn trail_until(admin_url: &str, done: impl Fn(&Value) -> bool) -> Value {
 
 /// Waits until acme's learn has finished (`advice_status`): it holds the scope until it has said so, and an op that
 /// changes the map meanwhile is refused as the scope being learned.
-async fn learned(admin_url: &str) {
+pub(crate) async fn learned(admin_url: &str) {
     let up = Instant::now();
     loop {
         let (status, body) = post(
@@ -496,6 +496,44 @@ async fn a_notes_lessons_are_traced_item_by_item_across_its_versions() {
     )
     .await;
     assert!(!tool_text(&raw).1, "{raw}");
+    // Rated: how it went is settled before the judge reads it, so the judge credits its items (with no outcome it
+    // could say only which were redundant). Rated once its end reads back: a rating copies the row it reads, and a
+    // copy of the open session is outranked by its end.
+    let conversation = async || {
+        let (_, body) = post(
+            &admin_url,
+            ADMIN_KEY,
+            &json!({"op": "conversation", "org": "acme", "id": id}),
+        )
+        .await;
+        serde_json::from_str::<Value>(&body).unwrap_or_default()
+    };
+    let up = Instant::now();
+    while conversation().await["session"]["ended_at"].is_null() {
+        assert!(up.elapsed() < Duration::from_secs(30), "never ended");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &bob,
+        "log_answer",
+        json!({"answer_id": id, "rating": "helpful"}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    let up = Instant::now();
+    loop {
+        let c = conversation().await;
+        if c["rating"] == "helpful" || c["session"]["rating"] == "helpful" {
+            break;
+        }
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "the rating never read back: {c}"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
     let ex = memstore::extract::Extractor::from_env().unwrap().unwrap();
     let up = Instant::now();
     let judged = loop {

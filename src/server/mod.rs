@@ -58,6 +58,7 @@ pub mod studio;
 mod tenants;
 mod unsubscribe;
 mod upload;
+mod write_budget;
 pub mod writer;
 
 /// Rebuild the catalog this often (`AMPUP_MEMORY_CATALOG_REFRESH_SECS`, default 300): inside SPCS its session
@@ -661,6 +662,7 @@ pub async fn serve_with(
     metrics.register(Box::new(routing::SLOW_ROUTES.clone()));
     metrics.register(Box::new(crate::metrics::EXTRACTION_BACKLOG.clone()));
     metrics.register(Box::new(crate::metrics::CACHE_BYTES.clone()));
+    metrics.register_memory();
     metrics.register(Box::new(crate::metrics::WRITER_LEASE_HELD.clone()));
     metrics.register(Box::new(crate::metrics::WRITER_LEASE_FAILING.clone()));
     metrics.register(Box::new(crate::metrics::LEDGER_DATA_FILES.clone()));
@@ -2116,6 +2118,18 @@ pub async fn serve_with(
     {
         tokio::spawn(crate::running::watch_jumps(allocated, jump_mb << 20));
     }
+    // Past `AMPUP_MEMORY_SHED_HIGH_PERCENT` (default 85) of the memory limit, optional work is shed until memory in use
+    // is back under `AMPUP_MEMORY_SHED_LOW_PERCENT` (default 75) (`crate::running::shed`).
+    if let Some((high, low)) = crate::running::pressure_marks() {
+        eprintln!(
+            "memory pressure marks: optional work is shed past {} MB until under {} MB",
+            high >> 20,
+            low >> 20
+        );
+        tokio::spawn(crate::running::watch_pressure(
+            crate::metrics::memory_for_pressure,
+        ));
+    }
     // A stall of the async runtime of `AMPUP_MEMORY_STALL_MS` (default 1000) or more, with why and what ran then
     // (`crate::running`); 0 turns it off.
     let stall_ms = std::env::var("AMPUP_MEMORY_STALL_MS")
@@ -2132,14 +2146,29 @@ pub async fn serve_with(
                 let store = st.store.read().unwrap().clone();
                 // A walk of every buffer held: seconds on a large org, on a thread of its own, never an async worker's.
                 let line = tokio::task::spawn_blocking(move || {
-                    format!(
-                        "memory: {} | store: {} | search: {} | {} | {}",
+                    let line = format!(
+                        "memory: {} | store: {} | search: {} | {} | {} | {} | {} | {}, {}",
                         crate::metrics::process_memory(),
                         store.memory_report(),
                         search::memory_report(),
                         crate::qa_log::memory_report(),
-                        crate::sessions::memory_report()
-                    )
+                        crate::sessions::memory_report(),
+                        crate::advice_route::memory_report(),
+                        write_budget::memory_report(),
+                        reads::memory_report(),
+                        dream_review::memory_report()
+                    );
+                    // What the holders above add up to, against what is in use: the rest is what no holder names.
+                    let sized = crate::metrics::sized_total();
+                    match crate::metrics::memory_in_use() {
+                        Some(used) => format!(
+                            "{line} | sized {} MB of {} MB in use ({} MB not sized)",
+                            sized >> 20,
+                            used >> 20,
+                            used.saturating_sub(sized) >> 20
+                        ),
+                        None => format!("{line} | sized {} MB", sized >> 20),
+                    }
                 })
                 .await;
                 if let Ok(line) = line {
@@ -2680,6 +2709,22 @@ fn busy(status: StatusCode) -> Response<Full<Bytes>> {
         .header("content-type", "application/json")
         .header(hyper::header::RETRY_AFTER, "1")
         .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap()
+}
+
+/// A route's answer when the catalog or the object store throttled it (BigLake's 429): 503, asked again after the
+/// wait the upstream named ([`memstore_core::wait_hint`]). Not a failure of the server's: reported as a warning
+/// ([`crate::report::failure`]).
+fn throttled_reply(e: &anyhow::Error) -> Response<Full<Bytes>> {
+    let wait = memstore_core::wait_hint(e).as_secs().max(1);
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("content-type", "application/json")
+        .header(hyper::header::RETRY_AFTER, wait)
+        .body(Full::new(Bytes::from(
+            json!({"error": "the catalog is busy: try again shortly", "retry_after_secs": wait})
+                .to_string(),
+        )))
         .unwrap()
 }
 
@@ -4595,6 +4640,8 @@ async fn ingest_episodes(
         crate::episode_types::check(&ep).map_err(|e| bad(format!("episodes[{i}]: {e:#}")))?;
         episodes.push(ep);
     }
+    // The episodes hold all the request said: its parsed form goes now, not after the commit it would wait through.
+    drop(req);
     let store = state.store.read().unwrap().clone();
     // The first write to a fresh deployment creates its tables; a failure is retried on the next one. An
     // org's or team's scope was made when the request resolved it.
@@ -4624,26 +4671,33 @@ async fn ingest_episodes(
     // What main holds already just as sent (a connector sending its records again) isn't written again: taken,
     // with nothing to write. Each write of one would make the next read look again at what it holds.
     let as_is = store.held_as_is(scope, &episodes, &replaces).await?;
-    let (same, mut episodes): (Vec<Episode>, Vec<Episode>) = episodes
+    let (same, episodes): (Vec<Episode>, Vec<Episode>) = episodes
         .into_iter()
         .partition(|e| as_is.same.contains(&e.episode_id));
+    // Shared with the commit queue while they wait their turn, not copied into it.
+    let mut episodes: std::sync::Arc<[Episode]> = episodes.into();
     if !episodes.is_empty()
-        && let Err(e) = store.commit(scope, actor, &episodes, &[]).await
+        && let Err(e) = store
+            .commit_shared(scope, actor, episodes.clone(), &[])
+            .await
     {
         if !crate::governance::OwnerApprovalRequired::refused(&e) {
             return Err(refused(e));
         }
-        let all = std::mem::take(&mut episodes);
-        for ep in all {
+        let mut landed = Vec::with_capacity(episodes.len());
+        for ep in episodes.iter() {
             match store
-                .commit(scope, actor, std::slice::from_ref(&ep), &[])
+                .commit(scope, actor, std::slice::from_ref(ep), &[])
                 .await
             {
-                Ok(_) => episodes.push(ep),
-                Err(e) if crate::governance::OwnerApprovalRequired::refused(&e) => held.push(ep),
+                Ok(_) => landed.push(ep.clone()),
+                Err(e) if crate::governance::OwnerApprovalRequired::refused(&e) => {
+                    held.push(ep.clone())
+                }
                 Err(e) => return Err(refused(e)),
             }
         }
+        episodes = landed.into();
         // The readers a held one drops lose it now; only the widening waits.
         if !held.is_empty() {
             store.revoke_held(scope, actor, &held).await?;
@@ -5298,6 +5352,12 @@ fn skipped(skip: &[String], org: &str) -> bool {
 /// limit ([`Store::refreshing_after`]), not every table past `AMPUP_MEMORY_MAX_STALENESS_MS`: touching every scope
 /// ever selected, every table each time, spent a catalog's read quota on orgs nobody read (staging, Nov 2026: 2,800
 /// table loads a minute against a 3,000 limit, its test orgs among them).
+/// Whether keep-warm leaves a scope's search unwarmed while the index cache is full (`AMPUP_MEMORY_KEEP_WARM_FULL_CACHE`:
+/// `skip`, the default, or `run`).
+fn keep_warm_skips_full_cache() -> bool {
+    std::env::var("AMPUP_MEMORY_KEEP_WARM_FULL_CACHE").map_or(true, |v| v.trim() != "run")
+}
+
 fn keep_warm_every() -> Option<Duration> {
     let secs = std::env::var("AMPUP_MEMORY_KEEP_WARM_SECS")
         .ok()
@@ -5384,8 +5444,18 @@ async fn keep_warm(st: Arc<State>) {
         return;
     };
     let mut advice_at: HashMap<Scope, Instant> = HashMap::new();
+    // Per scope: whether its search was last said to be left unprobed for a full index cache, and when (a change is
+    // said at most once a minute, so a cache at the edge of full doesn't flip the line every round).
+    let mut search_skipped: HashMap<Scope, (bool, Instant)> = HashMap::new();
+    // The index cache's evictions at the last round: a full cache that evicted since is churning, and stays so while
+    // it is full (a round that probed nothing evicted nothing, and isn't a reason to probe again).
+    let mut evicted_at = search::index_cache_churn().map_or(0, |c| c.2);
+    let mut churning = false;
     loop {
         tokio::time::sleep(every).await;
+        let evicted_now = search::index_cache_churn().map_or(0, |c| c.2);
+        churning = search::index_cache_full() && (churning || evicted_now > evicted_at);
+        evicted_at = evicted_now;
         let store = st.store.read().unwrap().clone();
         let mut scopes: Vec<Scope> = vec![st.scope.clone()];
         {
@@ -5418,6 +5488,10 @@ async fn keep_warm(st: Arc<State>) {
             keep_counts_fresh(&store, keep_warm_idle());
         }
         for scope in scopes {
+            // Not while memory is short (`crate::running::shed`): the next round touches it.
+            if crate::running::shed("keep_warm") {
+                break;
+            }
             // Each step waits while a Studio page or an agent's read is under way, a while at most
             // (`crate::priority`): touched a little later, never skipped.
             crate::priority::pause_for_reads().await;
@@ -5425,9 +5499,33 @@ async fn keep_warm(st: Arc<State>) {
             // passages and episode files, a GB for a few seconds.
             let _turn = crate::priority::heavy_turn().await;
             let t = Instant::now();
+            // Its search's index probes and passages not while the index cache is full and evicting
+            // (`AMPUP_MEMORY_KEEP_WARM_FULL_CACHE=run` probes anyway): what they would load evicts what searches hold,
+            // and a busy server's warm working set larger than the cache was decoded and evicted again every round.
+            // Main is still pinned, new index versions opened and the tail embedded ([`search::warm_unprobed`]).
+            let skip_search = churning && keep_warm_skips_full_cache();
+            let said = search_skipped.get(&scope).copied();
+            if skip_search != said.is_some_and(|(s, _)| s)
+                && said.is_none_or(|(_, at)| at.elapsed() >= Duration::from_secs(60))
+            {
+                search_skipped.insert(scope.clone(), (skip_search, Instant::now()));
+                match (skip_search, search::index_cache_churn()) {
+                    (true, Some((weight, capacity, evicted, _))) => eprintln!(
+                        "keep-warm of {scope}: its search indexes aren't probed while the index cache is full and \
+                         evicting ({} of {} MB, {evicted} entries evicted since start)",
+                        weight >> 20,
+                        capacity >> 20
+                    ),
+                    _ => eprintln!("keep-warm of {scope}: its search indexes are probed again"),
+                }
+            }
             let running = crate::running::running(format!("keep-warm {scope}: search"));
             let touched = async {
-                search::warm(&store, &scope).await?;
+                if skip_search {
+                    search::warm_unprobed(&store, &scope).await?;
+                } else {
+                    search::warm(&store, &scope).await?;
+                }
                 crate::priority::pause_for_reads().await;
                 running.step(format!("keep-warm {scope}: qa_log"));
                 crate::qa_log::warm(&store, &scope).await
@@ -6243,13 +6341,20 @@ fn ingest_reply(done: Result<Value>) -> (StatusCode, Value) {
         Err(e) => match e.downcast_ref::<BadRequest>() {
             Some(b) => (StatusCode::BAD_REQUEST, json!({"error": b.0})),
             None => {
-                // Details stay in the log; the connector retries a 5xx.
+                // Details stay in the log; the connector retries a 5xx (a throttled catalog's 503 after its wait).
                 eprintln!("ingest failed: {e:#}");
                 crate::report::failure("ingest", &e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"error": "ingest failed"}),
-                )
+                match memstore_core::retry::is_throttled(&e) {
+                    true => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        json!({"error": "the catalog is busy: try again shortly",
+                               "retry_after_secs": memstore_core::wait_hint(&e).as_secs().max(1)}),
+                    ),
+                    false => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"error": "ingest failed"}),
+                    ),
+                }
             }
         },
     }
@@ -6450,7 +6555,9 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
     // Reloading every cached table only matters when a cached copy can outlive a refresh: with the hard staleness
     // limit shorter than the refresh, a read past it reloads through this catalog anyway, and a reload of every
     // table of every org at each refresh spent read quota on tables no one asked for again.
-    if store.hard_staleness() >= catalog_refresh() {
+    // Not while memory is short (`crate::running::shed`): a reload holds a table's old copy and its new one at once,
+    // and a read past the hard limit reloads what it reads anyway.
+    if store.hard_staleness() >= catalog_refresh() && !crate::running::shed("rewarm") {
         let rewarm = store.clone();
         tokio::spawn(crate::loads::by(
             "rewarm",
@@ -7155,6 +7262,26 @@ async fn handle(
             req.headers().clone(),
         )
     });
+    // A write is charged its body's size (or what its route may take, where the length isn't said) before the body is
+    // read, and holds it until answered ([`write_budget`]); one that finds no room is answered 429, unread.
+    let writes = ingest
+        || remember_route
+        || learn_route
+        || transcripts_route
+        || (sessions_route && path == "/sessions/end");
+    let _admitted = match writes {
+        true => {
+            let said = req
+                .headers()
+                .get(hyper::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
+            match write_budget::admit(&path, said.unwrap_or(max_body)).await {
+                Some(a) => Some(a),
+                None => return Ok(write_budget::full()),
+            }
+        }
+        false => None,
+    };
     let body = http_body_util::Limited::new(req.into_body(), max_body)
         .collect()
         .await;
@@ -7789,7 +7916,10 @@ async fn handle(
         return Ok(reply(
             StatusCode::OK,
             // `admin`: may manage orgs (an admin key, or an operator; the control plane's operator screens).
-            json!({"user": who.user(), "groups": who.groups(), "admin": superuser || via.operator, "scope": scope,
+            // `super_admin`: an admin of every org as the platform's engineer (the directory's `access`), whatever
+            // each org's member list says, so the console can say why rather than show a role no one gave them.
+            json!({"user": who.user(), "groups": who.groups(), "admin": superuser || via.operator,
+                   "super_admin": super_admin_reads(&via), "scope": scope,
                    "refused": refused, "memberships": memberships, "names": names, "profile": profile,
                    "signed_in_for": via.orgs, "provider_groups": via.groups, "api_key": via.key,
                    "auth0_orgs": auth0_orgs, "pending": pending, "signin": signin, "org": org,
@@ -8931,6 +9061,11 @@ async fn handle(
             ) {
                 (Some(r), _) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
                 (_, Some(r)) => reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()})),
+                _ if memstore_core::retry::is_throttled(&e) => {
+                    eprintln!("advice traces throttled: {e:#}");
+                    crate::report::failure("advice_traces", &e);
+                    throttled_reply(&e)
+                }
                 _ => {
                     eprintln!("advice traces failed: {e:#}");
                     crate::report::failure("advice_traces", &e);
@@ -9435,6 +9570,7 @@ async fn handle(
                 id,
                 &event,
                 args["conversation_so_far"].as_str(),
+                crate::sessions::Part::of(&args),
                 args["keep"].as_bool() != Some(false),
             ))
             .await
@@ -9858,6 +9994,18 @@ async fn handle(
                 }
                 Err(e) if e.is::<crate::browse::NotFound>() => {
                     reply(StatusCode::NOT_FOUND, json!({"error": e.to_string()}))
+                }
+                // A listing of everything, not started while memory is short (`crate::running::shed`).
+                Err(e) if e.is::<crate::running::Shed>() => {
+                    let mut r = reply(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        json!({"error": e.to_string(), "retry_after_secs": crate::running::SHED_RETRY_SECS}),
+                    );
+                    r.headers_mut().insert(
+                        hyper::header::RETRY_AFTER,
+                        hyper::header::HeaderValue::from(crate::running::SHED_RETRY_SECS),
+                    );
+                    r
                 }
                 Err(e) => match e.downcast_ref::<crate::browse::BadRequest>() {
                     Some(b) => reply(StatusCode::BAD_REQUEST, json!({"error": b.0})),
@@ -10526,8 +10674,11 @@ async fn skill_review_op(
             // Whether it is the list as memory stands now: a kept list is answered while the next is worked out
             // when a session, vote or skill came since (`rs::list`), and the page reads it again shortly
             // (`refreshing`), so a session that just ended shows on it.
+            // A page (`limit`) filters by `origin` itself, so it can count every origin for the Studio's type filter.
+            let paging = args["limit"].is_u64();
+            let listed = if paging { None } else { origin };
             let (out, now) =
-                crate::kept_answers::sharable(rs::list(store, session, who, origin, proposed_only))
+                crate::kept_answers::sharable(rs::list(store, session, who, listed, proposed_only))
                     .await;
             let out = out?;
             // A page of it (`limit`, from `offset`), where the caller asks for one: those that `q` names (in their
@@ -10538,8 +10689,12 @@ async fn skill_review_op(
             };
             let mut page = rs::page(
                 &out,
-                args["q"].as_str().unwrap_or_default(),
-                args["attention"].as_bool().unwrap_or(false),
+                rs::PageFilter {
+                    q: args["q"].as_str().unwrap_or_default(),
+                    attention: args["attention"].as_bool().unwrap_or(false),
+                    origin,
+                    source: args["source"].as_str(),
+                },
                 args["offset"].as_u64().unwrap_or(0) as usize,
                 limit.min(200) as usize,
                 may_review,
@@ -12513,8 +12668,10 @@ async fn directory_change(
         // (`activity_kept`).
         if req["op"] == "activity" && req["id"].is_string() {
             // One entry whole, as a page opens it (the page listed it light).
-            let log = crate::qa_log::list(&store, &scope, None).await?;
-            let one = crate::activity::one(&log, req["id"].as_str().unwrap_or_default());
+            let id = req["id"].as_str().unwrap_or_default();
+            let log =
+                crate::qa_log::list_where(&store, &scope, None, |l| l.answer_id == id).await?;
+            let one = crate::activity::one(&log, id);
             return Ok(json!({"org": org, "scope": scope.to_string(),
                              "entries": one.into_iter().collect::<Vec<_>>()}));
         }
@@ -13831,6 +13988,7 @@ fn metrics_reply(state: &State) -> Response<Full<Bytes>> {
     let ok = *state.index_ok.lock().unwrap();
     let since = ok.unwrap_or(state.started);
     state.metrics.index_lag.set(since.elapsed().as_secs_f64());
+    state.metrics.scraped_memory();
     Response::builder()
         .header("content-type", "text/plain; version=0.0.4")
         .body(Full::new(Bytes::from(state.metrics.render())))
@@ -18494,7 +18652,10 @@ async fn get_advice_tool(
 ) -> Result<String> {
     // A hook's call answers within its wait, whatever its step still waits on (a model, a read): see `advise_tool`.
     // Not the event before a final answer, whose router has its own longer wait (`sessions::final_route_wait`).
-    let until = (hook && !before_final_answer(args)).then(|| Instant::now() + hook_advice_wait());
+    // Nor a stop that sends a part of its conversation: it answers once the part is kept, saying how far
+    // (`kept_to`), so the hook sends the next from there; answered before, the hook would send it again.
+    let until = (hook && !before_final_answer(args) && crate::sessions::Part::of(args).is_none())
+        .then(|| Instant::now() + hook_advice_wait());
     crate::advice_lookups::traced(
         lookup_moment(args),
         Box::pin(advise_tool(
@@ -18546,6 +18707,7 @@ async fn late_or(
             op: crate::sessions::Op::Inform,
             situation: Some(late.situation),
             text: late.text,
+            kept_to: None,
         })
         .unwrap_or(text),
         None => text,
@@ -18581,6 +18743,7 @@ fn nothing_yet(args: &Value) -> String {
             op: crate::sessions::Op::None,
             situation: None,
             text: String::new(),
+            kept_to: None,
         })
         .unwrap_or_default(),
     }
@@ -19059,6 +19222,7 @@ async fn get_advice_step(
                 id,
                 event,
                 conversation,
+                crate::sessions::Part::of(args),
                 args["keep"].as_bool() != Some(false),
             ))
             .await
@@ -19225,7 +19389,10 @@ async fn get_advice_step(
     }
 }
 
-/// An event in session `id`'s run (`crate::sessions::fire`): the op the note it was served says, if any.
+/// An event in session `id`'s run (`crate::sessions::fire`): the op the note it was served says, if any. A hook's
+/// `part` of the conversation (what its transcript gained between two entries) is kept as one, and a stop says how
+/// far it was kept.
+#[allow(clippy::too_many_arguments)]
 async fn session_fire(
     session: &Session,
     store: &Store,
@@ -19233,6 +19400,7 @@ async fn session_fire(
     id: &str,
     event: &crate::sessions::Event,
     conversation: Option<&str>,
+    part: Option<crate::sessions::Part>,
     keep: bool,
 ) -> Result<crate::sessions::Fired> {
     if !via.may_write() {
@@ -19242,11 +19410,13 @@ async fn session_fire(
     let mut l = crate::sessions::active(store, session.scope(), who, id).await?;
     crate::phases::mark("session read");
     recorder_writes(via, &l)?;
-    if event.kind == "stop" {
+    // A stop that sends a part answers once it is kept ([`get_advice_tool`]).
+    if event.kind == "stop" && part.is_none() {
         stop_checked();
     }
     // The conversation so far, with the event (a harness's Stop sends it every few minutes): kept, with no model
     // call, and the row read again so steps that landed while it was kept aren't lost.
+    let mut kept_to = None;
     if let Some(c) = conversation.map(str::trim).filter(|c| !c.is_empty()) {
         let signed = provenance(who, "");
         Box::pin(crate::sessions::keep(
@@ -19256,8 +19426,10 @@ async fn session_fire(
             &signed,
             id,
             c,
+            part,
         ))
         .await?;
+        kept_to = part.map(|p| p.to);
         l = Box::pin(crate::sessions::find(store, session.scope(), who, id)).await?;
         // The person's messages in it: the preferences in them are kept ([`crate::keep`]).
         if keep {
@@ -19265,7 +19437,7 @@ async fn session_fire(
         }
     }
     if event.kind == "stop" {
-        return crate::sessions::stopped(&l);
+        return crate::sessions::stopped(&l).map(|f| crate::sessions::Fired { kept_to, ..f });
     }
     let Some(router) = crate::extract::Extractor::route_from_env()? else {
         return Err(ToolError(NO_ROUTER.into()).into());
@@ -19594,6 +19766,10 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
             )))
             .unwrap();
     }
+    // The org's plan is used up (a session's end commits its transcript): its answer, as `/ingest` gives it.
+    if let Some(l) = crate::limits::LimitReached::of(&e) {
+        return reply(limit_status(l), l.body());
+    }
     match e.downcast_ref::<crate::runs::Refused>() {
         Some(r)
             if r.0.contains("is a key")
@@ -19611,6 +19787,11 @@ fn sessions_reply(e: anyhow::Error) -> Response<Full<Bytes>> {
             json!({"error": r.to_string()}),
         ),
         Some(r) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
+        None if memstore_core::retry::is_throttled(&e) => {
+            eprintln!("sessions throttled: {e:#}");
+            crate::report::failure("sessions", &e);
+            throttled_reply(&e)
+        }
         None => {
             eprintln!("sessions failed: {e:#}");
             crate::report::failure("sessions", &e);
@@ -21059,8 +21240,9 @@ async fn commit_note(
             [one] => *one == format!("user:{}", who.user()) || (state.fixed() && *one == "*"),
             _ => false,
         };
-    // A note is a fact too, citing it alone: read by who reads the note (`crate::note_facts`).
-    let facts = crate::note_facts::facts_of(&eps[..1]);
+    // A note is a fact too, on each thing it names, citing it alone: read by who reads the note
+    // (`crate::note_facts`).
+    let facts = crate::note_facts::facts_for(store, scope, &eps[..1]).await;
     let readers = match (&branch, turn.take()) {
         (Some(b), _) => {
             store.commit_on(scope, b, who.user(), &eps, &facts).await?;

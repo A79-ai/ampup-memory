@@ -146,12 +146,12 @@ pub async fn import(
     };
     let ids = rec.ids(store, scope, runs, Some("runs")).await?;
     // Those imported before: kept as they are, and none of the day's allowance.
-    let had: std::collections::HashSet<String> = crate::qa_log::list(store, scope, None)
-        .await?
-        .into_iter()
-        .filter(|l| l.asker == source)
-        .map(|l| l.answer_id)
-        .collect();
+    let had: std::collections::HashSet<String> =
+        crate::qa_log::list_where(store, scope, None, |l| l.asker == source)
+            .await?
+            .iter()
+            .map(|l| l.answer_id.clone())
+            .collect();
     let (mut new, mut new_ids) = (vec![], vec![]);
     for (i, (run, id)) in runs.iter().zip(&ids).enumerate() {
         if !had.contains(id) {
@@ -494,12 +494,12 @@ impl Recorder<'_> {
         }
         if named {
             // A run another person recorded keeps its id: a batch can't put its own in its place.
-            let theirs: std::collections::HashSet<String> = crate::qa_log::list(store, scope, None)
-                .await?
-                .into_iter()
-                .filter(|l| l.asker != self.who.user())
-                .map(|l| l.answer_id)
-                .collect();
+            let theirs: std::collections::HashSet<String> =
+                crate::qa_log::list_where(store, scope, None, |l| l.asker != self.who.user())
+                    .await?
+                    .iter()
+                    .map(|l| l.answer_id.clone())
+                    .collect();
             if let Some(i) = ids.iter().position(|id| theirs.contains(id)) {
                 return Err(of_item(
                     label,

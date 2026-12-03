@@ -8,10 +8,10 @@
 //! - `skills/<slug>`: the skills compiled from the scope's documents (`crate::compile`), there only when the
 //!   caller may read one on the branch read. The folder lists the routing index and each skill with when it
 //!   applies; a skill reads as its markdown with its AIP step graph.
-//! - `notes`: the notes the caller may read, newest first, as their facts (`crate::note_facts`): what they asked
-//!   to be remembered, what AmpUp Memory kept from what they typed (`crate::keep`), and what it shared with
-//!   everyone once enough people said the same. A note's fact is read by who may read the note, no one else: a
-//!   person's notes are theirs alone, an org's admins included.
+//!   A note (what a person asked to be remembered, what AmpUp Memory kept from what they typed, `crate::keep`, and
+//!   what it shared with everyone once enough people said the same) is listed here as the fact it is kept as
+//!   (`crate::note_facts`), under `entities/note/<key>`, like any other fact: read by who may read the note, no one
+//!   else, so a person's notes are theirs alone, an org's admins included. `by` narrows them to one person's.
 //! - `advice/<team|mine>/<category>/<situation>`: the advice the caller may read (`crate::listing::advice`), each a
 //!   note to read in full.
 //! - `sessions/…`: the caller's own sessions: `ended/<day>` their records (what facts are extracted from) and
@@ -43,7 +43,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::search::{Col, Filter, Lit};
+use crate::search::{Col, Filter};
 use crate::{Fact, Principal, Scope, Session, Store};
 
 /// Children per page unless the request asks for fewer or more (at most [`MAX_LIMIT`]).
@@ -216,13 +216,13 @@ pub async fn run(
             let after = req["after"].as_str();
             let narrow = Narrow::of(req, reader)?;
             let with = With::of(req, &path)?;
-            // The entities and their types, the sessions, the sources, the notes and the skills, unnarrowed: kept
+            // The entities and their types, the sessions, the sources and the skills, unnarrowed: kept
             // ([`entities_kept`]).
             if narrow.is_empty()
                 && match path.first().map(String::as_str) {
                     Some("entities") => path.len() <= 2,
                     Some("sessions" | "sources") => true,
-                    Some("skills" | "notes") => path.len() == 1,
+                    Some("skills") => path.len() == 1,
                     _ => false,
                 }
             {
@@ -411,16 +411,16 @@ impl Narrow {
         store: &Store,
         session: &Session,
         who: &Principal,
-        mut facts: Vec<Fact>,
-    ) -> Result<Vec<Fact>> {
+        mut facts: Vec<Arc<Fact>>,
+    ) -> Result<Vec<Arc<Fact>>> {
         if !self.from.is_empty() {
-            let from: std::collections::HashSet<String> = episodes(store, session, who)
-                .await?
-                .into_iter()
-                .filter(|e| self.from.iter().any(|p| e.source.starts_with(p.as_str())))
-                .map(|e| e.id)
-                .collect();
-            facts.retain(|f| f.source_episodes.iter().any(|e| from.contains(e)));
+            let files = store.episode_files(session.scope()).await?;
+            let from: BTreeMap<String, String> = crate::running::cpu(many_rows(&files), || {
+                episode_sources_where(&files, session, who, |_, s| {
+                    self.from.iter().any(|p| s.starts_with(p.as_str()))
+                })
+            });
+            facts.retain(|f| f.source_episodes.iter().any(|e| from.contains_key(e)));
         }
         if let Some(user) = &self.by {
             let log = crate::qa_log::list(store, session.scope(), None).await?;
@@ -619,7 +619,7 @@ static WHOLE_LISTINGS: std::sync::LazyLock<Option<tokio::sync::Semaphore>> =
 /// Kept only while a listing that joined it is worked out: none of it outlives them.
 #[derive(Default)]
 struct Pass {
-    facts: tokio::sync::OnceCell<Arc<Vec<Fact>>>,
+    facts: tokio::sync::OnceCell<Arc<Vec<Arc<Fact>>>>,
     episodes: tokio::sync::OnceCell<Arc<Vec<Ep>>>,
 }
 
@@ -659,7 +659,7 @@ impl Pass {
         store: &Store,
         session: &Session,
         who: &Principal,
-    ) -> Result<Arc<Vec<Fact>>> {
+    ) -> Result<Arc<Vec<Arc<Fact>>>> {
         let mut read = false;
         let got = self
             .facts
@@ -698,16 +698,22 @@ impl Pass {
 
 /// A turn at working out a listing of every fact or episode ([`WHOLE_LISTINGS`]), held while it is worked out: none
 /// with no cap. A wait for one is marked in the phases of the request, or of the background work it is
-/// ([`crate::kept_answers`] logs slow work with its phases).
-async fn whole_listing_turn() -> Option<tokio::sync::SemaphorePermit<'static>> {
-    let turns = WHOLE_LISTINGS.as_ref()?;
+/// ([`crate::kept_answers`] logs slow work with its phases). None is started while memory is short: a
+/// [`crate::running::Shed`] error, which a request answers 429.
+pub(crate) async fn whole_listing_turn() -> Result<Option<tokio::sync::SemaphorePermit<'static>>> {
+    if crate::running::shed("whole_listing") {
+        return Err(crate::running::Shed.into());
+    }
+    let Some(turns) = WHOLE_LISTINGS.as_ref() else {
+        return Ok(None);
+    };
     if let Ok(turn) = turns.try_acquire() {
-        return Some(turn);
+        return Ok(Some(turn));
     }
     // Never closed, so acquire can't fail.
     let turn = turns.acquire().await.unwrap();
     crate::phases::mark("listing turn waited");
-    Some(turn)
+    Ok(Some(turn))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -726,7 +732,7 @@ async fn ls(
     // ([`Pass`]), joined before their turn so one waiting for it keeps the reads of those before it.
     let whole = match path.first().map(String::as_str) {
         Some("entities") => path.len() < 3,
-        Some("notes" | "sessions" | "sources") => true,
+        Some("sessions" | "sources") => true,
         _ => false,
     };
     let pass = match whole {
@@ -738,15 +744,14 @@ async fn ls(
     let _turn = match path.first().map(String::as_str) {
         Some("entities") if path.len() < 3 => {
             crate::phases::mark("ls entities");
-            whole_listing_turn().await
+            whole_listing_turn().await?
         }
-        Some(listing @ ("notes" | "sessions" | "sources")) => {
+        Some(listing @ ("sessions" | "sources")) => {
             crate::phases::mark(match listing {
-                "notes" => "ls notes",
                 "sessions" => "ls sessions",
                 _ => "ls sources",
             });
-            whole_listing_turn().await
+            whole_listing_turn().await?
         }
         _ => None,
     };
@@ -775,22 +780,6 @@ async fn ls(
             Ok(page(children))
         }
         Some("skills") => skills(store, session, who, path, page).await,
-        // The notes: no folders, each one its fact.
-        Some("notes") if path.len() == 1 => {
-            let eps = pass.episodes(store, session, who).await?;
-            let children = notes(store, session, who, &eps)
-                .await?
-                .iter()
-                .map(|f| {
-                    let id = f.source_episodes.first().map_or("", String::as_str);
-                    let name = format!("{}-{}", day(f.valid_from), &id[..id.len().min(8)]);
-                    json!({"name": name, "kind": "episode", "path": path, "episode_id": id,
-                           "fact_id": f.fact_id, "occurred_at": f.valid_from, "title": title(&f.value),
-                           "team": f.tags.iter().any(|t| t == "team")})
-                })
-                .collect();
-            Ok(page(children))
-        }
         Some("sessions") => {
             let eps = pass.episodes(store, session, who).await?;
             let leaves = filed(&eps, who);
@@ -930,8 +919,11 @@ async fn ls(
         Some("entities") => {
             // Named from every fact the caller may read, the narrowing aside: a name from another source is still
             // theirs to read.
-            let names = |facts: &[Fact]| match path.len() == 2 {
-                true => crate::query::schema::display_names(facts, crate::now_micros()),
+            let names = |facts: &[Arc<Fact>]| match path.len() == 2 {
+                true => crate::query::schema::display_names(
+                    facts.iter().map(|f| &**f),
+                    crate::now_micros(),
+                ),
                 false => Default::default(),
             };
             // Narrowed, its own read (the narrowing keeps what it reads); else the pass's.
@@ -990,6 +982,10 @@ async fn ls(
                                 }
                                 c["since"] = json!(s.since);
                             }
+                            // A note has no name fact: it shows its first line, as its episode does.
+                            if c["title"].is_null() && crate::is_note_fact(fs[0]) {
+                                c["title"] = json!(title(&fs[0].value));
+                            }
                             c
                         })
                         .collect();
@@ -1036,9 +1032,18 @@ async fn episode(store: &Store, session: &Session, who: &Principal, id: &str) ->
     };
     let truncated = body.len() > BODY_BYTES;
     let text = String::from_utf8_lossy(&body[..body.len().min(BODY_BYTES)]).into_owned();
-    // Where the Explorer lists it: a note (one its fact cites) under `notes`, anything else under `sources/`.
+    // Where the Explorer lists it: a note as the first thing its facts are kept on (`entities/topic/<key>`), else
+    // its own entity (`entities/note/<key>`); anything else under `sources/`.
     let path = if crate::note_facts::is_note(&e.source) {
-        vec!["notes".to_string()]
+        let own = crate::note_fact(&e.id, "", e.occurred_at, vec![]).entity;
+        let on = facts
+            .iter()
+            .filter(|f| crate::is_note_fact(f) && f.source_episodes.iter().any(|s| s == id))
+            .map(|f| f.entity.clone())
+            .min()
+            .unwrap_or(own);
+        let (t, k) = split_entity(&on);
+        ["entities", t, k].map(String::from).to_vec()
     } else if !listed_source(&e.source) {
         engine_path(store, session, who, &e.id).await?
     } else {
@@ -1265,7 +1270,7 @@ fn split_entity(e: &str) -> (&str, &str) {
 }
 
 /// Visible facts by entity (type, key).
-fn by_entity(facts: &[Fact]) -> BTreeMap<(&str, &str), Vec<&Fact>> {
+fn by_entity(facts: &[Arc<Fact>]) -> BTreeMap<(&str, &str), Vec<&Fact>> {
     let mut out: BTreeMap<(&str, &str), Vec<&Fact>> = BTreeMap::new();
     for f in facts {
         out.entry(split_entity(&f.entity)).or_default().push(f);
@@ -1304,30 +1309,38 @@ fn by_source(
 
 /// Every fact the caller may read, over all valid time (history included), once each: a corpus loaded
 /// twice into one catalog commits each fact twice, under the same id.
-/// The facts `entities/` files: every one the caller may read but the notes', which `notes` lists.
-pub(crate) async fn facts(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
-    // As [`Session::read`], its two steps marked apart: the table's rows (kept by the store), then each decoded.
-    let rows = store
-        .rows(&session.scope().namespace(), crate::FACTS)
-        .await?;
-    crate::phases::mark("facts table read");
+/// The facts `entities/` files: every one the caller may read, a note's own among them (under `entities/note/` or
+/// the thing it names).
+pub(crate) async fn facts(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+) -> Result<Vec<Arc<Fact>>> {
+    // As [`Session::read_shared`]: the table's rows decoded once for every reader (kept by the store), then those
+    // this reader may read, each shared rather than copied.
+    let rows = store.fact_rows(&session.scope().namespace()).await?;
     // Seconds of CPU on a large org: off the async workers ([`crate::running::cpu`]).
-    let many = rows.rows.iter().map(|b| b.num_rows()).sum::<usize>() >= crate::running::CPU_ROWS;
+    let many = rows.len() >= crate::running::CPU_ROWS;
     let facts = crate::running::cpu(many, || {
-        let read = session.read_rows(&rows.rows, who, None);
-        crate::phases::mark("facts decoded");
-        let mut facts = once_each(read);
-        facts.retain(|f| !crate::is_note_fact(f));
-        facts
+        let read = session.read_decoded(&rows, who, None);
+        crate::phases::mark("facts read");
+        once_each(read)
     });
     crate::phases::mark("facts once each");
     Ok(facts)
 }
 
-/// Each fact once, by id.
-pub(crate) fn once_each(mut facts: Vec<Fact>) -> Vec<Fact> {
-    let mut seen = std::collections::HashSet::new();
-    facts.retain(|f| seen.insert(f.fact_id.clone()));
+/// Each fact once, by id: the first of each.
+pub(crate) fn once_each<F: std::borrow::Borrow<Fact>>(mut facts: Vec<F>) -> Vec<F> {
+    let keep: Vec<bool> = {
+        let mut seen = std::collections::HashSet::new();
+        facts
+            .iter()
+            .map(|f| seen.insert(f.borrow().fact_id.as_str()))
+            .collect()
+    };
+    let mut keep = keep.into_iter();
+    facts.retain(|_| keep.next().unwrap_or(false));
     facts
 }
 
@@ -1342,9 +1355,7 @@ async fn advice(store: &Store, session: &Session, who: &Principal) -> Result<Vec
 type Counts = Vec<(&'static str, usize)>;
 
 /// The root's folders, by name, as [`count_root`] lists them.
-const ROOT_FOLDERS: [&str; 6] = [
-    "advice", "entities", "notes", "sessions", "skills", "sources",
-];
+const ROOT_FOLDERS: [&str; 5] = ["advice", "entities", "sessions", "skills", "sources"];
 
 /// How long a reader's counts are kept for certain once there are [`MAX_ROOTS`] readers: older ones go first.
 const ROOT_STALE: std::time::Duration = std::time::Duration::from_secs(600);
@@ -1438,7 +1449,10 @@ async fn root_counts(store: &Store, session: &Session, who: &Principal) -> Optio
             match got {
                 Ok(counts) => keep_root(&mut kept, key, state, main, Some(counts), false),
                 Err(e) => {
-                    eprintln!("root counts: {}: {e:#}", session.scope().namespace());
+                    // Not started while memory is short: counted, not logged each time.
+                    if !e.is::<crate::running::Shed>() {
+                        eprintln!("root counts: {}: {e:#}", session.scope().namespace());
+                    }
                     // Counts kept from before still answer; a first count that failed is tried again on the
                     // next read.
                     match kept.get(&key).map(|c| c.counts.is_some()) {
@@ -1573,16 +1587,15 @@ async fn engine_path(
     Ok(vec![])
 }
 
-/// Counts the root's folders: the episodes (and from them the notes), the facts and the advice read side by side.
+/// Counts the root's folders: the episodes, the facts and the advice read side by side.
 async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result<Counts> {
     // It reads every fact and every episode, as the listings do ([`Pass`], [`WHOLE_LISTINGS`]).
     let pass = Pass::join(session, who);
-    let _turn = whole_listing_turn().await;
+    let _turn = whole_listing_turn().await?;
     let read_eps = async {
         let eps = pass.episodes(store, session, who).await?;
-        let notes = notes(store, session, who, &eps).await?.len();
-        crate::phases::mark("ls episodes+notes");
-        anyhow::Ok((eps, notes))
+        crate::phases::mark("ls episodes");
+        anyhow::Ok(eps)
     };
     let read_facts = async {
         let n = by_entity(&pass.facts(store, session, who).await?).len();
@@ -1594,11 +1607,10 @@ async fn count_root(store: &Store, session: &Session, who: &Principal) -> Result
         crate::phases::mark("ls advice");
         anyhow::Ok(n)
     };
-    let ((eps, notes), entities, advice) = tokio::try_join!(read_eps, read_facts, read_advice)?;
+    let (eps, entities, advice) = tokio::try_join!(read_eps, read_facts, read_advice)?;
     Ok(vec![
         ("advice", advice),
         ("entities", entities),
-        ("notes", notes),
         ("sessions", filed(&eps, who).len()),
         ("skills", skill_keys(session, who).len()),
         (
@@ -1620,29 +1632,6 @@ fn advice_status(a: &Value) -> &'static str {
     } else {
         "served"
     }
-}
-
-/// The notes the caller may read, as their facts ([`crate::note_facts`]), newest first: each read with the caller's
-/// own access as every fact is, so a person's note is theirs alone and a shared one everyone's in the scope. Only
-/// a fact citing a note (among `eps`, the episodes the caller reads) is one.
-async fn notes(store: &Store, session: &Session, who: &Principal, eps: &[Ep]) -> Result<Vec<Fact>> {
-    let note = Filter::Eq(Col::Predicate, Lit::Str(crate::NOTE.to_string()));
-    let notes_at: std::collections::BTreeSet<&str> = eps
-        .iter()
-        .filter(|e| crate::note_facts::is_note(&e.source))
-        .map(|e| e.id.as_str())
-        .collect();
-    let mut notes: Vec<Fact> = once_each(
-        session
-            .read_where(store, who, &note, Some(i64::MAX))
-            .await?,
-    )
-    .into_iter()
-    .filter(crate::is_note_fact)
-    .filter(|f| notes_at.contains(f.source_episodes[0].as_str()))
-    .collect();
-    notes.sort_by_key(|f| std::cmp::Reverse(f.valid_from));
-    Ok(notes)
 }
 
 /// The caller's own sessions among `eps`, each with the folders it is filed under (below `sessions/`): `ended/<day>`
@@ -1830,6 +1819,49 @@ pub(crate) fn episodes_in(
         }
     }
     out.into_values().collect()
+}
+
+/// Whether the episodes table as read holds enough rows that a pass over it should leave the async workers
+/// ([`crate::running::cpu`]).
+pub(crate) fn many_rows(
+    files: &std::collections::HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
+) -> bool {
+    files
+        .values()
+        .flat_map(|bs| bs.iter())
+        .map(|b| b.num_rows())
+        .sum::<usize>()
+        >= crate::running::CPU_ROWS
+}
+
+/// The episodes of [`episodes_in`] that `keep` takes, by id and source: each id once, with its source. Rows are
+/// tested as they lie in the table and only those kept are copied out, so a reader that wants a few (a source's, or
+/// the ones a page of facts cites) doesn't pay for a copy of every episode the memory holds.
+pub(crate) fn episode_sources_where(
+    files: &std::collections::HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
+    session: &Session,
+    who: &Principal,
+    keep: impl Fn(&str, &str) -> bool,
+) -> BTreeMap<String, String> {
+    use arrow_array::cast::AsArray;
+    let vis = session.vis();
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    for b in files.values().flat_map(|bs| bs.iter()) {
+        let col = |c: &str| b.column_by_name(c).expect(c).as_string::<i32>();
+        let (commit, id, source) = (col("commit_id"), col("episode_id"), col("source"));
+        for i in 0..b.num_rows() {
+            let (e, s) = (id.value(i), source.value(i));
+            if out.contains_key(e)
+                || !keep(e, s)
+                || !vis.committed.contains(commit.value(i))
+                || !vis.can_see_episode(e, who)
+            {
+                continue;
+            }
+            out.insert(e.to_string(), s.to_string());
+        }
+    }
+    out
 }
 
 /// Browsing a [`Store`]'s scopes (an inherent impl until the store moved to memstore-core).

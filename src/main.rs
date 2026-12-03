@@ -1483,6 +1483,16 @@ mod heap_profile;
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// jemalloc's settings, read before the environment's (`_RJEM_MALLOC_CONF`, which overrides any of them): a
+/// background thread returns freed pages to the system as they decay. Without it an arena returns them only when
+/// its own threads next allocate or free, so the arenas of threads gone quiet (a burst's blocking threads, mostly)
+/// kept what they last freed: a large deployment's server held 0.4 to 0.8 GB freed but resident between bursts.
+/// Linux with glibc only: jemalloc has no background threads elsewhere.
+#[cfg(all(not(feature = "dylib"), target_os = "linux", target_env = "gnu"))]
+#[allow(non_upper_case_globals)]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static malloc_conf: &[u8] = b"background_thread:true\0";
+
 /// jemalloc's counters for the memory log: what is allocated, what its pages hold resident, and the
 /// difference, the freed memory it hasn't returned yet.
 /// jemalloc's bytes allocated now, for the memory log's jumps.
@@ -1504,12 +1514,19 @@ fn jemalloc_stats() -> String {
     ) else {
         return ", jemalloc stats unreadable".into();
     };
+    // SAFETY: background_thread is a bool.
+    let purging = unsafe { tikv_jemalloc_ctl::raw::read::<bool>(b"background_thread\0") };
     format!(
-        ", jemalloc allocated {} MB, resident {} MB, free but held {} MB, retained (unmapped) {} MB",
+        ", jemalloc allocated {} MB, resident {} MB, free but held {} MB, retained (unmapped) {} MB, background purge {}",
         allocated >> 20,
         resident >> 20,
         resident.saturating_sub(allocated) >> 20,
-        retained >> 20
+        retained >> 20,
+        match purging {
+            Ok(true) => "on",
+            Ok(false) => "off",
+            Err(_) => "unsupported",
+        }
     )
 }
 
@@ -1591,7 +1608,8 @@ fn main() -> Result<()> {
     };
     // Dropping the runtime would wait for every blocking thread still running, however long: a command that is
     // done (a server told to stop) must not be kept alive by work no one waits for. Ten seconds lets a short
-    // one (a file write) finish.
+    // one (a file write) finish. What the shutdown cuts may panic on its way out; those aren't reported (report.rs).
+    memstore::report::stopping();
     rt.shutdown_timeout(std::time::Duration::from_secs(10));
     // A server or agent that stops on an error (a bad setting at start, say) is a failure too.
     if let Err(e) = &done {
@@ -2083,7 +2101,7 @@ async fn train_log(store: &Store, cmd: TrainLogCmd) -> Result<()> {
 
 async fn qa_log(store: &Store, scope: &str) -> Result<()> {
     for l in memstore::qa_log::list(store, &Scope::parse(scope)?, None).await? {
-        println!("{}", serde_json::to_string(&l)?);
+        println!("{}", serde_json::to_string(&*l)?);
     }
     Ok(())
 }

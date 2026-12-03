@@ -8,6 +8,7 @@
 //! questions to themselves. Forgetting a person erases their rows from the log, so they leave this too.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -63,7 +64,7 @@ fn active(l: &Logged) -> i64 {
 /// says where the one after starts). `gaps` counts the entries in the window not answered well, by why ([`gap`]),
 /// all of them, not only the `limit` listed.
 pub fn view(
-    entries: &[Logged],
+    entries: &[Arc<Logged>],
     user: Option<&str>,
     since: i64,
     limit: usize,
@@ -83,6 +84,7 @@ pub fn view(
     }
     let recent: Vec<&Logged> = entries
         .iter()
+        .map(|l| &**l)
         // Dream candidates have source ACLs of their own; only the job API may expose them. A digest's rows are
         // the engine's own.
         .filter(|l| !crate::qa_log::internal(l))
@@ -250,7 +252,7 @@ const DAY_MICROS: i64 = 86_400_000_000;
 
 /// Sessions, runs and answers begun on each of the last [`BY_DAY_DAYS`] days (UTC), oldest first, a day with none
 /// included: Home's chart of the month. Counted as the window above counts them (no internal or discarded entry).
-fn by_day(entries: &[Logged]) -> Vec<Value> {
+fn by_day(entries: &[Arc<Logged>]) -> Vec<Value> {
     let first = by_day_from();
     let mut n = vec![0u64; BY_DAY_DAYS as usize];
     for l in entries
@@ -545,8 +547,9 @@ pub fn light(v: &mut Value) {
 }
 
 /// `id`'s entry in `log` whole, as an activity page lists it ([`entry`]), unless it is the engine's own.
-pub fn one(log: &[Logged], id: &str) -> Option<Value> {
+pub fn one(log: &[Arc<Logged>], id: &str) -> Option<Value> {
     log.iter()
+        .map(|l| &**l)
         .find(|l| l.answer_id == id && !crate::qa_log::internal(l))
         .map(entry)
 }
@@ -554,12 +557,13 @@ pub fn one(log: &[Logged], id: &str) -> Option<Value> {
 /// The sessions of `l`'s conversation, oldest first, `l` among them: its asker's sessions with the same
 /// [`crate::qa_log::SessionPart::thread`] (a harness splits one conversation into several at a compaction, or
 /// after it went idle). Empty for an entry with no thread.
-fn thread_sessions(log: &[Logged], l: &Logged) -> Vec<Value> {
+fn thread_sessions(log: &[Arc<Logged>], l: &Logged) -> Vec<Value> {
     let Some(thread) = l.session.as_ref().and_then(|s| s.thread.as_deref()) else {
         return vec![];
     };
     let mut same: Vec<&Logged> = log
         .iter()
+        .map(|l| &**l)
         .filter(|o| {
             o.asker == l.asker
                 && o.session
@@ -594,9 +598,10 @@ fn transcript_of(l: &Logged) -> Option<&str> {
 }
 
 /// The transcripts of `user`'s sessions and runs in `log`: the episodes holding what they said.
-pub fn transcripts_of(log: &[Logged], user: &str) -> std::collections::HashSet<String> {
+pub fn transcripts_of(log: &[Arc<Logged>], user: &str) -> std::collections::HashSet<String> {
     let user = crate::people::directory::user_id(user);
     log.iter()
+        .map(|l| &**l)
         .filter(|l| kind_of(l) != "answer" && crate::people::directory::user_id(&l.asker) == user)
         .filter_map(transcript_of)
         .map(str::to_string)
@@ -609,7 +614,7 @@ pub fn transcripts_of(log: &[Logged], user: &str) -> std::collections::HashSet<S
 pub async fn transcript(
     store: &Store,
     scope: &Scope,
-    log: &[Logged],
+    log: &[Arc<Logged>],
     id: &str,
 ) -> Result<Option<Value>> {
     let Some(l) = log
@@ -623,7 +628,14 @@ pub async fn transcript(
     if !thread.is_empty() {
         v["thread_sessions"] = json!(thread);
     }
+    // An open session whose hook sent its conversation in parts: its row points at the last alone.
+    let open = l.session.as_ref().is_some_and(|s| s.ended_at.is_none());
+    let parted = match open {
+        true => crate::sessions::stitched(store, scope, None, &l.answer_id).await?,
+        false => None,
+    };
     let body = match transcript_of(l).filter(|_| kind_of(l) != "answer") {
+        _ if parted.is_some() => parted,
         Some(e) => store
             .episode_bodies(scope, vec![e.to_string()])
             .await?

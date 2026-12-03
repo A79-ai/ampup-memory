@@ -27,9 +27,11 @@ use lance::dataset::scanner::Scanner;
 /// (part uri, fragment id, a hash of the fragment's files): whose rows are the same in every version holding it.
 type Frag = (String, u64, u64);
 
-/// One generation of [`RowCache`]: rows by fragment and row id, and how many.
+/// One generation of [`RowCache`]: rows by fragment and row id, how many, and their bytes (as the cache's `size`
+/// counts them).
 struct Gen<T> {
     rows: usize,
+    bytes: usize,
     by: HashMap<Frag, HashMap<u64, Arc<T>>>,
 }
 
@@ -37,19 +39,23 @@ impl<T> Default for Gen<T> {
     fn default() -> Self {
         Gen {
             rows: 0,
+            bytes: 0,
             by: HashMap::new(),
         }
     }
 }
 
-/// Decoded rows of index parts, by fragment and row id: at most `max` rows, the least recently read dropped first.
-/// Two generations: rows are added to the newer, a row read from the older moves to the newer, and once the newer
-/// holds half of `max` it becomes the older and the older is dropped. A row read in the last `max / 2` reads stays.
+/// Decoded rows of index parts, by fragment and row id: at most `max` rows and `max_bytes` bytes (each row's as `size`
+/// counts it), the least recently read dropped first. Two generations: rows are added to the newer, a row read from
+/// the older moves to the newer, and once the newer holds half of either bound it becomes the older and the older is
+/// dropped. A row read in the last `max / 2` reads (or the last `max_bytes / 2` bytes of them) stays.
 ///
 /// Besides those, whole fragments can be held ([`RowCache::hold`]): every row of a part's fragments, read once in
 /// order, kept until the fragment leaves the part. Those rows are answered from memory before the generations.
 pub struct RowCache<T> {
     max: usize,
+    max_bytes: usize,
+    size: fn(&T) -> usize,
     held: Mutex<(Gen<T>, Gen<T>)>,
     /// Bumped (under `held`) by [`RowCache::clear`]: a take that began before keeps its rows out of the cache.
     cleared: AtomicU64,
@@ -82,7 +88,13 @@ struct Whole<T> {
     rows: HashMap<u64, Arc<T>>,
     bytes: usize,
     deletion: Option<(u64, u64)>,
+    /// Its rows by key ([`RowCache::whole_by_key`]), once asked for, and what that takes in memory (in `bytes`).
+    by_key: Option<(Arc<KeyIndex>, usize)>,
 }
+
+/// A fragment's rows by a key each names (the episodes a fact cites): the row ids' low 32 bits. Built from the rows
+/// held when it was, so a row deleted since may still be named: a lookup takes only rows still held.
+type KeyIndex = HashMap<Box<str>, Vec<u32>>;
 
 /// What a fragment's rows are: its data files and overlays (paths are never reused), so equal for every version
 /// holding that fragment unchanged. With stable row ids a row id names a row, not its place, and moves between
@@ -120,9 +132,12 @@ impl<T> RowCache<T> {
         self.len() == 0
     }
 
-    pub fn new(max: usize) -> Self {
+    /// At most `max` rows and `max_bytes` bytes, a row's bytes as `size` counts them.
+    pub fn new(max: usize, max_bytes: usize, size: fn(&T) -> usize) -> Self {
         RowCache {
             max,
+            max_bytes,
+            size,
             held: Mutex::new(Default::default()),
             cleared: Default::default(),
             resident: Mutex::new(Default::default()),
@@ -141,11 +156,19 @@ impl<T> RowCache<T> {
         Ok(self.get_counted(ds, ids, columns, decode).await?.0)
     }
 
-    /// Room in the newer generation for `n` more rows: once it holds half of `max`, it becomes the older one.
-    fn room(&self, held: &mut (Gen<T>, Gen<T>), n: usize) {
-        if held.0.rows + n > self.max / 2 {
+    /// Room in the newer generation for `n` more rows of `bytes`: once it would hold half of `max` or of
+    /// `max_bytes`, it becomes the older one.
+    fn room(&self, held: &mut (Gen<T>, Gen<T>), n: usize, bytes: usize) {
+        if held.0.rows + n > self.max / 2 || held.0.bytes + bytes > self.max_bytes / 2 {
             held.1 = std::mem::take(&mut held.0);
         }
+    }
+
+    /// Bytes of the rows the generations hold now (as `size` counts them), the fragments held whole aside
+    /// ([`RowCache::resident`]): for the memory log.
+    pub fn bytes(&self) -> usize {
+        let held = self.held.lock().unwrap();
+        held.0.bytes + held.1.bytes
     }
 
     /// [`RowCache::get`], with how many distinct rows were not in memory and so taken from `ds`.
@@ -182,6 +205,7 @@ impl<T> RowCache<T> {
                     have.insert(id, r.clone());
                 } else if let Some(r) = held.1.by.get_mut(frag).and_then(|p| p.remove(&id)) {
                     held.1.rows -= 1;
+                    held.1.bytes = held.1.bytes.saturating_sub((self.size)(&r));
                     have.insert(id, r.clone());
                     moved.push((frag, id, r));
                 } else {
@@ -189,14 +213,33 @@ impl<T> RowCache<T> {
                 }
             }
             // Read again: the rows move to the newer generation.
-            self.room(&mut held, moved.len());
+            let bytes: usize = moved.iter().map(|(_, _, r)| (self.size)(r)).sum();
+            self.room(&mut held, moved.len(), bytes);
             held.0.rows += moved.len();
+            held.0.bytes += bytes;
             for (frag, id, r) in moved {
                 held.0.by.entry(frag.clone()).or_default().insert(id, r);
             }
         }
         let taken = missing.len();
         if !missing.is_empty() {
+            // Lance's take panics when every row asked for is in a fragment the part no longer has ([`keep_held`]):
+            // an error here instead, naming them.
+            if !ds.manifest().uses_stable_row_ids() {
+                let held: std::collections::HashSet<u64> =
+                    ds.manifest().fragments.iter().map(|f| f.id).collect();
+                let gone = missing
+                    .iter()
+                    .filter(|id| !held.contains(&(*id >> 32)))
+                    .count();
+                anyhow::ensure!(
+                    gone == 0,
+                    "{gone} of {} index rows asked of {} version {} are in fragments it no longer has",
+                    missing.len(),
+                    ds.uri(),
+                    ds.version().version
+                );
+            }
             let batch = ds
                 .take_rows(
                     &missing,
@@ -221,18 +264,15 @@ impl<T> RowCache<T> {
                     .iter()
                     .filter_map(|(id, r)| frags.get(&(id >> 32)).map(|f| (f, *id, r.clone())))
                     .collect();
-                self.room(&mut held, keep.len());
+                let bytes: usize = keep.iter().map(|(_, _, r)| (self.size)(r)).sum();
+                self.room(&mut held, keep.len(), bytes);
                 for (frag, id, r) in keep {
-                    if held
-                        .0
-                        .by
-                        .entry(frag.clone())
-                        .or_default()
-                        .insert(id, r)
-                        .is_none()
-                    {
-                        held.0.rows += 1;
+                    let n = (self.size)(&r);
+                    match held.0.by.entry(frag.clone()).or_default().insert(id, r) {
+                        None => held.0.rows += 1,
+                        Some(old) => held.0.bytes = held.0.bytes.saturating_sub((self.size)(&old)),
                     }
+                    held.0.bytes += n;
                 }
             }
             have.extend(rows);
@@ -254,6 +294,123 @@ impl<T> RowCache<T> {
     pub fn resident(&self) -> (usize, usize) {
         let r = self.resident.lock().unwrap();
         (r.by.values().map(|w| w.rows.len()).sum(), r.bytes)
+    }
+
+    /// The rows of `ds` one of whose keys (`keys_of`) is in `wanted`, by row id (ascending), from the fragments held
+    /// whole, when every fragment of `ds` is held with the deletions it has now applied, so the rows held are the
+    /// rows a scan of `ds` reads: None otherwise (a fragment not held, or rows deleted since one was read), and the
+    /// caller reads `ds`. Looked up in an index of each fragment's rows by key, not gone through row by row: a fragment's index is built the first time
+    /// it is asked for (from its rows, outside the lock) and kept with it, as its rows are, so a later read costs a
+    /// lookup per key and fragment, not a pass over every row of the part.
+    pub fn whole_by_key(
+        &self,
+        ds: &Dataset,
+        wanted: &std::collections::HashSet<&str>,
+        keys_of: impl Fn(&T) -> &[String],
+    ) -> Option<Vec<(u64, Arc<T>)>> {
+        if ds.manifest().uses_stable_row_ids() {
+            return None;
+        }
+        let frags = &ds.manifest().fragments;
+        let all: Vec<u64> = frags.iter().map(|f| f.id << 32).collect();
+        let keys = frag_keys(ds, &all);
+        let deletion = |f: &lance::table::format::Fragment| {
+            f.deletion_file.as_ref().map(|d| (d.id, d.read_version))
+        };
+        let held = |r: &Resident<T>, f: &lance::table::format::Fragment| {
+            keys.get(&f.id)
+                .and_then(|k| r.by.get(k))
+                .filter(|w| w.deletion == deletion(f))
+                .is_some()
+        };
+        {
+            let r = self.resident.lock().unwrap();
+            if !frags.iter().all(|f| held(&r, f)) {
+                return None;
+            }
+        }
+        let mut out = vec![];
+        for f in frags.iter() {
+            let key = &keys[&f.id];
+            let index = {
+                let r = self.resident.lock().unwrap();
+                if !held(&r, f) {
+                    return None;
+                }
+                r.by[key].by_key.as_ref().map(|(i, _)| i.clone())
+            };
+            let index = match index {
+                Some(i) => i,
+                None => {
+                    let rows: Vec<(u64, Arc<T>)> = {
+                        let r = self.resident.lock().unwrap();
+                        if !held(&r, f) {
+                            return None;
+                        }
+                        r.by[key]
+                            .rows
+                            .iter()
+                            .map(|(id, v)| (*id, v.clone()))
+                            .collect()
+                    };
+                    let mut index: KeyIndex = HashMap::new();
+                    for (id, v) in &rows {
+                        for k in keys_of(v) {
+                            match index.get_mut(k.as_str()) {
+                                Some(ids) => ids.push(*id as u32),
+                                None => {
+                                    index.insert(k.as_str().into(), vec![*id as u32]);
+                                }
+                            }
+                        }
+                    }
+                    let bytes: usize = index
+                        .iter()
+                        .map(|(k, ids)| k.len() + ids.len() * 4 + 64)
+                        .sum();
+                    let index = Arc::new(index);
+                    let mut r = self.resident.lock().unwrap();
+                    if !held(&r, f) {
+                        return None;
+                    }
+                    let r = &mut *r;
+                    let w = r.by.get_mut(key).expect("held");
+                    if w.by_key.is_none() {
+                        w.by_key = Some((index.clone(), bytes));
+                        w.bytes += bytes;
+                        r.bytes += bytes;
+                    }
+                    index
+                }
+            };
+            let r = self.resident.lock().unwrap();
+            if !held(&r, f) {
+                return None;
+            }
+            let w = &r.by[key];
+            let mut ids: Vec<u64> = vec![];
+            if wanted.len() <= index.len() {
+                for k in wanted {
+                    if let Some(found) = index.get(*k) {
+                        ids.extend(found.iter().map(|o| (f.id << 32) | u64::from(*o)));
+                    }
+                }
+            } else {
+                for (k, found) in index.iter() {
+                    if wanted.contains(&**k) {
+                        ids.extend(found.iter().map(|o| (f.id << 32) | u64::from(*o)));
+                    }
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            out.extend(
+                ids.into_iter()
+                    .filter_map(|id| w.rows.get(&id).map(|v| (id, v.clone()))),
+            );
+        }
+        out.sort_unstable_by_key(|(id, _)| *id);
+        Some(out)
     }
 }
 
@@ -388,6 +545,7 @@ impl<T: Send + Sync + 'static> RowCache<T> {
                     }
                     keep
                 });
+                let bytes = bytes + w.by_key.as_ref().map_or(0, |(_, b)| *b);
                 w.bytes = bytes;
                 r.bytes = r.bytes - before + bytes;
             }
@@ -424,6 +582,7 @@ impl<T: Send + Sync + 'static> RowCache<T> {
                 rows: HashMap::new(),
                 bytes: 0,
                 deletion: deletion(f),
+                by_key: None,
             };
             while let Some(b) = stream.try_next().await? {
                 let ids = b
@@ -506,6 +665,77 @@ pub async fn ids(mut scan: Scanner) -> Result<Vec<(u64, Option<f32>)>> {
         }
     }
     Ok(out)
+}
+
+/// Drops from `ids` (a list an index of `ds` answered) the rows of fragments `ds` no longer has, and says how many it
+/// dropped. A vector index of a part has named rows of fragments its version no longer holds (on staging, org:ampup's
+/// facts, December 2026), and Lance's take of rows that are all in such fragments panics (`take.rs`'s
+/// `batches.pop().unwrap()`), failing the search. Those rows can't be read from this version, so they aren't
+/// candidates: the search goes on without them. The first time per part version, what the part and its indexes hold
+/// is logged, to find which index named them.
+pub fn keep_held(ds: &Dataset, ids: &mut Vec<(u64, Option<f32>)>) -> usize {
+    let m = ds.manifest();
+    if m.uses_stable_row_ids() || ids.is_empty() {
+        return 0;
+    }
+    let held: std::collections::HashSet<u64> = m.fragments.iter().map(|f| f.id).collect();
+    let before = ids.len();
+    let mut gone: Vec<u64> = vec![];
+    ids.retain(|(id, _)| {
+        let keep = held.contains(&(id >> 32));
+        if !keep {
+            gone.push(id >> 32);
+        }
+        keep
+    });
+    let dropped = before - ids.len();
+    if dropped > 0 {
+        gone.sort_unstable();
+        gone.dedup();
+        unheld_rows(ds, dropped, gone);
+    }
+    dropped
+}
+
+/// Logs, once per part version, the rows an index named in fragments the part doesn't hold ([`keep_held`]), with the
+/// part's fragments and each index's fragment bitmap.
+fn unheld_rows(ds: &Dataset, dropped: usize, gone: Vec<u64>) {
+    static SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<(String, u64)>>> =
+        std::sync::LazyLock::new(Default::default);
+    let key = (ds.uri().to_string(), ds.version().version);
+    if !SEEN.lock().unwrap().insert(key.clone()) {
+        return;
+    }
+    let frags: Vec<u64> = ds.manifest().fragments.iter().map(|f| f.id).collect();
+    let ds = ds.clone();
+    tokio::spawn(async move {
+        use lance::index::DatasetIndexExt;
+        let indexes = match ds.load_indices().await {
+            Ok(ix) => ix
+                .iter()
+                .map(|i| {
+                    let bitmap = i.fragment_bitmap.as_ref().map(|b| {
+                        let ids: Vec<u32> = b.iter().collect();
+                        format!("{ids:?}")
+                    });
+                    format!(
+                        "{} (fields {:?}, version {}, fragments {})",
+                        i.name,
+                        i.fields,
+                        i.dataset_version,
+                        bitmap.unwrap_or_else(|| "unknown".into())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+            Err(e) => format!("not read: {e}"),
+        };
+        eprintln!(
+            "index rows in fragments the part doesn't hold: {} version {}: {dropped} rows named in fragments {gone:?}, \
+             dropped from the search; the part holds fragments {frags:?}; its indexes: {indexes}",
+            key.0, key.1
+        );
+    });
 }
 
 /// A part's embeddings and their row ids, read once per dataset version, when the part has no vector index

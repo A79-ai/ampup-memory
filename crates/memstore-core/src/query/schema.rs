@@ -912,9 +912,15 @@ impl Schema {
     /// Check a fact against the schema and fill its typed columns. Values are canonicalised
     /// (`2026-10-12`, `50000`, `true`) so equal values compare equal.
     pub fn normalize(&self, f: &mut Fact) -> Result<()> {
-        // A note's fact is the engine's, in every scope whatever its schema names ([`crate::note_fact`]).
+        // A note's fact is the engine's, in every scope whatever its schema names ([`crate::note_fact`]): of the
+        // type of the thing it is kept on ([`crate::note_fact_on`]), else a note's own.
         if crate::is_note_fact(f) {
-            f.entity_type = Some(crate::NOTE.to_string());
+            f.entity_type = Some(
+                f.entity
+                    .split_once(':')
+                    .map_or(crate::NOTE, |(t, _)| t)
+                    .to_string(),
+            );
             f.value_type = Some("text".to_string());
             return Ok(());
         }

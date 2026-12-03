@@ -193,7 +193,7 @@ async fn check_in(store: &Store, scope: &Scope) -> Result<Checked> {
     let since = crate::now_micros() - WINDOW_DAYS * 86_400 * 1_000_000;
     book.checked.retain(|_, at| *at >= since);
     let all = crate::sessions::list(store, scope).await?;
-    let mut due: Vec<Logged> = all
+    let mut due: Vec<std::sync::Arc<Logged>> = all
         .into_iter()
         .filter(|l| l.asked_at >= since && !book.checked.contains_key(&l.answer_id))
         .filter(|l| !crate::sessions::automated(l))

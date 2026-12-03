@@ -62,6 +62,43 @@ struct Searched {
 static SEARCHES: std::sync::LazyLock<crate::kept_answers::Kept<Searched>> =
     std::sync::LazyLock::new(|| crate::kept_answers::Kept::new_if(500, |s| s.whole));
 
+/// The searches [`SEARCHES`] keeps, for the server's memory log: each answer's hits and misses with their facts.
+pub(super) fn memory_report() -> String {
+    let heap = |n: usize| if n == 0 { 0 } else { n.div_ceil(16) * 16 };
+    let text = |s: &String| heap(s.capacity());
+    let opt = |o: &Option<String>| o.as_ref().map_or(0, text);
+    let list = |l: &Vec<String>| heap(l.capacity() * 24) + l.iter().map(text).sum::<usize>();
+    let fact = |f: &Fact| {
+        [&f.fact_id, &f.entity, &f.predicate, &f.value]
+            .into_iter()
+            .map(text)
+            .sum::<usize>()
+            + list(&f.source_episodes)
+            + list(&f.tags)
+            + [
+                &f.quote,
+                &f.entity_type,
+                &f.value_type,
+                &f.value_ref,
+                &f.unit,
+                &f.cite,
+                &f.time_basis,
+            ]
+            .into_iter()
+            .map(opt)
+            .sum::<usize>()
+    };
+    let hit = |h: &search::Hit| fact(&h.fact) + opt(&h.written_by);
+    let (n, bytes) = SEARCHES.held(|s| {
+        heap(s.hits.capacity() * std::mem::size_of::<search::Hit>())
+            + heap(s.misses.capacity() * std::mem::size_of::<search::Miss>())
+            + s.hits.iter().map(hit).sum::<usize>()
+            + s.misses.iter().map(|m| hit(&m.hit)).sum::<usize>()
+    });
+    crate::metrics::sized_part("kept searches", bytes);
+    format!("kept searches {n} ({} MB)", bytes >> 20)
+}
+
 /// [`Session::search_why`], answered from [`SEARCHES`] when the same reader asked the same of the same memory state.
 ///
 /// Kept only for main as it is now, the state read being the newest this server serves (pinned after the scope's loss

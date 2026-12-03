@@ -157,6 +157,10 @@ pre.schema { margin: 0; font: 12.5px/1.5 var(--mono); background: var(--card); b
 .hrow details { grid-column: 1 / -1 } .hrow summary { cursor: pointer; font-size: .85rem; color: var(--accent) }
 .hrow ul { margin: 6px 0 0; padding-left: 18px; font: 12.5px/1.6 var(--mono); color: var(--ink-soft) } .hrow li { overflow-wrap: anywhere }
 @media (max-width: 720px) { .hrow { grid-template-columns: 1fr auto } .hrow .what { grid-column: 1 / -1; grid-row: 2 } }
+[hidden] { display: none !important }
+details.explain { border: 1.5px solid var(--rule); border-radius: 10px; padding: 12px 16px }
+details.explain > summary { cursor: pointer; font-weight: 700 }
+details.explain[open] > summary { margin-bottom: 14px }
 .foot { font-size: .85rem; color: var(--ink-soft); border-top: 1.5px solid var(--rule); padding-top: 16px; display: flex; flex-direction: column; gap: 8px }
 
 @media (max-width: 720px) {
@@ -169,16 +173,16 @@ pre.schema { margin: 0; font: 12.5px/1.5 var(--mono); background: var(--card); b
 </head><body>
 
 <main>
-  <div class="local" role="note"><span class="dot"></span><span id="where"><b>Made on this machine.</b> Your sessions were read here, and the notes were written by your own Claude Code.</span></div>
+  <div class="local" role="note"><span class="dot"></span><span id="where"><b>Made on this machine.</b> Your sessions were read here.</span></div>
   <header class="hero">
     <div>
-      <span class="eyebrow">Memory Replay · your last <span id="days">14</span> days</span>
-      <h1>Your agents learned the same things <span class="mark">over and over</span>.</h1>
-      <p class="lede">Every coding session starts with a blank brain. It reads the same files, re-runs the same commands and trips on the same errors that an earlier session already figured out. We replayed your sessions to count it.</p>
+      <span class="eyebrow">Memory Replay · your <span id="days">last 14 days</span></span>
+      <h1 id="verdict">Your agents learned the same things <span class="mark">over and over</span>.</h1>
+      <p class="lede" id="lede">Every coding session starts with a blank brain. It reads the same files, re-runs the same commands and trips on the same errors that an earlier session already figured out. We replayed your sessions to count it.</p>
       <div class="stats">
         <div class="stat"><b class="num" id="s-sessions">–</b><span>sessions replayed</span></div>
         <div class="stat"><b class="num" id="s-read">–</b><span>tokens of tool output read</span></div>
-        <div class="stat"><b class="num" id="s-pct">–</b><span>was paid for twice</span></div>
+        <div class="stat"><b class="num" id="s-pct">–</b><span id="s-pct-l">read again after an earlier session had it</span></div>
       </div>
     </div>
     <svg class="fish" viewBox="0 0 320 260" role="img" aria-label="A goldfish in a bowl next to a sticky note">
@@ -201,14 +205,13 @@ pre.schema { margin: 0; font: 12.5px/1.5 var(--mono); background: var(--card); b
   <section id="holds-sec">
     <span class="eyebrow">What your memory holds</span>
     <h2>What's there, and what needs a backfill</h2>
-    <p>Every source your memory holds that you can read, by connector, against the last <span class="hdays">14</span> days. <b>Covered</b> goes back past the window's start. <b>Missing early days</b> begins inside it, so the days before need a backfill. <b>Quiet</b> has nothing in the window, so it may have stopped. Claude Code is counted from this machine: the sessions in the window, and which of them reached memory.</p>
+    <p>Every source your memory holds that you can read, by connector, against the <span class="hdays">last 14 days</span>. <b>Covered</b> goes back past the window's start. <b>Missing early days</b> begins inside it, so the days before need a backfill. <b>Quiet</b> has nothing in the window, so it may have stopped. Claude Code is counted from this machine: the sessions in the window, and which of them reached memory.</p>
     <div class="panel holds" id="holds"></div>
     <p class="caption" id="holds-note"></p>
   </section>
 
-  <section>
-    <span class="eyebrow">Like you're five</span>
-    <h2>How memory fixes it</h2>
+  <details class="explain">
+    <summary>How memory fixes it</summary>
     <div class="how">
       <div class="step">
         <span class="n">1 · Read</span>
@@ -244,9 +247,9 @@ pre.schema { margin: 0; font: 12.5px/1.5 var(--mono); background: var(--card); b
         <p>Each repeat becomes a short note: advice, a skill, a fact. Your next session starts with the notes it needs, so it doesn't pay to learn the same thing again.</p>
       </div>
     </div>
-  </section>
+  </details>
 
-  <section>
+  <section id="tl-sec">
     <span class="eyebrow">What happened</span>
     <h2>Every arc is a lesson learned twice</h2>
     <p>Each dot is one of your sessions, placed on the day it ran. Bigger dots did more tool calls. An arc goes from the session that first found something to a later session that went and found it again.</p>
@@ -257,24 +260,24 @@ pre.schema { margin: 0; font: 12.5px/1.5 var(--mono); background: var(--card); b
     <p class="caption" id="tl-caption"></p>
   </section>
 
-  <section>
+  <section id="cost-sec">
     <span class="eyebrow">What it cost</span>
     <h2>What your agents paid for twice</h2>
     <p>These are the tokens of tool output that a later session read again after an earlier session in the same repo had already read it. Treat it as an upper bound: a file being edited really does need re-reading.</p>
     <div class="panel bars" id="bars"></div>
   </section>
 
-  <section>
+  <section id="notes-sec">
     <span class="eyebrow">What memory would have written</span>
     <h2>Notes that would have helped</h2>
-    <p>Each note was written from the first session that found it, and it lists the later sessions it would have helped. A note learned from 3 or more sessions is <b>ready</b>. One learned from fewer is a <b>candidate</b>: memory keeps it, but doesn't hand it out until more sessions show it works.</p>
+    <p id="notes-about">Each note was written from the first session that found it, and it lists the later sessions it would have helped. A note learned from 3 or more sessions is <b>ready</b>. One learned from fewer is a <b>candidate</b>: memory keeps it, but doesn't hand it out until more sessions show it works.</p>
     <p class="caption" id="notes-how"></p>
     <div class="tabs" id="note-tabs"></div>
     <div class="notes" id="notes"></div>
     <button class="more" id="more-notes" type="button">Show more notes</button>
   </section>
 
-  <section>
+  <section id="tables-sec">
     <span class="eyebrow">Cheat sheets</span>
     <h2>Fact tables worth keeping</h2>
     <p>Some things are expensive to look up: a 2,000-line file, a slow test command, a docs page. A fact table is a cheat sheet. The agent reads one row instead of doing the whole lookup again. Pick the tables you want and memory fills them in from every session that ends from now on.</p>
@@ -283,7 +286,7 @@ pre.schema { margin: 0; font: 12.5px/1.5 var(--mono); background: var(--card); b
       <button class="keep" id="copy" type="button">Copy schema</button>
       <span class="caption" id="copy-note">It covers the tables you picked. Its <code>extract</code> section tells memory to fill them from each Claude Code and Codex session from now on.</span>
     </div>
-    <pre class="schema" id="schema"></pre>
+    <details class="explain"><summary>Show the schema</summary><pre class="schema" id="schema"></pre></details>
   </section>
 
   <section class="signup" id="indexed">
@@ -291,12 +294,7 @@ pre.schema { margin: 0; font: 12.5px/1.5 var(--mono); background: var(--card); b
       <span class="eyebrow" style="color:var(--note)">Keep it working</span>
       <h2>Stop paying for the same lesson twice</h2>
       <p>This report looks back. AmpUp Memory does the same thing going forward: every Claude Code session starts with the notes it needs, and the notes get better as more sessions show what works.</p>
-      <div><span class="big2 num" id="su-tok">–</span> <span>tokens your agents re-spent in <span id="su-days">14</span> days</span></div>
-      <ul>
-        <li>Advice served at the right moment in a session, learned from sessions that went well</li>
-        <li>Fact tables your agents read instead of re-reading files and docs</li>
-        <li>Shared with your team once three people have learned the same thing</li>
-      </ul>
+      <div><span class="big2 num" id="su-tok">–</span> <span>tokens your agents re-spent in the <span id="su-days">last 14 days</span></span></div>
     </div>
     <div>
       <div class="stats" id="ix-stats"></div>
@@ -353,19 +351,40 @@ const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).
 const fmt = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const $ = id => document.getElementById(id);
+const plural = (n, one, many) => `${(n ?? 0).toLocaleString()} ${n === 1 ? one : (many || one + 's')}`;
+const windowOf = d => d === 1 ? 'last day' : `last ${d} days`;
+const hide = id => { const e = $(id); if (e) e.hidden = true; };
 
 function hero() {
-  $('days').textContent = DATA.days;
+  const win = windowOf(DATA.days), re = DATA.respent_tokens, pct = DATA.tool_tokens ? re / DATA.tool_tokens * 100 : 0;
+  $('days').textContent = win;
   $('s-sessions').textContent = DATA.sessions;
   $('s-read').textContent = fmt(DATA.tool_tokens);
-  $('s-pct').textContent = fmt(DATA.respent_tokens);
+  $('s-pct').textContent = fmt(re);
+  $('s-pct-l').textContent = `read again after an earlier session had it (${pct < 1 && re ? '<1' : Math.round(pct)}%)`;
+  // The verdict is what the numbers say: a window too short or too quiet to show much says so, and how to see more.
+  const longer = DATA.days < 30 ? ` Run it over a longer window (<code>/ampup-memory:index 30</code>) to see what your agents keep learning again.` : '';
+  const biggest = DATA.by_kind[0], topKey = biggest && (DATA.top[biggest.kind] || [])[0];
+  if (!re) {
+    $('verdict').textContent = `No session went back for something an earlier one had found.`;
+    $('lede').innerHTML = `In the ${win}, ${plural(DATA.sessions, 'session')} read ${fmt(DATA.tool_tokens)} tokens of tool output, and none of it was a repeat worth a note.${longer}`;
+  } else if (DATA.sessions < 10 || re < 5000) {
+    $('verdict').textContent = `Little was paid for twice in the ${win}.`;
+    $('lede').innerHTML = `${plural(DATA.sessions, 'session')} read ${fmt(DATA.tool_tokens)} tokens of tool output; ${fmt(re)} of it was something an earlier session had already read.${longer}`;
+  } else {
+    $('lede').innerHTML = `In the ${win}, later sessions read ${fmt(re)} tokens (${Math.round(pct)}% of all tool output) that an earlier session of the same repository had already read. ` +
+      (topKey ? `The biggest: ${esc(biggest.label.toLowerCase())}, led by <code>${esc(topKey.key.slice(0, 80))}</code> in ${plural(topKey.sessions, 'session')}.` : '');
+  }
   $('gen').textContent = `Generated ${DATA.generated} UTC from ${DATA.sessions} Claude Code sessions, ${DATA.prompts.toLocaleString()} prompts and ${DATA.calls.toLocaleString()} tool calls. Main repos: ${DATA.repos.map(r => r[0]).join(', ')}.`;
   const I = DATA.indexed;
-  $('where').innerHTML = I.skipped
-    ? `<b>Made on this machine.</b> Your sessions were read here and stayed here (${esc(I.skipped)}). Notes were written by your own Claude Code.`
+  // Who wrote the notes, as it happened: the memory's server, the person's Claude Code, or nobody.
+  const by = { memory: ", and the notes were written by Claude on your memory's server, from the redacted samples on this page", claude: ', and the notes were written by your own Claude Code' }[DATA.notes_by] || '';
+  const sent = I.skipped
+    ? `Nothing was sent to your memory (${esc(I.skipped)}).`
     : I.sent
-      ? `<b>Made on this machine.</b> Your sessions were read here, notes were written by your own Claude Code, and the ${I.sent} sessions your memory didn't have yet went to it at <code>${esc(I.server)}</code>, secrets blanked out. This page is a file on your machine.`
-      : `<b>Made on this machine.</b> Your sessions were read here and notes were written by your own Claude Code. Your memory at <code>${esc(I.server)}</code> had every session already, so nothing new was sent. This page is a file on your machine.`;
+      ? `The ${plural(I.sent, 'session')} your memory didn't have yet went to it at <code>${esc(I.server)}</code>, secrets blanked out.`
+      : `Your memory at <code>${esc(I.server)}</code> had every session already, so nothing new was sent.`;
+  $('where').innerHTML = `<b>Made on this machine.</b> Your sessions were read here${by}. ${sent} This page is a file on your machine.`;
 }
 
 let active = new Set(Object.keys(KINDS));
@@ -373,7 +392,7 @@ function timeline() {
   const svg = $('timeline'), W = 900, H = 260, padL = 96, padR = 16, top = 40, ns = 'http://www.w3.org/2000/svg';
   svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
   svg.innerHTML = '';
-  const tl = DATA.timeline; if (!tl.length) return;
+  const tl = DATA.timeline; if (!tl.length || !DATA.arcs.length) { hide('tl-sec'); return; }
   const t0 = Math.min(...tl.map(s => s.t)), t1 = Math.max(...tl.map(s => s.t));
   const day0 = new Date(t0 * 1000); day0.setHours(0, 0, 0, 0);
   const span = Math.max(1, (t1 - day0 / 1000));
@@ -405,7 +424,7 @@ function timeline() {
     const c = el('circle', { cx: xx, cy: yy, r: 2.5 + 7 * Math.sqrt(s.calls / maxc), fill: css('--card'), stroke: css('--ink'), 'stroke-width': 1.5 });
     const ti = document.createElementNS(ns, 'title'); ti.textContent = `${s.repo} · ${new Date(s.t * 1000).toLocaleString()} · ${s.calls} tool calls`; c.appendChild(ti);
   }
-  $('tl-caption').textContent = `${shown.toLocaleString()} arcs shown across the ${tl.length} sessions that started in the last ${DATA.days} days. Use the buttons to show one kind of repeat at a time.`;
+  $('tl-caption').textContent = `${plural(shown, 'arc')} shown across the ${plural(tl.length, 'session')} that started in the ${windowOf(DATA.days)}.` + (DATA.by_kind.length > 1 ? ' Use the buttons to show one kind of repeat at a time.' : '');
 }
 
 function legend() {
@@ -424,6 +443,7 @@ function legend() {
 }
 
 function bars() {
+  if (!DATA.by_kind.length) { hide('cost-sec'); return; }
   const box = $('bars'), max = Math.max(...DATA.by_kind.map(k => k.tok), 1);
   const blurbs = { read: 'Opening a file a past session already read', run: 'Running a command a past session already ran', err: 'Hitting an error a past session already hit', lookup: 'Fetching docs, an API or a tool result again', search: 'Grepping or listing to find where things live, again', agent: 'Asking a sub-agent the same question' };
   box.innerHTML = DATA.by_kind.map(k => `
@@ -431,20 +451,30 @@ function bars() {
       <div class="track"><div class="fill" style="width:${(k.tok / max * 100).toFixed(1)}%;background:var(--k-${KINDS[k.kind] ? k.kind : 'agent'})"></div></div>
       <div class="val num">${fmt(k.tok)}</div>
       ${(DATA.top[k.kind] || []).length ? `<details class="ex"><summary>Biggest repeats</summary><ul>${DATA.top[k.kind].map(t => `<li>${esc(t.key)} <span>· ${esc(t.repo)} · ${t.sessions} sessions · ${fmt(t.tok)}</span></li>`).join('')}</ul></details>` : ''}
-    </div>`).join('') || '<p>Nothing was repeated across sessions.</p>';
+    </div>`).join('');
 }
 
 let noteFilter = 'all', noteLimit = 9;
 function notes() {
-  $('notes-how').textContent = `Notes: ${DATA.notes_written}`;
-  const items = DATA.items.filter(i => noteFilter === 'all' || i.type === noteFilter);
+  // Only the notes a model wrote: a repeat with none is already under What it cost, and a note made up from its
+  // name would say nothing.
+  const all = DATA.items.filter(i => i.written);
+  if (!DATA.items.length) { hide('notes-sec'); return; }
+  if (!all.length) {
+    $('notes-about').hidden = true; $('note-tabs').hidden = true; $('more-notes').hidden = true; $('notes').innerHTML = '';
+    const why = String(DATA.notes_written || '').replace(/^not written:\s*/, '');
+    $('notes-how').textContent = `No notes were written this time: ${why}`;
+    return;
+  }
+  $('notes-how').textContent = `${plural(all.length, 'note')} written by ${DATA.notes_by === 'claude' ? 'your own Claude Code' : "Claude on your memory's server"}.`;
+  const items = all.filter(i => noteFilter === 'all' || i.type === noteFilter);
   const tabs = $('note-tabs'), counts = {};
-  DATA.items.forEach(i => counts[i.type] = (counts[i.type] || 0) + 1);
+  all.forEach(i => counts[i.type] = (counts[i.type] || 0) + 1);
   tabs.innerHTML = '';
   for (const t of ['all', ...Object.keys(TYPES).filter(t => counts[t])]) {
     const b = document.createElement('button'); b.type = 'button'; b.className = 'chip';
     b.setAttribute('aria-pressed', noteFilter === t);
-    b.textContent = t === 'all' ? `All (${DATA.items.length})` : `${TYPES[t]} (${counts[t]})`;
+    b.textContent = t === 'all' ? `All (${all.length})` : `${TYPES[t]} (${counts[t]})`;
     b.onclick = () => { noteFilter = t; noteLimit = 9; notes(); };
     tabs.appendChild(b);
   }
@@ -455,7 +485,7 @@ function notes() {
       <p>${esc(i.text)}</p>
       <p class="helped"><b>Would have helped:</b> ${esc(i.would_have_helped)}</p>
       <div class="meta">${esc(i.repo)} · first found ${esc(i.first_day || '?')} · repeated in ${i.sessions - 1} later session${i.sessions === 2 ? '' : 's'}${i.later_days && i.later_days.length ? ' (' + esc(i.later_days.slice(0, 4).join(', ')) + ')' : ''} · ~${fmt(i.saves_tokens_estimate || 0)} tokens</div>
-    </article>`).join('') || '<p>Nothing was repeated, so there is nothing to note yet.</p>';
+    </article>`).join('');
   $('more-notes').hidden = items.length <= noteLimit;
 }
 $('more-notes').onclick = () => { noteLimit += 12; notes(); };
@@ -463,11 +493,12 @@ $('more-notes').onclick = () => { noteLimit += 12; notes(); };
 let keep = new Set();
 function tables() {
   const ts = DATA.fact_tables.filter(t => t.tokens_absorbed > 0);
+  if (!ts.length) { hide('tables-sec'); return; }
   if (!keep.size) ts.slice(0, 3).forEach(t => keep.add(t.table));
   $('tables').innerHTML = ts.map(t => `
     <div class="tcard" data-on="${keep.has(t.table)}">
       <div class="row"><code>${esc(t.table)}</code><span class="tok num">${fmt(t.tokens_absorbed)}</span></div>
-      <p class="caption">${esc(t.description)} Covers ${t.keys.toLocaleString()} things repeated ${t.repeats.toLocaleString()} times.</p>
+      <p class="caption">${esc(t.description)} Covers ${plural(t.keys, 'thing')} repeated ${plural(t.repeats, 'time')}.</p>
       <ul>${t.examples.slice(0, 4).map(e => `<li>${esc(e.slice(0, 90))}</li>`).join('')}</ul>
       <button class="keep" type="button" data-t="${esc(t.table)}">${keep.has(t.table) ? 'Keeping ✓' : 'Keep this table'}</button>
     </div>`).join('');
@@ -487,7 +518,7 @@ $('copy').onclick = async () => {
 
 function indexed() {
   const I = DATA.indexed;
-  $('su-tok').textContent = fmt(DATA.respent_tokens); $('su-days').textContent = DATA.days;
+  $('su-tok').textContent = fmt(DATA.respent_tokens); $('su-days').textContent = windowOf(DATA.days);
   $('ix-stats').innerHTML = [[I.sent, 'sessions sent to your memory now'], [I.already, 'it had already'], [I.failed, 'not sent']]
     .map(([n, t]) => `<div class="stat"><b class="num">${n}</b><span>${t}</span></div>`).join('');
   $('ix-note').textContent = I.skipped
@@ -496,7 +527,7 @@ function indexed() {
 }
 function holds() {
   const H = DATA.holds || { connectors: [] };
-  document.querySelectorAll('.hdays').forEach(e => e.textContent = DATA.days);
+  document.querySelectorAll('.hdays').forEach(e => e.textContent = windowOf(DATA.days));
   const tags = { covered: 'Covered', filled: 'Filled now', partial: 'Missing early days', stale: 'Quiet', recent: 'Recent' };
   const n = x => (x ?? 0).toLocaleString();
   const what = c => {

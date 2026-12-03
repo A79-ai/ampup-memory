@@ -6,10 +6,15 @@
 //! the Explorer lists them as the facts the reader may read (`crate::browse`), and search finds them as it finds
 //! any fact.
 //!
-//! A note's fact is written with it, in the same commit ([`facts_of`]); [`backfill`] writes the fact of every note
-//! written before, or by a path that didn't.
+//! A note is kept on what it is about: a `note` fact on every thing the memory holds that it names
+//! ([`subjects_named`]: `topic:biller_genie`, `account:acme`), so it shows beside what else is known of each, read
+//! only by who reads the note. A note that names nothing the memory holds is kept on an entity of its own
+//! (`note:<id>`).
+//!
+//! A note's facts are written with it, in the same commit ([`facts_for`]); [`backfill`] writes the fact of every
+//! note written before, or by a path that didn't, on the note's own entity, as notes were kept then.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +26,8 @@ use crate::{Episode, Fact, Scope, Store};
 const TEXT_MAX: usize = 4000;
 /// Who writes the facts of notes written before.
 const ACTOR: &str = "memstore:notes";
+/// The most things one note is kept on: a note naming more is about none of them in particular.
+const MAX_SUBJECTS: usize = 10;
 /// How often a scope's notes are checked for one without its fact, in this process.
 const BACKFILL_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// The most facts one commit of a backfill writes.
@@ -100,12 +107,132 @@ pub fn fact_of(id: &str, source: &str, body: &[u8], at: i64) -> Option<Fact> {
     Some(crate::note_fact(id, &value, at, tags))
 }
 
-/// The facts of the notes among `eps`, to commit with them: a version of a document (starter memory) is none.
-pub fn facts_of(eps: &[Episode]) -> Vec<Fact> {
-    eps.iter()
-        .filter(|e| e.document.is_none())
-        .filter_map(|e| fact_of(&e.episode_id, &e.source, &e.body, e.occurred_at))
-        .collect()
+/// The facts of the notes among `eps`, to commit with them: each note's on every thing the memory holds that it
+/// names ([`subjects_named`]), else on its own entity ([`fact_of`]). A version of a document (starter memory) is
+/// none. A note whose things can't be read is kept on its own: a read that fails never holds a note back.
+pub async fn facts_for(store: &Store, scope: &Scope, eps: &[Episode]) -> Vec<Fact> {
+    let mut facts = vec![];
+    for e in eps.iter().filter(|e| e.document.is_none()) {
+        let Some(own) = fact_of(&e.episode_id, &e.source, &e.body, e.occurred_at) else {
+            continue;
+        };
+        let on = subjects_named(store, scope, &e.acl, &own.value)
+            .await
+            .inspect_err(|err| {
+                eprintln!("notes: {scope}: a note kept on its own, its things not read: {err:#}")
+            })
+            .unwrap_or_default();
+        if on.is_empty() {
+            facts.push(own);
+            continue;
+        }
+        facts.extend(on.iter().map(|entity| {
+            crate::note_fact_on(
+                &e.episode_id,
+                entity,
+                &own.value,
+                own.valid_from,
+                own.tags.clone(),
+            )
+        }));
+    }
+    facts
+}
+
+/// The things on `scope`'s main that `text`, a note read by `acl`, names: up to [`MAX_SUBJECTS`] entities (or
+/// values another fact refers to, a deal's `account`), those it says more of, then with more facts, first. A thing
+/// is named when the text holds every word of its name, as the index stems them ([`crate::extract::goals::words_said_by`]):
+/// `biller_genie` by "Biller Genie", never by "genie" alone. Each is one every reader of the note may read a fact of,
+/// so a note never shows that a thing exists to who may not know it; its readers are each taken to hold what the org
+/// shares with all of it where the directory admits every reader ([`crate::extract::readers_hold_org_wide`]), as
+/// extraction takes them. Not a person (the connectors name them by address, and a bare name must not stand in for
+/// one), not another note's entity, and not where the schema holds one `note` a thing: a note never hides another.
+pub async fn subjects_named(
+    store: &Store,
+    scope: &Scope,
+    acl: &[String],
+    text: &str,
+) -> Result<Vec<String>> {
+    use crate::extract::goals::{PERSON_TYPES, name_words, words_said_by};
+    use crate::query::schema::Card;
+    use crate::search::{Col, Filter};
+    let mut readers = crate::extract::audience(acl);
+    if readers.is_empty() || acl.iter().all(|a| a == crate::FORGOTTEN) {
+        return Ok(vec![]);
+    }
+    if crate::extract::readers_hold_org_wide()
+        && let Some(org) = scope.org_name()
+    {
+        let all = crate::auth::acl::org_wide(org);
+        for r in &mut readers {
+            r.add_groups([all.clone()]);
+        }
+    }
+    let stems = crate::search::stems(text);
+    // The ids to read: those holding one of the text's words, as written or as stemmed (`happy`, `happi`).
+    let mut words: BTreeSet<String> = stems
+        .iter()
+        .filter(|w| crate::search::informative(w))
+        .cloned()
+        .collect();
+    words.extend(
+        text.split(|c: char| !c.is_alphanumeric())
+            .map(str::to_lowercase)
+            .filter(|w| w.chars().count() >= 2 && crate::search::informative(w)),
+    );
+    if words.is_empty() {
+        return Ok(vec![]);
+    }
+    // Notes' own entities are passed over below: a type filter here would pass over a fact of no type too.
+    let filter = Filter::Or(
+        words
+            .iter()
+            .flat_map(|w| {
+                [
+                    Filter::Contains(Col::Entity, w.clone()),
+                    Filter::Contains(Col::ValueRef, w.clone()),
+                ]
+            })
+            .collect(),
+    );
+    let session = store.pin(scope, crate::MAIN).await?;
+    let vis = session.vis_arc();
+    let schema = vis.schema.as_deref();
+    let mut subjects: BTreeMap<String, Vec<(String, Fact)>> = BTreeMap::new();
+    for (commit, f) in crate::search::scan(store, scope, &filter, false).await? {
+        for id in [Some(f.entity.clone()), f.value_ref.clone()]
+            .into_iter()
+            .flatten()
+        {
+            subjects
+                .entry(id)
+                .or_default()
+                .push((commit.clone(), f.clone()));
+        }
+    }
+    let mut hits: Vec<(usize, usize, &String)> = subjects
+        .iter()
+        .filter_map(|(id, facts)| {
+            let (t, name) = id.split_once(':')?;
+            if t == crate::NOTE
+                || PERSON_TYPES.contains(&t)
+                || schema.is_some_and(|s| s.card(Some(t), crate::NOTE) == Card::One)
+            {
+                return None;
+            }
+            let (share, said) = words_said_by(&name_words(name), &stems)?;
+            let readable = facts
+                .iter()
+                .any(|(c, f)| readers.iter().all(|who| vis.allows(c, f, who, None)));
+            (share == 100 && readable).then_some((said, facts.len(), id))
+        })
+        .collect();
+    hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(b.2)));
+    Ok(hits
+        .into_iter()
+        .take(MAX_SUBJECTS)
+        .map(|(_, _, id)| id.clone())
+        .collect())
 }
 
 /// When each scope's notes were last checked, in this process.
@@ -217,7 +344,7 @@ type Words = std::collections::HashMap<(String, String), (Read, i64, Vec<(i64, S
 /// One session to read: whose, when, where its words are, and its row.
 struct ToRead {
     at: i64,
-    l: crate::qa_log::Logged,
+    l: std::sync::Arc<crate::qa_log::Logged>,
     read: Read,
     eps: Vec<String>,
 }

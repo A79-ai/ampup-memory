@@ -160,10 +160,43 @@ pub fn probe(scan: &mut lance::dataset::scanner::Scanner) {
 /// Most unindexed facts one search embeds (see `search_with`).
 pub const TAIL_EMBED_MAX: usize = 500;
 /// Vectors of unindexed facts and passages by text, so repeated searches don't re-embed the same
-/// tail. Cleared when it passes TAIL_CACHE_MAX entries (about 1.5 KB each).
-static TAIL_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Vec<f32>>>> =
+/// tail, with their bytes ([`vector_bytes`]). Cleared when it passes TAIL_CACHE_MAX entries (about 6 KB each at
+/// 1536 dimensions) or [`tail_cache_bytes`].
+static TAIL_CACHE: std::sync::LazyLock<std::sync::Mutex<VectorsByText>> =
     std::sync::LazyLock::new(Default::default);
 const TAIL_CACHE_MAX: usize = 50_000;
+/// Vectors by their text, and the bytes they take ([`vector_bytes`]).
+type VectorsByText = (HashMap<String, Vec<f32>>, usize);
+
+/// The most bytes the tail's vectors take (`AMPUP_MEMORY_INDEX_TAIL_VECTORS_BYTES`): [`TAIL_CACHE_MAX`] at 6 KB each,
+/// or a fiftieth of the container's memory if that is less.
+fn tail_cache_bytes() -> usize {
+    static BYTES: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
+        index_knob(
+            "TAIL_VECTORS_BYTES",
+            crate::metrics::sized(TAIL_CACHE_MAX * (6 << 10), 0.02),
+        )
+    });
+    *BYTES
+}
+
+/// The bytes a vector kept by its text takes in memory, about: the text, the floats and the map's entry.
+pub fn vector_bytes(text: &str, v: &[f32]) -> usize {
+    text.len() + std::mem::size_of_val(v) + 64
+}
+
+/// A cap on a cache of index rows ([`rows::RowCache`]) in rows and bytes: the rows from
+/// `AMPUP_MEMORY_INDEX_<rows_knob>` (else `rows`), the bytes from `AMPUP_MEMORY_INDEX_<rows_knob>_BYTES`, else those
+/// rows at `per_row` bytes each, or `share` of the container's memory if that is less ([`crate::metrics::sized`]).
+/// Rows of about `per_row` behave as the row cap alone did; larger ones are held within the bytes.
+pub(crate) fn rows_cap(rows_knob: &str, rows: usize, per_row: usize, share: f64) -> (usize, usize) {
+    let rows = index_knob(rows_knob, rows);
+    let bytes = index_knob(
+        &format!("{rows_knob}_BYTES"),
+        crate::metrics::sized(rows.saturating_mul(per_row), share),
+    );
+    (rows, bytes)
+}
 /// Held by the search embedding tail text the cache lacks, so searches that arrive meanwhile wait
 /// for its vectors instead of each embedding the same text.
 static TAIL_EMBEDDING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
@@ -174,7 +207,8 @@ static TAIL_EMBEDDING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
 pub async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
     // What's cached now, copied: a search may clear the cache while another embeds.
     let cached = |texts: &[String]| -> (HashMap<String, Vec<f32>>, Vec<String>) {
-        let cache = TAIL_CACHE.lock().unwrap();
+        let guard = TAIL_CACHE.lock().unwrap();
+        let cache = &guard.0;
         let have: HashMap<String, Vec<f32>> = texts
             .iter()
             .filter_map(|t| cache.get(t).map(|v| (t.clone(), v.clone())))
@@ -199,11 +233,19 @@ pub async fn embed_tail(texts: &[String]) -> Result<Vec<Vec<f32>>> {
             .cloned()
             .zip(embed(missing.clone()).await?)
             .collect();
-        let mut cache = TAIL_CACHE.lock().unwrap();
-        if cache.len() + fresh.len() > TAIL_CACHE_MAX {
+        let mut guard = TAIL_CACHE.lock().unwrap();
+        let (cache, bytes) = &mut *guard;
+        let adding: usize = fresh.iter().map(|(t, v)| vector_bytes(t, v)).sum();
+        if cache.len() + fresh.len() > TAIL_CACHE_MAX || *bytes + adding > tail_cache_bytes() {
             cache.clear();
+            *bytes = 0;
         }
-        cache.extend(fresh.iter().map(|(t, v)| (t.clone(), v.clone())));
+        for (t, v) in &fresh {
+            if let Some(old) = cache.insert(t.clone(), v.clone()) {
+                *bytes = bytes.saturating_sub(vector_bytes(t, &old));
+            }
+            *bytes += vector_bytes(t, v);
+        }
         have.extend(fresh);
     }
     Ok(texts.iter().map(|t| have[t].clone()).collect())
@@ -1578,41 +1620,70 @@ fn new_caches() {
 /// open fact and passage indexes, decoded index rows, flat-scanned embeddings and query vectors.
 pub fn memory_report() -> String {
     let (passage_open, passage_rows) = passages::held();
+    let passage_bytes = passages::held_bytes();
     let (flat_parts, flat_bytes) = rows::flat_held();
     let ((tail_eps, tail_bytes), (stems, stem_bytes), titles) = passages::tail_held();
     let (tail_vecs, tail_vec_bytes) = {
         let t = TAIL_CACHE.lock().unwrap();
-        let bytes: usize = t.iter().map(|(k, v)| k.len() + v.len() * 4).sum();
-        (t.len(), bytes)
+        (t.0.len(), t.1)
     };
+    let lance = session().size_bytes() as usize;
+    let (fact_vecs, fact_vec_bytes) = (FACT_VECS.len(), FACT_VECS.bytes());
+    let (keyed, keyed_bytes) = (KEYED_ROWS.len(), KEYED_ROWS.bytes());
+    let (whole_rows, whole_bytes) = KEYED_ROWS.resident();
+    crate::metrics::LANCE_CACHE_BYTES.set(lance as i64);
+    for (holder, bytes) in [
+        ("lance caches", lance),
+        ("fact vectors", fact_vec_bytes),
+        ("keyed rows", keyed_bytes),
+        ("fact rows held whole", whole_bytes),
+        ("passage rows", passage_bytes.0),
+        ("passage texts", passage_bytes.1),
+        ("passage occurrences", passage_bytes.2),
+        ("flat vectors", flat_bytes),
+        ("tail vectors", tail_vec_bytes),
+        ("tail chunks", tail_bytes),
+        ("tail stems", stem_bytes),
+    ] {
+        crate::metrics::sized_part(holder, bytes);
+    }
     // The index cache's own count beside the session's measured size (index and metadata caches together): the
-    // weight it holds against its capacity, and of it what vector partitions reserve that Lance doesn't count.
+    // weight it holds against its capacity, by kind, and of it what vector partitions reserve that Lance doesn't
+    // count.
     let index = INDEX_CACHE
         .read()
         .unwrap()
         .as_ref()
         .map(|c| c.held())
         .map_or(String::new(), |h| {
+            let [vector, state, fts, scalar, other] = h.by_kind.map(|b| b >> 20);
             format!(
-                " (index {} of {} MB in {} entries, {} vector partitions reserving {} MB of it)",
+                " (index {} of {} MB in {} entries: vector {vector} MB ({} partitions, largest {} MB, {} MB of it \
+                 reserved), vector states {state} MB, fts {fts} MB, scalar {scalar} MB, other {other} MB; {} entries \
+                 ({} MB) evicted since start)",
                 h.weight >> 20,
                 h.capacity >> 20,
                 h.entries,
                 h.partitions,
-                h.partitions_unseen >> 20
+                h.largest_partition >> 20,
+                h.partitions_unseen >> 20,
+                h.evicted,
+                h.evicted_bytes >> 20
             )
         });
     format!(
-        "lance caches {} MB{index}, open indexes {} fact + {passage_open} passage, index rows {} fact + {} keyed + \
-         {passage_rows} passage, held whole {} fact rows {} MB, flat vectors {flat_parts} parts {} MB, tail vectors \
-         {tail_vecs} ({} MB), tail chunks {tail_eps} episodes ({} MB), tail stems {stems} ({} MB), titles {titles}, \
-         query vectors {}",
-        session().size_bytes() >> 20,
+        "lance caches {} MB{index}, open indexes {} fact + {passage_open} passage, index rows {fact_vecs} fact ({} MB) \
+         + {keyed} keyed ({} MB) + {passage_rows} passage ({} MB rows, {} MB texts, {} MB occurrences), held whole \
+         {whole_rows} fact rows {} MB, flat vectors {flat_parts} parts {} MB, tail vectors {tail_vecs} ({} MB), tail \
+         chunks {tail_eps} episodes ({} MB), tail stems {stems} ({} MB), titles {titles}, query vectors {}",
+        lance >> 20,
         OPEN.lock().unwrap().len(),
-        FACT_VECS.len(),
-        KEYED_ROWS.len(),
-        KEYED_ROWS.resident().0,
-        KEYED_ROWS.resident().1 >> 20,
+        fact_vec_bytes >> 20,
+        keyed_bytes >> 20,
+        passage_bytes.0 >> 20,
+        passage_bytes.1 >> 20,
+        passage_bytes.2 >> 20,
+        whole_bytes >> 20,
         flat_bytes >> 20,
         tail_vec_bytes >> 20,
         tail_bytes >> 20,
@@ -1833,6 +1904,14 @@ pub enum Tidy {
 /// partitions (no training, unlike a rebuild) and compaction runs one task at a time, so neither needs the
 /// memory a rebuild does.
 ///
+/// The vector index keeps one delta beside its settled segment (`AMPUP_MEMORY_INDEX_MAX_VECTOR_SEGMENTS`, 2): a
+/// second is merged into the first at once. A search probes every partition of every segment, and each partition a segment has is a cache entry
+/// carrying room for 1,024 chunks however few rows it holds (`cache::unseen_bytes`, about 250 KB): a delta
+/// of a few dozen rows over 644 partitions weighed 160 MB in the index cache, and four of them, as an index
+/// waited to merge, 640 MB beside the settled segment, each read from object storage partition by partition on
+/// its first search. Merging the deltas rewrites only their own rows (the settled segment is left alone), a few
+/// seconds at most.
+///
 /// An update's tidy leaves each index's settled segment ([`settled_segments`]: the largest, which the last night's
 /// merged everything into) and the files it covers alone: it merges the newer deltas into one beside it and
 /// compacts only files no settled segment covers. Merging the settled segment too rewrote the whole index every few updates (a production deployment's vector
@@ -1911,9 +1990,14 @@ pub(crate) async fn tidy(ds: &mut Dataset, how: Tidy) -> Result<(usize, bool)> {
         );
     }
     if how == Tidy::Update {
-        let most = index_knob("MAX_DELTAS", 4);
+        // Segments an index may have before its newest are merged, the settled one counted.
+        let (most, most_vec) = (
+            index_knob("MAX_DELTAS", 4),
+            index_knob("MAX_VECTOR_SEGMENTS", 2).max(2),
+        );
         let settled_at = settled_segments(ds).await?;
         for (name, n) in segments(ds).await? {
+            let most = if name == "vec" { most_vec } else { most };
             // Lance merges only the newest segments. With the settled one first, the deltas after it once there are
             // too many; with segments before it (theirs mostly rows cleared since), all of them, once.
             match settled_at.get(&name).map_or(0, |(at, _)| *at) {
@@ -3003,11 +3087,13 @@ const FACT_COLUMNS: &[&str] = &[
     "tags",
 ];
 
-/// A fact row of an index part, decoded: its data file, commit, the fact and its embedding.
+/// A fact row of an index part, decoded: its data file, commit, the fact and its embedding. The data file and commit
+/// are held once per batch decoded, and the fact is shared with the facts table's decoded rows when they hold the same
+/// row ([`crate::fact_rows::share`]).
 struct FactRow {
-    file: String,
-    commit: String,
-    fact: Fact,
+    file: Arc<str>,
+    commit: Arc<str>,
+    fact: Arc<Fact>,
     vec: Option<Vec<f32>>,
 }
 
@@ -3070,11 +3156,14 @@ mod candidate_tests;
 /// its stored embedding. The rest of such a row comes from [`KEYED_ROWS`], so only this one column is read from
 /// storage for it (a take reads each column apart: on a production deployment a take of every column cost about what
 /// one without the embedding did). 6 KB each at 1536 dimensions, so at most a few hundred MB.
-/// `AMPUP_MEMORY_INDEX_FACT_ROWS` overrides.
+/// `AMPUP_MEMORY_INDEX_FACT_ROWS` overrides the rows, `AMPUP_MEMORY_INDEX_FACT_ROWS_BYTES` the bytes (by default those
+/// rows at 6 KB, or 3% of the container's memory if that is less: [`rows_cap`]).
 const FACT_ROWS_MAX: usize = 100_000;
 
-static FACT_VECS: std::sync::LazyLock<rows::RowCache<Vec<f32>>> =
-    std::sync::LazyLock::new(|| rows::RowCache::new(index_knob("FACT_ROWS", FACT_ROWS_MAX)));
+static FACT_VECS: std::sync::LazyLock<rows::RowCache<Vec<f32>>> = std::sync::LazyLock::new(|| {
+    let (rows, bytes) = rows_cap("FACT_ROWS", FACT_ROWS_MAX, 6 << 10, 0.03);
+    rows::RowCache::new(rows, bytes, |v| std::mem::size_of_val(v.as_slice()) + 72)
+});
 
 /// Whether a search's keyword hits in an index part are scored by vector from the part's vector index rather than
 /// from their stored embeddings (`AMPUP_MEMORY_RANK_KEYWORD_VECS_FROM_INDEX`, on): only a part with a vector index.
@@ -3157,13 +3246,16 @@ fn decode_vecs(b: &RecordBatch) -> Result<Vec<Vec<f32>>> {
         .collect())
 }
 
-/// The bytes a decoded fact row takes in memory, about (its strings and lists, and the row itself).
+/// The bytes a decoded fact row takes in memory, about (its fact's strings and lists, the fact, and the row itself; its
+/// data file and commit are each held once for many rows). A fact shared with the facts table's decoded rows is
+/// counted here in full, and not there ([`crate::fact_rows`]), so that it counts once.
 fn row_bytes(r: &FactRow) -> usize {
     let f = &r.fact;
     let opt = |s: &Option<String>| s.as_ref().map_or(0, |s| s.capacity());
     std::mem::size_of::<FactRow>()
-        + r.file.capacity()
-        + r.commit.capacity()
+        // The fact's allocation, with the Arc's counts.
+        + std::mem::size_of::<Fact>()
+        + 16
         + f.fact_id.capacity()
         + f.entity.capacity()
         + f.predicate.capacity()
@@ -3199,11 +3291,24 @@ fn hold_rows(ds: &Dataset) {
 }
 
 fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
-    let file = crate::strings(b, "data_file");
+    // Each data file once for the batch: a row's is its whole key (path and delete files).
+    let mut files: HashMap<String, Arc<str>> = HashMap::new();
+    let file: Vec<Arc<str>> = crate::strings(b, "data_file")
+        .into_iter()
+        .map(|f| match files.get(&f) {
+            Some(held) => held.clone(),
+            None => {
+                let held: Arc<str> = Arc::from(f.as_str());
+                files.insert(f, held.clone());
+                held
+            }
+        })
+        .collect();
     let vecs = b
         .column_by_name("vec")
         .map(|c| c.as_fixed_size_list().clone());
-    Ok(crate::decode_facts(b, "sources")
+    let (rows, _) = crate::fact_rows::share(crate::decode_facts(b, "sources"));
+    Ok(rows
         .into_iter()
         .enumerate()
         .map(|(i, (commit, fact))| FactRow {
@@ -3223,7 +3328,9 @@ fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
 /// Fact rows read by an entity's, a key's or some facts' ids ([`keyed`] scans, [`key_lookup`]), and a search's
 /// candidates (the rows a ranked list names, [`ranked`]), without the embedding: a search's groups read every fact of
 /// their entities, thousands for a big deal, and the embedding, which only ranking uses, is most of a row (a few KB
-/// of about 4). About 1 KB each, so at most a few hundred MB. `AMPUP_MEMORY_INDEX_KEYED_ROWS` overrides.
+/// of about 4). About 1 KB each, so at most a few hundred MB. `AMPUP_MEMORY_INDEX_KEYED_ROWS` overrides the rows,
+/// `AMPUP_MEMORY_INDEX_KEYED_ROWS_BYTES` the bytes (by default those rows at 1 KB, or 2% of the container's memory if
+/// that is less: [`rows_cap`]).
 ///
 /// Each index part a read reaches is also held whole ([`hold_rows`], within [`resident_budget`]): its fragments read
 /// once, in order, in the background, and then every row of the part is answered from memory. A search's rows are a
@@ -3235,8 +3342,10 @@ fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
 /// next hold; deleting an index clears it all ([`forget_cached`]).
 const KEYED_ROWS_MAX: usize = 200_000;
 
-static KEYED_ROWS: std::sync::LazyLock<rows::RowCache<FactRow>> =
-    std::sync::LazyLock::new(|| rows::RowCache::new(index_knob("KEYED_ROWS", KEYED_ROWS_MAX)));
+static KEYED_ROWS: std::sync::LazyLock<rows::RowCache<FactRow>> = std::sync::LazyLock::new(|| {
+    let (rows, bytes) = rows_cap("KEYED_ROWS", KEYED_ROWS_MAX, 1 << 10, 0.02);
+    rows::RowCache::new(rows, bytes, row_bytes)
+});
 
 /// The rows `ids` of index part `ds` without their embeddings (see [`KEYED_ROWS`]), by id.
 async fn keyed_rows(ds: &Dataset, ids: Vec<u64>) -> Result<HashMap<u64, Arc<FactRow>>> {
@@ -3304,6 +3413,16 @@ fn keyed(filter: &Filter) -> bool {
     }
 }
 
+/// The episodes a row must cite to match `filter`: its own [`Filter::Cites`], or one of the conditions it ands
+/// together. None where citing isn't required of every match (under an `Or` or a `Not`).
+fn cites_of(filter: &Filter) -> Option<&Cited> {
+    match filter {
+        Filter::Cites(c) => Some(c),
+        Filter::And(fs) => fs.iter().find_map(cites_of),
+        _ => None,
+    }
+}
+
 /// Every fact row matching `filter`, as (commit id, fact), before visibility filtering: from the
 /// index (the filter as a prefilter, served by its scalar indexes) for files it holds that are
 /// still current, and from the unindexed tail in memory. With `history`, superseded rows (the
@@ -3332,8 +3451,10 @@ pub async fn scan_each(
     mut each: impl FnMut(String, Fact),
 ) -> Result<()> {
     let index = open_cached(store, scope).await?;
+    crate::phases::mark("fact index open");
     let (current, tail) = store.fact_files(scope, &index.held).await?;
     let current = index.trusted(current);
+    crate::phases::mark("fact files listed");
     let sql = filter.to_sql();
     let parts = [Some(&index.open), history.then_some(&index.closed)];
     for ds in parts.into_iter().flatten().flatten() {
@@ -3348,8 +3469,62 @@ pub async fn scan_each(
             let rows = keyed_rows(ds, ids.clone()).await?;
             for id in &ids {
                 let r = &rows[id];
-                if current.contains(&r.file) && filter.matches(&r.fact) {
-                    each(r.commit.clone(), r.fact.clone());
+                if current.contains(&*r.file) && filter.matches(&r.fact) {
+                    each(r.commit.to_string(), Fact::clone(&r.fact));
+                }
+            }
+            continue;
+        }
+        if let Some(cited) = cites_of(filter) {
+            // The part's rows are held whole once read ([`hold_rows`]): the citing ones are looked up in memory by the
+            // episodes they cite, not found by a scan of the part's `sources` or a pass over every row held.
+            let ids: HashSet<&str> = cited.ids.iter().map(String::as_str).collect();
+            if let Some(rows) =
+                KEYED_ROWS.whole_by_key(ds, &ids, |r| r.fact.source_episodes.as_slice())
+            {
+                crate::phases::mark("cited rows held");
+                for (_, r) in &rows {
+                    if current.contains(&*r.file) && filter.matches(&r.fact) {
+                        each(r.commit.to_string(), Fact::clone(&r.fact));
+                    }
+                }
+                continue;
+            }
+            // SQL can't say "cites one of these episodes" (its `sources` is a list in a string), so the prefilter
+            // passes every row and each would be decoded whole to be checked: every fact of a large org, 20-30 s for
+            // a person's own facts (`browse facts` with `source`). Only `sources` is read instead, the citing rows
+            // picked out here, and just those taken (from memory, as [`keyed`] scans' are).
+            let mut scan = ds.scan();
+            scan.filter(&sql)?.project(&["sources"])?.with_row_id();
+            let mut batches = scan.try_into_stream().await?;
+            let mut ids = vec![];
+            while let Some(b) = batches.try_next().await? {
+                let (Some(sources), Some(row)) = (
+                    b.column_by_name("sources")
+                        .map(|c| c.as_string::<i32>().clone()),
+                    b.column_by_name("_rowid").and_then(|c| {
+                        c.as_any()
+                            .downcast_ref::<arrow_array::UInt64Array>()
+                            .cloned()
+                    }),
+                ) else {
+                    anyhow::bail!("a scan of sources returned no sources or row ids");
+                };
+                for i in 0..b.num_rows() {
+                    if !sources.is_null(i)
+                        && sources.value(i).split(',').any(|e| cited.ids.contains(e))
+                    {
+                        ids.push(row.value(i));
+                    }
+                }
+            }
+            crate::phases::mark("sources scanned");
+            let rows = keyed_rows(ds, ids.clone()).await?;
+            crate::phases::mark("cited rows taken");
+            for id in &ids {
+                let r = &rows[id];
+                if current.contains(&*r.file) && filter.matches(&r.fact) {
+                    each(r.commit.to_string(), Fact::clone(&r.fact));
                 }
             }
             continue;
@@ -3378,6 +3553,7 @@ pub async fn scan_each(
             }
         }
     }
+    crate::phases::mark("fact tail read");
     Ok(())
 }
 
@@ -3916,19 +4092,66 @@ pub async fn search(
 /// (the visibility state), the embedding model, and the fact and passage indexes with their index files: one
 /// query of each, for row ids only, so no row is read for anyone.
 pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
-    match warm_once(store, scope).await {
+    warming(store, scope, true).await
+}
+
+/// [`warm`] without the index probes and the passages' warm-up: main's state is pinned, newer index versions are
+/// opened and the tail is embedded, but no index file is read into the index cache. For a keep-warm round against a
+/// full cache, where what the probes load evicts what searches hold.
+pub async fn warm_unprobed(store: &Store, scope: &Scope) -> Result<()> {
+    warming(store, scope, false).await
+}
+
+async fn warming(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
+    let before = index_cache_churn();
+    let warmed = warm_inner(store, scope, probes).await;
+    // A warm against a full index cache evicts what other reads hold to load what it reads: said, at most once a
+    // minute, so the memory log shows the churn.
+    if let (Some((_, _, n0, b0)), Some((weight, capacity, n1, b1))) = (before, index_cache_churn())
+        && n1 > n0
+    {
+        static SAID: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+        let mut said = SAID.lock().unwrap();
+        if said.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(60)) {
+            *said = Some(std::time::Instant::now());
+            eprintln!(
+                "warm {scope}: the index cache is full ({} of {} MB): {} entries ({} MB) were evicted while it ran",
+                weight >> 20,
+                capacity >> 20,
+                n1 - n0,
+                (b1 - b0) >> 20
+            );
+        }
+    }
+    warmed
+}
+
+/// The shared index cache's weight and capacity, and the entries (and bytes) it evicted since the process started:
+/// cheap, for a round of work to see what it evicted.
+pub fn index_cache_churn() -> Option<(usize, usize, u64, u64)> {
+    INDEX_CACHE.read().unwrap().as_ref().map(|c| c.churn())
+}
+
+/// Whether the shared index cache is full: within a twentieth of its capacity, so anything more read into it
+/// evicts something held.
+pub fn index_cache_full() -> bool {
+    index_cache_churn().is_some_and(|(weight, capacity, _, _)| weight >= capacity - capacity / 20)
+}
+
+async fn warm_inner(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
+    match warm_once(store, scope, probes).await {
         // Handles to versions since dropped are opened again, and the touch tried once more.
         Err(e)
             if reload_if_missing(store, scope, &e)
                 | passages::reload_if_missing(store, scope, &e) =>
         {
-            warm_once(store, scope).await
+            warm_once(store, scope, probes).await
         }
         r => r,
     }
 }
 
-async fn warm_once(store: &Store, scope: &Scope) -> Result<()> {
+async fn warm_once(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
     let running = crate::running::running(format!("warm {scope}: main's state"));
     store.pin(scope, crate::MAIN).await?;
     // A loop's touch steps aside between its parts while an interactive read is under way (`crate::priority`).
@@ -3954,6 +4177,9 @@ async fn warm_once(store: &Store, scope: &Scope) -> Result<()> {
         if !texts.is_empty() && texts.len() <= TAIL_EMBED_MAX {
             crate::log_org::with(scope.org_name(), embed_tail_or_none(&texts)).await;
         }
+    }
+    if !probes {
+        return Ok(());
     }
     let keyword = keyword_queries(&fact_terms(query), false, None)?;
     for ds in [&index.open, &index.closed].into_iter().flatten() {
@@ -4418,15 +4644,20 @@ async fn ranked(
             (None, true) => "flat".to_string(),
             (None, false) => "vector".to_string(),
         };
-        let ids = match flat {
+        let mut ids = match flat {
             Some(ids) => ids,
             None => rows::ids(scan).await?,
         };
+        let unheld = rows::keep_held(ds, &mut ids);
         if let Ok(mut l) = slow.lists.lock() {
             l.push(format!(
-                "part {part} {how} {} ms {} rows",
+                "part {part} {how} {} ms {} rows{}",
                 t.elapsed().as_millis(),
-                ids.len()
+                ids.len(),
+                match unheld {
+                    0 => String::new(),
+                    n => format!(" ({n} in fragments the part no longer has, dropped)"),
+                }
             ));
         }
         Ok(ids)
@@ -4801,7 +5032,7 @@ async fn ranked(
     let take = |rows: &[(Arc<FactRow>, Option<f32>)], signal: Option<usize>| {
         let mut prepared = prepared.lock().unwrap();
         for (row, x) in rows {
-            if !current.contains(&row.file) {
+            if !current.contains(&*row.file) {
                 continue;
             }
             let known = known.get(&(Arc::as_ptr(row) as usize)).copied();
@@ -5471,8 +5702,8 @@ pub async fn key_lookup(store: &Store, scope: &Scope, key: Key<'_>) -> Result<Ve
             let r = &rows[id];
             // Re-check the real fields: a value containing the separator could otherwise
             // make one key column value collide with another key's.
-            if current.contains(&r.file) && key.matches(&r.fact) {
-                out.push((r.commit.clone(), r.fact.clone()));
+            if current.contains(&*r.file) && key.matches(&r.fact) {
+                out.push((r.commit.to_string(), Fact::clone(&r.fact)));
             }
         }
     }
@@ -5606,7 +5837,7 @@ pub async fn drop_namespace_index(store: &Store, ns: &str) -> Result<()> {
         "bad namespace {ns:?}"
     );
     let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
-    TAIL_CACHE.lock().unwrap().clear();
+    *TAIL_CACHE.lock().unwrap() = Default::default();
     remove_dir(&dir).await
 }
 

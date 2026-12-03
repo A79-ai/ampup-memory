@@ -136,16 +136,37 @@ pub(super) async fn run(ask: Ask) -> Result<Value> {
         crate::hook::index::notes_prompt(&ask.items)?,
         crate::hook::index::notes_schema()
     );
-    let body = json!({"messages": [{"role": "user", "content": prompt}], "max_tokens": 6000,
+    let body = json!({"messages": [{"role": "user", "content": prompt}], "max_tokens": 8000,
                       "usage": {"include": true}});
-    let v = cx.chat(body).await?;
-    let reply = v["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or_default();
+    // A reply that holds no notes (cut off, or prose around broken JSON) is asked once more before giving up; its
+    // length and why it ended are logged, so a failure says why.
+    let mut tries = 0;
+    let (v, notes) = loop {
+        tries += 1;
+        let v = cx.chat(body.clone()).await?;
+        let reply = v["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or_default();
+        if let Some(n) = json_object(reply).and_then(|o| o["notes"].as_array().cloned()) {
+            break (v, n);
+        }
+        // Its shape only: the reply is written from people's sessions, so its text stays out of the log.
+        eprintln!(
+            "index notes: try {tries}: no notes in the model's reply ({} chars, finish {}, {})",
+            reply.chars().count(),
+            v["choices"][0]["finish_reason"],
+            if reply.contains('{') {
+                "has a brace"
+            } else {
+                "no JSON"
+            }
+        );
+        if tries == 2 {
+            anyhow::bail!("the model answered no notes");
+        }
+    };
     // Only notes for repeats asked, each with only a note's fields, cut to size: the answer is notes, nothing else.
-    let notes: Vec<Value> = json_object(reply)
-        .and_then(|o| o["notes"].as_array().cloned())
-        .ok_or_else(|| anyhow::anyhow!("the model answered no notes"))?
+    let notes: Vec<Value> = notes
         .iter()
         .filter_map(|n| {
             let id = n["id"]
@@ -189,8 +210,14 @@ pub(super) async fn run(ask: Ask) -> Result<Value> {
     }))
 }
 
-/// The JSON object in a model's reply, which may wrap it in prose or a code fence.
+/// The JSON object in a model's reply, which may wrap it in prose or a code fence: the first `{` from which one whole
+/// object parses, whatever follows it.
 fn json_object(reply: &str) -> Option<Value> {
-    let (a, b) = (reply.find('{')?, reply.rfind('}')?);
-    serde_json::from_str(reply.get(a..=b)?).ok()
+    reply.match_indices('{').find_map(|(a, _)| {
+        serde_json::Deserializer::from_str(&reply[a..])
+            .into_iter::<Value>()
+            .next()?
+            .ok()
+            .filter(Value::is_object)
+    })
 }
