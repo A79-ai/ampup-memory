@@ -13,8 +13,9 @@
 #   AMPUP_MEMORY_REPO         the GitHub repository whose releases to install (default: A79-ai/ampup-memory), for a
 #                             fork
 #   AMPUP_MEMORY_INSTALL_FROM a directory holding the release's files, instead of downloading them (for tests)
-#   GITHUB_TOKEN              optional, and only sent to GitHub's API when looking up the newest release: without it
-#                             the API allows 60 lookups an hour from one address
+#   GITHUB_TOKEN              optional, and only sent to GitHub's API, which the newest release is looked up with when
+#                             the releases feed doesn't name it: without it the API allows 60 lookups an hour from one
+#                             address
 #
 # Each is read by its old name too (MEMSTORE_INSTALL, MEMSTORE_VERSION, ...), the new one winning where both are set.
 # Beside each binary goes a link by its name from before the rename (`memstore` to `ampup-memory`, `memstore-client`
@@ -83,6 +84,44 @@ api() {
   fi
 }
 
+# The releases page's feed: the last ten releases, newest first. It is a page, not the API, so it has no hourly limit
+# per address.
+feed() {
+  url=https://github.com/$repo/releases.atom
+  if command -v curl >/dev/null; then
+    curl -fsSL --retry 3 --max-time 20 "$url"
+  else
+    wget -q -T 20 -O - "$url"
+  fi 2>/dev/null
+}
+
+# The tags the feed names that start with $1 and then a digit (v: the server's, not client-v), highest version first.
+feed_tags() {
+  feed | sed -En "s#.*/releases/tag/$1([0-9][0-9.]*)\".*#\\1#p" |
+    sort -u -t. -k1,1nr -k2,2nr -k3,3nr | sed "s/^/$1/"
+}
+
+# Whether release $1 has file $2: GitHub answers a release's file with a redirect to it, and 404 without one (as
+# while a release's builds are still being uploaded).
+has() {
+  url=https://github.com/$repo/releases/download/$1/$2
+  if command -v curl >/dev/null; then
+    curl -fsI --max-time 20 "$url" >/dev/null 2>&1
+  else
+    wget -q -S --spider --max-redirect=0 -T 20 "$url" 2>&1 | grep -q ' 302'
+  fi
+}
+
+# The newest release in the feed whose tag starts with $1 and that has $2 or $3.
+feed_newest() {
+  for tag in $(feed_tags "$1"); do
+    if has "$tag" "$2" || has "$tag" "$3"; then
+      echo "$tag"
+      return 0
+    fi
+  done
+}
+
 # The release tags whose assets include $2 or $3 (its name before the rename), among releases whose tag starts with
 # $1, newest first, read from a releases listing on stdin. No jq: each asset's download URL names its tag
 # (.../releases/download/<tag>/<asset>).
@@ -101,18 +140,26 @@ if [ -n "$from" ]; then
   }
 else
   if [ -z "$version" ]; then
-    # No version given: the newest release of its kind with a build for this machine, a pre-release too (GitHub's
-    # own "latest" skips those). Clients are released as client-v*, the server as v*; a server release from before
-    # the split has the client too.
-    releases=$(api "repos/$repo/releases?per_page=100") || {
-      echo "couldn't list $repo's releases on GitHub: is the repository public, and spelled right (AMPUP_MEMORY_REPO)? Over GitHub's unauthenticated limit (60 lookups an hour), set GITHUB_TOKEN or name a release with AMPUP_MEMORY_VERSION" >&2
-      exit 1
-    }
+    # No version given: the newest release of its kind with a build for this machine. Clients are released as
+    # client-v*, the server as v*. From the releases feed first, which no hourly limit stops; from GitHub's API only
+    # when the feed names none (ten releases of the other kind since, or the feed unreachable). The API's listing
+    # takes a pre-release too, and a server release from before the split, which has the client too.
     if [ "$kind" = client ]; then
-      version=$(printf '%s\n' "$releases" | tags_with client-v "$asset" "$old_asset" | head -n1)
-      [ -n "$version" ] || version=$(printf '%s\n' "$releases" | tags_with v "$full" "$old_full" | head -n1)
+      version=$(feed_newest client-v "$asset" "$old_asset")
     else
-      version=$(printf '%s\n' "$releases" | tags_with v "$asset" "$old_asset" | head -n1)
+      version=$(feed_newest v "$asset" "$old_asset")
+    fi
+    if [ -z "$version" ]; then
+      releases=$(api "repos/$repo/releases?per_page=100") || {
+        echo "couldn't find $repo's newest release: its releases feed (https://github.com/$repo/releases.atom) named none with $asset, and GitHub's API refused the listing. Is the repository public, and spelled right (AMPUP_MEMORY_REPO)? Over GitHub's unauthenticated limit (60 lookups an hour), set GITHUB_TOKEN or name a release with AMPUP_MEMORY_VERSION" >&2
+        exit 1
+      }
+      if [ "$kind" = client ]; then
+        version=$(printf '%s\n' "$releases" | tags_with client-v "$asset" "$old_asset" | head -n1)
+        [ -n "$version" ] || version=$(printf '%s\n' "$releases" | tags_with v "$full" "$old_full" | head -n1)
+      else
+        version=$(printf '%s\n' "$releases" | tags_with v "$asset" "$old_asset" | head -n1)
+      fi
     fi
     [ -n "$version" ] || {
       echo "$repo has no release with $asset yet (https://github.com/$repo/releases): build from source instead, as CONTRIBUTING.md describes (cargo build --release)" >&2
