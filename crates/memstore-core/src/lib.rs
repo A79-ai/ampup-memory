@@ -1948,6 +1948,45 @@ fn added_batches<'a>(was: &[RecordBatch], now: &'a [RecordBatch]) -> Option<Vec<
     )
 }
 
+/// The retractions table's place in a [`VisStamp`].
+const RETRACTED: usize = 5;
+
+/// Whether all that the side table `now` holds past `was` is rows of commits the ledger `ledger` holds none of yet:
+/// rows written ahead of their commit, which can land seconds later (a retirement waits for its owner check
+/// between the two). A build reads a retraction only through the commits its ledger holds ([`retracted`],
+/// [`retracted_writes`]), so a build of `now` with this ledger gives what one of `was` gives; once the commit lands
+/// it is a new commit, whose rows count then ([`SIDE_COMMITTED`]). False when a row of `was` is gone (the table
+/// rewritten) or a row's commit can't be read.
+fn only_uncommitted_rows(was: &[RecordBatch], now: &[RecordBatch], ledger: &[RecordBatch]) -> bool {
+    let Some(added) = added_batches(was, now) else {
+        return false;
+    };
+    let commits_of = |b: &RecordBatch| {
+        b.column_by_name("commit_id")
+            .and_then(|c| c.as_string_opt::<i32>())
+            .cloned()
+    };
+    let mut pending: HashSet<String> = HashSet::new();
+    for b in added {
+        let Some(c) = commits_of(b) else {
+            return false;
+        };
+        for i in 0..c.len() {
+            if c.is_null(i) {
+                return false;
+            }
+            pending.insert(c.value(i).to_string());
+        }
+    }
+    // Any scope's row counts: this one's alone would do, but a commit named anywhere isn't waited for.
+    pending.is_empty()
+        || ledger.iter().all(|b| {
+            commits_of(b).is_some_and(|c| {
+                (0..c.len()).all(|i| c.is_null(i) || !pending.contains(c.value(i)))
+            })
+        })
+}
+
 /// [`Store::scope_ledger_label`] of `ns`'s rows in `batches`: `<rows>:<sha256>`, the SHA-256 over each row's own
 /// SHA-256 (every column, each length-prefixed, a null marked apart from any value), sorted.
 fn scope_ledger_label(batches: &[RecordBatch], ns: &str) -> String {
@@ -2256,7 +2295,8 @@ impl Vis {
     /// `now` is served it; or, when what changed only adds memory, so the state may be served until the next is
     /// built, what was added ([`Added`]). Memory is taken away by a forget or a narrowed ACL (an episode written again), a delete, a
     /// closure, a retention or schema change (a side table), a merge (another branch's commits), or a table
-    /// rewritten; anything the state can't tell apart from those counts as one.
+    /// rewritten; anything the state can't tell apart from those counts as one. A retraction written ahead of its
+    /// commit takes nothing away until the commit lands ([`only_uncommitted_rows`]).
     fn only_added(
         &self,
         ns: &str,
@@ -2278,10 +2318,11 @@ impl Vis {
         endings: bool,
     ) -> std::result::Result<Added, &'static str> {
         let counted = |i: &usize| !(endings && ENDINGS.contains(i));
-        if let Some(i) = (2..8)
-            .filter(counted)
-            .find(|&i| !Arc::ptr_eq(&built_from[i], &now[i]))
-        {
+        // Retraction rows written ahead of their commit take nothing away yet: the commit, when it lands, does.
+        if let Some(i) = (2..8).filter(counted).find(|&i| {
+            !Arc::ptr_eq(&built_from[i], &now[i])
+                && !(i == RETRACTED && only_uncommitted_rows(&built_from[i], &now[i], &now[0]))
+        }) {
             return Err(SIDE_WRITTEN[i - 2]);
         }
         // Those let through only grew: one rewritten (rows taken out of it) is a removal like any other.
@@ -2550,7 +2591,8 @@ impl Vis {
     /// for what takes memory away (a delete, a retraction, a narrowed ACL, retention: main's word holds on every
     /// branch), so what main did since counts, not only the branch's own commits. It is the same state when:
     /// no side table changed (so no closure, retraction, retention, schema, quote or decision, nor one written
-    /// before its commit landed); the ledger and episodes were only appended to; none of the scope's new commits
+    /// before its commit landed), but for retraction rows whose commit isn't in the ledger yet
+    /// ([`only_uncommitted_rows`]); the ledger and episodes were only appended to; none of the scope's new commits
     /// is on this branch; each new commit on main follows only main's commits (no merge brings another branch's
     /// commits to main, where its deletes would hold here); and no new episode row is one of a commit this state
     /// holds (read after its commit), is one this state knows under readers other than those it holds it under (a
@@ -2563,7 +2605,10 @@ impl Vis {
         built_from: &[Arc<Vec<RecordBatch>>; 8],
         now: &[Arc<Vec<RecordBatch>>; 8],
     ) -> std::result::Result<(), &'static str> {
-        if let Some(i) = (2..8).find(|&i| !Arc::ptr_eq(&built_from[i], &now[i])) {
+        if let Some(i) = (2..8).find(|&i| {
+            !Arc::ptr_eq(&built_from[i], &now[i])
+                && !(i == RETRACTED && only_uncommitted_rows(&built_from[i], &now[i], &now[0]))
+        }) {
             return Err(SIDE_WRITTEN[i - 2]);
         }
         let Some(ledger) = added_batches(&built_from[0], &now[0]) else {
