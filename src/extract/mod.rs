@@ -1483,6 +1483,8 @@ impl Extractor {
             self.send(&url, &body, key.as_deref()).await?
         };
         let latency = asked.elapsed().as_millis() as u64;
+        // How long the model itself took (not the model-call cache): routing's waits on it follow.
+        crate::advice_route::heard(&self.model, asked.elapsed());
         self.count(&v, false);
         let text = self.text(&url, &v)?;
         let whole = self.finished(&v);

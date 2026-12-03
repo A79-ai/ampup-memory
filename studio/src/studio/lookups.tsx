@@ -111,6 +111,13 @@ export const OUTCOMES: { id: string; label: string; about: string; given: boolea
     given: false,
   },
   {
+    id: "unchecked",
+    label: "Fit not checked",
+    about:
+      "Routed, but whether the advice fits wasn't answered in time (the model failed or was slower than its wait): nothing served.",
+    given: false,
+  },
+  {
     id: "no_lines",
     label: "Nothing to route over",
     about: "No situation or skill learned yet.",

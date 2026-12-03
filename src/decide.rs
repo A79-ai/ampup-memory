@@ -278,6 +278,8 @@ impl Decider {
                     + v["usage"]["completion_tokens"].as_u64().unwrap_or_default(),
             );
             let latency_ms = started.elapsed().as_millis() as u64;
+            // Routing's waits on this model follow how long it takes.
+            crate::advice_route::heard(&self.model, started.elapsed());
             // OpenRouter answers by name; OpenAI in a list, each naming its question.
             let answers: Vec<(String, &Value)> = match &v["answers"] {
                 Value::Object(m) => m.iter().map(|(k, a)| (k.clone(), a)).collect(),

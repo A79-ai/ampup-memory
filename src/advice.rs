@@ -917,6 +917,17 @@ fn young(first: i64, idle_days: i64, now: i64) -> bool {
     first > 0 && now - first < idle_days * 86_400_000_000
 }
 
+/// Whether any of a situation's runs `rs` recorded since `since` (µs) was graded by what happened ([`Source::Outcome`]:
+/// its recorder's reward, a PR's fate, an eval's grader): someone runs agents on this kind of task and reports how
+/// they did, which is use enough to keep its note up to date, wherever they are served it. Without this, only a
+/// session's lookups counted, and a program that routes outside a session (`POST /advice`) and records graded runs
+/// left its note idle: a note learned from a first batch of graded runs was served unchanged after three more.
+/// Runs only a model read, or a person rated, still wait for the note to be served or routed to.
+fn graded_lately(rs: &[&Run], since: i64) -> bool {
+    rs.iter()
+        .any(|r| r.at >= since && r.source == Source::Outcome)
+}
+
 /// Days a note may go unserved and unrouted before learning stops updating it (`AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS`,
 /// default 14; `0` updates every note whose runs changed, as before).
 fn edit_idle_days() -> i64 {
@@ -1313,8 +1324,8 @@ pub struct Learned {
     /// Notes written or edited into a broken form ([`malformed`]) and refused: the one before stays.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub malformed: usize,
-    /// Notes with new runs left as they were because nobody was served or routed to them lately
-    /// (`AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS`).
+    /// Notes with new runs left as they were because nobody was served or routed to them lately, and none of their
+    /// runs was graded lately (`AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub idle: usize,
     /// What curating did, where the scope curates advice ([`crate::advice_curate`]).
@@ -3290,7 +3301,7 @@ fn once_each<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
 }
 
 /// The runs a note is written from: the newest wrong ones, and the newest right ones, at least [`NOTE_RIGHT`] of
-/// them when there are that many.
+/// them when there are that many, each taken in turn from the people who asked them ([`by_turns`]).
 fn note_runs<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
     // Newest first, those an outcome or a person backs ahead of those only a model read.
     let mut wrong: Vec<&Run> = runs.iter().rev().filter(|r| !r.right).copied().collect();
@@ -3299,8 +3310,8 @@ fn note_runs<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
     right.sort_by_key(|r| judged(r));
     let take_wrong = wrong.len().min(NOTE_RUNS - right.len().min(NOTE_RIGHT));
     let take_right = right.len().min(NOTE_RUNS - take_wrong);
-    let mut shown: Vec<&Run> = wrong.into_iter().take(take_wrong).collect();
-    shown.extend(right.into_iter().take(take_right));
+    let mut shown: Vec<&Run> = by_turns(wrong, take_wrong);
+    shown.extend(by_turns(right, take_right));
     // Everyone who asked is shown at least once (their newest run), in place of the oldest shown run of whoever is
     // shown most: a lesson rests on several people only where the writer sees their runs ([`gated`]).
     let mut unseen: Vec<&Run> = vec![];
@@ -3327,6 +3338,69 @@ fn note_runs<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
         shown.push(r);
     }
     shown
+}
+
+/// `n` of `runs` (newest first, the backed ahead of the judged: [`note_runs`]'s order), taken a run from each person
+/// in turn, each person's in that order, the backed before any judged run. Taken newest first across everyone, the
+/// person who recorded last filled the window: two people's graded practice runs, loaded one person after the other,
+/// showed the writer 28 runs of the second and 12 of the first, each person's in one block, so an item citing a few
+/// runs, or a stretch of them, cited one person, and a team note, whose items must rest on two people's runs
+/// ([`gated`]), dropped it; loaded the other way round, the other person filled it. In turns, each person's share is
+/// as even as their runs allow, whatever order they were recorded in, and people alternate in the order the writer
+/// numbers the runs, so a stretch it cites (`R1-R16`) spans them too. An import counts as one asker.
+fn by_turns(runs: Vec<&Run>, n: usize) -> Vec<&Run> {
+    let (backed, judged): (Vec<&Run>, Vec<&Run>) = runs.into_iter().partition(|r| !judged(r));
+    let mut out = turns(backed, n);
+    let left = n - out.len();
+    out.extend(turns(judged, left));
+    out
+}
+
+/// `n` of `runs`, a run from each asker in turn (in the order they first appear), each asker's in their order.
+fn turns<'a>(runs: Vec<&'a Run>, n: usize) -> Vec<&'a Run> {
+    let mut askers: Vec<&str> = vec![];
+    let mut queues: HashMap<&str, std::collections::VecDeque<&'a Run>> = HashMap::new();
+    for r in runs {
+        if !queues.contains_key(r.asker.as_str()) {
+            askers.push(r.asker.as_str());
+        }
+        queues.entry(r.asker.as_str()).or_default().push_back(r);
+    }
+    let mut out = vec![];
+    while out.len() < n {
+        let before = out.len();
+        for a in &askers {
+            if out.len() >= n {
+                break;
+            }
+            if let Some(r) = queues.get_mut(a).and_then(|q| q.pop_front()) {
+                out.push(r);
+            }
+        }
+        if out.len() == before {
+            break;
+        }
+    }
+    out
+}
+
+/// `shown`, for the log: how many runs, of how many people, and each person's share (as the writer numbers them, P1
+/// first), with no one's name.
+fn shown_people(shown: &[&Run]) -> String {
+    let mut people: Vec<(&str, usize)> = vec![];
+    for r in shown {
+        match people.iter_mut().find(|(a, _)| *a == r.asker) {
+            Some((_, n)) => *n += 1,
+            None => people.push((&r.asker, 1)),
+        }
+    }
+    let shares: Vec<String> = people.iter().map(|(_, n)| n.to_string()).collect();
+    format!(
+        "{} runs of {} people ({})",
+        shown.len(),
+        people.len(),
+        shares.join(", ")
+    )
 }
 
 /// A run's id as a note's [`Written::shown`] keeps it.
@@ -3612,6 +3686,7 @@ async fn note(
 ) -> Result<Option<(String, bool)>> {
     let this = key(category, situation);
     let shown = note_runs(runs);
+    eprintln!("advice {this}: written from {}", shown_people(&shown));
     let reflected = reflect(reflector, store, scope, &shown).await;
     let text = runs_text(&this, &shown, None, &reflected);
     let had_procedures = !procedures.is_empty();
@@ -3659,6 +3734,11 @@ async fn note(
     let backed = as_note(&reply).map(|n| gated(n, &shown, min_people, had_procedures));
     let backed_step = backed.as_ref().is_some_and(|(_, _, b)| *b > 0);
     let backed = backed.map(|(n, d, _)| (n, d));
+    if let Some((_, d)) = backed.as_ref().filter(|(_, d)| *d > 0) {
+        eprintln!(
+            "advice {this}: {d} item(s) dropped, resting on runs of fewer than {min_people} people or on none"
+        );
+    }
     let kept = backed.as_ref().map(|(n, _)| kinds_only(n, today));
     // Nothing the note says rests on enough people: an empty note, apart from an answer that isn't one. Nor does a
     // note whose every step was dropped for resting on too few people: it would be refused for its form, and the
@@ -3694,25 +3774,13 @@ async fn note(
 fn cited(item: &str) -> (String, Option<(Vec<usize>, bool)>) {
     let lower = item.to_ascii_lowercase();
     let Some(at) = lower.rfind("(runs:") else {
-        return (item.to_string(), None);
+        return cited_in_cause(item, &lower);
     };
     let Some(len) = lower[at..].find(')') else {
         return (item.to_string(), None);
     };
     let inner = &lower[at + "(runs:".len()..at + len];
-    let mut runs = vec![];
-    let mut procedures = false;
-    for t in inner
-        .split([',', ';', ' '])
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        if let Some(n) = t.strip_prefix('r').and_then(|n| n.parse::<usize>().ok()) {
-            runs.push(n);
-        } else if t.starts_with("procedure") {
-            procedures = true;
-        }
-    }
+    let (runs, procedures) = cited_runs(inner);
     // A citation written as its own sub-bullet (`   - (runs: R2, R5)`) leaves the bullet's marker behind: the line
     // goes with its citation, or the served note shows an empty `-`.
     let mut before = item[..at].trim_end();
@@ -3723,6 +3791,76 @@ fn cited(item: &str) -> (String, Option<(Vec<usize>, bool)>) {
     }
     let text = format!("{}{}", before, &item[at + len + 1..]);
     (text, Some((runs, procedures)))
+}
+
+/// [`cited`] for an item that puts its runs inside its cause, `(because: <cause>; runs: R1, R3)`, as the writer
+/// sometimes does: the item with its cause alone, and the runs. Read for `(runs:` alone, such an item cited nothing
+/// and was dropped. None where the item cites no runs that way.
+fn cited_in_cause(item: &str, lower: &str) -> (String, Option<(Vec<usize>, bool)>) {
+    let none = || (item.to_string(), None);
+    let Some(because) = lower.rfind("(because:") else {
+        return none();
+    };
+    let Some(at) = lower[because..]
+        .find("; runs:")
+        .or_else(|| lower[because..].find(", runs:"))
+        .map(|i| because + i)
+    else {
+        return none();
+    };
+    let Some(len) = lower[at..].find(')') else {
+        return none();
+    };
+    let (runs, procedures) = cited_runs(&lower[at + "; runs:".len()..at + len]);
+    let text = format!("{}{}", item[..at].trim_end(), &item[at + len..]);
+    (text, Some((runs, procedures)))
+}
+
+/// The runs (from 1) a citation's list names, lowercased (`r2, r5`), and whether it names the procedures. A range
+/// names every run in it: the writer cites a stretch of runs as `R1-R16`, `R1–R16` (any dash), `R1-16`, `R1 - R16`,
+/// `R1 to R16` or `R1..R16`, alone or in a list (`R3, R5-R7`). Read as one token, a range named no run, and an item
+/// that cited its runs so was dropped for resting on none. A range is cut at [`NOTE_RUNS`], the most runs a writer
+/// is shown, and one written backwards names none.
+fn cited_runs(inner: &str) -> (Vec<usize>, bool) {
+    // Every way of writing a range as one `-` with nothing around it.
+    let mut s = inner.to_string();
+    for dash in [
+        '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2212}',
+    ] {
+        s = s.replace(dash, "-");
+    }
+    s = s.replace("..", "-").replace(" to ", "-");
+    while s.contains(" -") || s.contains("- ") {
+        s = s.replace(" -", "-").replace("- ", "-");
+    }
+    let run = |t: &str| {
+        t.trim()
+            .strip_prefix('r')
+            .and_then(|n| n.parse::<usize>().ok())
+    };
+    let mut runs = vec![];
+    let mut procedures = false;
+    for t in s
+        .split([',', ';', ' ', '&'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        if let Some(n) = run(t) {
+            runs.push(n);
+        } else if let Some((a, b)) = t.split_once('-')
+            && let Some(lo) = run(a)
+            // The end may leave out its `R`: `R1-16`.
+            && let Some(hi) = run(b).or_else(|| b.trim().parse().ok())
+        {
+            if lo <= hi {
+                runs.extend(lo..=hi.min(NOTE_RUNS.max(lo)));
+            }
+        } else if t.starts_with("procedure") {
+            procedures = true;
+        }
+    }
+    runs.dedup();
+    (runs, procedures)
 }
 
 /// The `(because: <cause>)` annotation from an item of Steps or Pitfalls ([`NOTE_KINDS`]): the item without it,
@@ -3964,6 +4102,7 @@ async fn edit(
 ) -> Result<Option<(String, curate::Edits, bool)>> {
     let this = key(category, situation);
     let shown = note_runs(runs);
+    eprintln!("advice {this}: edited from {}", shown_people(&shown));
     // Only the runs new to the note are read in full (and reflected on); those it took in already are shown briefly.
     let new: Vec<&Run> = shown
         .iter()
@@ -5719,8 +5858,8 @@ async fn learn_space(
         }
         // A note nobody was served or routed to lately isn't updated: an edit costs a strong model's read of its
         // runs (most of what learning spends), and what it would change reaches no one. Its new runs stay new to it,
-        // so the update it gets once it is used again takes them in. `force` updates every note, and a note in its
-        // first days ([`young`]) is updated as its runs come in.
+        // so the update it gets once it is used again takes them in. `force` updates every note, a note in its
+        // first days ([`young`]) is updated as its runs come in, and so is one with runs graded lately ([`graded_lately`]).
         if map.notes.contains_key(&k)
             && !rewriting
             && !just_written
@@ -5730,6 +5869,7 @@ async fn learn_space(
                 .written
                 .get(&k)
                 .is_some_and(|w| young(w.first, idle_days, crate::now_micros()))
+            && !graded_lately(rs, crate::now_micros() - idle_days * 86_400_000_000)
         {
             if used.is_none() {
                 let since = crate::now_micros() - idle_days * 86_400_000_000;
