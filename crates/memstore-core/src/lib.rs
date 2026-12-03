@@ -16243,11 +16243,19 @@ pub(crate) fn file_key(task: &FileScanTask) -> String {
     key
 }
 
+/// Rows a decoded batch holds at most: the Parquet reader's own default, set here because only a batch size the
+/// reader is given is capped at the file's row count. Left unset, the reader sized every column of every file for
+/// this many rows, however few the file held: an append-heavy table (one small file per commit, a few dozen rows
+/// each) was held at 20-30 times its data, 8 KB for each file's timestamp column and 4 KB for each text column's
+/// offsets.
+const READ_BATCH_ROWS: usize = 1024;
+
 async fn read_task(table: &Table, task: FileScanTask) -> Result<Vec<RecordBatch>> {
     with_retries(|| async {
         let task = task.clone();
         let stream = table
             .reader_builder()
+            .with_batch_size(READ_BATCH_ROWS)
             .build()
             .read(Box::pin(futures::stream::once(async { Ok(task) })))?
             .stream();
