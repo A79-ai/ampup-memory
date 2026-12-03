@@ -60,7 +60,7 @@ const MAX_SCAN_ROWS: usize = 20_000;
 static TAIL: std::sync::LazyLock<Mutex<TailCache>> = std::sync::LazyLock::new(Default::default);
 const TAIL_MAX: usize = 20_000;
 /// Most bytes of chunks [`TAIL`] holds before it starts over: a few searches' worth of [`tail_budget`].
-const TAIL_MAX_BYTES: usize = 256 << 20;
+const TAIL_MAX_BYTES: usize = 128 << 20;
 /// Bodies one search reads at once for its unindexed tail.
 const TAIL_READS_AT_ONCE: usize = 32;
 /// One turn per scope at reading its unindexed tail's bodies: a search that arrives while another reads them waits,
@@ -102,16 +102,17 @@ impl TailCache {
 }
 
 /// How much of the unindexed tail one search takes: the newest `AMPUP_MEMORY_RANK_PASSAGE_TAIL_EPISODES` (default
-/// 2,000) episodes the reader may see, up to `AMPUP_MEMORY_RANK_PASSAGE_TAIL_MB` (default 64) MB of their text, and
+/// 2,000) episodes the reader may see, up to `AMPUP_MEMORY_RANK_PASSAGE_TAIL_MB` (default 32) MB of their text, and
 /// it stops reading bodies after `AMPUP_MEMORY_RANK_PASSAGE_TAIL_SECS` (default 10) s. The tail is what the index
 /// update hasn't reached yet, normally a few hundred episodes at most; but right after the episodes table is
 /// rewritten (compaction) every episode is in a file the index hasn't marked yet, and a production scope's search
 /// then read all 296,000 bodies, holding them until the last was in: over 1 GB, 5 minutes, and its server killed
-/// for memory.
+/// for memory. 32 MB is about 24,000 chunks, whose stems ([`TAIL_STEMS`], ~7 KB a chunk with its text) fit in that
+/// cache's bytes.
 fn tail_budget() -> (usize, usize, std::time::Duration) {
     (
         (search::knob("PASSAGE_TAIL_EPISODES", 2000.0) as usize).max(1),
-        (search::knob("PASSAGE_TAIL_MB", 64.0).max(0.0) * 1048576.0) as usize,
+        (search::knob("PASSAGE_TAIL_MB", 32.0).max(0.0) * 1048576.0) as usize,
         std::time::Duration::from_secs_f32(search::knob("PASSAGE_TAIL_SECS", 10.0).max(0.0)),
     )
 }
@@ -1398,16 +1399,18 @@ async fn tail(
                 None => continue,
             },
             Some(stream) => {
-                if started.elapsed() >= max_time {
-                    cut = Some("its time budget");
-                    break;
-                }
                 if crate::running::shed("passage_tail") {
                     cut = Some("memory pressure");
                     break;
                 }
-                // Read in the order asked, so the next body read is this episode's.
-                let Some((got, body)) = stream.next().await else {
+                // Read in the order asked, so the next body read is this episode's; a read still waiting (retrying)
+                // when the time is up is given up with the rest.
+                let left = max_time.saturating_sub(started.elapsed());
+                let Ok(next) = tokio::time::timeout(left, stream.next()).await else {
+                    cut = Some("its time budget");
+                    break;
+                };
+                let Some((got, body)) = next else {
                     break;
                 };
                 if got != *id {
