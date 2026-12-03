@@ -31,10 +31,16 @@ A session is one conversation, start to end.
 
 ### Judging
 
-When a session that was served advice ends, a judge model reads its notes and transcript (fenced as data) and says,
-per note, whether the agent applied it and whether it helped, and whether the session succeeded, failed or is
-unclear. A session's judged outcome is its reward when nobody gave one. Each note keeps a tally (served,
-applied, helped, not helped), counting each person's latest judged session only.
+How a session went is settled first, from what happened and what the person did, never from a model's reading:
+what became of its pull requests, else the person's rating, else how they answered each request (their next
+message accepted or corrected it, graded by the decisions model). That outcome (succeeded, failed or unclear) is
+the session's reward, 1 or -1, when nobody else gave one, and it is kept in step as PRs land and grades come in.
+
+Then a judge model reads the session's notes and transcript (fenced as data), is told that outcome, and gives
+credit for it: per note, whether the agent applied it and whether it helped, and per item whether it helped, was
+redundant (the agent would have done it anyway) or harmed. It never decides the outcome itself. With no outcome,
+it says only what was applied and redundant. Each note keeps a tally (served, applied, helped, not helped),
+counting each person's latest judged session only.
 
 ### The person's rating
 
