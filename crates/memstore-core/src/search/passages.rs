@@ -486,6 +486,231 @@ fn passage_rows(batches: &[RecordBatch]) -> HashSet<usize> {
     newest.into_values().map(|(_, at)| at).collect()
 }
 
+/// An episodes table row as a table rewrite keeps it: the episode and the commit that wrote it, in the data file
+/// `file` (empty: in whichever file holds it). A rewrite (a compaction) copies rows as they are into new files, so
+/// the same row has the same identity there.
+fn identity(file: &str, episode: &str, commit: &str) -> [u8; 16] {
+    search::text_hash(&format!("{file}\n{episode}\n{commit}"))
+}
+
+/// The rows of the files the index doesn't hold (`fresh`) that their passages would be written from (`keep`, by
+/// position, and not `retired`), by identity, with the file (its place in `fresh`) holding each. A row two of those
+/// files hold is left out: it is written from its body, once for each, as before.
+pub(super) fn carry_targets(
+    fresh: &[(&String, &Arc<Vec<RecordBatch>>)],
+    keep: &HashMap<&String, HashSet<usize>>,
+    retired: &HashMap<String, String>,
+) -> HashMap<[u8; 16], usize> {
+    let (mut out, mut twice) = (HashMap::new(), HashSet::new());
+    for (f, (k, batches)) in fresh.iter().enumerate() {
+        let kept = &keep[k];
+        let mut start = 0;
+        for b in batches.iter() {
+            let (commit, id) = (
+                crate::strings(b, "commit_id"),
+                crate::strings(b, "episode_id"),
+            );
+            for i in 0..b.num_rows() {
+                if kept.contains(&(start + i)) && !retired.contains_key(&id[i]) {
+                    let row = identity("", &id[i], &commit[i]);
+                    if out.insert(row, f).is_some_and(|g| g != f) {
+                        twice.insert(row);
+                    }
+                }
+            }
+            start += b.num_rows();
+        }
+    }
+    for row in twice {
+        out.remove(&row);
+    }
+    out
+}
+
+/// What [`carry`] carried: the rows (by [`identity`] in their new file) and the index rows written for them.
+#[derive(Default)]
+pub(super) struct Carried {
+    pub rows: HashSet<[u8; 16]>,
+    pub written: usize,
+    /// (new file, episode, chunk) of each index row written, so a row two replaced files both held is written once.
+    seen: HashSet<[u8; 16]>,
+}
+
+/// Carry the index rows of the files a table rewrite replaced (`stale`: marked, and no longer the table's) to the
+/// files now holding their table rows, instead of writing those rows again from their bodies. A compaction copies
+/// every row as it is into a few new files, so every file is new to the index, which used to read, chunk and write
+/// the whole scope again, and until it was done every episode counted as unindexed.
+///
+/// An index row is carried only for a row of `targets` ([`carry_targets`]): a row of a new file (the same episode
+/// and commit, so the same body and passages) that an update would write passages from now. A row the rewrite left
+/// out (an erasure's), a retired version, or a row of an episode the new files no longer hold in that version is in
+/// no target, so its index rows stay cleared, as before; and chunks `dropped` names (a prune's copies) stay out.
+/// The rows are read from `before` (the index as it was before the update cleared the stale files' rows) and
+/// appended to the index at `live` in one commit, under the new file's key, still unmarked: reads trust them once
+/// the update marks the new files, as rows it wrote. Nothing is carried when the index at `live` is gone (dropped
+/// meanwhile): it is never made again here. And when the index is dropped while rows are carried (an erasure: its
+/// marks, `marks`, are gone), whatever this wrote is deleted with the dataset it would have made again, and the
+/// update stops: the next one builds the index from the tables.
+pub(super) async fn carry(
+    before: &Dataset,
+    live: &str,
+    marks: &str,
+    stale: &[String],
+    fresh: &[&String],
+    targets: HashMap<[u8; 16], usize>,
+    dropped: Arc<HashMap<String, HashSet<i32>>>,
+) -> Result<Carried> {
+    if stale.is_empty() || targets.is_empty() {
+        return Ok(Carried::default());
+    }
+    let (targets, fresh) = (
+        Arc::new(targets),
+        Arc::new(fresh.iter().map(|k| (*k).clone()).collect::<Vec<String>>()),
+    );
+    let state = Arc::new(Mutex::new(Carried::default()));
+    // The version the first attempt started from: one that moved took an attempt whose reply was lost.
+    let first = Mutex::new(None::<u64>);
+    let carried = search::retrying(&format!("carry rows into {live}"), || {
+        let (targets, fresh, dropped, state, first) = (
+            targets.clone(),
+            fresh.clone(),
+            dropped.clone(),
+            state.clone(),
+            &first,
+        );
+        async move {
+            let ds = match search::open_ds(live).await {
+                Ok(d) => d,
+                Err(lance::Error::DatasetNotFound { .. }) => return Ok(()),
+                Err(e) => return Err(anyhow::Error::from(e).context(format!("open {live}"))),
+            };
+            let version = ds.version().version;
+            if *first.lock().unwrap().get_or_insert(version) != version {
+                return Ok(());
+            }
+            *state.lock().unwrap() = Carried::default();
+            let mut scan = before.scan();
+            // Index rows with their vectors are some KB each: a few MB a batch.
+            scan.filter(&search::in_list(stale))?.batch_size(1024);
+            let rows: datafusion::physical_plan::SendableRecordBatchStream =
+                scan.try_into_stream().await?.into();
+            let schema = datafusion::physical_plan::RecordBatchStream::schema(&*rows);
+            let st = state.clone();
+            let rekeyed = rows.map(move |b| {
+                rekey(&b?, &targets, &fresh, &dropped, &st)
+                    .map_err(|e| datafusion::error::DataFusionError::External(e.into()))
+            });
+            let stream: datafusion::physical_plan::SendableRecordBatchStream = Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, rekeyed),
+            );
+            let params = lance::dataset::WriteParams {
+                mode: lance::dataset::WriteMode::Append,
+                ..Default::default()
+            };
+            let written = lance::dataset::InsertBuilder::new(Arc::new(ds))
+                .with_params(&params)
+                .execute_stream(stream)
+                .await;
+            // Nothing to carry: an empty append (refused or not) changes nothing.
+            if state.lock().unwrap().written == 0 {
+                return Ok(());
+            }
+            written?;
+            Ok(())
+        }
+    })
+    .await;
+    if let Err(lance::Error::DatasetNotFound { .. }) = search::open_ds(marks).await {
+        search::remove_dir(live).await?;
+        anyhow::bail!(
+            "{live}: the index was dropped while its rows were carried; what was carried is deleted, and the next \
+             update builds it again"
+        );
+    }
+    carried?;
+    Ok(std::mem::take(&mut *state.lock().unwrap()))
+}
+
+/// The rows of `b` (index rows of replaced files) that [`carry`] carries, under their new file's key.
+fn rekey(
+    b: &RecordBatch,
+    targets: &HashMap<[u8; 16], usize>,
+    fresh: &[String],
+    dropped: &HashMap<String, HashSet<i32>>,
+    state: &Mutex<Carried>,
+) -> Result<RecordBatch> {
+    let (commit, id) = (
+        crate::strings(b, "commit_id"),
+        crate::strings(b, "episode_id"),
+    );
+    let chunk = b
+        .column_by_name("chunk")
+        .context("no chunk")?
+        .as_primitive::<arrow_array::types::Int32Type>();
+    let (mut keep, mut to) = (Vec::with_capacity(b.num_rows()), vec![]);
+    let mut st = state.lock().unwrap();
+    for i in 0..b.num_rows() {
+        let target = targets.get(&identity("", &id[i], &commit[i])).copied();
+        let carried = target.filter(|&f| {
+            !dropped
+                .get(&id[i])
+                .is_some_and(|c| c.contains(&chunk.value(i)))
+                && st.seen.insert(search::text_hash(&format!(
+                    "{}\n{}\n{}",
+                    fresh[f],
+                    id[i],
+                    chunk.value(i)
+                )))
+        });
+        if let Some(f) = carried {
+            st.rows.insert(identity(&fresh[f], &id[i], &commit[i]));
+            to.push(fresh[f].as_str());
+        }
+        keep.push(carried.is_some());
+    }
+    st.written += to.len();
+    let out = arrow_select::filter::filter_record_batch(b, &arrow_array::BooleanArray::from(keep))?;
+    let at = out
+        .schema()
+        .index_of("data_file")
+        .context("no data_file column")?;
+    let mut cols = out.columns().to_vec();
+    cols[at] = Arc::new(StringArray::from_iter_values(to));
+    Ok(RecordBatch::try_new(out.schema(), cols)?)
+}
+
+/// The rows (by [`identity`] in their file) the index at `ds` holds under the files `fresh`: what an update that
+/// carried rows to them ([`carry`]) and then stopped left there, for the next to leave alone.
+pub(super) async fn present(ds: Option<&Dataset>, fresh: &[&String]) -> Result<HashSet<[u8; 16]>> {
+    let mut out = HashSet::new();
+    let Some(ds) = ds else {
+        return Ok(out);
+    };
+    let keys: Vec<String> = fresh.iter().map(|k| (*k).clone()).collect();
+    for part in keys.chunks(500) {
+        let mut scan = ds.scan();
+        scan.filter(&search::in_list(part))?
+            .project(&["data_file", "episode_id", "commit_id"])?;
+        let mut batches = scan.try_into_stream().await?;
+        while let Some(b) = batches.try_next().await? {
+            let (file, id, commit) = (
+                crate::strings(&b, "data_file"),
+                crate::strings(&b, "episode_id"),
+                crate::strings(&b, "commit_id"),
+            );
+            for i in 0..b.num_rows() {
+                out.insert(identity(&file[i], &id[i], &commit[i]));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the row `r` of the file `file` had its index rows carried ([`carry`], [`present`]).
+fn was_carried(carried: &HashSet<[u8; 16]>, file: &str, r: &EpisodeRow) -> bool {
+    !carried.is_empty() && carried.contains(&identity(file, &r.id, &r.commit))
+}
+
 fn source_kind(source: &str) -> String {
     source.split(':').next().unwrap_or_default().to_lowercase()
 }
@@ -664,6 +889,14 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             scope.namespace()
         );
     }
+    // Files the index marks that a table rewrite replaced: their rows are carried to the files that hold them now
+    // ([`carry`]) rather than written again, when no earlier update is to be resumed.
+    let replaced: Vec<String> = held
+        .iter()
+        .filter(|k| !current.contains(k))
+        .cloned()
+        .collect();
+    let carrying = progress.files().is_empty() && !replaced.is_empty() && !fresh.is_empty();
     let mut clear: Vec<String> = held
         .iter()
         .chain(&progress.files())
@@ -673,12 +906,12 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         .into_iter()
         .collect();
     let stale = clear.len();
-    // Rows of files about to be added are cleared too, unless a recorded chunk wrote them, so a
-    // crashed update is redone cleanly.
+    // Rows of files about to be added are cleared too, unless a recorded chunk wrote them (or carried rows to them),
+    // so a crashed update is redone cleanly.
     clear.extend(
         fresh
             .iter()
-            .filter(|(k, _)| progress.written(k) == 0)
+            .filter(|(k, _)| progress.written(k) == 0 && !progress.carried())
             .map(|(k, _)| (*k).clone()),
     );
     // Where the vectors of the rows about to be cleared are (`search::Reuse`): a rewritten file (compaction, a
@@ -687,7 +920,12 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     if !fresh.is_empty() {
         before.extend(open(&p_uri).await?);
     }
-    let reuse = search::Reuse::of(before, &clear).await?;
+    let first = before.first().cloned();
+    // Carrying, most rows need no vector: found only once a chunk has rows to write.
+    let mut reuse = match carrying {
+        true => None,
+        false => Some(search::Reuse::of(before.clone(), &clear).await?),
+    };
     for u in [&p_uri, &f_uri] {
         if let Some(d) = open(u).await? {
             for keys in clear.chunks(500) {
@@ -740,7 +978,37 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     let retired = vis.superseded();
     // Chunks a prune took out as copies of what another row holds for the same readers ([`pruned_copies`]: another
     // source's, or another of the same source's) stay out of any file written again, as long as the prune stands.
-    let copies = pruned_copies(store, scope, &vis).await?;
+    let copies = Arc::new(pruned_copies(store, scope, &vis).await?);
+    let fresh_keys: Vec<&String> = fresh.iter().map(|(k, _)| *k).collect();
+    let mut carried = HashSet::new();
+    if carrying && let Some(first) = &first {
+        let c = carry(
+            first,
+            &p_uri,
+            &f_uri,
+            &replaced,
+            &fresh_keys,
+            carry_targets(&fresh, &keep, retired),
+            copies.clone(),
+        )
+        .await?;
+        if c.written > 0 {
+            progress
+                .record(&[(search::CARRIED.to_string(), c.written)], &parts)
+                .await?;
+        }
+        eprintln!(
+            "memstore: passage index of {}: carried {} passages of {} episodes from {} replaced files to {} new ones",
+            scope.namespace(),
+            c.written,
+            c.rows.len(),
+            replaced.len(),
+            fresh.len()
+        );
+        carried = c.rows;
+    } else if progress.carried() {
+        carried = present(open(&p_uri).await?.as_ref(), &fresh_keys).await?;
+    }
     let mut at: HashMap<&String, usize> = fresh
         .iter()
         .map(|(k, _)| (*k, progress.written(k)))
@@ -760,9 +1028,19 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             rows.extend(
                 rows_at(b, false)
                     .into_iter()
-                    .filter(|(i, r)| kept.contains(&(start + i)) && !retired.contains_key(&r.id))
+                    .filter(|(i, r)| {
+                        kept.contains(&(start + i))
+                            && !retired.contains_key(&r.id)
+                            && !was_carried(&carried, k, r)
+                    })
                     .map(|(_, r)| (k.clone(), r)),
             );
+        }
+        // Every row carried: nothing to read or write.
+        if rows.is_empty() && !carried.is_empty() {
+            progress.skip(&search::through(&chunk, |k| progress.written(k)));
+            n_episodes += chunk.iter().map(|(_, b)| b.num_rows()).sum::<usize>();
+            continue;
         }
         let ids: Vec<String> = rows
             .iter()
@@ -771,6 +1049,10 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             .into_iter()
             .collect();
         let bodies = store.episode_bodies(scope, ids).await?;
+        if reuse.is_none() {
+            reuse = Some(search::Reuse::of(before.clone(), &clear).await?);
+        }
+        let reuse = reuse.as_ref().unwrap();
         let mut out: Vec<(String, String, Passage)> = vec![];
         for (file, r) in &rows {
             let Some(body) = bodies.get(&r.id) else {

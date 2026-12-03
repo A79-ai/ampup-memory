@@ -989,6 +989,36 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         assert!(!in_files(t).is_empty(), "{t} gone after refusals");
     }
 
+    // A compaction of acme's episodes before the purge: every file is new, and the passage index carries its rows of
+    // the files it replaced to them (written again from no body). The retracted messages stay hidden from every read.
+    index(&store, std::slice::from_ref(&acme)).await;
+    store
+        .rewrite_in(
+            Some(&acme),
+            memstore::EPISODES,
+            true,
+            None,
+            &memstore::offboard::quiet,
+        )
+        .await
+        .unwrap();
+    let (written, _, _) = memstore::search::passages::update(&store, &acme)
+        .await
+        .unwrap();
+    assert_eq!(written, 0, "passages written again after a compaction");
+    until(
+        s,
+        "?org=acme",
+        &bob,
+        &[org_note.as_str(), bob_org.as_str()],
+        "acme after its episodes were compacted",
+        |r| {
+            r.as_ref().is_some_and(|r| {
+                r.contains("xqbobkeeps") && !r.contains("xqdeleted") && !r.contains("xqjustgone")
+            })
+        },
+    )
+    .await;
     assert!(
         !in_files("xqdeleted").is_empty(),
         "a retracted message stays stored until a purge"

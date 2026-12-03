@@ -2715,6 +2715,10 @@ fn progress_schema() -> Arc<Schema> {
     ]))
 }
 
+/// What a passage update records in its progress once it has carried the index's rows of the files a table rewrite
+/// replaced to the files that hold those rows now (`passages::carry`); never a data file's key.
+pub(crate) const CARRIED: &str = "carried";
+
 /// Rows a chunk of an update writes: `AMPUP_MEMORY_INDEX_CHUNK_ROWS`, default 5,000.
 pub(crate) fn chunk_rows() -> usize {
     index_knob("CHUNK_ROWS", 5_000).max(1)
@@ -2763,6 +2767,19 @@ impl Progress {
     /// Files with rows written by recorded chunks.
     pub(crate) fn files(&self) -> HashSet<String> {
         self.written.keys().cloned().collect()
+    }
+
+    /// Whether a recorded step carried the index's rows across a table rewrite ([`CARRIED`]).
+    pub(crate) fn carried(&self) -> bool {
+        self.written(CARRIED) > 0
+    }
+
+    /// Move each file's count to what `through` says without recording it: a chunk with nothing to write, its rows
+    /// carried. The next recorded chunk records it with its own; an update stopped first looks at those rows again.
+    pub(crate) fn skip(&mut self, through: &[(String, usize)]) {
+        for (file, n) in through {
+            self.written.insert(file.clone(), *n);
+        }
     }
 
     /// Undo a chunk that was committed to some of the parts (`(name, uri)`) but not recorded: each part that
