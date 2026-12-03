@@ -14,10 +14,10 @@
 //!    from it and learns advice from how it went, dated when it happened (its first entry's time, `occurred_at`). Not
 //!    with `AMPUP_MEMORY_CAPTURE=off`, nor `--report-only`.
 //!    Then the skills of the projects those sessions ran in (each checkout's `.claude/skills/<name>/SKILL.md`, still on
-//!    this machine) are imported as the team's, as `skills push` imports them (a member updates only those they
-//!    imported, an admin any). Never one the memory wrote there (the team's) nor AmpUp Memory's own. The person's own
+//!    this machine) are imported as the team's, read by everyone in the org, as `skills push --share org` imports
+//!    them (a member updates only those they imported, an admin any). Never one the memory wrote there (the team's) nor AmpUp Memory's own. The person's own
 //!    skills (`~/.claude/skills`) are only listed by `--estimate`, each new to the memory or not, and imported only
-//!    when named (`--personal-skills`): the person is asked first, since the whole org reads what is imported.
+//!    when named (`--personal-skills`), read by them alone unless they share them (`--share org`, `--share group:<g>`).
 //! 4. Notes: the biggest repeats are handed to Claude through the person's own Claude Code (`claude -p`, which
 //!    signs in as Claude Code does: `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`, else their login), never
 //!    with hooks, plugins or tools, and nothing it runs is kept as a session. What it is given is redacted first.
@@ -57,9 +57,11 @@ pub struct Options {
     pub notes_with: NotesWith,
     /// Say what it would read, send and spend, and do nothing.
     pub estimate: bool,
-    /// The person's own skills (`~/.claude/skills`) to import as the team's, by folder name (`all`: every one
-    /// listed): none unless named.
+    /// The person's own skills (`~/.claude/skills`) to import, by folder name (`all`: every one listed): none unless
+    /// named.
     pub personal_skills: Vec<String>,
+    /// Who reads those: `me`, `org` or `group:<name>`.
+    pub share: String,
     /// Open the report in the browser.
     pub open: bool,
 }
@@ -319,7 +321,9 @@ pub async fn run(opts: Options) -> Result<()> {
     };
     // The person's own skills, only those they chose to import.
     let personal = match (&indexed.skipped, opts.personal_skills.is_empty()) {
-        (None, false) => Some(save_personal_skills(&client, &opts.personal_skills).await),
+        (None, false) => {
+            Some(save_personal_skills(&client, &opts.personal_skills, &opts.share).await)
+        }
         _ => None,
     };
 
@@ -631,7 +635,7 @@ async fn save_skills(client: &Client, sessions: &[Session]) -> String {
     let found = files.len();
     // One the memory has already from a connected repository (the project's own, connected), or compiled, is skipped:
     // that one is the team's already.
-    match crate::skills::import(client, files, false).await {
+    match crate::skills::import(client, files, false, "org").await {
         Ok(done) => {
             let mut line = format!(
                 "{found} found in these projects' .claude/skills: {} imported as the team's, {} updated, {} unchanged",
@@ -741,9 +745,9 @@ async fn say_personal_skills(client: &Client) {
     }
 }
 
-/// Imports the person's own skills that `chosen` names (`all`: every one [`personal_skills`] lists) as the team's:
-/// the line that says what came of it. Never fails the run.
-async fn save_personal_skills(client: &Client, chosen: &[String]) -> String {
+/// Imports the person's own skills that `chosen` names (`all`: every one [`personal_skills`] lists), read by whom
+/// `share` says (`me`, the default: them alone): the line that says what came of it. Never fails the run.
+async fn save_personal_skills(client: &Client, chosen: &[String], share: &str) -> String {
     let every = chosen.iter().any(|c| c == "all");
     let mine = personal_skills();
     let unknown: Vec<&str> = chosen
@@ -758,13 +762,14 @@ async fn save_personal_skills(client: &Client, chosen: &[String]) -> String {
         .collect();
     let mut line = match files.is_empty() {
         true => "none imported".to_string(),
-        false => match crate::skills::import(client, files, false).await {
+        false => match crate::skills::import(client, files, false, share).await {
             Ok(done) => {
                 let mut l = format!(
-                    "{} imported as the team's, {} updated, {} unchanged",
+                    "{} imported, {} updated, {} unchanged; read by {}",
                     done.imported.len(),
                     done.updated.len(),
-                    done.unchanged.len()
+                    done.unchanged.len(),
+                    crate::skills::readers(done.share.as_deref().unwrap_or(share))
                 );
                 if !done.skipped.is_empty() {
                     let s: Vec<&str> = done.skipped.iter().map(|(p, _)| p.as_str()).collect();

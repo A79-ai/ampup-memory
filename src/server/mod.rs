@@ -10770,8 +10770,9 @@ async fn skill_review_op(
             })).collect::<Vec<_>>()}))
         }
         // A person who reads the memory adds skills: each `{path, body}` a SKILL.md (Studio's upload,
-        // `ampup-memory-client skills push`), read by everyone who reads it. A key (an ingest feed) imports none, and a
-        // member updates only the skills they imported; an admin updates any.
+        // `ampup-memory-client skills push`), read by whom `share` says: `me` (the default), `group:<g>` or `org`.
+        // A key (an ingest feed) imports none, and a member updates only the skills they imported; an admin updates
+        // any the org reads.
         "import" => {
             if keyed && !may_review {
                 return Err(bad("skills are imported by the memory's people, not a key"));
@@ -10796,7 +10797,9 @@ async fn skill_review_op(
                     return Err(bad(&format!("duplicates is skip or import, not {other:?}")));
                 }
             };
-            rs::import(store, scope, who, may_review, &files, on_duplicate)
+            // Who reads them: the importer alone unless the import says otherwise.
+            let share = rs::Share::parse(args["share"].as_str()).map_err(|e| bad(&e))?;
+            rs::import(store, scope, who, may_review, &files, on_duplicate, &share)
                 .await
                 .map_err(refused)
         }

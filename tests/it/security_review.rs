@@ -2740,12 +2740,13 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     assert!(body.to_string().contains("server's own"), "{body}");
     // A skill is imported by the memory's people, never by a key: the org's ingest key neither calls `import` nor
     // writes an imported skill by its document or its source.
-    let import = |name: &str, how: &str| {
-        json!({"op": "import", "skills": [{
+    let import_for = |name: &str, how: &str, share: &str| {
+        json!({"op": "import", "share": share, "skills": [{
             "path": format!("{name}/SKILL.md"),
             "body": format!("---\nname: {name}\ndescription: How to {name}.\n---\n\n# {name} {how}\n"),
         }]})
     };
+    let import = |name: &str, how: &str| import_for(name, how, "org");
     let (status, body) = post(
         &s,
         "/skills/review?org=acme",
@@ -2877,6 +2878,99 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
             );
         }
     }
+    // A skill imported without a `share` is its importer's alone, under their own key: Alice, an admin, reads none of
+    // Bob's by the list, her client's skills, its key or the `skills` tool. Her own of the same name is neither
+    // refused nor told of his, and each loads their own.
+    let private = |b: &Value| b.to_string().contains("zzbobsecret");
+    let mut solo = import("zzprivate", "zzbobsecret");
+    solo.as_object_mut().unwrap().remove("share");
+    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &solo).await;
+    assert_eq!(status, 200, "{body}");
+    let bobs_key = "imported-skills/~bob@acme.com/zzprivate";
+    assert_eq!(body["imported"][0]["key"], bobs_key, "{body}");
+    let alice_reads_none_of_bobs = |when: &'static str| {
+        let (s, alice) = (&s, &alice);
+        async move {
+            for op in [json!({"op": "list"}), json!({"op": "imported"})] {
+                let (_, body) = post(s, "/skills/review?org=acme", alice, &op).await;
+                assert!(
+                    !private(&body) && !body.to_string().contains("~bob@acme.com"),
+                    "{when}: {op}: {body}"
+                );
+            }
+            let get = json!({"op": "get", "skill": bobs_key});
+            let (status, body) = post(s, "/skills/review?org=acme", alice, &get).await;
+            assert!(status != 200 && !private(&body), "{when}: {status} {body}");
+            let (_, body) = post(
+                s,
+                "/mcp?org=acme",
+                alice,
+                &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": "skills", "arguments": {"skill": "imported:zzprivate"}}}),
+            )
+            .await;
+            assert!(!private(&body), "{when}: skills tool: {body}");
+        }
+    };
+    alice_reads_none_of_bobs("kept to himself").await;
+    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &list).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.to_string().contains(bobs_key), "{body}");
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &alice,
+        &import_for("zzprivate", "zzalicesown", "me"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["imported"][0]["key"], "imported-skills/~alice@acme.com/zzprivate",
+        "{body}"
+    );
+    assert!(!body.to_string().contains("bob"), "{body}");
+    alice_reads_none_of_bobs("each kept their own").await;
+    // A group is shared with by its members: Bob isn't in one he names.
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &import_for("zzprivate", "zzbobsecret", "group:zznotbobs"),
+    )
+    .await;
+    assert!(status != 200, "{status} {body}");
+    alice_reads_none_of_bobs("shared with a group he isn't in").await;
+    // Shared with the org, Alice reads it (her client still loads her own of the name); kept to himself again, every
+    // version of it is gone from her at once.
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &bob,
+        &import_for("zzprivate", "zzbobsecret", "org"),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["updated"][0]["share"], "org", "{body}");
+    let (status, body) = post(&s, "/skills/review?org=acme", &alice, &list).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.to_string().contains(bobs_key), "{body}");
+    let (status, body) = post(
+        &s,
+        "/skills/review?org=acme",
+        &alice,
+        &json!({"op": "imported"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.to_string().contains("zzalicesown") && !private(&body),
+        "{body}"
+    );
+    let (status, body) = post(&s, "/skills/review?org=acme", &bob, &solo).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["updated"][0]["share"], "me", "{body}");
+    alice_reads_none_of_bobs("kept to himself again").await;
+
     // The connector's ops are the org's own ingest key's: another org's key gets nothing of acme's, whichever org it
     // names; acme's own key lists only acme's.
     let globex_feed = "msk_globex_feed_for_repo_skills_review_001";
@@ -2921,7 +3015,7 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
         &s,
         "/skills/review?org=acme",
         &bob,
-        &json!({"op": "import", "skills": [file("ship-release"), file("rotate-keys")]}),
+        &json!({"op": "import", "share": "org", "skills": [file("ship-release"), file("rotate-keys")]}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
@@ -2952,7 +3046,7 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
         &s,
         "/skills/review?org=acme",
         &alice,
-        &json!({"op": "import", "skills": [file("ship-release"), file("rotate-keys")], "duplicates": "import"}),
+        &json!({"op": "import", "share": "org", "skills": [file("ship-release"), file("rotate-keys")], "duplicates": "import"}),
     )
     .await;
     assert_eq!(status, 200, "{body}");

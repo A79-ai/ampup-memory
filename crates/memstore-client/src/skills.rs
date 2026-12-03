@@ -1,5 +1,6 @@
 //! `ampup-memory-client skills push <PATH>...`: imports the `SKILL.md` files under each path into the team memory
-//! as its skills (memstore's `/skills/review` `import`). A skill is named by its frontmatter's `name`,
+//! as its skills (memstore's `/skills/review` `import`), read by the person alone unless `--share` names a group of
+//! theirs or the org. A skill is named by its frontmatter's `name`,
 //! else by its folder (`<name>/SKILL.md`); one the memory holds already in the same words is left as it is, so
 //! running it again sends only what changed. The memory's agents then load them by name, and Skills grades each by
 //! how the sessions that loaded it went.
@@ -75,7 +76,12 @@ pub(crate) fn found(root: &Path) -> Result<Vec<(String, PathBuf)>> {
 
 /// `skills push`: imports the skills under `paths`; `dry_run` lists them and sends nothing. A skill the memory has
 /// already from a connected repository, or compiled, is skipped and said, unless `allow_duplicates`.
-pub async fn push(paths: &[PathBuf], dry_run: bool, allow_duplicates: bool) -> Result<()> {
+pub async fn push(
+    paths: &[PathBuf],
+    dry_run: bool,
+    allow_duplicates: bool,
+    share: &str,
+) -> Result<()> {
     let mut files: Vec<(String, String)> = vec![];
     for root in paths {
         let found = found(root)?;
@@ -102,13 +108,17 @@ pub async fn push(paths: &[PathBuf], dry_run: bool, allow_duplicates: bool) -> R
     }
     if dry_run {
         for (shown, _) in &files {
-            println!("would import {shown}");
+            println!("would import {shown}, read by {}", readers(share));
         }
         println!("{} skills; nothing sent (--dry-run)", files.len());
         return Ok(());
     }
     let client = Client::from_env(Duration::from_secs(120));
-    let done = import(&client, files, allow_duplicates).await?;
+    let done = import(&client, files, allow_duplicates, share).await?;
+    // Who reads them, as the memory says (a server that doesn't identify its callers shares all with all).
+    if let Some(said) = &done.share {
+        println!("read by {}", readers(said));
+    }
     for (word, list) in [
         ("imported", &done.imported),
         ("updated ", &done.updated),
@@ -149,11 +159,26 @@ pub async fn push(paths: &[PathBuf], dry_run: bool, allow_duplicates: bool) -> R
     Ok(())
 }
 
+/// Who reads a skill imported with `share` (`me`, `org` or `group:<name>`), as a person reads it.
+pub(crate) fn readers(share: &str) -> String {
+    match share {
+        "me" => "you alone".into(),
+        "org" => "everyone in the org".into(),
+        g => format!(
+            "{} and you",
+            g.strip_prefix("group:")
+                .map_or(g.to_string(), |g| format!("group {g}"))
+        ),
+    }
+}
+
 /// What an import did: each skill imported, updated or unchanged (its name and the path it was sent as), each file
 /// skipped as a skill the memory has already as another kind (its path and why, naming that one), each file refused
 /// (its path and why), and each skill imported as a copy of one there (`allow_duplicates`: its name and path).
 #[derive(Default)]
 pub(crate) struct Imported {
+    /// Who reads them, as the memory answered (`me`, `org` or `group:<name>`).
+    pub share: Option<String>,
     pub imported: Vec<(String, String)>,
     pub updated: Vec<(String, String)>,
     pub unchanged: Vec<(String, String)>,
@@ -170,6 +195,7 @@ pub(crate) async fn import(
     client: &Client,
     files: Vec<(String, String)>,
     allow_duplicates: bool,
+    share: &str,
 ) -> Result<Imported> {
     let mut done = Imported::default();
     let mut batch: Vec<Value> = vec![];
@@ -184,6 +210,7 @@ pub(crate) async fn import(
                 &json!({
                     "op": "import", "skills": std::mem::take(batch),
                     "duplicates": if allow_duplicates { "import" } else { "skip" },
+                    "share": share,
                 }),
             )
             .await?;
@@ -200,6 +227,12 @@ pub(crate) async fn import(
                 })
                 .collect()
         };
+        if let Some(said) = ["imported", "updated", "unchanged"]
+            .iter()
+            .find_map(|p| answer[*p].as_array()?.first()?["share"].as_str())
+        {
+            done.share = Some(said.to_string());
+        }
         done.imported.extend(named("imported"));
         done.updated.extend(named("updated"));
         done.unchanged.extend(named("unchanged"));
