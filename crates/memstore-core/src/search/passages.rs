@@ -1145,6 +1145,7 @@ pub async fn warm(
         let mut scan = ds.scan();
         search::probe(scan.nearest("vec", q, 1)?);
         search::rows::ids(scan).await?;
+        search::rerank::build_later(ds, "vec");
     }
     Ok(())
 }
@@ -1497,8 +1498,10 @@ async fn search_once(
                     if let Some(f) = &sql {
                         scan.filter(f)?.prefilter(true);
                     }
-                    search::probe(scan.nearest("vec", q, fetch)?);
-                    search::rows::ids(scan).await?
+                    search::probe(scan.nearest("vec", q, search::rerank::fetch(fetch))?);
+                    let mut ids = search::rows::ids(scan).await?;
+                    search::rerank::exact(ds, "vec", q, &mut ids, Some(fetch)).await;
+                    ids
                 }
             },
             None => {
@@ -1563,7 +1566,7 @@ async fn search_once(
                     scan.filter(f)?.prefilter(true);
                 }
                 if let Some(q) = q_vec.as_ref().filter(|_| by_vector) {
-                    search::probe(scan.nearest("vec", q, fetch)?);
+                    search::probe(scan.nearest("vec", q, search::rerank::fetch(fetch))?);
                 } else {
                     scan.full_text_search(
                         FullTextSearchQuery::new(fts.clone()).limit(Some(fetch as i64)),
@@ -1589,9 +1592,14 @@ async fn search_once(
                         }
                         None => None,
                     };
-                    let ids = match flat {
-                        Some(ids) => ids,
-                        None => search::rows::ids(scan).await?,
+                    let ids = match (flat, q_vec.filter(|_| by_vector)) {
+                        (Some(ids), _) => ids,
+                        (None, Some(q)) => {
+                            let mut ids = search::rows::ids(scan).await?;
+                            search::rerank::exact(ds, "vec", q, &mut ids, Some(fetch)).await;
+                            ids
+                        }
+                        (None, None) => search::rows::ids(scan).await?,
                     };
                     anyhow::Ok((by_vector, ids, q_t.elapsed().as_millis()))
                 });

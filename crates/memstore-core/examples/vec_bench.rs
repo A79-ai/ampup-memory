@@ -1,6 +1,6 @@
 //! Vector index benchmark on a copy of a real index part's embeddings: latency and recall against the exact top k.
 //!
-//!   vec_bench copy SRC DST          copy SRC's `vec` column (e.g. gs://…/open.lance) to a local dataset DST
+//!   vec_bench copy SRC DST [N]      copy SRC's `vec` column (e.g. gs://…/open.lance), its first N rows, to DST
 //!   vec_bench gen DST N [SEED]      N synthetic 1,536-dimension unit vectors in clusters
 //!   vec_bench build DST KIND        index DST's vectors: flat | sq | pq<M> (IVF_PQ, M sub-vectors) | rq<BITS> (IVF_RQ)
 //!   vec_bench convert DST BITS      index DST again on its index's own centroids: 0 IVF_SQ, 32 IVF_FLAT, else IVF_RQ
@@ -10,7 +10,9 @@
 //!   vec_bench run DST Q LABEL NPROBES REFINE [K]
 //!                                   search with each query in Q (JSON [{"vec": [...]}], plus 200 of DST's own
 //!                                   rows); LABEL `truth` saves the hits and distances, any other compares with them
-//!                                   (recall, tie-aware recall, distance error) and reports the index cache's size
+//!                                   (recall, tie-aware recall, distance error) and reports the index cache's size;
+//!                                   with AMPUP_MEMORY_INDEX_RERANK=<n>, each search asks for n x K rows and scores
+//!                                   them again from the local half-precision copy (built first), as a search does
 use std::time::Instant;
 
 use anyhow::Result;
@@ -26,7 +28,7 @@ use lance_linalg::distance::MetricType;
 async fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     match a[1].as_str() {
-        "copy" => copy(&a[2], &a[3]).await,
+        "copy" => copy(&a[2], &a[3], a.get(4).map(|n| n.parse()).transpose()?).await,
         "build" => build(&a[2], &a[3]).await,
         "convert" => convert(&a[2], a[3].parse()?).await,
         "segs" => segs(&a[2]).await,
@@ -291,11 +293,14 @@ async fn lopsided(src: &str, dst: &str, bits: u8) -> Result<()> {
     segs(dst).await
 }
 
-async fn copy(src: &str, dst: &str) -> Result<()> {
+async fn copy(src: &str, dst: &str, limit: Option<i64>) -> Result<()> {
     let ds = Dataset::open(src).await?;
     println!("{src}: {} rows", ds.count_rows(None).await?);
     let mut scan = ds.scan();
     scan.project(&["vec"])?;
+    if limit.is_some() {
+        scan.limit(limit, None)?;
+    }
     let mut stream = scan.try_into_stream().await?;
     let (mut held, mut rows, mut first) = (vec![], 0usize, true);
     let t = Instant::now();
@@ -427,6 +432,16 @@ async fn run(
     let ds = Dataset::open(dst).await?;
     let qs = queries(&ds, qpath).await?;
     let real = qs.len() - 200;
+    let rerank = memstore_core::search::rerank::factor();
+    if rerank > 0 {
+        let t = Instant::now();
+        let (files, rows, bytes, _) = memstore_core::search::rerank::build(&ds, "vec").await?;
+        println!(
+            "local vectors: {files} fragments, {rows} rows, {} MB copied in {:.1} s",
+            bytes / 1_000_000,
+            t.elapsed().as_secs_f64()
+        );
+    }
     let truth_path = std::env::var("VB_TRUTH").unwrap_or_else(|_| format!("{dst}.truth{k}.json"));
     let mut hits: Vec<Vec<u64>> = vec![];
     let mut dists: Vec<Vec<f32>> = vec![];
@@ -435,7 +450,8 @@ async fn run(
         for q in &qs {
             let mut scan = ds.scan();
             scan.project::<&str>(&["_distance"])?.with_row_id();
-            scan.nearest("vec", q, k)?.nprobes(nprobes);
+            scan.nearest("vec", q, memstore_core::search::rerank::fetch(k))?
+                .nprobes(nprobes);
             if refine > 0 {
                 scan.refine(refine);
             }
@@ -465,6 +481,20 @@ async fn run(
                         .to_vec()
                 })
                 .collect();
+            let (ids, ds_, ms) = if rerank > 0 {
+                let mut both: Vec<(u64, Option<f32>)> =
+                    ids.into_iter().zip(ds_.into_iter().map(Some)).collect();
+                memstore_core::search::rerank::exact(&ds, "vec", q, &mut both, Some(k)).await;
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                let (ids, d): (Vec<u64>, Vec<Option<f32>>) = both.into_iter().unzip();
+                (
+                    ids,
+                    d.into_iter().map(|d| d.unwrap_or(f32::NAN)).collect(),
+                    ms,
+                )
+            } else {
+                (ids, ds_, ms)
+            };
             if pass == 0 {
                 cold.push(ms);
                 hits.push(ids);

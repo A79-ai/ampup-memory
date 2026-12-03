@@ -16,6 +16,7 @@ pub mod embed;
 pub mod embed_cache;
 pub mod manage;
 pub mod passages;
+pub mod rerank;
 pub mod rows;
 pub mod when;
 
@@ -174,7 +175,8 @@ impl std::fmt::Display for VecKind {
 ///
 /// IVF_RQ at 2 bits with the exact distances of twice the rows asked for (`AMPUP_MEMORY_INDEX_REFINE=2`) matched the
 /// exact order in 96 of the 99, but those distances come from the stored vectors, which a store in object storage
-/// reads row by row.
+/// reads row by row. `AMPUP_MEMORY_INDEX_RERANK=2` takes them from a half-precision copy on local disk instead
+/// ([`rerank`]).
 pub fn vec_kind() -> VecKind {
     static KIND: std::sync::LazyLock<VecKind> =
         std::sync::LazyLock::new(|| match index_knob("RQ_BITS", 0) {
@@ -215,14 +217,16 @@ const VEC_INDEX_KINDS: [&str; 2] = ["IVF_SQ", "IVF_RQ"];
 const NPROBES: usize = 1 << 20;
 /// When set (`AMPUP_MEMORY_INDEX_REFINE`), a vector search ranks this many times the rows asked for by their
 /// one-byte vectors, then those again by their full vectors: exact top 15 (1.00), but each search then reads
-/// that many rows from object storage (about 1 s for 600 from GCS), so it is off.
+/// that many rows from object storage (about 1 s for 600 from GCS), so it is off. [`rerank`] does the same from a
+/// copy on local disk.
 const REFINE: u32 = 0;
 
-/// Sets how a vector search on an indexed part probes and refines (see [`vec_index`]).
+/// Sets how a vector search on an indexed part probes and refines (see [`vec_index`]). With a local rerank
+/// ([`rerank::factor`]) Lance's own refine is not used: the candidates are scored again from the local copy.
 pub fn probe(scan: &mut lance::dataset::scanner::Scanner) {
     scan.minimum_nprobes(index_knob("NPROBES", NPROBES));
     let refine = index_knob("REFINE", REFINE as usize) as u32;
-    if refine > 0 {
+    if refine > 0 && rerank::factor() == 0 {
         scan.refine(refine);
     }
 }
@@ -3480,10 +3484,14 @@ async fn index_distances(
         rows::ids(scan).await
     };
     let mut out: HashMap<u64, f32> = match by_index.await {
-        Ok(found) => found
-            .into_iter()
-            .filter_map(|(id, d)| d.map(|d| (id, d)))
-            .collect(),
+        Ok(mut found) => {
+            // The index's estimates replaced by the stored vectors' distances, as the vector list's are.
+            rerank::exact(ds, "vec", q, &mut found, None).await;
+            found
+                .into_iter()
+                .filter_map(|(id, d)| d.map(|d| (id, d)))
+                .collect()
+        }
         Err(e) => {
             eprintln!("memstore: keyword hits scored from their embeddings (vector index: {e:#})");
             HashMap::new()
@@ -4474,6 +4482,7 @@ async fn warm_once(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
             let mut scan = ds.scan();
             probe(scan.nearest("vec", q, 1)?);
             rows::ids(scan).await?;
+            rerank::build_later(ds, "vec");
         }
     }
     crate::priority::pause_for_reads().await;
@@ -4909,7 +4918,7 @@ async fn ranked(
         }
         let flat = match (signal, q) {
             (None, Some(q)) => {
-                probe(scan.nearest("vec", q, fetch)?);
+                probe(scan.nearest("vec", q, rerank::fetch(fetch))?);
                 // A part with no vector index is searched by its embeddings held in memory.
                 rows::nearest_flat(ds, "vec", q, fetch, filter.as_deref()).await?
             }
@@ -4924,14 +4933,20 @@ async fn ranked(
             (None, true) => "flat".to_string(),
             (None, false) => "vector".to_string(),
         };
+        let indexed = flat.is_none();
         let mut ids = match flat {
             Some(ids) => ids,
             None => rows::ids(scan).await?,
         };
         let unheld = rows::keep_held(ds, &mut ids);
+        // The index's candidates scored again by their stored vectors, the nearest `fetch` kept.
+        let reranked = match (signal, q) {
+            (None, Some(q)) if indexed => rerank::exact(ds, "vec", q, &mut ids, Some(fetch)).await,
+            _ => Default::default(),
+        };
         if let Ok(mut l) = slow.lists.lock() {
             l.push(format!(
-                "part {part} {how} {} ms {} rows{}",
+                "part {part} {how} {} ms {} rows{}{reranked}",
                 t.elapsed().as_millis(),
                 ids.len(),
                 match unheld {
