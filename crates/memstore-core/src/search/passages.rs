@@ -1205,7 +1205,11 @@ async fn tidy_night_first(store: &Store, scope: &Scope) -> Result<(usize, usize,
         return Ok((0, 0, 0));
     };
     let dropped = search::drop_duplicates(&mut ds, search::PASSAGE_KEY).await?;
-    let (merged, compacted) = search::tidy(&mut ds, search::Tidy::Night).await?;
+    // Once the deduplicated layout serves the scope's reads, this one is kept only for the vectors that layout takes
+    // from it: its vector index is not converted to another kind (`AMPUP_MEMORY_INDEX_RQ_BITS`), a rebuild of every
+    // vector it holds (2.2M on a large org) that no search would read.
+    let convert = !v2::reads(store, scope).await.unwrap_or(false);
+    let (merged, compacted) = search::tidy_with(&mut ds, search::Tidy::Night, convert).await?;
     if merged > 0 || compacted || dropped > 0 {
         DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         OPEN.lock().unwrap().remove(&p_uri);

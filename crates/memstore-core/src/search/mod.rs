@@ -2028,6 +2028,12 @@ pub enum Tidy {
 /// tidy ([`tidy_night`]) merges every index into one and compacts all its files once there are too many.
 /// Returns (indexes merged, whether files were compacted).
 pub(crate) async fn tidy(ds: &mut Dataset, how: Tidy) -> Result<(usize, bool)> {
+    tidy_with(ds, how, true).await
+}
+
+/// [`tidy`], whose night converts the vector index to the wanted kind ([`convert_vectors`]) only when `convert`:
+/// a part no search reads is left the kind it is.
+pub(crate) async fn tidy_with(ds: &mut Dataset, how: Tidy, convert: bool) -> Result<(usize, bool)> {
     let uri = ds.uri().to_string();
     let most_files = index_knob("MAX_FRAGMENTS", 32);
     let mut compacted = false;
@@ -2099,7 +2105,7 @@ pub(crate) async fn tidy(ds: &mut Dataset, how: Tidy) -> Result<(usize, bool)> {
     }
     // Last, once the files are compacted (a vector index built before a compaction is rewritten by it), a vector index
     // of another kind than the one wanted is built again as that kind.
-    if how == Tidy::Night && convert_vectors(ds).await {
+    if how == Tidy::Night && convert && convert_vectors(ds).await {
         merged += 1;
     }
     if how == Tidy::Update {
