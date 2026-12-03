@@ -12159,6 +12159,37 @@ impl Store {
             .await)
     }
 
+    /// [`Store::episode_bodies`] as a stream, in the order of `ids`, at most `at_once` read at a time: for a caller
+    /// that keeps only part of each body and stops when it has enough (dropping the stream stops the reads under
+    /// way), so what it holds is bounded by what it keeps, not by how many it asked for. An unreadable body is None.
+    pub async fn episode_body_stream(
+        &self,
+        scope: &Scope,
+        ids: Vec<String>,
+        at_once: usize,
+    ) -> Result<impl futures::Stream<Item = (String, Option<Vec<u8>>)> + Send + 'static> {
+        let table = self.rows(&scope.namespace(), EPISODES).await?.table;
+        let io = table.file_io().clone();
+        let paths: Vec<(String, String)> = ids
+            .into_iter()
+            .map(|id| {
+                let path = body_path(&table, &id);
+                (id, path)
+            })
+            .collect();
+        Ok(futures::stream::iter(paths)
+            .map(move |(id, path)| {
+                let io = io.clone();
+                async move {
+                    let body =
+                        with_retries(|| async { Ok(io.new_input(path.clone())?.read().await?) })
+                            .await;
+                    (id, body.ok().map(|b| b.to_vec()))
+                }
+            })
+            .buffered(at_once.max(1)))
+    }
+
     /// An episode's body, if it is committed on main and the principal may see it.
     pub async fn episode_body(
         &self,

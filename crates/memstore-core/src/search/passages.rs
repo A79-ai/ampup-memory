@@ -18,7 +18,7 @@ use arrow_array::{
     StringArray, cast::AsArray,
 };
 use arrow_schema::{DataType, Field, Schema};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance_index::IndexType;
 use lance_index::scalar::{
@@ -56,27 +56,96 @@ static TITLES: std::sync::LazyLock<Mutex<HashMap<String, String>>> =
     std::sync::LazyLock::new(Default::default);
 /// Most rows a search without text reads from the index (newest first after filtering).
 const MAX_SCAN_ROWS: usize = 20_000;
-/// Unindexed episodes' chunks, by episode id, so repeated searches don't re-read bodies.
-static TAIL: std::sync::LazyLock<Mutex<HashMap<String, Arc<Vec<String>>>>> =
-    std::sync::LazyLock::new(Default::default);
+/// Unindexed episodes' chunks, by chunking and episode id, so repeated searches don't re-read bodies.
+static TAIL: std::sync::LazyLock<Mutex<TailCache>> = std::sync::LazyLock::new(Default::default);
 const TAIL_MAX: usize = 20_000;
-/// The tail's chunks as the full-text index would hold them (stemmed, stop words out), by the chunk's text:
-/// stemming every unindexed chunk again for each search took ~1.2 s on 16,000 chunks.
-static TAIL_STEMS: std::sync::LazyLock<Mutex<HashMap<String, Arc<HashSet<String>>>>> =
+/// Most bytes of chunks [`TAIL`] holds before it starts over: a few searches' worth of [`tail_budget`].
+const TAIL_MAX_BYTES: usize = 256 << 20;
+/// Bodies one search reads at once for its unindexed tail.
+const TAIL_READS_AT_ONCE: usize = 32;
+/// One turn per scope at reading its unindexed tail's bodies: a search that arrives while another reads them waits,
+/// then finds them cached, instead of reading (and holding) the same bodies beside it.
+static TAIL_TURNS: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// [`TAIL`]'s chunks and the bytes they hold.
+#[derive(Default)]
+struct TailCache {
+    by: HashMap<String, Arc<Vec<String>>>,
+    bytes: usize,
+}
+
+impl TailCache {
+    fn size(key: &str, chunks: &[String]) -> usize {
+        key.len() + chunks.iter().map(|c| c.len() + 24).sum::<usize>()
+    }
+
+    /// Keeps `chunks` under `key`, starting over first when that would take the cache past its bounds.
+    fn insert(&mut self, key: String, chunks: Arc<Vec<String>>) {
+        let size = Self::size(&key, &chunks);
+        if self.by.len() >= TAIL_MAX || self.bytes + size > TAIL_MAX_BYTES {
+            self.by.clear();
+            self.bytes = 0;
+        }
+        self.bytes += size;
+        if let Some(old) = self.by.insert(key.clone(), chunks) {
+            self.bytes -= Self::size(&key, &old);
+        }
+    }
+
+    /// Drops the chunks of episodes `gone` (keys are `{bytes}/{overlap}/{episode id}`).
+    fn drop_episodes(&mut self, gone: &HashSet<&str>) {
+        self.by
+            .retain(|k, _| !gone.contains(k.splitn(3, '/').nth(2).unwrap_or(k)));
+        self.bytes = self.by.iter().map(|(k, v)| Self::size(k, v)).sum();
+    }
+}
+
+/// How much of the unindexed tail one search takes: the newest `AMPUP_MEMORY_RANK_PASSAGE_TAIL_EPISODES` (default
+/// 2,000) episodes the reader may see, up to `AMPUP_MEMORY_RANK_PASSAGE_TAIL_MB` (default 64) MB of their text, and
+/// it stops reading bodies after `AMPUP_MEMORY_RANK_PASSAGE_TAIL_SECS` (default 10) s. The tail is what the index
+/// update hasn't reached yet, normally a few hundred episodes at most; but right after the episodes table is
+/// rewritten (compaction) every episode is in a file the index hasn't marked yet, and a production scope's search
+/// then read all 296,000 bodies, holding them until the last was in: over 1 GB, 5 minutes, and its server killed
+/// for memory.
+fn tail_budget() -> (usize, usize, std::time::Duration) {
+    (
+        (search::knob("PASSAGE_TAIL_EPISODES", 2000.0) as usize).max(1),
+        (search::knob("PASSAGE_TAIL_MB", 64.0).max(0.0) * 1048576.0) as usize,
+        std::time::Duration::from_secs_f32(search::knob("PASSAGE_TAIL_SECS", 10.0).max(0.0)),
+    )
+}
+
+/// The tail's chunks as the full-text index would hold them (stemmed, stop words out), by the chunk's text, and the
+/// bytes they hold: stemming every unindexed chunk again for each search took ~1.2 s on 16,000 chunks.
+#[allow(clippy::type_complexity)]
+static TAIL_STEMS: std::sync::LazyLock<Mutex<(HashMap<String, Arc<HashSet<String>>>, usize)>> =
     std::sync::LazyLock::new(Default::default);
 /// Most chunks [`TAIL_STEMS`] holds before it starts over.
 const TAIL_STEMS_MAX: usize = 100_000;
+/// Most bytes [`TAIL_STEMS`] holds before it starts over: each entry keeps its chunk's text and its words again.
+const TAIL_STEMS_MAX_BYTES: usize = 256 << 20;
+
+fn stems_size(text: &str, stems: &HashSet<String>) -> usize {
+    text.len() + stems.iter().map(|w| w.len() + 32).sum::<usize>()
+}
 
 fn tail_stems(text: &str) -> Arc<HashSet<String>> {
-    if let Some(s) = TAIL_STEMS.lock().unwrap().get(text) {
+    if let Some(s) = TAIL_STEMS.lock().unwrap().0.get(text) {
         return s.clone();
     }
     let s = Arc::new(search::stems(text));
-    let mut cache = TAIL_STEMS.lock().unwrap();
-    if cache.len() >= TAIL_STEMS_MAX {
+    let size = stems_size(text, &s);
+    let mut guard = TAIL_STEMS.lock().unwrap();
+    let (cache, bytes) = &mut *guard;
+    if cache.len() >= TAIL_STEMS_MAX || *bytes + size > TAIL_STEMS_MAX_BYTES {
         cache.clear();
+        *bytes = 0;
     }
-    cache.insert(text.to_string(), s.clone());
+    if let Some(old) = cache.insert(text.to_string(), s.clone()) {
+        *bytes -= stems_size(text, &old);
+    }
+    *bytes += size;
     s
 }
 
@@ -1125,7 +1194,7 @@ pub async fn warm(
         running.step(format!(
             "warm {scope}: {unindexed} unindexed episodes' passages"
         ));
-        let texts: Vec<String> = tail(store, scope, &files, &index.held)
+        let texts: Vec<String> = tail(store, scope, &files, &index.held, &|_| true)
             .await?
             .into_iter()
             .map(|p| p.text)
@@ -1237,49 +1306,152 @@ async fn index_for(
     Ok(o)
 }
 
-/// Chunks of the episodes in files the index doesn't hold, read from the table and the bodies.
+/// Chunks of the episodes in files the index doesn't hold that `wanted` keeps (judged by the row alone, without its
+/// text), read from the table and the bodies: of the newest episodes, as many as [`tail_budget`] allows. Bodies are
+/// read a few at a time, newest first, each chunked as it arrives and dropped; while the server sheds work for memory
+/// ([`crate::running::shed`]) none is read, and only chunks already cached are used.
 async fn tail(
     store: &Store,
     scope: &Scope,
     files: &HashMap<String, Arc<Vec<RecordBatch>>>,
     held: &HashSet<String>,
+    wanted: &(dyn Fn(&Passage) -> bool + Sync),
 ) -> Result<Vec<Passage>> {
     let rows: Vec<EpisodeRow> = files
         .iter()
         .filter(|(k, _)| !held.contains(*k))
         .flat_map(|(_, bs)| bs.iter().flat_map(episode_rows).collect::<Vec<_>>())
+        .filter(|r| wanted(&passage(r, 0, String::new())))
         .collect();
+    if rows.is_empty() {
+        return Ok(vec![]);
+    }
+    // Each episode once, newest first: the order the budget takes them in.
+    let mut newest: HashMap<&str, i64> = HashMap::new();
+    for r in &rows {
+        let at = newest.entry(r.id.as_str()).or_insert(r.occurred_at);
+        *at = (*at).max(r.occurred_at);
+    }
+    let mut order: Vec<(&str, i64)> = newest.into_iter().collect();
+    order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let total = order.len();
+    let (max_episodes, max_bytes, max_time) = tail_budget();
+    order.truncate(max_episodes);
     // Cached by chunking and episode: stores that chunk differently share the process.
     let (bytes, overlap) = store.chunking();
     let key = |id: &str| format!("{bytes}/{overlap}/{id}");
-    let missing: Vec<String> = {
+    // What the cache holds of them, taken once: the cache may start over while the rest are read (this search's
+    // own reads can fill it), and what was cached stays this search's.
+    let cached = || -> (HashMap<&str, Arc<Vec<String>>>, Vec<String>) {
         let cache = TAIL.lock().unwrap();
-        rows.iter()
-            .filter(|r| !cache.contains_key(&key(&r.id)))
-            .map(|r| r.id.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect()
+        let mut have = HashMap::new();
+        let mut missing = vec![];
+        for (id, _) in &order {
+            match cache.by.get(&key(id)) {
+                Some(c) => {
+                    have.insert(*id, c.clone());
+                }
+                None => missing.push(id.to_string()),
+            }
+        }
+        (have, missing)
     };
-    if !missing.is_empty() {
-        let bodies = store.episode_bodies(scope, missing).await?;
-        let mut cache = TAIL.lock().unwrap();
-        if cache.len() + bodies.len() > TAIL_MAX {
-            cache.clear();
-        }
-        for (id, b) in bodies {
-            cache.insert(
-                key(&id),
-                Arc::new(chunks_with(&String::from_utf8_lossy(&b), store.chunking())),
-            );
-        }
+    let started = std::time::Instant::now();
+    let mut turn = None;
+    let (mut have, mut to_read) = cached();
+    if !to_read.is_empty() {
+        let lock = TAIL_TURNS
+            .lock()
+            .unwrap()
+            .entry(scope.namespace())
+            .or_default()
+            .clone();
+        turn = Some(lock.lock_owned().await);
+        (have, to_read) = cached();
     }
-    let cache = TAIL.lock().unwrap();
+    // While memory is short, no body is read: the search goes on with what is cached.
+    let shed = !to_read.is_empty() && crate::running::shed("passage_tail");
+    // Which episodes the stream reads, in its order: each one's body is the stream's next item.
+    let reading: HashSet<String> = match shed {
+        true => HashSet::new(),
+        false => to_read.iter().cloned().collect(),
+    };
+    let mut reads = match reading.is_empty() {
+        true => None,
+        false => Some(Box::pin(
+            store
+                .episode_body_stream(scope, to_read, TAIL_READS_AT_ONCE)
+                .await?,
+        )),
+    };
+    let mut kept: HashMap<&str, Arc<Vec<String>>> = HashMap::new();
+    let (mut taken, mut read, mut unreadable, mut cut) = (0usize, 0usize, 0usize, None);
+    for (id, _) in &order {
+        if taken >= max_bytes {
+            cut = Some("its text budget");
+            break;
+        }
+        let chunks = match reads.as_mut().filter(|_| reading.contains(*id)) {
+            None => match have.remove(id) {
+                Some(c) => c,
+                // Neither cached nor read (memory is short): not searched this time.
+                None => continue,
+            },
+            Some(stream) => {
+                if started.elapsed() >= max_time {
+                    cut = Some("its time budget");
+                    break;
+                }
+                if crate::running::shed("passage_tail") {
+                    cut = Some("memory pressure");
+                    break;
+                }
+                // Read in the order asked, so the next body read is this episode's.
+                let Some((got, body)) = stream.next().await else {
+                    break;
+                };
+                if got != *id {
+                    cut = Some("an out-of-order read");
+                    break;
+                }
+                let Some(body) = body else {
+                    unreadable += 1;
+                    continue;
+                };
+                read += 1;
+                let chunks = Arc::new(chunks_with(
+                    &String::from_utf8_lossy(&body),
+                    store.chunking(),
+                ));
+                drop(body);
+                TAIL.lock().unwrap().insert(key(id), chunks.clone());
+                chunks
+            }
+        };
+        taken += chunks.iter().map(String::len).sum::<usize>();
+        kept.insert(id, chunks);
+    }
+    // Reads still under way stop here, before the turn goes to the next search.
+    drop(reads);
+    drop(turn);
+    if cut.is_some() || shed || kept.len() + unreadable < total {
+        let why = cut.unwrap_or(match shed {
+            true => "memory pressure",
+            false => "its episode budget",
+        });
+        eprintln!(
+            "memstore: unindexed tail of {}: searched {} of {total} episodes the reader may see, newest first ({} MB, \
+             {read} bodies read in {} ms), the rest left out by {why}",
+            scope.namespace(),
+            kept.len(),
+            taken >> 20,
+            started.elapsed().as_millis()
+        );
+    }
     Ok(rows
         .iter()
         .flat_map(|r| {
-            cache
-                .get(&key(&r.id))
+            kept.get(r.id.as_str())
                 .map(|cs| {
                     cs.iter()
                         .enumerate()
@@ -1355,18 +1527,20 @@ async fn search_once(
     let held = |file: &String| files.contains_key(file) && index.held.contains(file);
     // Of a document kept in versions, only the one current by the filter's end shows. Each check is of one
     // place a text occurs: its episode, source, time and subjects, with that text.
-    let seen = |p: &Passage, text: &str| {
+    // What the place says (who may read it, the filter, which version is current) is checked before its text: the
+    // unindexed tail reads only the bodies of places that pass it.
+    let wanted = |p: &Passage| {
         vis.can_see_episode(&p.episode_id, who)
             && filter.matches(p)
             && vis.is_current(&p.episode_id, who, filter.occurred_to)
-            && !vis.holds_forgotten(&p.source, text)
     };
+    let seen = |p: &Passage, text: &str| wanted(p) && !vis.holds_forgotten(&p.source, text);
     let visible = |p: &Passage| seen(p, &p.text);
     // An index row's place: its file current and held, and the reader sees it there.
     let shown = |file: &str, p: &Passage, text: &str| {
         files.contains_key(file) && index.held.contains(file) && seen(p, text)
     };
-    let tail = tail(store, scope, &files, &index.held).await?;
+    let tail = tail(store, scope, &files, &index.held, &wanted).await?;
     mark!("tail");
     let tail_len = tail.len();
     let mut sql = filter.to_sql();
@@ -2224,19 +2398,11 @@ pub async fn read(
 pub fn tail_held() -> ((usize, usize), (usize, usize), usize) {
     let tail = {
         let t = TAIL.lock().unwrap();
-        let bytes = t
-            .iter()
-            .map(|(k, v)| k.len() + v.iter().map(|c| c.len() + 24).sum::<usize>())
-            .sum();
-        (t.len(), bytes)
+        (t.by.len(), t.bytes)
     };
     let stems = {
         let t = TAIL_STEMS.lock().unwrap();
-        let bytes = t
-            .iter()
-            .map(|(k, v)| k.len() + v.iter().map(|w| w.len() + 32).sum::<usize>())
-            .sum();
-        (t.len(), bytes)
+        (t.0.len(), t.1)
     };
     (tail, stems, TITLES.lock().unwrap().len())
 }
@@ -2299,7 +2465,9 @@ pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Resu
     }
     ROWS.clear();
     let gone: HashSet<&String> = ids.iter().collect();
-    TAIL.lock().unwrap().retain(|k, _| !gone.contains(k));
+    TAIL.lock()
+        .unwrap()
+        .drop_episodes(&ids.iter().map(String::as_str).collect());
     TITLES.lock().unwrap().retain(|k, _| !gone.contains(k));
     if dropped > 0 {
         let versions = [("passages".to_string(), d.version().version)].into();
