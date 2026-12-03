@@ -3476,15 +3476,12 @@ pub async fn scan_each(
             continue;
         }
         if let Some(cited) = cites_of(filter) {
-            // The part's rows are held whole once read ([`hold_rows`]): the citing ones are picked from memory, not
-            // by a scan of the part's `sources` (on a large memory, its column was read from storage on each read).
+            // The part's rows are held whole once read ([`hold_rows`]): the citing ones are looked up in memory by the
+            // episodes they cite, not found by a scan of the part's `sources` or a pass over every row held.
             let ids: HashSet<&str> = cited.ids.iter().map(String::as_str).collect();
-            if let Some(rows) = KEYED_ROWS.whole_where(ds, |r| {
-                r.fact
-                    .source_episodes
-                    .iter()
-                    .any(|e| ids.contains(e.as_str()))
-            }) {
+            if let Some(rows) =
+                KEYED_ROWS.whole_by_key(ds, &ids, |r| r.fact.source_episodes.as_slice())
+            {
                 crate::phases::mark("cited rows held");
                 for (_, r) in &rows {
                     if current.contains(&*r.file) && filter.matches(&r.fact) {

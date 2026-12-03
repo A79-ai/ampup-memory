@@ -88,7 +88,13 @@ struct Whole<T> {
     rows: HashMap<u64, Arc<T>>,
     bytes: usize,
     deletion: Option<(u64, u64)>,
+    /// Its rows by key ([`RowCache::whole_by_key`]), once asked for, and what that takes in memory (in `bytes`).
+    by_key: Option<(Arc<KeyIndex>, usize)>,
 }
+
+/// A fragment's rows by a key each names (the episodes a fact cites): the row ids' low 32 bits. Built from the rows
+/// held when it was, so a row deleted since may still be named: a lookup takes only rows still held.
+type KeyIndex = HashMap<Box<str>, Vec<u32>>;
 
 /// What a fragment's rows are: its data files and overlays (paths are never reused), so equal for every version
 /// holding that fragment unchanged. With stable row ids a row id names a row, not its place, and moves between
@@ -290,14 +296,17 @@ impl<T> RowCache<T> {
         (r.by.values().map(|w| w.rows.len()).sum(), r.bytes)
     }
 
-    /// The rows of `ds` that `keep` takes, by row id (ascending), from the fragments held whole, when every fragment
-    /// of `ds` is held with the deletions it has now applied, so the rows held are the rows a scan of `ds` reads:
-    /// None otherwise (a fragment not held, or rows deleted since one was read), and the caller reads `ds`. Each
-    /// fragment is gone through under the lock on its own, so a pass over a large part never holds it long.
-    pub fn whole_where(
+    /// The rows of `ds` one of whose keys (`keys_of`) is in `wanted`, by row id (ascending), from the fragments held
+    /// whole, when every fragment of `ds` is held with the deletions it has now applied, so the rows held are the
+    /// rows a scan of `ds` reads: None otherwise (a fragment not held, or rows deleted since one was read), and the
+    /// caller reads `ds`. Looked up in an index of each fragment's rows by key, not gone through row by row: a fragment's index is built the first time
+    /// it is asked for (from its rows, outside the lock) and kept with it, as its rows are, so a later read costs a
+    /// lookup per key and fragment, not a pass over every row of the part.
+    pub fn whole_by_key(
         &self,
         ds: &Dataset,
-        keep: impl Fn(&T) -> bool,
+        wanted: &std::collections::HashSet<&str>,
+        keys_of: impl Fn(&T) -> &[String],
     ) -> Option<Vec<(u64, Arc<T>)>> {
         if ds.manifest().uses_stable_row_ids() {
             return None;
@@ -322,16 +331,82 @@ impl<T> RowCache<T> {
         }
         let mut out = vec![];
         for f in frags.iter() {
+            let key = &keys[&f.id];
+            let index = {
+                let r = self.resident.lock().unwrap();
+                if !held(&r, f) {
+                    return None;
+                }
+                r.by[key].by_key.as_ref().map(|(i, _)| i.clone())
+            };
+            let index = match index {
+                Some(i) => i,
+                None => {
+                    let rows: Vec<(u64, Arc<T>)> = {
+                        let r = self.resident.lock().unwrap();
+                        if !held(&r, f) {
+                            return None;
+                        }
+                        r.by[key]
+                            .rows
+                            .iter()
+                            .map(|(id, v)| (*id, v.clone()))
+                            .collect()
+                    };
+                    let mut index: KeyIndex = HashMap::new();
+                    for (id, v) in &rows {
+                        for k in keys_of(v) {
+                            match index.get_mut(k.as_str()) {
+                                Some(ids) => ids.push(*id as u32),
+                                None => {
+                                    index.insert(k.as_str().into(), vec![*id as u32]);
+                                }
+                            }
+                        }
+                    }
+                    let bytes: usize = index
+                        .iter()
+                        .map(|(k, ids)| k.len() + ids.len() * 4 + 64)
+                        .sum();
+                    let index = Arc::new(index);
+                    let mut r = self.resident.lock().unwrap();
+                    if !held(&r, f) {
+                        return None;
+                    }
+                    let r = &mut *r;
+                    let w = r.by.get_mut(key).expect("held");
+                    if w.by_key.is_none() {
+                        w.by_key = Some((index.clone(), bytes));
+                        w.bytes += bytes;
+                        r.bytes += bytes;
+                    }
+                    index
+                }
+            };
             let r = self.resident.lock().unwrap();
             if !held(&r, f) {
                 return None;
             }
-            let w = &r.by[&keys[&f.id]];
+            let w = &r.by[key];
+            let mut ids: Vec<u64> = vec![];
+            if wanted.len() <= index.len() {
+                for k in wanted {
+                    if let Some(found) = index.get(*k) {
+                        ids.extend(found.iter().map(|o| (f.id << 32) | u64::from(*o)));
+                    }
+                }
+            } else {
+                for (k, found) in index.iter() {
+                    if wanted.contains(&**k) {
+                        ids.extend(found.iter().map(|o| (f.id << 32) | u64::from(*o)));
+                    }
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
             out.extend(
-                w.rows
-                    .iter()
-                    .filter(|(_, v)| keep(v))
-                    .map(|(id, v)| (*id, v.clone())),
+                ids.into_iter()
+                    .filter_map(|id| w.rows.get(&id).map(|v| (id, v.clone()))),
             );
         }
         out.sort_unstable_by_key(|(id, _)| *id);
@@ -470,6 +545,7 @@ impl<T: Send + Sync + 'static> RowCache<T> {
                     }
                     keep
                 });
+                let bytes = bytes + w.by_key.as_ref().map_or(0, |(_, b)| *b);
                 w.bytes = bytes;
                 r.bytes = r.bytes - before + bytes;
             }
@@ -506,6 +582,7 @@ impl<T: Send + Sync + 'static> RowCache<T> {
                 rows: HashMap::new(),
                 bytes: 0,
                 deletion: deletion(f),
+                by_key: None,
             };
             while let Some(b) = stream.try_next().await? {
                 let ids = b
