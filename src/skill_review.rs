@@ -1116,8 +1116,8 @@ pub struct PageFilter<'a> {
 }
 
 /// A page of a [`list`]: the rows `q` names (in their name, title, description or repository, any case), those
-/// needing attention only with `attention`, in the order the page groups them (a repository's, by repository, then
-/// the compiled ones; the most used first in each, then by name), `limit` of them from `offset`. With the totals the
+/// needing attention only with `attention`, the most used first whatever their source (then the most recently used,
+/// then by name), `limit` of them from `offset`. With the totals the
 /// tabs count: every skill, and those needing attention, of those `q` names. With `origin`, only that origin's, and
 /// with `source`, only that source's (a repository's `OWNER/REPO`, else the origin: `compiled`, `imported`). The count
 /// of each origin (`origin_totals`) is of every one `q` names; of each source (`source_totals`), of those of `origin`;
@@ -1186,22 +1186,10 @@ pub fn page(
         matched.retain(|r| needs_attention(r));
     }
     matched.sort_by(|a, b| {
-        let group = |r: &Value| {
-            (
-                r["origin"]
-                    .as_str()
-                    .and_then(Origin::parse)
-                    .map_or(u8::MAX, Origin::rank),
-                r["repo"].as_str().unwrap_or_default().to_string(),
-            )
-        };
-        group(a)
-            .cmp(&group(b))
-            .then_with(|| {
-                b["graded"]["uses"]
-                    .as_u64()
-                    .cmp(&a["graded"]["uses"].as_u64())
-            })
+        let graded = |r: &Value, k: &str| r["graded"][k].as_i64().unwrap_or(0);
+        graded(b, "uses")
+            .cmp(&graded(a, "uses"))
+            .then_with(|| graded(b, "last_used").cmp(&graded(a, "last_used")))
             .then_with(|| {
                 let shown = |r: &Value| {
                     r["title"]

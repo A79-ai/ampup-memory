@@ -1717,26 +1717,6 @@
     gap: 8px;
     margin-left: auto;
   }
-  .rs-type,
-  .rs-list-search {
-    padding: 6px 10px;
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    background: var(--surface);
-    color: var(--ink);
-    font: inherit;
-    font-size: 13px;
-  }
-  /* Its own arrow, inset as far from the edge as the text is, in place of the browser's (flush to the edge). */
-  .rs-type {
-    cursor: pointer;
-    appearance: none;
-    padding-right: 30px;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%237f7e7c' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 11px center;
-    background-size: 10px 6px;
-  }
   .ap-btn {
     display: inline-flex;
     align-items: center;
@@ -1827,9 +1807,6 @@
     border-color: var(--accent-soft);
     color: var(--accent-text);
   }
-  .rs-list-search {
-    min-width: 220px;
-  }
 
   .lr-list {
     display: flex;
@@ -1865,13 +1842,6 @@
     background: var(--accent-soft);
     color: var(--accent-text);
   }
-  .rs-card-path {
-    font-family: var(--mono, ui-monospace, monospace);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 48ch;
-  }
   .lr-title {
     margin: 10px 0 4px;
     font-size: 17px;
@@ -1893,15 +1863,6 @@
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
-  .rs-card-foot {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-    margin-top: 12px;
-    padding-top: 12px;
-    border-top: 1px solid var(--line);
-  }
   .ap-bar {
     display: flex;
     flex: none;
@@ -1917,9 +1878,6 @@
   .ap-bar u {
     background: var(--error);
   }
-  .rs-card-open {
-    margin-left: auto;
-  }
 }
 @media (max-width: 640px) {
   .memory .rs-list {
@@ -1927,8 +1885,318 @@
       margin-left: 0;
       width: 100%;
     }
-    .rs-list-search {
+  }
+}
+
+/* Skills' list: a table of skills under the tiles, with a segmented All / Needs attention, a search and a filter. */
+.memory .rs-list {
+  .rs-add {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 9px 18px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--ink);
+    color: var(--bg);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .rs-add:hover {
+    opacity: 0.88;
+  }
+  .rs-add-sm {
+    padding: 6px 16px;
+    font-size: 13px;
+  }
+  .rs-tiles {
+    gap: 14px;
+    padding-bottom: 22px;
+  }
+  .rs-tiles > div,
+  .rs-tiles .ap-tile-btn {
+    background: var(--surface);
+    padding: 16px 18px;
+  }
+  .rs-tiles dt {
+    font-size: 13px;
+  }
+  .rs-tiles dd {
+    margin-top: 8px;
+    font-size: 24px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    font-variant-numeric: tabular-nums;
+  }
+  .rs-tiles dd .ap-small {
+    font-size: 13px;
+    letter-spacing: 0;
+  }
+  .rs-list-bar {
+    padding-bottom: 6px;
+  }
+  .rs-seg {
+    display: flex;
+    gap: 4px;
+  }
+  .rs-seg button {
+    background: none;
+    border: 0;
+    border-radius: 999px;
+    padding: 6px 14px;
+    color: var(--muted);
+    font: inherit;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .rs-seg button:hover {
+    color: var(--ink);
+  }
+  .rs-seg button.on {
+    background: var(--surface-2);
+    box-shadow: inset 0 0 0 1px var(--line);
+    color: var(--ink);
+  }
+  .rs-seg-n {
+    margin-left: 4px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .rs-list-tools {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .rs-search {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 260px;
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--surface);
+    color: var(--muted);
+  }
+  .rs-search:focus-within {
+    border-color: var(--line-strong);
+  }
+  .rs-search input {
+    flex: 1;
+    min-width: 0;
+    padding: 7px 0;
+    border: 0;
+    outline: none;
+    background: none;
+    color: var(--ink);
+    font: inherit;
+    font-size: 14px;
+  }
+  .rs-filter {
+    position: relative;
+  }
+  .rs-filter-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 14px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--ink);
+    font: inherit;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .rs-filter-btn:hover,
+  .rs-filter-btn.is-on {
+    border-color: var(--line-strong);
+  }
+  .rs-filter-n {
+    min-width: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--ink);
+    color: var(--bg);
+    font-size: 11px;
+    line-height: 18px;
+    text-align: center;
+  }
+  .rs-filter-pop {
+    position: absolute;
+    top: calc(100% + 8px);
+    right: 0;
+    z-index: 20;
+    width: 300px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--surface);
+    box-shadow: var(--shadow-lg);
+  }
+  .rs-filter-sec {
+    padding: 12px 8px 8px;
+    border-bottom: 1px solid var(--line);
+  }
+  .rs-filter-head {
+    padding: 0 8px 6px;
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .rs-filter-scroll {
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .rs-filter-opt {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 8px;
+    border-radius: 7px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .rs-filter-opt:hover {
+    background: var(--hover);
+  }
+  .rs-filter-opt input {
+    margin: 0;
+    accent-color: var(--accent);
+  }
+  .rs-filter-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .rs-filter-count {
+    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .rs-filter-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 16px;
+  }
+  .rs-filter-foot .ap-link:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  .rs-skills {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 14px;
+  }
+  .rs-skills col.rs-c-repo {
+    width: 24%;
+  }
+  .rs-skills col.rs-c-uses {
+    width: 170px;
+  }
+  .rs-skills col.rs-c-ok {
+    width: 96px;
+  }
+  .rs-skills col.rs-c-last {
+    width: 110px;
+  }
+  .rs-skills th {
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 400;
+    text-align: left;
+    white-space: nowrap;
+  }
+  .rs-skills td {
+    padding: 16px;
+    border-bottom: 1px solid var(--line);
+    vertical-align: middle;
+  }
+  .rs-skills .rs-skills-n {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .rs-skill {
+    cursor: pointer;
+  }
+  .rs-skill:hover td {
+    background: var(--hover);
+  }
+  .rs-skill-name {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
+  }
+  .rs-skill-icon {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--surface-2);
+    color: var(--ink);
+  }
+  .rs-skill-text {
+    min-width: 0;
+  }
+  .rs-skill-title {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    font-size: 15px;
+    font-weight: 500;
+  }
+  .rs-skill-title .lr-title-link {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .rs-skill-desc {
+    margin-top: 3px;
+    overflow: hidden;
+    color: var(--muted);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .rs-skill-repo {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .rs-skill-repo > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+@media (max-width: 900px) {
+  .memory .rs-list {
+    .rs-skills .rs-c-repo,
+    .rs-skills col.rs-c-last,
+    .rs-skills th:last-child,
+    .rs-skills td:last-child {
+      display: none;
+    }
+    .rs-search {
       min-width: 0;
+      flex: 1;
+    }
+    .rs-list-tools {
       width: 100%;
     }
   }
