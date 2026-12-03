@@ -1412,7 +1412,7 @@ impl Store {
                     continue;
                 };
                 let (fid, ep) = (text_column(b, "fact_id"), text_column(b, "episode_id"));
-                let at = |c: Option<&StringArray>, i: usize| {
+                let at = |c: Option<Text<'_>>, i: usize| {
                     c.filter(|c| !c.is_null(i)).map(|c| c.value(i).to_string())
                 };
                 for i in (0..b.num_rows()).filter(|i| commits.contains(commit.value(*i))) {
@@ -1710,8 +1710,7 @@ impl Store {
                 {
                     let id = &id.to_string();
                     let value = |name: &str| -> Option<String> {
-                        b.column_by_name(name)
-                            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+                        text_column(b, name)
                             .filter(|c| !c.is_null(i))
                             .map(|c| c.value(i).to_string())
                     };
@@ -3983,13 +3982,12 @@ fn select_facts(
 }
 
 /// A text column of `b`, if it has one: read in place, a row at a time, never copied whole.
-fn text_column<'a>(b: &'a RecordBatch, name: &str) -> Option<&'a StringArray> {
-    b.column_by_name(name)
-        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+fn text_column<'a>(b: &'a RecordBatch, name: &str) -> Option<Text<'a>> {
+    crate::text(b, name)
 }
 
 /// Row `i` of text column `c`, if it has the column and the row a value.
-fn cell(c: Option<&StringArray>, i: usize) -> Option<&str> {
+fn cell(c: Option<Text<'_>>, i: usize) -> Option<&str> {
     c.filter(|c| !c.is_null(i)).map(|c| c.value(i))
 }
 
