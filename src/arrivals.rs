@@ -297,19 +297,15 @@ async fn read_for_facts(store: &Store, ns: &str) -> Result<Arc<HashMap<String, V
     }
     let mut index: HashMap<String, Vec<String>> = HashMap::new();
     for b in rows.iter() {
+        // Read as the table cache holds them: the commit, episode and extractor coded ([`crate::coded`]).
         let (Some(commit), Some(ep), Some(by), Some(facts)) = (
-            b.column_by_name("commit_id"),
-            b.column_by_name("episode_id"),
-            b.column_by_name("extractor"),
+            crate::text(b, "commit_id"),
+            crate::text(b, "episode_id"),
+            crate::text(b, "extractor"),
             b.column_by_name("facts"),
         ) else {
             continue;
         };
-        let (commit, ep, by) = (
-            commit.as_string::<i32>(),
-            ep.as_string::<i32>(),
-            by.as_string::<i32>(),
-        );
         let facts = facts.as_primitive::<Int64Type>();
         for i in 0..b.num_rows() {
             if by.value(i).starts_with(COMPILER)

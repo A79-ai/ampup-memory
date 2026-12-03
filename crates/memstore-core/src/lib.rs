@@ -18,6 +18,7 @@ macro_rules! eprintln {
 pub mod audit;
 pub mod auth;
 pub mod cell;
+pub mod coded;
 pub mod conflicts;
 pub mod corroboration;
 pub mod episode_types;
@@ -38,6 +39,7 @@ pub mod priority;
 pub mod query;
 pub mod recent_readers;
 pub mod resident;
+pub use coded::{Text, text};
 pub mod retention;
 pub mod retry;
 pub mod running;
@@ -15772,13 +15774,19 @@ async fn install(
                 Some(p) => read_appended(&table, p.snapshot_id, &p.files, &p.planned).await?,
                 None => None,
             };
-            let (files, planned) = match appended {
+            let (mut files, planned) = match appended {
                 Some(read) => read,
                 None => {
                     let cached = reusable.as_ref().map(|p| p.files.clone());
                     read_planned(&table, cached.unwrap_or_default()).await?
                 }
             };
+            // The files read from storage hold their repeated values once ([`coded`]).
+            coded::code(
+                table.identifier().name(),
+                &mut files,
+                reusable.as_ref().map(|p| &p.files),
+            );
             let rows = files.values().flat_map(|b| b.iter().cloned()).collect();
             (Arc::new(rows), files, planned)
         }
@@ -16473,8 +16481,9 @@ pub fn ts(values: impl IntoIterator<Item = Option<i64>>) -> ArrayRef {
     Arc::new(TimestampMicrosecondArray::from_iter(values).with_timezone("+00:00"))
 }
 
+/// Every row of text column `col` of `b` (as stored, or coded in the table cache: [`coded`]).
 pub fn strings(b: &RecordBatch, col: &str) -> Vec<String> {
-    let a = b.column_by_name(col).expect(col).as_string::<i32>();
+    let a = text(b, col).expect(col);
     (0..a.len()).map(|i| a.value(i).to_string()).collect()
 }
 
@@ -16488,7 +16497,7 @@ pub fn optional_strings(b: &RecordBatch, col: &str) -> Vec<Option<String>> {
     match b.column_by_name(col) {
         None => vec![None; b.num_rows()],
         Some(a) => {
-            let a = a.as_string::<i32>();
+            let a = Text::of(a.as_ref()).expect(col);
             (0..a.len())
                 .map(|i| (!a.is_null(i)).then(|| a.value(i).to_string()))
                 .collect()

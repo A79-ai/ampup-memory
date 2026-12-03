@@ -243,6 +243,7 @@ async fn run() -> Result<()> {
                 );
             }
             let (server, org) = client::join_target(server.as_deref(), org)?;
+            let server = client::served_by(&server, org.as_deref()).await;
             if let Some(key) = api_key {
                 return client::join_with_key(&server, org.as_deref(), team.as_deref(), &key).await;
             }
