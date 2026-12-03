@@ -13877,7 +13877,14 @@ fn renew_store_without(state: &State, scope: &Scope) {
 fn renew_store(state: &State) {
     let fresh = {
         let current = state.store.read().unwrap().clone();
-        Arc::new(Store::new(current.catalog()).sharing_directory(&current))
+        // On the same index location and chunking: a local server's (`serve --local`) is its directory's, which a
+        // store made anew wouldn't know, and its next update would build the index again somewhere else.
+        Arc::new(
+            Store::new(current.catalog())
+                .sharing_directory(&current)
+                .with_index_base(current.index_base())
+                .with_chunking(current.chunking().0, current.chunking().1),
+        )
     };
     *state.store.write().unwrap() = fresh;
 }

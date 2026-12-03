@@ -18,6 +18,17 @@
 //! batch at a time, one part at a time per process: reading those rows from the table instead is the object-storage
 //! read (about 1 s for 600 rows) that Lance's own refine makes for every candidate.
 //!
+//! The copies are embeddings of a scope's memory, so they go when it does, in the process that deletes it. Each part's
+//! directory holds its URI (`uri`), so the parts under a location are found without opening anything. When a scope's
+//! index is dropped (its memory deleted or erased, [`super::drop_namespace_index`], or one layout of it dropped) its
+//! parts' copies go at once ([`forget_under`]); when a part's files are rewritten or dropped (compaction, a delete
+//! that empties a file) the replaced fragments' copies go after the commit ([`drop_stale`]); a part found dropped or
+//! rebuilt from nothing by another process loses all of its ([`forget_part`]). A build under way when a removal runs
+//! puts nothing in place after it. A process that stopped before it could remove them, or a deletion another
+//! process made, leaves copies of a namespace the catalog no longer holds (or of an org being purged): those go with
+//! the next sweep ([`keep_namespaces`], at a process's first index read and then every few minutes). Removals and
+//! the sweep run whether the rerank is on or not (a process turned off may hold copies an earlier run left).
+//!
 //! Off (0) by default.
 
 use std::collections::{HashMap, HashSet};
@@ -144,9 +155,7 @@ fn file_of(ds: &Dataset, f: &Fragment, fields: &HashSet<i32>) -> PathBuf {
         parts.push(o.committed_version.to_le_bytes().to_vec());
     }
     let refs: Vec<&[u8]> = parts.iter().map(|p| p.as_slice()).collect();
-    dir()
-        .join(format!("{:016x}", fnv(&[uri.as_bytes()])))
-        .join(format!("{}-{:016x}.f16", f.id, fnv(&refs)))
+    part_of(uri).join(format!("{}-{:016x}.f16", f.id, fnv(&refs)))
 }
 
 /// The fragments of `ds` its vector index on `column` covers, by id; none without one.
@@ -366,6 +375,8 @@ pub async fn build(ds: &Dataset, column: &str) -> Result<(usize, usize, u64, usi
     let (Some(fields), Some(d)) = (field_ids(ds, column), dims(ds, column)) else {
         return Ok((0, 0, 0, 0));
     };
+    // Read before anything of the part is: a removal from here on keeps every copy this build makes out of place.
+    let started = *REMOVALS.lock().unwrap();
     let covered = covered(ds, &fields).await?;
     let (mut files, mut rows, mut bytes) = (0, 0, 0u64);
     let mut wanted: HashSet<PathBuf> = HashSet::new();
@@ -380,7 +391,10 @@ pub async fn build(ds: &Dataset, column: &str) -> Result<(usize, usize, u64, usi
         if std::fs::metadata(&path).is_ok_and(|m| m.len() == size) {
             continue;
         }
-        copy_fragment(ds, f, column, d, n, &path).await?;
+        if !copy_fragment(ds, f, column, d, n, &path, started).await? {
+            // Copies were removed meanwhile (the scope's memory may be gone): nothing more of this version.
+            return Ok((files, rows, bytes, 0));
+        }
         (files, rows, bytes) = (files + 1, rows + n, bytes + size);
     }
     // Copies of fragments this version no longer holds (compacted away, or with new vector values). A fragment newer
@@ -388,35 +402,92 @@ pub async fn build(ds: &Dataset, column: &str) -> Result<(usize, usize, u64, usi
     let newest = ds.manifest().fragments.iter().map(|f| f.id).max();
     let mut removed = 0;
     if let (Some(newest), Some(part)) = (newest, wanted.iter().next().and_then(|p| p.parent())) {
-        for e in std::fs::read_dir(part)?.flatten() {
-            let p = e.path();
-            let frag = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.split('-').next())
-                .and_then(|id| id.parse::<u64>().ok());
-            let old = match frag {
-                Some(id) => id <= newest && !wanted.contains(&p),
-                // A partial copy a build left an hour or more ago (its process ended mid-copy).
-                None => {
-                    p.extension().is_some_and(|x| x == "partial")
-                        && e.metadata()
-                            .and_then(|m| m.modified())
-                            .ok()
-                            .and_then(|t| t.elapsed().ok())
-                            .is_some_and(|age| age.as_secs() >= 3600)
-                }
-            };
-            if old && std::fs::remove_file(&p).is_ok() {
-                removed += 1;
-            }
-        }
+        removed = remove_stale(part, &wanted, Some(newest), committed_at(ds))?;
     }
     Ok((files, rows, bytes, removed))
 }
 
+/// The version of `ds` was committed at, by its writer's clock.
+fn committed_at(ds: &Dataset) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_nanos(ds.manifest().timestamp_nanos as u64)
+}
+
+/// How far apart the clocks of a version's writer and this machine may be, for [`remove_stale`].
+const CLOCK_SKEW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Removes the files in the part directory `part` that are copies of fragments up to `newest` not in `wanted`, and
+/// partial copies a build left an hour or more ago (its process ended mid-copy); how many went. A fragment newer
+/// than `newest` is a newer version's append, left for that version, unless its copy was made before this version
+/// (`committed`, less [`CLOCK_SKEW`]) was: then no newer version made it, and it is of the part as it was before it
+/// was dropped and written again from nothing (its fragment ids start again), here when no process saw it go. With no
+/// fragments at all (`newest` None), every copy goes.
+fn remove_stale(
+    part: &Path,
+    wanted: &HashSet<PathBuf>,
+    newest: Option<u64>,
+    committed: std::time::SystemTime,
+) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(part) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let p = e.path();
+        let frag = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.split('-').next())
+            .and_then(|id| id.parse::<u64>().ok());
+        let made = || e.metadata().and_then(|m| m.modified()).ok();
+        let old = match frag {
+            Some(id) if newest.is_none_or(|n| id <= n) => !wanted.contains(&p),
+            Some(_) => made().is_some_and(|t| t + CLOCK_SKEW < committed),
+            None => {
+                p.extension().is_some_and(|x| x == "partial")
+                    && e.metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age.as_secs() >= 3600)
+            }
+        };
+        if old && std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Removes the copies of fragments `ds` no longer holds (compacted away, deleted whole, or with new vector values)
+/// once a commit replaced them; how many went. Nothing when the part has no copies. Run whether the rerank is on or
+/// not.
+pub async fn drop_stale(ds: &Dataset, column: &str) -> Result<usize> {
+    let Some(fields) = field_ids(ds, column) else {
+        return Ok(0);
+    };
+    let part = part_of(ds.uri());
+    if !part.is_dir() {
+        return Ok(0);
+    }
+    let covered = covered(ds, &fields).await?;
+    let wanted: HashSet<PathBuf> = ds
+        .manifest()
+        .fragments
+        .iter()
+        .filter(|f| covered.contains(&f.id))
+        .map(|f| file_of(ds, f, &fields))
+        .collect();
+    let newest = ds.manifest().fragments.iter().map(|f| f.id).max();
+    // Not a removal that stops builds ([`removing`]: one runs after every index update): a copy an older handle's
+    // build puts in place meanwhile is of no fragment this version holds, and goes with the next one.
+    Ok(remove_stale(&part, &wanted, newest, committed_at(ds))?)
+}
+
 /// Writes fragment `f`'s vectors at half precision to `path`, row offset by row offset (a deleted row's place is
-/// zeros: it is never a candidate), reading `BUILD_BATCH` rows at a time; renamed into place once whole.
+/// zeros: it is never a candidate), reading `BUILD_BATCH` rows at a time; renamed into place once whole, unless a
+/// removal of copies ran since the build started (`started`, [`REMOVALS`]): then false, and nothing is left.
 async fn copy_fragment(
     ds: &Dataset,
     f: &Fragment,
@@ -424,7 +495,8 @@ async fn copy_fragment(
     d: usize,
     rows: usize,
     path: &Path,
-) -> Result<()> {
+    started: u64,
+) -> Result<bool> {
     use tokio::io::AsyncWriteExt;
     let parent = path.parent().context("a copy's directory")?;
     part_dir(parent, ds.uri())?;
@@ -455,15 +527,19 @@ async fn copy_fragment(
             out.write_all(&zero).await?;
         }
         out.flush().await?;
-        // A part dropped while it was copied keeps no copy ([`forget_under`]).
-        if forgotten(ds.uri()) {
-            anyhow::bail!("its part was dropped");
+        drop(out);
+        // Under the removals' lock, so a removal ([`forget_under`], [`forget_part`], a sweep) is either after the copy
+        // is in place (and takes it) or before the check (and the copy never lands).
+        let n = REMOVALS.lock().unwrap();
+        if *n != started {
+            return anyhow::Ok(false);
         }
-        tokio::fs::rename(&partial, path).await?;
-        anyhow::Ok(())
+        std::fs::rename(&partial, path)?;
+        drop(n);
+        anyhow::Ok(true)
     }
     .await;
-    if result.is_err() {
+    if !matches!(result, Ok(true)) {
         let _ = tokio::fs::remove_file(&partial).await;
     }
     result
@@ -526,34 +602,157 @@ fn part_dir(dir: &Path, uri: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Locations whose parts were dropped while this process ran ([`forget_under`]).
-static FORGOTTEN: std::sync::LazyLock<Mutex<Vec<String>>> =
-    std::sync::LazyLock::new(Default::default);
+/// Removals of copies so far ([`removing`]): a build puts a copy in place only if none ran since it started (of any
+/// part: they are rare), so nothing it read before a scope's memory went outlives the removal. A count, not a list of
+/// what went: a location dropped and written again (an index erased and rebuilt, a scope made again) gets copies again
+/// from the next build.
+static REMOVALS: Mutex<u64> = Mutex::new(0);
 
-/// Whether the part at `uri` is under a location dropped since the process started.
-fn forgotten(uri: &str) -> bool {
-    FORGOTTEN
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|p| uri.starts_with(p.as_str()))
+/// Runs `remove` as a removal of copies: no build under way puts a copy in place after it.
+fn removing<T>(remove: impl FnOnce() -> T) -> T {
+    let mut n = REMOVALS.lock().unwrap();
+    *n += 1;
+    remove()
 }
 
-/// Removes the copies of every part under `location` (a namespace's index directory, when it is dropped), and keeps
-/// a copy under way there from being put in place. Whether or not reranking is on: copies an earlier run made are
-/// removed too.
-pub fn forget_under(location: &str) {
-    let prefix = format!("{}/", location.trim_end_matches('/'));
-    FORGOTTEN.lock().unwrap().push(prefix.clone());
-    let Ok(parts) = std::fs::read_dir(dir()) else {
-        return;
-    };
-    for part in parts.flatten() {
-        let uri = std::fs::read_to_string(part.path().join("uri")).unwrap_or_default();
-        if uri.starts_with(&prefix)
-            && let Err(e) = std::fs::remove_dir_all(part.path())
-        {
-            eprintln!("memstore: local vectors of {uri} not removed: {e}");
-        }
+/// The directory holding the copies of the part at `uri`.
+fn part_of(uri: &str) -> PathBuf {
+    dir().join(format!("{:016x}", fnv(&[uri.as_bytes()])))
+}
+
+/// Removes the directory `path` and everything in it; true if it was there.
+fn remove_tree(path: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
+}
+
+/// The part URIs this process holds copies of, by directory; a directory with no URI in it as None.
+fn parts() -> std::io::Result<Vec<(PathBuf, Option<String>)>> {
+    let entries = match std::fs::read_dir(dir()) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e),
+    };
+    Ok(entries
+        .flatten()
+        .map(|e| {
+            let uri = std::fs::read_to_string(e.path().join("uri")).ok();
+            (e.path(), uri)
+        })
+        .collect())
+}
+
+/// Removes the copies of every part under `location` (a namespace's index directory, when it is dropped: its memory
+/// deleted or erased, or one layout of it dropped), and keeps a copy under way from being put in place. Whether or not
+/// reranking is on: copies an earlier run made are removed too.
+pub fn forget_under(location: &str) -> Result<()> {
+    let prefix = format!("{}/", location.trim_end_matches('/'));
+    removing(|| {
+        for (path, uri) in parts()? {
+            if uri.is_some_and(|u| u.starts_with(&prefix)) {
+                remove_tree(&path).with_context(|| format!("remove {}", path.display()))?;
+            }
+        }
+        anyhow::Ok(())
+    })
+}
+
+/// Removes every copy of `ds`'s part (another process dropped it, or rebuilt it from nothing: its fragment ids start
+/// again, so a newer fragment's id can't tell an old copy from one of a newer version's); true if there were any.
+pub fn forget_part(ds: &Dataset) -> Result<bool> {
+    let path = part_of(ds.uri());
+    removing(|| remove_tree(&path)).with_context(|| format!("remove {}", path.display()))
+}
+
+/// How often a process sweeps the copies of namespaces gone ([`keep_namespaces`]):
+/// `AMPUP_MEMORY_INDEX_RERANK_SWEEP_SECS`, 600 by default.
+fn sweep_every() -> std::time::Duration {
+    static SECS: std::sync::LazyLock<u64> =
+        std::sync::LazyLock::new(|| super::index_knob("RERANK_SWEEP_SECS", 600) as u64);
+    std::time::Duration::from_secs(*SECS)
+}
+
+/// When this process's next sweep is due (none yet: at its first index read).
+static NEXT_SWEEP: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Whether a sweep is due and there are copies to sweep; taking it, so the next one is [`sweep_every`] away (a
+/// minute, once one fails: [`sweep_failed`]).
+pub fn sweep_due() -> bool {
+    let mut next = NEXT_SWEEP.lock().unwrap();
+    let now = std::time::Instant::now();
+    if next.is_some_and(|t| now < t) || !dir().is_dir() {
+        return false;
+    }
+    *next = Some(now + sweep_every());
+    true
+}
+
+/// A sweep that couldn't finish: the next is tried in a minute.
+pub fn sweep_failed() {
+    *NEXT_SWEEP.lock().unwrap() =
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+}
+
+/// Whether `path` is named as a part's directory is (16 hex digits): the only entries a sweep removes.
+fn part_named(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.len() == 16 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Removes the copies of every part under the index location `base` whose namespace (the directory under `base` its
+/// index is in) is not in `live`: its memory was deleted, by a process that stopped before it removed them or by
+/// another process. So do a part on local disk that is no longer there (whatever its location), and a part's
+/// directory with no URI in it (an earlier layout's, or one a build was stopped making); a part elsewhere on object
+/// storage (another store sharing the directory), and anything not named as a part's directory is, are left. Goes on
+/// past one it can't remove, and then fails. How many parts' copies went.
+pub fn keep_namespaces(base: &str, live: &HashSet<String>) -> Result<usize> {
+    let prefix = format!("{}/", base.trim_end_matches('/'));
+    let gone_from_disk = |u: &str| {
+        let local = u.strip_prefix("file://").unwrap_or(u);
+        !local.contains("://") && !Path::new(local).exists()
+    };
+    let gone: Vec<PathBuf> = parts()
+        .with_context(|| format!("list {}", dir().display()))?
+        .into_iter()
+        .filter(|(p, _)| part_named(p))
+        .filter(|(_, uri)| match uri {
+            None => true,
+            Some(u) => {
+                gone_from_disk(u)
+                    || u.strip_prefix(&prefix)
+                        .and_then(|rest| rest.split('/').next())
+                        .is_some_and(|ns| !live.contains(ns))
+            }
+        })
+        .map(|(p, _)| p)
+        .collect();
+    if gone.is_empty() {
+        return Ok(0);
+    }
+    removing(|| {
+        let (mut removed, mut failed) = (0, None);
+        for p in gone {
+            let r = match p.is_dir() {
+                true => remove_tree(&p),
+                false => std::fs::remove_file(&p).map(|_| true),
+            };
+            match r {
+                Ok(true) => removed += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    failed.get_or_insert(
+                        anyhow::Error::from(e).context(format!("remove {}", p.display())),
+                    );
+                }
+            }
+        }
+        match failed {
+            Some(e) => Err(e.context(format!("{removed} parts' copies removed before"))),
+            None => Ok(removed),
+        }
+    })
 }

@@ -26,7 +26,8 @@
 //! - `memstore org delete acme --confirm acme` (the operator): acme's key and people are refused, its
 //!   tags are in no file under the warehouse or the index, its rows are gone from the audit and key usage
 //!   tables, and stay gone when a server that heard of the delete late flushes what it held for acme (or for
-//!   acme created again since), and globex is untouched; all along the server's maintenance window compacts the ledger, and
+//!   acme created again since), and globex is untouched; the delete's process removes the local copies of acme's
+//!   index vectors (the rerank's, every layout's) and no other; all along the server's maintenance window compacts the ledger, and
 //!   a compaction after the delete leaves no ledger file naming acme's scopes;
 //! - on a catalog that can't rename a table, put a second table at one location, or delete a purged table's
 //!   files (as some REST catalogs can't), a forget and a delete are refused before anything changes.
@@ -520,6 +521,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     std::fs::create_dir_all(&warehouse).unwrap();
     // The index lives under this test's directory, so its files are checked too. Set before any store.
     unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_URI", &index_dir) };
+    // The local copies of index vectors a rerank reads (`search::rerank`), here for the server and the CLI alike.
+    let vectors_dir = dir.path().join("vectors");
+    unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_RERANK_DIR", &vectors_dir) };
     // Every audit event is also appended to this file as it is flushed (the SIEM sink).
     let sink_file = dir.path().join("audit-sink.ndjson");
     unsafe {
@@ -2947,11 +2951,45 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert!(!ok && err.contains("--confirm acme"), "{err}");
     let (ok, _, err) = memstore(&home, &["org", "delete", "acme", "--confirm", "acmee"]);
     assert!(!ok && err.contains("--confirm acme"), "{err}");
+    // Local copies of acme's index vectors, of every part of its index (brought up to date first: the forget above
+    // dropped it), as a rerank keeps them (a directory per part naming it), and of a part elsewhere that stays.
+    let copy = |name: &str, uri: &Path| -> PathBuf {
+        let d = vectors_dir.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("uri"), uri.display().to_string()).unwrap();
+        std::fs::write(d.join("0-0000000000000000.f16"), [0u8; 8]).unwrap();
+        d
+    };
+    index(&store, &[acme.clone(), a1.clone()]).await;
+    let acme_parts: Vec<PathBuf> = std::fs::read_dir(index_dir.join("memory_org_acme"))
+        .unwrap()
+        .flatten()
+        .filter_map(|layout| std::fs::read_dir(layout.path()).ok())
+        .flat_map(|parts| parts.flatten().map(|p| p.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "lance"))
+        .collect();
+    assert!(
+        acme_parts.len() > 1,
+        "acme's index has no parts: {acme_parts:?}"
+    );
+    let acme_copies: Vec<PathBuf> = acme_parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| copy(&format!("acme{i}"), p))
+        .collect();
+    let other_copy = copy("elsewhere", &warehouse);
     let (ok, out, err) = memstore(&home, &["org", "delete", "acme", "--confirm", "acme"]);
     assert!(ok, "{out}{err}");
     assert!(
         out.contains("delete org acme") && out.contains("purge the memory of org acme"),
         "{out}"
+    );
+    for d in &acme_copies {
+        assert!(!d.exists(), "{} outlived acme's delete", d.display());
+    }
+    assert!(
+        other_copy.join("uri").exists(),
+        "a copy of no part of acme's went with it"
     );
     // The delete is of a version an engine from before purging doesn't read: it stops there, so it can't
     // plan acme again (as if the name were free) while acme's memory is purged.

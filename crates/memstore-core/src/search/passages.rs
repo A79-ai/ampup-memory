@@ -913,6 +913,7 @@ static OPEN: std::sync::LazyLock<Mutex<HashMap<String, Arc<OpenIndex>>>> =
 /// Past the staleness window a read still gets the open index at once and a check for a newer one runs in
 /// the background, as for the facts index (see `search::open_cached`).
 async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
+    search::sweep_copies_later(store);
     let p_uri = uri(store, scope, "passages");
     let cached = OPEN.lock().unwrap().get(&p_uri).cloned();
     if let Some(o) = &cached {
@@ -1031,7 +1032,7 @@ async fn recheck(
         }
         _ => false,
     };
-    let fresh = match cached {
+    let fresh = match &cached {
         Some(o) if same => OpenIndex {
             checked: std::time::Instant::now(),
             loaded: o.loaded,
@@ -1081,6 +1082,11 @@ async fn recheck(
             }),
         },
     };
+    if let Some(o) = &cached
+        && !same
+    {
+        search::forget_rebuilt_copies(&[(&o.passages, &fresh.passages)]);
+    }
     let fresh = Arc::new(fresh);
     let mut open = OPEN.lock().unwrap();
     if DROPPED.load(std::sync::atomic::Ordering::SeqCst) == dropped {
@@ -2283,6 +2289,8 @@ pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Resu
         return Ok(occurrences);
     };
     let dropped = before.saturating_sub(d.count_rows(None).await?);
+    // Copies of files the deletes emptied (dropped from the part) go now.
+    search::drop_stale_copies(&d).await;
     // What this process holds of them (rows read, unindexed chunks, titles) goes with them.
     {
         let mut open = OPEN.lock().unwrap();
@@ -2551,6 +2559,7 @@ pub async fn drop_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) -> 
         return Ok(0);
     };
     let dropped = before.saturating_sub(d.count_rows(None).await?);
+    search::drop_stale_copies(&d).await;
     {
         let mut open = OPEN.lock().unwrap();
         DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

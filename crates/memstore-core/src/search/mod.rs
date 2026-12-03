@@ -1272,6 +1272,7 @@ pub(crate) async fn warm_keyword_indexes(ds: &Dataset, names: &[&str]) {
 /// hard staleness limit, and then for the check under way ([`recheck`] runs one at a time). This
 /// process's own updates drop the copy, so it reads them at once.
 async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
+    sweep_copies_later(store);
     let base = store.index_base();
     let uri = base_uri(base, scope);
     let cached = OPEN.lock().unwrap().get(&uri).cloned();
@@ -1454,13 +1455,41 @@ async fn recheck(
             held: o.held.clone(),
             multi: o.multi.clone(),
         },
-        _ => load_index(base, scope).await?,
+        (cached, _) => {
+            let fresh = load_index(base, scope).await?;
+            if let Some(o) = &cached {
+                forget_rebuilt_copies(&[(&o.open, &fresh.open), (&o.closed, &fresh.closed)]);
+            }
+            fresh
+        }
     });
     let mut open = OPEN.lock().unwrap();
     if DROPPED.load(std::sync::atomic::Ordering::SeqCst) == dropped {
         open.insert(uri, fresh.clone());
     }
     Ok(fresh)
+}
+
+/// Of parts re-opened as (before, now), those dropped meanwhile (an erasure in another process dropped the index) or
+/// rebuilt from nothing (now at an older version than before: dropped, then written again by an update) lose their
+/// local vector copies ([`rerank::forget_part`]): a rebuilt part's fragment ids start again, so the old copies of
+/// higher ids would look like a newer version's.
+pub(crate) fn forget_rebuilt_copies(parts: &[(&Option<Dataset>, &Option<Dataset>)]) {
+    for (before, now) in parts {
+        let Some(before) = before else {
+            continue;
+        };
+        // Another part now (a passage index of the other layout) is no rebuild of this one.
+        if now.as_ref().is_none_or(|now| {
+            now.uri() == before.uri() && now.version().version < before.version().version
+        }) && let Err(e) = rerank::forget_part(before)
+        {
+            eprintln!(
+                "memstore: local vectors of rebuilt {} not removed: {e:#}",
+                before.uri()
+            );
+        }
+    }
 }
 
 /// File keys a dataset holds rows for.
@@ -2098,7 +2127,74 @@ pub(crate) async fn tidy(ds: &mut Dataset, how: Tidy) -> Result<(usize, bool)> {
             merged += 1;
         }
     }
+    // The local copies of fragments a compaction replaced, or that the update's deletes emptied, go now
+    // ([`rerank::drop_stale`]), not at the part's next search.
+    drop_stale_copies(ds).await;
     Ok((merged, compacted))
+}
+
+/// [`rerank::drop_stale`] of `ds`'s vectors: after a commit that replaced or dropped fragments. Logged, never failing
+/// the commit's caller (the next build of the part's copies removes them).
+pub(crate) async fn drop_stale_copies(ds: &Dataset) {
+    match rerank::drop_stale(ds, "vec").await {
+        Ok(0) => {}
+        Ok(n) => eprintln!(
+            "memstore: local vectors of {}: {n} copies of replaced fragments removed",
+            ds.uri()
+        ),
+        Err(e) => eprintln!(
+            "memstore: local vectors of {}: copies of replaced fragments not removed: {e:#}",
+            ds.uri()
+        ),
+    }
+}
+
+/// Starts a sweep of this process's local vector copies ([`rerank::keep_namespaces`]) in the background when one is
+/// due: those of a namespace the catalog no longer holds, or of an org being purged, go. Called at index reads, so a
+/// process sweeps at its first one and every few minutes after.
+pub(crate) fn sweep_copies_later(store: &Store) {
+    if !rerank::sweep_due() {
+        return;
+    }
+    let store = store.clone();
+    tokio::spawn(async move {
+        let swept = async {
+            let live = live_namespaces(&store).await?;
+            rerank::keep_namespaces(store.index_base(), &live)
+        }
+        .await;
+        match swept {
+            Ok(0) => {}
+            Ok(n) => {
+                eprintln!("memstore: local vectors of {n} parts no longer held removed")
+            }
+            Err(e) => {
+                rerank::sweep_failed();
+                eprintln!("memstore: local vectors not swept: {e:#}");
+            }
+        }
+    });
+}
+
+/// The namespaces the catalog holds, but those of an org being purged (deleted in the directory, its memory not
+/// yet gone): what local vector copies may be kept of.
+async fn live_namespaces(store: &Store) -> Result<HashSet<String>> {
+    let mut live: HashSet<String> = store
+        .catalog()
+        .list_namespaces(None)
+        .await?
+        .into_iter()
+        .map(|n| n.to_url_string())
+        .collect();
+    let dir = crate::people::directory::Directory::load(store).await?;
+    for org in dir.purging.iter().filter(|o| !dir.orgs.contains_key(*o)) {
+        let Ok(own) = Scope::org(org).map(|s| s.namespace()) else {
+            continue;
+        };
+        let teams = format!("{own}__team_");
+        live.retain(|ns| *ns != own && !ns.starts_with(&teams));
+    }
+    Ok(live)
 }
 
 /// Per index, the segment an update's tidy leaves alone, as (its place in the listing, its uuid): the one covering
@@ -6114,10 +6210,10 @@ fn forget_cached() {
 }
 
 /// Delete every index of namespace `ns` under the store's index location (fact and passage indexes, every
-/// layout and embedding model), and forget this process's open handles and cached vectors. Indexes are
-/// derived data: the next `update` rebuilds them from the tables. Used when memory is deleted for good
-/// (`memstore org delete`, `memstore users forget`), since a Lance dataset keeps deleted rows in older
-/// versions until it is compacted and cleaned up.
+/// layout and embedding model), forget this process's open handles and cached vectors, and remove its local copies
+/// of the vectors (`rerank`). Indexes are derived data: the next `update` rebuilds them from the tables. Used when
+/// memory is deleted for good (`memstore org delete`, `memstore users forget`, every erasure), since a Lance dataset
+/// keeps deleted rows in older versions until it is compacted and cleaned up.
 pub async fn drop_namespace_index(store: &Store, ns: &str) -> Result<()> {
     anyhow::ensure!(
         !ns.is_empty() && !ns.contains('/') && !ns.contains(".."),
@@ -6125,9 +6221,11 @@ pub async fn drop_namespace_index(store: &Store, ns: &str) -> Result<()> {
     );
     let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
     *TAIL_CACHE.lock().unwrap() = Default::default();
-    remove_dir(&dir).await?;
-    rerank::forget_under(&dir);
-    Ok(())
+    let removed = remove_dir(&dir).await;
+    // This process's local copies of its vectors (`rerank`) too, once nothing can read the index to copy it again,
+    // whether the index went or not.
+    rerank::forget_under(&dir)?;
+    removed
 }
 
 #[cfg(test)]

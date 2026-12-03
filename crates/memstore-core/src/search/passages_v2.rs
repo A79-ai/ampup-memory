@@ -862,6 +862,10 @@ pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Resu
     }
     // Occurrences first, then their texts: a reader between the two only misses a hit.
     drop_orphans(&t_uri, &o_uri, keys).await?;
+    // Copies of the texts' files the deletes emptied go now.
+    if let Some(t) = open(&t_uri).await? {
+        search::drop_stale_copies(&t).await;
+    }
     clear_rows();
     super::drop_open_of(store, scope);
     let mut versions = std::collections::BTreeMap::new();

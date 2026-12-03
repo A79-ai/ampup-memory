@@ -519,5 +519,8 @@ pub async fn drop_dir(store: &Store, scope: &Scope, name: &str) -> Result<()> {
         super::subdirs(&root).await?.iter().any(|d| d == name),
         "{scope} has no index {name}"
     );
-    super::remove_dir(&format!("{root}/{name}")).await
+    super::remove_dir(&format!("{root}/{name}")).await?;
+    // And this process's local copies of its parts' vectors (`rerank`).
+    super::rerank::forget_under(&format!("{root}/{name}"))?;
+    Ok(())
 }
