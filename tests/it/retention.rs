@@ -1209,9 +1209,8 @@ async fn the_nightly_window_purges_what_aged_out_or_was_deleted_where_the_org_as
 /// versions that held them are hidden. Past the grace, the window's first try at the purge stops right after it
 /// deleted the bodies, before the rows (as a server killed there would): only a version's body said what it names.
 /// The next night's purge still deletes both notes and every version naming them from every file of the warehouse
-/// and the index; her other notes and the profile now standing stay. So too the record her notes dream
-/// (`memstore::notes_dream`) made of her oldest note, which a later session of hers says otherwise than: it names the
-/// note, so it goes with it.
+/// and the index; her other notes and the profile now standing stay. So too a record the retired notes dream
+/// (`memstore::notes_dream`) wrote of her oldest note: it names the note, so it goes with it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() {
     if !crate::own_process(
@@ -1378,40 +1377,16 @@ async fn the_nightly_window_purges_the_profile_versions_naming_what_it_purges() 
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
-    // A session of hers says otherwise than her oldest note, and her notes dream records it (a conflict: an ended
-    // session's `User:` line is the agent's text).
-    let decided = crate::isolation::dream_notes(
-        s,
-        "?org=acme",
-        &carol,
-        (&store, &acme, "carol@acme.com"),
-        "User: xprofdreamsaid we indent with spaces now\nAssistant: noted",
+    // A record her notes dream wrote while it ran (the dream is retired: a store may still hold its records), naming
+    // her oldest note: the purge that takes the note takes it too.
+    let (_, dreamed) = crate::isolation::legacy_notes_dream_record(
+        &store,
+        &acme,
+        "carol@acme.com",
+        &aged_id,
+        "xprofdreamsaid we indent with spaces now",
     )
     .await;
-    let conflict = decided
-        .iter()
-        .find(|d| d["kind"] == "conflict")
-        .unwrap_or_else(|| panic!("no conflict: {decided:?}"));
-    let dreamed = conflict["episode"].as_str().unwrap().to_string();
-    assert!(
-        conflict["note"] == "xprofagednote preference: indent with tabs",
-        "{conflict}"
-    );
-    // She is handed the conflict, with the session's words, once the server reads past the record (its snapshot is up
-    // to a second old).
-    let t = Instant::now();
-    loop {
-        let handed = tool(
-            "start_session",
-            json!({"harness": "test", "context": "how should I indent this file, with spaces?"}),
-        )
-        .await;
-        if handed.contains("xprofdreamsaid") {
-            break;
-        }
-        assert!(t.elapsed() < Duration::from_secs(10), "{handed}");
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
 
     // Her oldest note ages out, and her source deletes another.
     let (status, body) = admin_as(

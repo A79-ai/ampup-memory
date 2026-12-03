@@ -1056,8 +1056,8 @@ pub async fn serve_with(
                             }
                         });
                     }
-                    // People's notes due a dream (`crate::notes_dream`): looked at hourly, a pass in the background.
-                    crate::notes_dream::sweep(&store, &scope, st.fixed());
+                    // What the retired notes dream wrote (`crate::notes_dream`): forgotten, once a process.
+                    crate::notes_dream::sweep(&store, &scope);
                     // What the scope holds twice and is no one's content (`crate::prune`): planned once a day.
                     crate::prune::sweep(&store, &scope);
                     drop(_org);
@@ -4825,7 +4825,7 @@ const RESERVED_SOURCES: [&str; 6] = [
 
 /// Document keys the server writes itself: goals (`goals/`, from before they were retired), compiled skills and their AIP graphs
 /// ([`crate::compile::SKILLS`], [`crate::compile::AIP`]) and the candidates not served yet ([`crate::compile::CANDIDATES`]), learned advice ([`crate::advice::PREFIX`]), which
-/// `get_advice` serves as the scope's own, people's profiles and notes dream records ([`crate::profile::PREFIX`],
+/// `get_advice` serves as the scope's own, people's profiles and the retired notes dream's records ([`crate::profile::PREFIX`],
 /// [`crate::notes_dream::PREFIX`]), sessions' transcripts ([`crate::transcripts::PREFIX`]), and what extraction met that
 /// the schema has no type for ([`crate::schema_growth::DOC`]), the revisions proposed for a repository's skills
 /// ([`crate::skill_review::PROPOSALS`]), and the skills its people imported ([`crate::skill_review::IMPORTED`]: only
@@ -20952,9 +20952,6 @@ async fn forget(
         // And what it gave their profile: no version of it keeps what the note said.
         crate::profile::forgotten(store, scope, me, state.fixed(), episode_id).await?;
         crate::phases::mark("forget: profile");
-        // Nor any record their notes dream rests on it (or on another version of the same part).
-        crate::notes_dream::forgotten(store, scope, me, state.fixed(), episode_id).await?;
-        crate::phases::mark("forget: notes dream");
         if more > 0 {
             return Ok(format!(
                 "forgot episode {episode_id}, and {more} other version{} of the same transcript part",

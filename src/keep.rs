@@ -1179,10 +1179,7 @@ pub(crate) struct Handed {
 /// their own notes (by them, readable by them alone, or on a server with one caller by everyone), sessions' notes
 /// and traces aside, and what [`share`] shared. Read from the episode rows the store keeps in memory, then the
 /// bodies of the newest [`HANDED`] of each. Where the scope folds profiles (`crate::profile`) and `who` has one,
-/// their own are its lines and the newest few notes it doesn't cite instead. Where their notes were dreamed over
-/// (`crate::notes_dream`), their own are as its records that still stand make them: a note a later session
-/// replaced handed as what replaced it, two that can't both be true as one conflict, a duplicate once. After their
-/// notes, the preferences their own advice learned ([`crate::advice::own_preferences`]) that no note says.
+/// their own are its lines and the newest few notes it doesn't cite instead. After their notes, the preferences their own advice learned ([`crate::advice::own_preferences`]) that no note says.
 pub async fn for_session(
     session: &crate::Session,
     store: &crate::Store,
@@ -1202,10 +1199,6 @@ pub async fn for_session(
     let (mut mine, mut team): (HashMap<String, i64>, HashMap<String, i64>) = Default::default();
     // Their profile's newest version (`crate::profile`): by the server, under their own source, theirs alone.
     let mut profile: Option<(String, i64)> = None;
-    // Their notes dream's records (`crate::notes_dream`), and every episode of their own they may read (what a
-    // record rests on must be one).
-    let mut dreamed: Vec<String> = vec![];
-    let mut readable: HashSet<String> = HashSet::new();
     // Only their own rows and the share pass's are read: every one this keeps has one of those sources. Each row's
     // source is compared where it lies, and only those rows' other columns are copied, not every row's (251k on a
     // busy deployment, 0.7 s and more a start).
@@ -1223,28 +1216,6 @@ pub async fn for_session(
         let acl = acl.map(Vec::as_slice).unwrap_or_default();
         acl == alone.as_slice() || (one_caller && acl == ["*"])
     };
-    // Whether a row of their own is one they may read: what a notes dream's record rests on must be.
-    let own_readable = |id: &str, source: &str, commit: &str| {
-        // A session of the one caller of a server that identifies no one is kept to its groups.
-        let one_callers = || {
-            one_caller
-                && source
-                    .strip_prefix(&own)
-                    .and_then(crate::notes_dream::session_of)
-                    .is_some()
-                && vis
-                    .acls
-                    .get(id)
-                    .is_some_and(|a| !crate::notes_dream::one_callers(a).is_empty())
-        };
-        (theirs(vis.acls.get(id)) || one_callers())
-            && vis.committed.contains(commit)
-            && vis.can_see_episode(id, who)
-    };
-    // Their rows that are neither a note, nor their profile, nor a dream's record (their sessions, transcripts and
-    // runs: most of a busy person's rows), by batch and row: they matter only as what a record may rest on, so they
-    // are looked at only for the ids a record names, not each one here.
-    let mut others: Vec<(usize, usize)> = vec![];
     for (bi, b) in snap.rows.iter().enumerate() {
         let (ids, sources, commits) = batches[bi];
         let at = b
@@ -1257,30 +1228,19 @@ pub async fn for_session(
             if !source.starts_with(&own) && source != shared_source {
                 continue;
             }
+            // Their sessions, transcripts and runs (most of a busy person's rows) are neither a note nor their
+            // profile.
             if source != shared_source
                 && source.strip_prefix(&own).is_some_and(|rest| {
-                    rest != crate::notes_dream::SOURCE_TAIL
-                        && rest != crate::profile::SOURCE_TAIL
-                        && !crate::profile::is_note(rest)
+                    rest != crate::profile::SOURCE_TAIL && !crate::profile::is_note(rest)
                 })
             {
-                others.push((bi, i));
                 continue;
             }
             let id = &ids.value(i).to_string();
             let commit = commits.value(i);
             let at = (!at.is_null(i)).then(|| at.value(i));
             let document = documents.filter(|d| !d.is_null(i)).map(|d| d.value(i));
-            if source.starts_with(&own) && own_readable(id, source, commit) {
-                readable.insert(id.clone());
-                if source.strip_prefix(&own) == Some(crate::notes_dream::SOURCE_TAIL)
-                    && document.is_some_and(crate::notes_dream::is_decision)
-                    && crate::notes_dream::by_dreamer(vis.actor(commit))
-                {
-                    dreamed.push(id.clone());
-                    continue;
-                }
-            }
             // What the share pass wrote: under its own author, which no caller is ([`SHARER`]), for everyone.
             let to = if source == shared_source {
                 if vis.acls.get(id).map(Vec::as_slice) != Some(&["*".to_string()][..]) {
@@ -1318,14 +1278,6 @@ pub async fn for_session(
             }
         }
     }
-    // Every episode of theirs they may read, asked of an id: the rows checked above, else their other rows.
-    let readable = |id: &str| {
-        readable.contains(id)
-            || others.iter().any(|&(bi, i)| {
-                let (ids, sources, commits) = batches[bi];
-                ids.value(i) == id && own_readable(id, sources.value(i), commits.value(i))
-            })
-    };
     crate::phases::mark("notes: scanned");
     let folded = match &profile {
         Some((id, _)) if crate::profile::on(store, session.scope()).await => {
@@ -1334,7 +1286,6 @@ pub async fn for_session(
         _ => None,
     };
     crate::phases::mark("notes: profile");
-    let said = mine.clone();
     // A few more than are handed, so the ones a newer note repeats leave room for others.
     let newest = |m: HashMap<String, i64>| {
         let mut v: Vec<(String, i64)> = m.into_iter().collect();
@@ -1393,8 +1344,7 @@ pub async fn for_session(
         }
         out
     };
-    // Their own, the same way, each with the notes that say it: the newest cites the ones left out (a notes dream's
-    // record may name any of them).
+    // Their own, the same way, each with the notes that say it: the newest cites the ones left out.
     let entries = match folded {
         Some(f) => f,
         None => {
@@ -1425,14 +1375,6 @@ pub async fn for_session(
             out.into_iter().map(|(h, _)| h).collect()
         }
     };
-    let entries = match dreamed.is_empty() {
-        true => entries,
-        false => {
-            crate::notes_dream::current(store, session.scope(), entries, &dreamed, &said, readable)
-                .await?
-        }
-    };
-    crate::phases::mark("notes: dreamed");
     // Each as search serves the same words (`crate::absence::handed`): a claim that nothing arrived, or that
     // ingestion stalled, is checked against what the user may read that arrived since, and isn't handed where that
     // contradicts it, else carries search's mark; one only an agent wrote says so. An hourly agent's wrong "ingestion
@@ -1502,7 +1444,7 @@ pub async fn own_matching(
             crate::timestamps(b, "occurred_at"),
         );
         for i in 0..ids.len() {
-            // Their profile (`crate::profile`) and their notes dream's records (`crate::notes_dream`) aren't notes
+            // Their profile (`crate::profile`) and the retired notes dream's records (`crate::notes_dream`) aren't notes
             // of theirs to forget: they are drawn from them (`memstore:`). A fact they added themselves, or text
             // they pasted or uploaded in Studio (`crate::origin::added`), is what they said, so it is theirs to forget,
             // as a recording they added there is (`crate::origin::recorded`).

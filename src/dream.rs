@@ -424,7 +424,7 @@ impl On {
         Self::from_var("AMPUP_MEMORY_DREAM_ON")
     }
 
-    /// The scopes another variable names the same way (`AMPUP_MEMORY_NOTES_DREAM_ON`, `crate::notes_dream`).
+    /// The scopes another variable names the same way.
     pub fn from_var(var: &str) -> Option<Self> {
         let v = std::env::var(var).ok()?;
         let names: Vec<String> = v
@@ -619,7 +619,7 @@ impl View {
     /// A fact a pass weighs: not a name (aliases weigh those), and not one a dream wrote.
     fn weighable(&self, f: &Fact) -> bool {
         // A note's fact is what its author said, kept on what it names: theirs, never ended or merged with the
-        // team's facts of that thing (the notes' own dream tidies notes, `crate::notes_dream`).
+        // team's facts of that thing.
         !crate::is_note_fact(f)
             && f.predicate != NAME
             && f.predicate != ALIAS

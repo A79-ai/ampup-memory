@@ -3279,10 +3279,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
 /// What a person forgets leaves their profile (`memstore::profile`, the setting `profile`), and forgetting the person
 /// deletes it. Carol tells her agent five things in acme, which folds profiles; then she forgets one of them
 /// (`forget_memory`): the profile she is handed and reads holds the other four and nothing of it, and the version
-/// folded before, which held it, is read by no one. Her notes are dreamed over (`memstore::notes_dream`) against a
-/// session of hers that says her first note changed (a conflict, as the session's record is the agent's text), and
-/// she is handed the conflict; she forgets the session, and the record that concluded it (which quotes the session)
-/// goes with it at once: she is handed her note as she said it, and reads no record. Then acme's admin forgets Carol:
+/// folded before, which held it, is read by no one. A record the retired notes dream (`memstore::notes_dream`) wrote
+/// of her notes, quoting a session of hers, is read by her until it is retired, and then by no one: she is handed her
+/// note as she said it. Then acme's admin forgets Carol:
 /// every version of her profile is gone
 /// from every file in the warehouse and the index, with her notes and her notes dream's record, and Bob's note
 /// stays.
@@ -3507,59 +3506,49 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
         assert!(!raw.contains("xpfold"), "{raw}");
     }
 
-    // A session of hers says her first note changed: dreamed over, she is handed the conflict, with the session's
-    // words.
-    let decided = crate::isolation::dream_notes(
-        s,
-        "?org=acme",
-        &carol,
-        (&store, &acme, "carol@acme.com"),
-        "User: xpdreamsaid we indent with tabs now\nAssistant: noted",
+    // A record her notes dream wrote while it ran, quoting a session of hers (the dream is retired: a store may still
+    // hold its records). She reads it until it is retired, and then no one does; it stays stored until she is
+    // forgotten below.
+    let (dream_key, dream_id) = crate::isolation::legacy_notes_dream_record(
+        &store,
+        &acme,
+        "carol@acme.com",
+        &folded,
+        "xpdreamsaid we indent with tabs now",
     )
     .await;
-    // (A conflict: an ended session's `User:` line is the agent's text.)
-    let conflict = decided
-        .iter()
-        .find(|d| d["kind"] == "conflict")
-        .unwrap_or_else(|| panic!("no conflict: {decided:?}"));
-    let [dream_key, dream_id, session] =
-        ["record", "episode", "session"].map(|k| conflict[k].as_str().unwrap().to_string());
-    // Once the server reads past the record (its snapshot is up to a second old).
     let t = Instant::now();
     loop {
-        let handed = tool(
-            &carol,
-            "start_session",
-            json!({"harness": "test", "context": task}),
-        )
-        .await;
-        if handed.contains("xpdreamsaid") {
+        let read = tool(&carol, "get_episode", json!({"document": dream_key})).await;
+        if read.contains("xpdreamsaid") {
             break;
         }
-        assert!(t.elapsed() < Duration::from_secs(10), "{handed}");
+        assert!(t.elapsed() < Duration::from_secs(10), "{read}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    // She forgets the session: what the dream concluded from it goes at once (as the server reads), and so does its
-    // record.
-    let said = tool(&carol, "forget_memory", json!({"episode_id": session})).await;
-    assert!(said.starts_with("forgot episode"), "{said}");
+    assert_eq!(
+        memstore::notes_dream::retire(&store, &acme).await.unwrap(),
+        1
+    );
     let t = Instant::now();
     loop {
-        let handed = tool(
-            &carol,
-            "start_session",
-            json!({"harness": "test", "context": task}),
-        )
-        .await;
-        assert!(handed.contains("xpfoldzero"), "{handed}");
-        if !handed.contains("xpdreamsaid") {
+        let read = tool(&carol, "get_episode", json!({"document": dream_key})).await;
+        if !read.contains("xpdreamsaid") {
             break;
         }
-        assert!(t.elapsed() < Duration::from_secs(10), "{handed}");
+        assert!(t.elapsed() < Duration::from_secs(10), "{read}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let read = tool(&carol, "get_episode", json!({"document": dream_key})).await;
-    assert!(!read.contains("xpdreamsaid"), "{read}");
+    let handed = tool(
+        &carol,
+        "start_session",
+        json!({"harness": "test", "context": task}),
+    )
+    .await;
+    assert!(
+        handed.contains("xpfoldzero") && !handed.contains("xpdreamsaid"),
+        "{handed}"
+    );
 
     // Her sessions' own records, committed since a search last built what reads see, may wait for its next build;
     // a forget never does, though another writer made it: the server's search stops finding what she forgot as

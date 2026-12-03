@@ -391,11 +391,6 @@ pub enum OrgCmd {
         /// server's AMPUP_MEMORY_INSTRUCTIONS)
         #[arg(long)]
         instructions: Option<String>,
-        /// Dream over each person's own notes against their own sessions: a note the person changed in a later
-        /// session marked replaced, doubt and conflicts marked, duplicates folded, as records start_session reads
-        /// (default: the server's AMPUP_MEMORY_NOTES_DREAM_ON, off)
-        #[arg(long)]
-        notes_dream: Option<bool>,
         /// Prune what memory holds twice: an older version of a coding agent's session note that a newer one holds
         /// whole, retired with undo for 30 days (default: the server's AMPUP_MEMORY_PRUNE, on)
         #[arg(long)]
@@ -1304,7 +1299,6 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             profile,
             transcripts,
             instructions,
-            notes_dream,
             prune,
             notes_decide,
             fact_checks,
@@ -1366,7 +1360,6 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 profile: *profile,
                 transcripts: *transcripts,
                 instructions: instructions.clone(),
-                notes_dream: *notes_dream,
                 prune: *prune,
                 notes_decide: *notes_decide,
                 fact_checks: *fact_checks,
