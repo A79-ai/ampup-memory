@@ -5240,6 +5240,9 @@ async fn learn_space(
     space: &Space,
     pass: &Pass,
 ) -> Result<Learned> {
+    if owner_gone(store, scope, space).await? {
+        return Ok(Learned::default());
+    }
     // A personal space is written for its owner, whatever audience the caller passed.
     let own: Vec<String> = space.audience().into_iter().collect();
     let acl = if own.is_empty() { acl } else { &own };
@@ -6083,10 +6086,35 @@ async fn learn_space(
     // a new time: written, it would change only that time, and the next read would build the scope's state in full.
     let held = store.held_but_time(scope, &docs).await?;
     docs.retain(|d| !held.contains(&d.episode_id));
+    // Read again after the model calls: a person forgotten, offboarded or disabled meanwhile, or their org deleted,
+    // has nothing written for them after it (their forget deleted what was written before).
+    if owner_gone(store, scope, space).await? {
+        return Ok(Learned::default());
+    }
     if !docs.is_empty() {
         store.commit(scope, "advice:learn", &docs, &[]).await?;
     }
     Ok(done)
+}
+
+/// Whether `space` is a person's own and the person may no longer have it in `scope`, as the directory stands now:
+/// disabled, out of the org, or the org being deleted. Never for the team's.
+async fn owner_gone(store: &Store, scope: &Scope, space: &Space) -> Result<bool> {
+    let Some(owner) = space.owner.as_deref() else {
+        return Ok(false);
+    };
+    let id = crate::people::directory::user_id(owner);
+    let dir = store.directory().await?;
+    let dir = &dir.dir;
+    if dir.disabled.get(&id) == Some(&true) {
+        return Ok(true);
+    }
+    let Some(org) = scope.org_name() else {
+        return Ok(false);
+    };
+    Ok(dir.purging.contains(org)
+        || dir.purged.contains(org)
+        || dir.orgs.get(org).is_some_and(|o| o.removed(&id)))
 }
 
 /// Judges each note of `map` by reward ([`crate::advice_curate`]): its situation's runs (`groups`) whose rewards
