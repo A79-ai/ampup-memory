@@ -1268,12 +1268,12 @@ function AdvicePane({
             {a.text ? (
               <Markdown text={a.text} />
             ) : (
-              <EmptyState title="No note yet">
+              <EmptyState title="No advice yet">
                 Advice for this situation has not been written yet.
               </EmptyState>
             )}
           </div>
-          <Versions versions={history} what="note" onFocus={onFocus} />
+          <Versions versions={history} what="advice" onFocus={onFocus} />
         </section>
         )
       }

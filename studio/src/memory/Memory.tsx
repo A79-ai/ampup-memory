@@ -1776,7 +1776,7 @@ function ImpactScope() {
   return (
     <p className="ap-scope ap-muted ap-small">
       Counted apart from Advice and Serving: &ldquo;Does advice help&rdquo;
-      reads the team&apos;s notes and every judged session; &ldquo;When advice
+      reads the team&apos;s advice and every judged session; &ldquo;When advice
       is given&rdquo; reads every lookup in the last {span} days.
     </p>
   );

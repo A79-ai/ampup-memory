@@ -566,7 +566,7 @@ function LessonCard({
         </span>
       </div>
       <h2 className="lr-title">
-        <button className="lr-title-link" onClick={() => onLesson(id)} title="Link to this lesson">
+        <button className="lr-title-link" onClick={() => onLesson(id)} title="Link to this advice">
           {l.title || l.situation}
         </button>
       </h2>
@@ -697,7 +697,7 @@ export function LessonsFor({
   if (!shown.length) {
     return (
       <p className="ap-muted ap-pad-y">
-        No lesson behind it is left to read: the runs it was learned from may have aged out of the log.
+        Nothing behind it is left to read: the runs it was learned from may have aged out of the log.
       </p>
     );
   }
@@ -720,12 +720,12 @@ export function LessonsFor({
 
 /** No lessons yet: how they come to be. */
 function Empty({ filtered }: { filtered: boolean }) {
-  if (filtered) return <p className="ap-pad ap-muted">No lessons here. Pick another view above.</p>;
+  if (filtered) return <p className="ap-pad ap-muted">No advice here. Pick another view above.</p>;
   return (
     <div className="lr-card lr-empty">
       <h2 className="lr-title">Nothing learned yet</h2>
       <p className="ap-muted">
-        Lessons come from how your agents&apos; work turned out. AmpUp Memory sorts each finished
+        Advice comes from how your agents&apos; work turned out. AmpUp Memory sorts each finished
         run or session by the kind of task it was, and once a kind has enough that went right and
         wrong, it writes down what separates them.
       </p>
@@ -739,7 +739,7 @@ function Empty({ filtered }: { filtered: boolean }) {
           grades the request before it. What came of a PR counts too.
         </li>
         <li>
-          <b>Learn.</b> Each round writes or updates a lesson per kind of task: yours from your own
+          <b>Learn.</b> Each round writes or updates the advice for each kind of task: yours from your own
           work, the team&apos;s once several people&apos;s runs back it. It is handed to agents the
           next time that task comes up, and shows here with where it came from.
         </li>
@@ -868,7 +868,7 @@ export function Learned({
   const tooOld =
     cur?.error instanceof ApiError &&
     (cur.error.status === 404 || /unknown op/i.test(errorText(cur.error)))
-      ? "This deployment's engine predates lessons: they show once the engine is updated."
+      ? "This deployment's engine predates learned advice: it shows once the engine is updated."
       : null;
   const totals = inView(show).reduce(
     (t, g) => ({
@@ -898,7 +898,7 @@ export function Learned({
               the reader may read, over all time. */}
           {v.as_usage
             ? scopeText(person || (v.reader.everyone ? EVERYONE : ""), v.days ?? null, "runs and sessions")
-            : `Counting every lesson you may read${v.reader.everyone ? " (as an admin, everyone's)" : ""}, over all time`}
+            : `Counting all the advice you may read${v.reader.everyone ? " (as an admin, everyone's)" : ""}, over all time`}
         </p>
       )}
 
@@ -917,7 +917,7 @@ export function Learned({
         <>
           <dl className="ap-tiles">
             <div>
-              <dt>Lessons</dt>
+              <dt>Advice learned</dt>
               <dd>{totals.lessons.toLocaleString()}</dd>
             </div>
             <div>
@@ -935,7 +935,7 @@ export function Learned({
           </dl>
           {picked && (
             <p className="ap-pad ap-muted ap-small">
-              The lesson this link names isn&apos;t in this view.{" "}
+              The advice this link names isn&apos;t in this view.{" "}
               <button className="ap-link" onClick={() => setShow(null)}>
                 Show all
               </button>

@@ -770,7 +770,7 @@ export function People({
     },
     {
       label: "Advice",
-      about: "different team notes their sessions were served",
+      about: "different team advice their sessions were served",
       has: (p) => p.advice,
       cell: (p) => fig(p.advice),
     },
@@ -1127,8 +1127,8 @@ const TALLY_HEAD = (
     <th scope="col" className="st-num">
       Sessions
     </th>
-    <th scope="col" className="st-num" title="Sessions served at least one note">
-      Served a note
+    <th scope="col" className="st-num" title="Sessions served at least one piece of advice">
+      Served advice
     </th>
     <th scope="col" className="st-num">
       Lookups
@@ -1262,7 +1262,7 @@ export function AdviceServing({ sel, onUser }: { sel: Selection; onUser: (u: str
               ["Lookups", s.lookups],
               ["Advice given", share(s.served, s.lookups)],
               [
-                "Sessions served a note",
+                "Sessions served advice",
                 `${fig(s.sessions_served)} of ${fig(s.sessions)} (${share(s.sessions_served, s.sessions)})`,
               ],
               ["Held out", s.sessions_withheld],
@@ -1443,18 +1443,18 @@ export function AdviceServing({ sel, onUser }: { sel: Selection; onUser: (u: str
           </section>
           <KeyTable
             title="Served most"
-            about="The advice sessions were served most: a note's sessions count since sessions began, its lookups since lookups were kept."
+            about="The advice sessions were served most: its sessions count since sessions began, its lookups since lookups were kept."
             rows={s.top_served}
             sessions
           />
           <KeyTable
-            title="Matched, but no note"
-            about="Kinds of task asks were routed to that had nothing to serve: where a note would be served if one were learned."
+            title="Matched, but no advice"
+            about="Kinds of task asks were routed to that had nothing to serve: where advice would be served if it were learned."
             rows={s.top_no_advice}
           />
           <KeyTable
             title="Judged off-task"
-            about="Advice routed to, then judged to be for another task when read whole: often a neighbouring task's note."
+            about="Advice routed to, then judged to be for another task when read whole: often a neighbouring task's advice."
             rows={s.top_off_task}
           />
         </>
@@ -1857,9 +1857,9 @@ const IMPACTS: { id: Impact; title: string; about: string }[] = [
   },
   {
     id: "none",
-    title: "No note yet",
+    title: "No advice yet",
     about:
-      "Situations AmpUp Memory has seen but not written a note for: one gets a note once enough of its runs went wrong, from enough people.",
+      "Situations AmpUp Memory has seen but not written advice for: one gets advice once enough of its runs went wrong, from enough people.",
   },
 ];
 
@@ -1979,7 +1979,7 @@ export function Advice({ sel, onUser }: { sel: Selection; onUser: (u: string) =>
       </button>
       <div className="st-quiet st-small">
         {n.category}
-        {!noted(n) && !showImpact && " · no note yet"}
+        {!noted(n) && !showImpact && " · no advice yet"}
         {n.held && " · held back"}
         <OwnerHint who={owners.of("category", n.category)} />
       </div>
@@ -1994,7 +1994,7 @@ export function Advice({ sel, onUser }: { sel: Selection; onUser: (u: string) =>
           : showImpact
             ? IMPACTS.map(({ id, title }): [string, React.ReactNode] => [title, jump(id)])
             : [
-                ["Notes", notes.length],
+                ["Advice", notes.length],
                 ["Served", notes.reduce((n, x) => n + many(x, "served_in"), 0)],
                 ["Never validated", unproven.length],
               ]
@@ -2007,14 +2007,14 @@ export function Advice({ sel, onUser }: { sel: Selection; onUser: (u: string) =>
       ) : !data?.map ? (
         <p className="st-quiet st-pad">No advice learned here yet, or none you may read.</p>
       ) : notes.length === 0 ? (
-        <p className="st-quiet st-pad">The advice map has no notes yet.</p>
+        <p className="st-quiet st-pad">The advice map has no advice yet.</p>
       ) : showImpact ? (
         <div className="st-pad-x">
           <p className="st-quiet st-small st-impact-note">
-            Each person counts once, by their latest judged session with the note. Sessions run by
+            Each person counts once, by their latest judged session with the advice. Sessions run by
             programs (a <code>claude -p</code> grader, a probe) are left out. “Went well” is what
             the person said (their rating, or their next message accepting the answer), not the
-            judge. A note is proven once that covers {data.proof_sessions ?? 5} sessions on each
+            judge. Advice is proven once that covers {data.proof_sessions ?? 5} sessions on each
             side, served and held out.
           </p>
           {IMPACTS.map(({ id, title, about }) => {
@@ -2194,7 +2194,7 @@ function Opened({ sel, note, onUser }: { sel: Selection; note: Note; onUser: (u:
   if (!n) {
     return (
       <p className="st-detail-in st-quiet">
-        {got.loading ? "Reading the note and where it was served…" : "This note is gone."}
+        {got.loading ? "Reading the advice and where it was served…" : "This advice is gone."}
       </p>
     );
   }
@@ -2203,7 +2203,7 @@ function Opened({ sel, note, onUser }: { sel: Selection; note: Note; onUser: (u:
       {n.note ? (
         <div className="st-detail-in st-note">
           <p className="st-note-src">
-            The note AmpUp Memory serves for this situation, learned from{" "}
+            The advice AmpUp Memory serves for this situation, learned from{" "}
             <b>{n.written?.runs ?? many(n, "learned_from")} graded runs</b>
             {n.written && (
               <>
@@ -2221,7 +2221,7 @@ function Opened({ sel, note, onUser }: { sel: Selection; note: Note; onUser: (u:
         </div>
       ) : (
         <p className="st-detail-in st-quiet">
-          No note yet: a situation gets one once enough of its runs went wrong, from enough people.
+          No advice yet: a situation gets it once enough of its runs went wrong, from enough people.
         </p>
       )}
       <div className="st-detail-in st-trail">

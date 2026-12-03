@@ -51,32 +51,32 @@ export interface Serving extends Tally {
 export const OUTCOMES: { id: string; label: string; about: string; given: boolean }[] = [
   {
     id: "served",
-    label: "Team note served",
-    about: "A note learned from the team's runs.",
+    label: "Team advice served",
+    about: "Advice learned from the team's runs.",
     given: true,
   },
   {
     id: "served_own",
-    label: "Own note served",
-    about: "A note learned from the person's own sessions.",
+    label: "Own advice served",
+    about: "Advice learned from the person's own sessions.",
     given: true,
   },
   {
     id: "served_procedures",
     label: "Procedures served",
-    about: "No note: a compiled skill, or the procedures linked to the kind of task.",
+    about: "No advice: a compiled skill, or the procedures linked to the kind of task.",
     given: true,
   },
   {
     id: "revisited",
-    label: "Note re-read",
-    about: "A later moment (a fork, being stuck, done) re-served the note, cut to the moment.",
+    label: "Advice re-read",
+    about: "A later moment (a fork, being stuck, done) re-served the advice, cut to the moment.",
     given: true,
   },
   {
     id: "step_handed",
     label: "Step lines handed",
-    about: "A hook's step: lines of the served note handed on.",
+    about: "A hook's step: lines of the served advice handed on.",
     given: true,
   },
   {
@@ -88,7 +88,7 @@ export const OUTCOMES: { id: string; label: string; about: string; given: boolea
   {
     id: "again",
     label: "Already served",
-    about: "The note the session was served before: nothing new.",
+    about: "The advice the session was served before: nothing new.",
     given: false,
   },
   {
@@ -100,8 +100,8 @@ export const OUTCOMES: { id: string; label: string; about: string; given: boolea
   },
   {
     id: "no_advice",
-    label: "Matched, but no note",
-    about: "A kind of task AmpUp Memory knows, with no note or procedure to serve yet.",
+    label: "Matched, but no advice",
+    about: "A kind of task AmpUp Memory knows, with no advice or procedure to serve yet.",
     given: false,
   },
   {
@@ -119,7 +119,7 @@ export const OUTCOMES: { id: string; label: string; about: string; given: boolea
   {
     id: "nothing_new",
     label: "Nothing new",
-    about: "A later moment with no note to re-read.",
+    about: "A later moment with no advice to re-read.",
     given: false,
   },
   {
@@ -131,7 +131,7 @@ export const OUTCOMES: { id: string; label: string; about: string; given: boolea
   {
     id: "step_nothing",
     label: "Step: nothing",
-    about: "A hook's step: nothing of the note bears on it, or the session had all it hands on.",
+    about: "A hook's step: nothing of the advice bears on it, or the session had all it hands on.",
     given: false,
   },
   { id: "error", label: "Failed", about: "The lookup failed.", given: false },
@@ -188,7 +188,7 @@ function LookupItems({ lookups }: { lookups: Lookup[] }) {
               .join(" · ")}
           </div>
           {l.own && l.own !== "no_lines" && (
-            <div className="st-quiet st-small">own notes: {outcomeLabel(l.own)}</div>
+            <div className="st-quiet st-small">own advice: {outcomeLabel(l.own)}</div>
           )}
           {l.error && <div className="st-out st-small">{l.error}</div>}
         </li>
@@ -239,7 +239,7 @@ export function LookupList({ lookups, compact }: { lookups: Lookup[]; compact?: 
               <td className={given(l.outcome) ? "st-within" : undefined}>
                 {outcomeLabel(l.outcome)}
                 {l.own && l.own !== "no_lines" && (
-                  <div className="st-quiet st-small">own notes: {outcomeLabel(l.own)}</div>
+                  <div className="st-quiet st-small">own advice: {outcomeLabel(l.own)}</div>
                 )}
                 {l.error && <div className="st-out st-small">{l.error}</div>}
               </td>
