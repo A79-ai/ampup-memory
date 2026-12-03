@@ -243,11 +243,13 @@ A dream pass catches what write-time reconcile misses: an older value backfilled
 attribute under two predicate names, two facts saying the same thing, one thing under several names.
 
 - It writes only new rows: closures, links between duplicate facts, `_alias` facts. Nothing is deleted.
-- It runs per shared audience (`*`, `group:`, `role:`), widest first, so the model never sees another audience's
-  facts. A person's own memory isn't dreamed over.
+- It runs per audience: everyone (`*`) first, then each group and role, then each person's own memory (`user:`),
+  so the model never sees another audience's facts. A narrower audience weighs only the parts that hold a fact of
+  its own: what everyone may read is weighed once, in everyone's pass, and its decisions hold for everyone.
 - Code checks every decision: a list-valued or role predicate is never ended, a record of an event is never ended.
-- It runs only on scopes `AMPUP_MEMORY_DREAM_ON` names, once a day (`AMPUP_MEMORY_DREAM_SECS`) when at least
-  `AMPUP_MEMORY_DREAM_FACTS` (200) new facts wait, within `AMPUP_MEMORY_DREAM_CALLS` (100) model calls.
+- It runs only on scopes `AMPUP_MEMORY_DREAM_ON` names, once a day (`AMPUP_MEMORY_DREAM_SECS`), over every audience
+  with at least `AMPUP_MEMORY_DREAM_FACTS` (20) new facts of its own, each within `AMPUP_MEMORY_DREAM_CALLS` (100)
+  model calls.
 - `ampup-memory dream [scope] [--dry-run] [--calls N] [--local DIR]` runs a pass now.
 - Undo: `ampup-memory retract-facts <scope> --extractor dream:<model>@s2` takes back everything a dreamer wrote.
 

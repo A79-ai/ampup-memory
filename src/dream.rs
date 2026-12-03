@@ -48,10 +48,18 @@
 //! References are never shown to the model (nothing of theirs can end or link), and neither is an older value of a
 //! one-valued predicate, which every read already reads as replaced.
 //!
-//! One audience at a time. A pass runs per shared ACL entry (`*`, `group:`, `role:`), widest first and at most six,
-//! as summaries do, and reads only facts every holder of that entry may read: the model never sees another
-//! audience's facts, and nothing it decides touches them. People's own memory (`user:` entries) is left out (the
-//! personal-profile slice).
+//! One audience at a time. A pass runs per ACL entry its facts' sources carry: everyone (`*`) first, then each group
+//! and role, then each person (`user:`, their own memory: what they asked to be remembered, what their sessions
+//! gave), and reads only facts every holder of that entry may read: the model never sees another audience's facts,
+//! and nothing it decides touches them. A person's pass reads their own facts and everyone's, never a group's, and
+//! what it decides only they read. Every audience with at least `AMPUP_MEMORY_DREAM_FACTS` new facts of its own (the
+//! server's gate; one for a pass run by hand) is weighed, every pass: none is left out for being small. A note's own
+//! fact (its whole text, [`crate::is_note_fact`]) is never weighed: the facts drawn from the note are.
+//!
+//! Weighed once. What everyone (`*`) may read is weighed in everyone's pass: a narrower audience's pass leaves out a
+//! part whose every fact everyone may read and that everyone's pass weighs this pass or weighed since its newest fact,
+//! as a decision for everyone holds for every narrower reader too. It weighs only the parts holding a fact of its
+//! own.
 //!
 //! A decision stands while what it rests on does. Each pass first releases (re-ACLs to no one) every record whose
 //! facts its audience may no longer read: a source forgotten, aged out or retracted, a writer withdrawn. An ended
@@ -75,11 +83,11 @@
 //! them, and only those: a pass cut off midway (a deploy replacing its pod, the nightly window's timeout) keeps every
 //! batch committed before, and the next pass goes on after them, weighing nothing twice.
 //!
-//! Gated, capped and undoable. The server runs a pass per scope at most once a day (`AMPUP_MEMORY_DREAM_SECS`), once 200
-//! new facts (`AMPUP_MEMORY_DREAM_FACTS`) wait, within a budget of model calls ([`Budget`]), and only on the scopes
-//! `AMPUP_MEMORY_DREAM_ON` names: off by default. Everything a pass commits, every batch, is one actor,
-//! `dream:<model>@<version>`, and `retract-facts --extractor dream:<model>@<version>` takes back its endings, links,
-//! aliases and records at once. `memstore dream <scope> --dry-run` prints what a pass would do and commits nothing.
+//! Gated, capped and undoable. The server runs a pass per scope at most once a day (`AMPUP_MEMORY_DREAM_SECS`), over
+//! the audiences with 20 new facts each (`AMPUP_MEMORY_DREAM_FACTS`), each within its own budget of model calls
+//! ([`Budget`]), and only on the scopes `AMPUP_MEMORY_DREAM_ON` names: off by default. Everything a pass commits,
+//! every batch, is one actor, `dream:<model>@<version>`, and `retract-facts --extractor dream:<model>@<version>`
+//! takes back its endings, links, aliases and records at once. `memstore dream <scope> --dry-run` prints what a pass would do and commits nothing.
 //!
 //! Applied with undo, one decision at a time. What the model is sure of applies at once, as above; one it marks
 //! `unsure` is recorded for no reader ([`WAITING_ACL`]), so it applies to no one until a person applies it. Each
@@ -288,10 +296,9 @@ fn side(f: &Fact) -> Value {
 /// What one pass may spend.
 #[derive(Clone, Debug)]
 pub struct Budget {
-    /// Model calls, over every audience.
+    /// Model calls each audience may make: every audience past the gate is weighed, each within its own, so a big
+    /// one's backlog never leaves a small one out.
     pub calls: usize,
-    /// Audiences, widest first.
-    pub audiences: usize,
     /// The percent of each audience's calls kept for names while name clusters wait: the sweep of things never
     /// takes them all, and what names leave goes to the sweep.
     pub names: usize,
@@ -310,7 +317,6 @@ impl Default for Budget {
     fn default() -> Self {
         Budget {
             calls: 100,
-            audiences: 6,
             names: 25,
             parallel: 8,
             until: None,
@@ -323,9 +329,9 @@ impl Default for Budget {
 }
 
 impl Budget {
-    /// `AMPUP_MEMORY_DREAM_CALLS` (default 100), `AMPUP_MEMORY_DREAM_AUDIENCES` (default 6), `AMPUP_MEMORY_DREAM_NAMES`
-    /// (percent, default 25), `AMPUP_MEMORY_DREAM_PARALLEL` (default 8), and a batch every `AMPUP_MEMORY_DREAM_COMMIT_EVERY`
-    /// decisions (default 100) or `AMPUP_MEMORY_DREAM_COMMIT_SECS` (default 120).
+    /// `AMPUP_MEMORY_DREAM_CALLS` (an audience's, default 100), `AMPUP_MEMORY_DREAM_NAMES` (percent, default 25),
+    /// `AMPUP_MEMORY_DREAM_PARALLEL` (default 8), and a batch every `AMPUP_MEMORY_DREAM_COMMIT_EVERY` decisions
+    /// (default 100) or `AMPUP_MEMORY_DREAM_COMMIT_SECS` (default 120).
     pub fn from_env() -> Result<Self> {
         let d = Budget::default();
         let names = match std::env::var("AMPUP_MEMORY_DREAM_NAMES") {
@@ -342,9 +348,16 @@ impl Budget {
                     )
                 })?,
         };
+        if std::env::var_os("AMPUP_MEMORY_DREAM_AUDIENCES").is_some() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                eprintln!(
+                    "dream: AMPUP_MEMORY_DREAM_AUDIENCES is no longer read: every audience with enough new facts is weighed"
+                )
+            });
+        }
         Ok(Budget {
             calls: positive("AMPUP_MEMORY_DREAM_CALLS", d.calls)?,
-            audiences: positive("AMPUP_MEMORY_DREAM_AUDIENCES", d.audiences)?,
             names,
             parallel: positive("AMPUP_MEMORY_DREAM_PARALLEL", d.parallel)?,
             until: None,
@@ -357,7 +370,8 @@ impl Budget {
     }
 }
 
-/// When the server dreams over a scope it may ([`On`]): at most once per `every`, once `facts` new facts wait.
+/// When the server dreams over a scope it may ([`On`]): at most once per `every`, over each audience with at least
+/// `facts` new facts of its own to weigh (none: no pass).
 #[derive(Clone, Debug)]
 pub struct Gate {
     pub every: Duration,
@@ -366,11 +380,12 @@ pub struct Gate {
 }
 
 impl Gate {
-    /// `AMPUP_MEMORY_DREAM_SECS` (default a day), `AMPUP_MEMORY_DREAM_FACTS` (default 200) and the [`Budget`].
+    /// `AMPUP_MEMORY_DREAM_SECS` (default a day), `AMPUP_MEMORY_DREAM_FACTS` (an audience's, default 20) and the
+    /// [`Budget`].
     pub fn from_env() -> Result<Self> {
         Ok(Gate {
             every: Duration::from_secs(positive("AMPUP_MEMORY_DREAM_SECS", 86_400)? as u64),
-            facts: positive("AMPUP_MEMORY_DREAM_FACTS", 200)?,
+            facts: positive("AMPUP_MEMORY_DREAM_FACTS", 20)?,
             budget: Budget::from_env()?,
         })
     }
@@ -439,7 +454,7 @@ pub struct Report {
     /// The actor it commits as.
     pub dreamer: String,
     pub dry_run: bool,
-    /// The audiences it weighed, widest first.
+    /// The audiences it weighed: everyone first, then groups and roles, then people.
     pub audiences: Vec<String>,
     /// Facts committed since the part of a thing (or the name) they belong to was last weighed, where a pass would
     /// weigh them.
@@ -778,9 +793,27 @@ pub(crate) fn pass_actor(a: &str) -> bool {
         && !a.ends_with(&format!("/{RELEASE}"))
 }
 
-/// A shared audience: everyone (`*`), a group or a role. A person's own memory (`user:`) is not dreamed over here.
-fn shared(entry: &str) -> bool {
-    entry == "*" || entry.starts_with("group:") || entry.starts_with("role:")
+/// An audience a pass weighs for: everyone (`*`), a group, a role, or a person (`user:`), but not an entry no reader
+/// holds (an address under `.invalid`: forgotten, a record waiting for a person, the dreamer's own).
+fn dreamed(entry: &str) -> bool {
+    entry == "*"
+        || entry.starts_with("group:")
+        || entry.starts_with("role:")
+        || entry
+            .strip_prefix("user:")
+            .is_some_and(|u| !u.is_empty() && !u.ends_with(".invalid"))
+}
+
+/// The order audiences are weighed in: everyone first (what it decides holds for every narrower reader, who then
+/// weighs only what is theirs alone), then groups and roles, then people, each the most facts first.
+fn rank(entry: &str) -> u8 {
+    if entry == "*" {
+        0
+    } else if entry.starts_with("user:") {
+        2
+    } else {
+        1
+    }
 }
 
 /// The key facts of one thing share: its id with the spellings of a name made one (`billing-export`,
@@ -1492,14 +1525,14 @@ async fn run_inner(
         .map(|f| (f.fact_id.as_str(), f))
         .collect();
 
-    // The shared audiences, widest first: each with the open facts every holder of its entry may read, and the newest
-    // value of each one-valued predicate it may read, open or not (a read reads only that one as current).
+    // The audiences, everyone first ([`rank`]): each with the open facts every holder of its entry may read, and the
+    // newest value of each one-valued predicate it may read, open or not (a read reads only that one as current).
     let mut entries: BTreeSet<String> = BTreeSet::new();
     for (_, f) in v.facts.iter().filter(|(_, f)| v.weighable(f)) {
         for e in &f.source_episodes {
             for a in v.vis.acls.get(e.as_str()).into_iter().flatten() {
                 let a = crate::auth::acl::norm_entry(a);
-                if shared(&a) {
+                if dreamed(&a) {
                     entries.insert(a);
                 }
             }
@@ -1534,21 +1567,18 @@ async fn run_inner(
         .collect();
     audiences.sort_by(|a, b| {
         let n = |x: &Readers| x.2.iter().filter(|f| v.weighable(f)).count();
-        n(b).cmp(&n(a)).then(a.0.cmp(&b.0))
+        rank(&a.0)
+            .cmp(&rank(&b.0))
+            .then(n(b).cmp(&n(a)))
+            .then(a.0.cmp(&b.0))
     });
-    if audiences.len() > budget.audiences {
-        eprintln!(
-            "dream {scope}: {} narrower audiences left out (at most {} a pass): {}",
-            audiences.len() - budget.audiences,
-            budget.audiences,
-            audiences[budget.audiences..]
-                .iter()
-                .map(|a| a.0.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        audiences.truncate(budget.audiences);
-    }
+    // What everyone may read: a narrower audience leaves a part of only these to everyone's pass.
+    let everyone: Option<HashSet<&str>> = audiences
+        .iter()
+        .find(|a| a.0 == "*")
+        .map(|a| a.2.iter().map(|f| f.fact_id.as_str()).collect());
+    // An audience is weighed once this many of its own facts are new: the server's gate, else (a pass by hand) any.
+    let min_new = gate.map(|g| g.facts).unwrap_or(1).max(1);
 
     let gate_model = ending_check();
     // What each audience would weigh: its parts of things and its name clusters with a new fact, in calls.
@@ -1557,6 +1587,7 @@ async fn run_inner(
     let mut named: HashSet<Vec<&str>> = HashSet::new();
     let mut new_facts: HashSet<&str> = HashSet::new();
     let mut plans = vec![];
+    let mut held: Vec<&str> = vec![];
     for (entry, who, open, current) in &audiences {
         let cx = Audience {
             scope,
@@ -1573,6 +1604,7 @@ async fn run_inner(
             now,
             disputed: &disputed,
             gate: gate_model.as_ref(),
+            everyone: everyone.as_ref().filter(|_| entry != "*"),
         };
         let weigh: Vec<&Fact> = open.iter().copied().filter(|f| v.weighable(f)).collect();
         let shown: Vec<&Fact> = weigh
@@ -1582,19 +1614,35 @@ async fn run_inner(
                 !cx.refers(f) && (!one_valued(cx.schema, f) || current.contains(&f.fact_id))
             })
             .collect();
-        let (sweep, beyond) = plan_sweep(&cx, &shown, &mut judged, &mut new_facts);
+        // Planned against what wider audiences already take, kept only if this audience has enough of its own.
+        let (mut parts, mut clustered, mut own) = (HashSet::new(), HashSet::new(), HashSet::new());
+        let (sweep, beyond) = plan_sweep(&cx, &shown, &judged, &mut parts, &mut own);
         let names: Vec<&Fact> = open
             .iter()
             .copied()
             .filter(|f| f.predicate == NAME || f.predicate == ALIAS)
             .collect();
-        let clusters = plan_names(&cx, &shown, &names, open, &mut named, &mut new_facts);
+        let clusters = plan_names(&cx, &shown, &names, open, &named, &mut clustered, &mut own);
+        if own.len() < min_new {
+            if !own.is_empty() {
+                held.push(entry);
+            }
+            continue;
+        }
+        judged.extend(parts);
+        named.extend(clustered);
+        new_facts.extend(own);
         plans.push((cx, sweep, beyond, clusters));
     }
     report.new_facts = new_facts.len();
+    if !held.is_empty() {
+        eprintln!(
+            "dream {scope}: {} audiences wait for {min_new} new facts of their own",
+            held.len()
+        );
+    }
     if let Some(g) = gate
-        && (last.is_some_and(|t| now_micros() - t < g.every.as_micros() as i64)
-            || report.new_facts < g.facts)
+        && (last.is_some_and(|t| now_micros() - t < g.every.as_micros() as i64) || plans.is_empty())
     {
         report.skipped = true;
         return Ok(report);
@@ -1628,9 +1676,10 @@ async fn run_inner(
         report.audiences.push(cx.entry.to_string());
         // Pages of big things past what one pass weighs of a thing: first in the next pass.
         report.left += beyond;
-        // Names keep their share of what is left, as far as they need it; the sweep takes the rest, and names
-        // what the sweep leaves.
-        let left = budget.calls.saturating_sub(report.calls);
+        // Each audience has its own calls. Names keep their share of what is left, as far as they need it; the sweep
+        // takes the rest, and names what the sweep leaves.
+        let start = report.calls;
+        let left = budget.calls.saturating_sub(report.calls - start);
         let kept = if clusters.is_empty() {
             0
         } else {
@@ -1641,7 +1690,7 @@ async fn run_inner(
         };
         let sweep_calls = sweep.len().min(left - kept);
         run_sweep(&cx, sweep, sweep_calls, &mut writes, &mut report).await?;
-        let left = budget.calls.saturating_sub(report.calls);
+        let left = budget.calls.saturating_sub(report.calls - start);
         run_names(&cx, clusters, left, &mut writes, &mut report).await?;
     }
     // What the batches before left.
@@ -1871,6 +1920,9 @@ struct Audience<'a> {
     disputed: &'a HashMap<&'a str, &'a Fact>,
     /// The decisions model that checks each ending, and how likely it must find one to let it apply ([`ending_check`]).
     gate: Option<&'a (crate::decide::Decider, f64)>,
+    /// For an audience narrower than everyone, the facts everyone (`*`) may read: a part of only these is everyone's
+    /// pass's to weigh ([`Audience::covered`]).
+    everyone: Option<&'a HashSet<&'a str>>,
 }
 
 impl Audience<'_> {
@@ -1923,6 +1975,31 @@ impl Audience<'_> {
     /// Whether a fact was committed after `mark` (or there is none).
     fn newer(&self, f: &Fact, mark: Option<i64>) -> bool {
         mark.is_none_or(|m| self.at.get(f.fact_id.as_str()).is_some_and(|t| *t > m))
+    }
+
+    /// Whether everyone's pass weighed `parts`, holding `facts`, since the newest of them was committed, for an
+    /// audience narrower than everyone where everyone may read every one of `facts`: what everyone's pass decided
+    /// holds for every reader here too, so this one leaves them. (One everyone's pass weighs this pass is left out
+    /// the same way, by `judged`.)
+    fn covered(&self, facts: &[&Fact], parts: &[String]) -> bool {
+        let Some(everyone) = self.everyone else {
+            return false;
+        };
+        if !facts.iter().all(|f| everyone.contains(f.fact_id.as_str())) {
+            return false;
+        }
+        let newest = facts
+            .iter()
+            .filter_map(|f| self.at.get(f.fact_id.as_str()))
+            .max()
+            .copied()
+            .unwrap_or_default();
+        parts.iter().all(|h| {
+            self.marks
+                .parts
+                .get(&("*".to_string(), h.clone()))
+                .is_some_and(|m| *m >= newest)
+        })
     }
 
     /// A fact whose value names another thing: a `ref` predicate, or a value that is the id of a thing the scope
@@ -2068,6 +2145,7 @@ struct Unit<'a> {
     since: Option<i64>,
     /// Its facts new since then, and when the newest of them became true.
     new: usize,
+    new_ids: Vec<&'a str>,
     latest: i64,
 }
 
@@ -2105,11 +2183,14 @@ fn parts_of<'a>(key: &str, facts: &[&'a Fact]) -> Vec<(String, Vec<&'a Fact>)> {
 
 /// The parts of things with a new fact and another shown, in the order a pass weighs them (least recently weighed
 /// first: never, then the oldest; then the most new facts), at most [`PAGES_PER_THING`] a thing, in calls of whole
-/// parts of up to [`FACTS_PER_CALL`] facts, and how many more pages wait. New facts are added to `new_facts`.
+/// parts of up to [`FACTS_PER_CALL`] facts, and how many more pages wait. A part a wider audience weighs this pass
+/// (`judged`) or weighed since its newest fact ([`Audience::covered`]) is left out; the facts of each part kept are
+/// added to `mine`, and its new ones to `new_facts`.
 fn plan_sweep<'a>(
     cx: &Audience<'a>,
     shown: &[&'a Fact],
-    judged: &mut HashSet<Vec<&'a str>>,
+    judged: &HashSet<Vec<&'a str>>,
+    mine: &mut HashSet<Vec<&'a str>>,
     new_facts: &mut HashSet<&'a str>,
 ) -> (Vec<Vec<Unit<'a>>>, usize) {
     let mut things: BTreeMap<String, Vec<&'a Fact>> = BTreeMap::new();
@@ -2155,7 +2236,7 @@ fn plan_sweep<'a>(
             .filter(|u| u.iter().any(|i| !parts[*i].3.is_empty()))
             .map(|u| {
                 let mut fs: Vec<&'a Fact> = vec![];
-                let mut new: BTreeSet<&str> = BTreeSet::new();
+                let mut new: BTreeSet<&'a str> = BTreeSet::new();
                 let mut latest = i64::MIN;
                 for i in &u {
                     for f in &parts[*i].1 {
@@ -2164,6 +2245,7 @@ fn plan_sweep<'a>(
                         }
                     }
                     for f in &parts[*i].3 {
+                        let f: &'a Fact = f;
                         new.insert(f.fact_id.as_str());
                         latest = latest.max(f.valid_from);
                     }
@@ -2180,13 +2262,11 @@ fn plan_sweep<'a>(
                     parts: u.iter().map(|i| parts[*i].0.clone()).collect(),
                     since,
                     new: new.len(),
+                    new_ids: new.into_iter().collect(),
                     latest,
                 }
             })
             .collect();
-        for f in parts.iter().flat_map(|p| p.3.iter()) {
-            new_facts.insert(f.fact_id.as_str());
-        }
         // A big thing's pages: those never weighed first, then the newest; the rest wait for the next pass.
         fresh.sort_by(|a, b| {
             a.since
@@ -2202,9 +2282,11 @@ fn plan_sweep<'a>(
         for u in fresh {
             let mut ids: Vec<&str> = u.facts.iter().map(|f| f.fact_id.as_str()).collect();
             ids.sort();
-            if judged.insert(ids) {
-                todo.push(u);
+            if judged.contains(&ids) || cx.covered(&u.facts, &u.parts) || !mine.insert(ids) {
+                continue;
             }
+            new_facts.extend(u.new_ids.iter().copied());
+            todo.push(u);
         }
     }
     todo.sort_by(|a, b| {
@@ -2546,7 +2628,8 @@ fn plan_names<'a>(
     shown: &[&'a Fact],
     names: &[&'a Fact],
     open: &[&'a Fact],
-    named: &mut HashSet<Vec<&'a str>>,
+    named: &HashSet<Vec<&'a str>>,
+    mine: &mut HashSet<Vec<&'a str>>,
     new_facts: &mut HashSet<&'a str>,
 ) -> Clusters<'a> {
     // Each entity's display name (its `_name`, else its id's words) and every name it already goes by.
@@ -2684,7 +2767,7 @@ fn plan_names<'a>(
         c.truncate(CLUSTER);
         let mut ids: Vec<&str> = c.iter().map(|j| all[*j].id).collect();
         ids.sort();
-        if !named.insert(ids) {
+        if named.contains(&ids) || !mine.insert(ids) {
             continue;
         }
         for f in &n.new {

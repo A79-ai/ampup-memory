@@ -192,7 +192,7 @@ Opting out:
 | `AMPUP_MEMORY_DAY_COMPACT=off`, `AMPUP_MEMORY_DAY_COMPACT_FILES` (200), `AMPUP_MEMORY_DAY_COMPACT_SECS` (900), `AMPUP_MEMORY_DAY_COMPACT_MAX_BYTES` (64 MiB), `AMPUP_MEMORY_DAY_COMPACT_TABLES` (`extractions,aggregate_requests,feedback`; `none`) | A scope's compaction during the day, outside the window, of the tables no read's state is made from. |
 | `AMPUP_MEMORY_DAY_COMPACT_FIRST_SECS` (90) | How long after a server's warm-up the first daytime round (facts tail and the tables above) runs; every interval after that. |
 | `AMPUP_MEMORY_PURGE_GRACE` (`7d`) | How long a deleted or aged-out episode stays hidden before a scheduled purge. |
-| `AMPUP_MEMORY_DREAM_ON`, `AMPUP_MEMORY_DREAM_SECS`, `AMPUP_MEMORY_DREAM_FACTS` (200), `AMPUP_MEMORY_DREAM_CALLS` (100), `AMPUP_MEMORY_DREAM_PARALLEL` (8), `AMPUP_MEMORY_DREAM_BUDGET` (`10m`) | Dreaming. |
+| `AMPUP_MEMORY_DREAM_ON`, `AMPUP_MEMORY_DREAM_SECS`, `AMPUP_MEMORY_DREAM_FACTS` (20 an audience), `AMPUP_MEMORY_DREAM_CALLS` (100 an audience), `AMPUP_MEMORY_DREAM_PARALLEL` (8), `AMPUP_MEMORY_DREAM_BUDGET` (`10m`) | Dreaming. |
 
 ## Identity
 
