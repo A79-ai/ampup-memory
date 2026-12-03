@@ -237,8 +237,11 @@ pub struct At {
 /// identity taken by another) while an answer worked out from them is kept. The log is only ever added to except by
 /// a removal (an offboarding, a retention policy, an erasure, here or on another server), which rewrites the files
 /// it removed rows from: a log that still holds every batch an answer's log held lost nothing since.
+///
+/// Only each batch's first column is held: it is what a batch is known by, and holding it keeps the address from
+/// being reused, while the batch's other columns go when the table cache lets go of them ([`crate::resident`]).
 #[derive(Clone)]
-pub struct Log(Arc<Vec<arrow_array::RecordBatch>>);
+pub struct Log(Arc<Vec<arrow_array::ArrayRef>>);
 
 impl Log {
     /// The log of `scope` as the next read of it would have it.
@@ -249,7 +252,13 @@ impl Log {
     /// Side table `name` of `scope` (one only added to except by a removal, as the log is) as the next read of it
     /// would have it: for [`At::reading`].
     pub async fn read_table(store: &crate::Store, scope: &crate::Scope, name: &str) -> Result<Log> {
-        Ok(Log(store.side_rows(&scope.namespace(), name).await?))
+        let rows = store.side_rows(&scope.namespace(), name).await?;
+        Ok(Log(Arc::new(
+            rows.iter()
+                .filter(|b| b.num_columns() > 0)
+                .map(|b| b.column(0).clone())
+                .collect(),
+        )))
     }
 
     /// Each batch's identity: its first column, shared by every read of the same data file.
@@ -257,8 +266,7 @@ impl Log {
         let mut ids: Vec<usize> = self
             .0
             .iter()
-            .filter(|b| b.num_columns() > 0)
-            .map(|b| Arc::as_ptr(b.column(0)) as *const () as usize)
+            .map(|c| Arc::as_ptr(c) as *const () as usize)
             .collect();
         ids.sort_unstable();
         ids

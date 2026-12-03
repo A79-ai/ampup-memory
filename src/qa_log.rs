@@ -1157,7 +1157,7 @@ pub async fn list_where(
     let (decoded, picks) = {
         // One decode and one pass of a scope's log at a time ([`turn`]); the listing below only shares what they hold.
         let _turn = turn(scope).await;
-        let decoded = decoded(scope, rows);
+        let decoded = decoded(store, scope, rows).await?;
         // A pass over every row of the log, 0.8 s on staging ampup's 83k: off the async workers
         // ([`crate::running::cpu`]).
         let picks = passed(scope, &view, &decoded);
@@ -1268,7 +1268,7 @@ fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Vec<Pick>> {
 pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
     let _turn = turn(scope).await;
-    let _ = decoded(scope, rows);
+    decoded(store, scope, rows).await?;
     Ok(())
 }
 
@@ -1287,107 +1287,31 @@ struct Row {
 /// Each batch's decoded rows, in the snapshot's order.
 type Chunks = Arc<Vec<Arc<Vec<Row>>>>;
 
-/// A scope's decoded log: the snapshot it was decoded from (held, so no pointer its batches are known by is reused
-/// meanwhile), each batch's rows, their bytes (estimated as each batch is decoded, [`rows_bytes`]) and when it was
-/// last read.
-#[derive(Clone)]
+/// The columns of the log's batches its readers other than the decode read from them (the per-day caps, the
+/// session ends, the episodes a pruning checks are cited): once a batch is decoded ([`decoded`]), the table cache
+/// keeps only these (and the commit, its first) of it, the question, answer, conversation, verdicts, lookups and the
+/// rest being read from the decoded rows ([`crate::resident`]). A reader of another column reads the decoded log.
+const KEEP: &[&str] = &[
+    "answer_id",
+    "asker",
+    "kind",
+    "asked_at",
+    "recorded_at",
+    "ended_at",
+    "ended_by",
+    "harness",
+    "episodes",
+];
+
+/// A scope's decoded log as last read, for the memory log: each batch's rows, held weakly (the table cache keeps
+/// them, with the batches they came from: [`crate::resident`]).
 struct Decoded {
-    rows: Arc<Vec<arrow_array::RecordBatch>>,
-    chunks: Chunks,
-    sizes: Arc<Vec<usize>>,
-    read_at: std::time::Instant,
+    chunks: Vec<std::sync::Weak<Vec<Row>>>,
 }
 
-impl Decoded {
-    fn bytes(&self) -> usize {
-        self.sizes.iter().sum()
-    }
-}
-
-/// The decoded log per scope ([`decoded`]): bounded by what the table cache holds and by [`decoded_budget`]
-/// ([`sweep`]).
+/// The decoded log per scope as last read ([`decoded`]), for [`memory_report`].
 static DECODED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Decoded>>> =
     std::sync::LazyLock::new(Default::default);
-
-/// Most bytes of decoded rows kept for every scope together (`AMPUP_MEMORY_QA_LOG_DECODED_MB`, default 1024): past
-/// it, the scopes read least lately are let go (the one being read never), and decoded again when read.
-fn decoded_budget() -> usize {
-    std::env::var("AMPUP_MEMORY_QA_LOG_DECODED_MB")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(1024)
-        << 20
-}
-
-/// Whether batch `i` of `rows` is held besides [`DECODED`]: the snapshot itself (by the table cache, or a read under
-/// way), or the batch (by the files the table cache builds its next snapshot from). By pointer counts alone.
-fn batch_elsewhere(rows: &Arc<Vec<arrow_array::RecordBatch>>, i: usize) -> bool {
-    Arc::strong_count(rows) > 1
-        || rows[i].num_columns() > 0 && Arc::strong_count(rows[i].column(0)) > 1
-}
-
-/// Lets go of what [`DECODED`] keeps past use, `current` (the scope being read) aside: a scope none of whose batches
-/// anything else holds (the table cache let them go: the next read loads new batches, which these rows can't serve,
-/// and only this kept them alive, Arrow and decoded rows both), then the scopes read least lately while all of them
-/// together pass [`decoded_budget`], never `current` nor (with none) the scope read last: a log larger than the budget
-/// alone is kept, not decoded again at every read. Their passes go with them ([`PASSES`]).
-fn sweep(held: &mut BTreeMap<String, Decoded>, current: Option<&str>) {
-    let unheld: Vec<String> = held
-        .iter()
-        .filter(|(k, d)| {
-            Some(k.as_str()) != current && !(0..d.rows.len()).any(|i| batch_elsewhere(&d.rows, i))
-        })
-        .map(|(k, _)| k.clone())
-        .collect();
-    for k in &unheld {
-        held.remove(k);
-    }
-    let spared = current.map(str::to_string).or_else(|| {
-        held.iter()
-            .max_by_key(|(_, d)| d.read_at)
-            .map(|(k, _)| k.clone())
-    });
-    let budget = decoded_budget();
-    let mut total: usize = held.values().map(Decoded::bytes).sum();
-    let mut over = vec![];
-    if total > budget {
-        let mut by_age: Vec<(std::time::Instant, String, usize)> = held
-            .iter()
-            .filter(|(k, _)| spared.as_ref() != Some(*k))
-            .map(|(k, d)| (d.read_at, k.clone(), d.bytes()))
-            .collect();
-        by_age.sort();
-        for (_, k, bytes) in by_age {
-            if total <= budget {
-                break;
-            }
-            held.remove(&k);
-            total -= bytes;
-            over.push(k);
-        }
-    }
-    if unheld.is_empty() && over.is_empty() {
-        return;
-    }
-    eprintln!(
-        "qa_log: let go of the decoded log of {} (its batches no longer cached) and {} (past {} MB of decoded logs)",
-        if unheld.is_empty() {
-            "none".into()
-        } else {
-            unheld.join(", ")
-        },
-        if over.is_empty() {
-            "none".into()
-        } else {
-            over.join(", ")
-        },
-        budget >> 20
-    );
-    let mut passes = PASSES.lock().unwrap();
-    for k in unheld.iter().chain(&over) {
-        passes.remove(k);
-    }
-}
 
 /// Roughly how many bytes `l` holds: its text, its lists and its session part (serialized length).
 pub fn logged_bytes(l: &Logged) -> usize {
@@ -1423,40 +1347,44 @@ fn rows_bytes(rows: &[Row]) -> usize {
     (sampled.1 * rows.len()).checked_div(sampled.0).unwrap_or(0)
 }
 
-/// What the decoded log holds, for the server's memory log: scopes, rows, the decoded rows' bytes against their
-/// budget ([`decoded_budget`]), the entries the passes built of their own ([`Pick`]), and the snapshots' Arrow bytes
-/// split in two: those only this holds (alive here alone) and those the table cache holds too, which its own
-/// `tables` count already has.
+/// What the decoded log holds, for the server's memory log: scopes, rows, the decoded rows' bytes (kept with the
+/// table cache's batches, [`crate::resident`]) and the entries the passes built of their own ([`Pick`]).
 pub fn memory_report() -> String {
-    // Taken out under the lock, after a sweep, with which batches something else holds (pointer counts, read before
-    // this takes its own handle on them).
-    let all: Vec<(String, Decoded, Vec<bool>)> = {
+    // The live chunks taken out under the lock, then sized without it.
+    let all: Vec<(String, Vec<Arc<Vec<Row>>>)> = {
         let mut held = DECODED.lock().unwrap();
-        sweep(&mut held, None);
+        // A scope the table cache let go of: its pass goes with it.
+        let gone: Vec<String> = held
+            .iter()
+            .filter(|(_, d)| d.chunks.iter().all(|c| c.strong_count() == 0))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if !gone.is_empty() {
+            let mut passes = PASSES.lock().unwrap();
+            for k in &gone {
+                held.remove(k);
+                passes.remove(k);
+            }
+        }
         held.iter()
             .map(|(k, d)| {
-                let elsewhere = (0..d.rows.len())
-                    .map(|i| batch_elsewhere(&d.rows, i))
-                    .collect();
-                (k.clone(), d.clone(), elsewhere)
+                (
+                    k.clone(),
+                    d.chunks
+                        .iter()
+                        .filter_map(std::sync::Weak::upgrade)
+                        .collect(),
+                )
             })
             .collect()
     };
-    let (mut rows, mut only, mut shared, mut decoded, mut largest) =
-        (0, 0, 0, 0, (0, String::new()));
-    for (name, d, elsewhere) in &all {
-        rows += d.chunks.iter().map(|c| c.len()).sum::<usize>();
-        let mut alone = 0;
-        for (b, e) in d.rows.iter().zip(elsewhere) {
-            match e {
-                true => shared += b.get_array_memory_size(),
-                false => alone += b.get_array_memory_size(),
-            }
-        }
-        only += alone;
-        decoded += d.bytes();
-        if alone + d.bytes() > largest.0 {
-            largest = (alone + d.bytes(), name.clone());
+    let (mut rows, mut decoded, mut largest) = (0, 0, (0, String::new()));
+    for (name, chunks) in &all {
+        rows += chunks.iter().map(|c| c.len()).sum::<usize>();
+        let bytes: usize = chunks.iter().map(|c| rows_bytes(c)).sum();
+        decoded += bytes;
+        if bytes > largest.0 {
+            largest = (bytes, name.clone());
         }
     }
     let passes: Vec<Arc<Passed>> = PASSES.lock().unwrap().values().cloned().collect();
@@ -1465,88 +1393,73 @@ pub fn memory_report() -> String {
         .flat_map(|p| p.picks.iter().filter_map(|p| p.merged.as_ref()))
         .collect();
     let merged_bytes: usize = merged.iter().map(|l| logged_bytes(l)).sum();
-    // Only what qa_log alone holds: the Arrow the table cache holds too is sized under its tables.
-    crate::metrics::sized_part("qa_log arrow", only);
     crate::metrics::sized_part("qa_log decoded", decoded + merged_bytes);
     format!(
-        "qa_log {} scopes {rows} rows, decoded ~{} MB of {} MB (largest {} {} MB), {} entries with PRs or a review \
-         ~{} MB, arrow held only here {} MB (and {} MB the table cache holds, counted under its tables)",
+        "qa_log {} scopes {rows} rows, decoded ~{} MB (largest {} {} MB; kept with the table cache's batches, which \
+         keep only the columns other readers read), {} entries with PRs or a review ~{} MB",
         all.len(),
         decoded >> 20,
-        decoded_budget() >> 20,
         largest.1,
         largest.0 >> 20,
         merged.len(),
         merged_bytes >> 20,
-        only >> 20,
-        shared >> 20,
     )
 }
 
-/// A batch's identity: its first column, shared by every read of the same data file.
-fn batch_id(b: &arrow_array::RecordBatch) -> usize {
-    Arc::as_ptr(b.column(0)) as *const () as usize
-}
-
-fn decoded(scope: &Scope, rows: Arc<Vec<arrow_array::RecordBatch>>) -> Chunks {
-    let key = scope.to_string();
-    let last = DECODED.lock().unwrap().get_mut(&key).map(|d| {
-        d.read_at = std::time::Instant::now();
-        d.clone()
-    });
-    if let Some(d) = &last
-        && Arc::ptr_eq(&d.rows, &rows)
-    {
-        crate::phases::mark("qa_log cached");
-        return d.chunks.clone();
-    }
-    // The batches decoded before, by identity: `last` holds their snapshot, so no pointer here is reused meanwhile.
-    let known: HashMap<usize, (Arc<Vec<Row>>, usize)> = match &last {
-        Some(d) => d
-            .rows
+/// The log of `scope` as the table cache holds it now, decoded batch by batch: the batches decoded before (by any
+/// reader) as the cache keeps them, the rest decoded now and kept with their batches, which then keep only [`KEEP`]
+/// ([`Store::decoded`]). Read again when the cache moved past the rows read (a batch that kept only some columns
+/// no longer decoded: [`crate::resident::Moved`]).
+async fn decoded(
+    store: &Store,
+    scope: &Scope,
+    mut rows: Arc<Vec<arrow_array::RecordBatch>>,
+) -> Result<Chunks> {
+    let ns = scope.namespace();
+    let mut tries = 0;
+    let chunks = loop {
+        // A decode of a large log, off the async workers ([`crate::running::cpu`]): sized by the batches with every
+        // column (those not decoded yet), as only those are decoded.
+        let unknown: usize = rows
             .iter()
-            .map(batch_id)
-            .zip(d.chunks.iter().cloned().zip(d.sizes.iter().copied()))
-            .collect(),
-        None => HashMap::new(),
-    };
-    let mut fresh = 0;
-    // A decode of a large log, off the async workers ([`crate::running::cpu`]).
-    let unknown: usize = rows
-        .iter()
-        .filter(|b| !known.contains_key(&batch_id(b)))
-        .map(arrow_array::RecordBatch::num_rows)
-        .sum();
-    // Named in a memory jump's line while it runs.
-    let _running = (unknown > 0)
-        .then(|| crate::running::running(format!("qa_log decode {scope}: {unknown} rows")));
-    let (chunks, sizes): (Vec<Arc<Vec<Row>>>, Vec<usize>) =
-        crate::running::cpu(unknown >= crate::running::CPU_ROWS, || {
-            rows.iter()
-                .map(|b| {
-                    known.get(&batch_id(b)).cloned().unwrap_or_else(|| {
-                        fresh += 1;
-                        let decoded = decode(std::slice::from_ref(b));
-                        let bytes = rows_bytes(&decoded);
-                        (Arc::new(decoded), bytes)
-                    })
-                })
-                .unzip()
+            .filter(|b| !crate::resident::is_shed(b))
+            .map(arrow_array::RecordBatch::num_rows)
+            .sum();
+        // Named in a memory jump's line while it runs.
+        let _running = (unknown > 0)
+            .then(|| crate::running::running(format!("qa_log decode {scope}: {unknown} rows")));
+        let fresh = std::sync::atomic::AtomicUsize::new(0);
+        let got = crate::running::cpu(unknown >= crate::running::CPU_ROWS, || {
+            store.decoded(&ns, QA_LOG, &rows, KEEP, |b| {
+                fresh.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let rows = decode(std::slice::from_ref(b));
+                let bytes = rows_bytes(&rows);
+                (rows, bytes)
+            })
         });
-    crate::phases::mark(match fresh == rows.len() {
-        true => "qa_log decoded",
-        false => "qa_log appended",
-    });
-    let d = Decoded {
-        rows,
-        chunks: Arc::new(chunks),
-        sizes: Arc::new(sizes),
-        read_at: std::time::Instant::now(),
+        match got {
+            Ok(chunks) => {
+                crate::phases::mark(match fresh.load(std::sync::atomic::Ordering::Relaxed) {
+                    0 => "qa_log cached",
+                    n if n == rows.len() => "qa_log decoded",
+                    _ => "qa_log appended",
+                });
+                break chunks;
+            }
+            Err(moved) if tries >= 3 => return Err(moved.into()),
+            Err(_) => {
+                tries += 1;
+                rows = store.side_rows(&ns, QA_LOG).await?;
+            }
+        }
     };
-    let mut held = DECODED.lock().unwrap();
-    held.insert(key.clone(), d.clone());
-    sweep(&mut held, Some(&key));
-    d.chunks
+    DECODED.lock().unwrap().insert(
+        scope.to_string(),
+        Decoded {
+            chunks: chunks.iter().map(Arc::downgrade).collect(),
+        },
+    );
+    Ok(Arc::new(chunks))
 }
 
 /// Every row of the log, in the order written.

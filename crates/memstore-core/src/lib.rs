@@ -37,6 +37,7 @@ pub mod platform;
 pub mod priority;
 pub mod query;
 pub mod recent_readers;
+pub mod resident;
 pub mod retention;
 pub mod retry;
 pub mod running;
@@ -1202,6 +1203,9 @@ struct CacheEntry {
     loaded: Instant,
     files: HashMap<String, Arc<Vec<RecordBatch>>>,
     planned: Planned,
+    /// The batches of `files` a reader decoded, by their first column's address ([`resident`]): kept with the
+    /// batches, so they go with them.
+    decoded: resident::Decodes,
 }
 
 /// What a cached snapshot's files were planned from, beyond their rows: the manifests its manifest list names,
@@ -1328,6 +1332,14 @@ pub fn distinct_bytes<'a>(
     batches: impl Iterator<Item = &'a RecordBatch>,
     seen: &mut HashSet<usize>,
 ) -> usize {
+    batches
+        .flat_map(|b| b.columns().iter())
+        .map(|c| distinct_array_bytes(c, seen))
+        .sum()
+}
+
+/// [`distinct_bytes`] of one column.
+fn distinct_array_bytes(c: &ArrayRef, seen: &mut HashSet<usize>) -> usize {
     fn walk(d: &arrow_data::ArrayData, seen: &mut HashSet<usize>) -> usize {
         let mut n = 0;
         let nulls = d.nulls().map(|b| b.buffer());
@@ -1338,10 +1350,72 @@ pub fn distinct_bytes<'a>(
         }
         n + d.child_data().iter().map(|c| walk(c, seen)).sum::<usize>()
     }
-    batches
-        .flat_map(|b| b.columns().iter())
-        .map(|c| walk(&c.to_data(), seen))
-        .sum()
+    walk(&c.to_data(), seen)
+}
+
+/// The cached tables' distinct Arrow bytes, each table's own (`<ns>.<name>`, with its rows), walking every buffer
+/// once ([`distinct_bytes`], sharing `seen`), and, as a line of its own for the memory log, the tables by size with
+/// their largest columns: printed when the total moves by a tenth or more since it was last printed, so what the
+/// `tables` figure is made of is in the log without repeating it every minute.
+fn tables_breakdown(
+    tables: &[(String, Vec<RecordBatch>)],
+    seen: &mut HashSet<usize>,
+) -> (Vec<(String, usize)>, Option<String>) {
+    static LAST: Mutex<usize> = Mutex::new(0);
+    /// A table's key, bytes, rows and bytes by column, largest first.
+    type Sized<'a> = (&'a str, usize, usize, Vec<(String, usize)>);
+    let mut by: Vec<Sized> = tables
+        .iter()
+        .map(|(key, batches)| {
+            let mut cols: HashMap<String, usize> = HashMap::new();
+            // A snapshot's rows share its files' batches: each batch's rows counted once.
+            let mut rows = HashSet::new();
+            let mut n = 0;
+            for b in batches {
+                if b.num_columns() > 0
+                    && rows.insert(Arc::as_ptr(b.column(0)) as *const () as usize)
+                {
+                    n += b.num_rows();
+                }
+                for (f, c) in b.schema().fields().iter().zip(b.columns()) {
+                    *cols.entry(f.name().clone()).or_default() += distinct_array_bytes(c, seen);
+                }
+            }
+            let total = cols.values().sum();
+            let mut cols: Vec<(String, usize)> = cols.into_iter().collect();
+            cols.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+            (key.as_str(), total, n, cols)
+        })
+        .collect();
+    by.sort_by_key(|(_, n, _, _)| std::cmp::Reverse(*n));
+    let sizes = by.iter().map(|(k, n, _, _)| (k.to_string(), *n)).collect();
+    let total: usize = by.iter().map(|(_, n, _, _)| n).sum();
+    {
+        let mut last = LAST.lock().unwrap();
+        if total.abs_diff(*last) * 10 < *last || total < 1 << 20 {
+            return (sizes, None);
+        }
+        *last = total;
+    }
+    let parts: Vec<String> = by
+        .iter()
+        .take_while(|(_, n, _, _)| *n >= 1 << 20)
+        .map(|(key, n, rows, cols)| {
+            let cols: Vec<String> = cols
+                .iter()
+                .take(5)
+                .map(|(c, n)| format!("{c} {}", n >> 20))
+                .collect();
+            format!("{key} {} MB {rows} rows ({})", n >> 20, cols.join(", "))
+        })
+        .collect();
+    let line = format!(
+        "memory tables: {} MB in {} tables: {}",
+        total >> 20,
+        by.len(),
+        parts.join("; ")
+    );
+    (sizes, Some(line))
 }
 
 /// The most decoded table rows the cache holds, in bytes (`AMPUP_MEMORY_CACHE_BYTES`, default 3 GiB or a quarter
@@ -5526,10 +5600,9 @@ impl Store {
             .unwrap()
             .iter()
             .map(|(key, e)| {
-                let ns = key.rsplit_once('.').map_or(key.as_str(), |(n, _)| n);
                 let files = e.files.values().flat_map(|b| b.iter());
                 (
-                    ns.to_string(),
+                    key.clone(),
                     files.chain(e.snap.rows.iter()).cloned().collect(),
                 )
             })
@@ -5566,8 +5639,13 @@ impl Store {
             .collect();
         let mut seen = HashSet::new();
         let mut by: HashMap<String, (usize, usize)> = HashMap::new();
-        for (ns, batches) in &tables {
-            by.entry(ns.clone()).or_default().0 += distinct_bytes(batches.iter(), &mut seen);
+        let (sizes, line) = tables_breakdown(&tables, &mut seen);
+        if let Some(line) = line {
+            eprintln!("{line}");
+        }
+        for (key, bytes) in sizes {
+            let ns = key.rsplit_once('.').map_or(key.as_str(), |(n, _)| n);
+            by.entry(ns.to_string()).or_default().0 += bytes;
         }
         for (ns, batches) in &tails {
             by.entry(ns.clone()).or_default().1 += distinct_bytes(batches.iter(), &mut seen);
@@ -5616,7 +5694,8 @@ impl Store {
         )
     }
 
-    /// The bytes of decoded table rows each namespace holds in the cache (the system tables aside).
+    /// The bytes of table rows each namespace holds in the cache, as Arrow and as decoded by their readers
+    /// ([`resident`]), the system tables aside.
     fn cached_bytes(&self) -> HashMap<String, usize> {
         let entries = self.cache.entries.lock().unwrap();
         let mut by: HashMap<String, usize> = HashMap::new();
@@ -5627,13 +5706,15 @@ impl Store {
             if ns == SYSTEM_NS {
                 continue;
             }
-            // `snap.rows` shares these batches' buffers: count the files only.
+            // `snap.rows` shares these batches' buffers: count the files only, and what readers decoded of them
+            // (kept with them, [`resident`]).
             let bytes: usize = e
                 .files
                 .values()
                 .flat_map(|b| b.iter())
                 .map(|b| b.get_array_memory_size())
-                .sum();
+                .sum::<usize>()
+                + resident::bytes(e);
             *by.entry(ns.to_string()).or_default() += bytes;
         }
         by
@@ -15681,7 +15762,10 @@ async fn install(
             };
             let (files, planned) = match appended {
                 Some(read) => read,
-                None => read_planned(&table, reusable.map(|p| p.files).unwrap_or_default()).await?,
+                None => {
+                    let cached = reusable.as_ref().map(|p| p.files.clone());
+                    read_planned(&table, cached.unwrap_or_default()).await?
+                }
             };
             let rows = files.values().flat_map(|b| b.iter().cloned()).collect();
             (Arc::new(rows), files, planned)
@@ -15709,6 +15793,8 @@ async fn install(
             rows = Arc::new(files.values().flat_map(|b| b.iter().cloned()).collect());
         }
     }
+    // What readers decoded of the batches kept, from the entry held now and the one this load began from.
+    let decoded = resident::carried(&files, [entries.get(&key), reusable.as_ref()]);
     let snap = Snapshot { table, rows };
     // A load that began before an own write doesn't replace the fresh rows that write left (`Store::wrote`): fresh
     // at this generation, they hold every own write so far.
@@ -15730,6 +15816,7 @@ async fn install(
             loaded: Instant::now(),
             files,
             planned,
+            decoded,
         },
     );
     Ok(snap)
