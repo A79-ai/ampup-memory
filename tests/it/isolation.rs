@@ -1460,6 +1460,13 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     json!({"op": "advice_usage", "days": 30}),
                     Want::Nothing,
                 ),
+                // What the caller's own sessions taught as they land: their sessions and kept notes alone, never
+                // another person's in the same scope nor anything of another scope.
+                (
+                    "/browse",
+                    json!({"op": "landing", "limit": 200}),
+                    Want::Nothing,
+                ),
                 // The filterable lists: every fact the caller may read (each with the sources of the episodes
                 // it cites, which are the caller's to see too), and the advice (none is learned here).
                 ("/facts/list", json!({"limit": 500}), Want::Facts),

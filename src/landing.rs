@@ -1,0 +1,194 @@
+//! What the caller's own sessions taught the memory as they land: `/browse` op `landing`, for a page that watches a
+//! first index (or any run of sessions) arrive. Each of the caller's sessions that reached the store at or after
+//! `since`, newest first, with whether extraction has read it yet and the facts it left, and the notes the server
+//! kept from what the person typed since then.
+//!
+//! The page asks again every few seconds and gets the whole picture each time, never a diff: what it already shows
+//! is matched by id (`session`, `fact_id`), so a repeated or a lost poll changes nothing, a closed tab picks up where
+//! the store is, and nothing needs a cursor the server keeps. A session counts as read only once the read is on main
+//! as the caller sees it ([`crate::Store::episode_reads`]), the same commit as its facts: a session is never shown
+//! read while the facts that read made are still beyond the caller.
+//!
+//! Only the caller's own: their own sessions' records and their own kept notes, as they may read them.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use crate::browse::{Ep, bad};
+use crate::search::{Cited, Filter};
+use crate::{FAILED_TRY, Principal, Session, Store};
+
+/// Sessions a call lists unless it asks for fewer: a first index sends a month, a few dozen for most people.
+const SESSIONS: usize = 60;
+/// The most sessions one call lists.
+const MAX_SESSIONS: usize = 200;
+/// The most kept notes one call lists.
+const KEPT: usize = 50;
+
+/// One session of the caller's as it landed.
+struct Landed<'a> {
+    id: &'a str,
+    /// Its episodes the store holds: its record, and its conversation kept as it went.
+    episodes: Vec<&'a Ep>,
+    received_at: i64,
+    occurred_at: i64,
+}
+
+/// Answers `landing`: `since` (microseconds; default: all), `limit` (sessions).
+pub async fn run(store: &Store, session: &Session, who: &Principal, req: &Value) -> Result<Value> {
+    let since = match &req["since"] {
+        Value::Null => 0,
+        v => v
+            .as_i64()
+            .filter(|t| *t >= 0)
+            .ok_or_else(|| bad("since is a time in microseconds since the epoch"))?,
+    };
+    let limit = match &req["limit"] {
+        Value::Null => SESSIONS,
+        v => v
+            .as_u64()
+            .filter(|n| *n >= 1)
+            .map_or(Err(bad("limit is a positive integer")), |n| {
+                Ok((n as usize).min(MAX_SESSIONS))
+            })?,
+    };
+    // Every episode the caller reads, as the sessions listing reads them: a whole listing, so it waits its turn.
+    let _turn = crate::browse::whole_listing_turn().await?;
+    let eps = crate::browse::episodes(store, session, who).await?;
+    let me = who.user();
+
+    // The caller's own session records by session, and their own kept notes, that landed since `since`.
+    let mut by_session: BTreeMap<&str, Landed> = BTreeMap::new();
+    let mut kept: Vec<&Ep> = vec![];
+    for e in &eps {
+        let Some((author, rest)) = crate::profile::author_of(&e.source) else {
+            continue;
+        };
+        if !author.eq_ignore_ascii_case(me) {
+            continue;
+        }
+        if crate::keep::is_kept(rest) {
+            if e.recorded_at >= since {
+                kept.push(e);
+            }
+            continue;
+        }
+        let Some(id) = rest
+            .strip_prefix(crate::SESSION_SOURCE)
+            .map(|r| r.split(':').next().unwrap_or(r))
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let s = by_session.entry(id).or_insert_with(|| Landed {
+            id,
+            episodes: vec![],
+            received_at: i64::MAX,
+            occurred_at: i64::MAX,
+        });
+        s.episodes.push(e);
+        s.received_at = s.received_at.min(e.recorded_at);
+        s.occurred_at = s.occurred_at.min(e.occurred_at);
+    }
+    // A session is listed by when it first reached the store; one that landed before `since` isn't this run's.
+    let mut landed: Vec<Landed> = by_session
+        .into_values()
+        .filter(|s| s.received_at >= since)
+        .collect();
+    let received = landed.len();
+    landed.sort_by_key(|s| (std::cmp::Reverse(s.received_at), s.id));
+    landed.truncate(limit);
+    kept.sort_by_key(|e| std::cmp::Reverse(e.recorded_at));
+    kept.truncate(KEPT);
+
+    // Which of those episodes extraction has read, on main as the caller sees it, and the facts that cite them.
+    let ids: HashSet<String> = landed
+        .iter()
+        .flat_map(|s| s.episodes.iter().map(|e| e.id.clone()))
+        .chain(kept.iter().map(|e| e.id.clone()))
+        .collect();
+    let reads = store.episode_reads(session, &ids).await?;
+    let cited = Filter::Cites(Cited {
+        label: "landing".into(),
+        ids: Arc::new(ids.iter().cloned().collect::<BTreeSet<_>>()),
+    });
+    let facts = match ids.is_empty() {
+        true => vec![],
+        false => session.read_where(store, who, &cited, None).await?,
+    };
+    let mut facts_of: BTreeMap<&str, Vec<&crate::Fact>> = BTreeMap::new();
+    for f in &facts {
+        for ep in &f.source_episodes {
+            facts_of.entry(ep.as_ref()).or_default().push(f);
+        }
+    }
+    let fact = |f: &crate::Fact| {
+        json!({"fact_id": f.fact_id, "entity": f.entity, "entity_type": f.entity_type, "predicate": f.predicate,
+               "value": f.value, "valid_from": f.valid_from})
+    };
+
+    // Titled by the first thing asked in the session's record.
+    let records: Vec<String> = landed
+        .iter()
+        .filter_map(|s| s.episodes.iter().max_by_key(|e| (e.recorded_at, &e.id)))
+        .map(|e| e.id.clone())
+        .collect();
+    let bodies = store.episode_bodies(session.scope(), records).await?;
+
+    let mut read_n = 0;
+    let sessions: Vec<Value> = landed
+        .iter()
+        .map(|s| {
+            // Read when any of its episodes was, by any extractor, and not only tried and failed.
+            let read = s.episodes.iter().any(|e| {
+                reads
+                    .get(&e.id)
+                    .is_some_and(|r| r.iter().any(|(_, n)| *n != FAILED_TRY))
+            });
+            read_n += usize::from(read);
+            let mut seen = BTreeSet::new();
+            let taught: Vec<Value> = s
+                .episodes
+                .iter()
+                .flat_map(|e| facts_of.get(e.id.as_str()).into_iter().flatten())
+                .filter(|f| seen.insert(f.fact_id.as_str()))
+                .map(|f| fact(f))
+                .collect();
+            let title = s
+                .episodes
+                .iter()
+                .max_by_key(|e| (e.recorded_at, &e.id))
+                .and_then(|e| bodies.get(&e.id))
+                .map(|b| crate::browse::title(&String::from_utf8_lossy(b)))
+                .unwrap_or_default();
+            json!({"session": s.id, "title": title, "occurred_at": s.occurred_at,
+                   "received_at": s.received_at, "read": read, "facts": taught})
+        })
+        .collect();
+    let kept: Vec<Value> = kept
+        .iter()
+        .flat_map(|e| {
+            facts_of
+                .get(e.id.as_str())
+                .into_iter()
+                .flatten()
+                .map(move |f| {
+                    let mut v = fact(f);
+                    v["learned_at"] = json!(e.recorded_at);
+                    v["origin"] = json!("stated");
+                    v
+                })
+        })
+        .collect();
+    Ok(json!({
+        "since": since,
+        "now": crate::now_micros(),
+        "received": received,
+        "read": read_n,
+        "sessions": sessions,
+        "kept": kept,
+    }))
+}

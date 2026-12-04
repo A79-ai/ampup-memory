@@ -5266,6 +5266,14 @@ fn next_within() -> i64 {
     idle().as_micros() as i64
 }
 
+/// Whether session `l` still waits to be graded and judged: its last step is newer than `settled` ([`judge_wait`]), so
+/// what its person did next may not be there yet. A backfilled one never waits ([`backfilled`]): it ran long before it
+/// was sent, and the sessions after it came with it, so what the person did next is already here. Waiting would only
+/// hold a first index's advice back by the wait.
+fn waits(l: &Logged, settled: i64) -> bool {
+    !backfilled(l) && last_step(l) > settled
+}
+
 /// When session `l` last had a step, as near as its row tells: its end, or for one the server ended idle, the idle
 /// time before it ([`idle`]; the sweep ends it within a sweep of that).
 fn last_step(l: &Logged) -> i64 {
@@ -5844,7 +5852,7 @@ pub async fn sweep(
             && !discarded(&l)
             && split(&l).is_none()
             && crate::served_checks::holds(scope, &l.asker);
-        if checkable && last_step(&l) > settled {
+        if checkable && waits(&l, settled) {
             done.facts_waiting += 1;
         } else if checkable && let Some(d) = decider.as_ref() {
             // Reads a little before its start count as its own (a hook's recall beside its start), never ones
@@ -5903,7 +5911,7 @@ pub async fn sweep(
         let mut l = l;
         if let Some(d) = decider
             .as_ref()
-            .filter(|_| learning && (fresh || stale) && !automated(&l) && last_step(&l) <= settled)
+            .filter(|_| learning && (fresh || stale) && !automated(&l) && !waits(&l, settled))
         {
             let room = if fresh {
                 tried < MAX_GRADED
@@ -5947,7 +5955,7 @@ pub async fn sweep(
             continue;
         }
         // Judged once what the person did next could be seen ([`after`]).
-        if last_step(&l) > settled || (again && rejudged >= MAX_REJUDGED) {
+        if waits(&l, settled) || (again && rejudged >= MAX_REJUDGED) {
             continue;
         }
         if let Some(cx) = cx {

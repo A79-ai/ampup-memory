@@ -2935,6 +2935,11 @@ pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
     if crate::keep::hook_session_note(&ep.source) {
         return false;
     }
+    // A skill someone imported (`skills push`, a first index): served as the skill it is, never read for facts. Read,
+    // a repository's skills turned into hundreds of facts at once, drowning what the person's own sessions taught.
+    if ep.source.starts_with(crate::skill_review::IMPORT_SOURCE) {
+        return false;
+    }
     // A fact the server shared as the org's ([`crate::facts_share`]): its episode is the citation of the fact committed
     // with it. Read, it would state the same value a second time.
     if crate::facts_share::is_source(&ep.source) {
