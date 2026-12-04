@@ -826,6 +826,119 @@
     flex: none;
   }
 
+  /* a thing's card: what waits on (or was done to) it, a row per change */
+  .rv-ents {
+    display: grid;
+    gap: var(--s3);
+  }
+  .rv-ent {
+    padding: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .rv-ent-head {
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    padding: var(--s3) var(--s4);
+    border-bottom: 1px solid var(--line);
+    color: var(--ink-2);
+  }
+  .rv-ent-name {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+  }
+  .rv-ent-title {
+    font-weight: 600;
+    color: var(--ink);
+    text-align: left;
+    justify-self: start;
+  }
+  .rv-ent-n {
+    flex: none;
+  }
+  .rv-ent-all {
+    display: flex;
+    gap: var(--s2);
+    flex: none;
+  }
+  .rv-ent-rows > * + * {
+    border-top: 1px solid var(--line);
+  }
+  .rv-ent-rows .list-row {
+    border-radius: 0;
+  }
+  .rv-ent-err {
+    padding: 0 var(--s4) var(--s3);
+  }
+  .rv-er {
+    display: grid;
+    grid-template-columns: 104px minmax(0, 1fr) auto;
+    gap: var(--s3);
+    align-items: start;
+    padding: var(--s3) var(--s4);
+  }
+  .rv-er-waiting {
+    box-shadow: inset 3px 0 0 var(--warn);
+  }
+  .rv-er-undone,
+  .rv-er-dismissed,
+  .rv-er-released {
+    background: var(--surface-2);
+  }
+  .rv-er-kind {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--t-xs);
+    color: var(--muted);
+    padding-top: 2px;
+  }
+  .rv-er-kind-inline {
+    padding: 0;
+    margin-right: var(--s2);
+  }
+  .rv-er-main {
+    min-width: 0;
+    display: grid;
+    gap: 2px;
+  }
+  .rv-er-body {
+    line-height: 1.45;
+  }
+  .rv-er-old {
+    color: var(--muted);
+    text-decoration: line-through;
+  }
+  .rv-er-meta {
+    line-height: 1.45;
+  }
+  .rv-er-actions {
+    display: flex;
+    gap: var(--s1, 4px);
+    align-items: center;
+  }
+  .rv-er-btn {
+    width: 30px;
+    height: 30px;
+    border: 1px solid var(--line);
+  }
+  .rv-er-apply {
+    color: var(--ok);
+  }
+  @media (max-width: 640px) {
+    .rv-er {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+    .rv-er-kind {
+      grid-column: 1 / -1;
+    }
+    .rv-ent-head {
+      flex-wrap: wrap;
+    }
+  }
+
   /* one decision */
   .rv-dream {
     padding: var(--s3) var(--s4);

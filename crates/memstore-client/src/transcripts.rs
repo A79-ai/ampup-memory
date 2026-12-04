@@ -84,7 +84,7 @@ const INJECTED: [&str; 4] = [
 ];
 
 /// The heading of the paragraph that stands for what memstore's hooks added: a tool's result, as a later pass reads
-/// a transcript (`notes_dream`), never the person's words.
+/// a transcript, never the person's words.
 const HOOKS_HEAD: &str = "Result of AmpUp Memory's hooks";
 const ANSWER: &str = "AmpUp Memory's answer";
 const ADDED: &str = "what AmpUp Memory's hooks added";

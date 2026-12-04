@@ -39,6 +39,7 @@ pub mod priority;
 pub mod query;
 pub mod recent_readers;
 pub mod resident;
+pub mod shared_str;
 pub use coded::{Text, text};
 pub mod retention;
 pub mod retry;
@@ -327,6 +328,7 @@ pub use fact_rows::{DecodedFact, FactRows};
 pub use memstore_client::{check_name, naming};
 pub(crate) use retry::with_retries;
 pub use retry::{is_transient, wait_hint};
+pub use shared_str::SharedStr;
 
 /// Who is reading. Groups come from the customer's IdP (SCIM); the engine defines none. They are the
 /// caller's closure: every team, role, account and channel they hold, already flattened.
@@ -477,16 +479,16 @@ pub fn note_fact(episode_id: &str, text: &str, said_at: i64, tags: Vec<String>) 
     Fact {
         fact_id: format!("{NOTE}:{episode_id}"),
         entity: format!("{NOTE}:{}", &episode_id[..episode_id.len().min(16)]),
-        predicate: NOTE.to_string(),
+        predicate: NOTE.into(),
         value: text.to_string(),
         valid_from: said_at,
         valid_to: None,
-        source_episodes: vec![episode_id.to_string()],
+        source_episodes: vec![episode_id.into()],
         quote: None,
-        entity_type: Some(NOTE.to_string()),
-        value_type: Some("text".to_string()),
-        time_basis: Some("as_of_source".to_string()),
-        tags,
+        entity_type: Some(NOTE.into()),
+        value_type: Some("text".into()),
+        time_basis: Some("as_of_source".into()),
+        tags: tags.into_iter().map(SharedStr::from).collect(),
         ..Default::default()
     }
 }
@@ -504,7 +506,7 @@ pub fn note_fact_on(
     Fact {
         fact_id: format!("{NOTE}:{episode_id}@{entity}"),
         entity: entity.to_string(),
-        entity_type: entity.split_once(':').map(|(t, _)| t.to_string()),
+        entity_type: entity.split_once(':').map(|(t, _)| t.into()),
         ..note_fact(episode_id, text, said_at, tags)
     }
 }
@@ -693,38 +695,46 @@ impl AclTarget {
     }
 }
 
+/// A fact as stored. Servers hold every row of a large scope's facts decoded (the search index's rows and the facts
+/// table's, one copy shared: [`fact_rows`]), so its size is what a million rows cost: the fields that repeat across
+/// rows (the predicate, the typed columns, the episodes cited, the tags, and a commit's quotes and cites) are
+/// [`SharedStr`]s, one 8-byte pointer each, one allocation for equal values of a batch ([`decode_facts`]). That puts the
+/// fact at 240 bytes, 256 with its `Arc`'s counts: exactly an allocator size class, so a field more is 64 bytes a row.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Fact {
     pub fact_id: String,
     pub entity: String,
-    pub predicate: String,
+    pub predicate: SharedStr,
     pub value: String,
     /// Valid time (D-3), microseconds since epoch; `valid_to = None` means still true.
     pub valid_from: i64,
     pub valid_to: Option<i64>,
-    pub source_episodes: Vec<String>,
+    pub source_episodes: Vec<SharedStr>,
     /// The verbatim span of a source episode that supports the fact, when extraction kept one.
-    pub quote: Option<String>,
+    pub quote: Option<SharedStr>,
     /// Typed columns, filled from the scope's schema on write (see `schema::Schema::normalize`);
     /// all None in a scope without a schema.
-    pub entity_type: Option<String>,
-    pub value_type: Option<String>,
+    pub entity_type: Option<SharedStr>,
+    pub value_type: Option<SharedStr>,
     pub value_num: Option<f64>,
     /// A date or timestamp value, microseconds since the epoch.
     pub value_ts: Option<i64>,
     /// A ref value: the id of the entity it names.
-    pub value_ref: Option<String>,
+    pub value_ref: Option<SharedStr>,
     /// A number's unit (`%`, `USD`, `reps`), from the schema's predicate on a typed write.
-    pub unit: Option<String>,
+    pub unit: Option<SharedStr>,
     /// Where in its episode the fact comes from: the key moment it cites, as JSON of
     /// [`episode_types::Cite`] (a call's turn and offset, a message, a paragraph, a field).
-    pub cite: Option<String>,
+    pub cite: Option<SharedStr>,
     /// How its valid time is known: `stated` (the source gives the date), `as_of_source` (true as
     /// of when the source happened) or `inferred` (resolved from a relative date such as "next week").
-    pub time_basis: Option<String>,
+    pub time_basis: Option<SharedStr>,
     /// Labels a writer gives the fact (`billing`, `incident`), lower case: what search filters on (`tags`).
-    pub tags: Vec<String>,
+    pub tags: Vec<SharedStr>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Fact>() <= 240);
 
 /// Most tags one fact carries.
 pub const MAX_TAGS: usize = 10;
@@ -738,7 +748,7 @@ pub fn valid_tag(t: &str) -> bool {
 }
 
 /// Tags as the `tags` column holds them: `,a,b,` (each wrapped in commas, so a tag matches whole), or none.
-pub fn tags_column(tags: &[String]) -> Option<String> {
+pub fn tags_column<S: std::borrow::Borrow<str>>(tags: &[S]) -> Option<String> {
     (!tags.is_empty()).then(|| format!(",{},", tags.join(",")))
 }
 
@@ -766,7 +776,10 @@ impl Fact {
     }
 
     pub fn from_episodes(mut self, episodes: &[&Episode]) -> Self {
-        self.source_episodes = episodes.iter().map(|e| e.episode_id.clone()).collect();
+        self.source_episodes = episodes
+            .iter()
+            .map(|e| e.episode_id.as_str().into())
+            .collect();
         self
     }
 }
@@ -3749,14 +3762,14 @@ impl Vis {
     /// The fact with its backfilled quote, whoever reads.
     pub fn with_quote(&self, mut f: Fact) -> Fact {
         if f.quote.is_none() {
-            f.quote = self.quotes.get(&f.fact_id).cloned();
+            f.quote = self.quotes.get(&f.fact_id).map(SharedStr::from);
         }
         f
     }
 
     pub fn annotate(&self, mut f: Fact, who: &Principal) -> Fact {
         if f.quote.is_none() {
-            f.quote = self.quotes.get(&f.fact_id).cloned();
+            f.quote = self.quotes.get(&f.fact_id).map(SharedStr::from);
         }
         f.valid_to = self.valid_to(&f, who);
         f
@@ -3775,7 +3788,7 @@ impl Vis {
         }
         let mut own = Fact::clone(f);
         if let Some(q) = quote {
-            own.quote = Some(q.clone());
+            own.quote = Some(q.into());
         }
         own.valid_to = valid_to;
         Arc::new(own)
@@ -5084,11 +5097,11 @@ pub struct Committed {
 
 impl Committed {
     pub fn fact_key(f: &Fact) -> (String, String, String, Vec<String>) {
-        let mut sources = f.source_episodes.clone();
+        let mut sources: Vec<String> = f.source_episodes.iter().map(String::from).collect();
         sources.sort();
         (
             f.entity.clone(),
-            f.predicate.clone(),
+            f.predicate.to_string(),
             f.value.clone(),
             sources,
         )
@@ -8599,7 +8612,7 @@ impl Store {
         let mut decided: BTreeMap<String, (Side, Vec<String>)> = BTreeMap::new();
         for b in facts.rows.iter() {
             for (commit, f) in decode_facts(b, "source_episodes") {
-                let key = (f.entity.clone(), f.predicate.clone());
+                let key = (f.entity.clone(), f.predicate.to_string());
                 let Some(side) = keep.get(&key) else { continue };
                 // The side not kept loses its writes since the base.
                 let lost = match side {
@@ -8611,7 +8624,7 @@ impl Store {
                 }
                 for e in &f.source_episodes {
                     for v in [&main, &theirs] {
-                        acl.extend(v.acls.get(e).into_iter().flatten().cloned());
+                        acl.extend(v.acls.get(e.as_str()).into_iter().flatten().cloned());
                     }
                 }
                 ends.insert(f.fact_id.clone(), now.max(f.valid_from + 1));
@@ -8811,7 +8824,7 @@ impl Store {
                 ),
                 ("fact_id", col(|f| f.fact_id.clone())),
                 ("entity", col(|f| f.entity.clone())),
-                ("predicate", col(|f| f.predicate.clone())),
+                ("predicate", col(|f| f.predicate.to_string())),
                 ("value", col(|f| f.value.clone())),
                 ("valid_from", ts(facts.iter().map(|f| Some(f.valid_from)))),
                 ("valid_to", ts(facts.iter().map(|f| f.valid_to))),
@@ -8820,9 +8833,15 @@ impl Store {
                     ts(std::iter::repeat_n(Some(now_micros()), n)),
                 ),
                 ("source_episodes", col(|f| f.source_episodes.join(","))),
-                ("quote", opt(|f| f.quote.clone())),
-                ("entity_type", opt(|f| f.entity_type.clone())),
-                ("value_type", opt(|f| f.value_type.clone())),
+                ("quote", opt(|f| f.quote.as_deref().map(String::from))),
+                (
+                    "entity_type",
+                    opt(|f| f.entity_type.as_deref().map(String::from)),
+                ),
+                (
+                    "value_type",
+                    opt(|f| f.value_type.as_deref().map(String::from)),
+                ),
                 (
                     "value_num",
                     Arc::new(arrow_array::Float64Array::from(
@@ -8830,10 +8849,16 @@ impl Store {
                     )),
                 ),
                 ("value_ts", ts(facts.iter().map(|f| f.value_ts))),
-                ("value_ref", opt(|f| f.value_ref.clone())),
-                ("unit", opt(|f| f.unit.clone())),
-                ("cite", opt(|f| f.cite.clone())),
-                ("time_basis", opt(|f| f.time_basis.clone())),
+                (
+                    "value_ref",
+                    opt(|f| f.value_ref.as_deref().map(String::from)),
+                ),
+                ("unit", opt(|f| f.unit.as_deref().map(String::from))),
+                ("cite", opt(|f| f.cite.as_deref().map(String::from))),
+                (
+                    "time_basis",
+                    opt(|f| f.time_basis.as_deref().map(String::from)),
+                ),
                 ("tags", opt(|f| tags_column(&f.tags))),
             ];
             self.append_own(ns, FACTS, &table, columns, OnConflict::Recommit)
@@ -12072,7 +12097,13 @@ impl Store {
                     Ok((k, Arc::new(read_task(table, task).await?)))
                 }
             });
-        let tail = futures::future::try_join_all(reads).await?;
+        // A file the cache keeps without its quote and cite ([`fact_rows`]) handed out with them: the index's build
+        // and the searches of the unindexed tail read its columns in place.
+        let tail: Vec<(String, Arc<Vec<RecordBatch>>)> = futures::future::try_join_all(reads)
+            .await?
+            .into_iter()
+            .map(|(k, b)| (k, fact_rows::restored(&b)))
+            .collect();
         // Unindexed files read from storage: how many, and how long, when it was slow.
         let read_now = read_now.into_inner();
         if t_tail.elapsed() > Duration::from_secs(1) {
@@ -12126,6 +12157,37 @@ impl Store {
             .filter_map(|(id, b)| async move { b.map(|b| (id, b)) })
             .collect()
             .await)
+    }
+
+    /// [`Store::episode_bodies`] as a stream, in the order of `ids`, at most `at_once` read at a time: for a caller
+    /// that keeps only part of each body and stops when it has enough (dropping the stream stops the reads under
+    /// way), so what it holds is bounded by what it keeps, not by how many it asked for. An unreadable body is None.
+    pub async fn episode_body_stream(
+        &self,
+        scope: &Scope,
+        ids: Vec<String>,
+        at_once: usize,
+    ) -> Result<impl futures::Stream<Item = (String, Option<Vec<u8>>)> + Send + 'static> {
+        let table = self.rows(&scope.namespace(), EPISODES).await?.table;
+        let io = table.file_io().clone();
+        let paths: Vec<(String, String)> = ids
+            .into_iter()
+            .map(|id| {
+                let path = body_path(&table, &id);
+                (id, path)
+            })
+            .collect();
+        Ok(futures::stream::iter(paths)
+            .map(move |(id, path)| {
+                let io = io.clone();
+                async move {
+                    let body =
+                        with_retries(|| async { Ok(io.new_input(path.clone())?.read().await?) })
+                            .await;
+                    (id, body.ok().map(|b| b.to_vec()))
+                }
+            })
+            .buffered(at_once.max(1)))
     }
 
     /// An episode's body, if it is committed on main and the principal may see it.
@@ -12245,7 +12307,8 @@ impl Store {
             .iter()
             .flat_map(|b| decode_facts(b, "source_episodes"))
             .filter(|(c, f)| {
-                f.source_episodes.iter().any(|e| from.contains(e)) && vis.allows(c, f, who, None)
+                f.source_episodes.iter().any(|e| from.contains(e.as_str()))
+                    && vis.allows(c, f, who, None)
             })
             .map(|(_, f)| vis.annotate(f, who))
             .collect();
@@ -13427,7 +13490,7 @@ impl Store {
         let held: HashSet<(String, String)> =
             held_by(search::scan(self, scope, &of(into), true).await?)
                 .into_iter()
-                .map(|(_, f)| (f.predicate, f.value))
+                .map(|(_, f)| (f.predicate.to_string(), f.value))
                 .collect();
         // Each moved fact is committed by the writer of the original, so withdrawing an extractor still takes
         // what it wrote wherever it now sits; the closures that ended the original carry over to the copy, so
@@ -13458,7 +13521,7 @@ impl Store {
             g.value_num = None;
             g.value_ts = None;
             g.value_ref = None;
-            if held.contains(&(g.predicate.clone(), g.value.clone())) {
+            if held.contains(&(g.predicate.to_string(), g.value.clone())) {
                 continue;
             }
             for (end, episode) in vis.closures.get(&f.fact_id).into_iter().flatten() {
@@ -13575,7 +13638,7 @@ impl Store {
             .collect();
         let wanted: BTreeSet<String> = todo
             .iter()
-            .flat_map(|f| f.source_episodes.iter().cloned())
+            .flat_map(|f| f.source_episodes.iter().map(String::from))
             .collect();
         let episodes = self.rows(&ns, EPISODES).await?.table;
         let reads = wanted.into_iter().map(|id| {
@@ -13600,7 +13663,7 @@ impl Store {
                 let text = format!("{} {}", f.entity, f.value);
                 f.source_episodes
                     .iter()
-                    .filter_map(|id| bodies.get(id)?.as_deref())
+                    .filter_map(|id| bodies.get(id.as_str())?.as_deref())
                     .find_map(|body| find_quote(body, &text))
                     .map(|q| (f.fact_id.clone(), q))
             })
@@ -14785,7 +14848,8 @@ fn extractions_schema() -> Result<Schema> {
         ("extractor", true, PrimitiveType::String),
         ("facts", true, PrimitiveType::Long),
         ("recorded_at", true, PrimitiveType::Timestamptz),
-        // What the read cost, as the model's API counted it (reads since costs were kept).
+        // What the read cost, as the model's API counted it (reads since costs were kept). Like `recorded_at`, kept in
+        // storage only: the table cache doesn't hold it, as no reader of the cached records reads it ([`coded`]).
         ("input_tokens", false, PrimitiveType::Long),
         ("output_tokens", false, PrimitiveType::Long),
     ])
@@ -16211,11 +16275,19 @@ pub(crate) fn file_key(task: &FileScanTask) -> String {
     key
 }
 
+/// Rows a decoded batch holds at most: the Parquet reader's own default, set here because only a batch size the
+/// reader is given is capped at the file's row count. Left unset, the reader sized every column of every file for
+/// this many rows, however few the file held: an append-heavy table (one small file per commit, a few dozen rows
+/// each) was held at 20-30 times its data, 8 KB for each file's timestamp column and 4 KB for each text column's
+/// offsets.
+const READ_BATCH_ROWS: usize = 1024;
+
 async fn read_task(table: &Table, task: FileScanTask) -> Result<Vec<RecordBatch>> {
     with_retries(|| async {
         let task = task.clone();
         let stream = table
             .reader_builder()
+            .with_batch_size(READ_BATCH_ROWS)
             .build()
             .read(Box::pin(futures::stream::once(async { Ok(task) })))?
             .stream();
@@ -16526,8 +16598,15 @@ fn body_path(episodes: &Table, episode_id: &str) -> String {
 }
 
 /// Facts rows of a batch as (commit id, fact). `sources` names the source-episodes column,
-/// which differs between the Iceberg table and the search index.
+/// which differs between the Iceberg table and the search index. A cached facts batch kept without its quote and
+/// cite gives its rows as decoded with them ([`fact_rows::shed_rows`]).
 pub fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)> {
+    if let Some(rows) = fact_rows::shed_rows(b) {
+        return rows
+            .iter()
+            .map(|(c, f)| (c.to_string(), Fact::clone(f)))
+            .collect();
+    }
     let s = |n: &str| strings(b, n);
     let (commit, fid, ent, pred, val, src) = (
         s("commit_id"),
@@ -16565,6 +16644,7 @@ pub fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)> {
         optional_strings(b, "time_basis"),
     );
     let tags = optional_strings(b, "tags");
+    let mut one = Interner::default();
     (0..b.num_rows())
         .map(|i| {
             (
@@ -16572,25 +16652,76 @@ pub fn decode_facts(b: &RecordBatch, sources: &str) -> Vec<(String, Fact)> {
                 Fact {
                     fact_id: fid[i].clone(),
                     entity: ent[i].clone(),
-                    predicate: pred[i].clone(),
+                    predicate: one.get(&pred[i]),
                     value: val[i].clone(),
                     valid_from: from[i].unwrap_or_default(),
                     valid_to: to[i],
-                    source_episodes: split_list(&src[i]),
-                    quote: quote[i].clone(),
-                    entity_type: etype[i].clone(),
-                    value_type: vtype[i].clone(),
+                    source_episodes: one.list(&src[i]),
+                    quote: one.opt(&quote[i]),
+                    entity_type: one.opt(&etype[i]),
+                    value_type: one.opt(&vtype[i]),
                     value_num: vnum[i],
                     value_ts: vts[i],
-                    value_ref: vref[i].clone(),
-                    unit: unit[i].clone(),
-                    cite: cite[i].clone(),
-                    time_basis: basis[i].clone(),
-                    tags: tags[i].as_deref().map(split_list).unwrap_or_default(),
+                    value_ref: one.opt(&vref[i]),
+                    unit: one.opt(&unit[i]),
+                    cite: one.opt(&cite[i]),
+                    time_basis: one.opt(&basis[i]),
+                    tags: tags[i].as_deref().map(|t| one.list(t)).unwrap_or_default(),
                 },
             )
         })
         .collect()
+}
+
+/// The strings of one batch's facts, each value held once ([`SharedStr`]): a batch's rows name a few predicates and
+/// types, and a commit's facts cite the same episodes, quotes and cites. Only within the one decode, so nothing
+/// outlives the rows that hold it, and what each row holds is the value it decoded.
+#[derive(Default)]
+struct Interner<'a>(HashMap<&'a str, SharedStr>);
+
+impl<'a> Interner<'a> {
+    fn get(&mut self, s: &'a str) -> SharedStr {
+        if s.is_empty() {
+            return SharedStr::default();
+        }
+        self.0
+            .entry(s)
+            .or_insert_with(|| SharedStr::from(s))
+            .clone()
+    }
+
+    fn opt(&mut self, s: &'a Option<String>) -> Option<SharedStr> {
+        s.as_deref().map(|s| self.get(s))
+    }
+
+    /// A comma-separated list ([`split_list`]), its vector no larger than its items.
+    fn list(&mut self, s: &'a str) -> Vec<SharedStr> {
+        let items = || s.split(',').filter(|x| !x.is_empty());
+        let mut out = Vec::with_capacity(items().count());
+        out.extend(items().map(|x| self.get(x)));
+        out
+    }
+}
+
+/// [`decode_facts`] of the rows of `b` that `mask` selects (a null selects none), as a filter of the batch would
+/// give them.
+pub fn decode_facts_where(
+    b: &RecordBatch,
+    sources: &str,
+    mask: &arrow_array::BooleanArray,
+) -> Result<Vec<(String, Fact)>> {
+    match fact_rows::shed_rows(b) {
+        Some(rows) => Ok(rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| mask.is_valid(*i) && mask.value(*i))
+            .map(|(_, (c, f))| (c.to_string(), Fact::clone(f)))
+            .collect()),
+        None => Ok(decode_facts(
+            &arrow_select::filter::filter_record_batch(b, mask)?,
+            sources,
+        )),
+    }
 }
 
 pub fn optional_bools(b: &RecordBatch, col: &str) -> Vec<Option<bool>> {

@@ -99,7 +99,7 @@ pub async fn run(
     // The episodes they cite, as the caller may read them.
     let cited: Vec<String> = facts
         .iter()
-        .flat_map(|f| f.source_episodes.iter().cloned())
+        .flat_map(|f| f.source_episodes.iter().map(String::from))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -157,7 +157,7 @@ pub async fn run(
             let source = f
                 .source_episodes
                 .first()
-                .and_then(|e| sources.get(e))
+                .and_then(|e| sources.get(e.as_str()))
                 .map(|(s, _)| s.as_str());
             if let Some(by) = said_by(f, source) {
                 v["said_by"] = json!(by);
@@ -203,10 +203,11 @@ pub async fn run(
     for f in &current {
         let to = f
             .value_ref
-            .clone()
+            .as_deref()
+            .map(String::from)
             .or_else(|| known.contains(&f.value).then(|| f.value.clone()));
         if let Some(to) = to.filter(|to| *to != entity) {
-            out.insert((f.predicate.clone(), to));
+            out.insert((f.predicate.to_string(), to));
         }
     }
     // What names it: other entities' open facts whose value is it.
@@ -220,7 +221,7 @@ pub async fn run(
         .await?
     {
         if f.entity != entity && f.valid_to.is_none() && !crate::is_note_fact(&f) {
-            incoming.insert((f.predicate, f.entity));
+            incoming.insert((f.predicate.to_string(), f.entity));
         }
     }
     // The names of what it links to, in one read of their name facts the caller may read now.

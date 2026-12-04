@@ -543,6 +543,19 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     let mut progress = search::Progress::load(&dir).await?;
     progress.roll_back(&parts).await?;
     let resumed: usize = fresh.iter().map(|(k, _)| progress.written(k)).sum();
+    // Files the index marks that a table rewrite replaced: their occurrences are carried to the files that hold
+    // their rows now ([`super::carry`]) rather than written again, when no earlier update is to be resumed.
+    let replaced: Vec<String> = held
+        .iter()
+        .filter(|k| !current.contains(k))
+        .cloned()
+        .collect();
+    let carrying = progress.files().is_empty() && !replaced.is_empty() && !fresh.is_empty();
+    // The occurrences as they were before the clear below, to carry from.
+    let before = match carrying {
+        true => open(&o_uri).await?,
+        false => None,
+    };
     let mut clear: Vec<String> = held
         .iter()
         .chain(&progress.files())
@@ -620,9 +633,43 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     // A version a newer one retired is left out, as the first layout leaves it ([`super::drop_episodes`]).
     let vis = store.visibility(scope, crate::MAIN).await?;
     let retired = vis.superseded();
+    let fresh_keys: Vec<&String> = fresh.iter().map(|(k, _)| *k).collect();
+    let mut carried = HashSet::new();
+    if let Some(before) = &before {
+        let c = super::carry(
+            before,
+            &o_uri,
+            &f_uri,
+            &replaced,
+            &fresh_keys,
+            super::carry_targets(&fresh, &keep, retired),
+            Arc::default(),
+        )
+        .await?;
+        if c.written > 0 {
+            progress
+                .record(&[(search::CARRIED.to_string(), c.written)], &parts)
+                .await?;
+        }
+        eprintln!(
+            "memstore: deduplicated passage index of {}: carried {} occurrences of {} episodes from {} replaced files \
+             to {} new ones",
+            scope.namespace(),
+            c.written,
+            c.rows.len(),
+            replaced.len(),
+            fresh.len()
+        );
+        carried = c.rows;
+    } else if progress.carried() {
+        carried = super::present(open(&o_uri).await?.as_ref(), &fresh_keys).await?;
+    }
     let n_chunks = chunks.len();
+    // Chunks written by this update: one with every row carried costs nothing and doesn't count, so an update
+    // always writes at least one chunk that has rows to write.
+    let mut worked = 0;
     for (n, chunk) in chunks.into_iter().enumerate() {
-        if n > 0 && started.elapsed() >= budget {
+        if worked > 0 && started.elapsed() >= budget {
             eprintln!(
                 "memstore: deduplicated passage index of {}: {} of {n_chunks} chunks left for the next update",
                 scope.namespace(),
@@ -641,9 +688,19 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             rows.extend(
                 rows_at(b, false)
                     .into_iter()
-                    .filter(|(i, r)| kept.contains(&(start + i)) && !retired.contains_key(&r.id))
+                    .filter(|(i, r)| {
+                        kept.contains(&(start + i))
+                            && !retired.contains_key(&r.id)
+                            && !super::was_carried(&carried, k, r)
+                    })
                     .map(|(_, r)| (k.clone(), r)),
             );
+        }
+        // Every row carried: nothing to read or write.
+        if rows.is_empty() && !carried.is_empty() {
+            progress.skip(&search::through(&chunk, |k| progress.written(k)));
+            n_episodes += chunk.iter().map(|(_, b)| b.num_rows()).sum::<usize>();
+            continue;
         }
         let ids: Vec<String> = rows
             .iter()
@@ -728,6 +785,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         append(&o_uri, batches, occ_schema()).await?;
         let through = search::through(&chunk, |k| progress.written(k));
         progress.record(&through, &parts).await?;
+        worked += 1;
         n_out += out.len();
         n_embedded += missing.len();
         n_reused += known.len();
@@ -862,6 +920,10 @@ pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Resu
     }
     // Occurrences first, then their texts: a reader between the two only misses a hit.
     drop_orphans(&t_uri, &o_uri, keys).await?;
+    // Copies of the texts' files the deletes emptied go now.
+    if let Some(t) = open(&t_uri).await? {
+        search::drop_stale_copies(&t).await;
+    }
     clear_rows();
     super::drop_open_of(store, scope);
     let mut versions = std::collections::BTreeMap::new();

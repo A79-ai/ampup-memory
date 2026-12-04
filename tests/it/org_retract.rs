@@ -744,7 +744,7 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
     )
     .await;
     let mut f = Fact::new("policy:leave", "days", &format!("{tag} 20"));
-    f.source_episodes = vec![leave2.clone(), intro.clone()];
+    f.source_episodes = vec![leave2.as_str().into(), intro.as_str().into()];
     store
         .commit(&acme, "extract:test", &[], &[f])
         .await

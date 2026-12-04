@@ -1614,12 +1614,83 @@ impl Env {
     }
 }
 
+/// Two records under one name (`repo:acme_co_webapp` and `topic:acme_co_webapp`, both "acme co webapp") that a
+/// dream joins to a third (`repo:webapp`) give that third the name once: one `_alias` fact, one card to review,
+/// not one per record.
+#[tokio::test]
+async fn a_dream_gives_a_name_two_records_share_once() {
+    if !crate::own_process("access_flow::a_dream_gives_a_name_two_records_share_once") {
+        return;
+    }
+    let (url, _) = eager_model().await;
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_DREAM", "openai");
+        std::env::set_var("AMPUP_MEMORY_DREAM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_DREAM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_DREAM_MODEL", "stand-in");
+    }
+    let env = start().await;
+    let eng = "group:o1.eng";
+    env.note(
+        "2026-11-01",
+        "webapp runs the roleplays",
+        eng,
+        &[("repo:webapp", "how_it_works", "runs the roleplays")],
+    )
+    .await;
+    env.note(
+        "2026-11-02",
+        "acme co webapp deploys to gke",
+        eng,
+        &[("repo:acme_co_webapp", "deploy_target", "gke")],
+    )
+    .await;
+    env.note(
+        "2026-11-03",
+        "acme co webapp ships weekly",
+        eng,
+        &[("topic:acme_co_webapp", "decision", "ships weekly")],
+    )
+    .await;
+
+    let ex = memstore::extract::Extractor::dream_from_env()
+        .unwrap()
+        .unwrap();
+    let budget = memstore::dream::Budget::default();
+    let r = memstore::dream::pass(&env.store, &Scope::Org, &ex, &budget, false)
+        .await
+        .unwrap();
+
+    // Every name the pass gave, by the thing it went to: none twice.
+    let mut given: Vec<(String, String)> = r
+        .decisions
+        .iter()
+        .flat_map(|d| d["writes"].as_array().cloned().unwrap_or_default())
+        .filter(|w| w[2] == "_alias" || w[2] == "_name")
+        .map(|w| {
+            let squash = w[3]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .replace(['_', '-'], " ");
+            (w[1].as_str().unwrap().to_string(), squash)
+        })
+        .collect();
+    assert!(!given.is_empty(), "the dream named nothing: {r:?}");
+    let n = given.len();
+    given.sort();
+    given.dedup();
+    assert_eq!(given.len(), n, "a name given twice: {:?}", r.decisions);
+}
+
 /// A dream (`memstore::dream`) reads and changes only what one audience may read, whatever its model says. Two
-/// teams' memories and one person's private note all hold a value for the same thing; a model that wants to end and
-/// merge everything is asked about them. The model is never shown the private note, and never one team's facts with
-/// the other's; each ending and alias is readable by, and applies to, only the team whose facts it rests on, and
-/// the private note and the other team's facts are untouched. A forget of what a decision rests on undoes it (an
-/// alias at once, an ending at the next pass), and withdrawing the dreamer takes back everything it wrote.
+/// teams' memories and one person's two private notes all hold values for the same thing; a model that wants to end
+/// and merge everything is asked about them. The model is never shown the private notes with a team's facts, and
+/// never one team's facts with the other's; each ending and alias is readable by, and applies to, only the audience
+/// whose facts it rests on: Bob's own pass ends his older private value for him alone, and no team member reads that
+/// it did. A forget of what a decision rests on undoes it (an alias at once, an ending at the next pass), and
+/// withdrawing the dreamer takes back everything it wrote.
 #[tokio::test]
 async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
     if !crate::own_process("access_flow::a_dream_reads_and_changes_only_what_its_audience_may_read")
@@ -1681,7 +1752,16 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
         &[("billing export", "deploy_target", "zzsales-yy")],
     )
     .await;
-    // Bob's own note: the newest value of all, and a name near the team's.
+    // Bob's own notes: an older value of his, then the newest value of all and a name near the team's.
+    let bob_acl = "user:bob@x.com";
+    let (_, bob_old) = env
+        .note(
+            "2026-08-15",
+            "bobsecret: billing export to bobsecret-old",
+            bob_acl,
+            &[("billing export", "deploy_target", "bobsecret-old")],
+        )
+        .await;
     let (_, private) = env
         .note(
             "2026-09-01",
@@ -1702,16 +1782,18 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
         .await
         .unwrap();
 
-    // What the model was shown: never the private note, and never one team's facts with the other's.
+    // What the model was shown: Bob's notes only in his own pass, never with a team's facts, and never one team's
+    // facts with the other's.
     let prompts = asked.lock().unwrap().clone();
     assert!(
         prompts.iter().any(|p| p.contains("gke-a"))
             && prompts.iter().any(|p| p.contains("zzsales-xx"))
+            && prompts.iter().any(|p| p.contains("bobsecret-old"))
     );
     for p in &prompts {
         assert!(
-            !p.contains("bobsecret"),
-            "the private note reached the model: {p}"
+            !(p.contains("bobsecret") && (p.contains("gke-") || p.contains("zzsales"))),
+            "a private note in a team's call: {p}"
         );
         assert!(
             !(p.contains("gke-") && p.contains("zzsales")),
@@ -1719,8 +1801,8 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
         );
     }
 
-    assert_eq!(r.audiences, [eng, sales], "{r:?}");
-    assert_eq!((r.ended, r.aliased), (2, 2), "{r:?}");
+    assert_eq!(r.audiences, [eng, sales, bob_acl], "{r:?}");
+    assert_eq!((r.ended, r.aliased), (3, 2), "{r:?}");
 
     // Each record is one team's, and rests only on facts that team may read.
     let (weighed, records): (Vec<Episode>, Vec<Episode>) = env
@@ -1735,10 +1817,10 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
                 .as_deref()
                 .is_some_and(|d| d.starts_with(memstore::dream::WEIGHED))
         });
-    assert_eq!(records.len(), 4, "two endings and two names: {records:?}");
-    // What the pass weighed, one record per team: that team's alone, and hashes only, never a fact, a value or a
-    // name of the memory (they outlive what they hash, so they must say nothing of it).
-    assert_eq!(weighed.len(), 2, "{weighed:?}");
+    assert_eq!(records.len(), 5, "three endings and two names: {records:?}");
+    // What the pass weighed, one record per audience: that audience's alone, and hashes only, never a fact, a value
+    // or a name of the memory (they outlive what they hash, so they must say nothing of it).
+    assert_eq!(weighed.len(), 3, "{weighed:?}");
     let bodies = env
         .store
         .episode_bodies(
@@ -1753,8 +1835,9 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
         assert_eq!(rec.acl, [memstore::dream::WEIGHED_ACL], "{rec:?}");
         let body = String::from_utf8_lossy(&bodies[&rec.episode_id]).to_string();
         assert!(
-            body.contains(&format!("\"audience\":\"{eng}\""))
-                || body.contains(&format!("\"audience\":\"{sales}\"")),
+            [eng, sales, bob_acl]
+                .iter()
+                .any(|a| body.contains(&format!("\"audience\":\"{a}\""))),
             "{body}"
         );
         for word in [
@@ -1767,19 +1850,32 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
         ] {
             assert!(!body.contains(word), "{word} in {body}");
         }
-        for f in private.iter().chain(&sales_old) {
+        for f in private.iter().chain(&bob_old).chain(&sales_old) {
             assert!(!body.contains(&f.fact_id), "{body}");
         }
     }
+    let bobs: Vec<&str> = private
+        .iter()
+        .chain(&bob_old)
+        .map(|f| f.fact_id.as_str())
+        .collect();
     for rec in &records {
         let key = rec.document.as_deref().unwrap();
         assert!(
-            rec.acl == [eng] || rec.acl == [sales],
+            rec.acl == [eng] || rec.acl == [sales] || rec.acl == [bob_acl],
             "{key}: {:?}",
             rec.acl
         );
-        for f in &private {
-            assert!(!key.contains(&f.fact_id), "{key} rests on the private note");
+        if rec.acl == [bob_acl] {
+            // Bob's own: it ends his older value by his newer one, and rests on nothing else.
+            assert!(
+                key.contains(&bob_old[0].fact_id) && key.contains(&private[0].fact_id),
+                "{key}"
+            );
+            continue;
+        }
+        for id in &bobs {
+            assert!(!key.contains(id), "{key} rests on a private note");
         }
         if rec.acl == [eng] {
             assert!(!key.contains(&sales_old[0].fact_id), "{key}");
@@ -1816,12 +1912,20 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
         !seen.contains("zzsales-xx") && !seen.contains("gke") && !seen.contains("_alias"),
         "{seen}"
     );
+    // Bob sees his own older value ended by his own pass.
     let seen = env
-        .values_once(&bob, |v| v.contains("bobsecret-cluster"))
+        .values_once(&bob, |v| {
+            v.contains("bobsecret-cluster") && !v.contains("bobsecret-old")
+        })
         .await;
     assert!(
         seen.contains("bobsecret-cluster") && seen.contains("bobsecret profile"),
         "{seen}"
+    );
+    let then = env.values(&bob, json!({"as_of": "2026-08-20"})).await;
+    assert!(
+        then.contains("bobsecret-old"),
+        "history keeps his ended value: {then}"
     );
     assert!(
         !seen.contains("gke") && !seen.contains("zzsales") && !seen.contains("_alias"),
@@ -1836,6 +1940,16 @@ async fn a_dream_reads_and_changes_only_what_its_audience_may_read() {
     assert!(env.readable(&alice, &eng_records).await.iter().all(|r| *r));
     assert!(env.readable(&carol, &eng_records).await.iter().all(|r| !r));
     assert!(env.readable(&bob, &eng_records).await.iter().all(|r| !r));
+    // And Bob's record is Bob's alone: no team member reads that his pass ended anything.
+    let bob_records: Vec<&str> = records
+        .iter()
+        .filter(|e| e.acl == [bob_acl])
+        .map(|e| e.episode_id.as_str())
+        .collect();
+    assert_eq!(bob_records.len(), 1, "{records:?}");
+    assert!(env.readable(&bob, &bob_records).await.iter().all(|r| *r));
+    assert!(env.readable(&alice, &bob_records).await.iter().all(|r| !r));
+    assert!(env.readable(&carol, &bob_records).await.iter().all(|r| !r));
     let weighed_ids: Vec<&str> = weighed.iter().map(|e| e.episode_id.as_str()).collect();
     for who in [&alice, &carol, &bob] {
         assert!(env.readable(who, &weighed_ids).await.iter().all(|r| !r));

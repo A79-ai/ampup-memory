@@ -26,7 +26,8 @@
 //! - `memstore org delete acme --confirm acme` (the operator): acme's key and people are refused, its
 //!   tags are in no file under the warehouse or the index, its rows are gone from the audit and key usage
 //!   tables, and stay gone when a server that heard of the delete late flushes what it held for acme (or for
-//!   acme created again since), and globex is untouched; all along the server's maintenance window compacts the ledger, and
+//!   acme created again since), and globex is untouched; the delete's process removes the local copies of acme's
+//!   index vectors (the rerank's, every layout's) and no other; all along the server's maintenance window compacts the ledger, and
 //!   a compaction after the delete leaves no ledger file naming acme's scopes;
 //! - on a catalog that can't rename a table, put a second table at one location, or delete a purged table's
 //!   files (as some REST catalogs can't), a forget and a delete are refused before anything changes.
@@ -494,7 +495,7 @@ async fn seed(store: &Store, scope: &Scope, tag: &str) -> String {
 /// A fact extracted from episodes already committed (as extraction would): entity and value carry `tag`.
 async fn extract(store: &Store, scope: &Scope, tag: &str, from: &[&str]) {
     let mut f = Fact::new(&format!("deal:{tag}"), "owner", tag);
-    f.source_episodes = from.iter().map(|s| s.to_string()).collect();
+    f.source_episodes = from.iter().map(|s| (*s).into()).collect();
     store.commit(scope, "extractor", &[], &[f]).await.unwrap();
 }
 
@@ -520,6 +521,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     std::fs::create_dir_all(&warehouse).unwrap();
     // The index lives under this test's directory, so its files are checked too. Set before any store.
     unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_URI", &index_dir) };
+    // The local copies of index vectors a rerank reads (`search::rerank`), here for the server and the CLI alike.
+    let vectors_dir = dir.path().join("vectors");
+    unsafe { std::env::set_var("AMPUP_MEMORY_INDEX_RERANK_DIR", &vectors_dir) };
     // Every audit event is also appended to this file as it is flushed (the SIEM sink).
     let sink_file = dir.path().join("audit-sink.ndjson");
     unsafe {
@@ -985,6 +989,51 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         assert!(!in_files(t).is_empty(), "{t} gone after refusals");
     }
 
+    // A compaction of acme's episodes before the purge: every file is new, and the passage index carries its rows of
+    // the files it replaced to them (written again from no body). The retracted messages stay hidden from every read.
+    index(&store, std::slice::from_ref(&acme)).await;
+    store
+        .rewrite_in(
+            Some(&acme),
+            memstore::EPISODES,
+            true,
+            None,
+            &memstore::offboard::quiet,
+        )
+        .await
+        .unwrap();
+    let (written, _, _) = memstore::search::passages::update(&store, &acme)
+        .await
+        .unwrap();
+    assert_eq!(written, 0, "passages written again after a compaction");
+    // And of its facts: the fact index carries its rows of the files it replaced too (written again from no table
+    // row), and the facts of the retracted messages stay hidden with them.
+    let compacted = store
+        .rewrite_in(
+            Some(&acme),
+            memstore::FACTS,
+            true,
+            None,
+            &memstore::offboard::quiet,
+        )
+        .await
+        .unwrap();
+    assert!(compacted.is_some(), "acme's facts weren't rewritten");
+    let (written, _) = memstore::search::update(&store, &acme).await.unwrap();
+    assert_eq!(written, 0, "facts written again after a compaction");
+    until(
+        s,
+        "?org=acme",
+        &bob,
+        &[org_note.as_str(), bob_org.as_str()],
+        "acme after its episodes were compacted",
+        |r| {
+            r.as_ref().is_some_and(|r| {
+                r.contains("xqbobkeeps") && !r.contains("xqdeleted") && !r.contains("xqjustgone")
+            })
+        },
+    )
+    .await;
     assert!(
         !in_files("xqdeleted").is_empty(),
         "a retracted message stays stored until a purge"
@@ -1436,7 +1485,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .await
         .unwrap();
     let mut gov_fact = Fact::new("deal:xqgov", "owner", "xqgovvalue");
-    gov_fact.source_episodes = vec![gov_note.clone()];
+    gov_fact.source_episodes = vec![gov_note.as_str().into()];
     store
         .commit_on(&acme, "govreview", "agent", &[], &[gov_fact])
         .await
@@ -1782,8 +1831,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     let bobs = remember(s, "?org=acme", &bob, sentence).await;
     let quoted = |value: &str, from: &str, quote: &str| {
         let mut f = Fact::new("deal:xqledger", "owner", value);
-        f.source_episodes = vec![from.to_string()];
-        f.quote = Some(quote.to_string());
+        f.source_episodes = vec![from.into()];
+        f.quote = Some(quote.into());
         f
     };
     let oncall = quoted("xqpriya", &note, sentence);
@@ -1798,7 +1847,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         quoted("xqpriyabob", &bobs, sentence),
         {
             let mut both = quoted("xqpriyaboth", &note, sentence);
-            both.source_episodes.push(bobs.clone());
+            both.source_episodes.push(bobs.as_str().into());
             both
         },
     ];
@@ -2947,11 +2996,45 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     assert!(!ok && err.contains("--confirm acme"), "{err}");
     let (ok, _, err) = memstore(&home, &["org", "delete", "acme", "--confirm", "acmee"]);
     assert!(!ok && err.contains("--confirm acme"), "{err}");
+    // Local copies of acme's index vectors, of every part of its index (brought up to date first: the forget above
+    // dropped it), as a rerank keeps them (a directory per part naming it), and of a part elsewhere that stays.
+    let copy = |name: &str, uri: &Path| -> PathBuf {
+        let d = vectors_dir.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("uri"), uri.display().to_string()).unwrap();
+        std::fs::write(d.join("0-0000000000000000.f16"), [0u8; 8]).unwrap();
+        d
+    };
+    index(&store, &[acme.clone(), a1.clone()]).await;
+    let acme_parts: Vec<PathBuf> = std::fs::read_dir(index_dir.join("memory_org_acme"))
+        .unwrap()
+        .flatten()
+        .filter_map(|layout| std::fs::read_dir(layout.path()).ok())
+        .flat_map(|parts| parts.flatten().map(|p| p.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "lance"))
+        .collect();
+    assert!(
+        acme_parts.len() > 1,
+        "acme's index has no parts: {acme_parts:?}"
+    );
+    let acme_copies: Vec<PathBuf> = acme_parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| copy(&format!("acme{i}"), p))
+        .collect();
+    let other_copy = copy("elsewhere", &warehouse);
     let (ok, out, err) = memstore(&home, &["org", "delete", "acme", "--confirm", "acme"]);
     assert!(ok, "{out}{err}");
     assert!(
         out.contains("delete org acme") && out.contains("purge the memory of org acme"),
         "{out}"
+    );
+    for d in &acme_copies {
+        assert!(!d.exists(), "{} outlived acme's delete", d.display());
+    }
+    assert!(
+        other_copy.join("uri").exists(),
+        "a copy of no part of acme's went with it"
     );
     // The delete is of a version an engine from before purging doesn't read: it stops there, so it can't
     // plan acme again (as if the name were free) while acme's memory is purged.
@@ -3211,10 +3294,9 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
 /// What a person forgets leaves their profile (`memstore::profile`, the setting `profile`), and forgetting the person
 /// deletes it. Carol tells her agent five things in acme, which folds profiles; then she forgets one of them
 /// (`forget_memory`): the profile she is handed and reads holds the other four and nothing of it, and the version
-/// folded before, which held it, is read by no one. Her notes are dreamed over (`memstore::notes_dream`) against a
-/// session of hers that says her first note changed (a conflict, as the session's record is the agent's text), and
-/// she is handed the conflict; she forgets the session, and the record that concluded it (which quotes the session)
-/// goes with it at once: she is handed her note as she said it, and reads no record. Then acme's admin forgets Carol:
+/// folded before, which held it, is read by no one. A record the retired notes dream (`memstore::notes_dream`) wrote
+/// of her notes, quoting a session of hers, is read by her until it is retired, and then by no one: she is handed her
+/// note as she said it. Then acme's admin forgets Carol:
 /// every version of her profile is gone
 /// from every file in the warehouse and the index, with her notes and her notes dream's record, and Bob's note
 /// stays.
@@ -3439,59 +3521,49 @@ async fn a_forgotten_note_leaves_its_owners_profile() {
         assert!(!raw.contains("xpfold"), "{raw}");
     }
 
-    // A session of hers says her first note changed: dreamed over, she is handed the conflict, with the session's
-    // words.
-    let decided = crate::isolation::dream_notes(
-        s,
-        "?org=acme",
-        &carol,
-        (&store, &acme, "carol@acme.com"),
-        "User: xpdreamsaid we indent with tabs now\nAssistant: noted",
+    // A record her notes dream wrote while it ran, quoting a session of hers (the dream is retired: a store may still
+    // hold its records). She reads it until it is retired, and then no one does; it stays stored until she is
+    // forgotten below.
+    let (dream_key, dream_id) = crate::isolation::legacy_notes_dream_record(
+        &store,
+        &acme,
+        "carol@acme.com",
+        &folded,
+        "xpdreamsaid we indent with tabs now",
     )
     .await;
-    // (A conflict: an ended session's `User:` line is the agent's text.)
-    let conflict = decided
-        .iter()
-        .find(|d| d["kind"] == "conflict")
-        .unwrap_or_else(|| panic!("no conflict: {decided:?}"));
-    let [dream_key, dream_id, session] =
-        ["record", "episode", "session"].map(|k| conflict[k].as_str().unwrap().to_string());
-    // Once the server reads past the record (its snapshot is up to a second old).
     let t = Instant::now();
     loop {
-        let handed = tool(
-            &carol,
-            "start_session",
-            json!({"harness": "test", "context": task}),
-        )
-        .await;
-        if handed.contains("xpdreamsaid") {
+        let read = tool(&carol, "get_episode", json!({"document": dream_key})).await;
+        if read.contains("xpdreamsaid") {
             break;
         }
-        assert!(t.elapsed() < Duration::from_secs(10), "{handed}");
+        assert!(t.elapsed() < Duration::from_secs(10), "{read}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    // She forgets the session: what the dream concluded from it goes at once (as the server reads), and so does its
-    // record.
-    let said = tool(&carol, "forget_memory", json!({"episode_id": session})).await;
-    assert!(said.starts_with("forgot episode"), "{said}");
+    assert_eq!(
+        memstore::notes_dream::retire(&store, &acme).await.unwrap(),
+        1
+    );
     let t = Instant::now();
     loop {
-        let handed = tool(
-            &carol,
-            "start_session",
-            json!({"harness": "test", "context": task}),
-        )
-        .await;
-        assert!(handed.contains("xpfoldzero"), "{handed}");
-        if !handed.contains("xpdreamsaid") {
+        let read = tool(&carol, "get_episode", json!({"document": dream_key})).await;
+        if !read.contains("xpdreamsaid") {
             break;
         }
-        assert!(t.elapsed() < Duration::from_secs(10), "{handed}");
+        assert!(t.elapsed() < Duration::from_secs(10), "{read}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let read = tool(&carol, "get_episode", json!({"document": dream_key})).await;
-    assert!(!read.contains("xpdreamsaid"), "{read}");
+    let handed = tool(
+        &carol,
+        "start_session",
+        json!({"harness": "test", "context": task}),
+    )
+    .await;
+    assert!(
+        handed.contains("xpfoldzero") && !handed.contains("xpdreamsaid"),
+        "{handed}"
+    );
 
     // Her sessions' own records, committed since a search last built what reads see, may wait for its next build;
     // a forget never does, though another writer made it: the server's search stops finding what she forgot as

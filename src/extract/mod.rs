@@ -656,38 +656,6 @@ impl Extractor {
         )
     }
 
-    /// The model a person's notes are dreamed over with (`crate::notes_dream`): `AMPUP_MEMORY_NOTES_DREAM` and its
-    /// `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the extractor's (`AMPUP_MEMORY_EXTRACT…`). Its
-    /// model is `AMPUP_MEMORY_NOTES_DREAM_MODEL` alone, else the backend's strong default (Claude Opus 5.5 on OpenRouter
-    /// and Anthropic): what it concludes is handed at the start of every later session of that person, as advice
-    /// is read on every later task, and a pass is one call a person a day at most. Never the Batch API: a pass
-    /// waits on its answers. `AMPUP_MEMORY_NOTES_DREAM=off` turns it off.
-    pub fn notes_dream_from_env() -> Result<Option<Self>> {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        Self::from_vars(
-            "AMPUP_MEMORY_NOTES_DREAM",
-            |k| {
-                let v = var(k).or_else(|| {
-                    (k != "AMPUP_MEMORY_NOTES_DREAM_MODEL")
-                        .then(|| {
-                            var(&k.replacen("AMPUP_MEMORY_NOTES_DREAM", "AMPUP_MEMORY_EXTRACT", 1))
-                        })
-                        .flatten()
-                });
-                match v {
-                    Some(c)
-                        if k == "AMPUP_MEMORY_NOTES_DREAM"
-                            && c.eq_ignore_ascii_case("openrouter-batch") =>
-                    {
-                        Some("openrouter".into())
-                    }
-                    v => v,
-                }
-            },
-            Tier::Strong,
-        )
-    }
-
     /// The model that judges how runs and sessions went (`crate::sessions::judge`, `crate::advice_loop::judge`):
     /// `AMPUP_MEMORY_JUDGE` and its `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to advice's, then
     /// compile's, then extraction's. Its model is `AMPUP_MEMORY_JUDGE_MODEL` alone, else the backend's small default
@@ -1483,6 +1451,8 @@ impl Extractor {
             self.send(&url, &body, key.as_deref()).await?
         };
         let latency = asked.elapsed().as_millis() as u64;
+        // How long the model itself took (not the model-call cache): routing's waits on it follow.
+        crate::advice_route::heard(&self.model, asked.elapsed());
         self.count(&v, false);
         let text = self.text(&url, &v)?;
         let whole = self.finished(&v);
@@ -2121,7 +2091,11 @@ impl Extractor {
         // What the episode's writer was served just before writing it ([`crate::echo`]): a fact of it that only
         // repeats a known fact citing one of those is an echo.
         let served = crate::echo::served(store, scope, ep).await?;
-        let echo = |k: &Fact| k.source_episodes.iter().any(|e| served.contains(e));
+        let echo = |k: &Fact| {
+            k.source_episodes
+                .iter()
+                .any(|e| served.contains(e.as_str()))
+        };
         // And the open facts citing those, of the attributes the episode's facts give: a fact that says what one of
         // them says is an echo even where the model named its thing a little differently.
         let readers = audience(&ep.acl);
@@ -2159,7 +2133,8 @@ impl Extractor {
                 && !k
                     .source_episodes
                     .iter()
-                    .chain(main.restated(&k.fact_id).iter().map(|(_, e)| e))
+                    .map(|e| e.as_str())
+                    .chain(main.restated(&k.fact_id).iter().map(|(_, e)| e.as_str()))
                     .any(|e| main.episode_sayer(e) == Some(mine))
         };
         // The facts every reader of the episode may read, per (entity, predicate), ended ones included.
@@ -2189,7 +2164,7 @@ impl Extractor {
                 });
             }
             let mut c = common.unwrap_or_default();
-            c.retain(|k| !k.source_episodes.contains(&ep.episode_id));
+            c.retain(|k| !k.source_episodes.iter().any(|s| *s == ep.episode_id));
             known.push(c);
         }
         // Where the scope keeps facts that disagree apart, where each known fact was stated: what tells another
@@ -2205,7 +2180,7 @@ impl Extractor {
             let ids: Vec<String> = known
                 .iter()
                 .flatten()
-                .flat_map(|f| f.source_episodes.iter().cloned())
+                .flat_map(|f| f.source_episodes.iter().map(String::from))
                 .collect();
             sources = s.episode_sources(store, who, &ids).await?;
             session = Some(s);
@@ -2213,9 +2188,11 @@ impl Extractor {
         // A known fact from the episode's own source: what that source says later corrects it.
         let same_source = |sources: &std::collections::HashMap<String, (String, i64)>,
                            old: &Fact| {
-            old.source_episodes
-                .iter()
-                .any(|e| sources.get(e).is_some_and(|(s, _)| *s == ep.source))
+            old.source_episodes.iter().any(|e| {
+                sources
+                    .get(e.as_str())
+                    .is_some_and(|(s, _)| *s == ep.source)
+            })
         };
         let mut ask: Vec<(Fact, Vec<Fact>)> = vec![];
         for (f, mut k) in facts.into_iter().zip(known) {
@@ -2290,7 +2267,7 @@ impl Extractor {
         ) {
             let ids: Vec<String> = existing
                 .iter()
-                .flat_map(|f| f.source_episodes.iter().cloned())
+                .flat_map(|f| f.source_episodes.iter().map(String::from))
                 .collect();
             sources = store
                 .pin(scope, MAIN)
@@ -2306,7 +2283,7 @@ impl Extractor {
             let first = f.source_episodes.first()?;
             match *first == ep.episode_id {
                 true => Some(ep.source.as_str()),
-                false => sources.get(first).map(|(s, _)| s.as_str()),
+                false => sources.get(first.as_str()).map(|(s, _)| s.as_str()),
             }
         };
         let mut numbered: Vec<&str> = vec![ep.source.as_str()];
@@ -2335,7 +2312,8 @@ impl Extractor {
             if conflicts {
                 // The words only where they tell two sources' accounts apart: not for what the new text's own
                 // source said before.
-                let words = match f.source_episodes.first() != Some(&ep.episode_id)
+                let words = match f.source_episodes.first().map(|s| s.as_str())
+                    != Some(ep.episode_id.as_str())
                     && source_of(f) == Some(ep.source.as_str())
                 {
                     true => String::new(),
@@ -2361,7 +2339,7 @@ impl Extractor {
         train_log::also_read(
             existing
                 .iter()
-                .flat_map(|f| f.source_episodes.iter().cloned()),
+                .flat_map(|f| f.source_episodes.iter().map(String::from)),
         );
         let fence = fence(&[&facts]);
         let mut prompt = match conflicts {
@@ -2384,10 +2362,11 @@ impl Extractor {
         let same_app = |old: &Fact| {
             app.is_some_and(|a| {
                 !old.source_episodes.is_empty()
-                    && old
-                        .source_episodes
-                        .iter()
-                        .all(|e| sources.get(e).is_some_and(|(s, _)| s.starts_with(a)))
+                    && old.source_episodes.iter().all(|e| {
+                        sources
+                            .get(e.as_str())
+                            .is_some_and(|(s, _)| s.starts_with(a))
+                    })
             })
         };
         enum Verdict<'a> {
@@ -2707,7 +2686,7 @@ fn parse(reply: &str, text: &str, ep: &Episode, what_happened: bool) -> Vec<Fact
         }
         let mut f = Fact::new(&entity_name(&feature), &kind, &value).from_episodes(&[ep]);
         f.valid_from = ep.occurred_at;
-        f.quote = Some(quote.chars().take(300).collect());
+        f.quote = Some(quote.chars().take(300).collect::<String>().into());
         if !out
             .iter()
             .any(|o| o.entity == f.entity && o.predicate == f.predicate && o.value == f.value)
@@ -2954,6 +2933,11 @@ pub(crate) fn typed(scope: &Scope, ep: &Episode) -> bool {
     }
     // A hook's note of a coding session: a session is no source of facts.
     if crate::keep::hook_session_note(&ep.source) {
+        return false;
+    }
+    // A skill someone imported (`skills push`, a first index): served as the skill it is, never read for facts. Read,
+    // a repository's skills turned into hundreds of facts at once, drowning what the person's own sessions taught.
+    if ep.source.starts_with(crate::skill_review::IMPORT_SOURCE) {
         return false;
     }
     // A fact the server shared as the org's ([`crate::facts_share`]): its episode is the citation of the fact committed
@@ -3358,8 +3342,13 @@ async fn run_with(
     let mut reconciling: Option<(std::collections::HashSet<String>, bool)> = None;
     let mut done = Run::default();
     let mut tried = std::collections::HashSet::new();
+    // A run starts with a batch of what is read at once and doubles it up to 50: a batch commits only when the last of
+    // it is read and judged, so what lands at once (a first index's sessions) shows as read a batch at a time from the
+    // first minute, not all together at the end, and a backlog of thousands still goes 50 at a time.
+    let mut batch = ex.parallel(*PARALLEL).clamp(1, 50);
     while done.episodes + done.failed < limit {
-        let want = (limit - done.episodes - done.failed).min(ex.chunk(50));
+        let want = (limit - done.episodes - done.failed).min(ex.chunk(batch));
+        batch = (batch * 2).min(50);
         let (todo, unreadable) = store
             .to_extract_where(scope, &id, want + tried.len(), keep)
             .await?;
@@ -3571,7 +3560,7 @@ async fn run_with(
         for (ep, facts, refused) in ok {
             let keys: Vec<(String, String)> = facts
                 .iter()
-                .map(|f| (f.entity.clone(), f.predicate.clone()))
+                .map(|f| (f.entity.clone(), f.predicate.to_string()))
                 .collect();
             let w = keys
                 .iter()

@@ -90,7 +90,7 @@ pub(super) async fn of_facts(
         .iter()
         .flat_map(|f| f.source_episodes.iter())
         .filter(|e| seen.insert(e.as_str()))
-        .cloned()
+        .map(String::from)
         .collect();
     let paged = ["offset", "limit", "around", "window", "whole"]
         .iter()

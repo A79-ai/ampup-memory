@@ -7,17 +7,21 @@
 //! one storage round trip per term, field and part: 10 to 30 s searches. `AMPUP_MEMORY_INDEX_CACHE_HOT` (percent,
 //! default 50) is the share kept for entries read again; the rest holds new ones until their second read.
 //!
-//! An entry weighs what Lance says it holds plus what it holds that Lance doesn't count ([`unseen_bytes`]).
+//! An entry weighs what Lance says it holds plus what it holds that Lance doesn't count ([`unseen_bytes`]), and an
+//! IVF_SQ partition gives back the room it reserved before it is kept ([`fit`]).
 
 use std::pin::Pin;
+use std::sync::Arc;
 
 use arrow_array::{RecordBatch, UInt8Array, UInt64Array};
 use async_trait::async_trait;
 use futures::Future;
 use lance::cache::{CacheBackend, CacheCodec, CacheEntry, Context, InternalCacheKey};
 use lance::index::vector::ivf::v2::PartitionEntry;
+use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::flat::index::FlatIndex;
 use lance_index::vector::sq::ScalarQuantizer;
+use lance_index::vector::storage::VectorStore;
 
 #[derive(Clone)]
 struct Entry {
@@ -25,6 +29,8 @@ struct Entry {
     size_bytes: usize,
     /// Its kind ([`KINDS`]), for the counts of what is evicted.
     kind: u8,
+    /// Of `size_bytes`, what it holds that Lance doesn't count ([`unseen_bytes`], or less once [`fit`]).
+    unseen: usize,
 }
 
 /// An entry's weight: its declared size and its key, as Lance's own backends count it.
@@ -42,27 +48,64 @@ impl quick_cache::Weighter<InternalCacheKey, Entry> for Weigh {
     }
 }
 
-/// What a vector index's partition (IVF_SQ, as every vector index here is) holds beyond the size Lance gives it:
+/// What an IVF_SQ vector index's partition holds beyond the size Lance gives it, as Lance loads it:
 /// its quantized rows are kept in chunks, with room made for 1,024 of them (and their offsets) however few rows
-/// the partition has, and Lance counts only the chunks. That is about 250 KB a partition, so about 100 MB for an
-/// index of 170k rows (412 partitions) and 300 MB for one of 1.4M (1,186), whether its segment holds every row or
-/// a delta of a dozen. Uncounted, a delta's partitions weighed next to nothing: the cache kept every delta an
-/// update had written since its last eviction, each 100 to 300 MB of memory nobody saw (a local store of 170k
-/// passages: 100 MB more per index update, 400 MB after four, with the cache's own size unchanged).
+/// the partition has (one chunk, as a partition is read), and Lance counts only the chunks. That is a 256 KiB
+/// allocation a partition, so about 100 MB for an index of 170k rows (412 partitions) and 300 MB for one of 1.4M
+/// (1,186), whether its segment holds every row or a delta of a dozen. Uncounted, a delta's partitions weighed next
+/// to nothing: the cache kept every delta an update had written since its last eviction, each 100 to 300 MB of
+/// memory nobody saw (a local store of 170k passages: 100 MB more per index update, 400 MB after four, with the
+/// cache's own size unchanged). Counted, it was 1.5 GB of a production deployment's 4.5 GiB index cache spent on
+/// room no row used, so a partition gives it back as it is kept ([`fit`]); this is the weight of one that couldn't.
 fn unseen_bytes(entry: &CacheEntry) -> usize {
-    // The chunk Lance keeps (`SQStorageChunk`, private): the batch, the dimension, the row ids and the codes.
-    const CHUNK: usize = std::mem::size_of::<RecordBatch>()
-        + std::mem::size_of::<usize>()
-        + std::mem::size_of::<UInt64Array>()
-        + std::mem::size_of::<UInt8Array>();
-    const CHUNKS: usize = 1024;
+    partition(entry).unwrap_or(0)
+}
+
+/// The chunk Lance keeps (`SQStorageChunk`, private): the batch, the dimension, the row ids and the codes.
+const SQ_CHUNK: usize = std::mem::size_of::<RecordBatch>()
+    + std::mem::size_of::<usize>()
+    + std::mem::size_of::<UInt64Array>()
+    + std::mem::size_of::<UInt8Array>();
+
+/// What an IVF_SQ partition's lists of `chunks` chunks and their offsets take.
+const fn sq_lists(chunks: usize) -> usize {
+    chunks * SQ_CHUNK + (chunks + 1) * std::mem::size_of::<u32>()
+}
+
+/// Gives back the room an IVF_SQ partition `entry` reserved and doesn't use, while this caller holds it alone (as a
+/// partition just loaded is), and says what it then holds that Lance doesn't count: its lists sized to the chunks
+/// they hold, a few hundred bytes. Its storage is replaced by a copy of itself, whose lists are allocated at their
+/// length; the chunks share their arrays with the original, so no row is copied, and the original's lists are freed
+/// here. Shared (Lance inserts a partition it already holds again, after a filtered search lists its rows), it is
+/// left as it is, and weighs what it reserved unless the cache holds this same partition already ([`IndexCache`]'s
+/// insert): never less than it holds.
+fn fit(entry: &mut CacheEntry) -> usize {
+    let Some(p) = Arc::get_mut(entry)
+        .and_then(|e| e.downcast_mut::<PartitionEntry<FlatIndex, ScalarQuantizer>>())
+    else {
+        return unseen_bytes(entry);
+    };
+    p.storage = p.storage.clone();
+    let chunks = p.storage.to_batches().map_or(1, |b| b.count());
+    sq_lists(chunks)
+}
+
+/// Whether `entry` is a vector index's partition, and if so what it holds that Lance doesn't count: an IVF_SQ
+/// partition's room for chunks ([`unseen_bytes`]); nothing for an IVF_RQ one (`AMPUP_MEMORY_INDEX_RQ_BITS`), whose
+/// codes Lance counts as they are.
+fn partition(entry: &CacheEntry) -> Option<usize> {
     if entry
         .downcast_ref::<PartitionEntry<FlatIndex, ScalarQuantizer>>()
         .is_some()
     {
-        CHUNKS * CHUNK + (CHUNKS + 1) * std::mem::size_of::<u32>()
+        Some(sq_lists(1024))
+    } else if entry
+        .downcast_ref::<PartitionEntry<FlatIndex, RabitQuantizer>>()
+        .is_some()
+    {
+        Some(0)
     } else {
-        0
+        None
     }
 }
 
@@ -73,7 +116,7 @@ fn unseen_bytes(entry: &CacheEntry) -> usize {
 const KINDS: [&str; 5] = ["vector", "vector_state", "fts", "scalar", "other"];
 
 /// The kind of entry a lookup is for, by its codec's type (`lance.vector.…`, `lance.fts.…`, `lance.scalar.…`), else
-/// by its value where there is one (a vector partition, as [`unseen_bytes`] knows it): an index into [`KINDS`].
+/// by its value where there is one (a vector partition, as [`partition`] knows it): an index into [`KINDS`].
 fn kind(codec: Option<&CacheCodec>, entry: Option<&CacheEntry>) -> usize {
     if let Some(c) = codec {
         let t = c.type_id();
@@ -90,7 +133,7 @@ fn kind(codec: Option<&CacheCodec>, entry: Option<&CacheEntry>) -> usize {
             }
         }
     }
-    match entry.is_some_and(|e| unseen_bytes(e) > 0) {
+    match entry.is_some_and(|e| partition(e).is_some()) {
         true => 0,
         false => 4,
     }
@@ -190,7 +233,7 @@ pub(crate) struct Held {
     pub weight: usize,
     pub capacity: usize,
     pub entries: usize,
-    /// Vector index partitions held, and the room for chunks they hold that Lance doesn't count ([`unseen_bytes`]).
+    /// Vector index partitions held, and what they hold that Lance doesn't count ([`unseen_bytes`], [`fit`]).
     pub partitions: usize,
     pub partitions_unseen: usize,
     /// The largest vector partition held, in bytes: a search pins each partition it scores until it is scored,
@@ -209,10 +252,9 @@ impl IndexCache {
         let (mut partitions, mut partitions_unseen, mut largest_partition) = (0, 0, 0);
         let mut by_kind = [0; KINDS.len()];
         for (_, v) in self.cache.iter() {
-            let unseen = unseen_bytes(&v.entry);
-            if unseen > 0 {
+            if partition(&v.entry).is_some() {
                 partitions += 1;
-                partitions_unseen += unseen;
+                partitions_unseen += v.unseen;
                 largest_partition = largest_partition.max(v.size_bytes);
             }
             by_kind[usize::from(v.kind).min(KINDS.len() - 1)] += key_bytes() + v.size_bytes;
@@ -274,19 +316,24 @@ impl CacheBackend for IndexCache {
     async fn insert(
         &self,
         key: &InternalCacheKey,
-        entry: CacheEntry,
+        mut entry: CacheEntry,
         size_bytes: usize,
         codec: Option<CacheCodec>,
     ) {
-        let size_bytes = size_bytes + unseen_bytes(&entry);
+        // The same partition again (its rows listed): what it held when it was kept.
+        let unseen = match self.cache.peek(key) {
+            Some(held) if Arc::ptr_eq(&held.entry, &entry) => held.unseen,
+            _ => fit(&mut entry),
+        };
         let kind = kind(codec.as_ref(), Some(&entry)) as u8;
         INSERTING.set(Some(*key));
         self.cache.insert(
             *key,
             Entry {
                 entry,
-                size_bytes,
+                size_bytes: size_bytes + unseen,
                 kind,
+                unseen,
             },
         );
         INSERTING.set(None);
@@ -304,11 +351,14 @@ impl CacheBackend for IndexCache {
                 Ok((v.entry, true))
             }
             Err(guard) => {
-                let (entry, size_bytes) = loader.await?;
+                let (mut entry, size_bytes) = loader.await?;
+                // Fitted before it is shared: the loader's is the only handle yet.
+                let unseen = fit(&mut entry);
                 looked_up(codec.as_ref(), Some(&entry), false);
                 let _ = guard.insert(Entry {
-                    size_bytes: size_bytes + unseen_bytes(&entry),
+                    size_bytes: size_bytes + unseen,
                     kind: kind(codec.as_ref(), Some(&entry)) as u8,
+                    unseen,
                     entry: entry.clone(),
                 });
                 Ok((entry, false))
@@ -350,8 +400,7 @@ impl CacheBackend for IndexCache {
                 .iter()
                 .map(|(_, v)| {
                     key_bytes()
-                        + size_of_entry(&v.entry, context)
-                            .map_or(v.size_bytes, |n| n + unseen_bytes(&v.entry))
+                        + size_of_entry(&v.entry, context).map_or(v.size_bytes, |n| n + v.unseen)
                 })
                 .sum(),
         )

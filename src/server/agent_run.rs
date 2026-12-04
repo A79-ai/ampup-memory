@@ -62,8 +62,9 @@ const MAX_CALLS: usize = 12;
 const QUESTION_CHARS: usize = 4_000;
 const HISTORY_TURNS: usize = 10;
 const HISTORY_CHARS: usize = 20_000;
-/// What the model is shown of one tool's answer (the trace keeps [`TRACE_CHARS`]).
-const RESULT_CHARS: usize = 6_000;
+/// What the model is shown of one tool's answer, as compact JSON where it is JSON (the trace keeps
+/// [`TRACE_CHARS`]): room for a whole brief (`crate::brief`, 16,000 characters) and a page of search results.
+const RESULT_CHARS: usize = 20_000;
 const TRACE_CHARS: usize = 4_000;
 
 static BUDGET: LazyLock<Duration> = LazyLock::new(|| {
@@ -79,7 +80,18 @@ const SYSTEM: &str = "You answer questions about an organization from its memory
 given. Look things up before answering; read a cited episode when a fact alone doesn't settle it. Answer briefly \
 and plainly, and cite what you rely on by the ids the tools gave ([e3], an episode id, a fact id). If the tools \
 don't hold the answer, say so rather than guess. With no tools, answer from what you know and say that you had \
-no memory to look in.";
+no memory to look in.\n\n\
+When asked how a company, customer or deal is doing (what's up with it, where it stands, what's new), build the \
+picture from more than one read. Read its brief when there is one (list_briefs finds it), but a brief is one \
+summary: also search the name for its account or company and the people, issues and topics around it, and search \
+again for what happened lately (search_memory with start_date about six weeks back) to find recent meetings, \
+tickets, threads and documents. Read the one or two recent episodes that matter most. Then answer with where it \
+stands now (customer or prospect, live or not, who owns it), what happened recently with dates, what is open or \
+overdue, and the risks. A sales-qualification gap (no economic buyer, say) matters only while the deal is still \
+being won: leave it out for a customer that is already live. A summary is about what is going on now: leave out \
+what happened more than about six months ago (an old commitment, request or meeting) unless it still holds (a \
+status, an owner, a contract) or the user asks about the past; then read the brief with since. Say when \
+something is past its date.";
 
 /// A run's request, as `/agent/run` takes it.
 pub(super) struct Ask {
@@ -359,7 +371,11 @@ pub(super) async fn run(
             });
             tell(json!({"event": "step", "step": step}));
             steps.push(step);
-            messages.push(json!({"role": "tool", "tool_call_id": c["id"], "content": cut(&text, RESULT_CHARS)}));
+            // Read as compact JSON where it is JSON: indentation would spend the model's share on whitespace.
+            let shown = serde_json::from_str::<Value>(&text)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|_| text.clone());
+            messages.push(json!({"role": "tool", "tool_call_id": c["id"], "content": cut(&shown, RESULT_CHARS)}));
         }
         if turn == ask.max_calls + 1 {
             stopped = "tool budget";

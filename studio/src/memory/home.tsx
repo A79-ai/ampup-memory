@@ -544,8 +544,8 @@ export function Home({
         key: "advice",
         href: href({ kind: "advice" }),
         n: served.waiting,
-        one: "team note served this week waits for ratifying",
-        many: "team notes served this week wait for ratifying",
+        one: "piece of team advice served this week waits for ratifying",
+        many: "pieces of team advice served this week wait for ratifying",
       },
   ];
   const banners = needs.filter((r): r is NeedRow => !!r && r.n > 0);

@@ -63,7 +63,8 @@ pub fn is_swept(e: &anyhow::Error) -> bool {
     text.contains("NotFound (persistent)") || text.contains("NoSuchKey")
 }
 
-/// A rate limit or spent quota (BigLake's catalog answers a burst of calls with 429 RESOURCE_EXHAUSTED).
+/// A rate limit or spent quota (BigLake's catalog answers a burst of calls with 429 RESOURCE_EXHAUSTED; opendal
+/// names a storage write it gave up on `RateLimited`).
 pub fn is_throttled(e: &anyhow::Error) -> bool {
     is_throttled_text(&format!("{e:#}"))
 }
@@ -74,6 +75,7 @@ fn is_throttled_text(text: &str) -> bool {
         "Too Many Requests",
         "RESOURCE_EXHAUSTED",
         "SlowDown",
+        "RateLimited (",
     ]
     .iter()
     .any(|m| text.contains(m))

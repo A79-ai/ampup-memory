@@ -16,6 +16,7 @@ pub mod embed;
 pub mod embed_cache;
 pub mod manage;
 pub mod passages;
+pub mod rerank;
 pub mod rows;
 pub mod when;
 
@@ -128,32 +129,104 @@ pub fn recency_bias(at: i64, as_of: Option<i64>) -> f32 {
 }
 /// Parts with at least this many rows get a vector index; smaller ones are scanned.
 pub const VEC_INDEX_ROWS: usize = 20_000;
-/// The vector index a part gets: IVF_SQ, about sqrt(rows) partitions, each vector held as one byte a
-/// dimension. It replaced IVF_FLAT (four bytes a dimension), whose index of a production deployment's facts (868k rows,
-/// 5.3 GB) outgrew the index cache, so each search read it again from object storage: 7–28 s.
+/// The vector index a part gets: about sqrt(rows) partitions, each vector quantized as [`vec_kind`] says.
 pub fn vec_index(rows: usize) -> lance::index::vector::VectorIndexParams {
-    lance::index::vector::VectorIndexParams::with_ivf_sq_params(
-        lance_linalg::distance::MetricType::L2,
+    vec_params(
+        vec_kind(),
         lance_index::vector::ivf::IvfBuildParams::new(((rows as f64).sqrt() as usize).max(1)),
-        Default::default(),
     )
 }
-/// What Lance names the index [`vec_index`] builds; a part whose vector index is another kind is rebuilt.
-pub const VEC_INDEX_KIND: &str = "IVF_SQ";
+
+/// How a vector index quantizes each vector: IVF_SQ, one byte a dimension, or IVF_RQ, `bits` a dimension (RaBitQ:
+/// a rotated sign bit, plus `bits - 1` more for a finer distance).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum VecKind {
+    Sq,
+    Rq(u8),
+}
+
+impl std::fmt::Display for VecKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VecKind::Sq => write!(f, "IVF_SQ"),
+            VecKind::Rq(bits) => write!(f, "IVF_RQ ({bits} bits)"),
+        }
+    }
+}
+
+/// The kind vector indexes are built as and converted to (`AMPUP_MEMORY_INDEX_RQ_BITS`: 0, the default, IVF_SQ; 1 to
+/// 9, IVF_RQ with that many bits a dimension). Every process that runs the nightly tidy must be given the same value:
+/// a part whose index is of another kind is built again as this one ([`convert_vectors`]), back to IVF_SQ too.
+///
+/// IVF_SQ replaced IVF_FLAT (four bytes a dimension), whose index of a production deployment's facts (868k rows,
+/// 5.3 GB) outgrew the index cache, so each search read it again from object storage: 7–28 s. Its codes take 1,544
+/// bytes a row at 1,536 dimensions, and a search probes every partition, so a large org's three largest indexes
+/// (1.9M rows) held 3.3–4.3 GB of a serving process's index cache.
+///
+/// IVF_RQ is smaller and quicker, but on its own it ranks further from the exact order than IVF_SQ does, so it is
+/// off. Measured on 115k real 1,536-dimension embeddings, every partition probed:
+/// - index cache a row: IVF_SQ 1,556 bytes (and its partition's chunk room, until it was given back: [`cache::fit`]); IVF_RQ 838 at 4 bits,
+///   450 at 2;
+/// - a search: IVF_SQ 51 ms, IVF_RQ 6–7 ms;
+/// - recall@15 against the exact nearest: IVF_SQ 0.989–0.993, IVF_RQ 0.978 at 4 bits, 0.985 at 5, 0.956 at 2. On
+///   500k synthetic vectors (less structured than embeddings): IVF_SQ 0.968, IVF_RQ 0.888 at 4 bits, 0.939 at 6;
+/// - through `search_memory`, 99 questions against an exact index: the same ten subjects in the same order for 12
+///   with IVF_SQ and 1 with IVF_RQ at 4 bits, 0.959 and 0.904 of the ten subjects shared.
+///
+/// IVF_RQ at 2 bits with the exact distances of twice the rows asked for (`AMPUP_MEMORY_INDEX_REFINE=2`) matched the
+/// exact order in 96 of the 99, but those distances come from the stored vectors, which a store in object storage
+/// reads row by row. `AMPUP_MEMORY_INDEX_RERANK=2` takes them from a half-precision copy on local disk instead
+/// ([`rerank`]).
+pub fn vec_kind() -> VecKind {
+    static KIND: std::sync::LazyLock<VecKind> =
+        std::sync::LazyLock::new(|| match index_knob("RQ_BITS", 0) {
+            0 => VecKind::Sq,
+            bits => VecKind::Rq(bits.clamp(
+                lance_index::vector::bq::RABIT_MIN_NUM_BITS as usize,
+                lance_index::vector::bq::RABIT_MAX_NUM_BITS as usize,
+            ) as u8),
+        });
+    *KIND
+}
+
+/// The parameters of a vector index of `kind` with partitions as `ivf` says.
+fn vec_params(
+    kind: VecKind,
+    ivf: lance_index::vector::ivf::IvfBuildParams,
+) -> lance::index::vector::VectorIndexParams {
+    use lance::index::vector::VectorIndexParams;
+    let l2 = lance_linalg::distance::MetricType::L2;
+    match kind {
+        VecKind::Sq => VectorIndexParams::with_ivf_sq_params(l2, ivf, Default::default()),
+        VecKind::Rq(bits) => VectorIndexParams::with_ivf_rq_params(
+            l2,
+            ivf,
+            // The fast rotation: a dense one is a 1,536 x 1,536 matrix held with every partition (3.3 GB of index
+            // cache for 340 partitions), for no better recall.
+            lance_index::vector::bq::RQBuildParams::with_rotation_type(bits, Default::default()),
+        ),
+    }
+}
+
+/// What Lance names the vector index kinds [`vec_params`] builds; a part whose vector index is another kind (an
+/// IVF_FLAT from before) is rebuilt by its next update.
+const VEC_INDEX_KINDS: [&str; 2] = ["IVF_SQ", "IVF_RQ"];
 /// IVF partitions a vector search probes (`AMPUP_MEMORY_INDEX_NPROBES`): all of them. Measured on a copy of a production
 /// 868k facts with 38 real asks and 200 facts as queries: 40 ms, and 0.97 of the exact top 15 (0.99 of the top
 /// 300); probing 320 of 931 partitions took 15 ms but kept 0.935 of an ask's top 15.
 const NPROBES: usize = 1 << 20;
 /// When set (`AMPUP_MEMORY_INDEX_REFINE`), a vector search ranks this many times the rows asked for by their
 /// one-byte vectors, then those again by their full vectors: exact top 15 (1.00), but each search then reads
-/// that many rows from object storage (about 1 s for 600 from GCS), so it is off.
+/// that many rows from object storage (about 1 s for 600 from GCS), so it is off. [`rerank`] does the same from a
+/// copy on local disk.
 const REFINE: u32 = 0;
 
-/// Sets how a vector search on an indexed part probes and refines (see [`vec_index`]).
+/// Sets how a vector search on an indexed part probes and refines (see [`vec_index`]). With a local rerank
+/// ([`rerank::factor`]) Lance's own refine is not used: the candidates are scored again from the local copy.
 pub fn probe(scan: &mut lance::dataset::scanner::Scanner) {
     scan.minimum_nprobes(index_knob("NPROBES", NPROBES));
     let refine = index_knob("REFINE", REFINE as usize) as u32;
-    if refine > 0 {
+    if refine > 0 && rerank::factor() == 0 {
         scan.refine(refine);
     }
 }
@@ -1199,6 +1272,7 @@ pub(crate) async fn warm_keyword_indexes(ds: &Dataset, names: &[&str]) {
 /// hard staleness limit, and then for the check under way ([`recheck`] runs one at a time). This
 /// process's own updates drop the copy, so it reads them at once.
 async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
+    sweep_copies_later(store);
     let base = store.index_base();
     let uri = base_uri(base, scope);
     let cached = OPEN.lock().unwrap().get(&uri).cloned();
@@ -1381,13 +1455,41 @@ async fn recheck(
             held: o.held.clone(),
             multi: o.multi.clone(),
         },
-        _ => load_index(base, scope).await?,
+        (cached, _) => {
+            let fresh = load_index(base, scope).await?;
+            if let Some(o) = &cached {
+                forget_rebuilt_copies(&[(&o.open, &fresh.open), (&o.closed, &fresh.closed)]);
+            }
+            fresh
+        }
     });
     let mut open = OPEN.lock().unwrap();
     if DROPPED.load(std::sync::atomic::Ordering::SeqCst) == dropped {
         open.insert(uri, fresh.clone());
     }
     Ok(fresh)
+}
+
+/// Of parts re-opened as (before, now), those dropped meanwhile (an erasure in another process dropped the index) or
+/// rebuilt from nothing (now at an older version than before: dropped, then written again by an update) lose their
+/// local vector copies ([`rerank::forget_part`]): a rebuilt part's fragment ids start again, so the old copies of
+/// higher ids would look like a newer version's.
+pub(crate) fn forget_rebuilt_copies(parts: &[(&Option<Dataset>, &Option<Dataset>)]) {
+    for (before, now) in parts {
+        let Some(before) = before else {
+            continue;
+        };
+        // Another part now (a passage index of the other layout) is no rebuild of this one.
+        if now.as_ref().is_none_or(|now| {
+            now.uri() == before.uri() && now.version().version < before.version().version
+        }) && let Err(e) = rerank::forget_part(before)
+        {
+            eprintln!(
+                "memstore: local vectors of rebuilt {} not removed: {e:#}",
+                before.uri()
+            );
+        }
+    }
 }
 
 /// File keys a dataset holds rows for.
@@ -1842,7 +1944,9 @@ pub(crate) async fn build_index(
                 .any(|i| i.fragment_bitmap.as_ref().is_some_and(|b| b.contains(id)))
         })
     };
-    // A vector index of another kind than `vec_index` builds is rebuilt, not extended.
+    // A vector index of a kind `vec_index` never builds is rebuilt, not extended. One of another kind it builds
+    // (IVF_SQ while IVF_RQ is wanted, or the other way) is extended as it is: changing kind reads every row's vector
+    // again, which only the nightly window does ([`convert_vectors`]).
     let stale = !mine.is_empty()
         && matches!(index_type, IndexType::Vector)
         && !ds
@@ -1850,13 +1954,16 @@ pub(crate) async fn build_index(
             .await
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .is_some_and(|s| s["index_type"] == VEC_INDEX_KIND);
+            .is_some_and(|s| VEC_INDEX_KINDS.iter().any(|k| s["index_type"] == *k));
     if !stale && !mine.is_empty() && ds.fragments().iter().all(|f| covered(f.id)) {
         return Ok(());
     }
     let uri = ds.uri().to_string();
     if stale {
-        eprintln!("memstore: rebuilding index {name} of {uri} as {VEC_INDEX_KIND}");
+        eprintln!(
+            "memstore: rebuilding index {name} of {uri} as {}",
+            vec_kind()
+        );
     } else if !mine.is_empty() {
         // Index only the new rows, into a delta beside the existing index. A rebuild trains on every row:
         // for a production deployment's passages (1.2 GiB of vectors) that OOM-killed the 8 GiB server each update.
@@ -1906,7 +2013,8 @@ pub enum Tidy {
 ///
 /// The vector index keeps one delta beside its settled segment (`AMPUP_MEMORY_INDEX_MAX_VECTOR_SEGMENTS`, 2): a
 /// second is merged into the first at once. A search probes every partition of every segment, and each partition a segment has is a cache entry
-/// carrying room for 1,024 chunks however few rows it holds (`cache::unseen_bytes`, about 250 KB): a delta
+/// carrying room for 1,024 chunks however few rows it holds (`cache::unseen_bytes`, about 250 KB, since given back as
+/// a partition is kept: `cache::fit`): a delta
 /// of a few dozen rows over 644 partitions weighed 160 MB in the index cache, and four of them, as an index
 /// waited to merge, 640 MB beside the settled segment, each read from object storage partition by partition on
 /// its first search. Merging the deltas rewrites only their own rows (the settled segment is left alone), a few
@@ -1920,6 +2028,12 @@ pub enum Tidy {
 /// tidy ([`tidy_night`]) merges every index into one and compacts all its files once there are too many.
 /// Returns (indexes merged, whether files were compacted).
 pub(crate) async fn tidy(ds: &mut Dataset, how: Tidy) -> Result<(usize, bool)> {
+    tidy_with(ds, how, true).await
+}
+
+/// [`tidy`], whose night converts the vector index to the wanted kind ([`convert_vectors`]) only when `convert`:
+/// a part no search reads is left the kind it is.
+pub(crate) async fn tidy_with(ds: &mut Dataset, how: Tidy, convert: bool) -> Result<(usize, bool)> {
     let uri = ds.uri().to_string();
     let most_files = index_knob("MAX_FRAGMENTS", 32);
     let mut compacted = false;
@@ -1989,6 +2103,11 @@ pub(crate) async fn tidy(ds: &mut Dataset, how: Tidy) -> Result<(usize, bool)> {
             settled.len()
         );
     }
+    // Last, once the files are compacted (a vector index built before a compaction is rewritten by it), a vector index
+    // of another kind than the one wanted is built again as that kind.
+    if how == Tidy::Night && convert && convert_vectors(ds).await {
+        merged += 1;
+    }
     if how == Tidy::Update {
         // Segments an index may have before its newest are merged, the settled one counted.
         let (most, most_vec) = (
@@ -2015,7 +2134,74 @@ pub(crate) async fn tidy(ds: &mut Dataset, how: Tidy) -> Result<(usize, bool)> {
             merged += 1;
         }
     }
+    // The local copies of fragments a compaction replaced, or that the update's deletes emptied, go now
+    // ([`rerank::drop_stale`]), not at the part's next search.
+    drop_stale_copies(ds).await;
     Ok((merged, compacted))
+}
+
+/// [`rerank::drop_stale`] of `ds`'s vectors: after a commit that replaced or dropped fragments. Logged, never failing
+/// the commit's caller (the next build of the part's copies removes them).
+pub(crate) async fn drop_stale_copies(ds: &Dataset) {
+    match rerank::drop_stale(ds, "vec").await {
+        Ok(0) => {}
+        Ok(n) => eprintln!(
+            "memstore: local vectors of {}: {n} copies of replaced fragments removed",
+            ds.uri()
+        ),
+        Err(e) => eprintln!(
+            "memstore: local vectors of {}: copies of replaced fragments not removed: {e:#}",
+            ds.uri()
+        ),
+    }
+}
+
+/// Starts a sweep of this process's local vector copies ([`rerank::keep_namespaces`]) in the background when one is
+/// due: those of a namespace the catalog no longer holds, or of an org being purged, go. Called at index reads, so a
+/// process sweeps at its first one and every few minutes after.
+pub(crate) fn sweep_copies_later(store: &Store) {
+    if !rerank::sweep_due() {
+        return;
+    }
+    let store = store.clone();
+    tokio::spawn(async move {
+        let swept = async {
+            let live = live_namespaces(&store).await?;
+            rerank::keep_namespaces(store.index_base(), &live)
+        }
+        .await;
+        match swept {
+            Ok(0) => {}
+            Ok(n) => {
+                eprintln!("memstore: local vectors of {n} parts no longer held removed")
+            }
+            Err(e) => {
+                rerank::sweep_failed();
+                eprintln!("memstore: local vectors not swept: {e:#}");
+            }
+        }
+    });
+}
+
+/// The namespaces the catalog holds, but those of an org being purged (deleted in the directory, its memory not
+/// yet gone): what local vector copies may be kept of.
+async fn live_namespaces(store: &Store) -> Result<HashSet<String>> {
+    let mut live: HashSet<String> = store
+        .catalog()
+        .list_namespaces(None)
+        .await?
+        .into_iter()
+        .map(|n| n.to_url_string())
+        .collect();
+    let dir = crate::people::directory::Directory::load(store).await?;
+    for org in dir.purging.iter().filter(|o| !dir.orgs.contains_key(*o)) {
+        let Ok(own) = Scope::org(org).map(|s| s.namespace()) else {
+            continue;
+        };
+        let teams = format!("{own}__team_");
+        live.retain(|ns| *ns != own && !ns.starts_with(&teams));
+    }
+    Ok(live)
 }
 
 /// Per index, the segment an update's tidy leaves alone, as (its place in the listing, its uuid): the one covering
@@ -2144,26 +2330,128 @@ async fn merge(ds: &mut Dataset, uri: &str, name: &str, n: usize, take: usize) -
     Ok(())
 }
 
+/// Builds the part's vector index again as the kind wanted ([`vec_kind`]) when it is another (IVF_SQ while
+/// `AMPUP_MEMORY_INDEX_RQ_BITS` asks for IVF_RQ, IVF_RQ of other bits, or IVF_RQ once it is unset), the nightly
+/// window's last step of [`tidy`]. It keeps the index's IVF centroids, so nothing is trained: each row's vector is read
+/// once, assigned to its partition as before and quantized anew. Lance writes the new index beside the old one and
+/// swaps them in one commit, so searches use the old index until the new one is whole, and a build that fails leaves
+/// the old one serving: the night's other work goes on, and the next night tries again. The new index covers the
+/// part's rows as they are, so rows deleted from it are not in it. Returns whether it built one.
+///
+/// Its peak memory hardly grows with the rows: 3.0 GB for 115k rows and 3.7 GB for 500k (12 cores; Lance transforms
+/// a batch of rows per core at once), against 4.1 GB for training IVF_SQ on the 500k from scratch.
+pub(crate) async fn convert_vectors(ds: &mut Dataset) -> bool {
+    let want = vec_kind();
+    let uri = ds.uri().to_string();
+    let have = match vec_model(ds).await {
+        Ok(Some((have, _))) => have,
+        Ok(None) => return false,
+        Err(e) => {
+            eprintln!("memstore: reading index vec of {uri} failed (left as it was): {e:#}");
+            return false;
+        }
+    };
+    if have == Some(want) || have.is_none() {
+        return false;
+    }
+    let t0 = std::time::Instant::now();
+    let done = retrying(&format!("convert index vec of {uri}"), || {
+        let ds = ds.clone();
+        async move {
+            let mut ds = at_newest(ds).await?;
+            // An attempt whose reply was lost may have built it already.
+            let Some((have, centroids)) = vec_model(&ds).await? else {
+                return Ok(ds);
+            };
+            if have == Some(want) {
+                return Ok(ds);
+            }
+            let ivf = lance_index::vector::ivf::IvfBuildParams::try_with_centroids(
+                centroids.len(),
+                Arc::new(centroids),
+            )?;
+            ds.create_index(
+                &["vec"],
+                IndexType::Vector,
+                Some("vec".into()),
+                &vec_params(want, ivf),
+                true,
+            )
+            .await?;
+            Ok(ds)
+        }
+    })
+    .await;
+    match done {
+        Ok(d) => *ds = d,
+        Err(e) => {
+            eprintln!(
+                "memstore: building index vec of {uri} again as {want} failed (left as it was): {e:#}"
+            );
+            return false;
+        }
+    }
+    eprintln!(
+        "memstore: built index vec of {uri} again as {want} (was {}) in {} ms",
+        have.map_or("?".to_string(), |k| k.to_string()),
+        t0.elapsed().as_millis()
+    );
+    true
+}
+
+/// The kind of `ds`'s vector index (None: one [`vec_params`] doesn't build) and its IVF centroids, as its first
+/// segment has them (every segment of an index shares them); None without a vector index.
+async fn vec_model(
+    ds: &Dataset,
+) -> Result<Option<(Option<VecKind>, arrow_array::FixedSizeListArray)>> {
+    use lance::index::DatasetIndexInternalExt;
+    use lance_index::vector::quantizer::Quantizer;
+    let indices = ds.load_indices().await?;
+    let Some(i) = indices.iter().find(|i| i.name == "vec") else {
+        return Ok(None);
+    };
+    let index = ds
+        .open_vector_index("vec", &i.uuid, &lance_index::metrics::NoOpMetricsCollector)
+        .await?;
+    let Some(centroids) = index.ivf_model().centroids.clone() else {
+        return Ok(None);
+    };
+    let kind = match index.quantizer() {
+        Quantizer::Scalar(_) => Some(VecKind::Sq),
+        Quantizer::Rabit(q) => Some(VecKind::Rq(q.num_bits())),
+        _ => None,
+    };
+    Ok(Some((kind, centroids)))
+}
+
 /// Splits the vector index's oversized IVF partitions, the nightly window's last step for a facts index
 /// ([`tidy_night`]). A vector index keeps the centroids it was trained with when its part was small: every row
 /// added since went to the nearest of them, and a merge keeps them. A production deployment's org facts (941k rows)
 /// held 681k rows in one of 69 partitions, a team's 485k of 498k in one: a search probes every partition, so each
 /// is one entry of the index cache, and that one weighed 1.05 GB (0.75 GB). Training the index again
-/// (`create_index`) holds about 22 KB a row, 20 GB for those facts, twice a worker's memory.
+/// (`create_index`) reads every row's vector and trains new centroids on a sample of them; a split reads only the
+/// oversized partitions' rows and their neighbours'.
 ///
 /// Lance's own optimize, with no count of segments to merge, splits each partition past 4 times its target
-/// (8,192 rows for IVF_SQ) into partitions of about the target: new centroids for it trained on 256 of its rows
+/// (8,192 rows for IVF_SQ, 4,096 for IVF_RQ) into partitions of about the target: new centroids for it trained on 256 of its rows
 /// each, then its rows and its 64 nearest partitions' read again 32 MB of vectors at a time and assigned anew.
 /// The SQ codes don't change and every partition is still probed, so a search finds the same rows at the same
 /// distances (rows tied at one distance may come in another order). On 940k rows with 610k in one partition, one
-/// pass took 24 s and peaked at 3.3-4.0 GB, most of it that partition read whole. The rows a split takes from the nearest partitions can leave one of the new partitions oversized in turn, so it goes again,
-/// up to [`SPLIT_PASSES`] times. Partitions that aren't oversized are left as they are (that optimize would
-/// otherwise join small ones): it runs only while the largest partition holds more than
-/// `AMPUP_MEMORY_INDEX_SPLIT_ROWS` rows (default and least that threshold, 32,768; 0 never). A split that fails is
-/// logged, not returned: the index stays as it was until the next night. Returns whether it
-/// split.
+/// pass took 24 s and peaked at 3.3-4.0 GB, most of it that partition read whole. An IVF_RQ index's moved rows are
+/// quantized anew against their new centroids: on 116k rows with 96k in one partition, one pass took 3.3 s, peaked at
+/// 0.68 GB and raised recall@15 from 0.917 to 0.967. The rows a split takes from the nearest partitions can leave
+/// one of the new partitions oversized in turn, so it goes again, up to [`SPLIT_PASSES`] times. Partitions that
+/// aren't oversized are left as they are (that optimize would otherwise join small ones): it runs only while the
+/// largest partition holds more than `AMPUP_MEMORY_INDEX_SPLIT_ROWS` rows (default and least that threshold, 32,768
+/// for IVF_SQ and 16,384 for IVF_RQ; 0 never). A split that fails is logged, not returned: the index stays as it was
+/// until the next night. Returns whether it split.
 pub(crate) async fn split_lopsided(ds: &mut Dataset) -> Result<bool> {
-    let least = lance_index::MAX_PARTITION_SIZE_FACTOR * IndexType::IvfSq.target_partition_size();
+    // Lance splits a partition past 4 times its kind's target: 8,192 rows for IVF_SQ, 4,096 for IVF_RQ.
+    let target = match vec_model(ds).await?.and_then(|(kind, _)| kind) {
+        Some(VecKind::Rq(_)) => IndexType::IvfRq,
+        _ => IndexType::IvfSq,
+    };
+    let least = lance_index::MAX_PARTITION_SIZE_FACTOR * target.target_partition_size();
     let most = match index_knob("SPLIT_ROWS", least) {
         0 => return Ok(false),
         n => n.max(least),
@@ -2434,6 +2722,10 @@ fn progress_schema() -> Arc<Schema> {
     ]))
 }
 
+/// What a passage update records in its progress once it has carried the index's rows of the files a table rewrite
+/// replaced to the files that hold those rows now (`passages::carry`); never a data file's key.
+pub(crate) const CARRIED: &str = "carried";
+
 /// Rows a chunk of an update writes: `AMPUP_MEMORY_INDEX_CHUNK_ROWS`, default 5,000.
 pub(crate) fn chunk_rows() -> usize {
     index_knob("CHUNK_ROWS", 5_000).max(1)
@@ -2482,6 +2774,19 @@ impl Progress {
     /// Files with rows written by recorded chunks.
     pub(crate) fn files(&self) -> HashSet<String> {
         self.written.keys().cloned().collect()
+    }
+
+    /// Whether a recorded step carried the index's rows across a table rewrite ([`CARRIED`]).
+    pub(crate) fn carried(&self) -> bool {
+        self.written(CARRIED) > 0
+    }
+
+    /// Move each file's count to what `through` says without recording it: a chunk with nothing to write, its rows
+    /// carried. The next recorded chunk records it with its own; an update stopped first looks at those rows again.
+    pub(crate) fn skip(&mut self, through: &[(String, usize)]) {
+        for (file, n) in through {
+            self.written.insert(file.clone(), *n);
+        }
     }
 
     /// Undo a chunk that was committed to some of the parts (`(name, uri)`) but not recorded: each part that
@@ -2614,6 +2919,245 @@ pub(crate) fn through(
     out
 }
 
+/// The index's columns a row's identity is read from ([`fact_identities`]), with its data file.
+const FACT_IDENTITY: [&str; 19] = [
+    "data_file",
+    "commit_id",
+    "fact_id",
+    "entity",
+    "predicate",
+    "value",
+    "sources",
+    "quote",
+    "entity_type",
+    "value_type",
+    "value_ref",
+    "unit",
+    "cite",
+    "time_basis",
+    "tags",
+    "valid_from",
+    "valid_to",
+    "value_ts",
+    "value_num",
+];
+
+/// Each row of `b` (a facts table batch, `sources` "source_episodes", or an index batch, "sources") by everything an
+/// index row is made from ([`to_lance`]) but its data file: the fact, the commit that wrote it, its sources, times
+/// and typed columns. A rewrite (a compaction, a merge of the facts' tail) copies rows as they are into new files,
+/// so the same row has the same identity there; a row anything changed (its sources, its end) has another.
+fn fact_identities(b: &RecordBatch, sources: &str) -> Vec<[u8; 16]> {
+    use sha2::{Digest, Sha256};
+    let texts = [
+        "commit_id",
+        "fact_id",
+        "entity",
+        "predicate",
+        "value",
+        sources,
+        "quote",
+        "entity_type",
+        "value_type",
+        "value_ref",
+        "unit",
+        "cite",
+        "time_basis",
+        "tags",
+    ]
+    .map(|c| crate::optional_strings(b, c));
+    let times = ["valid_from", "valid_to", "value_ts"].map(|c| crate::optional_micros(b, c));
+    let num = crate::optional_f64(b, "value_num");
+    (0..b.num_rows())
+        .map(|i| {
+            let mut h = Sha256::new();
+            for col in &texts {
+                match &col[i] {
+                    Some(t) => {
+                        h.update([1]);
+                        h.update((t.len() as u64).to_le_bytes());
+                        h.update(t.as_bytes());
+                    }
+                    None => h.update([0]),
+                }
+            }
+            for v in times
+                .iter()
+                .map(|c| c[i])
+                .chain([num[i].map(|n| n.to_bits() as i64)])
+            {
+                match v {
+                    Some(v) => {
+                        h.update([1]);
+                        h.update(v.to_le_bytes());
+                    }
+                    None => h.update([0]),
+                }
+            }
+            h.finalize()[..16].try_into().unwrap()
+        })
+        .collect()
+}
+
+/// The rows of the files the index doesn't hold (`files`), by identity ([`fact_identities`]), with the file (its
+/// place in `files`) holding each: those an update may carry index rows to ([`carry_facts`]). A row held twice (in
+/// two files or in one) is left out: it is written from the table, once for each, as before.
+fn fact_carry_targets(files: &[(String, Arc<Vec<RecordBatch>>)]) -> HashMap<[u8; 16], usize> {
+    let (mut out, mut twice) = (HashMap::new(), HashSet::new());
+    for (f, (_, batches)) in files.iter().enumerate() {
+        // A slice at a time: the texts it decodes are let go before the next.
+        for b in batches.iter() {
+            for at in (0..b.num_rows()).step_by(8192) {
+                let slice = b.slice(at, 8192.min(b.num_rows() - at));
+                for row in fact_identities(&slice, "source_episodes") {
+                    if out.insert(row, f).is_some() {
+                        twice.insert(row);
+                    }
+                }
+            }
+        }
+    }
+    for row in twice {
+        out.remove(&row);
+    }
+    out
+}
+
+/// Carry a part's index rows of the files a table rewrite replaced (`stale`: marked, and no longer the table's)
+/// to the new files now holding the same table rows (`targets`, [`fact_carry_targets`]), instead of writing those
+/// rows again from the table. A compaction copies every row as it is into a few new files, so every file is new
+/// to the index, which used to read every row, take its vector back and write it again, every fact counting as
+/// unindexed (searched in the tail) until it was done.
+///
+/// Only a row equal in every column it is indexed by to a row of a new file is carried, once: a row a rewrite left
+/// out (an erasure's, a retraction's) or changed is in no target, so its index rows stay cleared and the changed
+/// one is written from the table. The rows are read from `before` (the part as it was before the update cleared the
+/// stale files' rows) and appended to the part at `live` in one commit under their new file's key, unmarked: reads
+/// trust them once the update marks the new files, as rows it wrote. Nothing is carried into a part that is gone
+/// (dropped meanwhile): it is never made again here. Returns the rows carried, by identity, with their file.
+async fn carry_facts(
+    before: &Dataset,
+    live: &str,
+    stale: &[String],
+    fresh: Arc<Vec<String>>,
+    targets: Arc<HashMap<[u8; 16], usize>>,
+) -> Result<HashMap<[u8; 16], usize>> {
+    use futures::StreamExt;
+    let state = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    // The version the first attempt started from: one that moved took an attempt whose reply was lost.
+    let first = std::sync::Mutex::new(None::<u64>);
+    retrying(&format!("carry rows into {live}"), || {
+        let (targets, fresh, state, first) =
+            (targets.clone(), fresh.clone(), state.clone(), &first);
+        async move {
+            let ds = match open_ds(live).await {
+                Ok(d) => d,
+                Err(lance::Error::DatasetNotFound { .. }) => return Ok(()),
+                Err(e) => return Err(anyhow::Error::from(e).context(format!("open {live}"))),
+            };
+            let version = ds.version().version;
+            if *first.lock().unwrap().get_or_insert(version) != version {
+                return Ok(());
+            }
+            state.lock().unwrap().clear();
+            let mut scan = before.scan();
+            // Index rows with their vectors are some KB each: a few MB a batch, a fragment read at a time, and no
+            // more read ahead than a few batches.
+            scan.filter(&in_list(stale))?
+                .batch_size(1024)
+                .fragment_readahead(1)
+                .batch_readahead(2)
+                .io_buffer_size(64 << 20);
+            let rows: datafusion::physical_plan::SendableRecordBatchStream =
+                scan.try_into_stream().await?.into();
+            let schema = datafusion::physical_plan::RecordBatchStream::schema(&*rows);
+            let st = state.clone();
+            let rekeyed = rows.map(move |b| {
+                rekey_facts(&b?, &targets, &fresh, &st)
+                    .map_err(|e| datafusion::error::DataFusionError::External(e.into()))
+            });
+            let stream: datafusion::physical_plan::SendableRecordBatchStream = Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, rekeyed),
+            );
+            // Files of a chunk's rows, as an update writes them ([`chunk_rows`]): each finished (and its buffers let
+            // go) before the next is begun.
+            let params = WriteParams {
+                mode: WriteMode::Append,
+                max_rows_per_file: chunk_rows(),
+                ..Default::default()
+            };
+            let written = lance::dataset::InsertBuilder::new(Arc::new(ds))
+                .with_params(&params)
+                .execute_stream(stream)
+                .await;
+            // Nothing to carry: an empty append (refused or not) changes nothing.
+            if state.lock().unwrap().is_empty() {
+                return Ok(());
+            }
+            written?;
+            Ok(())
+        }
+    })
+    .await?;
+    Ok(std::mem::take(&mut *state.lock().unwrap()))
+}
+
+/// The rows of `b` (index rows of replaced files) that [`carry_facts`] carries, under their new file's key; each
+/// target once, however many replaced rows hold it.
+fn rekey_facts(
+    b: &RecordBatch,
+    targets: &HashMap<[u8; 16], usize>,
+    fresh: &[String],
+    carried: &std::sync::Mutex<HashMap<[u8; 16], usize>>,
+) -> Result<RecordBatch> {
+    let mut carried = carried.lock().unwrap();
+    let (mut keep, mut to) = (Vec::with_capacity(b.num_rows()), vec![]);
+    for row in fact_identities(b, "sources") {
+        let target = targets
+            .get(&row)
+            .copied()
+            .filter(|&f| carried.insert(row, f).is_none());
+        if let Some(f) = target {
+            to.push(fresh[f].as_str());
+        }
+        keep.push(target.is_some());
+    }
+    let out = arrow_select::filter::filter_record_batch(b, &arrow_array::BooleanArray::from(keep))?;
+    let at = out
+        .schema()
+        .index_of("data_file")
+        .context("no data_file column")?;
+    let mut cols = out.columns().to_vec();
+    cols[at] = Arc::new(StringArray::from_iter_values(to));
+    Ok(RecordBatch::try_new(out.schema(), cols)?)
+}
+
+/// The rows (by identity, with their file's place in `fresh`) the parts hold under the files `fresh`: what an
+/// update that carried rows to them ([`carry_facts`]) and then stopped left there, for the next to leave alone.
+async fn facts_present(parts: &[Dataset], fresh: &[String]) -> Result<HashMap<[u8; 16], usize>> {
+    let at: HashMap<&str, usize> = fresh
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
+    let mut out = HashMap::new();
+    for ds in parts {
+        for keys in fresh.chunks(500) {
+            let mut scan = ds.scan();
+            scan.filter(&in_list(keys))?.project(&FACT_IDENTITY)?;
+            let mut batches = scan.try_into_stream().await?;
+            while let Some(b) = batches.try_next().await? {
+                let files = crate::strings(&b, "data_file");
+                for (row, file) in fact_identities(&b, "sources").into_iter().zip(&files) {
+                    if let Some(&f) = at.get(file.as_str()) {
+                        out.insert(row, f);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Bring a scope's index up to date: drop rows of files no longer current, write the facts
 /// table's unindexed data files into `open`/`closed` a chunk at a time ([`Progress`]), rebuild the
 /// text and key indexes, then mark the files in `files` (the commit point of an index update).
@@ -2642,9 +3186,18 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             scope.namespace()
         );
     }
+    // Files the index marks that a table rewrite replaced (a compaction, a merge of the tail; or a file that gained
+    // deletes): their rows are carried to the files that hold the same rows now ([`carry_facts`]) rather than
+    // written again, when no earlier update is to be resumed.
+    let replaced: Vec<String> = held
+        .iter()
+        .filter(|k| !current.contains(*k))
+        .cloned()
+        .collect();
+    let carrying = progress.files().is_empty() && !replaced.is_empty() && !files.is_empty();
     // Rows of files that are gone or gained deletes must leave the index. Rows of files about
-    // to be added are cleared too, unless a recorded chunk wrote them, so an update that was
-    // interrupted before it recorded any is redone without duplicates.
+    // to be added are cleared too, unless a recorded chunk wrote them (or carried rows to them), so an update
+    // that was interrupted before it recorded any is redone without duplicates.
     let mut clear: Vec<String> = held
         .iter()
         .chain(&progress.files())
@@ -2657,18 +3210,23 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     clear.extend(
         files
             .iter()
-            .filter(|(k, _)| progress.written(k) == 0)
+            .filter(|(k, _)| progress.written(k) == 0 && !progress.carried())
             .map(|(k, _)| k.clone()),
     );
-    // Where the vectors of the rows about to be cleared are (`Reuse`): a rewritten or re-added file mostly
-    // carries the same facts. Only needed when there are files to write.
-    let mut before = vec![];
+    // The parts as they were before the clear below: what rows are carried from, and where the vectors of the rows
+    // about to be cleared are (`Reuse`: a rewritten or re-added file mostly carries the same facts). Only needed
+    // when there are files to write.
+    let (mut open_before, mut closed_before) = (None, None);
     if !files.is_empty() {
-        for part in [Part::Open, Part::Closed] {
-            before.extend(open_part(base, scope, part).await?);
-        }
+        open_before = open_part(base, scope, Part::Open).await?;
+        closed_before = open_part(base, scope, Part::Closed).await?;
     }
-    let reuse = Reuse::of(before, &clear).await?;
+    let before: Vec<Dataset> = open_before.iter().chain(&closed_before).cloned().collect();
+    // Carrying, most rows need no vector: found only once a chunk has rows to write.
+    let mut reuse = match carrying {
+        true => None,
+        false => Some(Reuse::of(before.clone(), &clear).await?),
+    };
     if !clear.is_empty() {
         store.check_fence()?;
         for part in PARTS {
@@ -2691,7 +3249,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             .filter(|k| current.contains(*k))
             .map(|k| rows.get(k).copied())
             .sum::<Option<u64>>()
-            .map(|n| n + resumed as u64);
+            .map(|n| n + resumed as u64 + progress.written(CARRIED) as u64);
         let mut indexed = 0;
         for part in [Part::Open, Part::Closed] {
             if let Some(d) = open_part(base, scope, part).await? {
@@ -2753,6 +3311,73 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         .flat_map(|(_, b)| b.iter())
         .map(|b| b.num_rows())
         .sum();
+    let fresh: Vec<String> = files.iter().map(|(k, _)| k.clone()).collect();
+    let place: HashMap<&str, usize> = fresh
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.as_str(), i))
+        .collect();
+    // The rows whose index rows are carried, by identity, with their file's place in `fresh`.
+    let mut carried: HashMap<[u8; 16], usize> = HashMap::new();
+    if carrying {
+        let t = std::time::Instant::now();
+        let (targets, fresh) = (
+            Arc::new(fact_carry_targets(&files)),
+            Arc::new(fresh.clone()),
+        );
+        store.check_fence()?;
+        let mut failed = None;
+        for (part, from) in [(Part::Open, &open_before), (Part::Closed, &closed_before)] {
+            if let Some(from) = from {
+                match carry_facts(
+                    from,
+                    &part.uri(base, scope),
+                    &replaced,
+                    fresh.clone(),
+                    targets.clone(),
+                )
+                .await
+                {
+                    Ok(c) => carried.extend(c),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        // The index dropped while its rows were carried (an erasure: its marks are gone), whether the carry got
+        // through or not: whatever was carried is deleted with the parts it would have made again, and the update
+        // stops; the next builds the index from the table.
+        if open_part(base, scope, Part::Files).await?.is_none() {
+            for part in [Part::Open, Part::Closed] {
+                remove_dir(&part.uri(base, scope)).await?;
+            }
+            anyhow::bail!(
+                "index of {}: dropped while its rows were carried; what was carried is deleted, and the next update \
+                 builds it again",
+                scope.namespace()
+            );
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        if !carried.is_empty() {
+            progress
+                .record(&[(CARRIED.to_string(), carried.len())], &parts)
+                .await?;
+        }
+        eprintln!(
+            "memstore: index of {}: carried {} of {total} rows from {} replaced files to {} new ones in {} ms",
+            scope.namespace(),
+            carried.len(),
+            replaced.len(),
+            fresh.len(),
+            t.elapsed().as_millis()
+        );
+    } else if progress.carried() {
+        carried = facts_present(&before, &fresh).await?;
+    }
     let (mut n_rows, mut reused) = (0, 0);
     for chunk in chunks(
         files.iter().map(|(k, b)| (k, b.as_slice())),
@@ -2765,7 +3390,26 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         // apply closures and supersession per reader.
         let (mut open_rows, mut closed_rows) = (vec![], vec![]);
         for (file, b) in &chunk {
-            let (l, n) = to_lance(file, b, &reuse).await?;
+            // The rows whose index rows were carried are left out.
+            let b = match carried.is_empty() {
+                true => b.clone(),
+                false => {
+                    let f = place[file.as_str()];
+                    let keep = arrow_array::BooleanArray::from_iter(
+                        fact_identities(b, "source_episodes")
+                            .iter()
+                            .map(|row| Some(carried.get(row) != Some(&f))),
+                    );
+                    arrow_select::filter::filter_record_batch(b, &keep)?
+                }
+            };
+            if b.num_rows() == 0 {
+                continue;
+            }
+            if reuse.is_none() {
+                reuse = Some(Reuse::of(before.clone(), &clear).await?);
+            }
+            let (l, n) = to_lance(file, &b, reuse.as_ref().unwrap()).await?;
             reused += n;
             let is_open = arrow_array::BooleanArray::from_iter(
                 (0..l.num_rows()).map(|i| Some(l.column(7).is_null(i))),
@@ -2774,6 +3418,11 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
             open_rows.push(arrow_select::filter::filter_record_batch(&l, &is_open)?);
             closed_rows.push(arrow_select::filter::filter_record_batch(&l, &not_open)?);
             n_rows += b.num_rows();
+        }
+        // Every row carried: nothing to write.
+        if open_rows.is_empty() {
+            progress.skip(&through(&chunk, |k| progress.written(k)));
+            continue;
         }
         store.check_fence()?;
         append_part(base, scope, Part::Open, open_rows, lance_schema()).await?;
@@ -2939,12 +3588,12 @@ impl Col {
     fn of(self, f: &Fact) -> Option<Lit> {
         match self {
             Col::Entity => Some(Lit::Str(f.entity.clone())),
-            Col::EntityType => f.entity_type.clone().map(Lit::Str),
-            Col::Predicate => Some(Lit::Str(f.predicate.clone())),
+            Col::EntityType => f.entity_type.as_deref().map(|t| Lit::Str(t.into())),
+            Col::Predicate => Some(Lit::Str(f.predicate.to_string())),
             Col::Value => Some(Lit::Str(f.value.clone())),
             Col::ValueNum => f.value_num.map(Lit::Num),
             Col::ValueTs => f.value_ts.map(Lit::Int),
-            Col::ValueRef => f.value_ref.clone().map(Lit::Str),
+            Col::ValueRef => f.value_ref.as_deref().map(|r| Lit::Str(r.into())),
             Col::ValidFrom => Some(Lit::Int(f.valid_from)),
             Col::ValidTo => f.valid_to.map(Lit::Int),
             Col::EKey => Some(Lit::Str(Key::Entity(&f.entity, &f.predicate).text())),
@@ -3299,10 +3948,14 @@ async fn index_distances(
         rows::ids(scan).await
     };
     let mut out: HashMap<u64, f32> = match by_index.await {
-        Ok(found) => found
-            .into_iter()
-            .filter_map(|(id, d)| d.map(|d| (id, d)))
-            .collect(),
+        Ok(mut found) => {
+            // The index's estimates replaced by the stored vectors' distances, as the vector list's are.
+            rerank::exact(ds, "vec", q, &mut found, None).await;
+            found
+                .into_iter()
+                .filter_map(|(id, d)| d.map(|d| (id, d)))
+                .collect()
+        }
         Err(e) => {
             eprintln!("memstore: keyword hits scored from their embeddings (vector index: {e:#})");
             HashMap::new()
@@ -3349,25 +4002,8 @@ fn decode_vecs(b: &RecordBatch) -> Result<Vec<Vec<f32>>> {
 /// data file and commit are each held once for many rows). A fact shared with the facts table's decoded rows is
 /// counted here in full, and not there ([`crate::fact_rows`]), so that it counts once.
 fn row_bytes(r: &FactRow) -> usize {
-    let f = &r.fact;
-    let opt = |s: &Option<String>| s.as_ref().map_or(0, |s| s.capacity());
     std::mem::size_of::<FactRow>()
-        // The fact's allocation, with the Arc's counts.
-        + std::mem::size_of::<Fact>()
-        + 16
-        + f.fact_id.capacity()
-        + f.entity.capacity()
-        + f.predicate.capacity()
-        + f.value.capacity()
-        + f.source_episodes.iter().map(|s| s.capacity() + 24).sum::<usize>()
-        + f.tags.iter().map(|s| s.capacity() + 24).sum::<usize>()
-        + opt(&f.quote)
-        + opt(&f.entity_type)
-        + opt(&f.value_type)
-        + opt(&f.value_ref)
-        + opt(&f.unit)
-        + opt(&f.cite)
-        + opt(&f.time_basis)
+        + crate::fact_rows::fact_heap_bytes(&r.fact)
         + r.vec.as_ref().map_or(0, |v| v.capacity() * 4)
         // The map entry and its Arc.
         + 48
@@ -3747,7 +4383,7 @@ pub async fn newest_versions(
                 let (approved, current, from, id) = vis.rank(&f, t);
                 (approved, current, from, id.to_string())
             };
-            let key = (f.entity, f.predicate);
+            let key = (f.entity, f.predicate.to_string());
             if !keys.contains(&key) {
                 continue;
             }
@@ -4293,6 +4929,7 @@ async fn warm_once(store: &Store, scope: &Scope, probes: bool) -> Result<()> {
             let mut scan = ds.scan();
             probe(scan.nearest("vec", q, 1)?);
             rows::ids(scan).await?;
+            rerank::build_later(ds, "vec");
         }
     }
     crate::priority::pause_for_reads().await;
@@ -4728,7 +5365,7 @@ async fn ranked(
         }
         let flat = match (signal, q) {
             (None, Some(q)) => {
-                probe(scan.nearest("vec", q, fetch)?);
+                probe(scan.nearest("vec", q, rerank::fetch(fetch))?);
                 // A part with no vector index is searched by its embeddings held in memory.
                 rows::nearest_flat(ds, "vec", q, fetch, filter.as_deref()).await?
             }
@@ -4743,14 +5380,20 @@ async fn ranked(
             (None, true) => "flat".to_string(),
             (None, false) => "vector".to_string(),
         };
+        let indexed = flat.is_none();
         let mut ids = match flat {
             Some(ids) => ids,
             None => rows::ids(scan).await?,
         };
         let unheld = rows::keep_held(ds, &mut ids);
+        // The index's candidates scored again by their stored vectors, the nearest `fetch` kept.
+        let reranked = match (signal, q) {
+            (None, Some(q)) if indexed => rerank::exact(ds, "vec", q, &mut ids, Some(fetch)).await,
+            _ => Default::default(),
+        };
         if let Ok(mut l) = slow.lists.lock() {
             l.push(format!(
-                "part {part} {how} {} ms {} rows{}",
+                "part {part} {how} {} ms {} rows{}{reranked}",
                 t.elapsed().as_millis(),
                 ids.len(),
                 match unheld {
@@ -5073,7 +5716,7 @@ async fn ranked(
     let superseded = |f: &Fact, newest: &HashMap<VersionKey, VersionRank>| {
         one(f)
             && newest
-                .get(&(f.entity.clone(), f.predicate.clone()))
+                .get(&(f.entity.clone(), f.predicate.to_string()))
                 .is_some_and(|(a, c, from, id)| (*a, *c, *from, id.as_str()) > vis.rank(f, rank_at))
     };
     // Looks up the keys of one-valued hits not looked up yet; returns how many hits are current.
@@ -5085,7 +5728,7 @@ async fn ranked(
             .unwrap()
             .values()
             .filter(|h| one(&h.fact))
-            .map(|h| (h.fact.entity.clone(), h.fact.predicate.clone()))
+            .map(|h| (h.fact.entity.clone(), h.fact.predicate.to_string()))
             .filter(|key| !looked_up.contains(key))
             .collect();
         if !todo.is_empty() {
@@ -5299,7 +5942,7 @@ async fn ranked(
             h.bm25 = keyword.iter().zip(h.signals).map(|((_, w), s)| w * s).sum();
             h.parts.similarity = h.distance.map(|d| (1.0 - d / 2.0).max(0.0));
             let by = newest
-                .get(&(h.fact.entity.clone(), h.fact.predicate.clone()))
+                .get(&(h.fact.entity.clone(), h.fact.predicate.to_string()))
                 .map(|(_, _, _, id)| id.clone())
                 .unwrap_or_default();
             missed.push(Miss {
@@ -5614,7 +6257,7 @@ async fn ranked(
         grouping.scan_ms += t.elapsed().as_secs_f64() * 1000.0;
         grouping.rows += rows.len();
         for (commit, f) in rows {
-            let key = (f.entity.clone(), f.predicate.clone());
+            let key = (f.entity.clone(), f.predicate.to_string());
             if crate::dream_name(&f)
                 || !vis.allows(&commit, &f, who, valid_at)
                 || filter.is_some_and(|flt| !flt.matches(&f))
@@ -5687,14 +6330,23 @@ async fn ranked(
         let free: HashSet<String> = linked.iter().map(|d| d.fact.fact_id.clone()).collect();
         let dups = std::mem::take(&mut h.group);
         // The facts its own sources cite join it first, not those of what it folded in.
-        let sources: HashSet<&String> = h.fact.source_episodes.iter().take(own).collect();
+        let sources: HashSet<&str> = h
+            .fact
+            .source_episodes
+            .iter()
+            .take(own)
+            .map(|s| s.as_str())
+            .collect();
         let mut more: Vec<(u8, usize, &Fact)> = about
             .get(&h.fact.entity)
             .into_iter()
             .flatten()
             .filter(|f| f.fact_id != h.fact.fact_id && !shown.contains(&f.fact_id))
             .filter_map(|f| {
-                let cited = f.source_episodes.iter().any(|e| sources.contains(e));
+                let cited = f
+                    .source_episodes
+                    .iter()
+                    .any(|e| sources.contains(e.as_str()));
                 let listed = f.predicate == h.fact.predicate;
                 let tier = match (cited, listed) {
                     (true, true) => 0,
@@ -5926,10 +6578,10 @@ fn forget_cached() {
 }
 
 /// Delete every index of namespace `ns` under the store's index location (fact and passage indexes, every
-/// layout and embedding model), and forget this process's open handles and cached vectors. Indexes are
-/// derived data: the next `update` rebuilds them from the tables. Used when memory is deleted for good
-/// (`memstore org delete`, `memstore users forget`), since a Lance dataset keeps deleted rows in older
-/// versions until it is compacted and cleaned up.
+/// layout and embedding model), forget this process's open handles and cached vectors, and remove its local copies
+/// of the vectors (`rerank`). Indexes are derived data: the next `update` rebuilds them from the tables. Used when
+/// memory is deleted for good (`memstore org delete`, `memstore users forget`, every erasure), since a Lance dataset
+/// keeps deleted rows in older versions until it is compacted and cleaned up.
 pub async fn drop_namespace_index(store: &Store, ns: &str) -> Result<()> {
     anyhow::ensure!(
         !ns.is_empty() && !ns.contains('/') && !ns.contains(".."),
@@ -5937,7 +6589,11 @@ pub async fn drop_namespace_index(store: &Store, ns: &str) -> Result<()> {
     );
     let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
     *TAIL_CACHE.lock().unwrap() = Default::default();
-    remove_dir(&dir).await
+    let removed = remove_dir(&dir).await;
+    // This process's local copies of its vectors (`rerank`) too, once nothing can read the index to copy it again,
+    // whether the index went or not.
+    rerank::forget_under(&dir)?;
+    removed
 }
 
 #[cfg(test)]

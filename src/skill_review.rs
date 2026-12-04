@@ -58,8 +58,62 @@ use crate::{Episode, Principal, Scope, Session, Store, now_micros};
 pub const PREFIX: &str = "repo-skills/";
 /// Where a skill an admin imported is kept: `imported-skills/<name>` ([`import`]).
 pub const IMPORTED: &str = "imported-skills/";
-/// The source an imported skill's versions are written under: `skill-import:<who imported it>:<name>`.
+/// The source an imported skill's versions are written under: `skill-import:<who imported it>:<name>`, and
+/// `skill-import:<who>:~<name>` for one kept under its importer's own key ([`own_key`]).
 pub const IMPORT_SOURCE: &str = "skill-import:";
+/// Where a skill imported under its importer's own name is kept, after [`IMPORTED`]: `~<who>/<name>`.
+const OWN: char = '~';
+
+/// Who reads a skill [`import`] writes. A person's own skill is theirs alone until they share it: a skill imported
+/// reaches every reader's agents (the client writes it where they load skills), so nobody's private, half-finished
+/// or duplicate skill is handed to the whole org unasked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Share {
+    /// The importer alone (`user:<who>`): what an import is unless it says otherwise.
+    Me,
+    /// A group of the org the importer is in, and the importer (`group:<g>`, `user:<who>`).
+    Group(String),
+    /// Everyone who reads the scope (`*`).
+    Org,
+}
+
+impl Share {
+    /// `me` (or nothing), `org`, or `group:<g>`.
+    pub fn parse(s: Option<&str>) -> std::result::Result<Self, String> {
+        match s.map(str::trim) {
+            None | Some("" | "me") => Ok(Share::Me),
+            Some("org") => Ok(Share::Org),
+            Some(other) => match other.strip_prefix("group:") {
+                Some(g) if crate::auth::is_acl_id(g) => Ok(Share::Group(g.to_string())),
+                _ => Err(format!("share is me, org or group:<name>, not {other:?}")),
+            },
+        }
+    }
+
+    /// The ACL a version of the skill is written with.
+    fn acl(&self, user: &str) -> Vec<String> {
+        match self {
+            Share::Me => vec![format!("user:{user}")],
+            Share::Group(g) => vec![format!("group:{g}"), format!("user:{user}")],
+            Share::Org => vec!["*".to_string()],
+        }
+    }
+
+    fn said(&self) -> String {
+        match self {
+            Share::Me => "me".into(),
+            Share::Group(g) => format!("group:{g}"),
+            Share::Org => "org".into(),
+        }
+    }
+}
+
+/// The key a skill `user` imports is kept under when it isn't one an import before kept under `imported-skills/<name>`:
+/// their own (`imported-skills/~<user>/<name>`), so a skill of theirs never shares a key, nor its versions, with
+/// another person's of the same name, which they may not read.
+fn own_key(user: &str, name: &str) -> String {
+    format!("{IMPORTED}{OWN}{}/{name}", crate::auth::norm_id(user))
+}
 /// Most skills one import takes.
 pub const MAX_IMPORT: usize = 50;
 /// Largest `SKILL.md` an import takes: what a repository's source reads ([`crate::sources`]' skills).
@@ -263,6 +317,10 @@ pub struct Skill {
     /// toward the repository's skill alone.
     #[serde(skip)]
     pub twin_repos: Vec<String>,
+    /// An imported skill kept under its importer's own key ([`own_key`]): who imported it. Who reads it is its
+    /// ACL's (only them, unless they shared it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 impl Skill {
@@ -294,15 +352,24 @@ impl Skill {
                 at,
                 body: text,
                 twin_repos: vec![],
+                owner: None,
             });
         }
         // Named by its key (what agents load it by, as the memory delivers it); its frontmatter's own name, where it
         // says another, is its title.
         if let Some(slug) = key.strip_prefix(IMPORTED) {
             let (name, description) = frontmatter(&text);
+            // `~<who>/<name>`: a person's own.
+            let (owner, slug) = match slug.strip_prefix(OWN).and_then(|o| o.split_once('/')) {
+                Some((who, name)) if !who.is_empty() && !name.is_empty() => {
+                    (Some(who.to_string()), name)
+                }
+                _ => (None, slug),
+            };
             return Some(Skill {
                 key: key.to_string(),
                 origin: Origin::Imported,
+                owner,
                 name: slug.to_string(),
                 title: name.filter(|n| n != slug),
                 description,
@@ -338,6 +405,7 @@ impl Skill {
             at,
             body: skill,
             twin_repos: vec![],
+            owner: None,
         })
     }
 
@@ -614,6 +682,11 @@ pub async fn find(
     if named.iter().any(|s| s.origin == Origin::Repo) {
         named.retain(|s| s.twin_repos.is_empty());
     }
+    // Of imported ones of the name, the reader's own first.
+    let (imported, mut named): (Vec<Skill>, Vec<Skill>) = named
+        .into_iter()
+        .partition(|s| s.origin == Origin::Imported);
+    named.extend(mine_first(imported, who));
     if named.len() > 1 {
         let keys: Vec<&str> = named.iter().map(|s| s.key.as_str()).collect();
         return Err(Ambiguous(format!(
@@ -936,6 +1009,8 @@ pub async fn versions(
 pub fn row(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
     json!({
         "key": s.key, "origin": s.origin, "name": s.name, "title": s.title, "repo": s.repo, "path": s.path,
+        // An imported skill kept under its importer's own key: who imported it (a reader reads it as they shared it).
+        "owner": s.owner,
         "description": s.description.as_deref().map(|d| cut(d, 200)),
         "graded": {"uses": g.uses, "succeeded": g.succeeded, "failed": g.failed, "last_used": g.last_used,
             "recent": g.recent},
@@ -1041,8 +1116,8 @@ pub struct PageFilter<'a> {
 }
 
 /// A page of a [`list`]: the rows `q` names (in their name, title, description or repository, any case), those
-/// needing attention only with `attention`, in the order the page groups them (a repository's, by repository, then
-/// the compiled ones; the most used first in each, then by name), `limit` of them from `offset`. With the totals the
+/// needing attention only with `attention`, the most used first whatever their source (then the most recently used,
+/// then by name), `limit` of them from `offset`. With the totals the
 /// tabs count: every skill, and those needing attention, of those `q` names. With `origin`, only that origin's, and
 /// with `source`, only that source's (a repository's `OWNER/REPO`, else the origin: `compiled`, `imported`). The count
 /// of each origin (`origin_totals`) is of every one `q` names; of each source (`source_totals`), of those of `origin`;
@@ -1111,22 +1186,10 @@ pub fn page(
         matched.retain(|r| needs_attention(r));
     }
     matched.sort_by(|a, b| {
-        let group = |r: &Value| {
-            (
-                r["origin"]
-                    .as_str()
-                    .and_then(Origin::parse)
-                    .map_or(u8::MAX, Origin::rank),
-                r["repo"].as_str().unwrap_or_default().to_string(),
-            )
-        };
-        group(a)
-            .cmp(&group(b))
-            .then_with(|| {
-                b["graded"]["uses"]
-                    .as_u64()
-                    .cmp(&a["graded"]["uses"].as_u64())
-            })
+        let graded = |r: &Value, k: &str| r["graded"][k].as_i64().unwrap_or(0);
+        graded(b, "uses")
+            .cmp(&graded(a, "uses"))
+            .then_with(|| graded(b, "last_used").cmp(&graded(a, "last_used")))
             .then_with(|| {
                 let shown = |r: &Value| {
                     r["title"]
@@ -1737,7 +1800,45 @@ pub fn import_name(path: &str, body: &str) -> Option<String> {
 pub async fn imported(session: &Session, store: &Store, who: &Principal) -> Result<Vec<Skill>> {
     // Every one, a repository skill's twin too: a repository's skill is on disk only in a checkout of it, and the copy
     // is what the agent loads everywhere else (a session in the repository counts toward the repository's alone).
-    skills_of(session, store, who, Some(Origin::Imported)).await
+    // One a name: what the client writes is a folder a name.
+    Ok(mine_first(
+        skills_of(session, store, who, Some(Origin::Imported)).await?,
+        who,
+    ))
+}
+
+/// Every version of document `key`, whoever may read it, newest first.
+fn versions_of(session: &Session, key: &str) -> Vec<String> {
+    session
+        .vis()
+        .document_versions(key)
+        .into_iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, ids)| ids.into_iter().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Of the imported skills of one name `who` reads, one: their own first ([`own_key`]), then one kept under
+/// `imported-skills/<name>`, then another person's they were shared. A person's own skill is never refused for a
+/// name another's has, so they may read both.
+fn mine_first(skills: Vec<Skill>, who: &Principal) -> Vec<Skill> {
+    let me = crate::auth::norm_id(who.user());
+    let rank = |s: &Skill| match &s.owner {
+        Some(o) if *o == me => 0,
+        None => 1,
+        Some(_) => 2,
+    };
+    let mut best: BTreeMap<String, Skill> = BTreeMap::new();
+    for s in skills {
+        let name = s.name.to_ascii_lowercase();
+        match best.get(&name) {
+            Some(b) if rank(b) <= rank(&s) => {}
+            _ => {
+                best.insert(name, s);
+            }
+        }
+    }
+    best.into_values().collect()
 }
 
 /// An imported skill's text as an agent loads it: its frontmatter names it by its key's name (what Claude Code
@@ -1804,13 +1905,21 @@ pub enum OnDuplicate {
     Import,
 }
 
-/// Imports `files` (each a `SKILL.md`'s path where it was, and its text) as skills everyone who reads `scope` reads,
-/// by `who`, who reads it (`admin` when they are an admin of it): each the newest version of `imported-skills/<name>` ([`import_name`]), unless it is
-/// the version there already. Answers what became of each: `imported` (new), `updated` (a new version),
-/// `unchanged`, and `refused` with why. Nothing is written where nothing is new. A skill someone else imported last
-/// is updated by an admin alone: a member's import reaches everyone's agents, so it never replaces another's. A skill
-/// the memory has already as another kind is refused, naming it, unless `on_duplicate` says to import it anyway
-/// ([`OnDuplicate`]).
+/// Imports `files` (each a `SKILL.md`'s path where it was, and its text) by `who`, who reads `scope` (`admin` when they
+/// are an admin of it), read by whom `share` says ([`Share`]): each the newest version of its key, unless it is the
+/// version there already. Answers what became of each: `imported` (new), `updated` (a new version, or the same one
+/// now read by whom `share` says), `unchanged`, and `refused` with why. Nothing is written where nothing is new.
+///
+/// **Its key.** The org's `imported-skills/<name>` where the newest version there is `who`'s, or nothing is there and
+/// the skill is shared with the org, or an admin shares the one there with the org again; else `who`'s own key
+/// ([`own_key`]), which no one else's skill shares. Who reads it is set on every version under its key at once,
+/// whoever wrote it, so a skill shared more narrowly than before is gone at once from whoever no longer reads it.
+///
+/// **Its name.** A skill shared (with a group, or the org) is refused where `who` reads another person's imported
+/// skill of that name: a member's import reaches everyone's agents, so it never stands beside or replaces another's
+/// (an admin updates one kept under `imported-skills/<name>`). A skill kept to oneself is never refused for a name: no
+/// one else reads it, and for its importer it comes before another's of its name ([`mine_first`]). A skill the memory
+/// has already as another kind is refused, naming it, unless `on_duplicate` says to import it anyway ([`OnDuplicate`]).
 pub async fn import(
     store: &Store,
     scope: &Scope,
@@ -1818,6 +1927,7 @@ pub async fn import(
     admin: bool,
     files: &[(String, String)],
     on_duplicate: OnDuplicate,
+    share: &Share,
 ) -> Result<Value> {
     if files.is_empty() || files.len() > MAX_IMPORT {
         return Err(Refused(format!(
@@ -1826,21 +1936,51 @@ pub async fn import(
         ))
         .into());
     }
+    // A group is shared with by its members (an admin, with any).
+    if let Share::Group(g) = share
+        && !admin
+        && !who.can_see(&[format!("group:{g}")])
+    {
+        return Err(Refused(format!(
+            "you aren't in group {g}: a skill is shared with a group of yours"
+        ))
+        .into());
+    }
+    let user = who.user().to_string();
+    // A server that doesn't identify its callers serves them all as one, who reads all of it: there is no one to keep
+    // a skill from, and no id to keep it for, so it is the scope's.
+    let share = match crate::auth::is_user_id(&user) {
+        true => share,
+        false => &Share::Org,
+    };
+    let acl = share.acl(&user);
     let session = store.pin(scope, crate::MAIN).await?;
     let now = now_micros();
-    // The skills of other kinds the importer reads, by the name an import is compared by.
+    // The skills of other kinds the importer reads, by the name an import is compared by, and the imported ones.
     let mut there: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut imported_there: BTreeMap<String, Vec<Skill>> = BTreeMap::new();
     for s in listed(&session, store, who, None, false).await? {
         if s.origin != Origin::Imported {
             there.entry(twin_key(&s.name)).or_default().push(json!({
                 "key": s.key, "origin": s.origin, "name": s.name, "repo": s.repo, "path": s.path,
             }));
+        } else {
+            imported_there
+                .entry(s.name.to_ascii_lowercase())
+                .or_default()
+                .push(s);
         }
     }
+    let mine = format!("{IMPORT_SOURCE}{user}:");
+    // Who imported a version is read as the engine: whether a key is someone's is never told to the caller.
+    let everything = Principal::from_parts("skill-import".into(), vec![]).reading_all();
     let mut duplicates = vec![];
     let (mut imported, mut updated, mut unchanged, mut refused) = (vec![], vec![], vec![], vec![]);
     let mut seen = BTreeSet::new();
     let mut eps = vec![];
+    // Each skill's versions there before, and what it was reported as, for who reads them to be set once its new
+    // version is written.
+    let mut keys: Vec<(Vec<String>, Value, bool)> = vec![];
     for (path, body) in files {
         let refuse = |why: &str| json!({"path": path, "why": why});
         if body.trim().is_empty() {
@@ -1890,43 +2030,105 @@ pub async fn import(
                 }
             }
         }
-        let key = format!("{IMPORTED}{name}");
-        let current = session.document(store, who, &key, None).await?;
-        let done = json!({"path": path, "name": name, "key": key});
-        match current {
-            Some((_, _, b)) if b == body.as_bytes() => {
-                unchanged.push(done);
+        // Its key. The org's `imported-skills/<name>` where it is the importer's (whoever reads it now), or free and
+        // the skill is shared with the org, or an admin shares one there with the org again; else the importer's own.
+        let shared_key = format!("{IMPORTED}{name}");
+        let own = own_key(&user, &name);
+        let shared_by = match versions_of(&session, &shared_key).first() {
+            Some(id) => Some(
+                session
+                    .episode_sources(store, &everything, std::slice::from_ref(id))
+                    .await?
+                    .remove(id)
+                    .map(|(src, _)| src)
+                    .unwrap_or_default(),
+            ),
+            None => None,
+        };
+        let shared_mine = shared_by.as_ref().is_some_and(|src| src.starts_with(&mine));
+        let key = if shared_mine {
+            shared_key.clone()
+        } else if !versions_of(&session, &own).is_empty() {
+            own.clone()
+        } else if *share == Share::Org
+            && (shared_by.is_none()
+                || (admin
+                    && session
+                        .document(store, who, &shared_key, None)
+                        .await?
+                        .is_some()))
+        {
+            shared_key.clone()
+        } else {
+            own.clone()
+        };
+        let source = match key == own {
+            true => format!("{IMPORT_SOURCE}{user}:{OWN}{name}"),
+            false => format!("{IMPORT_SOURCE}{user}:{name}"),
+        };
+        // Another person's skill of this name the importer reads: one shared stands beside it nowhere.
+        if *share != Share::Me {
+            let theirs: Vec<&Skill> = imported_there
+                .get(&name)
+                .into_iter()
+                .flatten()
+                .filter(|s| s.key != key)
+                .collect();
+            if let Some(t) = theirs.first() {
+                let by = match &t.owner {
+                    Some(o) => format!("{o} shared one"),
+                    None => "someone else imported one".to_string(),
+                };
+                refused.push(refuse(&format!(
+                    "{by} named {name} already: share yours under another name, or keep it to yourself"
+                )));
                 continue;
             }
-            Some((id, _, _)) => {
-                let mine = format!("{IMPORT_SOURCE}{}:", who.user());
-                let theirs = !admin
-                    && !session
-                        .episode_sources(store, who, std::slice::from_ref(&id))
-                        .await?
-                        .get(&id)
-                        .is_some_and(|(src, _)| src.starts_with(&mine));
-                if theirs {
-                    refused.push(refuse(&format!(
-                        "{name} was imported by someone else: an admin of the memory updates it"
-                    )));
-                    continue;
-                }
-                updated.push(done)
+        }
+        let current = session.document(store, who, &key, None).await?;
+        let done = json!({"path": path, "name": name, "key": key, "share": share.said()});
+        match current {
+            Some((_, _, b)) if b == body.as_bytes() => {
+                keys.push((versions_of(&session, &key), done, true));
+                continue;
             }
-            None => imported.push(done),
+            Some(_) => updated.push(done.clone()),
+            None => imported.push(done.clone()),
         }
         let mut ep = Episode::sourced(
-            &format!("{IMPORT_SOURCE}{}:{name}", who.user()),
+            &source,
             body.as_bytes(),
-            &["*"],
+            &acl.iter().map(String::as_str).collect::<Vec<_>>(),
         )
         .version_of(&key);
         ep.occurred_at = now;
         eps.push(ep);
+        keys.push((versions_of(&session, &key), done, false));
     }
     if !eps.is_empty() {
         store.commit(scope, who.user(), &eps, &[]).await?;
+    }
+    // Every version of each is read by whom `share` says, whoever wrote it: one read more narrowly than before is gone
+    // from the rest at once, its earlier versions with it.
+    for (before, done, same_words) in keys {
+        let targets: Vec<crate::AclTarget> =
+            before.into_iter().map(crate::AclTarget::Episode).collect();
+        let changed = match targets.is_empty() {
+            true => 0,
+            false => {
+                store
+                    .change_acl_all(scope, who.user(), &targets, &acl)
+                    .await?
+            }
+        };
+        if same_words {
+            match changed {
+                0 => unchanged.push(done),
+                _ => updated.push(done),
+            }
+        }
+    }
+    if !imported.is_empty() || !updated.is_empty() {
         crate::kept_answers::changed(&scope.namespace(), "skills imported");
     }
     Ok(json!({

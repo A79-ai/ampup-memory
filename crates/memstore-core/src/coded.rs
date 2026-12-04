@@ -3,14 +3,18 @@
 //! Every row of a summary run names every episode of the run's batch, comma-joined (`aggregates.episodes`), so a
 //! run's rows (one per item, element and flag) each carried the same list: on a large org that one column was most
 //! of the cached summaries (489 of 529 MB, 92,786 rows), and the run's aggregator and the element keys repeat too.
-//! An extraction record names its commit, its episode (each read writes a row per extractor, side by side) and its
-//! extractor (one model name on nearly every row): 210 of 249 MB of a large org's cached records (1.2M rows). The
-//! cache now holds such a column of a batch read from storage as a dictionary (each distinct value once, and a
-//! 4-byte key a row) when that is smaller ([`code`]), and its readers read it through [`Text`], which reads either.
+//! An extraction record names its commit, its episode (each read writes a row per extractor) and its extractor (one
+//! model name on nearly every row): 210 of 249 MB of a large org's cached records (1.2M rows). The cache now holds
+//! such a column of a batch read from storage as a dictionary (each distinct value once, and a 4-byte key a row)
+//! when that is smaller ([`code`]), and its readers read it through [`Text`], which reads either.
+//!
+//! The extraction records go further ([`HELD`]): each file is held as one batch, coded across the whole file, since
+//! an episode's records lie far apart in it; and the columns no reader of the cached records reads (when a record
+//! was written, what its read cost) are not held.
 //!
 //! Only the cache's copy is coded, as a load installs it: a rewrite, an erasure, a compaction and their checksums
-//! read the table's files from storage, as stored. Every row says what it said: a reader is handed the same values,
-//! in the same rows, and filters them exactly as before.
+//! read the table's files from storage, as stored, every column. Every row says what it said: a reader is handed the
+//! same values, in the same rows and order, and filters them exactly as before.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,17 +23,44 @@ use arrow_array::builder::StringBuilder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{
-    Array, DictionaryArray, Int32Array, RecordBatch, RecordBatchOptions, StringArray,
+    Array, ArrayRef, DictionaryArray, Int32Array, RecordBatch, RecordBatchOptions, StringArray,
 };
 
-/// The columns coded in the cache, by table. Each reader of them reads through [`Text`] ([`crate::strings`],
-/// [`crate::optional_strings`], [`crate::text`]): one that reads a column as a `StringArray` would find none.
-const CODED: [(&str, &[&str]); 2] = [
-    (crate::AGGREGATES, &["episodes", "aggregator", "key"]),
-    (
-        crate::EXTRACTIONS,
-        &["commit_id", "episode_id", "extractor"],
-    ),
+/// How the cache holds a table's batches read from storage: which text columns it codes, which columns it doesn't
+/// hold at all, and whether a file's batches are held as one.
+struct Held {
+    table: &'static str,
+    /// Coded where that is smaller ([`code_parts`]). Each reader of them reads through [`Text`]
+    /// ([`crate::strings`], [`crate::optional_strings`], [`crate::text`]): one that reads a column as a
+    /// `StringArray` would find none.
+    coded: &'static [&'static str],
+    /// Not held: no reader of the cached rows reads them (a reader asking finds no such column). They stay in
+    /// storage, where a rewrite, an erasure and a compaction read them. Never the first column, a batch's identity.
+    unheld: &'static [&'static str],
+    /// A file's batches held as one batch, its coded columns coded across the whole file: a value that recurs
+    /// far apart in the file is held once, not once in each 1,024-row batch the reader decodes it into.
+    whole: bool,
+}
+
+const HELD: [Held; 2] = [
+    Held {
+        table: crate::AGGREGATES,
+        coded: &["episodes", "aggregator", "key"],
+        unheld: &[],
+        whole: false,
+    },
+    // An extraction record's episode recurs once per extractor that read it, each read committed at its own time
+    // (the everyday extraction, a backfill, the skills compiler), so in a compacted file its rows lie hundreds of
+    // thousands of rows apart: coded a batch at a time, nearly every row's episode was a value of its own (75 of a
+    // large org's 124 MB of records, 1.2M rows). Every reader of the cached records ([`crate::Store::episode_reads`],
+    // the reads behind [`crate::Store::extracted`], arrivals) reads the commit, episode, extractor and facts alone:
+    // when a record was written and what its read cost (the tokens) are not held.
+    Held {
+        table: crate::EXTRACTIONS,
+        coded: &["commit_id", "episode_id", "extractor"],
+        unheld: &["recorded_at", "input_tokens", "output_tokens"],
+        whole: true,
+    },
 ];
 
 /// A text column as the table cache holds it: as stored, or coded ([`code`]).
@@ -82,14 +113,15 @@ pub fn text<'a>(b: &'a RecordBatch, col: &str) -> Option<Text<'a>> {
     b.column_by_name(col).and_then(|c| Text::of(c.as_ref()))
 }
 
-/// The batches of `files` a load read from storage (not those it kept from `kept`, the entry it began from), with
-/// table `name`'s [`CODED`] columns coded where that is smaller.
+/// The batches of `files` a load read from storage (not those it kept from `kept`, the entry it began from), held as
+/// table `name`'s [`HELD`] says: its coded columns coded where that is smaller, its unheld columns let go of, and a
+/// whole table's file as one batch.
 pub(crate) fn code(
     name: &str,
     files: &mut HashMap<String, Arc<Vec<RecordBatch>>>,
     kept: Option<&HashMap<String, Arc<Vec<RecordBatch>>>>,
 ) {
-    let Some((_, cols)) = CODED.iter().find(|(t, _)| *t == name) else {
+    let Some(held) = HELD.iter().find(|h| h.table == name) else {
         return;
     };
     for (key, batches) in files.iter_mut() {
@@ -99,7 +131,15 @@ pub(crate) fn code(
         {
             continue;
         }
-        let coded: Vec<Option<RecordBatch>> = batches.iter().map(|b| code_batch(b, cols)).collect();
+        let one = match held.whole && batches.len() > 1 {
+            true => whole_file(batches, held),
+            false => None,
+        };
+        if let Some(b) = one {
+            *batches = Arc::new(vec![b]);
+            continue;
+        }
+        let coded: Vec<Option<RecordBatch>> = batches.iter().map(|b| code_batch(b, held)).collect();
         if coded.iter().all(Option::is_none) {
             continue;
         }
@@ -113,64 +153,131 @@ pub(crate) fn code(
     }
 }
 
-/// `b` with each of `cols` it holds as stored coded, where that is smaller; None if none was.
-fn code_batch(b: &RecordBatch, cols: &[&str]) -> Option<RecordBatch> {
+/// The columns of `schema` the cache holds, by index: all but `held`'s unheld ones (never the first).
+fn held_columns(schema: &arrow_schema::Schema, held: &Held) -> Vec<usize> {
+    (0..schema.fields().len())
+        .filter(|&i| i == 0 || !held.unheld.contains(&schema.field(i).name().as_str()))
+        .collect()
+}
+
+/// `b` with `held`'s unheld columns let go of and each of its coded columns held as stored coded, where that is
+/// smaller; None if nothing changed.
+fn code_batch(b: &RecordBatch, held: &Held) -> Option<RecordBatch> {
     let schema = b.schema();
-    let mut fields: Vec<arrow_schema::Field> =
-        schema.fields().iter().map(|f| f.as_ref().clone()).collect();
-    let mut columns = b.columns().to_vec();
-    let mut changed = false;
-    for (i, f) in schema.fields().iter().enumerate() {
-        if !cols.contains(&f.name().as_str()) {
-            continue;
-        }
-        let Some(coded) = b.column(i).as_string_opt::<i32>().and_then(code_column) else {
-            continue;
+    let keep = held_columns(&schema, held);
+    let mut changed = keep.len() < schema.fields().len();
+    let mut fields = vec![];
+    let mut columns = vec![];
+    for i in keep {
+        let f = schema.field(i);
+        let coded = match held.coded.contains(&f.name().as_str()) {
+            true => b
+                .column(i)
+                .as_string_opt::<i32>()
+                .and_then(|s| code_parts(&[s])),
+            false => None,
         };
-        fields[i] = f.as_ref().clone().with_data_type(coded.data_type().clone());
-        columns[i] = Arc::new(coded);
-        changed = true;
+        match coded {
+            Some(c) => {
+                fields.push(f.clone().with_data_type(c.data_type().clone()));
+                columns.push(Arc::new(c) as ArrayRef);
+                changed = true;
+            }
+            None => {
+                fields.push(f.clone());
+                columns.push(b.column(i).clone());
+            }
+        }
     }
     if !changed {
         return None;
     }
+    batch(&schema, fields, columns, b.num_rows())
+}
+
+/// A file's `batches` as one batch, as `held` holds it: its coded columns coded across every batch (one set of
+/// values, where that is smaller), the rest of its held columns joined. None when its batches differ in their
+/// columns, or a column can't be joined.
+fn whole_file(batches: &[RecordBatch], held: &Held) -> Option<RecordBatch> {
+    let schema = batches.first()?.schema();
+    if batches.iter().any(|b| b.schema() != schema) {
+        return None;
+    }
+    let rows = batches.iter().map(RecordBatch::num_rows).sum();
+    let mut fields = vec![];
+    let mut columns = vec![];
+    for i in held_columns(&schema, held) {
+        let f = schema.field(i);
+        let parts: Vec<&dyn Array> = batches.iter().map(|b| b.column(i).as_ref()).collect();
+        let strings: Option<Vec<&StringArray>> = match held.coded.contains(&f.name().as_str()) {
+            true => parts.iter().map(|c| c.as_string_opt::<i32>()).collect(),
+            false => None,
+        };
+        let coded = strings.and_then(|s| code_parts(&s));
+        match coded {
+            Some(c) => {
+                fields.push(f.clone().with_data_type(c.data_type().clone()));
+                columns.push(Arc::new(c) as ArrayRef);
+            }
+            None => {
+                fields.push(f.clone());
+                columns.push(arrow_select::concat::concat(&parts).ok()?);
+            }
+        }
+    }
+    batch(&schema, fields, columns, rows)
+}
+
+/// A batch of `columns` under `fields`, with `schema`'s metadata.
+fn batch(
+    schema: &arrow_schema::Schema,
+    fields: Vec<arrow_schema::Field>,
+    columns: Vec<ArrayRef>,
+    rows: usize,
+) -> Option<RecordBatch> {
     RecordBatch::try_new_with_options(
         Arc::new(arrow_schema::Schema::new_with_metadata(
             fields,
             schema.metadata().clone(),
         )),
         columns,
-        &RecordBatchOptions::new().with_row_count(Some(b.num_rows())),
+        &RecordBatchOptions::new().with_row_count(Some(rows)),
     )
     .ok()
 }
 
-/// `s` with each distinct value once and a key a row; None unless that is smaller, or if it holds a null (the coded
-/// columns never do). A run's rows lie together, so a row is first compared with the one before it, and only a new
-/// value looked up.
-fn code_column(s: &StringArray) -> Option<DictionaryArray<Int32Type>> {
-    if s.null_count() > 0 {
+/// `parts`, one after another, as one dictionary column: each distinct value once and a key a row; None unless that
+/// is smaller than the parts as stored, or if any holds a null (the coded columns never do). A run's rows lie
+/// together, so a row is first compared with the one before it, and only a new value looked up.
+fn code_parts(parts: &[&StringArray]) -> Option<DictionaryArray<Int32Type>> {
+    if parts.iter().any(|s| s.null_count() > 0) {
         return None;
     }
+    let rows: usize = parts.iter().map(|s| s.len()).sum();
     let mut at: HashMap<&str, i32> = HashMap::new();
     let mut values: Vec<&str> = vec![];
-    let mut keys: Vec<i32> = Vec::with_capacity(s.len());
+    let mut keys: Vec<i32> = Vec::with_capacity(rows);
     let mut last: Option<(&str, i32)> = None;
-    for i in 0..s.len() {
-        let v = s.value(i);
-        let k = match last {
-            Some((l, k)) if l == v => k,
-            _ => *at.entry(v).or_insert_with(|| {
-                values.push(v);
-                values.len() as i32 - 1
-            }),
-        };
-        last = Some((v, k));
-        keys.push(k);
+    for s in parts {
+        for i in 0..s.len() {
+            let v = s.value(i);
+            let k = match last {
+                Some((l, k)) if l == v => k,
+                _ => *at.entry(v).or_insert_with(|| {
+                    values.push(v);
+                    values.len() as i32 - 1
+                }),
+            };
+            last = Some((v, k));
+            keys.push(k);
+        }
     }
     let bytes: usize = values.iter().map(|v| v.len()).sum();
-    let plain = s.value_data().len() + 4 * (s.len() + 1);
-    let coded = bytes + 4 * (values.len() + 1) + 4 * s.len();
+    let plain: usize = parts
+        .iter()
+        .map(|s| s.value_data().len() + 4 * (s.len() + 1))
+        .sum();
+    let coded = bytes + 4 * (values.len() + 1) + 4 * rows;
     if values.is_empty() || coded >= plain {
         return None;
     }

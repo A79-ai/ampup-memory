@@ -178,7 +178,7 @@ async fn add_fact(
     );
     crate::episode_types::check(&ep).map_err(|e| Invalid(format!("{e:#}")))?;
     let mut f = Fact::new(entity, predicate, value).from_episodes(&[&ep]);
-    f.quote = Some(value.chars().take(300).collect());
+    f.quote = Some(value.chars().take(300).collect::<String>().into());
     if let Some(at) = req["valid_from"].as_str() {
         let at =
             query::schema::parse_instant(at).map_err(|e| Invalid(format!("valid_from: {e}")))?;
@@ -251,20 +251,20 @@ async fn check(store: &Store, who: &Principal, scope: &Scope) -> Result<Value> {
     };
     let ids: Vec<String> = facts
         .iter()
-        .filter_map(|f| f.source_episodes.first().cloned())
+        .filter_map(|f| f.source_episodes.first().map(String::from))
         .collect();
     let sources = session.episode_sources(store, who, &ids).await?;
     let source_of = |f: &Fact| {
         f.source_episodes
             .first()
-            .and_then(|e| sources.get(e))
+            .and_then(|e| sources.get(e.as_str()))
             .map(|s| s.0.clone())
     };
     // Oldest first, one fact per value: the first account of each value stands for it.
     let mut by_key: BTreeMap<(String, String), Vec<&Fact>> = BTreeMap::new();
     for f in facts.iter().rev() {
         let at = by_key
-            .entry((f.entity.clone(), f.predicate.clone()))
+            .entry((f.entity.clone(), f.predicate.to_string()))
             .or_default();
         if !at
             .iter()
@@ -397,9 +397,13 @@ async fn list(
                 continue;
             }
             // The page's order and its cursor: by thing, attribute, then the pair.
-            let key = [&a.entity, &a.predicate, &a.fact_id, &b.fact_id]
-                .map(|s| s.as_str())
-                .join("\u{1f}");
+            let key = [
+                a.entity.as_str(),
+                a.predicate.as_str(),
+                a.fact_id.as_str(),
+                b.fact_id.as_str(),
+            ]
+            .join("\u{1f}");
             pairs.push((key, a, b));
         }
     }
@@ -409,7 +413,7 @@ async fn list(
     // Each group is what the caller may read of it: only the pairs whose both sides they read.
     let mut groups: Vec<(String, Vec<(&Fact, &Fact)>)> = vec![];
     for &(_, a, b) in &pairs {
-        let key = [&a.entity, &a.predicate].map(|s| s.as_str()).join("\u{1f}");
+        let key = [a.entity.as_str(), a.predicate.as_str()].join("\u{1f}");
         if let Some((_, g)) = groups.last_mut().filter(|(k, _)| *k == key) {
             g.push((a, b));
         } else {
@@ -471,7 +475,7 @@ async fn list(
     let eps: Vec<String> = page
         .iter()
         .flat_map(|(_, sides, _)| sides.iter())
-        .filter_map(|f| f.source_episodes.first().cloned())
+        .filter_map(|f| f.source_episodes.first().map(String::from))
         .collect();
     let sources = session.episode_sources(store, who, &eps).await?;
     crate::phases::mark("conflicts sources");
@@ -479,7 +483,7 @@ async fn list(
         let ep = f.source_episodes.first();
         json!({"fact_id": f.fact_id, "value": f.value, "since": f.valid_from,
             "since_day": crate::freshness::day(f.valid_from), "quote": f.quote,
-            "episode_id": ep, "source": ep.and_then(|e| sources.get(e)).map(|s| &s.0)})
+            "episode_id": ep, "source": ep.and_then(|e| sources.get(e.as_str())).map(|s| &s.0)})
     };
     let out: Vec<Value> = page
         .iter()
@@ -628,8 +632,7 @@ async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<
             if mask.true_count() == 0 {
                 continue;
             }
-            let b = arrow_select::filter::filter_record_batch(b, &mask)?;
-            out.extend(crate::decode_facts(&b, "source_episodes"));
+            out.extend(crate::decode_facts_where(b, "source_episodes", &mask)?);
         }
         Ok(out)
     })
@@ -776,10 +779,10 @@ async fn resolve(
     if kept.is_none() || restated.is_some() {
         let cited: Vec<&Episode> = episodes.iter().collect();
         let mut f = Fact::new(&fa.entity, &fa.predicate, &said).from_episodes(&cited);
-        f.quote = Some(said.chars().take(300).collect());
+        f.quote = Some(said.chars().take(300).collect::<String>().into());
         if let Some(k) = restated {
             f.source_episodes = k.source_episodes.clone();
-            f.source_episodes.push(ep.episode_id.clone());
+            f.source_episodes.push(ep.episode_id.as_str().into());
             f.quote = k.quote.clone();
         }
         f.valid_from = now;

@@ -306,7 +306,7 @@ impl<T> RowCache<T> {
         &self,
         ds: &Dataset,
         wanted: &std::collections::HashSet<&str>,
-        keys_of: impl Fn(&T) -> &[String],
+        keys_of: impl Fn(&T) -> &[crate::SharedStr],
     ) -> Option<Vec<(u64, Arc<T>)>> {
         if ds.manifest().uses_stable_row_ids() {
             return None;

@@ -45,6 +45,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 reqwest.workspace = true
 url.workspace = true
+arcstr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

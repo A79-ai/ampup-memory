@@ -12,7 +12,7 @@
 //! never shown, and is swept by the scope's next erasure), and forgetting a person erases what they asked.
 //! The log is read by whoever owns the catalog (`memstore qa-log`): questions are the askers' own words.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -21,8 +21,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::{
-    Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, Store, View, appended, now_micros,
-    optional_f64, optional_strings, split_list, strings, timestamps, ts,
+    Ledger, MAIN, OnConflict, Principal, QA_LOG, Scope, SharedStr, Store, View, appended,
+    now_micros, optional_f64, optional_strings, split_list, strings, timestamps, ts,
 };
 
 /// Longest question kept, in characters.
@@ -69,7 +69,8 @@ pub struct Logged {
     pub answer_id: String,
     pub asker: String,
     pub goal: Option<String>,
-    pub question: String,
+    /// Shared with the entry's other rows decoded at once (`Pool`): a session's every row repeats it.
+    pub question: SharedStr,
     pub answer: Option<String>,
     pub rating: Option<String>,
     pub cited: Vec<String>,
@@ -132,8 +133,11 @@ pub struct SessionPart {
     pub served_versions: BTreeMap<String, String>,
     /// What each advice lookup in it came to, its newest [`crate::advice_lookups::MAX`]: served, or why not
     /// (`crate::advice_lookups`).
+    ///
+    /// Each shared with the session's other rows decoded at once that hold it (`Pool`): every row of a session
+    /// holds every lookup made in it so far.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lookups: Vec<crate::advice_lookups::Lookup>,
+    pub lookups: Vec<Arc<crate::advice_lookups::Lookup>>,
     /// The pull requests it opened or pushed to, each with what later came of it (`crate::session_prs`): an outcome
     /// advice learns from before any model's reading.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -397,13 +401,13 @@ async fn checked_all(
                 .cited
                 .iter()
                 .filter_map(|id| seen.get(id))
-                .flat_map(|fact| fact.source_episodes.iter().cloned())
+                .flat_map(|fact| fact.source_episodes.iter().map(String::from))
                 .collect();
             Logged {
                 answer_id: uuid::Uuid::new_v4().to_string(),
                 asker: who.user().to_string(),
                 goal: f.goal.map(String::from),
-                question: f.question.to_string(),
+                question: f.question.into(),
                 answer: f.answer.map(String::from),
                 cited: f.cited.into_iter().collect(),
                 episodes: episodes.into_iter().collect(),
@@ -1274,7 +1278,8 @@ pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
 
 /// One row of the log as written, decoded.
 struct Row {
-    commit: String,
+    /// Shared by the rows of its commit ([`Pool`]).
+    commit: SharedStr,
     /// A session's final end (an agent's, discarded, empty), which outranks a later row that isn't one.
     final_end: bool,
     /// The session's PRs this row holds, when it holds any.
@@ -1313,38 +1318,94 @@ struct Decoded {
 static DECODED: std::sync::LazyLock<std::sync::Mutex<BTreeMap<String, Decoded>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Roughly how many bytes `l` holds: its text, its lists and its session part (serialized length).
-pub fn logged_bytes(l: &Logged) -> usize {
-    let opt = |o: &Option<String>| o.as_ref().map_or(0, |s| s.len());
-    std::mem::size_of::<Logged>()
-        + l.answer_id.len()
-        + l.asker.len()
-        + opt(&l.goal)
-        + l.question.len()
-        + opt(&l.answer)
-        + opt(&l.rating)
-        + l.cited
-            .iter()
-            .chain(&l.episodes)
-            .map(|s| s.len() + 24)
-            .sum::<usize>()
-        + opt(&l.kind)
-        + opt(&l.reward_reason)
-        + l.session
-            .as_ref()
-            .map_or(0, |p| serde_json::to_vec(p).map_or(0, |v| v.len()))
+/// The bytes an allocation of `n` bytes takes: the allocator's 16-byte size classes (none for none).
+fn alloc(n: usize) -> usize {
+    n.div_ceil(16) * 16
 }
 
-/// Roughly how many bytes decoded `rows` hold (every 20th row sized).
+fn string_bytes(s: &String) -> usize {
+    alloc(s.capacity())
+}
+
+fn opt_bytes(o: &Option<String>) -> usize {
+    o.as_ref().map_or(0, string_bytes)
+}
+
+fn strings_bytes(v: &[String], capacity: usize) -> usize {
+    alloc(capacity * std::mem::size_of::<String>()) + v.iter().map(string_bytes).sum::<usize>()
+}
+
+/// Roughly how many bytes `l` holds, as allocated: its own allocation (an `Arc`'s), its text and lists, and its
+/// share of what it holds with other rows ([`SharedStr::heap_share`], a shared lookup's bytes over its holders), so
+/// that summed over every row holding them they count once.
+pub fn logged_bytes(l: &Logged) -> usize {
+    alloc(16 + std::mem::size_of::<Logged>())
+        + string_bytes(&l.answer_id)
+        + string_bytes(&l.asker)
+        + opt_bytes(&l.goal)
+        + l.question.heap_share()
+        + opt_bytes(&l.answer)
+        + opt_bytes(&l.rating)
+        + strings_bytes(&l.cited, l.cited.capacity())
+        + strings_bytes(&l.episodes, l.episodes.capacity())
+        + opt_bytes(&l.kind)
+        + opt_bytes(&l.reward_reason)
+        + l.session.as_ref().map_or(0, session_bytes)
+}
+
+/// [`logged_bytes`] of a session's part, beyond its place in the entry.
+fn session_bytes(p: &SessionPart) -> usize {
+    let lookup = |k: &Arc<crate::advice_lookups::Lookup>| {
+        let own = alloc(16 + std::mem::size_of::<crate::advice_lookups::Lookup>())
+            + string_bytes(&k.moment)
+            + string_bytes(&k.outcome)
+            + opt_bytes(&k.key)
+            + opt_bytes(&k.own)
+            + opt_bytes(&k.beside)
+            + opt_bytes(&k.error);
+        own.div_ceil(Arc::strong_count(k))
+    };
+    opt_bytes(&p.harness)
+        + string_bytes(&p.arm)
+        + strings_bytes(&p.served, p.served.capacity())
+        + strings_bytes(&p.withheld, p.withheld.capacity())
+        + opt_bytes(&p.conversation)
+        + opt_bytes(&p.verdicts)
+        + strings_bytes(&p.acl, p.acl.capacity())
+        + opt_bytes(&p.ended_by)
+        + strings_bytes(&p.fires, p.fires.capacity())
+        + opt_bytes(&p.branch)
+        + json_bytes(&p.served_versions)
+        + alloc(p.lookups.capacity() * std::mem::size_of::<usize>())
+        + p.lookups.iter().map(lookup).sum::<usize>()
+        + json_bytes(&p.prs)
+        + opt_bytes(&p.thread)
+        + opt_bytes(&p.split)
+        + opt_bytes(&p.repo)
+        + strings_bytes(&p.skills, p.skills.capacity())
+        + json_bytes(&p.usage)
+}
+
+/// The rarer parts of a row (a map, PRs, usage) by their serialized length, near enough for what they hold; none
+/// for an empty one.
+fn json_bytes<T: Serialize>(v: &T) -> usize {
+    match serde_json::to_vec(v) {
+        Ok(j) if !matches!(&j[..], b"[]" | b"{}" | b"null") => j.len(),
+        _ => 0,
+    }
+}
+
+/// Roughly how many bytes decoded `rows` hold (every 20th row sized): the rows themselves and what each holds.
 fn rows_bytes(rows: &[Row]) -> usize {
     let mut sampled = (0, 0);
     for r in rows.iter().step_by(20) {
+        let review = r.review.as_ref().map_or(0, |(_, why)| string_bytes(why)) + json_bytes(&r.prs);
         sampled = (
             sampled.0 + 1,
-            sampled.1 + logged_bytes(&r.logged) + r.commit.len(),
+            sampled.1 + logged_bytes(&r.logged) + r.commit.heap_share() + review,
         );
     }
-    (sampled.1 * rows.len()).checked_div(sampled.0).unwrap_or(0)
+    std::mem::size_of_val(rows) + (sampled.1 * rows.len()).checked_div(sampled.0).unwrap_or(0)
 }
 
 /// What the decoded log holds, for the server's memory log: scopes, rows, the decoded rows' bytes (kept with the
@@ -1429,10 +1490,12 @@ async fn decoded(
         let _running = (unknown > 0)
             .then(|| crate::running::running(format!("qa_log decode {scope}: {unknown} rows")));
         let fresh = std::sync::atomic::AtomicUsize::new(0);
+        // One pool for every batch decoded now, dropped once they are: what it shares lives only in their rows.
+        let pool = std::sync::Mutex::new(Pool::default());
         let got = crate::running::cpu(unknown >= crate::running::CPU_ROWS, || {
             store.decoded(&ns, QA_LOG, &rows, KEEP, |b| {
                 fresh.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let rows = decode(std::slice::from_ref(b));
+                let rows = decode(std::slice::from_ref(b), &mut pool.lock().unwrap());
                 let bytes = rows_bytes(&rows);
                 (rows, bytes)
             })
@@ -1462,17 +1525,79 @@ async fn decoded(
     Ok(Arc::new(chunks))
 }
 
-/// Every row of the log, in the order written.
-fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
+/// Equal values held once by the rows of one decode ([`decoded`]: every batch it decodes, a whole log on a server's
+/// first read or after a rewrite). A session rewrites its row at every step, each row with the question it began with
+/// and every lookup made so far: a long session's rows held the same text and the same lookups again and again (a
+/// production deployment's log: 146k rows of 41k entries, about 4.3 KB a row). Rows of one commit share its id.
+#[derive(Default)]
+struct Pool {
+    /// Each entry's question as last decoded, by its id (hashed): compared rather than hashed, as it may be long.
+    questions: HashMap<u64, SharedStr>,
+    texts: HashSet<SharedStr>,
+    /// By when each began and how long it took, then compared whole.
+    lookups: HashMap<(i64, u64), Vec<Arc<crate::advice_lookups::Lookup>>>,
+}
+
+impl Pool {
+    fn question(&mut self, answer_id: &str, q: &str) -> SharedStr {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        answer_id.hash(&mut h);
+        let held = self.questions.entry(h.finish()).or_default();
+        if *held != q {
+            *held = SharedStr::from(q);
+        }
+        held.clone()
+    }
+
+    fn text(&mut self, s: &str) -> SharedStr {
+        if let Some(held) = self.texts.get(s) {
+            return held.clone();
+        }
+        let new = SharedStr::from(s);
+        self.texts.insert(new.clone());
+        new
+    }
+
+    fn lookups(
+        &mut self,
+        parsed: Vec<crate::advice_lookups::Lookup>,
+    ) -> Vec<Arc<crate::advice_lookups::Lookup>> {
+        // Into a vector of its own size: collected from `parsed` in place, it would keep that one's far larger buffer
+        // (a whole lookup per item) for a pointer per item.
+        let mut out = Vec::with_capacity(parsed.len());
+        for l in parsed {
+            let same = self.lookups.entry((l.at, l.ms)).or_default();
+            out.push(match same.iter().find(|held| ***held == l) {
+                Some(held) => held.clone(),
+                None => {
+                    let new = Arc::new(l);
+                    same.push(new.clone());
+                    new
+                }
+            });
+        }
+        out
+    }
+}
+
+/// `v` in an allocation of its own length: a list parsed or split grows by doubling, and a decoded row keeps it.
+fn exact<T>(mut v: Vec<T>) -> Vec<T> {
+    v.shrink_to_fit();
+    v
+}
+
+/// Every row of the log, in the order written, sharing what repeats through `pool`.
+fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
     let mut out = vec![];
     for b in rows.iter() {
         let s = |c: &str| strings(b, c);
         let o = |c: &str| optional_strings(b, c);
         let (commit, id, asker, question, cited, episodes) = (
-            s("commit_id"),
+            crate::text(b, "commit_id").expect("commit_id"),
             s("answer_id"),
             s("asker"),
-            s("question"),
+            crate::text(b, "question").expect("question"),
             s("cited"),
             s("episodes"),
         );
@@ -1499,7 +1624,7 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
         for i in 0..n {
             let at = at[i].unwrap_or_default();
             out.push(Row {
-                commit: commit[i].clone(),
+                commit: pool.text(commit.value(i)),
                 final_end: kind[i].as_deref() == Some("session")
                     && ended[i].is_some()
                     && ended_by[i]
@@ -1518,11 +1643,11 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
                     answer_id: id[i].clone(),
                     asker: asker[i].clone(),
                     goal: g[i].clone(),
-                    question: question[i].clone(),
+                    question: pool.question(&id[i], question.value(i)),
                     answer: answer[i].clone(),
                     rating: rating[i].clone(),
-                    cited: split_list(&cited[i]),
-                    episodes: split_list(&episodes[i]),
+                    cited: exact(split_list(&cited[i])),
+                    episodes: exact(split_list(&episodes[i])),
                     asked_at: asked[i].unwrap_or_default(),
                     kind: kind[i].clone(),
                     reward: reward[i],
@@ -1531,37 +1656,45 @@ fn decode(rows: &[arrow_array::RecordBatch]) -> Vec<Row> {
                     session: (kind[i].as_deref() == Some("session")).then(|| SessionPart {
                         harness: harness[i].clone(),
                         arm: arm[i].clone().unwrap_or_else(|| "advice".into()),
-                        served: served[i].as_deref().map(split_list).unwrap_or_default(),
-                        withheld: withheld[i].as_deref().map(split_list).unwrap_or_default(),
+                        served: exact(served[i].as_deref().map(split_list).unwrap_or_default()),
+                        withheld: exact(withheld[i].as_deref().map(split_list).unwrap_or_default()),
                         conversation: conversation[i].clone(),
                         ended_at: ended[i],
                         verdicts: verdicts[i].clone(),
-                        acl: acl[i].as_deref().map(split_list).unwrap_or_default(),
+                        acl: exact(acl[i].as_deref().map(split_list).unwrap_or_default()),
                         ended_by: ended_by[i].clone(),
-                        fires: fires[i]
-                            .as_deref()
-                            .and_then(|f| serde_json::from_str(f).ok())
-                            .unwrap_or_default(),
+                        fires: exact(
+                            fires[i]
+                                .as_deref()
+                                .and_then(|f| serde_json::from_str(f).ok())
+                                .unwrap_or_default(),
+                        ),
                         branch: branch[i].clone(),
                         served_versions: served_versions[i]
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok())
                             .unwrap_or_default(),
-                        lookups: lookups[i]
-                            .as_deref()
-                            .and_then(|v| serde_json::from_str(v).ok())
-                            .unwrap_or_default(),
-                        prs: prs[i]
-                            .as_deref()
-                            .and_then(|v| serde_json::from_str(v).ok())
-                            .unwrap_or_default(),
+                        lookups: pool.lookups(
+                            lookups[i]
+                                .as_deref()
+                                .and_then(|v| serde_json::from_str(v).ok())
+                                .unwrap_or_default(),
+                        ),
+                        prs: exact(
+                            prs[i]
+                                .as_deref()
+                                .and_then(|v| serde_json::from_str(v).ok())
+                                .unwrap_or_default(),
+                        ),
                         thread: thread[i].clone(),
                         split: split[i].clone(),
                         repo: repo[i].clone(),
-                        skills: skills[i]
-                            .as_deref()
-                            .and_then(|v| serde_json::from_str(v).ok())
-                            .unwrap_or_default(),
+                        skills: exact(
+                            skills[i]
+                                .as_deref()
+                                .and_then(|v| serde_json::from_str(v).ok())
+                                .unwrap_or_default(),
+                        ),
                         usage: usage[i]
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok()),
@@ -1869,7 +2002,7 @@ impl StoreQaLog for Store {
                 ("answer_id", col(&|l| l.answer_id.clone())),
                 ("asker", col(&|l| l.asker.clone())),
                 ("goal", opt(&|l| l.goal.clone())),
-                ("question", col(&|l| l.question.clone())),
+                ("question", col(&|l| l.question.to_string())),
                 ("answer", opt(&|l| l.answer.clone())),
                 ("rating", opt(&|l| l.rating.clone())),
                 ("cited", col(&|l| l.cited.join(","))),

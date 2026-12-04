@@ -120,11 +120,11 @@ async fn entry(
     // What only the decision's facts cite: a read that names one of these served what the decision published.
     let old_eps: HashSet<&str> = old
         .iter()
-        .flat_map(|f| f.source_episodes.iter().map(String::as_str))
+        .flat_map(|f| f.source_episodes.iter().map(|s| s.as_str()))
         .collect();
     let marks: HashSet<&str> = new
         .iter()
-        .flat_map(|f| f.source_episodes.iter().map(String::as_str))
+        .flat_map(|f| f.source_episodes.iter().map(|s| s.as_str()))
         .filter(|e| !old_eps.contains(e))
         .collect();
     let mut first: Option<&audit::Entry> = None;

@@ -8,7 +8,8 @@
 //!   (`imported`) and from which import sources (`imports`, `import:<label>`: `crate::runs::import`);
 //! - **served in**: the sessions it was served in since, each with where in the session it was handed (`start`,
 //!   `prompt`, `stuck`, …), whether the judge found it helped, and how the session went, by the same order of who
-//!   said so.
+//!   said so; `recalled` when it was never routed there and only its learned preferences were passed on (with a
+//!   session's first ask, where they bear on its task: [`crate::advice::own_preferences`]).
 //!
 //! A note an org admin wrote rather than learned from runs (`crate::advice::write_admin`) says so: `written_by`, with
 //! the label they gave where it came from.
@@ -33,9 +34,10 @@
 //! read, each trail counting the rest it left out in `cut`: a list shows the newest few, and a read of the lesson
 //! (`key`) the rest, from the same kept answer.
 //!
-//! Counted as the Advice page counts (`/browse {op: "advice_usage"}`): `"days"?: <1 to 3650>` counts only the runs
-//! and sessions asked in the last that many days (all of them when absent), by the same cut `advice_usage` makes, so
-//! a lesson's runs, sessions served and helped, its trails and the `groups` summed from them are that window's.
+//! Counted as the Advice page counts (`/browse {op: "advice_usage"}`): `"days"?: <1 to 3650>` counts only the
+//! sessions asked in the last that many days (all of them when absent), by the same cut `advice_usage` makes, so a
+//! lesson's sessions served and helped, its served-in trail and the `groups` summed from them are that window's. The
+//! runs a lesson was learned from are every one of them, whatever the window: they are where the note came from.
 //! `"as_usage": true` reads the notes `advice_usage` lists: the team's and the reader's own (for a reader of
 //! everyone's, every person's own, so an org's admins and the platform's operator see what the org learned without
 //! naming anyone), or `person`'s own in their place (an admin's view of someone), leaving out conversation
@@ -941,7 +943,8 @@ fn lesson(
     let readable = |asker: &str| reader.every_session || norm_id(asker.trim()) == me;
 
     // Learned from: each run or session the situation's runs came from (a session's graded requests are runs of
-    // it, `<session>#<offset>`), with how its runs went.
+    // it, `<session>#<offset>`), with how its runs went. Every one of them, whatever the window: the note was learned
+    // from them all, and a note rewritten today from runs of last month would read as learned from none.
     let by_id = &trails.by_id;
     let mut sources: BTreeMap<&str, (Vec<Option<bool>>, Vec<&'static str>)> = BTreeMap::new();
     for run in runs.get(untagged).into_iter().flatten().copied() {
@@ -949,10 +952,6 @@ fn lesson(
             Some((id, at)) => (id, at.parse::<usize>().ok()),
             None => (run, None),
         };
-        // In a window, only the runs asked in it (one no longer in the log has no time: left out of a window).
-        if since > 0 && by_id.get(id).is_none_or(|l| l.asked_at < since) {
-            continue;
-        }
         let e = sources.entry(id).or_default();
         let (right, by) = by_id
             .get(id)
@@ -1040,11 +1039,18 @@ fn lesson(
             served_hidden += 1;
             continue;
         }
-        // Where in the session it was handed: the first lookup that served it.
-        let first = s.lookups.iter().find(|k| {
-            crate::advice_lookups::outcome::served(&k.outcome)
-                && (k.key.as_deref() == Some(&l.key) || k.beside.as_deref() == Some(&l.key))
-        });
+        // Where in the session it was handed: the first lookup that routed it there, else the first that only passed
+        // on its learned preferences (`recalled`: handed with a session's first ask, not routed to its task, so the
+        // trail says so rather than calling the lesson served).
+        let handed = |routed: bool| {
+            s.lookups.iter().find(|k| {
+                crate::advice_lookups::outcome::served(&k.outcome)
+                    && (k.outcome == crate::advice_lookups::outcome::RECALLED) != routed
+                    && (k.key.as_deref() == Some(&l.key) || k.beside.as_deref() == Some(&l.key))
+            })
+        };
+        let routed = handed(true);
+        let first = routed.or_else(|| handed(false));
         let prs: Vec<Value> = s
             .prs
             .iter()
@@ -1059,6 +1065,7 @@ fn lesson(
             "question": cut(&x.question),
             "at": first.map_or(x.asked_at, |k| k.at),
             "moment": first.map(|k| k.moment.as_str()),
+            "recalled": first.is_some() && routed.is_none(),
             "harness": s.harness,
             "applied": n.and_then(|n| n["applied"].as_bool()),
             "helped": did_help,
@@ -1130,6 +1137,14 @@ fn lesson(
     // A note an org admin wrote rather than one learned from runs: where they said it came from.
     if let Some((label, at)) = &l.admin {
         v["written_by"] = json!({"admin": true, "label": label, "at": at});
+    }
+    // A note a repository seeded from its documents rather than one learned from runs: which repository.
+    if let Some(repo) = &l.seeded {
+        v["seeded_from"] = json!({"repo": repo});
+    }
+    // What last wrote the note, beside its date (`learned_at`, that write's version).
+    if let Some(w) = &l.wrote {
+        v["wrote"] = json!({"by": w.by, "at": w.at, "runs": w.runs});
     }
     Some(v)
 }

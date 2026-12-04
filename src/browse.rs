@@ -105,7 +105,7 @@ pub struct Reader<'a> {
 
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
 /// `other`, never the caller's own text. `home` and `scopes` the server answers itself; the rest [`run`] does.
-const OPS: [&str; 13] = [
+const OPS: [&str; 14] = [
     "home",
     "scopes",
     "facts",
@@ -119,6 +119,7 @@ const OPS: [&str; 13] = [
     "branches",
     "schema",
     "savings",
+    "landing",
 ];
 
 /// A `/browse` request's op as a metric's label ([`OPS`]); a request naming none is an `ls`, as [`run`] takes it.
@@ -233,6 +234,9 @@ pub async fn run(
         // What each source taught the memory: its episodes, the facts drawn from them and the entities they are
         // about (`crate::learned_from`).
         "sources" => crate::learned_from::run(store, session, who, req).await,
+        // What the caller's own sessions taught as they land: for a page watching a first index arrive
+        // (`crate::landing`).
+        "landing" => crate::landing::run(store, session, who, req).await,
         "episode" => {
             let id = req["id"]
                 .as_str()
@@ -420,7 +424,11 @@ impl Narrow {
                     self.from.iter().any(|p| s.starts_with(p.as_str()))
                 })
             });
-            facts.retain(|f| f.source_episodes.iter().any(|e| from.contains_key(e)));
+            facts.retain(|f| {
+                f.source_episodes
+                    .iter()
+                    .any(|e| from.contains_key(e.as_str()))
+            });
         }
         if let Some(user) = &self.by {
             let log = crate::qa_log::list(store, session.scope(), None).await?;
@@ -1690,16 +1698,26 @@ fn session_of(rest: &str) -> &str {
 }
 
 /// A note's or a session's title: its first line that says something, at most 90 characters.
-fn title(text: &str) -> String {
-    let line = text
+pub(crate) fn title(text: &str) -> String {
+    // A session's record opens with `Session <id>`, then its `Task:`: the task is what names it.
+    let task = text
         .lines()
-        .map(|l| l.trim().trim_start_matches('#').trim())
-        .map(|l| {
-            l.strip_prefix("User:")
-                .or(l.strip_prefix("Task:"))
-                .unwrap_or(l)
-                .trim()
-        })
+        .take(8)
+        .find_map(|l| l.trim().strip_prefix("Task:"))
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let line = task
+        .into_iter()
+        .chain(
+            text.lines()
+                .map(|l| l.trim().trim_start_matches('#').trim())
+                .map(|l| {
+                    l.strip_prefix("User:")
+                        .or(l.strip_prefix("Task:"))
+                        .unwrap_or(l)
+                        .trim()
+                }),
+        )
         .find(|l| !l.is_empty())
         .unwrap_or_default();
     let mut title: String = line.chars().take(90).collect();

@@ -22,22 +22,172 @@
 //! one is held by either is that one, so a row held by both is held once. The pool only ever hands a decoder a fact
 //! equal to the one it just decoded itself, never answers a read, and keeps nothing alive (its entries are weak):
 //! each holder keeps its own invalidation, and every reader its own filters, exactly as before.
+//!
+//! Once every batch of a data file is decoded, the table cache's copy of them lets go of their quote and cite (a
+//! large org's were 135 of its 383 MB of cached facts), read from the decoded rows instead ([`Store::shed_facts`]):
+//! each such batch's rows are kept for as long as the batch is (by its schema, which only it holds: [`shed_rows`]),
+//! so it never outlives them, and every read of one gets the rows a read of the whole batch would ([`decode_facts`],
+//! [`crate::decode_facts_where`], [`restored`]). The other columns stay, for the readers that read them in place
+//! (the publication check, the cited-episode scans, the tallies). Past the budget, a scope's batches get their
+//! quote and cite back before its decoded rows go ([`Store::unshed_facts`]). A file rewritten (an erasure, a
+//! retention pass, a compaction) is a new file key read into new batches, never answered from an older decode.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use arrow_array::{Array, RecordBatch};
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, StringArray};
+use arrow_schema::{DataType, Schema, SchemaRef};
 
+use crate::resident::{batch_id, is_shed};
 use crate::{Fact, Store, decode_facts};
+
+/// The columns a cached facts batch lets go of once decoded ([`Store::shed_facts`]): read only by a whole read of a
+/// row ([`decode_facts`]) and the search index's build (handed [`restored`] batches), never in place.
+const SHED: [&str; 2] = ["quote", "cite"];
+
+/// A facts batch the table cache keeps without its [`SHED`] columns: its decoded rows, for as long as the batch is
+/// held by anyone.
+struct Shed {
+    /// The batch's own schema, held weakly: the entry goes once no batch holds it, and its address (the entry's key)
+    /// is never reused while the entry is kept.
+    schema: Weak<Schema>,
+    /// The batch's identity ([`batch_id`]): a batch made from it (a filter, a slice) shares its schema, not this.
+    id: usize,
+    rows: Arc<Vec<DecodedFact>>,
+    /// The batch's schema with every column, as stored.
+    full: SchemaRef,
+}
+
+/// Every facts batch kept without its [`SHED`] columns, by the address of its schema.
+static SHED_ROWS: std::sync::LazyLock<Mutex<HashMap<usize, Shed>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn schema_key(b: &RecordBatch) -> usize {
+    Arc::as_ptr(&b.schema()) as *const () as usize
+}
+
+/// The decoded rows of `b`, a facts batch the table cache let go of its quote and cite of ([`Store::shed_facts`]);
+/// None for a batch with every column. A batch made from one (filtered, sliced, projected) is not one: read it whole,
+/// or with [`crate::decode_facts_where`]. Rather than read such a batch as if it had no quotes (a quote decides
+/// what a reader who forgot its sentence is kept from), this panics.
+pub fn shed_rows(b: &RecordBatch) -> Option<Arc<Vec<DecodedFact>>> {
+    held(b).map(|(rows, _)| rows)
+}
+
+/// [`shed_rows`], with the batch's schema as stored. A miss panics once the registry's lock is let go of, so it is
+/// never poisoned.
+fn held(b: &RecordBatch) -> Option<(Arc<Vec<DecodedFact>>, SchemaRef)> {
+    if !is_shed(b) {
+        return None;
+    }
+    Some(lookup(b).expect(
+        "a facts batch without its quote and cite is read only as the table cache holds it",
+    ))
+}
+
+/// The registry's entry for `b`, a batch without its [`SHED`] columns: its rows and its schema as stored.
+fn lookup(b: &RecordBatch) -> Option<(Arc<Vec<DecodedFact>>, SchemaRef)> {
+    SHED_ROWS
+        .lock()
+        .unwrap()
+        .get(&schema_key(b))
+        .filter(|s| s.id == batch_id(b) && s.rows.len() == b.num_rows())
+        .map(|s| (s.rows.clone(), s.full.clone()))
+}
+
+/// Drops the entries of the batches no one holds any more.
+fn sweep_shed() {
+    SHED_ROWS
+        .lock()
+        .unwrap()
+        .retain(|_, s| s.schema.strong_count() > 0);
+}
+
+/// `b` with every column ([`SHED`]'s from its decoded rows): the batch as stored, of the same identity. None when it
+/// can't be put together (never expected).
+fn try_restore(b: &RecordBatch) -> Option<RecordBatch> {
+    if !is_shed(b) {
+        return Some(b.clone());
+    }
+    let (rows, full) = lookup(b)?;
+    let column = |name: &str| -> ArrayRef {
+        if let Some(c) = b.column_by_name(name) {
+            return c.clone();
+        }
+        let of = |f: &Fact| match name {
+            "quote" => f.quote.clone(),
+            _ => f.cite.clone(),
+        };
+        Arc::new(rows.iter().map(|(_, f)| of(f)).collect::<StringArray>())
+    };
+    let columns = full
+        .fields()
+        .iter()
+        .map(|f| column(f.name().as_str()))
+        .collect();
+    RecordBatch::try_new_with_options(
+        full.clone(),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(b.num_rows())),
+    )
+    .ok()
+}
+
+/// [`try_restore`], for a reader of the columns in place: a batch that can't be restored panics, as [`shed_rows`]
+/// does, rather than be read as if it had no quotes.
+fn restore(b: &RecordBatch) -> RecordBatch {
+    try_restore(b)
+        .expect("a facts batch without its quote and cite is restored only as the cache holds it")
+}
+
+/// `batches` (a data file's, as the table cache holds them) with every column: for a reader that reads the columns
+/// in place, as the search index's build does.
+pub(crate) fn restored(batches: &Arc<Vec<RecordBatch>>) -> Arc<Vec<RecordBatch>> {
+    if !batches.iter().any(is_shed) {
+        return batches.clone();
+    }
+    Arc::new(batches.iter().map(restore).collect())
+}
+
+/// `b` without its [`SHED`] columns, its rows `rows` kept for as long as it is; None when it holds none of them as
+/// text, or is without them already.
+fn shed(b: &RecordBatch, rows: &Arc<Vec<DecodedFact>>) -> Option<RecordBatch> {
+    let schema = b.schema();
+    let text = |n: &str| {
+        schema
+            .field_with_name(n)
+            .is_ok_and(|f| f.data_type() == &DataType::Utf8)
+    };
+    if is_shed(b) || rows.len() != b.num_rows() || !SHED.iter().all(|n| text(n)) {
+        return None;
+    }
+    let keep: Vec<&str> = schema
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .filter(|n| !SHED.contains(n))
+        .collect();
+    let out = crate::resident::shed(b, &keep)?;
+    SHED_ROWS.lock().unwrap().insert(
+        schema_key(&out),
+        Shed {
+            schema: Arc::downgrade(&out.schema()),
+            id: batch_id(&out),
+            rows: rows.clone(),
+            full: schema,
+        },
+    );
+    Some(out)
+}
 
 /// One row of the facts table as stored: the commit that wrote it, and its fact as written (no reader's view of it).
 pub type DecodedFact = (Arc<str>, Arc<Fact>);
 
 /// Every fact decoded from a row of the facts table or of the search index and held by someone now, by a hash of what
 /// tells one row from another (its commit, id and end), held weakly ([`share`]). A dead entry still pins its fact's
-/// allocation (not its strings, about 400 bytes), so they are swept: once there are twice as many entries as were live
+/// allocation (not its strings, 256 bytes), so they are swept: once there are twice as many entries as were live
 /// at the last sweep, and at a memory report that finds more than a tenth of them dead.
 struct Pool {
     by: HashMap<u64, Weak<Fact>>,
@@ -138,18 +288,19 @@ impl FactRows {
     }
 }
 
-/// One batch decoded: its columns (held weakly, so their addresses are never reused while this is kept), its rows,
-/// and roughly how many bytes those hold.
+/// One batch decoded: its first column (held weakly, so its address, the batch's identity, is never reused while
+/// this is kept), its rows, and roughly how many bytes those hold.
 struct Chunk {
-    columns: Vec<Weak<dyn Array>>,
+    anchor: Option<Weak<dyn Array>>,
     rows: Arc<Vec<DecodedFact>>,
     bytes: usize,
 }
 
 impl Chunk {
-    /// Whether the batch it was decoded from is still held by someone (the table cache, a reader).
+    /// Whether the batch it was decoded from is still held by someone (the table cache, a reader), with every column
+    /// or without its quote and cite.
     fn live(&self) -> bool {
-        self.columns.first().is_some_and(|c| c.strong_count() > 0)
+        self.anchor.as_ref().is_some_and(|c| c.strong_count() > 0)
     }
 }
 
@@ -157,7 +308,7 @@ impl Chunk {
 /// (held weakly) with what it was answered.
 #[derive(Default)]
 struct Decoded {
-    chunks: HashMap<Vec<usize>, Chunk>,
+    chunks: HashMap<usize, Chunk>,
     last: Option<(Weak<Vec<RecordBatch>>, Arc<FactRows>)>,
     /// When it was last read, on [`Held::clock`]: past the budget the least recent go first.
     used: u64,
@@ -194,13 +345,15 @@ impl Held {
 
     /// Drops the batches no one holds any more, then, past the budget ([`budget`]), the decoded rows of the scopes read
     /// least recently, never `keep`'s (the one being read): a scope bigger than the budget alone is kept and logged.
-    fn trim(&self, keep: &str) {
+    /// The scopes whose rows it dropped.
+    fn trim(&self, keep: &str) -> Vec<String> {
         let budget = budget();
         let mut by = self.by_ns.lock().unwrap();
         prune(&mut by);
         let mut total: usize = by.values().map(Decoded::bytes).sum();
+        let mut dropped = vec![];
         if budget == 0 || total <= budget {
-            return;
+            return dropped;
         }
         let mut victims: Vec<(String, u64, usize)> = by
             .iter()
@@ -219,6 +372,7 @@ impl Held {
                 budget >> 20,
                 bytes >> 20
             );
+            dropped.push(ns);
         }
         if total > budget {
             eprintln!(
@@ -227,6 +381,7 @@ impl Held {
                 total >> 20
             );
         }
+        dropped
     }
 
     /// What is held, for the server's memory log. A fact the search index's rows hold too ([`share`]) is sized there,
@@ -256,11 +411,12 @@ impl Held {
             shared += (b * others).checked_div(n).unwrap_or(0);
         }
         let (pooled, pool_bytes) = pool_report();
+        let shed = SHED_ROWS.lock().unwrap().len();
         crate::metrics::sized_part("decoded facts", bytes - shared.min(bytes));
         crate::metrics::sized_part("shared facts pool", pool_bytes);
         format!(
-            "decoded facts {scopes} scopes {rows} rows ~{} MB (~{} MB of it the search index's rows too, sized there), \
-             shared facts pool {pooled} ({} MB)",
+            "decoded facts {scopes} scopes {rows} rows ~{} MB (~{} MB of it the search index's rows too, sized there; \
+             {shed} cached batches read their quote and cite from them), shared facts pool {pooled} ({} MB)",
             bytes >> 20,
             shared >> 20,
             pool_bytes >> 20
@@ -281,27 +437,25 @@ fn prune(by: &mut HashMap<String, Decoded>) {
         }
     }
     by.retain(|_, d| !d.chunks.is_empty());
+    sweep_shed();
 }
 
-/// A batch's identity: the address of each of its columns, shared by every read of the same data file.
-fn identity(b: &RecordBatch) -> Vec<usize> {
-    b.columns()
-        .iter()
-        .map(|c| Arc::as_ptr(c) as *const () as usize)
-        .collect()
-}
-
-/// Roughly how many bytes a decoded fact holds: its allocation (with the Arc's counts) and each of its strings and
-/// lists, each rounded up to the allocator's 16-byte size classes.
-fn fact_bytes(f: &Fact) -> usize {
+/// Roughly how many bytes a decoded fact holds: its allocation (with the Arc's counts), its own strings, and its share
+/// of each string it holds with other facts ([`crate::SharedStr::heap_share`]: summed over the facts holding it, each
+/// counts once), each rounded up to the allocator's 16-byte size classes. The search index's rows are sized with it
+/// too.
+pub(crate) fn fact_heap_bytes(f: &Fact) -> usize {
     let heap = |n: usize| if n == 0 { 0 } else { n.div_ceil(16) * 16 };
     let text = |s: &String| heap(s.capacity());
-    let opt = |o: &Option<String>| o.as_ref().map_or(0, text);
-    let list = |l: &Vec<String>| heap(l.capacity() * 24) + l.iter().map(text).sum::<usize>();
+    let opt = |o: &Option<crate::SharedStr>| o.as_ref().map_or(0, |s| s.heap_share());
+    let list = |l: &Vec<crate::SharedStr>| {
+        heap(l.capacity() * std::mem::size_of::<crate::SharedStr>())
+            + l.iter().map(|s| s.heap_share()).sum::<usize>()
+    };
     heap(std::mem::size_of::<Fact>() + 16)
         + text(&f.fact_id)
         + text(&f.entity)
-        + text(&f.predicate)
+        + f.predicate.heap_share()
         + text(&f.value)
         + list(&f.source_episodes)
         + list(&f.tags)
@@ -312,13 +466,28 @@ fn fact_bytes(f: &Fact) -> usize {
         + opt(&f.unit)
         + opt(&f.cite)
         + opt(&f.time_basis)
-        // The row: its commit and fact pointers.
-        + std::mem::size_of::<DecodedFact>()
 }
 
-/// `b` decoded, each commit id held once per batch and each fact shared with the search index's copy ([`share`]).
+/// [`fact_heap_bytes`], with the row's commit and fact pointers.
+fn fact_bytes(f: &Fact) -> usize {
+    fact_heap_bytes(f) + std::mem::size_of::<DecodedFact>()
+}
+
+/// `b` decoded, each commit id held once per batch and each fact shared with the search index's copy ([`share`]): a
+/// batch without its quote and cite is its rows as decoded before ([`shed_rows`]).
 fn decode(b: &RecordBatch) -> Chunk {
-    let (rows, commit_bytes) = share(decode_facts(b, "source_episodes"));
+    let anchor = (b.num_columns() > 0).then(|| Arc::downgrade(b.column(0)));
+    let (rows, commit_bytes) = match shed_rows(b) {
+        Some(rows) => {
+            let commits: std::collections::HashSet<&str> = rows.iter().map(|(c, _)| &**c).collect();
+            let bytes = commits.iter().map(|c| c.len() + 16).sum();
+            (rows, bytes)
+        }
+        None => {
+            let (rows, bytes) = share(decode_facts(b, "source_episodes"));
+            (Arc::new(rows), bytes)
+        }
+    };
     // Every 20th fact sized, as the answer log's decoded rows are.
     let (mut n, mut sampled) = (0, 0);
     for (_, f) in rows.iter().step_by(20) {
@@ -327,8 +496,8 @@ fn decode(b: &RecordBatch) -> Chunk {
     }
     let bytes = (sampled * rows.len()).checked_div(n).unwrap_or(0) + commit_bytes;
     Chunk {
-        columns: b.columns().iter().map(Arc::downgrade).collect(),
-        rows: Arc::new(rows),
+        anchor,
+        rows,
         bytes,
     }
 }
@@ -372,13 +541,13 @@ impl Store {
             crate::phases::mark("facts decoded meanwhile");
             return r;
         }
-        let ids: Vec<Vec<usize>> = rows.iter().map(identity).collect();
-        let mut known: HashMap<Vec<usize>, Arc<Vec<DecodedFact>>> = {
+        let ids: Vec<usize> = rows.iter().map(batch_id).collect();
+        let mut known: HashMap<usize, Arc<Vec<DecodedFact>>> = {
             let by = held.by_ns.lock().unwrap();
             by.get(ns)
                 .map(|d| {
                     ids.iter()
-                        .filter_map(|id| d.chunks.get(id).map(|c| (id.clone(), c.rows.clone())))
+                        .filter_map(|id| d.chunks.get(id).map(|c| (*id, c.rows.clone())))
                         .collect()
                 })
                 .unwrap_or_default()
@@ -392,16 +561,16 @@ impl Store {
         // Named in a memory jump's line while it runs; a decode of many rows is off the async workers.
         let _running = (unknown > 0)
             .then(|| crate::running::running(format!("facts decode {ns}: {unknown} rows")));
-        let fresh: Vec<(Vec<usize>, Chunk)> =
+        let fresh: Vec<(usize, Chunk)> =
             crate::running::cpu(unknown >= crate::running::CPU_ROWS, || {
                 rows.iter()
                     .zip(&ids)
                     .filter(|(_, id)| !known.contains_key(*id))
-                    .map(|(b, id)| (id.clone(), decode(b)))
+                    .map(|(b, id)| (*id, decode(b)))
                     .collect()
             });
         for (id, c) in &fresh {
-            known.insert(id.clone(), c.rows.clone());
+            known.insert(*id, c.rows.clone());
         }
         let chunks: Vec<Arc<Vec<DecodedFact>>> = ids.iter().map(|id| known[id].clone()).collect();
         let len = chunks.iter().map(|c| c.len()).sum();
@@ -414,11 +583,11 @@ impl Store {
             let mut by = held.by_ns.lock().unwrap();
             let d = by.entry(ns.to_string()).or_default();
             // Only this snapshot's batches are kept: those it no longer has were superseded.
-            let mut kept: HashMap<Vec<usize>, Chunk> = HashMap::new();
-            let mut fresh: HashMap<Vec<usize>, Chunk> = fresh.into_iter().collect();
+            let mut kept: HashMap<usize, Chunk> = HashMap::new();
+            let mut fresh: HashMap<usize, Chunk> = fresh.into_iter().collect();
             for id in &ids {
                 if let Some(c) = fresh.remove(id).or_else(|| d.chunks.remove(id)) {
-                    kept.insert(id.clone(), c);
+                    kept.insert(*id, c);
                 }
             }
             d.chunks = kept;
@@ -426,8 +595,89 @@ impl Store {
             d.used = held.clock.fetch_add(1, Ordering::Relaxed);
         }
         if unknown > 0 {
-            held.trim(ns);
+            self.shed_facts(ns);
+            for dropped in held.trim(ns) {
+                self.unshed_facts(&dropped);
+            }
         }
         decoded
+    }
+
+    /// Lets each data file of `ns`'s cached facts all of whose batches are decoded keep them without their quote and
+    /// cite, read from the decoded rows instead ([`shed_rows`]).
+    fn shed_facts(&self, ns: &str) {
+        let decoded: HashMap<usize, Arc<Vec<DecodedFact>>> =
+            match self.cache.facts.by_ns.lock().unwrap().get(ns) {
+                Some(d) => d
+                    .chunks
+                    .iter()
+                    .map(|(id, c)| (*id, c.rows.clone()))
+                    .collect(),
+                None => return,
+            };
+        let mut entries = self.cache.entries.lock().unwrap();
+        let Some(e) = entries.get_mut(&format!("{ns}.{}", crate::FACTS)) else {
+            return;
+        };
+        crate::resident::replace_batches(e, |batches| {
+            let rows: Vec<&Arc<Vec<DecodedFact>>> = batches
+                .iter()
+                .filter_map(|b| decoded.get(&batch_id(b)))
+                .collect();
+            if rows.len() < batches.len() {
+                return None;
+            }
+            let shed: Vec<Option<RecordBatch>> =
+                batches.iter().zip(rows).map(|(b, r)| shed(b, r)).collect();
+            if shed.iter().all(Option::is_none) {
+                return None;
+            }
+            Some(
+                batches
+                    .iter()
+                    .zip(shed)
+                    .map(|(b, s)| s.unwrap_or_else(|| b.clone()))
+                    .collect(),
+            )
+        });
+    }
+
+    /// Gives `ns`'s cached facts batches their quote and cite back ([`restored`]), before their decoded rows go. Put
+    /// together outside the table cache's lock (a large scope's take a while), then swapped in for the files the cache
+    /// still holds as they were; a file that can't be restored stays as it is, its rows kept with it.
+    fn unshed_facts(&self, ns: &str) {
+        let key = format!("{ns}.{}", crate::FACTS);
+        let shed: Vec<Arc<Vec<RecordBatch>>> = match self.cache.entries.lock().unwrap().get(&key) {
+            Some(e) => e
+                .files
+                .values()
+                .filter(|b| b.iter().any(is_shed))
+                .cloned()
+                .collect(),
+            None => return,
+        };
+        let restored: HashMap<usize, Vec<RecordBatch>> = shed
+            .iter()
+            .filter_map(|b| {
+                let full: Option<Vec<RecordBatch>> = b.iter().map(try_restore).collect();
+                Some((Arc::as_ptr(b) as usize, full?))
+            })
+            .collect();
+        let mut entries = self.cache.entries.lock().unwrap();
+        let Some(e) = entries.get_mut(&key) else {
+            return;
+        };
+        let mut held: HashMap<usize, Vec<RecordBatch>> = HashMap::new();
+        for b in e.files.values() {
+            if let Some(full) = restored.get(&(Arc::as_ptr(b) as usize)) {
+                held.insert(batch_id(&b[0]), full.clone());
+            }
+        }
+        crate::resident::replace_batches(e, |batches| {
+            batches
+                .first()
+                .and_then(|b| held.remove(&batch_id(b)))
+                .filter(|full| full.len() == batches.len())
+        });
     }
 }

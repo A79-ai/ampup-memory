@@ -65,9 +65,11 @@ A run takes seconds to start, so this is slower than a key:
 - `AMPUP_MEMORY_LLM_PARALLEL` (default 2) caps how many run at once, across every role.
 - `AMPUP_MEMORY_MODEL_TIMEOUT_SECS` (default 600) stops one that runs too long.
 
-`get_advice` checks that the advice it found fits the task, and waits 8 seconds for that answer
-(`AMPUP_MEMORY_ADVICE_FIT_WAIT_SECS`). A CLI run takes about 4 seconds and may queue behind extraction, so raise
-the wait (to 20, say) if advice is found but not served.
+`get_advice` checks that the advice it found fits the task before serving it. It waits 8 seconds for that
+answer, or twice the routing model's slowest recent call where that is longer (at most 120; up to 120 until the
+model has answered once since the server started), so a CLI that takes 10 to 20 seconds a run is waited for. A check that still isn't answered in time serves nothing, and its lookup
+says so (`unchecked`, not `off_task`); the next check waits twice as long. `AMPUP_MEMORY_ADVICE_FIT_WAIT_SECS`
+sets a fixed wait instead.
 
 A CLI that isn't installed, isn't signed in, runs out of usage or times out counts as the model being down.
 Episodes wait for it and are read once it works again. The server's log says which CLI and model it runs at

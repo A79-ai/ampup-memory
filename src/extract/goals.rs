@@ -57,7 +57,7 @@ use sha2::{Digest, Sha256};
 use super::{Acts, Extractor, PARALLEL, Refused, Run, train_log};
 use crate::episode_types::{self, EpisodeType, Unit};
 use crate::query::schema::{self, Aggregates, Schema, Sources, ValueType, overlay};
-use crate::{Episode, Extraction, FAILED_TRY, Fact, MAIN, Scope, Store};
+use crate::{Episode, Extraction, FAILED_TRY, Fact, MAIN, Scope, SharedStr, Store};
 
 /// Bumped whenever the prompt below changes meaning: it is part of every such extractor's name, the actor its
 /// commits carry. It names the prompt only: what has read an episode is recorded under [`KEY`] (and
@@ -1213,8 +1213,8 @@ impl Listing {
         let mut cited: Vec<Box<[u32]>> = vec![];
         let mut sets: HashMap<Box<[u32]>, u32> = HashMap::new();
         crate::search::scan_each(store, scope, &filter, false, |commit, f| {
-            let ids = [Some(&f.entity), f.value_ref.as_ref()];
-            let ids: Vec<&String> = ids.into_iter().flatten().filter(|id| of_type(id)).collect();
+            let ids = [Some(f.entity.as_str()), f.value_ref.as_deref()];
+            let ids: Vec<&str> = ids.into_iter().flatten().filter(|id| of_type(id)).collect();
             if ids.is_empty() {
                 return;
             }
@@ -1225,12 +1225,12 @@ impl Listing {
                 let mut set: Vec<u32> = f
                     .source_episodes
                     .iter()
-                    .map(|e| match places.get(e) {
+                    .map(|e| match places.get(e.as_str()) {
                         Some(p) => *p,
                         None => {
-                            episodes.push(e.clone());
+                            episodes.push(e.to_string());
                             let p = (episodes.len() - 1) as u32;
-                            places.insert(e.clone(), p);
+                            places.insert(e.to_string(), p);
                             p
                         }
                     })
@@ -1251,7 +1251,7 @@ impl Listing {
             for id in ids {
                 let (n, readable) = match counts.get_mut(id) {
                     Some(c) => c,
-                    None => counts.entry(id.clone()).or_default(),
+                    None => counts.entry(id.to_string()).or_default(),
                 };
                 *n += 1;
                 if let Some(k) = set
@@ -1698,7 +1698,7 @@ fn settle(
             continue;
         };
         // At most 300 characters, ending at a word's end.
-        f.quote = Some(match quote.char_indices().nth(300) {
+        f.quote = Some(SharedStr::from(match quote.char_indices().nth(300) {
             None => quote.clone(),
             Some((i, _)) if quote[i..].starts_with(char::is_whitespace) => {
                 quote[..i].trim_end().to_string()
@@ -1708,8 +1708,8 @@ fn settle(
                 .map_or(&quote[..i], |(head, _)| head)
                 .trim_end()
                 .to_string(),
-        });
-        f.cite = Some(serde_json::to_string(&unit.cite).unwrap_or_default());
+        }));
+        f.cite = Some(serde_json::to_string(&unit.cite).unwrap_or_default().into());
         let when = |k: &str| {
             let s = str_of(k);
             (!s.is_empty())
@@ -1770,7 +1770,7 @@ fn settle(
             .and_then(|t| offer.checked.predicate(t, &e.predicate))
             .is_some_and(|pd| pd.value == ValueType::Money);
         if money {
-            f.unit = e.unit.clone();
+            f.unit = e.unit.as_deref().map(SharedStr::from);
         }
         if let Err(err) = offer.checked.normalize(&mut f) {
             dropped.push(
@@ -1780,7 +1780,7 @@ fn settle(
             continue;
         }
         f.valid_from = ep.occurred_at;
-        f.cite = Some(serde_json::to_string(&e.cite).unwrap_or_default());
+        f.cite = Some(serde_json::to_string(&e.cite).unwrap_or_default().into());
         f.time_basis = Some("as_of_source".into());
         facts.push(f);
     }
@@ -2251,7 +2251,7 @@ fn waves(got: Vec<Got>) -> Vec<Vec<Got>> {
             Ok(found) => found
                 .facts
                 .iter()
-                .map(|f| (f.entity.clone(), f.predicate.clone()))
+                .map(|f| (f.entity.clone(), f.predicate.to_string()))
                 .collect(),
             Err(_) => vec![],
         };
@@ -2440,7 +2440,7 @@ async fn record_versions(
             known.extend(common.unwrap_or_default().into_iter().filter(|k| {
                 k.valid_to.is_none()
                     && !closed.contains(&k.fact_id)
-                    && !k.source_episodes.contains(&ep.episode_id)
+                    && !k.source_episodes.iter().any(|s| *s == ep.episode_id)
                     && !k.source_episodes.is_empty()
                     && k.source_episodes
                         .iter()
@@ -2455,7 +2455,7 @@ async fn record_versions(
         let mut ends: Vec<(usize, usize)> = vec![];
         let mut ended: Vec<crate::Closure> = vec![];
         for f in facts {
-            let key = (f.entity.clone(), f.predicate.clone(), sayer);
+            let key = (f.entity.clone(), f.predicate.to_string(), sayer);
             let earlier: Vec<(Option<(usize, usize)>, &Fact)> = known
                 .iter()
                 .filter(|k| k.entity == f.entity && k.predicate == f.predicate)
@@ -2500,7 +2500,7 @@ async fn record_versions(
             .iter()
             .enumerate()
             .filter(|(_, f)| f.valid_to.is_none())
-            .map(|(n, f)| ((f.entity.clone(), f.predicate.clone(), sayer), n))
+            .map(|(n, f)| ((f.entity.clone(), f.predicate.to_string(), sayer), n))
             .collect();
         for (r, n) in ends {
             if let Ok(found) = &mut results[r].2
@@ -2584,7 +2584,7 @@ async fn merge_repeats(
     type Says = (String, String, String);
     let says = |f: &Fact| -> Option<Says> {
         let q = episode_types::squash(f.quote.as_deref()?);
-        (!q.is_empty()).then(|| (f.predicate.clone(), f.value.clone(), q))
+        (!q.is_empty()).then(|| (f.predicate.to_string(), f.value.clone(), q))
     };
     // An item emails opened: what its facts say, the subjects of those emails, and their ACLs.
     #[derive(Default)]
@@ -2676,7 +2676,7 @@ async fn merge_repeats(
             }
             if let Some(id) = merged.get(&f.value) {
                 f.value = id.clone();
-                f.value_ref = Some(id.clone());
+                f.value_ref = Some(id.as_str().into());
             }
             if is_item(&f.entity) {
                 add(&mut items, f, &ep.about, &acl);

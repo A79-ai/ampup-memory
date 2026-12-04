@@ -781,6 +781,34 @@ struct Map {
     /// replaces or removes it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     admin: BTreeMap<String, Pinned>,
+    /// What last wrote each note's text, and when: a note's key → its last write. A page says it beside the note's
+    /// date, which is that write's. Absent for a note last written before writes were recorded.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    wrote: BTreeMap<String, LastWrite>,
+}
+
+/// What last wrote a note's text ([`Map::wrote`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct LastWrite {
+    /// `compiled` (a repository's documents, [`seed`]), `learned` (written whole from runs), `edited` (updated from
+    /// runs), `trial` (a rewrite from runs that did better on its trial), `tidied` (items agents kept doing anyway or
+    /// past the budget dropped, or ids given, with no model call) or `admin` ([`write_admin`]).
+    pub by: String,
+    /// When (µs).
+    pub at: i64,
+    /// How many runs it was written from (`learned`, `edited`, `trial`), else 0.
+    #[serde(default)]
+    pub runs: usize,
+}
+
+impl LastWrite {
+    fn now(by: &str, runs: usize) -> LastWrite {
+        LastWrite {
+            by: by.to_string(),
+            at: crate::now_micros(),
+            runs,
+        }
+    }
 }
 
 /// Who wrote a team note an admin wrote ([`Map::admin`]), and where they said it came from.
@@ -887,6 +915,17 @@ fn unrecorded(n: &i64) -> bool {
 /// the app those 2 fixed, and the fit check rightly refused it for every other defect.
 fn young(first: i64, idle_days: i64, now: i64) -> bool {
     first > 0 && now - first < idle_days * 86_400_000_000
+}
+
+/// Whether any of a situation's runs `rs` recorded since `since` (µs) was graded by what happened ([`Source::Outcome`]:
+/// its recorder's reward, a PR's fate, an eval's grader): someone runs agents on this kind of task and reports how
+/// they did, which is use enough to keep its note up to date, wherever they are served it. Without this, only a
+/// session's lookups counted, and a program that routes outside a session (`POST /advice`) and records graded runs
+/// left its note idle: a note learned from a first batch of graded runs was served unchanged after three more.
+/// Runs only a model read, or a person rated, still wait for the note to be served or routed to.
+fn graded_lately(rs: &[&Run], since: i64) -> bool {
+    rs.iter()
+        .any(|r| r.at >= since && r.source == Source::Outcome)
 }
 
 /// Days a note may go unserved and unrouted before learning stops updating it (`AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS`,
@@ -1285,8 +1324,8 @@ pub struct Learned {
     /// Notes written or edited into a broken form ([`malformed`]) and refused: the one before stays.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub malformed: usize,
-    /// Notes with new runs left as they were because nobody was served or routed to them lately
-    /// (`AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS`).
+    /// Notes with new runs left as they were because nobody was served or routed to them lately, and none of their
+    /// runs was graded lately (`AMPUP_MEMORY_ADVICE_EDIT_IDLE_DAYS`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub idle: usize,
     /// What curating did, where the scope curates advice ([`crate::advice_curate`]).
@@ -1706,7 +1745,7 @@ async fn runs_and_overrides(
             vec![Run {
                 id: l.answer_id.clone(),
                 asker: crate::auth::acl::norm_id(l.asker.trim()),
-                task: l.question.clone(),
+                task: l.question.to_string(),
                 outcome: l.answer.clone(),
                 right: reward > 0.0,
                 reward,
@@ -2068,6 +2107,10 @@ pub(crate) struct Listed {
     pub merged_into: Option<String>,
     /// Where an org admin wrote its note ([`write_admin`]): the label they gave where it came from, and when (µs).
     pub admin: Option<(String, i64)>,
+    /// The repository that seeded its note from its documents, while no runs have written it again ([`Map::seeded`]).
+    pub seeded: Option<String>,
+    /// What last wrote its note ([`Map::wrote`]).
+    pub wrote: Option<LastWrite>,
 }
 
 /// What the session judge found of one item of a note ([`crate::sessions`]'s verdicts), across the judged sessions
@@ -2745,6 +2788,8 @@ async fn listed_of(
                 conversation: sit.conversation == Some(true),
                 merged_into: None,
                 admin: map.admin.get(&k).map(|p| (p.label.clone(), p.at)),
+                seeded: map.seeded.get(&k).cloned(),
+                wrote: map.wrote.get(&k).cloned(),
             });
         }
     }
@@ -2771,6 +2816,8 @@ async fn listed_of(
             conversation: false,
             merged_into: Some(format!("{}{}", space.tag(), m.into)),
             admin: None,
+            seeded: None,
+            wrote: None,
         });
     }
     times.merged = started.elapsed();
@@ -3254,7 +3301,7 @@ fn once_each<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
 }
 
 /// The runs a note is written from: the newest wrong ones, and the newest right ones, at least [`NOTE_RIGHT`] of
-/// them when there are that many.
+/// them when there are that many, each taken in turn from the people who asked them ([`by_turns`]).
 fn note_runs<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
     // Newest first, those an outcome or a person backs ahead of those only a model read.
     let mut wrong: Vec<&Run> = runs.iter().rev().filter(|r| !r.right).copied().collect();
@@ -3263,8 +3310,8 @@ fn note_runs<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
     right.sort_by_key(|r| judged(r));
     let take_wrong = wrong.len().min(NOTE_RUNS - right.len().min(NOTE_RIGHT));
     let take_right = right.len().min(NOTE_RUNS - take_wrong);
-    let mut shown: Vec<&Run> = wrong.into_iter().take(take_wrong).collect();
-    shown.extend(right.into_iter().take(take_right));
+    let mut shown: Vec<&Run> = by_turns(wrong, take_wrong);
+    shown.extend(by_turns(right, take_right));
     // Everyone who asked is shown at least once (their newest run), in place of the oldest shown run of whoever is
     // shown most: a lesson rests on several people only where the writer sees their runs ([`gated`]).
     let mut unseen: Vec<&Run> = vec![];
@@ -3291,6 +3338,69 @@ fn note_runs<'a>(runs: &[&'a Run]) -> Vec<&'a Run> {
         shown.push(r);
     }
     shown
+}
+
+/// `n` of `runs` (newest first, the backed ahead of the judged: [`note_runs`]'s order), taken a run from each person
+/// in turn, each person's in that order, the backed before any judged run. Taken newest first across everyone, the
+/// person who recorded last filled the window: two people's graded practice runs, loaded one person after the other,
+/// showed the writer 28 runs of the second and 12 of the first, each person's in one block, so an item citing a few
+/// runs, or a stretch of them, cited one person, and a team note, whose items must rest on two people's runs
+/// ([`gated`]), dropped it; loaded the other way round, the other person filled it. In turns, each person's share is
+/// as even as their runs allow, whatever order they were recorded in, and people alternate in the order the writer
+/// numbers the runs, so a stretch it cites (`R1-R16`) spans them too. An import counts as one asker.
+fn by_turns(runs: Vec<&Run>, n: usize) -> Vec<&Run> {
+    let (backed, judged): (Vec<&Run>, Vec<&Run>) = runs.into_iter().partition(|r| !judged(r));
+    let mut out = turns(backed, n);
+    let left = n - out.len();
+    out.extend(turns(judged, left));
+    out
+}
+
+/// `n` of `runs`, a run from each asker in turn (in the order they first appear), each asker's in their order.
+fn turns<'a>(runs: Vec<&'a Run>, n: usize) -> Vec<&'a Run> {
+    let mut askers: Vec<&str> = vec![];
+    let mut queues: HashMap<&str, std::collections::VecDeque<&'a Run>> = HashMap::new();
+    for r in runs {
+        if !queues.contains_key(r.asker.as_str()) {
+            askers.push(r.asker.as_str());
+        }
+        queues.entry(r.asker.as_str()).or_default().push_back(r);
+    }
+    let mut out = vec![];
+    while out.len() < n {
+        let before = out.len();
+        for a in &askers {
+            if out.len() >= n {
+                break;
+            }
+            if let Some(r) = queues.get_mut(a).and_then(|q| q.pop_front()) {
+                out.push(r);
+            }
+        }
+        if out.len() == before {
+            break;
+        }
+    }
+    out
+}
+
+/// `shown`, for the log: how many runs, of how many people, and each person's share (as the writer numbers them, P1
+/// first), with no one's name.
+fn shown_people(shown: &[&Run]) -> String {
+    let mut people: Vec<(&str, usize)> = vec![];
+    for r in shown {
+        match people.iter_mut().find(|(a, _)| *a == r.asker) {
+            Some((_, n)) => *n += 1,
+            None => people.push((&r.asker, 1)),
+        }
+    }
+    let shares: Vec<String> = people.iter().map(|(_, n)| n.to_string()).collect();
+    format!(
+        "{} runs of {} people ({})",
+        shown.len(),
+        people.len(),
+        shares.join(", ")
+    )
 }
 
 /// A run's id as a note's [`Written::shown`] keeps it.
@@ -3576,6 +3686,7 @@ async fn note(
 ) -> Result<Option<(String, bool)>> {
     let this = key(category, situation);
     let shown = note_runs(runs);
+    eprintln!("advice {this}: written from {}", shown_people(&shown));
     let reflected = reflect(reflector, store, scope, &shown).await;
     let text = runs_text(&this, &shown, None, &reflected);
     let had_procedures = !procedures.is_empty();
@@ -3623,6 +3734,11 @@ async fn note(
     let backed = as_note(&reply).map(|n| gated(n, &shown, min_people, had_procedures));
     let backed_step = backed.as_ref().is_some_and(|(_, _, b)| *b > 0);
     let backed = backed.map(|(n, d, _)| (n, d));
+    if let Some((_, d)) = backed.as_ref().filter(|(_, d)| *d > 0) {
+        eprintln!(
+            "advice {this}: {d} item(s) dropped, resting on runs of fewer than {min_people} people or on none"
+        );
+    }
     let kept = backed.as_ref().map(|(n, _)| kinds_only(n, today));
     // Nothing the note says rests on enough people: an empty note, apart from an answer that isn't one. Nor does a
     // note whose every step was dropped for resting on too few people: it would be refused for its form, and the
@@ -3658,25 +3774,13 @@ async fn note(
 fn cited(item: &str) -> (String, Option<(Vec<usize>, bool)>) {
     let lower = item.to_ascii_lowercase();
     let Some(at) = lower.rfind("(runs:") else {
-        return (item.to_string(), None);
+        return cited_in_cause(item, &lower);
     };
     let Some(len) = lower[at..].find(')') else {
         return (item.to_string(), None);
     };
     let inner = &lower[at + "(runs:".len()..at + len];
-    let mut runs = vec![];
-    let mut procedures = false;
-    for t in inner
-        .split([',', ';', ' '])
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        if let Some(n) = t.strip_prefix('r').and_then(|n| n.parse::<usize>().ok()) {
-            runs.push(n);
-        } else if t.starts_with("procedure") {
-            procedures = true;
-        }
-    }
+    let (runs, procedures) = cited_runs(inner);
     // A citation written as its own sub-bullet (`   - (runs: R2, R5)`) leaves the bullet's marker behind: the line
     // goes with its citation, or the served note shows an empty `-`.
     let mut before = item[..at].trim_end();
@@ -3687,6 +3791,76 @@ fn cited(item: &str) -> (String, Option<(Vec<usize>, bool)>) {
     }
     let text = format!("{}{}", before, &item[at + len + 1..]);
     (text, Some((runs, procedures)))
+}
+
+/// [`cited`] for an item that puts its runs inside its cause, `(because: <cause>; runs: R1, R3)`, as the writer
+/// sometimes does: the item with its cause alone, and the runs. Read for `(runs:` alone, such an item cited nothing
+/// and was dropped. None where the item cites no runs that way.
+fn cited_in_cause(item: &str, lower: &str) -> (String, Option<(Vec<usize>, bool)>) {
+    let none = || (item.to_string(), None);
+    let Some(because) = lower.rfind("(because:") else {
+        return none();
+    };
+    let Some(at) = lower[because..]
+        .find("; runs:")
+        .or_else(|| lower[because..].find(", runs:"))
+        .map(|i| because + i)
+    else {
+        return none();
+    };
+    let Some(len) = lower[at..].find(')') else {
+        return none();
+    };
+    let (runs, procedures) = cited_runs(&lower[at + "; runs:".len()..at + len]);
+    let text = format!("{}{}", item[..at].trim_end(), &item[at + len..]);
+    (text, Some((runs, procedures)))
+}
+
+/// The runs (from 1) a citation's list names, lowercased (`r2, r5`), and whether it names the procedures. A range
+/// names every run in it: the writer cites a stretch of runs as `R1-R16`, `R1–R16` (any dash), `R1-16`, `R1 - R16`,
+/// `R1 to R16` or `R1..R16`, alone or in a list (`R3, R5-R7`). Read as one token, a range named no run, and an item
+/// that cited its runs so was dropped for resting on none. A range is cut at [`NOTE_RUNS`], the most runs a writer
+/// is shown, and one written backwards names none.
+fn cited_runs(inner: &str) -> (Vec<usize>, bool) {
+    // Every way of writing a range as one `-` with nothing around it.
+    let mut s = inner.to_string();
+    for dash in [
+        '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2212}',
+    ] {
+        s = s.replace(dash, "-");
+    }
+    s = s.replace("..", "-").replace(" to ", "-");
+    while s.contains(" -") || s.contains("- ") {
+        s = s.replace(" -", "-").replace("- ", "-");
+    }
+    let run = |t: &str| {
+        t.trim()
+            .strip_prefix('r')
+            .and_then(|n| n.parse::<usize>().ok())
+    };
+    let mut runs = vec![];
+    let mut procedures = false;
+    for t in s
+        .split([',', ';', ' ', '&'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        if let Some(n) = run(t) {
+            runs.push(n);
+        } else if let Some((a, b)) = t.split_once('-')
+            && let Some(lo) = run(a)
+            // The end may leave out its `R`: `R1-16`.
+            && let Some(hi) = run(b).or_else(|| b.trim().parse().ok())
+        {
+            if lo <= hi {
+                runs.extend(lo..=hi.min(NOTE_RUNS.max(lo)));
+            }
+        } else if t.starts_with("procedure") {
+            procedures = true;
+        }
+    }
+    runs.dedup();
+    (runs, procedures)
 }
 
 /// The `(because: <cause>)` annotation from an item of Steps or Pitfalls ([`NOTE_KINDS`]): the item without it,
@@ -3928,6 +4102,7 @@ async fn edit(
 ) -> Result<Option<(String, curate::Edits, bool)>> {
     let this = key(category, situation);
     let shown = note_runs(runs);
+    eprintln!("advice {this}: edited from {}", shown_people(&shown));
     // Only the runs new to the note are read in full (and reflected on); those it took in already are shown briefly.
     let new: Vec<&Run> = shown
         .iter()
@@ -4552,7 +4727,11 @@ pub async fn recalled(
     Ok(out)
 }
 
-/// [`own_preferences`], each with its note's situation key (untagged).
+/// [`own_preferences`], each with its note's situation key (untagged): the ones the most runs back first, then the
+/// ones whose note was written last, each once (the first of those that say the same). Every note is read: taken in
+/// key order and cut at [`OWN_PREFERENCES`], only the notes whose keys sort first (a `client-communication/`
+/// situation) were ever offered to a session (`crate::keep::bearing_on` then picks the ones that bear on its task),
+/// and the rest never were, however many runs backed them.
 async fn own_preferences_keyed(
     session: &crate::Session,
     store: &Store,
@@ -4562,15 +4741,15 @@ async fn own_preferences_keyed(
     let prefix = space.note("");
     let (map, index) = (space.map(), space.index());
     let today = chrono::Utc::now().date_naive();
-    let mut out: Vec<(String, String)> = vec![];
     let keys: Vec<String> = session
         .documents(who, &prefix, None)
         .into_iter()
         .filter(|k| *k != map && *k != index)
         .collect();
+    // (runs that back it, when its note was written, situation, text), in key order.
+    let mut found_all: Vec<(usize, i64, String, String)> = vec![];
     // Their notes read many at once, not one after another (each a read from storage: 0.2-1 s of a session's start
-    // on a busy deployment, for a person with many), and gone over in order as before: once enough are found, the
-    // rest aren't read.
+    // on a busy deployment, for a person with many).
     for chunk in keys.chunks(64) {
         let found = futures::future::join_all(
             chunk
@@ -4579,28 +4758,35 @@ async fn own_preferences_keyed(
         )
         .await;
         for (key, found) in chunk.iter().zip(found) {
-            let Some((_, _, body)) = found? else {
+            let Some((_, at, body)) = found? else {
                 continue;
             };
             let note = served_text(&String::from_utf8_lossy(&body), today);
+            let situation = key.strip_prefix(&prefix).unwrap_or(key);
+            let situation = situation.strip_suffix(TRIAL_SUFFIX).unwrap_or(situation);
             for line in note.lines() {
                 let Some((_, rest)) = line.split_once("[preference]") else {
                     continue;
                 };
+                let (_, cites) = cited(rest);
+                let runs = cites.map_or(0, |(r, _)| r.iter().collect::<BTreeSet<_>>().len());
                 let text = rest.rfind("(runs:").map_or(rest, |at| &rest[..at]).trim();
-                if text.is_empty() || out.iter().any(|(_, o)| crate::keep::says_same(o, text)) {
-                    continue;
-                }
-                let situation = key.strip_prefix(&prefix).unwrap_or(key);
-                let situation = situation
-                    .strip_suffix(TRIAL_SUFFIX)
-                    .unwrap_or(situation)
-                    .to_string();
-                out.push((situation, text.to_string()));
-                if out.len() == OWN_PREFERENCES {
-                    return Ok(out);
+                if !text.is_empty() {
+                    found_all.push((runs, at, situation.to_string(), text.to_string()));
                 }
             }
+        }
+    }
+    // Stable: on a tie of both, key order, as before.
+    found_all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    let mut out: Vec<(String, String)> = vec![];
+    for (_, _, situation, text) in found_all {
+        if out.iter().any(|(_, o)| crate::keep::says_same(o, &text)) {
+            continue;
+        }
+        out.push((situation, text));
+        if out.len() == OWN_PREFERENCES {
+            break;
         }
     }
     Ok(out)
@@ -4860,6 +5046,7 @@ pub async fn seed(
         );
         map.notes.insert(k.clone(), short_hash(&[&text]));
         map.seeded.insert(k.clone(), repo.to_string());
+        map.wrote.insert(k.clone(), LastWrite::now("compiled", 0));
         now.insert(k);
     }
     // What this repository seeded before and doesn't now: its note goes, and its situation too unless runs are in it.
@@ -5130,6 +5317,7 @@ pub async fn write_admin(
             map.needs_backing.remove(&k);
             map.held.remove(&k);
             map.seeded.remove(&k);
+            map.wrote.insert(k.clone(), LastWrite::now("admin", 0));
             // A situation curation merged into another is one of its own again: its tasks sort here.
             map.merged.remove(&k);
             if dry_run {
@@ -5334,6 +5522,7 @@ async fn learn_space(
             notes,
             seeded: map.seeded,
             admin: map.admin,
+            wrote: map.wrote,
             ..Map::default()
         };
     }
@@ -5616,6 +5805,8 @@ async fn learn_space(
                     if better {
                         map.notes.insert(k.clone(), t.hash.clone());
                         map.written.insert(k.clone(), t.written.clone());
+                        map.wrote
+                            .insert(k.clone(), LastWrite::now("trial", t.written.runs));
                         kept_trials.push((k.clone(), String::from_utf8_lossy(&b).into_owned()));
                         done.trials_kept += 1;
                     } else {
@@ -5667,8 +5858,8 @@ async fn learn_space(
         }
         // A note nobody was served or routed to lately isn't updated: an edit costs a strong model's read of its
         // runs (most of what learning spends), and what it would change reaches no one. Its new runs stay new to it,
-        // so the update it gets once it is used again takes them in. `force` updates every note, and a note in its
-        // first days ([`young`]) is updated as its runs come in.
+        // so the update it gets once it is used again takes them in. `force` updates every note, a note in its
+        // first days ([`young`]) is updated as its runs come in, and so is one with runs graded lately ([`graded_lately`]).
         if map.notes.contains_key(&k)
             && !rewriting
             && !just_written
@@ -5678,6 +5869,7 @@ async fn learn_space(
                 .written
                 .get(&k)
                 .is_some_and(|w| young(w.first, idle_days, crate::now_micros()))
+            && !graded_lately(rs, crate::now_micros() - idle_days * 86_400_000_000)
         {
             if used.is_none() {
                 let since = crate::now_micros() - idle_days * 86_400_000_000;
@@ -5973,6 +6165,10 @@ async fn learn_space(
                         .version_of(&space.note(&k)),
                 );
                 stamped.insert(k.clone());
+                map.wrote.insert(
+                    k.clone(),
+                    LastWrite::now(if whole { "learned" } else { "edited" }, w.runs),
+                );
                 done.written.push(Wrote {
                     key: k.clone(),
                     new: !map.notes.contains_key(&k),
@@ -6036,6 +6232,7 @@ async fn learn_space(
     // A note not written again here is kept as every note is written, with no model call: one written before items
     // had ids gets them, and one holding items agents kept doing anyway loses them ([`curb`]; the budget is the
     // writer's to keep). A note an admin held stays as they held it, and one an admin wrote as they wrote it.
+    let mut tidied = vec![];
     for k in map.notes.keys().filter(|k| !stamped.contains(*k)) {
         let Some((_, _, b)) = session.document(store, &who, &space.note(k), None).await? else {
             continue;
@@ -6067,7 +6264,13 @@ async fn learn_space(
                 Episode::sourced(&space.source, text.as_bytes(), &entries)
                     .version_of(&space.note(k)),
             );
+            tidied.push(k.clone());
         }
+    }
+    for k in tidied {
+        // Tidied, not written: how many runs it rests on stays as its last write said.
+        let runs = map.wrote.get(&k).map_or(0, |w| w.runs);
+        map.wrote.insert(k, LastWrite::now("tidied", runs));
     }
     // A seeded note learning wrote again from runs is theirs now: a repository's next seed leaves it be.
     map.seeded.retain(|k, _| !stamped.contains(k));

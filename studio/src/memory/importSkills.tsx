@@ -6,7 +6,8 @@ import { transport } from "../transport";
 import { Icon } from "./ui";
 
 // Import skills (Skills' "Import skills", anyone who reads the memory): SKILL.md files uploaded here, or sent from a project with
-// `ampup-memory-client skills push`, become the team's skills (memstore's `/skills/review` `import`). Each is named by
+// `ampup-memory-client skills push`, become skills read by the importer alone, or everyone in the memory where they
+// say so (memstore's `/skills/review` `import`, its `share`). Each is named by
 // its frontmatter's `name`, else its folder (`<name>/SKILL.md`); the same words as the version there change nothing.
 
 /** What an import did with each file. */
@@ -30,6 +31,9 @@ const PER_IMPORT = 50;
 /** Most bytes of skills one request sends: the memory reads at most 1 MB a request. */
 const REQUEST_BYTES = 700 * 1024;
 
+/** Who reads a skill imported (memstore's `share`): the importer alone unless they share it with the org. */
+type Share = "me" | "org";
+
 /** A file picked: where it was (its folder kept, so `<name>/SKILL.md` names it) and its text. */
 type Picked = { path: string; body: string; size: number };
 
@@ -39,7 +43,7 @@ const isSkill = (f: File, fromFolder: boolean) =>
 
 /** `skills` imported, a request at a time: what became of each. A skill the memory has already as another kind is
  * refused, naming that one, unless `copies` asks for a copy anyway. */
-async function importAll(sel: Selection, skills: Picked[], copies = false): Promise<Imported> {
+async function importAll(sel: Selection, skills: Picked[], share: Share, copies = false): Promise<Imported> {
   const out: Imported = { imported: [], updated: [], unchanged: [], refused: [], duplicates: [] };
   let batch: Picked[] = [];
   let bytes = 0;
@@ -49,6 +53,7 @@ async function importAll(sel: Selection, skills: Picked[], copies = false): Prom
       op: "import",
       skills: batch.map(({ path, body }) => ({ path, body })),
       duplicates: copies ? "import" : "skip",
+      share,
     });
     out.imported.push(...r.imported);
     out.updated.push(...r.updated);
@@ -122,6 +127,7 @@ function Upload({ sel, onImported }: { sel: Selection; onImported: () => void })
   const [dups, setDups] = useState<Picked[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [over, setOver] = useState(false);
+  const [share, setShare] = useState<Share>("me");
   const files = useRef<HTMLInputElement | null>(null);
   const folder = useRef<HTMLInputElement | null>(null);
 
@@ -152,7 +158,7 @@ function Upload({ sel, onImported }: { sel: Selection; onImported: () => void })
   const run = () => {
     setBusy(true);
     setError(null);
-    importAll(sel, picked)
+    importAll(sel, picked, share)
       .then((r) => {
         const already = new Set(r.refused.filter((x) => x.duplicate_of?.length).map((x) => x.path));
         setDups(picked.filter((p) => already.has(p.path)));
@@ -167,7 +173,7 @@ function Upload({ sel, onImported }: { sel: Selection; onImported: () => void })
   const copies = () => {
     setBusy(true);
     setError(null);
-    importAll(sel, dups, true)
+    importAll(sel, dups, share, true)
       .then((r) => {
         setDone((was) =>
           was
@@ -190,10 +196,17 @@ function Upload({ sel, onImported }: { sel: Selection; onImported: () => void })
   return (
     <div className="is-pane">
       <p className="muted">
-        Add SKILL.md files, or a folder of them (such as <code>.claude/skills</code>): each becomes a skill everyone in
-        this memory reads, named by its frontmatter's <code>name</code>, else its folder. Importing one again with
-        changes adds a new version.
+        Add SKILL.md files, or a folder of them (such as <code>.claude/skills</code>): each becomes a skill, named by
+        its frontmatter's <code>name</code>, else its folder. Importing one again with changes adds a new version;
+        importing it again for other readers changes who reads every version of it.
       </p>
+      <label className="is-share">
+        <span>Who reads them</span>
+        <select value={share} onChange={(e) => setShare(e.target.value as Share)} disabled={busy}>
+          <option value="me">Only me: my agents load them, nobody else's</option>
+          <option value="org">Everyone in this memory: every person's agents load them</option>
+        </select>
+      </label>
       <div
         className={`is-drop ${over ? "is-over" : ""}`}
         onDragOver={(e) => {
@@ -376,7 +389,8 @@ function Cli({ sel }: { sel: Selection }) {
   }, [sel.org, sel.team]);
   const path = folder.trim() || ".claude/skills";
   const quoted = /^[\w./-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`;
-  const push = `ampup-memory-client skills push ${quoted}`;
+  // A project's skills are the team's: everyone in the memory reads them.
+  const push = `ampup-memory-client skills push ${quoted} --share org`;
   const prompt = [
     "Import this project's skills into our team memory (AmpUp Memory).",
     "",

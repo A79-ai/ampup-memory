@@ -640,7 +640,7 @@ pub(super) async fn status(
             .read_in(store, who, Col::Entity, &entities, None)
             .await?
             .into_iter()
-            .filter(|f| !f.source_episodes.iter().all(|e| set.contains(e)))
+            .filter(|f| !f.source_episodes.iter().all(|e| set.contains(e.as_str())))
             .map(|f| f.entity)
             .collect(),
     };

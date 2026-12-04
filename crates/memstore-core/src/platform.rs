@@ -1210,7 +1210,8 @@ fn gcp_token_lasting() -> Result<(String, Option<std::time::Duration>)> {
 
 fn metadata(path: &str) -> Result<String> {
     use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect("metadata.google.internal:80")?;
+    let mut s = std::net::TcpStream::connect("metadata.google.internal:80")
+        .with_context(|| format!("the metadata server, for {path}"))?;
     write!(
         s,
         "GET /computeMetadata/v1/{path} HTTP/1.0\r\nHost: metadata.google.internal\r\nMetadata-Flavor: Google\r\n\r\n"
@@ -1282,8 +1283,30 @@ fn fresh(held: &Option<(OwnToken, std::time::Instant)>) -> Option<OwnToken> {
 }
 
 /// The own token: the one held while it lasts, else a new one from the metadata server.
+/// On a GKE node just added, the metadata server refuses connections for the pod's first seconds: with no token
+/// held yet, refused calls are tried again for up to [`METADATA_STARTING`] (blocking, as the call itself does)
+/// rather than stopping the server.
 fn own_token() -> Result<OwnToken> {
-    own_token_from(metadata_token_lasting)
+    let start = std::time::Instant::now();
+    let mut wait = std::time::Duration::from_millis(250);
+    loop {
+        match own_token_from(metadata_token_lasting) {
+            Err(e) if refused(&e) && start.elapsed() + wait < METADATA_STARTING => {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(std::time::Duration::from_secs(4));
+            }
+            done => return done,
+        }
+    }
+}
+
+const METADATA_STARTING: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn refused(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+    })
 }
 
 /// [`own_token`], with `fetch` for the metadata server.

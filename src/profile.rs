@@ -203,8 +203,8 @@ pub(crate) fn author_of(source: &str) -> Option<(&str, &str)> {
 
 /// Whether what follows a note's author in its source is a note to hand at a session's start: not a run's trace, a
 /// session's record (`memstore:session:<id>`, or `session:<id>` before it) or the conversation a Stop kept of one, a hook's session note (what was said, not
-/// what to honour) or its transcript, nor what the server files under them (`memstore:`: a profile, a notes
-/// dream's records), but for text they pasted or uploaded in Studio (`crate::origin::LEARNED`), which is theirs as
+/// what to honour) or its transcript, nor what the server files under them (`memstore:`: a profile, the retired
+/// notes dream's records), but for text they pasted or uploaded in Studio (`crate::origin::LEARNED`), which is theirs as
 /// any note of theirs is.
 pub(crate) fn is_note(rest: &str) -> bool {
     !rest.starts_with("run:")
@@ -223,11 +223,6 @@ pub(crate) struct Theirs {
     pub profile: Option<(String, i64)>,
     /// Every version of it they can read (one, but for a moment while a new one is written).
     pub versions: Vec<String>,
-    /// The records of their sessions they can read (`crate::notes_dream::TRANSCRIPTS`): what their notes are
-    /// checked against.
-    pub sessions: Vec<crate::notes_dream::Material>,
-    /// Their notes dream's records they can read, by id: when each was written, and its document.
-    pub dreamed: HashMap<String, (i64, String)>,
 }
 
 /// Every person's notes and profile in `session` (`only`: one person's), from the episode rows the store keeps in
@@ -264,16 +259,7 @@ pub(crate) async fn scan(
                     .as_deref()
                     .is_some_and(|d| d.starts_with(PREFIX))
                 && vis.actor(&commits[i]) == Some(crate::keep::SHARER);
-            // A record of their notes dream: by a notes dreamer, under their own source, of its documents.
-            let dreamed = (rest == crate::notes_dream::SOURCE_TAIL)
-                .then(|| documents[i].as_deref())
-                .flatten()
-                .filter(|d| {
-                    d.starts_with(crate::notes_dream::PREFIX)
-                        && crate::notes_dream::by_dreamer(vis.actor(&commits[i]))
-                });
-            let session = crate::notes_dream::session_of(rest);
-            if !profile && dreamed.is_none() && session.is_none() && !is_note(rest) {
+            if !profile && !is_note(rest) {
                 continue;
             }
             let id = &ids[i];
@@ -282,34 +268,15 @@ pub(crate) async fn scan(
                 [one] => *one == format!("user:{author}") || (one_caller && one == "*"),
                 _ => false,
             };
-            // A session of the one caller of a server that identifies no one is kept to its groups.
-            let groups = match session {
-                Some(_) if one_caller && !alone => crate::notes_dream::one_callers(acl),
-                _ => vec![],
-            };
             let reader = readers
                 .entry(author.to_string())
                 .or_insert_with(|| crate::Principal::new(author, &[]));
-            let seen = match groups.is_empty() {
-                true => alone && vis.can_see_episode(id, reader),
-                false => vis.can_see_episode(id, &crate::Principal::new(author, &groups)),
-            };
-            if !seen {
+            if !(alone && vis.can_see_episode(id, reader)) {
                 continue;
             }
             let theirs = out.entry(author.to_string()).or_default();
             let t = at[i].unwrap_or_default();
-            if let Some(d) = dreamed {
-                theirs.dreamed.insert(id.clone(), (t, d.to_string()));
-            } else if let Some((rank, key)) = session {
-                theirs.sessions.push(crate::notes_dream::Material {
-                    id: id.clone(),
-                    at: t,
-                    rank,
-                    key,
-                    document: documents[i].clone(),
-                });
-            } else if profile {
+            if profile {
                 if theirs.profile.as_ref().is_none_or(|(_, p)| t > *p) {
                     theirs.profile = Some((id.clone(), t));
                 }

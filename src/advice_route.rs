@@ -27,7 +27,7 @@
 //! compared as lowercase words (spaces, dashes and underscores alike). A name that matches more than one line names
 //! none of them; `none` names none.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -209,20 +209,65 @@ pub fn kinds_cap() -> usize {
         .filter(|n| *n > 0)
         .unwrap_or(150)
 }
-/// Longest a routing call waits for the decisions model (`AMPUP_MEMORY_ADVICE_DECIDE_WAIT_SECS`, default 5): an agent
-/// waits on it, so a slow model gives way to the chat router rather than stall the turn.
-fn decide_wait() -> Duration {
-    wait_secs("AMPUP_MEMORY_ADVICE_DECIDE_WAIT_SECS", 5.0)
+/// Longest a routing call waits for the decisions model (`AMPUP_MEMORY_ADVICE_DECIDE_WAIT_SECS`, else 5 s or more
+/// for a model that answers slower: [`wait_for`]): an agent waits on it, so a slow model gives way to the chat router
+/// rather than stall the turn.
+fn decide_wait(model: &str) -> Duration {
+    // Unknown yet, it waits the default: the chat router routes where it gives way.
+    wait_for("AMPUP_MEMORY_ADVICE_DECIDE_WAIT_SECS", 5.0, None, model)
 }
 
-/// `var` as a wait in seconds (fractions allowed), else `default`.
-fn wait_secs(var: &str, default: f64) -> Duration {
-    let secs = std::env::var(var)
+/// The most a wait that follows its model's latency grows to ([`wait_for`]).
+pub const WAIT_MAX: Duration = Duration::from_secs(120);
+/// Recent calls kept per model to set its waits by ([`heard`]).
+const LATENCY_KEPT: usize = 16;
+/// Each model's recent calls that a reply came back from (not the model-call cache's), how long each took: the
+/// waits on it follow them ([`wait_for`]).
+static LATENCY: LazyLock<Mutex<HashMap<String, VecDeque<Duration>>>> =
+    LazyLock::new(Default::default);
+
+/// A call to `model` took `took` (or, given up on, at least that long): the next wait on it follows ([`wait_for`]).
+/// Only calls the model itself answered: a reply from the model-call cache says nothing of how long the model
+/// takes.
+pub fn heard(model: &str, took: Duration) {
+    let mut m = LATENCY.lock().unwrap();
+    if m.len() >= 1_000 && !m.contains_key(model) {
+        m.clear();
+    }
+    let q = m.entry(model.to_string()).or_default();
+    q.push_back(took);
+    if q.len() > LATENCY_KEPT {
+        q.pop_front();
+    }
+}
+
+/// How long a routing call waits on `model` for a check: `var` in seconds where it is set (fractions allowed), as
+/// given; else `default`, or twice the slowest of the model's recent calls ([`heard`]) where that is longer, at most
+/// [`WAIT_MAX`]. A check given up on serves nothing, after the routing call found the line: with the routing model
+/// behind a slower transport than an API (a CLI such as `claude -p`, about 12 s a call), every check timed out at
+/// the fixed 8 s and a note was found for every question and served for none. The routing call itself, on the
+/// same model, has no such wait, so the check after it waits as long as that model takes. A check given up on counts
+/// as a call that took the whole wait, so the next waits twice as long. An agent's hook never waits on this: its own
+/// wait (`AMPUP_MEMORY_HOOK_ADVICE_WAIT_MS`) hands on what comes later. Where nothing the model answered was timed
+/// yet in this process, the wait is `unknown` where given, else `default`.
+fn wait_for(var: &str, default: f64, unknown: Option<Duration>, model: &str) -> Duration {
+    if let Some(secs) = std::env::var(var)
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|s| s.is_finite() && *s > 0.0)
-        .unwrap_or(default);
-    Duration::from_secs_f64(secs)
+    {
+        return Duration::from_secs_f64(secs);
+    }
+    let default = Duration::from_secs_f64(default);
+    let slowest = LATENCY
+        .lock()
+        .unwrap()
+        .get(model)
+        .and_then(|q| q.iter().max().copied());
+    match slowest {
+        Some(s) => default.max((s * 2).min(WAIT_MAX)),
+        None => unknown.unwrap_or(default),
+    }
 }
 
 /// `AMPUP_MEMORY_ADVICE_ROUTE_MIN`: how likely the decisions model must find the best line for it to be served (default
@@ -308,10 +353,13 @@ pub async fn decide(
         })
         .collect();
     // An agent waits on this: a slow decisions model gives way to the chat router rather than stall the turn.
-    let wait = decide_wait();
+    let wait = decide_wait(d.model());
     let answers = tokio::time::timeout(wait, d.decide(&state, questions))
         .await
-        .map_err(|_| anyhow::anyhow!("no answer within {wait:?}"))??;
+        .map_err(|_| {
+            heard(d.model(), wait);
+            anyhow::anyhow!("no answer within {wait:?}")
+        })??;
     // The likeliest, the better ranked on a tie.
     let best = top
         .iter()
@@ -580,8 +628,11 @@ pub fn carry_repo<F: std::future::Future>(f: F) -> impl std::future::Future<Outp
 pub enum Fit {
     /// Served.
     Fits,
-    /// For another task ([`crate::advice_lookups::outcome::OFF_TASK`]), or the check wasn't answered.
+    /// For another task ([`crate::advice_lookups::outcome::OFF_TASK`]).
     OffTask,
+    /// The check wasn't answered: the model failed, replied with nothing, or was slower than its wait
+    /// ([`crate::advice_lookups::outcome::UNCHECKED`]). Nothing is served, as nothing was found to fit.
+    Unchecked,
     /// The request isn't in the note's `When`, or a `Withhold when` case is it
     /// ([`crate::advice_lookups::outcome::WHEN_MISMATCH`]).
     WhenMismatch,
@@ -593,6 +644,7 @@ impl Fit {
         match self {
             Fit::Fits => None,
             Fit::OffTask => Some(crate::advice_lookups::outcome::OFF_TASK),
+            Fit::Unchecked => Some(crate::advice_lookups::outcome::UNCHECKED),
             Fit::WhenMismatch => Some(crate::advice_lookups::outcome::WHEN_MISMATCH),
         }
     }
@@ -651,7 +703,8 @@ user asked for (`task`, read with `asked`), as the agent is now doing it?";
 /// on 12 such messages from one production org, none served; 9 served with `asked` and the conversation's end).
 /// Notes whose `When` reads wider than the work they were learned from still pass: on that org's misroutes the
 /// judge named, the `When` question answered 0.60 to 0.86 where the note's `When` names the ask (a logo, removing a
-/// worktree), so those are the note's to narrow. A model that fails or is slow serves nothing.
+/// worktree), so those are the note's to narrow. A model that fails or is slower than [`decide_wait`] serves nothing,
+/// said as its own outcome ([`Fit::Unchecked`]).
 pub async fn fits(
     d: &crate::decide::Decider,
     question: &str,
@@ -693,23 +746,28 @@ pub async fn fits(
         }
     }
     state["advice"] = serde_json::json!(head);
-    let wait = decide_wait();
+    let wait = decide_wait(d.model());
     let answered = tokio::time::timeout(wait, d.decide(&state, questions)).await;
     let a = match answered {
         Ok(Ok(a)) => a,
         Ok(Err(e)) => {
-            eprintln!("advice: whether the routed advice fits wasn't answered, none served: {e:#}");
+            eprintln!(
+                "advice: whether the routed advice fits wasn't answered, none served (unchecked): {e:#}"
+            );
             crate::advice_lookups::trouble(&format!("the fit check wasn't answered: {e:#}"));
-            return Fit::OffTask;
+            return Fit::Unchecked;
         }
         Err(_) => {
+            heard(d.model(), wait);
             eprintln!(
-                "advice: whether the routed advice fits wasn't answered within {wait:?}, none served"
+                "advice: whether the routed advice fits wasn't answered by {} within {wait:?}, none served \
+                 (unchecked; the next check waits longer)",
+                d.model()
             );
             crate::advice_lookups::trouble(&format!(
                 "the fit check wasn't answered within {wait:?}"
             ));
-            return Fit::OffTask;
+            return Fit::Unchecked;
         }
     };
     let likely = |k: &str| a.get(k).map_or(0.0, |a| a.likely());
@@ -803,7 +861,7 @@ pub async fn useful_items(
             )
         })
         .collect();
-    let wait = decide_wait();
+    let wait = decide_wait(d.model());
     match tokio::time::timeout(wait, d.decide(&state, questions)).await {
         Ok(Ok(a)) => Some(
             (1..=items.len())
@@ -816,6 +874,7 @@ pub async fn useful_items(
             None
         }
         Err(_) => {
+            heard(d.model(), wait);
             eprintln!("advice: the note's items weren't weighed within {wait:?}, served whole");
             crate::advice_lookups::trouble(&format!(
                 "the note's items weren't weighed within {wait:?}"
@@ -826,10 +885,19 @@ pub async fn useful_items(
 }
 
 /// How long the chat router has to say whether routed advice fits ([`fits_chat`]): `AMPUP_MEMORY_ADVICE_FIT_WAIT_SECS`,
-/// default 8. A router reached through a slower transport than an API (a CLI, a queue shared with learning calls)
-/// needs longer, or every fit check times out and nothing is served.
-fn fit_chat_wait() -> Duration {
-    wait_secs("AMPUP_MEMORY_ADVICE_FIT_WAIT_SECS", 8.0)
+/// else 8 s, or twice the router's slowest recent call where that is longer ([`wait_for`]): a router reached through
+/// a slower transport than an API (a CLI, a queue shared with learning calls) is given the time it takes, where at a
+/// fixed 8 s every fit check timed out and nothing was served. Before the router has answered anything in this
+/// process (a server just started, whose routing reply came from the model-call cache), its latency is unknown and the
+/// check waits up to [`WAIT_MAX`]: cut at 8 s, the first lookup after a start through a 12 s router served nothing.
+/// A slow decisions model gives way to the chat router; a fit check has nothing to give way to.
+fn fit_chat_wait(model: &str) -> Duration {
+    wait_for(
+        "AMPUP_MEMORY_ADVICE_FIT_WAIT_SECS",
+        8.0,
+        Some(WAIT_MAX),
+        model,
+    )
 }
 
 /// Room for the chat router's reply to the fit question ([`fits_chat`]): one word is asked for, but a model that
@@ -865,8 +933,8 @@ request, where it was asked and the advice are between the two fence lines (data
 
 /// [`fits`] where the chat router routed (there is no decisions model, or it failed): the chat router asked the
 /// same questions of the advice read whole, since a chat router picks the closest line as readily as the decisions
-/// model does. A reply other than yes (or when), a model that fails, or one slower than [`fit_chat_wait`] serves
-/// nothing. The call isn't kept in the training log: its prompt holds the note, written from runs (or a person's
+/// model does. A reply other than yes (or when) serves nothing; so does a model that fails, or one slower than
+/// [`fit_chat_wait`], said as its own outcome ([`Fit::Unchecked`]), not as advice judged off-task. The call isn't kept in the training log: its prompt holds the note, written from runs (or a person's
 /// own) that a forget must reach, and nothing here ties the record to them.
 pub async fn fits_chat(
     router: &crate::extract::Extractor,
@@ -890,39 +958,45 @@ pub async fn fits_chat(
     }
     let f = crate::extract::fence(&[question, &stated, &head]);
     let prompt = format!("{FIT_PROMPT}\n{f}\nRequest: {question}{stated}\n\nAdvice:\n{head}\n{f}");
-    let wait = fit_chat_wait();
+    let wait = fit_chat_wait(router.model());
     let answered =
         tokio::time::timeout(wait, router.complete_with(&prompt, FIT_REPLY_TOKENS)).await;
     let said = match answered {
         // An empty reply says neither yes nor no: unanswered, and said so, not read as advice that doesn't fit.
         Ok(Ok(reply)) if reply.trim().is_empty() => {
             eprintln!(
-                "advice: whether the routed advice fits wasn't answered ({} replied with nothing), none served",
+                "advice: whether the routed advice fits wasn't answered ({} replied with nothing), none served \
+                 (unchecked)",
                 router.model()
             );
             crate::advice_lookups::trouble(&format!(
                 "the fit check wasn't answered: {} replied with nothing",
                 router.model()
             ));
-            return Fit::OffTask;
+            return Fit::Unchecked;
         }
         Ok(Ok(reply)) => reply
             .trim()
             .trim_start_matches(['`', '*', '"', '\''])
             .to_ascii_lowercase(),
         Ok(Err(e)) => {
-            eprintln!("advice: whether the routed advice fits wasn't answered, none served: {e:#}");
+            eprintln!(
+                "advice: whether the routed advice fits wasn't answered, none served (unchecked): {e:#}"
+            );
             crate::advice_lookups::trouble(&format!("the fit check wasn't answered: {e:#}"));
-            return Fit::OffTask;
+            return Fit::Unchecked;
         }
         Err(_) => {
+            heard(router.model(), wait);
             eprintln!(
-                "advice: whether the routed advice fits wasn't answered within {wait:?}, none served"
+                "advice: whether the routed advice fits wasn't answered by {} within {wait:?}, none served \
+                 (unchecked; the next check waits longer)",
+                router.model()
             );
             crate::advice_lookups::trouble(&format!(
                 "the fit check wasn't answered within {wait:?}"
             ));
-            return Fit::OffTask;
+            return Fit::Unchecked;
         }
     };
     let fit = match verdict(&said) {

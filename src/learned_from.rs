@@ -386,8 +386,10 @@ fn facts_in_place<'a>(rows: &'a [RecordBatch], reading: &crate::Reading, out: &m
             text(b, "value"),
             text(b, "source_episodes"),
         );
-        // Rows written before quotes existed have none.
+        // Rows written before quotes existed have none. A batch the cache keeps without its quotes reads them from
+        // its decoded rows.
         let quote = b.column_by_name("quote").map(|a| a.as_string::<i32>());
+        let decoded = crate::fact_rows::shed_rows(b);
         let (from, to) = (Micros::of(b, "valid_from"), Micros::of(b, "valid_to"));
         for i in 0..b.num_rows() {
             let fact_id = id.value(i);
@@ -400,7 +402,10 @@ fn facts_in_place<'a>(rows: &'a [RecordBatch], reading: &crate::Reading, out: &m
                 valid_to: to.at(i),
                 source_episodes: &cited,
                 value: value.value(i),
-                quote: quote.filter(|q| !q.is_null(i)).map(|q| q.value(i)),
+                quote: match &decoded {
+                    Some(rows) => rows[i].1.quote.as_deref(),
+                    None => quote.filter(|q| !q.is_null(i)).map(|q| q.value(i)),
+                },
             };
             let Some(ends) = reading.allows_row(&row, &mut places) else {
                 continue;

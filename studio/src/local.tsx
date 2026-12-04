@@ -48,7 +48,11 @@ function AmpUpMark({ size = 22 }: { size?: number }) {
 }
 
 function Local() {
-  const transport = useMemo(() => new LocalTransport(), []);
+  // A skill the memory compiled shows the AmpUp mark, as the header does.
+  const transport = useMemo(
+    () => Object.assign(new LocalTransport(), { compiledMark: () => <AmpUpMark /> }),
+    [],
+  );
   const [theme, setTheme] = useState<Theme>(readTheme);
   useEffect(() => {
     // The page around the pages follows too (its background, the scrollbars).

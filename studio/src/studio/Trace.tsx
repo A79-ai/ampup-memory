@@ -292,14 +292,14 @@ function ServedNote({
         </button>
       ) : (
         <details className="st-served-text" onToggle={(e) => e.currentTarget.open && read()}>
-          <summary className="st-small">Read the note</summary>
+          <summary className="st-small">Read the advice</summary>
           {!now || (!now.error && !now.gone && now.text === undefined) ? (
             <p className="st-quiet st-small">Reading…</p>
           ) : now.error ? (
             <p className="st-error st-small">{errorText(now.error)}</p>
           ) : now.gone ? (
             <p className="st-quiet st-small">
-              It is no longer in the team's advice: reworked or merged into another note since.
+              It is no longer in the team's advice: reworked or merged into other advice since.
             </p>
           ) : now.text ? (
             <>
@@ -307,7 +307,7 @@ function ServedNote({
               <div className="st-step-text mono">{now.text}</div>
             </>
           ) : (
-            <p className="st-quiet st-small">It has no written note, or you can't read it.</p>
+            <p className="st-quiet st-small">It has no written advice, or you can't read it.</p>
           )}
         </details>
       )}

@@ -144,8 +144,19 @@ enum Cmd {
         /// Say how many sessions it would send and the tokens it would take, and do nothing
         #[arg(long)]
         estimate: bool,
-        /// Don't open the report in the browser
+        /// Your own skills (~/.claude/skills) to import as the team's, by folder name, comma-separated (`all`: every
+        /// one `--estimate` lists); none unless named, since the whole org reads what is imported
+        #[arg(long, value_delimiter = ',')]
+        personal_skills: Vec<String>,
+        /// Who reads the skills --personal-skills imports: `me` (you alone, the default), `org`, or `group:<name>`
+        #[arg(long, default_value = "me")]
+        share: String,
+        /// Also write the Memory Replay page and open it in the browser (what it found shows in the org's console
+        /// either way)
         #[arg(long)]
+        open: bool,
+        /// Accepted from older plugins, and the default now: nothing is opened
+        #[arg(long, hide = true)]
         no_open: bool,
     },
     /// The facts you may read, newest first, one a line (`/ampup-memory:facts`)
@@ -173,7 +184,7 @@ enum Cmd {
     /// What the memory holds and what it learned and served this week (`/ampup-memory:stats`)
     Stats,
     /// The team memory's skills: `skills push <PATH>...` imports every SKILL.md under each path (a folder such as
-    /// .claude/skills, or one file) as the team's skills, an admin's to do; run it again to send what changed
+    /// .claude/skills, or one file), read by you alone unless `--share` says whom; run it again to send what changed
     Skills {
         #[command(subcommand)]
         what: SkillsCmd,
@@ -204,6 +215,11 @@ enum SkillsCmd {
         /// default it is skipped, naming the one there to use instead)
         #[arg(long)]
         allow_duplicates: bool,
+        /// Who reads them: `me` (you alone, the default), `org` (everyone in it, their agents load them too) or
+        /// `group:<name>` (a group of the org you are in, and you). Pushing again with another changes who reads
+        /// every version of them
+        #[arg(long, default_value = "me")]
+        share: String,
     },
 }
 
@@ -301,6 +317,9 @@ async fn run() -> Result<()> {
             model,
             notes_with,
             estimate,
+            personal_skills,
+            share,
+            open,
             no_open,
         } => {
             hook::index::run(hook::index::Options {
@@ -310,7 +329,13 @@ async fn run() -> Result<()> {
                 model,
                 notes_with,
                 estimate,
-                open: !no_open,
+                personal_skills: personal_skills
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                share,
+                open: open && !no_open,
             })
             .await
         }
@@ -337,8 +362,9 @@ async fn run() -> Result<()> {
                     paths,
                     dry_run,
                     allow_duplicates,
+                    share,
                 },
-        } => skills::push(&paths, dry_run, allow_duplicates).await,
+        } => skills::push(&paths, dry_run, allow_duplicates, &share).await,
         Cmd::Export { what } => hook::obsidian::run(&what).await,
         Cmd::Update => {
             update::now(VERSION).await;

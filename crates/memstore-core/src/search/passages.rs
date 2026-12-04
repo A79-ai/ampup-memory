@@ -18,7 +18,7 @@ use arrow_array::{
     StringArray, cast::AsArray,
 };
 use arrow_schema::{DataType, Field, Schema};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance_index::IndexType;
 use lance_index::scalar::{
@@ -56,27 +56,97 @@ static TITLES: std::sync::LazyLock<Mutex<HashMap<String, String>>> =
     std::sync::LazyLock::new(Default::default);
 /// Most rows a search without text reads from the index (newest first after filtering).
 const MAX_SCAN_ROWS: usize = 20_000;
-/// Unindexed episodes' chunks, by episode id, so repeated searches don't re-read bodies.
-static TAIL: std::sync::LazyLock<Mutex<HashMap<String, Arc<Vec<String>>>>> =
-    std::sync::LazyLock::new(Default::default);
+/// Unindexed episodes' chunks, by chunking and episode id, so repeated searches don't re-read bodies.
+static TAIL: std::sync::LazyLock<Mutex<TailCache>> = std::sync::LazyLock::new(Default::default);
 const TAIL_MAX: usize = 20_000;
-/// The tail's chunks as the full-text index would hold them (stemmed, stop words out), by the chunk's text:
-/// stemming every unindexed chunk again for each search took ~1.2 s on 16,000 chunks.
-static TAIL_STEMS: std::sync::LazyLock<Mutex<HashMap<String, Arc<HashSet<String>>>>> =
+/// Most bytes of chunks [`TAIL`] holds before it starts over: a few searches' worth of [`tail_budget`].
+const TAIL_MAX_BYTES: usize = 128 << 20;
+/// Bodies one search reads at once for its unindexed tail.
+const TAIL_READS_AT_ONCE: usize = 32;
+/// One turn per scope at reading its unindexed tail's bodies: a search that arrives while another reads them waits,
+/// then finds them cached, instead of reading (and holding) the same bodies beside it.
+static TAIL_TURNS: std::sync::LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// [`TAIL`]'s chunks and the bytes they hold.
+#[derive(Default)]
+struct TailCache {
+    by: HashMap<String, Arc<Vec<String>>>,
+    bytes: usize,
+}
+
+impl TailCache {
+    fn size(key: &str, chunks: &[String]) -> usize {
+        key.len() + chunks.iter().map(|c| c.len() + 24).sum::<usize>()
+    }
+
+    /// Keeps `chunks` under `key`, starting over first when that would take the cache past its bounds.
+    fn insert(&mut self, key: String, chunks: Arc<Vec<String>>) {
+        let size = Self::size(&key, &chunks);
+        if self.by.len() >= TAIL_MAX || self.bytes + size > TAIL_MAX_BYTES {
+            self.by.clear();
+            self.bytes = 0;
+        }
+        self.bytes += size;
+        if let Some(old) = self.by.insert(key.clone(), chunks) {
+            self.bytes -= Self::size(&key, &old);
+        }
+    }
+
+    /// Drops the chunks of episodes `gone` (keys are `{bytes}/{overlap}/{episode id}`).
+    fn drop_episodes(&mut self, gone: &HashSet<&str>) {
+        self.by
+            .retain(|k, _| !gone.contains(k.splitn(3, '/').nth(2).unwrap_or(k)));
+        self.bytes = self.by.iter().map(|(k, v)| Self::size(k, v)).sum();
+    }
+}
+
+/// How much of the unindexed tail one search takes: the newest `AMPUP_MEMORY_RANK_PASSAGE_TAIL_EPISODES` (default
+/// 2,000) episodes the reader may see, up to `AMPUP_MEMORY_RANK_PASSAGE_TAIL_MB` (default 32) MB of their text, and
+/// it stops reading bodies after `AMPUP_MEMORY_RANK_PASSAGE_TAIL_SECS` (default 10) s. The tail is what the index
+/// update hasn't reached yet, normally a few hundred episodes at most; but right after the episodes table is
+/// rewritten (compaction) every episode is in a file the index hasn't marked yet, and a production scope's search
+/// then read all 296,000 bodies, holding them until the last was in: over 1 GB, 5 minutes, and its server killed
+/// for memory. 32 MB is about 24,000 chunks, whose stems ([`TAIL_STEMS`], ~7 KB a chunk with its text) fit in that
+/// cache's bytes.
+fn tail_budget() -> (usize, usize, std::time::Duration) {
+    (
+        (search::knob("PASSAGE_TAIL_EPISODES", 2000.0) as usize).max(1),
+        (search::knob("PASSAGE_TAIL_MB", 32.0).max(0.0) * 1048576.0) as usize,
+        std::time::Duration::from_secs_f32(search::knob("PASSAGE_TAIL_SECS", 10.0).max(0.0)),
+    )
+}
+
+/// The tail's chunks as the full-text index would hold them (stemmed, stop words out), by the chunk's text, and the
+/// bytes they hold: stemming every unindexed chunk again for each search took ~1.2 s on 16,000 chunks.
+#[allow(clippy::type_complexity)]
+static TAIL_STEMS: std::sync::LazyLock<Mutex<(HashMap<String, Arc<HashSet<String>>>, usize)>> =
     std::sync::LazyLock::new(Default::default);
 /// Most chunks [`TAIL_STEMS`] holds before it starts over.
 const TAIL_STEMS_MAX: usize = 100_000;
+/// Most bytes [`TAIL_STEMS`] holds before it starts over: each entry keeps its chunk's text and its words again.
+const TAIL_STEMS_MAX_BYTES: usize = 256 << 20;
+
+fn stems_size(text: &str, stems: &HashSet<String>) -> usize {
+    text.len() + stems.iter().map(|w| w.len() + 32).sum::<usize>()
+}
 
 fn tail_stems(text: &str) -> Arc<HashSet<String>> {
-    if let Some(s) = TAIL_STEMS.lock().unwrap().get(text) {
+    if let Some(s) = TAIL_STEMS.lock().unwrap().0.get(text) {
         return s.clone();
     }
     let s = Arc::new(search::stems(text));
-    let mut cache = TAIL_STEMS.lock().unwrap();
-    if cache.len() >= TAIL_STEMS_MAX {
+    let size = stems_size(text, &s);
+    let mut guard = TAIL_STEMS.lock().unwrap();
+    let (cache, bytes) = &mut *guard;
+    if cache.len() >= TAIL_STEMS_MAX || *bytes + size > TAIL_STEMS_MAX_BYTES {
         cache.clear();
+        *bytes = 0;
     }
-    cache.insert(text.to_string(), s.clone());
+    if let Some(old) = cache.insert(text.to_string(), s.clone()) {
+        *bytes -= stems_size(text, &old);
+    }
+    *bytes += size;
     s
 }
 
@@ -416,6 +486,231 @@ fn passage_rows(batches: &[RecordBatch]) -> HashSet<usize> {
     newest.into_values().map(|(_, at)| at).collect()
 }
 
+/// An episodes table row as a table rewrite keeps it: the episode and the commit that wrote it, in the data file
+/// `file` (empty: in whichever file holds it). A rewrite (a compaction) copies rows as they are into new files, so
+/// the same row has the same identity there.
+fn identity(file: &str, episode: &str, commit: &str) -> [u8; 16] {
+    search::text_hash(&format!("{file}\n{episode}\n{commit}"))
+}
+
+/// The rows of the files the index doesn't hold (`fresh`) that their passages would be written from (`keep`, by
+/// position, and not `retired`), by identity, with the file (its place in `fresh`) holding each. A row two of those
+/// files hold is left out: it is written from its body, once for each, as before.
+pub(super) fn carry_targets(
+    fresh: &[(&String, &Arc<Vec<RecordBatch>>)],
+    keep: &HashMap<&String, HashSet<usize>>,
+    retired: &HashMap<String, String>,
+) -> HashMap<[u8; 16], usize> {
+    let (mut out, mut twice) = (HashMap::new(), HashSet::new());
+    for (f, (k, batches)) in fresh.iter().enumerate() {
+        let kept = &keep[k];
+        let mut start = 0;
+        for b in batches.iter() {
+            let (commit, id) = (
+                crate::strings(b, "commit_id"),
+                crate::strings(b, "episode_id"),
+            );
+            for i in 0..b.num_rows() {
+                if kept.contains(&(start + i)) && !retired.contains_key(&id[i]) {
+                    let row = identity("", &id[i], &commit[i]);
+                    if out.insert(row, f).is_some_and(|g| g != f) {
+                        twice.insert(row);
+                    }
+                }
+            }
+            start += b.num_rows();
+        }
+    }
+    for row in twice {
+        out.remove(&row);
+    }
+    out
+}
+
+/// What [`carry`] carried: the rows (by [`identity`] in their new file) and the index rows written for them.
+#[derive(Default)]
+pub(super) struct Carried {
+    pub rows: HashSet<[u8; 16]>,
+    pub written: usize,
+    /// (new file, episode, chunk) of each index row written, so a row two replaced files both held is written once.
+    seen: HashSet<[u8; 16]>,
+}
+
+/// Carry the index rows of the files a table rewrite replaced (`stale`: marked, and no longer the table's) to the
+/// files now holding their table rows, instead of writing those rows again from their bodies. A compaction copies
+/// every row as it is into a few new files, so every file is new to the index, which used to read, chunk and write
+/// the whole scope again, and until it was done every episode counted as unindexed.
+///
+/// An index row is carried only for a row of `targets` ([`carry_targets`]): a row of a new file (the same episode
+/// and commit, so the same body and passages) that an update would write passages from now. A row the rewrite left
+/// out (an erasure's), a retired version, or a row of an episode the new files no longer hold in that version is in
+/// no target, so its index rows stay cleared, as before; and chunks `dropped` names (a prune's copies) stay out.
+/// The rows are read from `before` (the index as it was before the update cleared the stale files' rows) and
+/// appended to the index at `live` in one commit, under the new file's key, still unmarked: reads trust them once
+/// the update marks the new files, as rows it wrote. Nothing is carried when the index at `live` is gone (dropped
+/// meanwhile): it is never made again here. And when the index is dropped while rows are carried (an erasure: its
+/// marks, `marks`, are gone), whatever this wrote is deleted with the dataset it would have made again, and the
+/// update stops: the next one builds the index from the tables.
+pub(super) async fn carry(
+    before: &Dataset,
+    live: &str,
+    marks: &str,
+    stale: &[String],
+    fresh: &[&String],
+    targets: HashMap<[u8; 16], usize>,
+    dropped: Arc<HashMap<String, HashSet<i32>>>,
+) -> Result<Carried> {
+    if stale.is_empty() || targets.is_empty() {
+        return Ok(Carried::default());
+    }
+    let (targets, fresh) = (
+        Arc::new(targets),
+        Arc::new(fresh.iter().map(|k| (*k).clone()).collect::<Vec<String>>()),
+    );
+    let state = Arc::new(Mutex::new(Carried::default()));
+    // The version the first attempt started from: one that moved took an attempt whose reply was lost.
+    let first = Mutex::new(None::<u64>);
+    let carried = search::retrying(&format!("carry rows into {live}"), || {
+        let (targets, fresh, dropped, state, first) = (
+            targets.clone(),
+            fresh.clone(),
+            dropped.clone(),
+            state.clone(),
+            &first,
+        );
+        async move {
+            let ds = match search::open_ds(live).await {
+                Ok(d) => d,
+                Err(lance::Error::DatasetNotFound { .. }) => return Ok(()),
+                Err(e) => return Err(anyhow::Error::from(e).context(format!("open {live}"))),
+            };
+            let version = ds.version().version;
+            if *first.lock().unwrap().get_or_insert(version) != version {
+                return Ok(());
+            }
+            *state.lock().unwrap() = Carried::default();
+            let mut scan = before.scan();
+            // Index rows with their vectors are some KB each: a few MB a batch.
+            scan.filter(&search::in_list(stale))?.batch_size(1024);
+            let rows: datafusion::physical_plan::SendableRecordBatchStream =
+                scan.try_into_stream().await?.into();
+            let schema = datafusion::physical_plan::RecordBatchStream::schema(&*rows);
+            let st = state.clone();
+            let rekeyed = rows.map(move |b| {
+                rekey(&b?, &targets, &fresh, &dropped, &st)
+                    .map_err(|e| datafusion::error::DataFusionError::External(e.into()))
+            });
+            let stream: datafusion::physical_plan::SendableRecordBatchStream = Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, rekeyed),
+            );
+            let params = lance::dataset::WriteParams {
+                mode: lance::dataset::WriteMode::Append,
+                ..Default::default()
+            };
+            let written = lance::dataset::InsertBuilder::new(Arc::new(ds))
+                .with_params(&params)
+                .execute_stream(stream)
+                .await;
+            // Nothing to carry: an empty append (refused or not) changes nothing.
+            if state.lock().unwrap().written == 0 {
+                return Ok(());
+            }
+            written?;
+            Ok(())
+        }
+    })
+    .await;
+    if let Err(lance::Error::DatasetNotFound { .. }) = search::open_ds(marks).await {
+        search::remove_dir(live).await?;
+        anyhow::bail!(
+            "{live}: the index was dropped while its rows were carried; what was carried is deleted, and the next \
+             update builds it again"
+        );
+    }
+    carried?;
+    Ok(std::mem::take(&mut *state.lock().unwrap()))
+}
+
+/// The rows of `b` (index rows of replaced files) that [`carry`] carries, under their new file's key.
+fn rekey(
+    b: &RecordBatch,
+    targets: &HashMap<[u8; 16], usize>,
+    fresh: &[String],
+    dropped: &HashMap<String, HashSet<i32>>,
+    state: &Mutex<Carried>,
+) -> Result<RecordBatch> {
+    let (commit, id) = (
+        crate::strings(b, "commit_id"),
+        crate::strings(b, "episode_id"),
+    );
+    let chunk = b
+        .column_by_name("chunk")
+        .context("no chunk")?
+        .as_primitive::<arrow_array::types::Int32Type>();
+    let (mut keep, mut to) = (Vec::with_capacity(b.num_rows()), vec![]);
+    let mut st = state.lock().unwrap();
+    for i in 0..b.num_rows() {
+        let target = targets.get(&identity("", &id[i], &commit[i])).copied();
+        let carried = target.filter(|&f| {
+            !dropped
+                .get(&id[i])
+                .is_some_and(|c| c.contains(&chunk.value(i)))
+                && st.seen.insert(search::text_hash(&format!(
+                    "{}\n{}\n{}",
+                    fresh[f],
+                    id[i],
+                    chunk.value(i)
+                )))
+        });
+        if let Some(f) = carried {
+            st.rows.insert(identity(&fresh[f], &id[i], &commit[i]));
+            to.push(fresh[f].as_str());
+        }
+        keep.push(carried.is_some());
+    }
+    st.written += to.len();
+    let out = arrow_select::filter::filter_record_batch(b, &arrow_array::BooleanArray::from(keep))?;
+    let at = out
+        .schema()
+        .index_of("data_file")
+        .context("no data_file column")?;
+    let mut cols = out.columns().to_vec();
+    cols[at] = Arc::new(StringArray::from_iter_values(to));
+    Ok(RecordBatch::try_new(out.schema(), cols)?)
+}
+
+/// The rows (by [`identity`] in their file) the index at `ds` holds under the files `fresh`: what an update that
+/// carried rows to them ([`carry`]) and then stopped left there, for the next to leave alone.
+pub(super) async fn present(ds: Option<&Dataset>, fresh: &[&String]) -> Result<HashSet<[u8; 16]>> {
+    let mut out = HashSet::new();
+    let Some(ds) = ds else {
+        return Ok(out);
+    };
+    let keys: Vec<String> = fresh.iter().map(|k| (*k).clone()).collect();
+    for part in keys.chunks(500) {
+        let mut scan = ds.scan();
+        scan.filter(&search::in_list(part))?
+            .project(&["data_file", "episode_id", "commit_id"])?;
+        let mut batches = scan.try_into_stream().await?;
+        while let Some(b) = batches.try_next().await? {
+            let (file, id, commit) = (
+                crate::strings(&b, "data_file"),
+                crate::strings(&b, "episode_id"),
+                crate::strings(&b, "commit_id"),
+            );
+            for i in 0..b.num_rows() {
+                out.insert(identity(&file[i], &id[i], &commit[i]));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether the row `r` of the file `file` had its index rows carried ([`carry`], [`present`]).
+fn was_carried(carried: &HashSet<[u8; 16]>, file: &str, r: &EpisodeRow) -> bool {
+    !carried.is_empty() && carried.contains(&identity(file, &r.id, &r.commit))
+}
+
 fn source_kind(source: &str) -> String {
     source.split(':').next().unwrap_or_default().to_lowercase()
 }
@@ -594,6 +889,14 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             scope.namespace()
         );
     }
+    // Files the index marks that a table rewrite replaced: their rows are carried to the files that hold them now
+    // ([`carry`]) rather than written again, when no earlier update is to be resumed.
+    let replaced: Vec<String> = held
+        .iter()
+        .filter(|k| !current.contains(k))
+        .cloned()
+        .collect();
+    let carrying = progress.files().is_empty() && !replaced.is_empty() && !fresh.is_empty();
     let mut clear: Vec<String> = held
         .iter()
         .chain(&progress.files())
@@ -603,12 +906,12 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
         .into_iter()
         .collect();
     let stale = clear.len();
-    // Rows of files about to be added are cleared too, unless a recorded chunk wrote them, so a
-    // crashed update is redone cleanly.
+    // Rows of files about to be added are cleared too, unless a recorded chunk wrote them (or carried rows to them),
+    // so a crashed update is redone cleanly.
     clear.extend(
         fresh
             .iter()
-            .filter(|(k, _)| progress.written(k) == 0)
+            .filter(|(k, _)| progress.written(k) == 0 && !progress.carried())
             .map(|(k, _)| (*k).clone()),
     );
     // Where the vectors of the rows about to be cleared are (`search::Reuse`): a rewritten file (compaction, a
@@ -617,7 +920,12 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     if !fresh.is_empty() {
         before.extend(open(&p_uri).await?);
     }
-    let reuse = search::Reuse::of(before, &clear).await?;
+    let first = before.first().cloned();
+    // Carrying, most rows need no vector: found only once a chunk has rows to write.
+    let mut reuse = match carrying {
+        true => None,
+        false => Some(search::Reuse::of(before.clone(), &clear).await?),
+    };
     for u in [&p_uri, &f_uri] {
         if let Some(d) = open(u).await? {
             for keys in clear.chunks(500) {
@@ -670,7 +978,37 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     let retired = vis.superseded();
     // Chunks a prune took out as copies of what another row holds for the same readers ([`pruned_copies`]: another
     // source's, or another of the same source's) stay out of any file written again, as long as the prune stands.
-    let copies = pruned_copies(store, scope, &vis).await?;
+    let copies = Arc::new(pruned_copies(store, scope, &vis).await?);
+    let fresh_keys: Vec<&String> = fresh.iter().map(|(k, _)| *k).collect();
+    let mut carried = HashSet::new();
+    if carrying && let Some(first) = &first {
+        let c = carry(
+            first,
+            &p_uri,
+            &f_uri,
+            &replaced,
+            &fresh_keys,
+            carry_targets(&fresh, &keep, retired),
+            copies.clone(),
+        )
+        .await?;
+        if c.written > 0 {
+            progress
+                .record(&[(search::CARRIED.to_string(), c.written)], &parts)
+                .await?;
+        }
+        eprintln!(
+            "memstore: passage index of {}: carried {} passages of {} episodes from {} replaced files to {} new ones",
+            scope.namespace(),
+            c.written,
+            c.rows.len(),
+            replaced.len(),
+            fresh.len()
+        );
+        carried = c.rows;
+    } else if progress.carried() {
+        carried = present(open(&p_uri).await?.as_ref(), &fresh_keys).await?;
+    }
     let mut at: HashMap<&String, usize> = fresh
         .iter()
         .map(|(k, _)| (*k, progress.written(k)))
@@ -690,9 +1028,19 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             rows.extend(
                 rows_at(b, false)
                     .into_iter()
-                    .filter(|(i, r)| kept.contains(&(start + i)) && !retired.contains_key(&r.id))
+                    .filter(|(i, r)| {
+                        kept.contains(&(start + i))
+                            && !retired.contains_key(&r.id)
+                            && !was_carried(&carried, k, r)
+                    })
                     .map(|(_, r)| (k.clone(), r)),
             );
+        }
+        // Every row carried: nothing to read or write.
+        if rows.is_empty() && !carried.is_empty() {
+            progress.skip(&search::through(&chunk, |k| progress.written(k)));
+            n_episodes += chunk.iter().map(|(_, b)| b.num_rows()).sum::<usize>();
+            continue;
         }
         let ids: Vec<String> = rows
             .iter()
@@ -701,6 +1049,10 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             .into_iter()
             .collect();
         let bodies = store.episode_bodies(scope, ids).await?;
+        if reuse.is_none() {
+            reuse = Some(search::Reuse::of(before.clone(), &clear).await?);
+        }
+        let reuse = reuse.as_ref().unwrap();
         let mut out: Vec<(String, String, Passage)> = vec![];
         for (file, r) in &rows {
             let Some(body) = bodies.get(&r.id) else {
@@ -853,7 +1205,11 @@ async fn tidy_night_first(store: &Store, scope: &Scope) -> Result<(usize, usize,
         return Ok((0, 0, 0));
     };
     let dropped = search::drop_duplicates(&mut ds, search::PASSAGE_KEY).await?;
-    let (merged, compacted) = search::tidy(&mut ds, search::Tidy::Night).await?;
+    // Once the deduplicated layout serves the scope's reads, this one is kept only for the vectors that layout takes
+    // from it: its vector index is not converted to another kind (`AMPUP_MEMORY_INDEX_RQ_BITS`), a rebuild of every
+    // vector it holds (2.2M on a large org) that no search would read.
+    let convert = !v2::reads(store, scope).await.unwrap_or(false);
+    let (merged, compacted) = search::tidy_with(&mut ds, search::Tidy::Night, convert).await?;
     if merged > 0 || compacted || dropped > 0 {
         DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         OPEN.lock().unwrap().remove(&p_uri);
@@ -913,6 +1269,7 @@ static OPEN: std::sync::LazyLock<Mutex<HashMap<String, Arc<OpenIndex>>>> =
 /// Past the staleness window a read still gets the open index at once and a check for a newer one runs in
 /// the background, as for the facts index (see `search::open_cached`).
 async fn open_cached(store: &Store, scope: &Scope) -> Result<Arc<OpenIndex>> {
+    search::sweep_copies_later(store);
     let p_uri = uri(store, scope, "passages");
     let cached = OPEN.lock().unwrap().get(&p_uri).cloned();
     if let Some(o) = &cached {
@@ -1031,7 +1388,7 @@ async fn recheck(
         }
         _ => false,
     };
-    let fresh = match cached {
+    let fresh = match &cached {
         Some(o) if same => OpenIndex {
             checked: std::time::Instant::now(),
             loaded: o.loaded,
@@ -1081,6 +1438,11 @@ async fn recheck(
             }),
         },
     };
+    if let Some(o) = &cached
+        && !same
+    {
+        search::forget_rebuilt_copies(&[(&o.passages, &fresh.passages)]);
+    }
     let fresh = Arc::new(fresh);
     let mut open = OPEN.lock().unwrap();
     if DROPPED.load(std::sync::atomic::Ordering::SeqCst) == dropped {
@@ -1119,7 +1481,7 @@ pub async fn warm(
         running.step(format!(
             "warm {scope}: {unindexed} unindexed episodes' passages"
         ));
-        let texts: Vec<String> = tail(store, scope, &files, &index.held)
+        let texts: Vec<String> = tail(store, scope, &files, &index.held, &|_| true)
             .await?
             .into_iter()
             .map(|p| p.text)
@@ -1145,6 +1507,7 @@ pub async fn warm(
         let mut scan = ds.scan();
         search::probe(scan.nearest("vec", q, 1)?);
         search::rows::ids(scan).await?;
+        search::rerank::build_later(ds, "vec");
     }
     Ok(())
 }
@@ -1230,49 +1593,154 @@ async fn index_for(
     Ok(o)
 }
 
-/// Chunks of the episodes in files the index doesn't hold, read from the table and the bodies.
+/// Chunks of the episodes in files the index doesn't hold that `wanted` keeps (judged by the row alone, without its
+/// text), read from the table and the bodies: of the newest episodes, as many as [`tail_budget`] allows. Bodies are
+/// read a few at a time, newest first, each chunked as it arrives and dropped; while the server sheds work for memory
+/// ([`crate::running::shed`]) none is read, and only chunks already cached are used.
 async fn tail(
     store: &Store,
     scope: &Scope,
     files: &HashMap<String, Arc<Vec<RecordBatch>>>,
     held: &HashSet<String>,
+    wanted: &(dyn Fn(&Passage) -> bool + Sync),
 ) -> Result<Vec<Passage>> {
     let rows: Vec<EpisodeRow> = files
         .iter()
         .filter(|(k, _)| !held.contains(*k))
         .flat_map(|(_, bs)| bs.iter().flat_map(episode_rows).collect::<Vec<_>>())
+        .filter(|r| wanted(&passage(r, 0, String::new())))
         .collect();
+    if rows.is_empty() {
+        return Ok(vec![]);
+    }
+    // Each episode once, newest first: the order the budget takes them in.
+    let mut newest: HashMap<&str, i64> = HashMap::new();
+    for r in &rows {
+        let at = newest.entry(r.id.as_str()).or_insert(r.occurred_at);
+        *at = (*at).max(r.occurred_at);
+    }
+    let mut order: Vec<(&str, i64)> = newest.into_iter().collect();
+    order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let total = order.len();
+    let (max_episodes, max_bytes, max_time) = tail_budget();
+    order.truncate(max_episodes);
     // Cached by chunking and episode: stores that chunk differently share the process.
     let (bytes, overlap) = store.chunking();
     let key = |id: &str| format!("{bytes}/{overlap}/{id}");
-    let missing: Vec<String> = {
+    // What the cache holds of them, taken once: the cache may start over while the rest are read (this search's
+    // own reads can fill it), and what was cached stays this search's.
+    let cached = || -> (HashMap<&str, Arc<Vec<String>>>, Vec<String>) {
         let cache = TAIL.lock().unwrap();
-        rows.iter()
-            .filter(|r| !cache.contains_key(&key(&r.id)))
-            .map(|r| r.id.clone())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect()
+        let mut have = HashMap::new();
+        let mut missing = vec![];
+        for (id, _) in &order {
+            match cache.by.get(&key(id)) {
+                Some(c) => {
+                    have.insert(*id, c.clone());
+                }
+                None => missing.push(id.to_string()),
+            }
+        }
+        (have, missing)
     };
-    if !missing.is_empty() {
-        let bodies = store.episode_bodies(scope, missing).await?;
-        let mut cache = TAIL.lock().unwrap();
-        if cache.len() + bodies.len() > TAIL_MAX {
-            cache.clear();
-        }
-        for (id, b) in bodies {
-            cache.insert(
-                key(&id),
-                Arc::new(chunks_with(&String::from_utf8_lossy(&b), store.chunking())),
-            );
-        }
+    let started = std::time::Instant::now();
+    let mut turn = None;
+    let (mut have, mut to_read) = cached();
+    if !to_read.is_empty() {
+        let lock = TAIL_TURNS
+            .lock()
+            .unwrap()
+            .entry(scope.namespace())
+            .or_default()
+            .clone();
+        turn = Some(lock.lock_owned().await);
+        (have, to_read) = cached();
     }
-    let cache = TAIL.lock().unwrap();
+    // While memory is short, no body is read: the search goes on with what is cached.
+    let shed = !to_read.is_empty() && crate::running::shed("passage_tail");
+    // Which episodes the stream reads, in its order: each one's body is the stream's next item.
+    let reading: HashSet<String> = match shed {
+        true => HashSet::new(),
+        false => to_read.iter().cloned().collect(),
+    };
+    let mut reads = match reading.is_empty() {
+        true => None,
+        false => Some(Box::pin(
+            store
+                .episode_body_stream(scope, to_read, TAIL_READS_AT_ONCE)
+                .await?,
+        )),
+    };
+    let mut kept: HashMap<&str, Arc<Vec<String>>> = HashMap::new();
+    let (mut taken, mut read, mut unreadable, mut cut) = (0usize, 0usize, 0usize, None);
+    for (id, _) in &order {
+        if taken >= max_bytes {
+            cut = Some("its text budget");
+            break;
+        }
+        let chunks = match reads.as_mut().filter(|_| reading.contains(*id)) {
+            None => match have.remove(id) {
+                Some(c) => c,
+                // Neither cached nor read (memory is short): not searched this time.
+                None => continue,
+            },
+            Some(stream) => {
+                if crate::running::shed("passage_tail") {
+                    cut = Some("memory pressure");
+                    break;
+                }
+                // Read in the order asked, so the next body read is this episode's; a read still waiting (retrying)
+                // when the time is up is given up with the rest.
+                let left = max_time.saturating_sub(started.elapsed());
+                let Ok(next) = tokio::time::timeout(left, stream.next()).await else {
+                    cut = Some("its time budget");
+                    break;
+                };
+                let Some((got, body)) = next else {
+                    break;
+                };
+                if got != *id {
+                    cut = Some("an out-of-order read");
+                    break;
+                }
+                let Some(body) = body else {
+                    unreadable += 1;
+                    continue;
+                };
+                read += 1;
+                let chunks = Arc::new(chunks_with(
+                    &String::from_utf8_lossy(&body),
+                    store.chunking(),
+                ));
+                drop(body);
+                TAIL.lock().unwrap().insert(key(id), chunks.clone());
+                chunks
+            }
+        };
+        taken += chunks.iter().map(String::len).sum::<usize>();
+        kept.insert(id, chunks);
+    }
+    // Reads still under way stop here, before the turn goes to the next search.
+    drop(reads);
+    drop(turn);
+    if cut.is_some() || shed || kept.len() + unreadable < total {
+        let why = cut.unwrap_or(match shed {
+            true => "memory pressure",
+            false => "its episode budget",
+        });
+        eprintln!(
+            "memstore: unindexed tail of {}: searched {} of {total} episodes the reader may see, newest first ({} MB, \
+             {read} bodies read in {} ms), the rest left out by {why}",
+            scope.namespace(),
+            kept.len(),
+            taken >> 20,
+            started.elapsed().as_millis()
+        );
+    }
     Ok(rows
         .iter()
         .flat_map(|r| {
-            cache
-                .get(&key(&r.id))
+            kept.get(r.id.as_str())
                 .map(|cs| {
                     cs.iter()
                         .enumerate()
@@ -1348,18 +1816,20 @@ async fn search_once(
     let held = |file: &String| files.contains_key(file) && index.held.contains(file);
     // Of a document kept in versions, only the one current by the filter's end shows. Each check is of one
     // place a text occurs: its episode, source, time and subjects, with that text.
-    let seen = |p: &Passage, text: &str| {
+    // What the place says (who may read it, the filter, which version is current) is checked before its text: the
+    // unindexed tail reads only the bodies of places that pass it.
+    let wanted = |p: &Passage| {
         vis.can_see_episode(&p.episode_id, who)
             && filter.matches(p)
             && vis.is_current(&p.episode_id, who, filter.occurred_to)
-            && !vis.holds_forgotten(&p.source, text)
     };
+    let seen = |p: &Passage, text: &str| wanted(p) && !vis.holds_forgotten(&p.source, text);
     let visible = |p: &Passage| seen(p, &p.text);
     // An index row's place: its file current and held, and the reader sees it there.
     let shown = |file: &str, p: &Passage, text: &str| {
         files.contains_key(file) && index.held.contains(file) && seen(p, text)
     };
-    let tail = tail(store, scope, &files, &index.held).await?;
+    let tail = tail(store, scope, &files, &index.held, &wanted).await?;
     mark!("tail");
     let tail_len = tail.len();
     let mut sql = filter.to_sql();
@@ -1483,6 +1953,9 @@ async fn search_once(
     // On a production deployment the embedding took 0.3-1 s of a search.
     let sql = rsql;
     let index_ref = &index;
+    // What the vector lists' reranks did since the last round's line (`search::rerank`).
+    let reranked = std::sync::Mutex::new(search::rerank::Reranked::default());
+    let reranked = &reranked;
     let first_list = async |q: Option<&Float32Array>| {
         let Some(ds) = ds.filter(|_| q.is_some() || !fts.is_empty()) else {
             return anyhow::Ok(None);
@@ -1497,8 +1970,11 @@ async fn search_once(
                     if let Some(f) = &sql {
                         scan.filter(f)?.prefilter(true);
                     }
-                    search::probe(scan.nearest("vec", q, fetch)?);
-                    search::rows::ids(scan).await?
+                    search::probe(scan.nearest("vec", q, search::rerank::fetch(fetch))?);
+                    let mut ids = search::rows::ids(scan).await?;
+                    let r = search::rerank::exact(ds, "vec", q, &mut ids, Some(fetch)).await;
+                    reranked.lock().unwrap().add(r);
+                    ids
                 }
             },
             None => {
@@ -1563,7 +2039,7 @@ async fn search_once(
                     scan.filter(f)?.prefilter(true);
                 }
                 if let Some(q) = q_vec.as_ref().filter(|_| by_vector) {
-                    search::probe(scan.nearest("vec", q, fetch)?);
+                    search::probe(scan.nearest("vec", q, search::rerank::fetch(fetch))?);
                 } else {
                     scan.full_text_search(
                         FullTextSearchQuery::new(fts.clone()).limit(Some(fetch as i64)),
@@ -1589,9 +2065,16 @@ async fn search_once(
                         }
                         None => None,
                     };
-                    let ids = match flat {
-                        Some(ids) => ids,
-                        None => search::rows::ids(scan).await?,
+                    let ids = match (flat, q_vec.filter(|_| by_vector)) {
+                        (Some(ids), _) => ids,
+                        (None, Some(q)) => {
+                            let mut ids = search::rows::ids(scan).await?;
+                            let r =
+                                search::rerank::exact(ds, "vec", q, &mut ids, Some(fetch)).await;
+                            reranked.lock().unwrap().add(r);
+                            ids
+                        }
+                        (None, None) => search::rows::ids(scan).await?,
                     };
                     anyhow::Ok((by_vector, ids, q_t.elapsed().as_millis()))
                 });
@@ -1602,6 +2085,10 @@ async fn search_once(
             for (by_vector, l, ms) in &lists {
                 let what = if *by_vector { "vector" } else { "keyword" };
                 round.push_str(&format!(" {what} {ms} ms {} rows,", l.len()));
+            }
+            let r = std::mem::take(&mut *reranked.lock().unwrap());
+            if r.local + r.estimated > 0 {
+                round.push_str(&format!("{r},"));
             }
             let lists: Vec<_> = lists.into_iter().map(|(v, l, _)| (v, l)).collect();
             let ids: Vec<u64> = lists
@@ -2200,19 +2687,11 @@ pub async fn read(
 pub fn tail_held() -> ((usize, usize), (usize, usize), usize) {
     let tail = {
         let t = TAIL.lock().unwrap();
-        let bytes = t
-            .iter()
-            .map(|(k, v)| k.len() + v.iter().map(|c| c.len() + 24).sum::<usize>())
-            .sum();
-        (t.len(), bytes)
+        (t.by.len(), t.bytes)
     };
     let stems = {
         let t = TAIL_STEMS.lock().unwrap();
-        let bytes = t
-            .iter()
-            .map(|(k, v)| k.len() + v.iter().map(|w| w.len() + 32).sum::<usize>())
-            .sum();
-        (t.len(), bytes)
+        (t.0.len(), t.1)
     };
     (tail, stems, TITLES.lock().unwrap().len())
 }
@@ -2265,6 +2744,8 @@ pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Resu
         return Ok(occurrences);
     };
     let dropped = before.saturating_sub(d.count_rows(None).await?);
+    // Copies of files the deletes emptied (dropped from the part) go now.
+    search::drop_stale_copies(&d).await;
     // What this process holds of them (rows read, unindexed chunks, titles) goes with them.
     {
         let mut open = OPEN.lock().unwrap();
@@ -2273,7 +2754,9 @@ pub async fn drop_episodes(store: &Store, scope: &Scope, ids: &[String]) -> Resu
     }
     ROWS.clear();
     let gone: HashSet<&String> = ids.iter().collect();
-    TAIL.lock().unwrap().retain(|k, _| !gone.contains(k));
+    TAIL.lock()
+        .unwrap()
+        .drop_episodes(&ids.iter().map(String::as_str).collect());
     TITLES.lock().unwrap().retain(|k, _| !gone.contains(k));
     if dropped > 0 {
         let versions = [("passages".to_string(), d.version().version)].into();
@@ -2533,6 +3016,7 @@ pub async fn drop_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) -> 
         return Ok(0);
     };
     let dropped = before.saturating_sub(d.count_rows(None).await?);
+    search::drop_stale_copies(&d).await;
     {
         let mut open = OPEN.lock().unwrap();
         DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

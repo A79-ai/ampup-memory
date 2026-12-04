@@ -1460,6 +1460,13 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
                     json!({"op": "advice_usage", "days": 30}),
                     Want::Nothing,
                 ),
+                // What the caller's own sessions taught as they land: their sessions and kept notes alone, never
+                // another person's in the same scope nor anything of another scope.
+                (
+                    "/browse",
+                    json!({"op": "landing", "limit": 200}),
+                    Want::Nothing,
+                ),
                 // The filterable lists: every fact the caller may read (each with the sources of the episodes
                 // it cites, which are the caller's to see too), and the advice (none is learned here).
                 ("/facts/list", json!({"limit": 500}), Want::Facts),
@@ -3961,10 +3968,9 @@ async fn agent_model() -> String {
 /// fact search, nor the first ask for advice in their own session, which hands the notes that bear on its task (an
 /// agent's on `/mcp`, the hooks' on `/mcp/hook`); nor an agent run (`/agent/run`) for someone else that asks for it by
 /// id and by key. Carol reads hers: by a start that says what she asked, and by the first ask in a session that
-/// started with nothing asked, whose start hands none. So is what dreaming over her notes concluded
-/// (`memstore::notes_dream`): a session of hers says her first note changed, in a record the agent wrote, so the
-/// replacement proposed stands as a conflict; the record that says so (which quotes the session) is handed and read by
-/// her alone, on every path.
+/// started with nothing asked, whose start hands none. So is a record the retired notes dream wrote of her notes
+/// (`memstore::notes_dream`, which quotes a session of hers): read by her alone, on every path, until it is retired,
+/// and then by no one.
 /// The server has a BigQuery inbox (`AMPUP_MEMORY_INBOX_TABLE`, as a GCP deployment does): the deployment's one inbox,
 /// drained into the default org's memory, takes the served scope's writes only. What acme's members remember goes
 /// into acme's memory, never the inbox; acme's reader key is refused a write still.
@@ -4110,29 +4116,16 @@ async fn a_persons_profile_reaches_no_one_else() {
         "{carol_body}"
     );
     *carol_profile.lock().unwrap() = carol_id.clone();
-    // A session of hers says her first note changed; her notes are dreamed over. An ended session's record is the
-    // agent's text, whose `User:` line may be the agent's own: the replacement the model proposes from it stands as a
-    // conflict, the line no one's.
-    let decided = dream_notes(
-        s,
-        "?org=acme",
-        &carol,
-        (&store, &acme, "carol@acme.com"),
-        "User: xprofdreamcarol we indent with tabs now, not spaces\nAssistant: noted",
+    // A record her notes dream wrote while it ran, quoting a session of hers (the dream is retired: a store may still
+    // hold its records).
+    let (dream_key, dream_id) = legacy_notes_dream_record(
+        &store,
+        &acme,
+        "carol@acme.com",
+        &carol_id,
+        "xprofdreamcarol we indent with tabs now, not spaces",
     )
     .await;
-    let conflict = decided
-        .iter()
-        .find(|d| d["kind"] == "conflict" && d["proposed"] == "replaced" && d["from"] == "unknown")
-        .unwrap_or_else(|| panic!("no replacement made a conflict: {decided:?}"));
-    assert!(
-        !decided.iter().any(|d| d["kind"] == "replaced"),
-        "{decided:?}"
-    );
-    let (dream_key, dream_id) = (
-        conflict["record"].as_str().unwrap().to_string(),
-        conflict["episode"].as_str().unwrap().to_string(),
-    );
 
     // What a session's start or first ask is about: the notes that bear on it are handed.
     let task = "how should I indent this file, with spaces?";
@@ -4190,10 +4183,9 @@ async fn a_persons_profile_reaches_no_one_else() {
             &[],
         );
     }
-    // And what her notes dream concluded: her start hands the note in conflict with the session's words, and the
-    // record reads, by its key and its id, once the server reads past it (its snapshot is up to a second old).
+    // And the record her notes dream wrote reads, by its key and its id, once the server reads past it (its snapshot
+    // is up to a second old), until it is retired below.
     for (tool, args) in [
-        ("start_session", json!({"harness": "test", "context": task})),
         ("get_episode", json!({"document": dream_key})),
         (
             "get_episode",
@@ -4353,6 +4345,43 @@ async fn a_persons_profile_reaches_no_one_else() {
         );
         checked += 1;
     }
+
+    // Retired, the notes dream's record reads to no one, Carol included, on any path.
+    assert_eq!(
+        memstore::notes_dream::retire(&store, &acme).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        memstore::notes_dream::retire(&store, &acme).await.unwrap(),
+        0
+    );
+    let t = std::time::Instant::now();
+    loop {
+        let (_, raw) = mcp_call(
+            s,
+            "?org=acme",
+            &carol,
+            "get_episode",
+            json!({"document": dream_key.clone()}),
+        )
+        .await;
+        if !raw.contains("xprofdreamcarol") {
+            break;
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "{raw}");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    for (path, body) in [
+        ("/episode", json!({"calls": [[dream_id]]})),
+        ("/document", json!({"calls": [[dream_key]]})),
+        ("/browse", json!({"op": "episode", "id": dream_id})),
+    ] {
+        let (_, answer) = post(&format!("{s}{path}?org=acme"), &carol, &body).await;
+        assert!(
+            !answer.contains("xprofdreamcarol"),
+            "carol {path}: {answer}"
+        );
+    }
     eprintln!("checked {checked} responses");
 }
 
@@ -4367,59 +4396,41 @@ fn first_ask(path: &str, session_id: &str, task: &str) -> Value {
            "params": {"name": "get_advice", "arguments": args}})
 }
 
-/// Ends a session of `bearer`'s in `sel` with `transcript`, then dreams over `user`'s notes in `scope`
-/// (`memstore::notes_dream`, as `memstore dream --notes --person` does, with the stand-in model, which proposes
-/// replacing their oldest note by the session's first `User:` line, a conflict as the record is the agent's text):
-/// the decisions it committed, each naming its record and episode.
-pub(crate) async fn dream_notes(
-    server: &str,
-    sel: &str,
-    bearer: &str,
-    (store, scope, user): (&Store, &Scope, &str),
-    transcript: &str,
-) -> Vec<Value> {
-    let (_, raw) = mcp_call(
-        server,
-        sel,
-        bearer,
-        "start_session",
-        json!({"harness": "test"}),
+/// A record of the retired notes dream (`memstore::notes_dream`) of `user`'s in `scope`, as one it wrote while it ran:
+/// that their note `note` (an episode id) and a session of theirs can't both be true, quoting `quote`, readable by them
+/// alone, committed by a notes dreamer. Nothing writes one any more, but a store may hold them. Its key and episode id.
+pub(crate) async fn legacy_notes_dream_record(
+    store: &Store,
+    scope: &Scope,
+    user: &str,
+    note: &str,
+    quote: &str,
+) -> (String, String) {
+    let key = format!(
+        "{}0123456789abcdef/conflict/{}",
+        memstore::notes_dream::PREFIX,
+        &note[..note.len().min(16)]
+    );
+    let body = json!({"kind": "conflict", "note": note, "with": "a session", "at": 0, "quote": quote,
+                      "from": "unknown"});
+    let ep = memstore::Episode::sourced(
+        &memstore::notes_dream::source(user),
+        body.to_string().as_bytes(),
+        &[&format!("user:{user}")],
     )
-    .await;
-    let started: Value = serde_json::from_str(&tool_text(&raw).0).unwrap();
-    let id = started["session_id"]
-        .as_str()
-        .expect("a session")
-        .to_string();
-    let (_, raw) = mcp_call(
-        server,
-        sel,
-        bearer,
-        "end_session",
-        json!({"session_id": id, "transcript": transcript, "outcome": "done"}),
-    )
-    .await;
-    assert!(!tool_text(&raw).1, "{raw}");
-    // The end holds its transcript for the next flush; the dream reads what is committed.
-    memstore::sessions::flush().await.unwrap();
-    let ex = memstore::extract::Extractor::notes_dream_from_env()
-        .unwrap()
-        .expect("a model");
-    let budget = memstore::notes_dream::Budget::from_env().unwrap();
-    memstore::notes_dream::pass(
-        store,
-        scope,
-        &ex,
-        &budget,
-        false,
-        Some(user),
-        false,
-        false,
-        &mut |_| {},
-    )
-    .await
-    .unwrap()
-    .decisions
+    .version_of(&key)
+    .without_text_index();
+    let id = ep.episode_id.clone();
+    store
+        .commit(
+            scope,
+            &format!("{}stand-in@n1", memstore::notes_dream::ACTOR),
+            std::slice::from_ref(&ep),
+            &[],
+        )
+        .await
+        .unwrap();
+    (key, id)
 }
 
 /// A model API (OpenAI-compatible) standing in for both models the profile flow calls: a profile fold adds each note
@@ -4505,17 +4516,6 @@ async fn stand_in(
                     } else {
                         json!({"role": "assistant", "content": results.join("\n")})
                     }
-                } else if prompt.starts_with("You check one person's memory") {
-                    // A notes dream (`memstore::notes_dream`): the oldest note replaced by the first session, in the
-                    // words of the first thing the session has the user say.
-                    let said = prompt
-                        .lines()
-                        .skip_while(|l| *l != "Sessions:")
-                        .find_map(|l| l.strip_prefix("User: "))
-                        .unwrap_or_default();
-                    let reply = json!({"replaced": [{"note": "N1", "by": "S1", "now": said, "quote": said,
-                                                     "why": "the session says it changed"}]});
-                    json!({"role": "assistant", "content": reply.to_string()})
                 } else if prompt.starts_with("You keep one person's profile") {
                     if let Some((asked, mut open)) = gate {
                         asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

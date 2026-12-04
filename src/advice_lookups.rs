@@ -83,6 +83,10 @@ pub mod outcome {
     pub const NO_ADVICE: &str = "no_advice";
     /// Routed, but the advice read whole was judged to be for another task.
     pub const OFF_TASK: &str = "off_task";
+    /// Routed, but whether the advice read whole fits the request wasn't answered (the model failed, replied with
+    /// nothing, or was slower than its wait: [`crate::advice_route::fits`]): nothing served, and not counted as
+    /// judged off-task.
+    pub const UNCHECKED: &str = "unchecked";
     /// Routed to a note whose `When` the request isn't in, or one of whose `Withhold when` cases it is, read with
     /// where in the session it was asked (a follow-up note for a request that starts a task of its own, a task's note
     /// for a message that only steers the work under way): withheld ([`crate::advice_route::fits`]).
@@ -380,8 +384,8 @@ pub fn recall(moment: &str, key: String) -> Lookup {
     }
 }
 
-pub fn keep(lookups: &mut Vec<Lookup>, l: Lookup) {
-    lookups.push(l);
+pub fn keep(lookups: &mut Vec<std::sync::Arc<Lookup>>, l: Lookup) {
+    lookups.push(std::sync::Arc::new(l));
     if lookups.len() > MAX {
         let extra = lookups.len() - MAX;
         lookups.drain(..extra);
@@ -402,7 +406,7 @@ pub fn outside(found: Option<&crate::advice::Advised>) {
     if let Some(l) = finish(o, key) {
         let own = found.and_then(|a| a.own.as_ref());
         eprintln!(
-            "advice lookup outside a session: {}{}{}{}{} ({} ms)",
+            "advice lookup outside a session: {}{}{}{}{}{} ({} ms)",
             l.outcome,
             l.key
                 .as_deref()
@@ -414,6 +418,10 @@ pub fn outside(found: Option<&crate::advice::Advised>) {
                 .map(|p| format!(", score {p:.2}"))
                 .unwrap_or_default(),
             l.fit.map(|p| format!(", fit {p:.2}")).unwrap_or_default(),
+            l.error
+                .as_deref()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default(),
             l.ms
         );
     }

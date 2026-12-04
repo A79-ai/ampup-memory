@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { ApiError, errorText } from "../transport";
 import { call } from "../memory/api";
 import { ago, when } from "../memory/format";
+import { Icon } from "../memory/ui";
 import { useOption } from "../memory/hashOptions";
 import type { Selection } from "../memory/types";
 import { EVERYONE, RangeSeg, scopeText, useAdviceScope } from "./adviceScope";
@@ -50,6 +51,8 @@ interface ServedIn {
   question: string;
   at: number;
   moment: string | null;
+  /** Only its learned preferences were passed on (with a session's first ask), not the lesson routed here. */
+  recalled?: boolean;
   harness: string | null;
   applied: boolean | null;
   helped: boolean | null;
@@ -80,6 +83,10 @@ interface Lesson {
   ratified?: boolean;
   /** A note an org admin wrote rather than one learned from runs, with the label they gave where it came from. */
   written_by?: { admin: boolean; label: string; at: number };
+  /** A note a repository seeded from its documents rather than one learned from runs, with which repository. */
+  seeded_from?: { repo: string };
+  /** What last wrote the note's text: its date (`learned_at`) is that write's. Absent on older engines and notes. */
+  wrote?: { by: string; at: number; runs: number };
   learned_from: {
     runs: number;
     right: number;
@@ -412,7 +419,11 @@ function ServedRow({ e, me, onTrace }: { e: ServedIn; me: string; onTrace: (id: 
         </div>
         <div className="ap-muted ap-small">
           {who(e.user, me)} · <span title={when(e.at)}>{ago(e.at)}</span>
-          {e.moment ? ` · handed ${MOMENT[e.moment] ?? `at ${e.moment}`}` : ""}
+          {e.recalled
+            ? " · only its preferences passed on"
+            : e.moment
+              ? ` · handed ${MOMENT[e.moment] ?? `at ${e.moment}`}`
+              : ""}
           {e.outcome === "open" ? " · still open" : SAID[e.by] ? ` · ${SAID[e.by]}` : ""}
         </div>
         {prs.length > 0 && (
@@ -438,8 +449,11 @@ function Trail<T>({
   more,
   empty,
   render,
+  bare,
 }: {
   title: string;
+  /** Under a card's provenance row, which names and counts it already: the entries alone. */
+  bare?: boolean;
   summary: React.ReactNode;
   dots: { ok: number; bad: number; other: number };
   rows: T[];
@@ -471,11 +485,17 @@ function Trail<T>({
   const shown = all ? rows : rows.slice(0, SHOWN);
   return (
     <section className="lr-trail">
-      <header className="lr-trail-head">
-        <h3>{title}</h3>
-        <span className="ap-muted ap-small">{summary}</span>
-      </header>
-      <Dots {...dots} />
+      {bare ? (
+        <h3 className="lr-sr">{title}</h3>
+      ) : (
+        <>
+          <header className="lr-trail-head">
+            <h3>{title}</h3>
+            <span className="ap-muted ap-small">{summary}</span>
+          </header>
+          <Dots {...dots} />
+        </>
+      )}
       {rows.length ? (
         <ul className="lr-rows">{shown.map(render)}</ul>
       ) : (
@@ -507,6 +527,93 @@ function Trail<T>({
   );
 }
 
+/**
+ * Where a lesson came from, in one line at its card's foot: the runs it was learned from (a button that lists them),
+ * the repository's documents it was compiled from, or the admin who wrote it. Never "0 runs": a note with no runs
+ * says where it came from instead.
+ */
+/** What last wrote a lesson's note, said beside its date: "learned from past sessions", "tidied by curation". */
+function lastWrite(l: Lesson, seeded?: string): { text: string; why: string } {
+  switch (l.wrote?.by) {
+    case "compiled":
+      return { text: "compiled from the repo's docs", why: `Compiled from ${seeded ?? "a repository"}'s docs and pull requests` };
+    case "learned":
+      return { text: "learned from past sessions", why: "Written whole from past sessions of this kind of task" };
+    case "edited":
+      return { text: "updated from new sessions", why: "Updated from new sessions of this kind of task" };
+    case "trial":
+      return {
+        text: "rewritten after a trial",
+        why: "A rewrite that did better than the advice it replaced, in a trial over real sessions,",
+      };
+    case "tidied":
+      return {
+        text: "tidied by curation",
+        why: "Tidied, with no new sessions: items agents were doing anyway, or past its length budget, were dropped",
+      };
+    case "admin":
+      return { text: "written by an admin", why: "Written by an org admin" };
+  }
+  // A note last written before writes were recorded: only what it is says where it came from.
+  if (l.written_by) return { text: "written by an admin", why: "Written by an org admin" };
+  if (seeded) return { text: "compiled from the repo's docs", why: `Compiled from ${seeded}'s docs and pull requests` };
+  return { text: "updated", why: "This version was written" };
+}
+
+function Provenance({
+  l,
+  seeded,
+  open,
+  onToggle,
+}: {
+  l: Lesson;
+  seeded?: string;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const f = l.learned_from;
+  // Counted in sessions, as the trail lists them: a session holds one run per graded request, which read as missing rows.
+  const sessions = f.trail.length + f.more + (f.cut ?? 0) + f.hidden;
+  // Runs sorted under its kind of task: they didn't write this note (documents or an admin did), they are runs of it.
+  const since = sessions ? ` · ${plural(sessions, "session")} of this task` : "";
+  if (l.written_by || seeded) {
+    const text = l.written_by ? `Written by an admin: ${l.written_by.label}` : `Compiled from ${seeded}'s docs and pull requests`;
+    const icon = l.written_by ? "notes" : "doc";
+    return f.runs ? (
+      <button className="lr-prov-btn" aria-expanded={open} onClick={onToggle}>
+        <Icon name={icon} size={13} />
+        <span>
+          {text}
+          {since}
+        </span>
+        <Icon name="down" size={12} className="lr-prov-chev" />
+      </button>
+    ) : (
+      <span className="lr-prov-text">
+        <Icon name={icon} size={13} />
+        <span>{text}</span>
+      </span>
+    );
+  }
+  if (!f.runs && !f.hidden)
+    return (
+      <span className="lr-prov-text">
+        <Icon name="history" size={13} />
+        <span>Learned from earlier sessions</span>
+      </span>
+    );
+  return (
+    <button className="lr-prov-btn" aria-expanded={open} onClick={onToggle} disabled={!f.trail.length && !f.cut}>
+      <Icon name="history" size={13} />
+      <span>
+        Learned from <b className="lr-prov-n">{sessions}</b> {sessions === 1 ? "session" : "sessions"}
+        {f.people > 1 ? ` · ${f.people} people` : ""}
+      </span>
+      {(f.trail.length > 0 || !!f.cut) && <Icon name="down" size={12} className="lr-prov-chev" />}
+    </button>
+  );
+}
+
 function LessonCard({
   l,
   me,
@@ -531,6 +638,10 @@ function LessonCard({
 }) {
   const f = l.learned_from;
   const s = l.served_in;
+  // The runs behind it and the sessions it was served in open from the card's foot, one at a time, when asked for.
+  const [open, setOpen] = useState<"from" | "served" | null>(null);
+  const toggle = (which: "from" | "served") => setOpen((o) => (o === which ? null : which));
+  const seeded = l.written_by ? undefined : l.seeded_from?.repo;
   const mine = l.space === "mine";
   const id = lessonId(l);
   const whose = mine ? (l.owner && !same(l.owner, me) ? l.owner : "Yours") : "Team";
@@ -561,12 +672,15 @@ function LessonCard({
             Written by an admin
           </span>
         )}
-        <span className="ap-muted ap-small lr-date" title={when(l.learned_at)}>
-          {l.written_by ? "written" : "learned"} {ago(l.learned_at)}
+        <span
+          className="ap-muted ap-small lr-date"
+          title={`${lastWrite(l, seeded).why} (${when(l.learned_at)}). What it came from can be older.`}
+        >
+          {lastWrite(l, seeded).text} · {ago(l.learned_at)}
         </span>
       </div>
       <h2 className="lr-title">
-        <button className="lr-title-link" onClick={() => onLesson(id)} title="Link to this lesson">
+        <button className="lr-title-link" onClick={() => onLesson(id)} title="Link to this advice">
           {l.title || l.situation}
         </button>
       </h2>
@@ -585,66 +699,79 @@ function LessonCard({
           </button>
         </p>
       )}
-      <div className="lr-flow">
-        <Trail
-          title={l.written_by ? "Runs of this kind of task" : "Learned from"}
-          summary={
-            <>
-              {plural(f.runs, "run")}
-              {f.people > 1 ? ` · ${f.people} people` : ""}
-              {f.runs ? ` · ${f.right} right, ${f.wrong} wrong` : ""}
-            </>
-          }
-          dots={{ ok: f.right, bad: f.wrong, other: f.runs - f.right - f.wrong }}
-          rows={f.trail}
-          cut={f.cut}
-          whole={whole && (() => whole().then((w) => w?.learned_from.trail))}
-          hidden={others(f.hidden, "run")}
-          more={f.more}
-          empty={days ? `No runs in the last ${days} days.` : "No runs left in the log."}
-          render={(e) => <FromRow key={e.id} e={e} me={me} onTrace={onTrace} />}
-        />
-        <div className="lr-arrow" aria-hidden>
-          <svg viewBox="0 0 24 24" width="22" height="22">
-            <path
-              d="M4 12h14M13 6l6 6-6 6"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.6"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
+      <footer className="lr-prov">
+        <Provenance l={l} seeded={seeded} open={open === "from"} onToggle={() => toggle("from")} />
+        <button
+          className="lr-prov-btn lr-prov-served"
+          aria-expanded={open === "served"}
+          onClick={() => toggle("served")}
+        >
+          <Icon name="play" size={13} />
+          {s.sessions ? (
+            <span>
+              Served in <b className="lr-prov-n">{s.sessions}</b> {s.sessions === 1 ? "session" : "sessions"}
+            </span>
+          ) : (
+            <span>Where it&apos;s served</span>
+          )}
+          <Icon name="down" size={12} className="lr-prov-chev" />
+        </button>
+      </footer>
+      {open === "from" && (
+        <div className="lr-panel">
+          {(l.written_by || seeded) && (
+            <p className="ap-muted ap-small lr-panel-sum">
+              Runs of this kind of task. They didn&apos;t write this advice
+              {l.written_by ? "; an admin did" : `; it was compiled from ${seeded}'s docs`}. Once enough runs show
+              what works, learning rewrites it from them.
+            </p>
+          )}
+          <Trail
+            bare
+            title="Runs it was learned from"
+            summary={null}
+            dots={{ ok: 0, bad: 0, other: 0 }}
+            rows={f.trail}
+            cut={f.cut}
+            whole={whole && (() => whole().then((w) => w?.learned_from.trail))}
+            hidden={others(f.hidden, "run")}
+            more={f.more}
+            empty="No sessions left in the log."
+            render={(e) => <FromRow key={e.id} e={e} me={me} onTrace={onTrace} />}
+          />
         </div>
-        <Trail
-          title="Served in"
-          summary={
-            s.sessions ? (
-              <>
-                {plural(s.sessions, "session")}
-                {s.helped ? ` · helped in ${s.helped}` : ""}
-                {s.good + s.bad ? ` · ${s.good} went well, ${s.bad} didn't` : ""}
-              </>
-            ) : (
-              days ? `none in the last ${days} days` : "not yet"
-            )
-          }
-          dots={{ ok: s.good, bad: s.bad, other: s.sessions - s.good - s.bad }}
-          rows={s.trail}
-          cut={s.cut}
-          whole={whole && (() => whole().then((w) => w?.served_in.trail))}
-          hidden={others(s.hidden, "session")}
-          more={s.more}
-          empty={
-            days
-              ? `Not handed in the last ${days} days.`
-              : mine
-              ? "Not handed yet: it will be the next time this kind of task starts."
-              : "Not handed yet: agents get it the next time someone starts this kind of task."
-          }
-          render={(e) => <ServedRow key={e.id} e={e} me={me} onTrace={onTrace} />}
-        />
-      </div>
+      )}
+      {open === "served" && (
+        <div className="lr-panel">
+          {s.sessions > 0 && (
+            <p className="ap-muted ap-small lr-panel-sum">
+              {s.helped ? `Helped in ${s.helped}` : ""}
+              {s.helped && s.good + s.bad ? " · " : ""}
+              {s.good + s.bad ? `${s.good} went well, ${s.bad} didn't` : ""}
+              <Dots ok={s.good} bad={s.bad} other={s.sessions - s.good - s.bad} />
+            </p>
+          )}
+          <Trail
+            bare
+            title="Sessions it was served in"
+            summary={null}
+            dots={{ ok: 0, bad: 0, other: 0 }}
+            rows={s.trail}
+            cut={s.cut}
+            whole={whole && (() => whole().then((w) => w?.served_in.trail))}
+            hidden={others(s.hidden, "session")}
+            more={s.more}
+            empty={
+              days
+                ? `Not handed in the last ${days} days.`
+                : mine
+                ? "Not handed yet: it will be the next time this kind of task starts."
+                : "Not handed yet: agents get it the next time someone starts this kind of task."
+            }
+            render={(e) => <ServedRow key={e.id} e={e} me={me} onTrace={onTrace} />}
+          />
+        </div>
+      )}
     </article>
   );
 }
@@ -697,7 +824,7 @@ export function LessonsFor({
   if (!shown.length) {
     return (
       <p className="ap-muted ap-pad-y">
-        No lesson behind it is left to read: the runs it was learned from may have aged out of the log.
+        Nothing behind it is left to read: the runs it was learned from may have aged out of the log.
       </p>
     );
   }
@@ -720,12 +847,12 @@ export function LessonsFor({
 
 /** No lessons yet: how they come to be. */
 function Empty({ filtered }: { filtered: boolean }) {
-  if (filtered) return <p className="ap-pad ap-muted">No lessons here. Pick another view above.</p>;
+  if (filtered) return <p className="ap-pad ap-muted">No advice here. Pick another view above.</p>;
   return (
     <div className="lr-card lr-empty">
       <h2 className="lr-title">Nothing learned yet</h2>
       <p className="ap-muted">
-        Lessons come from how your agents&apos; work turned out. AmpUp Memory sorts each finished
+        Advice comes from how your agents&apos; work turned out. AmpUp Memory sorts each finished
         run or session by the kind of task it was, and once a kind has enough that went right and
         wrong, it writes down what separates them.
       </p>
@@ -739,7 +866,7 @@ function Empty({ filtered }: { filtered: boolean }) {
           grades the request before it. What came of a PR counts too.
         </li>
         <li>
-          <b>Learn.</b> Each round writes or updates a lesson per kind of task: yours from your own
+          <b>Learn.</b> Each round writes or updates the advice for each kind of task: yours from your own
           work, the team&apos;s once several people&apos;s runs back it. It is handed to agents the
           next time that task comes up, and shows here with where it came from.
         </li>
@@ -868,7 +995,7 @@ export function Learned({
   const tooOld =
     cur?.error instanceof ApiError &&
     (cur.error.status === 404 || /unknown op/i.test(errorText(cur.error)))
-      ? "This deployment's engine predates lessons: they show once the engine is updated."
+      ? "This deployment's engine predates learned advice: it shows once the engine is updated."
       : null;
   const totals = inView(show).reduce(
     (t, g) => ({
@@ -897,8 +1024,8 @@ export function Learned({
           {/* As the server says it counted: an engine that predates counting as Advice does counts every lesson
               the reader may read, over all time. */}
           {v.as_usage
-            ? scopeText(person || (v.reader.everyone ? EVERYONE : ""), v.days ?? null, "runs and sessions")
-            : `Counting every lesson you may read${v.reader.everyone ? " (as an admin, everyone's)" : ""}, over all time`}
+            ? scopeText(person || (v.reader.everyone ? EVERYONE : ""), v.days ?? null, "sessions served")
+            : `Counting all the advice you may read${v.reader.everyone ? " (as an admin, everyone's)" : ""}, over all time`}
         </p>
       )}
 
@@ -917,7 +1044,7 @@ export function Learned({
         <>
           <dl className="ap-tiles">
             <div>
-              <dt>Lessons</dt>
+              <dt>Advice learned</dt>
               <dd>{totals.lessons.toLocaleString()}</dd>
             </div>
             <div>
@@ -935,7 +1062,7 @@ export function Learned({
           </dl>
           {picked && (
             <p className="ap-pad ap-muted ap-small">
-              The lesson this link names isn&apos;t in this view.{" "}
+              The advice this link names isn&apos;t in this view.{" "}
               <button className="ap-link" onClick={() => setShow(null)}>
                 Show all
               </button>

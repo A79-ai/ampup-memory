@@ -1064,7 +1064,7 @@ impl Exec<'_> {
                 out.push(f);
                 continue;
             }
-            let key = (f.entity.clone(), f.predicate.clone());
+            let key = (f.entity.clone(), f.predicate.to_string());
             match latest.get(&key) {
                 Some(g) if self.session.vis().rank(g, t) >= self.session.vis().rank(&f, t) => {}
                 _ => {
@@ -1250,7 +1250,7 @@ impl Exec<'_> {
                 by_entity.entry(f.entity).or_default().push(Cur {
                     typed: f.entity_type.as_deref() == Some(ty),
                     value: f.value,
-                    value_ref: f.value_ref,
+                    value_ref: f.value_ref.map(String::from),
                     value_num: f.value_num,
                     value_ts: f.value_ts,
                 });
@@ -1289,7 +1289,7 @@ impl Exec<'_> {
             .map(|f| Val {
                 entity: f.entity,
                 value: f.value,
-                value_ref: f.value_ref,
+                value_ref: f.value_ref.map(String::from),
                 value_num: f.value_num,
             })
             .collect())
@@ -1457,7 +1457,7 @@ impl Exec<'_> {
                     .current(facts, time)
                     .await?
                     .into_iter()
-                    .map(|f| f.value_ref.unwrap_or(f.value))
+                    .map(|f| f.value_ref.map(String::from).unwrap_or(f.value))
                     .filter(|target| {
                         ty.is_none()
                             || self
@@ -1833,7 +1833,7 @@ impl Exec<'_> {
                 .values()
                 .flatten()
                 .filter(|f| f.predicate == head)
-                .filter_map(|f| f.value_ref.clone())
+                .filter_map(|f| f.value_ref.as_deref().map(String::from))
                 .collect();
             for f in self
                 .facts_of(&targets, Some(std::slice::from_ref(&tail)), q.time)
@@ -1882,7 +1882,7 @@ impl Exec<'_> {
                 let targets: Vec<String> = sorted
                     .iter()
                     .filter(|f| f.predicate == head)
-                    .filter_map(|f| f.value_ref.clone())
+                    .filter_map(|f| f.value_ref.as_deref().map(String::from))
                     .collect();
                 let got: Vec<Value> = targets
                     .iter()
@@ -1901,7 +1901,7 @@ impl Exec<'_> {
             }
             let ty = sorted
                 .iter()
-                .find_map(|f| f.entity_type.clone())
+                .find_map(|f| f.entity_type.as_deref().map(String::from))
                 .or_else(|| {
                     self.schema
                         .as_ref()
@@ -2335,9 +2335,9 @@ impl Exec<'_> {
                 .await?
                 .into_iter()
                 .filter(|f| {
-                    f.entity_type
-                        .as_ref()
-                        .is_some_and(|t| part_of.contains(&(t.clone(), f.predicate.clone())))
+                    f.entity_type.as_ref().is_some_and(|t| {
+                        part_of.contains(&(t.to_string(), f.predicate.to_string()))
+                    })
                 })
                 .map(|f| f.entity)
                 .filter(|e| !all.contains(e))
@@ -2385,11 +2385,15 @@ impl Exec<'_> {
                 if !f
                     .entity_type
                     .as_ref()
-                    .is_some_and(|t| part_of.contains(&(t.clone(), f.predicate.clone())))
+                    .is_some_and(|t| part_of.contains(&(t.to_string(), f.predicate.to_string())))
                 {
                     continue;
                 }
-                let target = f.value_ref.clone().unwrap_or(f.value.clone());
+                let target = f
+                    .value_ref
+                    .as_deref()
+                    .map(String::from)
+                    .unwrap_or(f.value.clone());
                 let origins = frontier.get(&f.entity).cloned().unwrap_or_default();
                 if s.entity_type(&target) == Some(ty) {
                     for o in origins {
@@ -2745,7 +2749,12 @@ impl Exec<'_> {
                 .values()
                 .flatten()
                 .filter(|f| heads.contains(f.predicate.as_str()))
-                .map(|f| f.value_ref.clone().unwrap_or_else(|| f.value.clone()))
+                .map(|f| {
+                    f.value_ref
+                        .as_deref()
+                        .map(String::from)
+                        .unwrap_or_else(|| f.value.clone())
+                })
                 .collect();
             let tails: Vec<String> = tails.into_iter().collect();
             for f in self.facts_of(&targets, Some(&tails), q.time).await? {
@@ -2775,7 +2784,7 @@ impl Exec<'_> {
                                 continue;
                             }
                             facts.push(cite(f));
-                            let target = f.value_ref.as_ref().unwrap_or(&f.value);
+                            let target = f.value_ref.as_deref().unwrap_or(&f.value);
                             for ((h, t), k) in paths.iter().zip(key) {
                                 let Some(t) = t else { continue };
                                 if *h != f.predicate {
@@ -2878,7 +2887,7 @@ impl Exec<'_> {
     ) -> Result<Value> {
         let schema = self.schema.clone();
         let ty_of = |f: &Fact| -> Option<String> {
-            f.entity_type.clone().or_else(|| {
+            f.entity_type.as_deref().map(String::from).or_else(|| {
                 schema
                     .as_deref()
                     .and_then(|s| s.entity_type(&f.entity))
@@ -3017,7 +3026,7 @@ impl Exec<'_> {
         let mut by_key: BTreeMap<(String, String), Vec<Fact>> = BTreeMap::new();
         for f in facts {
             by_key
-                .entry((f.entity.clone(), f.predicate.clone()))
+                .entry((f.entity.clone(), f.predicate.to_string()))
                 .or_default()
                 .push(f);
         }

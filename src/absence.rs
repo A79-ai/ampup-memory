@@ -38,7 +38,7 @@ use chrono::Datelike;
 
 use crate::arrivals::{self, Arrivals, Ask, Clock};
 use crate::freshness::Mark;
-use crate::{Fact, Principal, Session, Store};
+use crate::{Fact, Principal, Session, SharedStr, Store};
 
 /// How long, in hours, a claim of absence nothing checks reads as current (`AMPUP_MEMORY_ABSENCE_HOURS=24`); `0`
 /// or `off` turns the whole check off.
@@ -788,7 +788,7 @@ pub async fn marks(
                 continue;
             }
         };
-        let mut except: Vec<&str> = f.source_episodes.iter().map(String::as_str).collect();
+        let mut except: Vec<&str> = f.source_episodes.iter().map(|s| s.as_str()).collect();
         except.sort();
         let key = format!(
             "{}|{}|{}|{}",
@@ -868,7 +868,7 @@ pub async fn handed(
             fact_id: format!("handed:{i}"),
             value: n.text.to_string(),
             valid_from: n.at,
-            source_episodes: n.notes.to_vec(),
+            source_episodes: n.notes.iter().map(SharedStr::from).collect(),
             ..Default::default()
         })
         .collect();

@@ -274,7 +274,7 @@ impl Card {
             .iter()
             .flat_map(|h| h.fact.source_episodes.iter())
             .filter(|e| seen.insert(e.as_str()))
-            .cloned()
+            .map(String::from)
             .collect()
     }
 }
@@ -455,7 +455,7 @@ pub(super) async fn search(
                     Some(crate::freshness::Mark::Contradicted { .. })
                 );
                 if out {
-                    gone.extend(h.fact.source_episodes.iter().cloned());
+                    gone.extend(h.fact.source_episodes.iter().map(String::from));
                 }
                 !out
             });
@@ -473,7 +473,7 @@ pub(super) async fn search(
             .filter_map(|h| h.fact.source_episodes.first())
             .filter(|e| seen.insert(e.as_str()))
             .take(ITEM_EPISODES)
-            .cloned()
+            .map(String::from)
             .collect()
     };
     read(&reads, store, who, item_episodes, &mut sources).await?;
@@ -484,7 +484,7 @@ pub(super) async fn search(
                 .fact
                 .source_episodes
                 .first()
-                .and_then(|e| sources.get(e))
+                .and_then(|e| sources.get(e.as_str()))
                 .and_then(|s| s.header.subject.clone())
         {
             return subject;
@@ -542,7 +542,7 @@ pub(super) async fn search(
     let cited: HashSet<&str> = cards
         .iter()
         .flat_map(|c| c.hits.iter())
-        .flat_map(|h| h.fact.source_episodes.iter().map(String::as_str))
+        .flat_map(|h| h.fact.source_episodes.iter().map(|s| s.as_str()))
         .chain(gone.iter().map(String::as_str))
         .collect();
     let mut passages: Vec<search::passages::PassageHit> = vec![];
@@ -742,7 +742,12 @@ pub(super) async fn search(
                 .map(|h| &h.fact)
                 .chain(&rest[c.entity.as_str()])
         })
-        .map(|f| (f.fact_id.clone(), f.source_episodes.clone()))
+        .map(|f| {
+            (
+                f.fact_id.clone(),
+                f.source_episodes.iter().map(String::from).collect(),
+            )
+        })
         .collect();
     // What has gone stale or overdue, where the scope asks (`crate::freshness`): said beside the fact. A result
     // holds its entities' every current fact, plans and statuses among them.
@@ -1173,7 +1178,7 @@ impl<'a> Text<'a> {
             }
             let quote = quote_of(f);
             let cite = crate::cite_json(f);
-            let key = (f.predicate.clone(), episode.clone());
+            let key = (f.predicate.to_string(), episode.to_string());
             let merge = match quote {
                 None if tail.is_empty() && mark.is_empty() => merged.get(&key).copied(),
                 _ => None,
@@ -1277,7 +1282,7 @@ impl<'a> Text<'a> {
             match parts.iter_mut().find(|(p, _)| *p == f.predicate) {
                 Some((_, vs)) if !vs.contains(&v) => vs.push(v),
                 Some(_) => {}
-                None => parts.push((f.predicate.clone(), vec![v])),
+                None => parts.push((f.predicate.to_string(), vec![v])),
             }
             if let (Some(e), Some(p)) = (
                 f.source_episodes.first(),

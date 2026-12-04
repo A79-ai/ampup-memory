@@ -37,7 +37,7 @@ default, where a newer value replaces the older; or `many`, where values accumul
   opinions, events and what they own, plus the places, organizations, projects and topics in their life, read from
   their AI assistants' chat histories (`chatgpt:`, `claude:`, `gemini:`, the person's own turns only), their notes
   (`file:`, and what their coding agents and devices remembered), what they pasted or uploaded in Studio, and what
-  the apps they connected remembered once approved. Their profile, notes-dream records and the repo instructions their
+  the apps they connected remembered once approved. Their profile, the retired notes dream's records and the repo instructions their
   coding tools imported are not read with it. On `serve --local`, its one caller sets it with
   `POST /admin {"op": "set_schema", "schema": "personal", "if_unset": true}`. A memory whose schema is an earlier
   built-in version, unchanged, moves to the newest at its first extraction after an upgrade.
@@ -243,11 +243,13 @@ A dream pass catches what write-time reconcile misses: an older value backfilled
 attribute under two predicate names, two facts saying the same thing, one thing under several names.
 
 - It writes only new rows: closures, links between duplicate facts, `_alias` facts. Nothing is deleted.
-- It runs per shared audience (`*`, `group:`, `role:`), widest first, so the model never sees another audience's
-  facts. A person's own memory isn't dreamed over.
+- It runs per audience: everyone (`*`) first, then each group and role, then each person's own memory (`user:`),
+  so the model never sees another audience's facts. A narrower audience weighs only the parts that hold a fact of
+  its own: what everyone may read is weighed once, in everyone's pass, and its decisions hold for everyone.
 - Code checks every decision: a list-valued or role predicate is never ended, a record of an event is never ended.
-- It runs only on scopes `AMPUP_MEMORY_DREAM_ON` names, once a day (`AMPUP_MEMORY_DREAM_SECS`) when at least
-  `AMPUP_MEMORY_DREAM_FACTS` (200) new facts wait, within `AMPUP_MEMORY_DREAM_CALLS` (100) model calls.
+- It runs only on scopes `AMPUP_MEMORY_DREAM_ON` names, once a day (`AMPUP_MEMORY_DREAM_SECS`), over every audience
+  with at least `AMPUP_MEMORY_DREAM_FACTS` (20) new facts of its own, each within `AMPUP_MEMORY_DREAM_CALLS` (100)
+  model calls.
 - `ampup-memory dream [scope] [--dry-run] [--calls N] [--local DIR]` runs a pass now.
 - Undo: `ampup-memory retract-facts <scope> --extractor dream:<model>@s2` takes back everything a dreamer wrote.
 
