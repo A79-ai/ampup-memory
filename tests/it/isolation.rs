@@ -9,7 +9,7 @@
 //! own memory. Selecting an org gives its members the org's memory and never its teams'. Selecting a team
 //! gives that team's members the team's memory and never the org's, and an org admin who isn't in the team
 //! gets nothing there. A person who selects nothing gets their one org. A service key reads only its own
-//! scope (a team key never its org's), and an ingest key reads nothing. A member's personal key reads what
+//! scope (a team key never its org's, unless its team reads the org: `cross_scope_reads`), and an ingest key reads nothing. A member's personal key reads what
 //! they do (their teams and their own notes too), and manages nothing even when they are an admin. A key or a person never falls back
 //! to the served scope. The operator's key, which is in no org, reads the served scope when it selects nothing. An org it
 //! selects (by name or alias, never a team) it reads as that org's admins do, on the routes that only read (search,
@@ -2114,7 +2114,8 @@ async fn pinned_reads(
 /// an episode both hold shown once, while every episode's ACL still applies in its own scope (carol's own note in
 /// a1 reaches no one else through acme). No other route and no other scope changes: a1's own readers still read
 /// a1 alone (a team never takes its org's setting), and a2, globex and the served scope read as before. Unset, acme
-/// reads itself alone again.
+/// reads itself alone again. A team's admin may let it read its org: a plain member of the team then finds the
+/// org's memory there, never another team's or an org episode they may not read, until it is unset.
 async fn cross_scope_reads(
     s: &str,
     store: &Store,
@@ -2213,6 +2214,99 @@ async fn cross_scope_reads(
         .unwrap()
         .reads(&Scope::team("acme", "a1").unwrap());
     assert_eq!(a1_reads, vec![Scope::org("acme").unwrap()]);
+    // With it on, carol, a plain member of a1 and no admin, finds acme's memory in a1, and still nothing of a2's,
+    // of globex's, nor an episode of acme's only bob may read.
+    let acme = Scope::org("acme").unwrap();
+    let bobs = Episode::new(
+        "note:xbobonlyorg",
+        b"xbobonlyorg owner note",
+        &["user:bob@acme.com"],
+    );
+    let f = Fact::new("deal:xbobonlyorg", "owner", "xbobonlyorg").from_episodes(&[&bobs]);
+    store
+        .commit(&acme, "test", std::slice::from_ref(&bobs), &[f])
+        .await
+        .unwrap();
+    let carol = person("carol@acme.com");
+    let search = |bearer: String, sel: &'static str| async move {
+        post(
+            &format!("{s}/search{sel}"),
+            &bearer,
+            &json!({"calls": [["owner", 100]]}),
+        )
+        .await
+    };
+    let t = Instant::now();
+    loop {
+        let (status, body) = search(person("bob@acme.com"), "?org=acme").await;
+        assert_eq!(status, 200, "bob reading acme: {body}");
+        if body.contains("xbobonlyorg") {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "bob never reads his own acme episode: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let t = Instant::now();
+    loop {
+        let (status, body) = search(carol.clone(), "?org=acme&team=a1").await;
+        assert_eq!(status, 200, "carol reading a1: {body}");
+        if body.contains("xorgalpha") {
+            assert!(body.contains("xteamalpha1"), "carol lost a1's own: {body}");
+            for foreign in [
+                "xteamalpha2",
+                "xorgbeta",
+                "xteambeta1",
+                "xserved",
+                "xbobonlyorg",
+            ] {
+                assert!(
+                    !body.contains(foreign),
+                    "carol read {foreign} through a1: {body}"
+                );
+            }
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "carol never reads acme through a1: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // a1's own service key reads through the setting too, as every reader of a1 does: acme's memory, never an
+    // episode of acme's only bob may read.
+    let key = callers
+        .iter()
+        .find(|c| {
+            matches!(
+                c.kind,
+                Kind::Key {
+                    team: Some("a1"),
+                    ingest: false,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let (status, body) = search(key.bearer.clone(), "?org=acme&team=a1").await;
+    assert_eq!(status, 200, "a1's key reading a1: {body}");
+    assert!(
+        body.contains("xorgalpha")
+            && !body.contains("xbobonlyorg")
+            && !body.contains("xteamalpha2"),
+        "a1's key reading acme through a1: {body}"
+    );
+    // Bob's episode goes again, so the reads below see acme's memory as seeded.
+    store
+        .erase_episodes(&acme, [bobs.episode_id.clone()].into())
+        .await
+        .unwrap();
+    // Dan, in a2 only, still doesn't open a1: reading the org opens a team to no one new.
+    let (status, body) = search(person("dan@acme.com"), "?org=acme&team=a1").await;
+    assert_eq!(status, 403, "dan opened a1 through its reads: {body}");
+    checked += 3;
     let (status, body) = post(
         &format!("{s}/admin"),
         &alice,
@@ -2220,6 +2314,21 @@ async fn cross_scope_reads(
     )
     .await;
     assert_eq!(status, 200, "alice unsetting a1's reads: {body}");
+    let t = Instant::now();
+    loop {
+        let (status, body) = search(carol.clone(), "?org=acme&team=a1").await;
+        assert_eq!(status, 200, "carol reading a1: {body}");
+        if !body.contains("xorgalpha") {
+            assert!(body.contains("xteamalpha1"), "carol lost a1's own: {body}");
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "carol still reads acme through a1 once unset: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    checked += 1;
     assert!(
         memstore::people::directory::Directory::fresh(store)
             .await
