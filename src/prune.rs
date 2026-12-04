@@ -31,8 +31,15 @@
 //!   grows, holds most of its text once per send. Of each text only the newest episode's first row stays; the
 //!   episodes are left whole, and the rows go and come back exactly as copies do.
 //!
-//! Never pruned: facts, notes people wrote or asked to be remembered, documents' versions (the engine keeps those
-//! itself), the engine's own records, anything cited, and content whose only copy a reader could read would go.
+//! - `older_version_passage`: a passage of an older version of a document that the document's newest version holds
+//!   word for word, when the two are read by exactly the same people (with the same source kind and subjects).
+//!   Search shows each reader the newest version they may read, so no reader of such an older version is shown it
+//!   now: its rows only ever served a search bounded to before the newer version. The versions stay whole (the
+//!   engine keeps them, and things cite them). Once the older version may be shown to someone again (every newer
+//!   version read by exactly its people forgotten or deleted), the next pass writes its passages back.
+//!
+//! Never pruned: facts, notes people wrote or asked to be remembered, documents' versions themselves (the engine
+//! keeps those), the engine's own records, anything cited, and content whose only copy a reader could read would go.
 //!
 //! [`plan`] says what a pass would prune, by class, with sizes and ids and no text of the memory; `memstore dream
 //! <scope> --prune --dry-run` prints one. The server's sweep ([`sweep`]) plans each scope once a day, and where pruning
@@ -88,6 +95,9 @@ pub const COPIED: &str = crate::search::passages::COPIES;
 /// The class of a passage its own source holds word for word again (in another of its episodes, or twice in one),
 /// for the same readers ([`copies`]).
 pub const REPEATED: &str = crate::search::passages::REPEATS;
+/// The class of a passage of an older version of a document that its newest version, read by exactly the same people,
+/// holds word for word ([`copies`]).
+pub const OLDER: &str = crate::search::passages::OLDER_VERSIONS;
 
 /// What the server's sweep does: `AMPUP_MEMORY_PRUNE`, `on` (the default: plan and prune), `dry-run` (plan and log
 /// only) or `off`. A scope's `prune` setting turns pruning on or off for it whatever this says, but for `off`.
@@ -149,7 +159,8 @@ pub struct Plan {
     /// `not_held` (no newer version holds all of it), `unreadable` (a body that couldn't be read).
     pub kept: BTreeMap<String, usize>,
     /// Passages another row holds word for word for the same readers ([`copies`]): another source's
-    /// (`copied_passage`) or its own source's (`repeated_passage`).
+    /// (`copied_passage`), its own source's (`repeated_passage`), or its document's newest version's
+    /// (`older_version_passage`).
     pub copies: Vec<Copy>,
     /// Pruned passages to write back: no current row holds their text for their readers any more.
     pub restore: Vec<Restore>,
@@ -425,11 +436,68 @@ fn copy_readers<'a>(vis: &'a crate::Vis, id: &str) -> Option<Vec<&'a str>> {
     Some(sorted(acl))
 }
 
-/// The `copied_passage` and `repeated_passage` part of a plan: from every row of the passage index by its text's
+/// Each document's versions, newest first: which version hides an older one from all its readers.
+struct Versions<'a> {
+    vis: &'a crate::Vis,
+    of: HashMap<&'a str, Vec<&'a str>>,
+    retiring: &'a HashSet<String>,
+}
+
+impl<'a> Versions<'a> {
+    fn new(vis: &'a crate::Vis, retiring: &'a HashSet<String>) -> Self {
+        Versions {
+            vis,
+            of: vis.document_versions("").into_iter().collect(),
+            retiring,
+        }
+    }
+
+    /// Whether `id` is current for someone: read by someone, not deleted, retired or about to be.
+    fn live(&self, id: &str) -> bool {
+        self.vis
+            .acls
+            .get(id)
+            .is_some_and(|a| !a.is_empty() && !a.iter().all(|a| a == FORGOTTEN))
+            && !self.vis.is_retracted(id)
+            && !self.vis.superseded().contains_key(id)
+            && !self.retiring.contains(id)
+    }
+
+    /// The newer versions of `id`'s document, newest first, that are live; None for an episode that is no version.
+    fn newer(&self, id: &str) -> Option<impl Iterator<Item = &'a str> + '_> {
+        let versions = self.of.get(self.vis.document_of(id)?)?;
+        let at = versions.iter().position(|v| *v == id)?;
+        Some(versions[..at].iter().copied().filter(|v| self.live(v)))
+    }
+
+    /// The version that hides live `id` from every one of its readers, for a prune: its document's newest live
+    /// version, when that is newer and read by exactly the same people. None otherwise.
+    fn newest_over(&self, id: &str) -> Option<&'a str> {
+        let newest = self.newer(id)?.next()?;
+        (self.live(id) && same_readers(self.vis, id, newest)).then_some(newest)
+    }
+
+    /// Whether some live newer version of `id`'s document is read by exactly its people: none of them is shown `id`.
+    fn hidden(&self, id: &str) -> bool {
+        self.newer(id)
+            .is_some_and(|mut n| n.any(|v| same_readers(self.vis, id, v)))
+    }
+}
+
+fn same_readers(vis: &crate::Vis, a: &str, b: &str) -> bool {
+    match (vis.acls.get(a), vis.acls.get(b)) {
+        (Some(a), Some(b)) => sorted(a) == sorted(b),
+        _ => false,
+    }
+}
+
+/// The `copied_passage`, `repeated_passage` and `older_version_passage` part of a plan: from every row of the passage index by its text's
 /// key, each text held more than once for exactly the same readers, source kind and subjects keeps one row, the
 /// newest episode's first; every other row of it is a copy (another source's) or a repeat (the kept row's own
-/// source's, in another of its episodes or in the same one). A text no current row holds any more for the readers
-/// of a chunk a standing prune took out gets that chunk back (one per text and readers).
+/// source's, in another of its episodes or in the same one). Versions of documents are weighed apart: a row of an
+/// older version whose text the document's newest version holds, read by exactly the same people, goes. A text no
+/// current row holds any more for the readers of a chunk a standing prune took out gets that chunk back (one per text
+/// and readers); a chunk of an older version, once some reader may be shown that version again.
 async fn copies(
     store: &Store,
     scope: &Scope,
@@ -456,7 +524,7 @@ async fn copies(
     let standing = standing_copies(store, scope, vis).await?;
     let named: HashSet<(&str, i32)> = standing
         .iter()
-        .flat_map(|(_, rows)| rows.iter().map(|(e, c, _)| (e.as_str(), *c)))
+        .flat_map(|(_, _, rows)| rows.iter().map(|(e, c, _)| (e.as_str(), *c)))
         .collect();
     let mut groups: HashMap<([u8; 16], u32), Vec<usize>> = HashMap::new();
     let mut held_named: Vec<(String, i32)> = vec![];
@@ -473,18 +541,30 @@ async fn copies(
     // Chunks standing prunes took out whose text no current row holds for their readers: one back per text.
     let wanted: HashSet<&str> = standing
         .iter()
-        .flat_map(|(_, rows)| rows.iter().map(|(e, _, _)| e.as_str()))
+        .flat_map(|(_, _, rows)| rows.iter().map(|(e, _, _)| e.as_str()))
         .collect();
     let meta = passages::episode_meta(store, scope, &wanted).await?;
+    let versions = Versions::new(vis, retiring);
     let mut back: HashSet<([u8; 16], u32)> = HashSet::new();
-    for (record, rows) in &standing {
+    for (record, class, rows) in &standing {
         for (e, c, k) in rows {
-            let (Some(key), Some((kind, about))) = (unhex(k), meta.get(e)) else {
-                continue;
-            };
             if blocked.contains(&(e.clone(), *c)) || retiring.contains(e) {
                 continue;
             }
+            if class == OLDER {
+                // An older version some reader may be shown again gets its own passages back, whoever else holds them.
+                if versions.live(e) && !versions.hidden(e) {
+                    plan.restore.push(Restore {
+                        episode: e.clone(),
+                        chunk: *c,
+                        record: record.clone(),
+                    });
+                }
+                continue;
+            }
+            let (Some(key), Some((kind, about))) = (unhex(k), meta.get(e)) else {
+                continue;
+            };
             let Some(readers) = copy_readers(vis, e) else {
                 continue;
             };
@@ -551,9 +631,83 @@ async fn copies(
             });
         }
     }
+    older_versions(&t, &versions, &named, &blocked, plan);
     plan.copies
         .sort_by(|a, b| (&a.episode, a.chunk).cmp(&(&b.episode, b.chunk)));
     Ok(())
+}
+
+/// The `older_version_passage` part of a plan: each row of an older version of a document whose text the document's
+/// newest version holds in a row of its own, both read by exactly the same people, with the same source kind and
+/// subjects. Rows a standing prune names, or an undone one named, stay as they are.
+fn older_versions(
+    t: &crate::search::passages::TextRows,
+    versions: &Versions,
+    named: &HashSet<(&str, i32)>,
+    blocked: &HashSet<(String, i32)>,
+    plan: &mut Plan,
+) {
+    let at: HashMap<&str, usize> = t
+        .episodes
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.id.as_str(), i))
+        .collect();
+    // Each older version's newest (an index into the episodes), for those with rows.
+    let over: Vec<Option<usize>> = t
+        .episodes
+        .iter()
+        .map(|e| {
+            let n = at.get(versions.newest_over(&e.id)?).copied()?;
+            let (o, k) = (e, &t.episodes[n]);
+            (o.source_kind == k.source_kind && same_subjects(&o.about, &k.about)).then_some(n)
+        })
+        .collect();
+    let newest: HashSet<usize> = over.iter().flatten().copied().collect();
+    if newest.is_empty() {
+        return;
+    }
+    let mut held: HashMap<(usize, [u8; 16]), i32> = HashMap::new();
+    for r in &t.rows {
+        if newest.contains(&(r.episode as usize)) {
+            held.entry((r.episode as usize, r.key)).or_insert(r.chunk);
+        }
+    }
+    for r in &t.rows {
+        let Some(n) = over[r.episode as usize] else {
+            continue;
+        };
+        let e = &t.episodes[r.episode as usize];
+        let Some(chunk) = held.get(&(n, r.key)) else {
+            continue;
+        };
+        if named.contains(&(e.id.as_str(), r.chunk)) {
+            continue;
+        }
+        if blocked.contains(&(e.id.clone(), r.chunk)) {
+            *plan.copies_kept.entry("undone".into()).or_default() += 1;
+            continue;
+        }
+        plan.copies.push(Copy {
+            class: OLDER,
+            episode: e.id.clone(),
+            chunk: r.chunk,
+            held_by: t.episodes[n].id.clone(),
+            held_chunk: *chunk,
+            bytes: r.bytes as usize,
+            key: r.key,
+            readers: versions.vis.acls[&e.id].clone(),
+        });
+    }
+}
+
+fn same_subjects(a: &[String], b: &[String]) -> bool {
+    let (mut a, mut b): (Vec<&String>, Vec<&String>) = (a.iter().collect(), b.iter().collect());
+    a.sort_unstable();
+    a.dedup();
+    b.sort_unstable();
+    b.dedup();
+    a == b
 }
 
 /// Sets of (readers, source kind, subjects), numbered: rows of a text stand in for each other only within one.
@@ -586,13 +740,13 @@ fn unhex(s: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// Each standing `copied_passage` record (the newest version of its document, applying to someone): its id and the
-/// rows it names.
+/// Each standing passage prune record (the newest version of its document, applying to someone): its id, its class
+/// and the rows it names.
 async fn standing_copies(
     store: &Store,
     scope: &Scope,
     vis: &crate::Vis,
-) -> Result<Vec<(String, Vec<(String, i32, String)>)>> {
+) -> Result<Vec<(String, String, Vec<(String, i32, String)>)>> {
     let mut out = vec![];
     for e in newest_records(store, scope, vis).await? {
         if e.acl.is_empty() || e.acl.iter().all(|a| a == FORGOTTEN) {
@@ -609,7 +763,8 @@ async fn standing_copies(
         };
         let rows = crate::search::passages::copy_rows(&v);
         if !rows.is_empty() {
-            out.push((e.episode_id.clone(), rows));
+            let class = v["class"].as_str().unwrap_or_default().to_string();
+            out.push((e.episode_id.clone(), class, rows));
         }
     }
     Ok(out)
@@ -821,7 +976,7 @@ async fn apply_held(store: &Store, scope: &Scope, plan: &Plan) -> Result<Applied
         let standing: HashSet<(String, i32)> = standing_copies(store, scope, &vis)
             .await?
             .into_iter()
-            .flat_map(|(_, rows)| rows.into_iter().map(|(e, c, _)| (e, c)))
+            .flat_map(|(_, _, rows)| rows.into_iter().map(|(e, c, _)| (e, c)))
             .collect();
         let again: Vec<(String, i32)> = plan
             .redrop
@@ -916,12 +1071,24 @@ async fn apply_copies(
         return Ok(());
     }
     let vis = store.fresh_visibility(scope, MAIN).await?;
+    let none = HashSet::new();
+    let versions = Versions::new(&vis, &none);
     let mut groups: BTreeMap<(&'static str, Vec<&str>), Vec<&Copy>> = BTreeMap::new();
     for c in &plan.copies {
         let readers = sorted(&c.readers);
         let same = |id: &str| copy_readers(&vis, id).is_some_and(|r| r == readers);
-        if blocked.contains(&(c.episode.clone(), c.chunk)) || !same(&c.episode) || !same(&c.held_by)
-        {
+        let holds = match c.class {
+            // Still the newest version over it, read by the same people.
+            OLDER => {
+                versions.newest_over(&c.episode) == Some(c.held_by.as_str())
+                    && vis
+                        .acls
+                        .get(&c.episode)
+                        .is_some_and(|a| sorted(a) == readers)
+            }
+            _ => same(&c.episode) && same(&c.held_by),
+        };
+        if blocked.contains(&(c.episode.clone(), c.chunk)) || !holds {
             continue;
         }
         groups.entry((c.class, readers)).or_default().push(c);
