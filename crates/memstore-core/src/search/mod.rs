@@ -1718,6 +1718,24 @@ fn new_caches() {
     *SESSION.write().unwrap() = new_session();
 }
 
+/// Lets go of every entry the shared Lance session caches (index entries and file metadata), in place: the session
+/// and every open handle stay, and whatever is read next loads what it needs again. For a process that only writes
+/// indexes and answers no searches (a worker): each index update writes new segments, files and versions, and what it
+/// loaded of the ones they replace was kept, never read again, until the cache filled (a production worker's grew
+/// from 0.4 to 1.2 GB in six hours with nothing evicted). It only ever drops what is held: no read is answered from
+/// it. The bytes the two caches held before, as they count them.
+pub async fn clear_lance_caches() -> usize {
+    let session = session();
+    let index = INDEX_CACHE.read().unwrap().clone();
+    let metadata = session.file_metadata_cache();
+    let held = index.as_ref().map_or(0, |c| c.churn().0) + metadata.size_bytes().await;
+    if let Some(index) = index {
+        lance::cache::CacheBackend::clear(&*index).await;
+    }
+    metadata.clear().await;
+    held
+}
+
 /// What the search side holds in memory, for the server's memory log: the shared Lance session's caches,
 /// open fact and passage indexes, decoded index rows, flat-scanned embeddings and query vectors.
 pub fn memory_report() -> String {

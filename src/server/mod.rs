@@ -6589,6 +6589,7 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
             }
             let started = std::time::Instant::now();
             let mut all = true;
+            let went = !scopes.is_empty();
             for scope in scopes {
                 if !lease.holds() {
                     all = false;
@@ -6632,6 +6633,18 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
             }
             if all {
                 *index_ok.lock().unwrap() = Some(started);
+            }
+            // A worker answers no searches, so what its round loaded into the index and metadata caches (largely the
+            // segments and versions the round itself replaced) is let go once the round is done; the next round
+            // loads what it needs. Only a round that went over a scope: one with nothing to do loaded nothing.
+            if st.role == Role::Worker && went {
+                let held = search::clear_lance_caches().await;
+                if held >= 1 << 20 {
+                    eprintln!(
+                        "index round done: let go of {} MB of index and metadata caches (a worker serves no searches)",
+                        held >> 20
+                    );
+                }
             }
             drop(turn);
         });
