@@ -1,7 +1,10 @@
 /target
 /corpora
+/claude_corpora
 /reports
+docs/figure/*.png
 corpora_*/
+claude_corpora_*/
 reports/evals/*.jsonl
 .DS_Store
 __pycache__/

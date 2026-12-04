@@ -53,7 +53,7 @@ pub mod auto_review;
 pub mod brief;
 pub mod browse;
 #[cfg(feature = "control-plane")]
-#[rustfmt::skip] // not in this repository; rustfmt would look for it
+#[rustfmt::skip] // its files aren't in the public repository, where rustfmt would look for them and fail
 pub mod cloud;
 pub mod compile;
 pub mod cosign;
@@ -85,7 +85,7 @@ pub mod names;
 pub mod note_facts;
 pub mod notes_dream;
 #[cfg(feature = "control-plane")]
-#[rustfmt::skip] // not in this repository; rustfmt would look for it
+#[rustfmt::skip] // its files aren't in the public repository, where rustfmt would look for them and fail
 pub mod onboard;
 pub mod people;
 pub mod pii;
