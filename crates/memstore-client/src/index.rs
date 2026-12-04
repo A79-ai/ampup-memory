@@ -27,8 +27,8 @@
 //!    run's counts go there too ([`Console`]): the estimate, then how many sessions were sent. Counts and codes
 //!    alone, so the console can show a person their first index without them saying anything.
 //!
-//! The report is one HTML page (`index.html`, the data in it), written under the client's config directory and
-//! opened in the browser.
+//! The report is one HTML page (`index.html`, the data in it), written under the client's config directory with
+//! `--open` (and opened in the browser) or `--report-only`; otherwise what it found is the console's to show.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -349,7 +349,12 @@ pub async fn run(opts: Options) -> Result<()> {
         (_, NotesWith::Memory) => json!("memory"),
         (_, NotesWith::Claude) => json!("claude"),
     };
-    let path = write_page(&data)?;
+    // The page is written where it is asked for (`--open`) or is all there is (`--report-only`): a person who indexes
+    // sees what it found in the org's console, never sent off to a local file.
+    let path = match opts.open || !opts.send {
+        true => Some(write_page(&data)?),
+        false => None,
+    };
     if indexed.skipped.is_none() {
         // The notes' outcome as a code: how many were written, or that they weren't.
         let unwritten = written.starts_with("not written:");
@@ -365,7 +370,23 @@ pub async fn run(opts: Options) -> Result<()> {
             "kept": indexed.already,
             "sent": indexed.sent,
             "failed": indexed.failed,
-            "replay": {"repeats": repeats.len(), "tokens": data["respent_tokens"].as_u64().unwrap_or(0)},
+            "replay": {
+                "repeats": repeats.len(),
+                "tokens": data["respent_tokens"].as_u64().unwrap_or(0),
+                // Per kind (files re-read, commands re-run, ...): counts alone, never what was read or run.
+                "kinds": KINDS
+                    .iter()
+                    .map(|(k, _)| {
+                        let mine = repeats.iter().filter(|r| r.kind == *k);
+                        json!({
+                            "kind": k,
+                            "repeats": mine.clone().map(|r| r.sessions.len() - 1).sum::<usize>(),
+                            "tokens": mine.map(Repeat::respent).sum::<u64>(),
+                        })
+                    })
+                    .filter(|k| k["repeats"].as_u64() > Some(0))
+                    .collect::<Vec<_>>(),
+            },
         });
         if opts.notes > 0 && total > 0 {
             more["notes"] = json!({
@@ -459,7 +480,9 @@ pub async fn run(opts: Options) -> Result<()> {
                 .map_or(String::new(), |c| format!(" (${c:.2})"))
         );
     }
-    println!("Report: {}", path.display());
+    if let Some(path) = &path {
+        println!("Report: {}", path.display());
+    }
     if let Some(page) = console
         .page
         .as_deref()
@@ -467,8 +490,8 @@ pub async fn run(opts: Options) -> Result<()> {
     {
         println!("In the console: {page}");
     }
-    if opts.open {
-        open(&path);
+    if let (true, Some(path)) = (opts.open, &path) {
+        open(path);
     }
     Ok(())
 }

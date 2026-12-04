@@ -151,8 +151,12 @@ enum Cmd {
         /// Who reads the skills --personal-skills imports: `me` (you alone, the default), `org`, or `group:<name>`
         #[arg(long, default_value = "me")]
         share: String,
-        /// Don't open the report in the browser
+        /// Also write the Memory Replay page and open it in the browser (what it found shows in the org's console
+        /// either way)
         #[arg(long)]
+        open: bool,
+        /// Accepted from older plugins, and the default now: nothing is opened
+        #[arg(long, hide = true)]
         no_open: bool,
     },
     /// The facts you may read, newest first, one a line (`/ampup-memory:facts`)
@@ -315,6 +319,7 @@ async fn run() -> Result<()> {
             estimate,
             personal_skills,
             share,
+            open,
             no_open,
         } => {
             hook::index::run(hook::index::Options {
@@ -330,7 +335,7 @@ async fn run() -> Result<()> {
                     .filter(|s| !s.is_empty())
                     .collect(),
                 share,
-                open: !no_open,
+                open: open && !no_open,
             })
             .await
         }
