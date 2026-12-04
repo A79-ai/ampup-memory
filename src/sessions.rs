@@ -5690,6 +5690,14 @@ pub struct Swept {
     pub facts_waiting: usize,
 }
 
+impl Swept {
+    /// Counts one session's grading and judging ([`grade_and_judge`]): whether it was graded, and whether judged.
+    fn add(&mut self, (graded, judged): (bool, bool)) {
+        self.graded += usize::from(graded);
+        self.judged += usize::from(judged);
+    }
+}
+
 /// Sessions a sweep tries to grade at most ([`grade_tasks`]): a scope's backlog is worked through a sweep at a time.
 const MAX_GRADED: usize = 50;
 /// Sessions a sweep tries to grade again at most, of those an earlier [`GRADER`] graded ([`regrade`]), apart from
@@ -5766,6 +5774,75 @@ fn judge_again(v: &str) -> bool {
     }
 }
 
+/// A first index's sessions graded and judged at once by a sweep, at most ([`grade_and_judge`]).
+const SETTLE_PARALLEL: usize = 8;
+
+/// One session's share of a [`sweep`]: graded request by request with `decider` where there is one, then judged
+/// with `cx` where there is one (a grading that finds it still waits for the person's next message holds up the
+/// judge of one not judged yet). Says whether it was graded and whether it was judged.
+#[allow(clippy::too_many_arguments)]
+async fn grade_and_judge(
+    store: &Store,
+    scope: &Scope,
+    decider: Option<&crate::decide::Decider>,
+    cx: Option<&Extractor>,
+    sessions: &[Arc<Logged>],
+    signed: String,
+    mut l: Logged,
+    is_judged: bool,
+) -> (bool, bool) {
+    let mut graded = false;
+    if let Some(d) = decider {
+        match grade_tasks(store, scope, d, &l, sessions).await {
+            Ok(Some(true)) => {
+                graded = true;
+                crate::advice_loop::graded(scope, &l.asker);
+                // Read again: the judge reads its grades, and its row has them now.
+                let who = Principal::from_parts(l.asker.clone(), vec![]);
+                match Box::pin(find(store, scope, &who, &l.answer_id)).await {
+                    Ok(f) => l = f,
+                    Err(_) => return (graded, false),
+                }
+            }
+            Ok(Some(false)) => {}
+            // Waiting for the person's next message, nothing asked: its judge waits too.
+            Ok(None) if !is_judged => return (false, false),
+            Ok(None) => {}
+            // A grader that fails holds up no judge: credit is given for what else settled it, if anything.
+            Err(e) => eprintln!("sessions {scope}: grading {}: {e:#}", l.answer_id),
+        }
+    }
+    let Some(cx) = cx else {
+        return (graded, false);
+    };
+    // Its notes as the asker reads them (their own ACL entry; notes are written for the scope).
+    let who = Principal::from_parts(l.asker.clone(), vec![]);
+    let id = l.answer_id.clone();
+    match judge(store, scope, &who, cx, l, sessions, &signed).await {
+        Ok(f) => match f.session.as_ref().and_then(|s| {
+            let v = serde_json::from_str::<Value>(s.verdicts.as_deref()?).ok()?;
+            failed_tries(&v).map(|n| (n, v["unscored"].as_str().unwrap_or("").to_string()))
+        }) {
+            Some((n, why)) => {
+                eprintln!(
+                    "sessions {scope}: judging {id} failed ({n} of {JUDGE_TRIES} tries{}): {why}",
+                    if n < JUDGE_TRIES {
+                        ", asked again later"
+                    } else {
+                        ", left unscored"
+                    }
+                );
+                (graded, false)
+            }
+            None => (graded, true),
+        },
+        Err(e) => {
+            eprintln!("sessions {scope}: judging {id}: {e:#}");
+            (graded, false)
+        }
+    }
+}
+
 /// Ends the scope's sessions idle for longer than `idle`, signing each transcript with `signed(asker)`, then
 /// judges the ended sessions that aren't judged yet (with `cx`, when there is one), once their last step is
 /// [`judge_wait`] old: all of them where the scope `learning` advice, else only those that were routed advice.
@@ -5789,6 +5866,8 @@ pub async fn sweep(
     let fact_checks = crate::served_checks::Mode::of(store, scope).await;
     let sessions: Vec<Arc<Logged>> =
         list_where(store, scope, |l| l.kind.as_deref() == Some(KIND)).await?;
+    // A first index's sessions, to grade and judge together once the rest are gone over.
+    let mut later = vec![];
     // Each copied only while it is gone over.
     for l in sessions.iter().map(|l| Logged::clone(l)) {
         // Its verdicts' outcome and its reward follow how it went now ([`sync_outcome`]): a PR landed, a rating
@@ -5897,6 +5976,7 @@ pub async fn sweep(
         // Graded first, request by request, by the person's next messages ([`grade_tasks`]), where advice learns:
         // how it went is settled from what people did before the judge reads it, and the judge only says which
         // advice made it so. Graded once settled, and again where an earlier grader graded it ([`regrade`]).
+        let backfilled_job = backfilled(&l);
         let again = s.verdicts.as_deref().is_some_and(judge_again);
         let v = s
             .verdicts
@@ -5908,79 +5988,59 @@ pub async fn sweep(
         let stale = !unscored
             && v.as_ref()
                 .is_some_and(|v| regrade(v, s.ended_at, now_micros()));
-        let mut l = l;
-        if let Some(d) = decider
-            .as_ref()
-            .filter(|_| learning && (fresh || stale) && !automated(&l) && !waits(&l, settled))
-        {
-            let room = if fresh {
-                tried < MAX_GRADED
-            } else {
-                regraded < MAX_REGRADED
-            };
-            // Every try counts toward its cap: a decisions model that keeps failing costs a sweep at most that
-            // many calls, not one per ungraded session in the scope.
+        // What this session's grading and judging may do, decided here in the sweep's order so its caps hold: every
+        // try counts toward its cap, whatever it comes to.
+        let grading = decider.is_some()
+            && learning
+            && (fresh || stale)
+            && !automated(&l)
+            && !waits(&l, settled);
+        let grade = grading && {
             let count = if fresh { &mut tried } else { &mut regraded };
-            if !room {
-                // Its grades wait for the next sweep, and its judge with them: credit is given for an outcome.
-                if !is_judged {
-                    continue;
-                }
-            } else {
-                match grade_tasks(store, scope, d, &l, &sessions).await {
-                    Ok(Some(true)) => {
-                        *count += 1;
-                        done.graded += 1;
-                        crate::advice_loop::graded(scope, &l.asker);
-                        // Read again: the judge reads its grades, and its row has them now.
-                        let who = Principal::from_parts(l.asker.clone(), vec![]);
-                        match Box::pin(find(store, scope, &who, &l.answer_id)).await {
-                            Ok(f) => l = f,
-                            Err(_) => continue,
-                        }
-                    }
-                    Ok(Some(false)) => *count += 1,
-                    // Waiting for the person's next message, nothing asked: its judge waits too.
-                    Ok(None) if !is_judged => continue,
-                    Ok(None) => {}
-                    // A grader that fails holds up no judge: credit is given for what else settled it, if anything.
-                    Err(e) => {
-                        *count += 1;
-                        eprintln!("sessions {scope}: grading {}: {e:#}", l.answer_id)
-                    }
-                }
-            }
-        }
-        if is_judged {
+            let room = *count < if fresh { MAX_GRADED } else { MAX_REGRADED };
+            *count += usize::from(room);
+            room
+        };
+        // No room to grade it: its grades wait for the next sweep, and its judge with them (credit is given for an
+        // outcome).
+        if grading && !grade && !is_judged {
             continue;
         }
         // Judged once what the person did next could be seen ([`after`]).
-        if waits(&l, settled) || (again && rejudged >= MAX_REJUDGED) {
+        let judging = cx.is_some()
+            && !is_judged
+            && !waits(&l, settled)
+            && !(again && rejudged >= MAX_REJUDGED);
+        rejudged += usize::from(judging && again);
+        if !grade && !judging {
             continue;
         }
-        if let Some(cx) = cx {
-            rejudged += usize::from(again);
-            // Its notes as the asker reads them (their own ACL entry; notes are written for the scope).
-            let who = Principal::from_parts(l.asker.clone(), vec![]);
-            let (id, signed) = (l.answer_id.clone(), signed(&l.asker));
-            match judge(store, scope, &who, cx, l, &sessions, &signed).await {
-                Ok(f) => match f.session.as_ref().and_then(|s| {
-                    let v = serde_json::from_str::<Value>(s.verdicts.as_deref()?).ok()?;
-                    failed_tries(&v).map(|n| (n, v["unscored"].as_str().unwrap_or("").to_string()))
-                }) {
-                    Some((n, why)) => eprintln!(
-                        "sessions {scope}: judging {id} failed ({n} of {JUDGE_TRIES} tries{}): {why}",
-                        if n < JUDGE_TRIES {
-                            ", asked again later"
-                        } else {
-                            ", left unscored"
-                        }
-                    ),
-                    None => done.judged += 1,
-                },
-                Err(e) => eprintln!("sessions {scope}: judging {id}: {e:#}"),
-            }
+        let signed = signed(&l.asker);
+        let job = grade_and_judge(
+            store,
+            scope,
+            decider.as_ref().filter(|_| grade),
+            cx.filter(|_| judging),
+            &sessions,
+            signed,
+            l,
+            is_judged,
+        );
+        // A first index's sessions are gone over together after the rest ([`SETTLE_PARALLEL`]): one at a time, its
+        // dozens of sessions held its advice back by minutes. A live session is gone over as it comes.
+        if backfilled_job {
+            later.push(job);
+        } else {
+            done.add(job.await);
         }
+    }
+    use futures::StreamExt as _;
+    let settled: Vec<_> = futures::stream::iter(later)
+        .buffer_unordered(SETTLE_PARALLEL)
+        .collect()
+        .await;
+    for x in settled {
+        done.add(x);
     }
     Ok(done)
 }
