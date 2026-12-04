@@ -95,11 +95,14 @@ const SUGGESTIONS: [string, string][] = [
 const PRIMARY = "primary";
 
 /** Whether two arms' names read as the same one. */
-const same = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+const same = (a: string, b: string) =>
+  a.trim().toLowerCase() === b.trim().toLowerCase();
 const sameTools = (a: string[], b: string[]) =>
   a.length === b.length && a.every((t) => b.includes(t));
-const modelName = (m: string) => MODELS.find(([id, , or]) => id === m || or === m)?.[1] ?? m;
-const toolsText = (n: number) => (n ? `${n} ${n === 1 ? "tool" : "tools"}` : "no tools");
+const modelName = (m: string) =>
+  MODELS.find(([id, , or]) => id === m || or === m)?.[1] ?? m;
+const toolsText = (n: number) =>
+  n ? `${n} ${n === 1 ? "tool" : "tools"}` : "no tools";
 
 /** One tool call an agent made, as `/agent/run` traces it. */
 interface Step {
@@ -166,6 +169,7 @@ export function Agent({
   heading = true,
   settings = true,
   onAnswer,
+  offerWithoutMemory = false,
 }: {
   sel: Selection;
   /** Its own title and line: off where the host's page names it already (a first run's "Ask a question"). */
@@ -174,6 +178,8 @@ export function Agent({
   settings?: boolean;
   /** Told each time the conversation's own settings answer a question (not a compared arm's). */
   onAnswer?: () => void;
+  /** Under the latest answer, an offer to ask it again without memory (as each answer's "Run without memory"). */
+  offerWithoutMemory?: boolean;
   onFocus?: (f: Focus) => void;
   /** The teams whose memory the reader may ask, besides the org's own: the namespaces a question is scoped to. */
   teams?: string[];
@@ -251,11 +257,32 @@ export function Agent({
     if (el) el.scrollTop = el.scrollHeight;
   }, [turns.length]);
 
-  const running = turns.some((t) => Object.values(t.results).some((r) => r.status === "loading"));
+  const running = turns.some((t) =>
+    Object.values(t.results).some((r) => r.status === "loading"),
+  );
   const compared = arms.filter((a) => compare.includes(a.id));
+  // A first run's offer to ask the latest question without memory: once it is answered with memory looked up.
+  const last = turns.at(-1);
+  const offer =
+    offerWithoutMemory &&
+    !running &&
+    last?.results[PRIMARY]?.status === "ok" &&
+    (last.arms[PRIMARY]?.tools.length ?? 0) > 0 &&
+    !last.results.none;
+  // It shows under the answer, so the conversation scrolls to it.
+  useEffect(() => {
+    const el = scroller.current;
+    if (offer && el) el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }, [offer]);
 
   /** Runs `arm` (under `key`) on turn `at`'s question, continuing that arm's own conversation. */
-  const runArm = (at: number, question: string, key: string, arm: Arm, earlier: Turn[]) => {
+  const runArm = (
+    at: number,
+    question: string,
+    key: string,
+    arm: Arm,
+    earlier: Turn[],
+  ) => {
     const set = (r: Result) =>
       setTurns((ts) =>
         ts.map((t, i) =>
@@ -271,7 +298,9 @@ export function Agent({
     set({ status: "loading" });
     const history = earlier.flatMap((t) => {
       const r = t.results[key];
-      return r?.status === "ok" ? [{ question: t.question, answer: r.run.answer }] : [];
+      return r?.status === "ok"
+        ? [{ question: t.question, answer: r.run.answer }]
+        : [];
     });
     // Told as it goes where the host streams: each call as it starts and ends, the answer as it is written.
     let live: Live = { steps: [], text: "" };
@@ -288,11 +317,19 @@ export function Agent({
         if (e.event === "tool")
           live = {
             ...live,
-            going: { tool: String(e.tool), args: (e.args as Record<string, unknown>) ?? {} },
+            going: {
+              tool: String(e.tool),
+              args: (e.args as Record<string, unknown>) ?? {},
+            },
           };
         else if (e.event === "step")
-          live = { ...live, steps: [...live.steps, e.step as Step], going: undefined };
-        else if (e.event === "text") live = { ...live, text: live.text + String(e.text ?? "") };
+          live = {
+            ...live,
+            steps: [...live.steps, e.step as Step],
+            going: undefined,
+          };
+        else if (e.event === "text")
+          live = { ...live, text: live.text + String(e.text ?? "") };
         else if (e.event === "reset") live = { ...live, text: "" };
         else return;
         set({ status: "loading", live });
@@ -328,7 +365,9 @@ export function Agent({
       {
         question,
         arms: Object.fromEntries(runs),
-        results: Object.fromEntries(runs.map(([k]) => [k, { status: "loading" } as Result])),
+        results: Object.fromEntries(
+          runs.map(([k]) => [k, { status: "loading" } as Result]),
+        ),
       },
     ]);
     setDraft("");
@@ -361,7 +400,9 @@ export function Agent({
     if (!was || !same(was.name, name)) {
       const taken = arms.find((b) => same(b.name, name) && b !== was);
       if (taken)
-        throw new Error(`An arm named “${taken.name}” is already here: name this one apart.`);
+        throw new Error(
+          `An arm named “${taken.name}” is already here: name this one apart.`,
+        );
     }
     const { tools, model, maxToolCalls } = cfg;
     const body = {
@@ -376,7 +417,9 @@ export function Agent({
       ? await store.save(sel, body)
       : { ...body, id: body.id ?? `page-${Date.now().toString(36)}` };
     setSaved((s) =>
-      s.some((a) => a.id === out.id) ? s.map((a) => (a.id === out.id ? out : a)) : [...s, out],
+      s.some((a) => a.id === out.id)
+        ? s.map((a) => (a.id === out.id ? out : a))
+        : [...s, out],
     );
     setFrom(out.id);
     setCfg((c) => ({ ...c, name: out.name }));
@@ -388,10 +431,15 @@ export function Agent({
     load(BUILTIN[0]!);
   };
   const toggleNone = () =>
-    setCompare((c) => (c.includes("none") ? c.filter((x) => x !== "none") : [...c, "none"]));
+    setCompare((c) =>
+      c.includes("none") ? c.filter((x) => x !== "none") : [...c, "none"],
+    );
 
   // The columns: the conversation's own, then each arm compared with it.
-  const columns = [PRIMARY, ...compare.filter((id) => arms.some((a) => a.id === id))];
+  const columns = [
+    PRIMARY,
+    ...compare.filter((id) => arms.some((a) => a.id === id)),
+  ];
   // The namespace a question is asked in: the org's memory or one of its teams', picked here where there is a choice.
   const branch = sel.branch && sel.branch !== "main" ? ` · ${sel.branch}` : "";
   const scope =
@@ -405,11 +453,13 @@ export function Agent({
           onChange={(e) => onScope(e.target.value || undefined)}
         >
           <option value="">{orgName}</option>
-          {[...new Set([...(sel.team ? [sel.team] : []), ...teams])].map((t) => (
-            <option key={t} value={t}>
-              {orgName} / {t}
-            </option>
-          ))}
+          {[...new Set([...(sel.team ? [sel.team] : []), ...teams])].map(
+            (t) => (
+              <option key={t} value={t}>
+                {orgName} / {t}
+              </option>
+            ),
+          )}
         </select>
         {branch}
       </>
@@ -438,7 +488,9 @@ export function Agent({
           />
         </>
       }
-      right={<CompareToggle on={compare.includes("none")} onToggle={toggleNone} />}
+      right={
+        <CompareToggle on={compare.includes("none")} onToggle={toggleNone} />
+      }
     />
   );
 
@@ -448,15 +500,19 @@ export function Agent({
         <header className="pg-head">
           <h1 className="pg-title">Playground</h1>
           <p className="pg-sub">
-            Chat with your memory as an agent would, or search it. Every answer shows the tool calls
-            behind it.
+            Chat with your memory as an agent would, or search it. Every answer
+            shows the tool calls behind it.
           </p>
         </header>
       )}
       <div className={`pg-body ${rail ? "" : "pg-body-full"}`}>
         <section className="pg-main" aria-label="Playground">
           <div className="pg-bar">
-            <div className="pg-tabs" role="tablist" aria-label="Playground mode">
+            <div
+              className="pg-tabs"
+              role="tablist"
+              aria-label="Playground mode"
+            >
               {(
                 [
                   ["chat", "Chat", "chat"],
@@ -480,7 +536,11 @@ export function Agent({
                 <button
                   type="button"
                   className="pg-link"
-                  aria-label={mode === "search" ? "Show search settings" : "Show memory settings"}
+                  aria-label={
+                    mode === "search"
+                      ? "Show search settings"
+                      : "Show memory settings"
+                  }
                   onClick={() => showRail(true)}
                 >
                   <Icon name="panel" size={14} /> Settings
@@ -513,7 +573,11 @@ export function Agent({
                 </button>
               )}
               {mode === "search" && searched && (
-                <button type="button" className="pg-link" onClick={() => setSearched("")}>
+                <button
+                  type="button"
+                  className="pg-link"
+                  onClick={() => setSearched("")}
+                >
                   Clear results
                 </button>
               )}
@@ -529,7 +593,10 @@ export function Agent({
               <div className="pg-scroll">
                 <Hero title="See what AmpUp Memory can do">
                   {composer("Ask your memory…")}
-                  <div className="pg-suggest" aria-label="Questions to start from">
+                  <div
+                    className="pg-suggest"
+                    aria-label="Questions to start from"
+                  >
                     {(starters ?? []).map((s) => (
                       <button
                         key={s.question}
@@ -542,7 +609,9 @@ export function Agent({
                           name={
                             s.situation
                               ? "skill"
-                              : (SUGGESTIONS.find(([, q]) => q === s.question)?.[0] ?? "chat")
+                              : (SUGGESTIONS.find(
+                                  ([, q]) => q === s.question,
+                                )?.[0] ?? "chat")
                           }
                           size={13}
                         />
@@ -557,12 +626,17 @@ export function Agent({
                 <div className="pg-scroll" ref={scroller}>
                   <div
                     className={`pg-cols ${columns.length > 1 ? "pg-cols-many" : ""}`}
-                    style={{ "--pg-cols": columns.length } as React.CSSProperties}
+                    style={
+                      { "--pg-cols": columns.length } as React.CSSProperties
+                    }
                   >
                     {/* Compared, each column says what it is; a row per question keeps the answers side by side. */}
                     {columns.length > 1 &&
                       columns.map((key, c) => {
-                        const arm = key === PRIMARY ? cfg : arms.find((a) => a.id === key)!;
+                        const arm =
+                          key === PRIMARY
+                            ? cfg
+                            : arms.find((a) => a.id === key)!;
                         return (
                           <div
                             key={`h-${key}`}
@@ -577,15 +651,21 @@ export function Agent({
                                   : arm.name}
                               </div>
                               <div className="pg-col-meta">
-                                {modelName(arm.model)} · {toolsText(arm.tools.length)}
-                                {arm.tools.length === 0 && " · nothing looked up"}
+                                {modelName(arm.model)} ·{" "}
+                                {toolsText(arm.tools.length)}
+                                {arm.tools.length === 0 &&
+                                  " · nothing looked up"}
                               </div>
                             </div>
                             {key !== PRIMARY && (
                               <button
                                 type="button"
                                 className="pg-link"
-                                onClick={() => setCompare((cs) => cs.filter((x) => x !== key))}
+                                onClick={() =>
+                                  setCompare((cs) =>
+                                    cs.filter((x) => x !== key),
+                                  )
+                                }
                               >
                                 Hide
                               </button>
@@ -596,10 +676,16 @@ export function Agent({
                     {turns.map((t, i) =>
                       columns.map((key, c) => {
                         const arm =
-                          t.arms[key] ?? (key === PRIMARY ? cfg : arms.find((a) => a.id === key)!);
+                          t.arms[key] ??
+                          (key === PRIMARY
+                            ? cfg
+                            : arms.find((a) => a.id === key)!);
                         const result = t.results[key];
                         return (
-                          <div key={`${i}-${key}`} className={`pg-turn ${c ? "pg-cell-side" : ""}`}>
+                          <div
+                            key={`${i}-${key}`}
+                            className={`pg-turn ${c ? "pg-cell-side" : ""}`}
+                          >
                             <div className="pg-question">{t.question}</div>
                             {result ? (
                               <Answer
@@ -608,7 +694,15 @@ export function Agent({
                                 sel={sel}
                                 question={t.question}
                                 onFocus={openIn}
-                                retry={() => runArm(i, t.question, key, arm, turns.slice(0, i))}
+                                retry={() =>
+                                  runArm(
+                                    i,
+                                    t.question,
+                                    key,
+                                    arm,
+                                    turns.slice(0, i),
+                                  )
+                                }
                                 withoutMemory={
                                   key === PRIMARY &&
                                   !t.results.none &&
@@ -624,7 +718,15 @@ export function Agent({
                                   type="button"
                                   className="pg-link"
                                   disabled={running}
-                                  onClick={() => runArm(i, t.question, key, arm, turns.slice(0, i))}
+                                  onClick={() =>
+                                    runArm(
+                                      i,
+                                      t.question,
+                                      key,
+                                      arm,
+                                      turns.slice(0, i),
+                                    )
+                                  }
                                 >
                                   Ask it
                                 </button>
@@ -635,6 +737,24 @@ export function Agent({
                       }),
                     )}
                   </div>
+                  {offer && (
+                    <div className="pg-offer">
+                      <div>
+                        <b>See the difference memory makes</b>
+                        <span>
+                          The same question, asked with nothing looked up: its
+                          answer shows beside this one.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="pg-btn"
+                        onClick={() => withoutMemory(turns.length - 1)}
+                      >
+                        <Icon name="compare" size={13} /> Try it without memory
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <div className="pg-dock">{composer("Ask a follow-up…")}</div>
               </>
@@ -656,7 +776,11 @@ export function Agent({
           <aside
             className="pg-rail"
             aria-label={
-              mode === "search" ? "Search settings" : raw ? "Raw context" : "Memory settings"
+              mode === "search"
+                ? "Search settings"
+                : raw
+                  ? "Raw context"
+                  : "Memory settings"
             }
           >
             {mode === "chat" && raw ? (
@@ -678,7 +802,9 @@ export function Agent({
                   setCompare([]);
                 }}
                 onSave={save}
-                onDelete={loaded && !loaded.builtin ? () => remove(loaded) : undefined}
+                onDelete={
+                  loaded && !loaded.builtin ? () => remove(loaded) : undefined
+                }
                 armsError={armsError}
                 question={draft.trim() || turns.at(-1)?.question || ""}
                 onCollapse={() => showRail(false)}
@@ -723,7 +849,8 @@ function useFill<T extends HTMLElement>() {
       if (inner) inner.style.paddingBottom = "0px";
       const box = el.getBoundingClientRect();
       const top = box.top + window.scrollY;
-      const below = document.documentElement.scrollHeight - (box.bottom + window.scrollY);
+      const below =
+        document.documentElement.scrollHeight - (box.bottom + window.scrollY);
       // Its own height, not the pane's to share: the pane grows with its content here.
       el.style.flex = "none";
       el.style.height = `${Math.max(520, window.innerHeight - top - Math.max(below, 16))}px`;
@@ -753,7 +880,8 @@ function useEmptyMemory(sel: Selection): boolean | undefined {
     setEmpty(undefined);
     browse<Listing>({ op: "ls", path: [] }, sel).then(
       (root) => {
-        const count = (name: string) => root.children.find((c) => c.name === name)?.count;
+        const count = (name: string) =>
+          root.children.find((c) => c.name === name)?.count;
         if (live) setEmpty(count("sources") === 0 && count("entities") === 0);
       },
       () => live && setEmpty(false),
@@ -775,11 +903,15 @@ function useStarters(sel: Selection): Starter[] | undefined {
   useEffect(() => {
     let live = true;
     const fill = (learned: Starter[]) =>
-      [...learned, ...SUGGESTIONS.map(([, question]) => ({ question }))].slice(0, 3);
+      [...learned, ...SUGGESTIONS.map(([, question]) => ({ question }))].slice(
+        0,
+        3,
+      );
     setStarters(undefined);
     const read = (args: Record<string, unknown>) =>
       tool(sel, "list_advice", { ...args, limit: 200 }).then(
-        (text) => (JSON.parse(text || "{}") as { advice?: AdviceEntry[] }).advice ?? [],
+        (text) =>
+          (JSON.parse(text || "{}") as { advice?: AdviceEntry[] }).advice ?? [],
       );
     // The best backed rank first, and a note that helped once is backed best: the team's notes that helped give
     // the same three as every note does, where they give three, without reading the reader's own notes (which have
@@ -787,7 +919,9 @@ function useStarters(sel: Selection): Starter[] | undefined {
     read({ space: "team", min_helped: 1 })
       .then((helped) => {
         const best = adviceStarters(helped);
-        return best.length >= 3 ? best : read({ space: "all" }).then((all) => adviceStarters(all));
+        return best.length >= 3
+          ? best
+          : read({ space: "all" }).then((all) => adviceStarters(all));
       })
       .then((learned) => live && setStarters(fill(learned)))
       .catch(() => live && setStarters(fill([])));
@@ -801,7 +935,9 @@ function useStarters(sel: Selection): Starter[] | undefined {
 /** What a starter from advice says on hover: the situation, and how often its advice helped. */
 const adviceTitle = (s: Starter) =>
   `Advice learned for: ${s.situation}` +
-  (s.served ? ` · helped ${s.helped ?? 0} of ${s.served} ${s.served === 1 ? "run" : "runs"}` : "");
+  (s.served
+    ? ` · helped ${s.helped ?? 0} of ${s.served} ${s.served === 1 ? "run" : "runs"}`
+    : "");
 
 /** The playground on a memory with nothing in it: nothing to ask yet, and the three ways to put something in. */
 function EmptyPlayground({
@@ -819,18 +955,22 @@ function EmptyPlayground({
       <div className="pg-empty-text">
         <h2 className="pg-hero-title">Nothing to ask yet</h2>
         <p className="pg-hint">
-          This memory is empty. Put something in it, then chat with it or search it here.
+          This memory is empty. Put something in it, then chat with it or search
+          it here.
         </p>
       </div>
       <ol className="pg-start">
         <li className="pg-start-card">
           <Icon name="doc" size={16} />
           <h3>Add to memory</h3>
-          <p>A note, a document or a decision, kept as an episode and learned from.</p>
+          <p>
+            A note, a document or a decision, kept as an episode and learned
+            from.
+          </p>
           {addToMemory ?? (
             <p className="pg-muted pg-small">
-              Agents add with <span className="mono">remember_memory</span>, scripts with{" "}
-              <span className="mono">POST /remember</span>.
+              Agents add with <span className="mono">remember_memory</span>,
+              scripts with <span className="mono">POST /remember</span>.
             </p>
           )}
         </li>
@@ -851,17 +991,26 @@ function EmptyPlayground({
         <li className="pg-start-card">
           <Icon name="tools" size={16} />
           <h3>Connect an agent</h3>
-          <p>Its MCP tools search the memory as it works and leave what it learned.</p>
+          <p>
+            Its MCP tools search the memory as it works and leave what it
+            learned.
+          </p>
           {connect?.agents ? (
             <a className="btn" href={connect.agents}>
               Connect an agent <Icon name="arrow" size={12} />
             </a>
           ) : (
             <p className="pg-muted pg-small">
-              Point it at this memory's <span className="mono">/mcp</span> endpoint, or add the Claude
-              Code plugin: <span className="mono">/plugin marketplace add A79-ai/ampup-memory</span>, or
-              in the Claude app <b>Add</b> → <b>Add marketplace</b> with{" "}
-              <span className="mono">https://github.com/A79-ai/ampup-memory</span>.
+              Point it at this memory's <span className="mono">/mcp</span>{" "}
+              endpoint, or add the Claude Code plugin:{" "}
+              <span className="mono">
+                /plugin marketplace add A79-ai/ampup-memory
+              </span>
+              , or in the Claude app <b>Add</b> → <b>Add marketplace</b> with{" "}
+              <span className="mono">
+                https://github.com/A79-ai/ampup-memory
+              </span>
+              .
             </p>
           )}
         </li>
@@ -870,7 +1019,13 @@ function EmptyPlayground({
   );
 }
 
-function Hero({ title, children }: { title: string; children: React.ReactNode }) {
+function Hero({
+  title,
+  children,
+}: {
+  title: string;
+  children: React.ReactNode;
+}) {
   return (
     <div className="pg-hero">
       <div className="pg-mark" aria-hidden="true">
@@ -935,7 +1090,11 @@ function Composer({
           }}
           onKeyDown={(e) => {
             // Enter sends; Shift+Enter is a new line.
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            if (
+              e.key === "Enter" &&
+              !e.shiftKey &&
+              !e.nativeEvent.isComposing
+            ) {
               e.preventDefault();
               if (draft.trim() && !disabled) onSend();
             }
@@ -964,7 +1123,13 @@ function Composer({
   );
 }
 
-function CompareToggle({ on, onToggle }: { on: boolean; onToggle: () => void }) {
+function CompareToggle({
+  on,
+  onToggle,
+}: {
+  on: boolean;
+  onToggle: () => void;
+}) {
   return (
     <button
       type="button"
@@ -1013,14 +1178,16 @@ function ArmMenu({
   useEffect(() => {
     if (!open) return;
     const away = (e: MouseEvent) => {
-      if (root.current && !root.current.contains(e.target as Node)) setOpen(false);
+      if (root.current && !root.current.contains(e.target as Node))
+        setOpen(false);
     };
     const esc = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
     };
     // It follows the picker as the page scrolls or resizes (its own scrolling moves nothing).
     const follow = (e: Event) => {
-      if (!(e.target instanceof Node && menu.current?.contains(e.target))) place();
+      if (!(e.target instanceof Node && menu.current?.contains(e.target)))
+        place();
     };
     document.addEventListener("mousedown", away);
     document.addEventListener("keydown", esc);
@@ -1033,7 +1200,9 @@ function ArmMenu({
       document.removeEventListener("scroll", follow, true);
     };
   }, [open]);
-  const setup = dirty ? "Custom" : (arms.find((a) => a.id === from)?.name ?? "Custom");
+  const setup = dirty
+    ? "Custom"
+    : (arms.find((a) => a.id === from)?.name ?? "Custom");
   return (
     <div className="pg-menu-root" ref={root}>
       <button
@@ -1133,7 +1302,9 @@ function Answer({
                 <div className="pg-step-head">
                   <span className="pg-pulse" aria-hidden="true" />
                   <span className="mono pg-step-tool">{live.going.tool}</span>
-                  <span className="pg-step-args">{argsText(live.going.args)}</span>
+                  <span className="pg-step-args">
+                    {argsText(live.going.args)}
+                  </span>
                   <span className="pg-step-meta pg-muted">running…</span>
                 </div>
               </div>
@@ -1194,7 +1365,9 @@ function Answer({
             cite={(inside) => {
               // A bracket that cites nothing it can open reads as written.
               const parts = citeParts(inside);
-              return parts.length ? <Citation parts={parts.map(cited)} onFocus={onFocus} /> : null;
+              return parts.length ? (
+                <Citation parts={parts.map(cited)} onFocus={onFocus} />
+              ) : null;
             }}
           />
         ) : (
@@ -1208,17 +1381,25 @@ function Answer({
         </span>
         <span>{(run.ms / 1000).toFixed(1)} s</span>
         <span>
-          {run.tokens.in >= 1000 ? `${(run.tokens.in / 1000).toFixed(1)}k` : run.tokens.in} tokens
-          in
+          {run.tokens.in >= 1000
+            ? `${(run.tokens.in / 1000).toFixed(1)}k`
+            : run.tokens.in}{" "}
+          tokens in
         </span>
         {run.cost != null && <span>${run.cost.toFixed(4)}</span>}
         {withoutMemory && (
-          <button type="button" className="pg-link pg-meta-action" onClick={withoutMemory}>
+          <button
+            type="button"
+            className="pg-link pg-meta-action"
+            onClick={withoutMemory}
+          >
             <Icon name="compare" size={12} /> Run without memory
           </button>
         )}
       </div>
-      {run.answer && <RememberThis sel={sel} question={question} answer={run.answer} />}
+      {run.answer && (
+        <RememberThis sel={sel} question={question} answer={run.answer} />
+      )}
       <WhyAnswer run={run} sel={sel} />
     </div>
   );
@@ -1247,7 +1428,9 @@ function Citation({
             type="button"
             className="pg-cite"
             title={`${p.entity}${p.team ? ` · in team ${p.team}` : ""}${p.marker !== p.entity ? ` · cited as ${p.marker}` : ""}`}
-            onClick={() => onFocus({ kind: "entity", path: entityPath(p.entity!) }, p.team)}
+            onClick={() =>
+              onFocus({ kind: "entity", path: entityPath(p.entity!) }, p.team)
+            }
           >
             {entityName(p.entity).name}
           </button>
@@ -1291,10 +1474,14 @@ function StepRow({
 }) {
   // A search the agent made reads as the facts it found, each linked; what the model got stays one click away.
   const found =
-    step.ran && !step.error && step.tool === "search_memory" ? readSearch(step.text) : undefined;
+    step.ran && !step.error && step.tool === "search_memory"
+      ? readSearch(step.text)
+      : undefined;
   const hits = found?.results.length ? found : undefined;
   return (
-    <details className={`pg-step ${step.ran ? (step.error ? "err" : "") : "refused"}`}>
+    <details
+      className={`pg-step ${step.ran ? (step.error ? "err" : "") : "refused"}`}
+    >
       <summary>
         <Icon name={isSearch(step.tool) ? "search" : "tools"} size={13} />
         <span className="mono pg-step-tool">{step.tool}</span>
@@ -1324,10 +1511,16 @@ function StepRow({
                   onFocus={(f) => onFocus(f, resultTeam(` · ${r.when}`))}
                 />
                 <span className="pg-step-line">
-                  <Marked line={r.lines[0] ?? ""} sources={hits.sources} onFocus={onFocus} />
+                  <Marked
+                    line={r.lines[0] ?? ""}
+                    sources={hits.sources}
+                    onFocus={onFocus}
+                  />
                 </span>
                 {r.lines.length > 1 && (
-                  <span className="pg-muted pg-small">+{r.lines.length - 1}</span>
+                  <span className="pg-muted pg-small">
+                    +{r.lines.length - 1}
+                  </span>
                 )}
               </li>
             ))}
@@ -1335,7 +1528,9 @@ function StepRow({
           <details className="pg-step-raw">
             <summary>
               What the model got{" "}
-              <span className="pg-muted">{step.chars.toLocaleString()} characters</span>
+              <span className="pg-muted">
+                {step.chars.toLocaleString()} characters
+              </span>
             </summary>
             <pre className="pg-step-text">{step.text}</pre>
           </details>
@@ -1350,17 +1545,22 @@ function StepRow({
 /** "Why this answer": each fact search the agent made, explained (why.tsx) once opened. */
 function WhyAnswer({ run, sel }: { run: Run; sel: Selection }) {
   const searches = run.steps.filter(
-    (s) => s.ran && !s.error && isSearch(s.tool) && typeof s.args.query === "string",
+    (s) =>
+      s.ran && !s.error && isSearch(s.tool) && typeof s.args.query === "string",
   );
   // Explained once opened: a closed one asks memory nothing.
   const [open, setOpen] = useState(false);
   if (!searches.length) return null;
   return (
-    <details className="why-answer" onToggle={(e) => setOpen(e.currentTarget.open)}>
+    <details
+      className="why-answer"
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
       <summary>
         Why this answer{" "}
         <span className="muted">
-          {searches.length} memory {searches.length === 1 ? "search" : "searches"}
+          {searches.length} memory{" "}
+          {searches.length === 1 ? "search" : "searches"}
         </span>
       </summary>
       {open &&
@@ -1370,7 +1570,9 @@ function WhyAnswer({ run, sel }: { run: Run; sel: Selection }) {
             sel={sel}
             args={s.args}
             title={
-              searches.length > 1 ? `Search ${i + 1} of ${searches.length}` : "What memory found"
+              searches.length > 1
+                ? `Search ${i + 1} of ${searches.length}`
+                : "What memory found"
             }
           />
         ))}
@@ -1381,7 +1583,8 @@ function WhyAnswer({ run, sel }: { run: Run; sel: Selection }) {
 /** A call's arguments in one line: its query or subject first, as an agent would name it. */
 function argsText(args: Record<string, unknown>): string {
   const v = args.query ?? args.subject ?? args.episode_id ?? args.question;
-  const s = typeof v === "string" ? JSON.stringify(v) : JSON.stringify(v ?? args);
+  const s =
+    typeof v === "string" ? JSON.stringify(v) : JSON.stringify(v ?? args);
   return s.length > 90 ? `${s.slice(0, 89)}…` : s;
 }
 
@@ -1420,14 +1623,17 @@ function RawContext({ run, onClose }: { run?: Run; onClose: () => void }) {
               className="pg-link"
               onClick={() => {
                 void navigator.clipboard
-                  ?.writeText(JSON.stringify({ ...ctx, answer: run?.answer }, null, 2))
+                  ?.writeText(
+                    JSON.stringify({ ...ctx, answer: run?.answer }, null, 2),
+                  )
                   .then(() => {
                     setCopied(true);
                     setTimeout(() => setCopied(false), 1500);
                   });
               }}
             >
-              {copied ? "Copied" : "Copy"} <Icon name={copied ? "check" : "copy"} size={12} />
+              {copied ? "Copied" : "Copy"}{" "}
+              <Icon name={copied ? "check" : "copy"} size={12} />
             </button>
           )}
           <button
@@ -1442,12 +1648,14 @@ function RawContext({ run, onClose }: { run?: Run; onClose: () => void }) {
       </div>
       {!run ? (
         <p className="pg-muted pg-small pg-raw-note">
-          Ask something: what the model was given for the latest answer shows here. Its system
-          prompt, the conversation, what each tool call returned and the tools it was offered.
+          Ask something: what the model was given for the latest answer shows
+          here. Its system prompt, the conversation, what each tool call
+          returned and the tools it was offered.
         </p>
       ) : !ctx ? (
         <p className="pg-muted pg-small pg-raw-note">
-          This memory's server doesn't send what the model was given yet: a newer AmpUp Memory does.
+          This memory's server doesn't send what the model was given yet: a
+          newer AmpUp Memory does.
         </p>
       ) : (
         <>
@@ -1481,11 +1689,15 @@ function RawContext({ run, onClose }: { run?: Run; onClose: () => void }) {
               ctx.tools.map((t, i) => (
                 <div key={i} className="pg-raw-tool">
                   <span className="mono">{t.function?.name}</span>
-                  <span className="pg-muted pg-small">{t.function?.description}</span>
+                  <span className="pg-muted pg-small">
+                    {t.function?.description}
+                  </span>
                 </div>
               ))
             ) : (
-              <span className="pg-muted pg-small">None: it answered without memory.</span>
+              <span className="pg-muted pg-small">
+                None: it answered without memory.
+              </span>
             )}
           </div>
         </>
@@ -1568,7 +1780,8 @@ function Stepper({
 }
 
 /** Joins lines, dropping an empty line that follows another (a part left out leaves no gap). */
-const lines = (ls: string[]) => ls.filter((l, i, all) => l || all[i - 1]).join("\n");
+const lines = (ls: string[]) =>
+  ls.filter((l, i, all) => l || all[i - 1]).join("\n");
 
 function ChatSettings({
   org,
@@ -1617,12 +1830,18 @@ function ChatSettings({
     setBusy(true);
     setError(undefined);
     f()
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
+      .catch((e: unknown) =>
+        setError(e instanceof Error ? e.message : String(e)),
+      )
       .finally(() => setBusy(false));
   };
   return (
     <>
-      <RailHead title="Memory settings" onReset={onReset} onCollapse={onCollapse} />
+      <RailHead
+        title="Memory settings"
+        onReset={onReset}
+        onCollapse={onCollapse}
+      />
       <div className="pg-group">
         <div className="pg-label">Memory</div>
         <div className="pg-seg" role="radiogroup" aria-label="Memory">
@@ -1704,7 +1923,9 @@ function ChatSettings({
                     checked={compare.includes(a.id)}
                     onChange={() =>
                       setCompare((c) =>
-                        c.includes(a.id) ? c.filter((x) => x !== a.id) : [...c, a.id],
+                        c.includes(a.id)
+                          ? c.filter((x) => x !== a.id)
+                          : [...c, a.id],
                       )
                     }
                   />
@@ -1724,14 +1945,17 @@ function ChatSettings({
               </div>
             ))}
         </div>
-        {armsError && <div className="error-text">Saved arms didn't load: {armsError}</div>}
+        {armsError && (
+          <div className="error-text">Saved arms didn't load: {armsError}</div>
+        )}
       </div>
 
       <form
         className="pg-group"
         onSubmit={(e) => {
           e.preventDefault();
-          if (name.trim()) act(() => onSave(name.trim(), !mine || !same(mine.name, name)));
+          if (name.trim())
+            act(() => onSave(name.trim(), !mine || !same(mine.name, name)));
         }}
       >
         <div className="pg-label">Save as an arm</div>
@@ -1744,7 +1968,11 @@ function ChatSettings({
             value={name}
             onChange={(e) => setName(e.target.value)}
           />
-          <button type="submit" className="pg-btn" disabled={busy || !name.trim()}>
+          <button
+            type="submit"
+            className="pg-btn"
+            disabled={busy || !name.trim()}
+          >
             {mine && same(mine.name, name) ? "Save" : "Save new"}
           </button>
         </div>
@@ -1848,7 +2076,8 @@ function py(v: unknown, at: string): string {
   if (v === true) return "True";
   if (v === false) return "False";
   if (typeof v === "number" || typeof v === "string") return JSON.stringify(v);
-  if (Array.isArray(v)) return v.length ? `[${v.map((x) => py(x, next)).join(", ")}]` : "[]";
+  if (Array.isArray(v))
+    return v.length ? `[${v.map((x) => py(x, next)).join(", ")}]` : "[]";
   const entries = Object.entries(v as Record<string, unknown>);
   if (!entries.length) return "{}";
   return `{\n${entries.map(([k, x]) => `${next}${JSON.stringify(k)}: ${py(x, next)},`).join("\n")}\n${at}}`;
@@ -1873,11 +2102,16 @@ function Request({ tabs }: { tabs: [string, string][] }) {
             });
           }}
         >
-          {copied ? "Copied" : "Copy"} <Icon name={copied ? "check" : "copy"} size={12} />
+          {copied ? "Copied" : "Copy"}{" "}
+          <Icon name={copied ? "check" : "copy"} size={12} />
         </button>
       </div>
       <div className="pg-code">
-        <div className="pg-code-tabs" role="tablist" aria-label="Request format">
+        <div
+          className="pg-code-tabs"
+          role="tablist"
+          aria-label="Request format"
+        >
           {tabs.map(([label], i) => (
             <button
               key={label}
@@ -1935,7 +2169,11 @@ function SearchSettings({
   const q = question || "What did we decide last week?";
   return (
     <>
-      <RailHead title="Search settings" onReset={onReset} onCollapse={onCollapse} />
+      <RailHead
+        title="Search settings"
+        onReset={onReset}
+        onCollapse={onCollapse}
+      />
       <div className="pg-group">
         <Stepper
           label="Results"
@@ -1986,7 +2224,10 @@ function SearchSettings({
             jsonrpc: "2.0",
             id: 1,
             method: "tools/call",
-            params: { name: "search_memory", arguments: { query: q, k: cfg.k, format: "json" } },
+            params: {
+              name: "search_memory",
+              arguments: { query: q, k: cfg.k, format: "json" },
+            },
           }),
         ]}
       />
@@ -1998,7 +2239,11 @@ function SearchSettings({
 type Hit = Fact & { written_by?: unknown; facts?: Hit[] };
 
 /** search_memory with `format: "json"`: the facts that match, best first, each once. */
-async function searchHits(sel: Selection, query: string, k: number): Promise<Hit[]> {
+async function searchHits(
+  sel: Selection,
+  query: string,
+  k: number,
+): Promise<Hit[]> {
   const text = await tool(sel, "search_memory", { query, k, format: "json" });
   // A list of hits, or (from a server that also answers passages) `{hits, passages}`.
   const answered = JSON.parse(text || "[]") as Hit[] | { hits?: Hit[] };
@@ -2018,10 +2263,14 @@ async function searchHits(sel: Selection, query: string, k: number): Promise<Hit
 
 const entityPath = (entity: string) => {
   const i = entity.indexOf(":");
-  return i < 0 ? ["entities", "_", entity] : ["entities", entity.slice(0, i), entity.slice(i + 1)];
+  return i < 0
+    ? ["entities", "_", entity]
+    : ["entities", entity.slice(0, i), entity.slice(i + 1)];
 };
 const writer = (w: unknown) =>
-  typeof w === "string" ? w : ((w as { label?: string } | null)?.label ?? undefined);
+  typeof w === "string"
+    ? w
+    : ((w as { label?: string } | null)?.label ?? undefined);
 
 /** A score as a bar of twelve, against the best score shown (or 1, when scores are fractions). */
 function Score({ value, top }: { value: number; top: number }) {
@@ -2071,7 +2320,12 @@ function HitDialog({
     >
       <div className="pg-dialog-head">
         <h2 className="pg-rail-title">Fact</h2>
-        <button type="button" className="pg-link" aria-label="Close" onClick={onClose}>
+        <button
+          type="button"
+          className="pg-link"
+          aria-label="Close"
+          onClick={onClose}
+        >
           <Icon name="close" size={12} />
         </button>
       </div>
@@ -2082,7 +2336,9 @@ function HitDialog({
       <p className="pg-dialog-text">
         <strong>{n.name}</strong> {humanize(hit.predicate)}: {hit.value}
       </p>
-      {hit.quote && <blockquote className="pg-dialog-quote">{hit.quote}</blockquote>}
+      {hit.quote && (
+        <blockquote className="pg-dialog-quote">{hit.quote}</blockquote>
+      )}
       <dl className="pg-dialog-rows">
         <div>
           <dt>True since</dt>
@@ -2111,7 +2367,9 @@ function HitDialog({
           <ul className="pg-related">
             {hit.facts.map((f) => (
               <li key={f.fact_id} title={f.quote ?? undefined}>
-                <span className="pg-hit-subject">{entityName(f.entity).name}</span>{" "}
+                <span className="pg-hit-subject">
+                  {entityName(f.entity).name}
+                </span>{" "}
                 {humanize(f.predicate)}: {f.value}
               </li>
             ))}
@@ -2184,7 +2442,10 @@ function SearchPane({
       return;
     }
     let live = true;
-    const time = async <T,>(set: (p: Part<T>) => void, load: () => Promise<T>) => {
+    const time = async <T,>(
+      set: (p: Part<T>) => void,
+      load: () => Promise<T>,
+    ) => {
       set({ status: "loading" });
       const t0 = performance.now();
       try {
@@ -2195,7 +2456,8 @@ function SearchPane({
       }
     };
     // Facts and episodes are one search_memory call; advice is its own.
-    if (cfg.facts || cfg.episodes) void time(setFound, () => searchHits(sel, question, cfg.k));
+    if (cfg.facts || cfg.episodes)
+      void time(setFound, () => searchHits(sel, question, cfg.k));
     else setFound({ status: "idle" });
     if (cfg.advice) void time(setTips, () => advice(sel, question));
     else setTips({ status: "idle" });
@@ -2227,8 +2489,8 @@ function SearchPane({
         <Hero title="Search across your memory">
           {composer}
           <p className="pg-hint">
-            Facts that match, with the quote and episodes behind each: what search_memory returns to
-            an agent.
+            Facts that match, with the quote and episodes behind each: what
+            search_memory returns to an agent.
           </p>
         </Hero>
       </div>
@@ -2236,7 +2498,11 @@ function SearchPane({
 
   const hits = found.status === "ok" ? found.data : [];
   const episodes = [
-    ...new Set(hits.flatMap((h) => [h, ...(h.facts ?? [])].flatMap((f) => f.source_episodes))),
+    ...new Set(
+      hits.flatMap((h) =>
+        [h, ...(h.facts ?? [])].flatMap((f) => f.source_episodes),
+      ),
+    ),
   ];
   const count = hits.length;
   // Scores that are fractions are shown against 1; others against the best one here.
@@ -2249,7 +2515,8 @@ function SearchPane({
             <h2 className="pg-results-title">Results</h2>
             {found.status === "ok" && (
               <span className={`pg-pill ${count ? "ok" : ""}`}>
-                {count} {count === 1 ? "match" : "matches"} · {Math.round(found.ms)} ms
+                {count} {count === 1 ? "match" : "matches"} ·{" "}
+                {Math.round(found.ms)} ms
               </span>
             )}
           </div>
@@ -2281,13 +2548,19 @@ function SearchPane({
                       const n = entityName(h.entity);
                       return (
                         <li key={h.fact_id}>
-                          <button type="button" className="pg-hit" onClick={() => setOpened(h)}>
+                          <button
+                            type="button"
+                            className="pg-hit"
+                            onClick={() => setOpened(h)}
+                          >
                             <Icon name="entity" size={13} />
                             <span className="pg-hit-text">
                               <span className="pg-hit-subject">{n.name}</span>{" "}
                               {humanize(h.predicate)}: {h.value}
                             </span>
-                            {n.type && <span className="pg-hit-type mono">{n.type}</span>}
+                            {n.type && (
+                              <span className="pg-hit-type mono">{n.type}</span>
+                            )}
                             {!!h.facts?.length && (
                               <span
                                 className="pg-hit-more mono"
@@ -2296,7 +2569,9 @@ function SearchPane({
                                 +{h.facts.length}
                               </span>
                             )}
-                            {h.score != null && <Score value={h.score} top={top} />}
+                            {h.score != null && (
+                              <Score value={h.score} top={top} />
+                            )}
                           </button>
                         </li>
                       );
@@ -2311,7 +2586,12 @@ function SearchPane({
             </Block>
           )}
           {cfg.episodes && (
-            <Block title="Source episodes" tool="cited by search_memory" part={found} rows={2}>
+            <Block
+              title="Source episodes"
+              tool="cited by search_memory"
+              part={found}
+              rows={2}
+            >
               {() =>
                 episodes.length ? (
                   <div className="pg-episodes">
@@ -2337,7 +2617,12 @@ function SearchPane({
       </div>
       <div className="pg-dock">{composer}</div>
       {opened && (
-        <HitDialog hit={opened} top={top} onClose={() => setOpened(null)} onFocus={onFocus} />
+        <HitDialog
+          hit={opened}
+          top={top}
+          onClose={() => setOpened(null)}
+          onFocus={onFocus}
+        />
       )}
     </>
   );
@@ -2365,7 +2650,10 @@ function Block<T>({
       {part.status === "loading" || part.status === "idle" ? (
         <Skeleton rows={rows} title={false} />
       ) : part.status === "error" ? (
-        <ErrorState title={`${title}: the call failed`} message={part.message} />
+        <ErrorState
+          title={`${title}: the call failed`}
+          message={part.message}
+        />
       ) : (
         children(part.data)
       )}
