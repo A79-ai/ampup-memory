@@ -12,7 +12,7 @@ fn row(commit: &str, value: &str, vector: Option<Vec<f32>>) -> Arc<FactRow> {
         file: "current-file".into(),
         commit: commit.into(),
         fact: Arc::new(fact),
-        vec: vector,
+        vec: vector.map(Arc::new),
     })
 }
 

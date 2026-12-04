@@ -51,7 +51,10 @@ impl<T> Default for Gen<T> {
 /// dropped. A row read in the last `max / 2` reads (or the last `max_bytes / 2` bytes of them) stays.
 ///
 /// Besides those, whole fragments can be held ([`RowCache::hold`]): every row of a part's fragments, read once in
-/// order, kept until the fragment leaves the part. Those rows are answered from memory before the generations.
+/// order, kept until the fragment leaves the part. Those rows are answered from memory before the generations. They
+/// are kept in place, by their place in the fragment, not each in an allocation of its own behind a map of row ids:
+/// a read is handed a copy of each in an [`Arc`] of its own (for an index row, a few pointers), so a fragment of rows
+/// held costs the rows themselves.
 pub struct RowCache<T> {
     max: usize,
     max_bytes: usize,
@@ -67,6 +70,9 @@ pub struct RowCache<T> {
 struct Resident<T> {
     by: HashMap<Frag, Whole<T>>,
     bytes: usize,
+    /// How a row held is copied out for a read: set by the first hold ([`RowCache::hold_later`], whose rows can be
+    /// copied), so set whenever a row is held.
+    copy: Option<fn(&T) -> T>,
     /// Per part (uri): the newest version a hold read it at, and whether it is done (every fragment that fit is
     /// held, and its deletions applied) or under way.
     parts: HashMap<String, (u64, bool)>,
@@ -77,15 +83,17 @@ impl<T> Default for Resident<T> {
         Resident {
             by: HashMap::new(),
             bytes: 0,
+            copy: None,
             parts: HashMap::new(),
         }
     }
 }
 
-/// One fragment held whole: its rows by row id (less those deleted since), their bytes, and the deletion file
-/// (id, version) last applied to it.
+/// One fragment held whole: its rows by their place in it (the row id's low 32 bits; None for a row deleted since, or
+/// not read), how many it holds, their bytes, and the deletion file (id, version) last applied to it.
 struct Whole<T> {
-    rows: HashMap<u64, Arc<T>>,
+    rows: Vec<Option<T>>,
+    held: usize,
     bytes: usize,
     deletion: Option<(u64, u64)>,
     /// Its rows by key ([`RowCache::whole_by_key`]), once asked for, and what that takes in memory (in `bytes`).
@@ -93,8 +101,16 @@ struct Whole<T> {
 }
 
 /// A fragment's rows by a key each names (the episodes a fact cites): the row ids' low 32 bits. Built from the rows
-/// held when it was, so a row deleted since may still be named: a lookup takes only rows still held.
-type KeyIndex = HashMap<Box<str>, Vec<u32>>;
+/// held when it was, so a row deleted since may still be named: a lookup takes only rows still held. The keys are the
+/// rows' own (shared, not copied).
+type KeyIndex = HashMap<crate::SharedStr, Vec<u32>>;
+
+impl<T> Whole<T> {
+    /// The row with id `id`, if this fragment holds it.
+    fn row(&self, id: u64) -> Option<&T> {
+        self.rows.get((id & 0xffff_ffff) as usize)?.as_ref()
+    }
+}
 
 /// What a fragment's rows are: its data files and overlays (paths are never reused), so equal for every version
 /// holding that fragment unchanged. With stable row ids a row id names a row, not its place, and moves between
@@ -199,8 +215,13 @@ impl<T> RowCache<T> {
                     missing.push(id);
                     continue;
                 };
-                if let Some(r) = resident.by.get(frag).and_then(|w| w.rows.get(&id)) {
-                    have.insert(id, r.clone());
+                if let Some((r, copy)) = resident
+                    .by
+                    .get(frag)
+                    .and_then(|w| w.row(id))
+                    .zip(resident.copy)
+                {
+                    have.insert(id, Arc::new(copy(r)));
                 } else if let Some(r) = held.0.by.get(frag).and_then(|p| p.get(&id)) {
                     have.insert(id, r.clone());
                 } else if let Some(r) = held.1.by.get_mut(frag).and_then(|p| p.remove(&id)) {
@@ -293,7 +314,7 @@ impl<T> RowCache<T> {
     /// Rows and bytes held whole ([`RowCache::hold`]), for the memory log.
     pub fn resident(&self) -> (usize, usize) {
         let r = self.resident.lock().unwrap();
-        (r.by.values().map(|w| w.rows.len()).sum(), r.bytes)
+        (r.by.values().map(|w| w.held).sum(), r.bytes)
     }
 
     /// The rows of `ds` one of whose keys (`keys_of`) is in `wanted`, by row id (ascending), from the fragments held
@@ -342,32 +363,34 @@ impl<T> RowCache<T> {
             let index = match index {
                 Some(i) => i,
                 None => {
-                    let rows: Vec<(u64, Arc<T>)> = {
+                    // Copied out (a few pointers a row), so the index is built outside the lock.
+                    let rows: Vec<(u32, T)> = {
                         let r = self.resident.lock().unwrap();
                         if !held(&r, f) {
                             return None;
                         }
+                        let copy = r.copy?;
                         r.by[key]
                             .rows
                             .iter()
-                            .map(|(id, v)| (*id, v.clone()))
+                            .enumerate()
+                            .filter_map(|(at, v)| v.as_ref().map(|v| (at as u32, copy(v))))
                             .collect()
                     };
                     let mut index: KeyIndex = HashMap::new();
-                    for (id, v) in &rows {
+                    for (at, v) in &rows {
                         for k in keys_of(v) {
                             match index.get_mut(k.as_str()) {
-                                Some(ids) => ids.push(*id as u32),
+                                Some(ids) => ids.push(*at),
                                 None => {
-                                    index.insert(k.as_str().into(), vec![*id as u32]);
+                                    index.insert(k.clone(), vec![*at]);
                                 }
                             }
                         }
                     }
-                    let bytes: usize = index
-                        .iter()
-                        .map(|(k, ids)| k.len() + ids.len() * 4 + 64)
-                        .sum();
+                    drop(rows);
+                    // A key (shared with its rows), its list and the map's slot.
+                    let bytes: usize = index.values().map(|ids| ids.len() * 4 + 56).sum();
                     let index = Arc::new(index);
                     let mut r = self.resident.lock().unwrap();
                     if !held(&r, f) {
@@ -404,9 +427,10 @@ impl<T> RowCache<T> {
             }
             ids.sort_unstable();
             ids.dedup();
+            let copy = r.copy?;
             out.extend(
                 ids.into_iter()
-                    .filter_map(|id| w.rows.get(&id).map(|v| (id, v.clone()))),
+                    .filter_map(|id| w.row(id).map(|v| (id, Arc::new(copy(v))))),
             );
         }
         out.sort_unstable_by_key(|(id, _)| *id);
@@ -414,7 +438,7 @@ impl<T> RowCache<T> {
     }
 }
 
-impl<T: Send + Sync + 'static> RowCache<T> {
+impl<T: Clone + Send + Sync + 'static> RowCache<T> {
     /// Hold `ds`'s fragments whole in the background ([`RowCache::hold`]), unless this version or a newer one of
     /// the part already was, or a hold of it is under way.
     pub fn hold_later(
@@ -437,6 +461,7 @@ impl<T: Send + Sync + 'static> RowCache<T> {
                 _ => {}
             }
             r.parts.insert(uri.clone(), (version, false));
+            r.copy = Some(T::clone);
         }
         let ds = ds.clone();
         tokio::spawn(async move {
@@ -536,15 +561,16 @@ impl<T: Send + Sync + 'static> RowCache<T> {
             if let Some(dv) = &deleted {
                 let before = w.bytes;
                 let mut bytes = 0;
-                w.rows.retain(|row, v| {
-                    let keep = !dv.contains(*row as u32);
-                    if keep {
-                        bytes += size(v);
-                    } else {
+                for (at, slot) in w.rows.iter_mut().enumerate() {
+                    let Some(v) = slot else { continue };
+                    if dv.contains(at as u32) {
+                        *slot = None;
+                        w.held -= 1;
                         out.pruned += 1;
+                    } else {
+                        bytes += size(v);
                     }
-                    keep
-                });
+                }
                 let bytes = bytes + w.by_key.as_ref().map_or(0, |(_, b)| *b);
                 w.bytes = bytes;
                 r.bytes = r.bytes - before + bytes;
@@ -562,7 +588,7 @@ impl<T: Send + Sync + 'static> RowCache<T> {
                 if r.by.contains_key(key) {
                     continue;
                 }
-                let n: usize = r.by.values().map(|w| w.rows.len()).sum();
+                let n: usize = r.by.values().map(|w| w.held).sum();
                 let per_row = r.bytes.checked_div(n).unwrap_or(1024);
                 (per_row, budget.saturating_sub(r.bytes))
             };
@@ -579,7 +605,8 @@ impl<T: Send + Sync + 'static> RowCache<T> {
                 .with_row_id();
             let mut stream = scan.try_into_stream().await?;
             let mut whole = Whole {
-                rows: HashMap::new(),
+                rows: Vec::with_capacity(rows),
+                held: 0,
                 bytes: 0,
                 deletion: deletion(f),
                 by_key: None,
@@ -601,10 +628,23 @@ impl<T: Send + Sync + 'static> RowCache<T> {
                     ids.len()
                 );
                 for (i, v) in decoded.into_iter().enumerate() {
+                    let id = ids.value(i);
+                    anyhow::ensure!(
+                        id >> 32 == f.id,
+                        "a scan of fragment {} returned row {id}",
+                        f.id
+                    );
+                    let at = (id & 0xffff_ffff) as usize;
+                    if at >= whole.rows.len() {
+                        whole.rows.resize_with(at + 1, || None);
+                    }
                     whole.bytes += size(&v);
-                    whole.rows.insert(ids.value(i), Arc::new(v));
+                    if whole.rows[at].replace(v).is_none() {
+                        whole.held += 1;
+                    }
                 }
             }
+            whole.rows.shrink_to_fit();
             let mut r = self.resident.lock().unwrap();
             // Cleared meanwhile (an index was deleted), or the newest version moved past this one: stop here.
             if self.cleared.load(Ordering::SeqCst) != cleared
@@ -619,7 +659,7 @@ impl<T: Send + Sync + 'static> RowCache<T> {
                 continue;
             }
             out.read += 1;
-            out.rows += whole.rows.len();
+            out.rows += whole.held;
             r.bytes += whole.bytes;
             r.by.insert(key.clone(), whole);
         }

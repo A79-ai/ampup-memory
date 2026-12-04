@@ -3855,13 +3855,19 @@ const FACT_COLUMNS: &[&str] = &[
 
 /// A fact row of an index part, decoded: its data file, commit, the fact and its embedding. The data file and commit
 /// are held once per batch decoded, and the fact is shared with the facts table's decoded rows when they hold the same
-/// row ([`crate::fact_rows::share`]).
+/// row ([`crate::fact_rows::share`]), so a row is four pointers: what a part held whole keeps of each row
+/// ([`rows::RowCache::hold`]), and what a copy of one handed to a read costs.
+#[derive(Clone)]
 struct FactRow {
-    file: Arc<str>,
-    commit: Arc<str>,
+    file: crate::SharedStr,
+    commit: crate::SharedStr,
     fact: Arc<Fact>,
-    vec: Option<Vec<f32>>,
+    /// Shared with [`FACT_VECS`], never copied.
+    vec: Option<Arc<Vec<f32>>>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Option<FactRow>>() == 32);
 
 struct PreparedRow {
     // Keep the allocation alive: a later row must never reuse this cache key's address.
@@ -4020,11 +4026,15 @@ fn decode_vecs(b: &RecordBatch) -> Result<Vec<Vec<f32>>> {
 /// data file and commit are each held once for many rows). A fact shared with the facts table's decoded rows is
 /// counted here in full, and not there ([`crate::fact_rows`]), so that it counts once.
 fn row_bytes(r: &FactRow) -> usize {
-    std::mem::size_of::<FactRow>()
-        + crate::fact_rows::fact_heap_bytes(&r.fact)
+    held_row_bytes(r)
         + r.vec.as_ref().map_or(0, |v| v.capacity() * 4)
-        // The map entry and its Arc.
-        + 48
+        // The row's Arc and its map entry.
+        + 16 + 32
+}
+
+/// [`row_bytes`] of a row held whole ([`rows::RowCache::hold`]): kept in place, with no embedding.
+fn held_row_bytes(r: &FactRow) -> usize {
+    std::mem::size_of::<Option<FactRow>>() + crate::fact_rows::fact_heap_bytes(&r.fact)
 }
 
 /// The most bytes of index rows held whole in memory ([`KEYED_ROWS`], `rows::RowCache::hold`):
@@ -4040,18 +4050,24 @@ fn resident_budget() -> usize {
 
 /// Hold `ds`'s rows (without their embedding) in memory, in the background: see [`KEYED_ROWS`].
 fn hold_rows(ds: &Dataset) {
-    KEYED_ROWS.hold_later(ds, FACT_COLUMNS, decode_rows, row_bytes, resident_budget());
+    KEYED_ROWS.hold_later(
+        ds,
+        FACT_COLUMNS,
+        decode_rows,
+        held_row_bytes,
+        resident_budget(),
+    );
 }
 
 fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
     // Each data file once for the batch: a row's is its whole key (path and delete files).
-    let mut files: HashMap<String, Arc<str>> = HashMap::new();
-    let file: Vec<Arc<str>> = crate::strings(b, "data_file")
+    let mut files: HashMap<String, crate::SharedStr> = HashMap::new();
+    let file: Vec<crate::SharedStr> = crate::strings(b, "data_file")
         .into_iter()
         .map(|f| match files.get(&f) {
             Some(held) => held.clone(),
             None => {
-                let held: Arc<str> = Arc::from(f.as_str());
+                let held = crate::SharedStr::from(f.as_str());
                 files.insert(f, held.clone());
                 held
             }
@@ -4061,18 +4077,25 @@ fn decode_rows(b: &RecordBatch) -> Result<Vec<FactRow>> {
         .column_by_name("vec")
         .map(|c| c.as_fixed_size_list().clone());
     let (rows, _) = crate::fact_rows::share(crate::decode_facts(b, "sources"));
+    // Each commit once for the batch, as `share` holds them.
+    let mut commits: HashMap<*const u8, crate::SharedStr> = HashMap::new();
     Ok(rows
         .into_iter()
         .enumerate()
         .map(|(i, (commit, fact))| FactRow {
             file: file[i].clone(),
-            commit,
+            commit: commits
+                .entry(commit.as_ptr())
+                .or_insert_with(|| crate::SharedStr::from(&*commit))
+                .clone(),
             fact,
             vec: vecs.as_ref().map(|vs| {
-                vs.value(i)
-                    .as_primitive::<arrow_array::types::Float32Type>()
-                    .values()
-                    .to_vec()
+                Arc::new(
+                    vs.value(i)
+                        .as_primitive::<arrow_array::types::Float32Type>()
+                        .values()
+                        .to_vec(),
+                )
             }),
         })
         .collect())
@@ -4147,7 +4170,7 @@ async fn fact_rows_counted(
                 file: r.file.clone(),
                 commit: r.commit.clone(),
                 fact: r.fact.clone(),
-                vec: Some(v.as_ref().clone()),
+                vec: Some(v),
             };
             (id, Arc::new(row))
         })
