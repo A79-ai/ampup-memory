@@ -1,12 +1,12 @@
 import "./advice-page.css";
 import "./learned.css";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
-import { call } from "../memory/api";
+import { browse, call } from "../memory/api";
 import { ago, when } from "../memory/format";
 import { Icon } from "../memory/ui";
 import { useOption } from "../memory/hashOptions";
-import type { Selection } from "../memory/types";
+import type { DocVersion, Selection } from "../memory/types";
 import { EVERYONE, RangeSeg, scopeText, useAdviceScope } from "./adviceScope";
 
 // Studio's Learned page: each lesson AmpUp Memory learned from how runs went (memstore's `/lessons`, through
@@ -111,7 +111,40 @@ interface Lesson {
     cut?: number;
     hidden: number;
   };
-  evidence?: { ratified?: boolean };
+  /** The team note's evidence: the sessions it was served in and withheld from, and how they went. */
+  evidence?: Evidence;
+  /** How many said it helped and didn't, and the reader's own vote. */
+  votes?: {
+    up: number;
+    down: number;
+    mine: "positive" | "negative" | "very_negative" | null;
+  };
+  /** What people did to it by hand, oldest first. */
+  edits?: NoteEdit[];
+  /** Taken out of what agents are served. */
+  held?: boolean;
+}
+
+interface Evidence {
+  ratified?: boolean;
+  served: number;
+  applied: number;
+  helped: number;
+  not_helped: number;
+  served_succeeded: number;
+  served_failed: number;
+  withheld: number;
+  withheld_succeeded: number;
+  withheld_failed: number;
+}
+
+/** A change a person made to a note: edited, restored (`from` the version), shared (`from` its owner) or removed. */
+interface NoteEdit {
+  at: number;
+  by: string;
+  kind: "edited" | "restored" | "shared" | "removed";
+  summary?: string;
+  from?: string;
 }
 
 /** The lessons of one whose (the team's, `owner` null, or a person's own), with their trails' totals. */
@@ -875,48 +908,726 @@ function Empty({ filtered }: { filtered: boolean }) {
   );
 }
 
+/** Lessons the list reads at a time: the first page shows at once, the rest are read behind it. */
+const LIST_PAGE = 100;
+
+/** Waiting for an admin, as Serving's queue counts it: a team note served in the window, neither ratified nor held. */
+const needsReview = (l: Lesson) =>
+  l.space === "team" &&
+  l.served_in.sessions > 0 &&
+  !(l.ratified ?? l.evidence?.ratified) &&
+  l.status !== "held";
+
+/** A person's name from their id: the email's first part, capitalised. */
+function personLabel(id: string): string {
+  const base = id.split("@")[0] ?? id;
+  const word = base.split(/[._-]/)[0] ?? base;
+  return word ? word[0]!.toUpperCase() + word.slice(1) : id;
+}
+
+function Avatar({ id }: { id: string }) {
+  return (
+    <span className="ad-avatar" title={id} aria-hidden>
+      {(id.split("@")[0] ?? id).slice(0, 2).toUpperCase()}
+    </span>
+  );
+}
+
+/** A person: their initials and name. */
+function Person({ id, you }: { id: string; you?: boolean }) {
+  return (
+    <span className="ad-person" title={id}>
+      <Avatar id={id} />
+      {personLabel(id)}
+      {you && <span className="ap-muted"> (you)</span>}
+    </span>
+  );
+}
+
+type SortBy = "newest" | "served" | "helpful";
+type Filter = "all" | "review" | "unserved" | "served" | "held" | "ratified";
+type Range = Parameters<typeof RangeSeg>[0]["range"];
+const SORTS: [SortBy, string, string][] = [
+  ["newest", "Most recent", "learned"],
+  ["served", "Most served", "sessions"],
+  ["helpful", "Most helpful", "helped %"],
+];
+const FILTERS: [Filter, string][] = [
+  ["all", "All"],
+  ["review", "Needs review"],
+  ["unserved", "Not served"],
+  ["served", "Served"],
+  ["held", "Held"],
+  ["ratified", "Ratified"],
+];
+const WHOSE: [string | null, string][] = [
+  [null, "All"],
+  ["mine", "Mine"],
+  ["team", "Team"],
+];
+const PERIODS: [Range, string][] = [
+  ["7", "7d"],
+  ["30", "30d"],
+  ["90", "90d"],
+  ["all", "All"],
+];
+
+/** The share of the sessions a note was served in that it helped. */
+const helpedShare = (l: Lesson) =>
+  l.served_in.sessions ? l.served_in.helped / l.served_in.sessions : -1;
+
+/** One row of choices, as a segmented control. */
+function Seg<T extends string | null>({
+  label,
+  items,
+  on,
+  set,
+}: {
+  label: string;
+  items: [T, string][];
+  on: T;
+  set: (v: T) => void;
+}) {
+  return (
+    <div className="ad-sf-seg" role="radiogroup" aria-label={label}>
+      {items.map(([id, text]) => (
+        <button
+          key={String(id)}
+          role="radio"
+          aria-checked={on === id}
+          onClick={() => set(id)}
+        >
+          {text}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** How the list is sorted (and which way), and which notes it shows: whose, how served, over which period. */
+function SortFilter({
+  sort,
+  setSort,
+  desc,
+  setDesc,
+  filter,
+  setFilter,
+  show,
+  setShow,
+  range,
+  setRange,
+}: {
+  sort: SortBy;
+  setSort: (s: SortBy) => void;
+  desc: boolean;
+  setDesc: (d: boolean) => void;
+  filter: Filter;
+  setFilter: (f: Filter) => void;
+  show: string | null;
+  setShow: (s: string | null) => void;
+  range: Range;
+  setRange: (r: Range) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) =>
+      box.current && !box.current.contains(e.target as Node) && setOpen(false);
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  // A person an admin picked is neither: All stays lit only for everyone's.
+  const whose = show === "mine" || show === "team" ? show : null;
+  const narrowed = filter !== "all" || !!show || range !== "30";
+  return (
+    <div className="ad-sf" ref={box}>
+      <button
+        className={`ad-sf-btn${narrowed ? " on" : ""}`}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        onClick={() => setOpen((o) => !o)}
+      >
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden>
+          <path
+            d="M2 4h12M4.5 8h7M7 12h2"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+          />
+        </svg>
+        {SORTS.find(([id]) => id === sort)?.[1] ?? "Sort & filter"}
+      </button>
+      {open && (
+        <div className="ad-sf-pop" role="dialog" aria-label="Sort and filter">
+          <div className="ad-sf-h">Sort by</div>
+          <div role="radiogroup" aria-label="Sort by" className="ad-sf-sorts">
+            {SORTS.map(([id, label, what]) => (
+              <div key={id} className="ad-sf-sort">
+                <button
+                  role="radio"
+                  aria-checked={sort === id}
+                  className="ad-sf-radio"
+                  onClick={() => setSort(id)}
+                >
+                  <span className="ad-sf-dot" aria-hidden />
+                  {label}
+                </button>
+                <span className="ap-muted ad-sf-what">{what}</span>
+                <button
+                  className={`ad-sf-dir${sort === id ? " on" : ""}`}
+                  aria-label={`${label}: ${sort === id && !desc ? "lowest first" : "highest first"}`}
+                  title={
+                    sort === id && !desc ? "Lowest first" : "Highest first"
+                  }
+                  onClick={() => {
+                    if (sort === id) setDesc(!desc);
+                    else {
+                      setSort(id);
+                      setDesc(true);
+                    }
+                  }}
+                >
+                  {sort === id && !desc ? "↑" : "↓"}
+                </button>
+              </div>
+            ))}
+          </div>
+          <hr />
+          <div className="ad-sf-h">Whose</div>
+          <Seg label="Whose" items={WHOSE} on={whose} set={setShow} />
+          <div className="ad-sf-h">Serving</div>
+          <Seg label="Serving" items={FILTERS} on={filter} set={setFilter} />
+          <div className="ad-sf-h">Period</div>
+          <Seg label="Period" items={PERIODS} on={range} set={setRange} />
+          <hr />
+          <div className="ad-sf-foot">
+            <button
+              className="ap-link ad-sf-clear"
+              onClick={() => {
+                setSort("newest");
+                setDesc(true);
+                setFilter("all");
+                setShow(null);
+                setRange("30");
+              }}
+            >
+              Clear
+            </button>
+            <button className="ad-sf-done" onClick={() => setOpen(false)}>
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ListItem({
+  l,
+  me,
+  on,
+  pick,
+}: {
+  l: Lesson;
+  me: string;
+  on: boolean;
+  pick: () => void;
+}) {
+  const served = l.served_in.sessions;
+  const ratified = l.ratified ?? l.evidence?.ratified;
+  return (
+    <li>
+      <button
+        className={`ad-item${on ? " on" : ""}`}
+        aria-current={on || undefined}
+        onClick={pick}
+      >
+        <span className="ad-item-top">
+          <span className="ad-item-title">{l.situation || l.title}</span>
+          <span className="ad-item-ago" title={when(l.learned_at)}>
+            {ago(l.learned_at)}
+          </span>
+        </span>
+        <span className="ad-item-meta">
+          {l.space === "mine" ? (
+            l.owner && !same(l.owner, me) ? (
+              <Avatar id={l.owner} />
+            ) : (
+              <span className="ad-tag">Yours</span>
+            )
+          ) : (
+            <span className="ad-tag ad-tag-team">Team</span>
+          )}
+          <span className="ap-muted">
+            {served ? `served ${plural(served, "time")}` : "not served yet"}
+          </span>
+          {l.status === "held" ? (
+            <span className="ad-chip ad-chip-held">Held</span>
+          ) : needsReview(l) ? (
+            <span className="ad-chip">Needs review</span>
+          ) : l.space === "team" && ratified ? (
+            <span className="ad-chip ad-chip-ok">Ratified</span>
+          ) : null}
+        </span>
+      </button>
+    </li>
+  );
+}
+
+/** A section of the note as a card that folds. */
+function Fold({
+  title,
+  aside,
+  open: initial,
+  children,
+}: {
+  title: string;
+  aside?: React.ReactNode;
+  open: boolean;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(initial);
+  return (
+    <section className={`ad-fold${open ? " open" : ""}`}>
+      <button
+        className="ad-fold-head"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <svg
+          className="ad-chev"
+          viewBox="0 0 16 16"
+          width="14"
+          height="14"
+          aria-hidden
+        >
+          <path
+            d="M6 4l4 4-4 4"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.6"
+            strokeLinecap="round"
+          />
+        </svg>
+        <span className="ad-fold-title">{title}</span>
+        {aside && <span className="ad-fold-aside ap-muted">{aside}</span>}
+      </button>
+      {open && <div className="ad-fold-body">{children}</div>}
+    </section>
+  );
+}
+
+function Items({ s }: { s: NoteSection }) {
+  const Tag = s.name === "Steps" ? "ol" : "ul";
+  return (
+    <>
+      {s.prose.map((p, i) => (
+        <p key={i}>{inline(p)}</p>
+      ))}
+      {s.items.length > 0 && (
+        <Tag className="lr-items">
+          {s.items.map((it, i) => (
+            <li key={i}>
+              {it.kind && (
+                <span className={`lr-kind lr-kind-${it.kind}`}>{it.kind}</span>
+              )}
+              <span>{inline(it.text)}</span>
+            </li>
+          ))}
+        </Tag>
+      )}
+    </>
+  );
+}
+
+/** What the Overview names each section; the When pair is drawn on its own. */
+const FOLD_TITLE: Record<string, string> = {
+  Steps: "Steps",
+  Pitfalls: "Avoid",
+  Verification: "Check",
+  Triggers: "Watch for",
+};
+
+function Overview({ l }: { l: Lesson }) {
+  const all = sections(l.lesson);
+  const use = all.find((s) => s.name === "When");
+  const not = all.find((s) => s.name === "Withhold when");
+  const useLines = use
+    ? [...use.prose, ...use.items.map((i) => i.text)]
+    : l.when
+      ? [l.when]
+      : [];
+  const notLines = not ? [...not.prose, ...not.items.map((i) => i.text)] : [];
+  const order = ["Steps", "Pitfalls", "Verification"];
+  const main = order.flatMap((n) => all.filter((s) => s.name === n));
+  const rest = all.filter(
+    (s) => !["When", "Withhold when", ...order].includes(s.name),
+  );
+  return (
+    <div className="ad-overview">
+      <Fold
+        title="When to use"
+        open
+        aside={`${plural(useLines.length, "use")} · ${notLines.length} not`}
+      >
+        <dl className="ad-when">
+          {useLines.map((t, i) => (
+            <div key={`u${i}`}>
+              <dt className="ad-when-use">use when</dt>
+              <dd>{inline(t)}</dd>
+            </div>
+          ))}
+          {notLines.map((t, i) => (
+            <div key={`n${i}`}>
+              <dt className="ad-when-not">not when</dt>
+              <dd>{inline(t)}</dd>
+            </div>
+          ))}
+        </dl>
+      </Fold>
+      {main.map((s) => (
+        <Fold
+          key={s.name}
+          title={FOLD_TITLE[s.name] ?? s.name}
+          open={s.name === "Steps"}
+          aside={s.items.length ? plural(s.items.length, "item") : undefined}
+        >
+          <Items s={s} />
+        </Fold>
+      ))}
+      {rest.map((s) => (
+        <Fold key={s.name} title={FOLD_TITLE[s.name] ?? s.name} open={false}>
+          <Items s={s} />
+        </Fold>
+      ))}
+    </div>
+  );
+}
+
 /**
- * Every lesson the reader may read, filtered by whose (`?show=`: `team`, `mine`, or for an admin a person), a
- * lesson picked by the link (`#/learned/<lessonId>`) scrolled to and marked.
+ * The repository a note was compiled from, when it was written from its docs and pull requests rather than from
+ * runs: as the engine says it, or, from one that doesn't, as the note's category and title name it.
  */
-export function Learned({
+function seededRepo(l: Lesson): string | null {
+  if (l.seeded_from?.repo) return l.seeded_from.repo;
+  const repo = /^(.+) repository$/.exec(l.category)?.[1];
+  return repo && l.title.includes(`(from ${repo}'s docs and pull requests)`)
+    ? repo
+    : null;
+}
+
+/** A repository's doc or pull request, as its hooks sent it (`README.md`, `docs/api.md`, `pr/42`). */
+interface RepoDoc {
+  name: string;
+  episode?: string;
+  at?: number;
+  /** A folder of its versions: the newest is read when it is opened. */
+  path?: string[];
+}
+
+/**
+ * What a note compiled from a repository was compiled from: the docs and pull requests its owner's hooks sent
+ * (their own episodes, `mcp:remember_memory:<owner>:memstore:repo:<repo>/<name>`), listed for whoever may read them,
+ * which is the owner alone; anyone else reads which repository it was.
+ */
+function CompiledFrom({
   sel,
-  admin,
-  lesson,
-  onLesson,
-  onTrace,
-  onAdvice,
+  l,
+  repo,
+  me,
 }: {
   sel: Selection;
-  /** The org's admin: may pick a person whose own lessons stand in for theirs (`person` in the link). */
-  admin: boolean;
-  /** The lesson the link names. */
-  lesson?: string;
-  onLesson: (id: string) => void;
-  /** Opens a run's or session's transcript. */
-  onTrace: (id: string) => void;
-  /** Opens a team lesson on the Advice page. */
-  onAdvice: (key: string) => void;
+  l: Lesson;
+  repo: string;
+  me: string;
 }) {
-  const [n, setN] = useState(0);
-  const { range, setRange, days, person } = useAdviceScope(admin);
-  const [show, setShow] = useOption("show");
-  // What `show` asks for: "mine" is the reader's own, or the person's picked in their place.
-  const showAs = show === "mine" && person ? person : show;
-  const [got, setGot] = useState<{ key: string; data?: Lessons; error?: unknown } | null>(null);
-  const [more, setMore] = useState<{ key: string; busy: boolean; error?: unknown } | null>(null);
-  // A page of the view (`show`) at a time: memstore keeps every lesson the reader reads and answers each page from
-  // them, with how many of each whose there are for the tiles and tabs.
-  const key = JSON.stringify([sel.org, sel.team, sel.branch, show, days, person, n]);
+  const owner = l.owner ?? me;
+  const base = ["sources", "mcp", "remember_memory", owner, "memstore", "repo"];
+  const key = JSON.stringify([sel.org, sel.team, sel.branch, base, repo]);
+  const [got, setGot] = useState<{ key: string; docs: RepoDoc[] } | null>(null);
   useEffect(() => {
     let live = true;
-    call<Lessons>(sel, "lessons", {
-      page: PAGE,
-      trail: SHOWN,
-      ...scoped(days, person),
-      ...(showAs ? { show: showAs } : {}),
-    }).then(
-      (data) => live && setGot({ key, data }),
+    type Child = {
+      name: string;
+      kind?: string;
+      episode_id?: string;
+      occurred_at?: number;
+      path?: string[];
+    };
+    browse<{ children?: Child[] }>(
+      { op: "ls", path: base, limit: 500 },
+      sel,
+    ).then(
+      (r) =>
+        live &&
+        setGot({
+          key,
+          docs: (r.children ?? [])
+            .filter((c) => c.name.startsWith(`${repo}/`))
+            .map((c) => ({
+              name: c.name.slice(repo.length + 1),
+              ...(c.kind === "episode"
+                ? { episode: c.episode_id, at: c.occurred_at }
+                : { path: [...base, c.name] }),
+            }))
+            .sort(
+              (a, b) =>
+                Number(a.name.startsWith("pr/")) -
+                  Number(b.name.startsWith("pr/")) ||
+                a.name.localeCompare(b.name),
+            ),
+        }),
+      () => live && setGot({ key, docs: [] }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [key]);
+  const open = async (d: RepoDoc) => {
+    let id = d.episode;
+    if (!id && d.path) {
+      const r = await browse<{
+        children?: { episode_id?: string; occurred_at?: number }[];
+      }>({ op: "ls", path: d.path }, sel);
+      id = (r.children ?? [])
+        .filter((c) => c.episode_id)
+        .sort(
+          (a, b) => (b.occurred_at ?? 0) - (a.occurred_at ?? 0),
+        )[0]?.episode_id;
+    }
+    if (id) location.hash = `#/episode/${encodeURIComponent(id)}`;
+  };
+  const cur = got?.key === key ? got : null;
+  const docs = cur?.docs.filter((d) => !/^(pr|commits)\//.test(d.name)) ?? [];
+  const prs = cur?.docs.filter((d) => /^(pr|commits)\//.test(d.name)) ?? [];
+  const yours = same(owner, me);
+  return (
+    <section className="ad-compiled" aria-label="Compiled from">
+      <div className="ad-compiled-head">
+        <span className="ad-compiled-icon" aria-hidden>
+          <svg viewBox="0 0 16 16" width="16" height="16">
+            <path
+              d="M4 1.5h5.5L13 5v9.5H4z M9.5 1.5V5H13 M6 8h5 M6 10.5h5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.2"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </span>
+        <div>
+          <strong>Compiled from {repo}&apos;s docs and pull requests</strong>
+          <div className="ap-muted ap-small">
+            Not learned from sessions: written from what the repository says,
+            before any session of this kind was rewarded. Once runs of it are
+            learned from, they rewrite it.{" "}
+            <span title={when(l.learned_at)}>Compiled {ago(l.learned_at)}</span>
+            .
+          </div>
+        </div>
+      </div>
+      {!cur ? (
+        <p className="ap-muted ap-small">Reading its sources…</p>
+      ) : cur.docs.length ? (
+        <div className="ad-compiled-lists">
+          {docs.length > 0 && (
+            <div>
+              <div className="ad-sf-h">Docs ({docs.length})</div>
+              <ul className="ad-docs">
+                {docs.map((d) => (
+                  <li key={d.name}>
+                    <button className="ap-link" onClick={() => void open(d)}>
+                      <code>{d.name}</code>
+                    </button>
+                    {d.at ? (
+                      <span className="ap-muted ap-small">{ago(d.at)}</span>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {prs.length > 0 && (
+            <div>
+              <div className="ad-sf-h">
+                Pull requests and commits ({prs.length})
+              </div>
+              <ul className="ad-docs">
+                {prs.map((d) => (
+                  <li key={d.name}>
+                    <button className="ap-link" onClick={() => void open(d)}>
+                      <code>{d.name.replace(/^pr\//, "#")}</code>
+                    </button>
+                    {d.at ? (
+                      <span className="ap-muted ap-small">{ago(d.at)}</span>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      ) : (
+        <p className="ap-muted ap-small">
+          {yours
+            ? "Its sources are no longer kept: they were forgotten or replaced."
+            : `The docs and pull requests are ${personLabel(owner)}'s own, sent from their checkout: only they can read them.`}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/** A note version's text as written, without the item markers memstore keeps in it. */
+const plain = (md: string) =>
+  md.replace(/[ \t]*<!--i:[0-9a-f]+-->/g, "").trim();
+
+/** The lines `a` and `b` share, kept, dropped and added (a longest-common-subsequence diff). */
+function diffLines(
+  a: string,
+  b: string,
+): { op: " " | "-" | "+"; line: string }[] {
+  const x = a.split("\n");
+  const y = b.split("\n");
+  const n = x.length;
+  const m = y.length;
+  // t[i * w + j]: the longest run x[i..] and y[j..] share.
+  const w = m + 1;
+  const t = new Uint32Array((n + 1) * w);
+  for (let i = n - 1; i >= 0; i--)
+    for (let j = m - 1; j >= 0; j--)
+      t[i * w + j] =
+        x[i] === y[j]
+          ? t[(i + 1) * w + j + 1]! + 1
+          : Math.max(t[(i + 1) * w + j]!, t[i * w + j + 1]!);
+  const out: { op: " " | "-" | "+"; line: string }[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (x[i] === y[j]) {
+      out.push({ op: " ", line: x[i]! });
+      i++;
+      j++;
+    } else if (t[(i + 1) * w + j]! >= t[i * w + j + 1]!)
+      out.push({ op: "-", line: x[i++]! });
+    else out.push({ op: "+", line: y[j++]! });
+  }
+  while (i < n) out.push({ op: "-", line: x[i++]! });
+  while (j < m) out.push({ op: "+", line: y[j++]! });
+  return out;
+}
+
+/** One version's text, read once per page (`/browse {op: "episode"}`). */
+const versionText = new Map<string, Promise<string>>();
+function readVersion(sel: Selection, id: string): Promise<string> {
+  let p = versionText.get(id);
+  if (!p) {
+    p = browse<{ body?: string }>({ op: "episode", id }, sel).then((e) =>
+      plain(e.body ?? ""),
+    );
+    p.catch(() => versionText.delete(id));
+    versionText.set(id, p);
+  }
+  return p;
+}
+
+const EDIT_VERB: Record<string, string> = {
+  edited: "Edited",
+  restored: "Restored",
+  shared: "Shared",
+  removed: "Removed",
+};
+
+/** A version's edit: the one recorded as it was written (within a few seconds of it). */
+function editOf(edits: NoteEdit[], at: number): NoteEdit | undefined {
+  return edits.find((e) => Math.abs(e.at - at) < 5_000_000);
+}
+
+function Diff({ sel, from, to }: { sel: Selection; from: string; to: string }) {
+  const [got, setGot] = useState<{
+    d?: ReturnType<typeof diffLines>;
+    error?: unknown;
+  } | null>(null);
+  useEffect(() => {
+    let live = true;
+    Promise.all([readVersion(sel, from), readVersion(sel, to)]).then(
+      ([a, b]) => live && setGot({ d: diffLines(a, b) }),
+      (error: unknown) => live && setGot({ error }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [from, to]);
+  if (!got) return <p className="ap-muted ap-small">Reading both versions…</p>;
+  if (got.error)
+    return <p className="ap-error ap-small">{errorText(got.error)}</p>;
+  const changed = got.d!.filter((r) => r.op !== " ").length;
+  return (
+    <pre className="ad-diff" aria-label="Changes from the version before">
+      {changed === 0
+        ? "The text didn't change."
+        : got.d!.map((r, i) => (
+            <span
+              key={i}
+              className={
+                r.op === "+" ? "add" : r.op === "-" ? "del" : undefined
+              }
+            >
+              {r.op} {r.line}
+              {"\n"}
+            </span>
+          ))}
+    </pre>
+  );
+}
+
+/**
+ * Every version of a note the reader may read, newest first: who made it (an edit by a person, or a rewrite from
+ * runs), why, and what changed from the one before; one that can be changed may be put back.
+ */
+function History({
+  sel,
+  l,
+  canEdit,
+  onRestore,
+}: {
+  sel: Selection;
+  l: Lesson;
+  canEdit: boolean;
+  onRestore: (id: string, text: string, v: number) => Promise<void>;
+}) {
+  const path = [
+    "advice",
+    l.space === "mine" ? "mine" : "team",
+    l.category,
+    l.situation,
+  ];
+  const key = JSON.stringify([
+    sel.org,
+    sel.team,
+    sel.branch,
+    path,
+    l.owner,
+    l.note_id,
+  ]);
+  const [got, setGot] = useState<{
+    key: string;
+    v?: DocVersion[];
+    error?: unknown;
+  } | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    browse<{ history?: DocVersion[] }>({ op: "ls", path }, sel).then(
+      (r) => live && setGot({ key, v: r.history ?? [] }),
       (error: unknown) => live && setGot({ key, error }),
     );
     return () => {
@@ -924,111 +1635,1010 @@ export function Learned({
     };
   }, [key]);
   const cur = got?.key === key ? got : null;
-  const v = cur?.data;
-  const me = v?.reader.user ?? "";
-  const paged = !!v?.groups;
-  const next = v?.next ?? null;
-  const loadMore = () => {
-    if (!v || !next || (more?.key === key && more.busy)) return;
-    setMore({ key, busy: true });
-    call<Lessons>(sel, "lessons", {
-      page: PAGE,
-      trail: SHOWN,
-      after: next,
-      ...scoped(days, person),
-      ...(showAs ? { show: showAs } : {}),
-    }).then(
-      (page) => {
-        setGot((g) =>
-          g?.key === key && g.data
-            ? { key, data: { ...g.data, lessons: [...g.data.lessons, ...page.lessons], next: page.next } }
-            : g,
+  if (!cur) return <p className="ap-muted ad-pad">Reading its versions…</p>;
+  const versions = cur.v ?? [];
+  if (cur.error || !versions.length)
+    return (
+      <p className="ap-muted ad-pad">
+        {l.written_by
+          ? `Written by an admin (${l.written_by.label})`
+          : `Learned from ${plural(l.learned_from.runs, "run")}`}
+        , {ago(l.learned_at)}. No earlier versions you may read.
+      </p>
+    );
+  const edits = l.edits ?? [];
+  const f = l.learned_from;
+  const repo = seededRepo(l);
+  return (
+    <ol className="ad-timeline">
+      {versions.map((v, i) => {
+        const n = versions.length - i;
+        const e = editOf(edits, v.occurred_at);
+        const before = versions[i + 1];
+        const live = i === 0;
+        const what = e
+          ? `${EDIT_VERB[e.kind] ?? "Edited"}${e.kind === "shared" && e.from ? ` from ${personLabel(e.from)}` : ""}`
+          : n === 1
+            ? repo
+              ? "Compiled"
+              : l.written_by && !f.runs
+                ? "Written"
+                : "Learned"
+            : repo && !f.runs
+              ? "Recompiled"
+              : "Improved";
+        // A version's text names it: one put back is the version it restores, listed once, at the restore.
+        const restoredV =
+          e?.kind === "restored" && e.from && e.from !== v.episode_id
+            ? versions.findIndex((x) => x.episode_id === e.from)
+            : -1;
+        return (
+          <li key={v.episode_id} className={live ? "live" : undefined}>
+            <span className="ad-tl-dot" aria-hidden />
+            <div className="ad-tl-body">
+              <div className="ad-tl-head">
+                <span className="ad-tl-what">
+                  {what}
+                  {restoredV >= 0 ? ` v${versions.length - restoredV}` : ""}
+                  {e ? (
+                    <>
+                      {" "}
+                      by <Person id={e.by} />
+                    </>
+                  ) : (
+                    <span className="ap-muted">
+                      {repo && !f.runs ? ` from ${repo}'s docs` : " from runs"}
+                    </span>
+                  )}
+                </span>
+                <a
+                  className="ad-ver"
+                  href={`#/episode/${encodeURIComponent(v.episode_id)}`}
+                  title="Open this version"
+                >
+                  v{n}
+                </a>
+                {live && <span className="ad-chip ad-chip-ok">Live</span>}
+                <span
+                  className="ad-tl-when ap-muted"
+                  title={when(v.occurred_at)}
+                >
+                  {ago(v.occurred_at)}
+                </span>
+              </div>
+              {e?.summary ? (
+                <p className="ad-tl-sum">{e.summary}</p>
+              ) : !e && n === 1 && f.runs ? (
+                <p className="ad-tl-sum ap-muted">
+                  From {plural(f.runs, "run")}
+                  {f.right + f.wrong
+                    ? ` · ${f.right} went well, ${f.wrong} went wrong`
+                    : ""}
+                </p>
+              ) : null}
+              <div className="ad-tl-actions">
+                {before && (
+                  <button
+                    className="ap-link"
+                    aria-expanded={open === v.episode_id}
+                    onClick={() =>
+                      setOpen((o) => (o === v.episode_id ? null : v.episode_id))
+                    }
+                  >
+                    {open === v.episode_id ? "Hide changes" : "View changes"}
+                  </button>
+                )}
+                {canEdit && !live && (
+                  <button
+                    className="ap-link"
+                    disabled={busy !== null}
+                    onClick={async () => {
+                      setBusy(v.episode_id);
+                      try {
+                        await onRestore(
+                          v.episode_id,
+                          await readVersion(sel, v.episode_id),
+                          n,
+                        );
+                      } finally {
+                        setBusy(null);
+                      }
+                    }}
+                  >
+                    {busy === v.episode_id ? "Restoring…" : `Restore v${n}`}
+                  </button>
+                )}
+              </div>
+              {open === v.episode_id && before && (
+                <Diff sel={sel} from={before.episode_id} to={v.episode_id} />
+              )}
+            </div>
+          </li>
         );
-        setMore({ key, busy: false });
-      },
-      (error: unknown) => setMore({ key, busy: false, error }),
+      })}
+    </ol>
+  );
+}
+
+/** Whether this note helped the reader: their own vote, and how many said it did and didn't. */
+function Helpful({ sel, l }: { sel: Selection; l: Lesson }) {
+  const [v, setV] = useState(l.votes ?? { up: 0, down: 0, mine: null });
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => setV(l.votes ?? { up: 0, down: 0, mine: null }), [l.votes]);
+  const vote = async (signal: "positive" | "negative") => {
+    if (v.mine === signal) return;
+    const was = v;
+    setV({
+      up:
+        v.up +
+        (signal === "positive" ? 1 : 0) -
+        (v.mine === "positive" ? 1 : 0),
+      down:
+        v.down +
+        (signal === "negative" ? 1 : 0) -
+        (v.mine === "negative" ? 1 : 0),
+      mine: signal,
+    });
+    setErr(null);
+    try {
+      const r = await call<{
+        result?: { isError?: boolean; content?: { text?: string }[] };
+        error?: { message?: string };
+      }>(sel, "mcp", {
+        method: "tools/call",
+        params: {
+          name: "feedback_memory",
+          arguments: { fact_id: `advice:${l.key}`, signal },
+        },
+      });
+      if (r.error || r.result?.isError)
+        throw new Error(
+          r.error?.message ?? r.result?.content?.[0]?.text ?? "refused",
+        );
+    } catch (e) {
+      setV(was);
+      setErr(errorText(e));
+    }
+  };
+  return (
+    <span
+      className="ad-helpful"
+      role="group"
+      aria-label="Was this helpful?"
+      title={err ?? undefined}
+    >
+      <span className="ap-muted">Helpful?</span>
+      <button
+        aria-pressed={v.mine === "positive"}
+        className={v.mine === "positive" ? "on" : undefined}
+        onClick={() => vote("positive")}
+        aria-label={`Helpful (${v.up})`}
+      >
+        👍{v.up ? <small>{v.up}</small> : null}
+      </button>
+      <button
+        aria-pressed={v.mine === "negative"}
+        className={v.mine === "negative" ? "on bad" : undefined}
+        onClick={() => vote("negative")}
+        aria-label={`Not helpful (${v.down})`}
+      >
+        👎{v.down ? <small>{v.down}</small> : null}
+      </button>
+      {err && (
+        <span className="ap-error ap-small" role="alert">
+          {err}
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** A note changed as text: its markdown, why it was changed, saved as its next version; or taken out. */
+function Editor({
+  l,
+  next,
+  mine,
+  review,
+  onSave,
+  onRatify,
+  onDelete,
+  onCancel,
+}: {
+  l: Lesson;
+  next: number;
+  mine: boolean;
+  /** Reviewed before ratifying: fixed as needed, then ratified (`onRatify`) rather than saved. */
+  review: boolean;
+  onSave: (text: string, summary: string) => Promise<void>;
+  onRatify: (text: string, summary: string, changed: boolean) => Promise<void>;
+  onDelete: () => Promise<void>;
+  onCancel: () => void;
+}) {
+  const start = plain(l.lesson);
+  const [text, setText] = useState(start);
+  const [summary, setSummary] = useState("");
+  const [busy, setBusy] = useState<"save" | "delete" | "ratify" | null>(null);
+  const [sure, setSure] = useState(false);
+  const changed = text.trim() !== start;
+  const lines = changed
+    ? diffLines(start, text.trim()).filter((r) => r.op !== " ").length
+    : 0;
+  const run = async (
+    what: "save" | "delete" | "ratify",
+    f: () => Promise<void>,
+  ) => {
+    setBusy(what);
+    try {
+      await f();
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <div
+      className={`ad-edit${review ? " ad-edit-review" : ""}`}
+      role="region"
+      aria-label={review ? "Review before ratifying" : "Edit this note"}
+    >
+      {review ? (
+        <div className="ad-edit-banner">
+          <strong>Review before ratifying</strong>
+          <span>
+            Fix anything wrong, then ratify. Agents prefer ratified advice.
+          </span>
+        </div>
+      ) : (
+        <p className="ap-muted ap-small">
+          {mine
+            ? "Your own advice, as agents read it. Saving makes a new version; the runs it learns from next may rewrite it."
+            : "The team's advice, as agents read it. Saving makes a new version, kept as written: learning no longer rewrites it."}
+        </p>
+      )}
+      <textarea
+        className="ad-edit-text"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        spellCheck={false}
+        aria-label="The note's markdown"
+        rows={Math.min(24, Math.max(10, text.split("\n").length + 2))}
+      />
+      <label className="ad-edit-sum">
+        <span>Summary</span>
+        <input
+          value={summary}
+          onChange={(e) => setSummary(e.target.value)}
+          placeholder="What changed, and why"
+          maxLength={200}
+        />
+      </label>
+      <div className="ad-edit-bar">
+        {sure ? (
+          <span className="ad-edit-sure">
+            {mine
+              ? "Take your note out?"
+              : "Stop serving this note to the team?"}{" "}
+            <button
+              className="ap-btn2 ad-danger"
+              disabled={busy !== null}
+              onClick={() => run("delete", onDelete)}
+            >
+              {busy === "delete" ? "Removing…" : "Remove"}
+            </button>{" "}
+            <button className="ap-link" onClick={() => setSure(false)}>
+              Keep
+            </button>
+          </span>
+        ) : (
+          <button className="ap-link ad-danger" onClick={() => setSure(true)}>
+            Delete
+          </button>
+        )}
+        <span className="ad-edit-right">
+          <span className="ap-muted ap-small">
+            {changed ? `${plural(lines, "line")} changed` : "No changes yet"}
+          </span>
+          <button
+            className="ap-btn2"
+            onClick={onCancel}
+            disabled={busy !== null}
+          >
+            Cancel
+          </button>
+          {review ? (
+            <button
+              className="ap-btn ad-ratify"
+              disabled={!text.trim() || busy !== null}
+              onClick={() =>
+                run("ratify", () =>
+                  onRatify(text.trim(), summary.trim(), changed),
+                )
+              }
+            >
+              <span aria-hidden>✓</span>{" "}
+              {busy === "ratify" ? "Ratifying…" : "Ratify"}
+            </button>
+          ) : (
+            <button
+              className="ap-btn"
+              disabled={!changed || !text.trim() || busy !== null}
+              onClick={() =>
+                run("save", () => onSave(text.trim(), summary.trim()))
+              }
+            >
+              {busy === "save" ? "Saving…" : `Save as v${next}`}
+            </button>
+          )}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+const pct = (a: number, b: number) =>
+  b ? `${Math.round((100 * a) / b)}%` : "—";
+
+/** Where the note was served: how often it was applied and judged to help, how those sessions went against the
+ * ones it was held out of, and each session it was served in. */
+function Served({
+  l,
+  me,
+  days,
+  onTrace,
+}: {
+  l: Lesson;
+  me: string;
+  days: number | null;
+  onTrace: (id: string) => void;
+}) {
+  const s = l.served_in;
+  const e = l.evidence;
+  const served = e?.served ?? s.sessions;
+  const applied = e?.applied ?? s.trail.filter((r) => r.applied).length;
+  const helped = e?.helped ?? s.helped;
+  const judged = e ? e.helped + e.not_helped : applied;
+  const wellServed: [number, number] = e
+    ? [e.served_succeeded, e.served_succeeded + e.served_failed]
+    : [s.good, s.good + s.bad];
+  const wellHeld: [number, number] = e
+    ? [e.withheld_succeeded, e.withheld_succeeded + e.withheld_failed]
+    : [0, 0];
+  const rows = s.trail;
+  const left = s.more + (s.cut ?? 0);
+  return (
+    <div className="ad-served">
+      <dl className="ad-mini">
+        <div>
+          <dt>Applied</dt>
+          <dd>
+            {applied.toLocaleString()}{" "}
+            <small>of {plural(served, "session")} served</small>
+          </dd>
+        </div>
+        <div>
+          <dt>Judged helpful</dt>
+          <dd>
+            {helped.toLocaleString()}/{judged.toLocaleString()}{" "}
+            <small>of applied</small>
+          </dd>
+        </div>
+        <div>
+          <dt>Went well, served</dt>
+          <dd>
+            {pct(wellServed[0], wellServed[1])}{" "}
+            <small>of {wellServed[1].toLocaleString()}</small>
+          </dd>
+        </div>
+        <div>
+          <dt>Went well, held out</dt>
+          <dd>
+            {pct(wellHeld[0], wellHeld[1])}{" "}
+            <small>
+              {wellHeld[1]
+                ? `of ${wellHeld[1].toLocaleString()}`
+                : "no held-out runs"}
+            </small>
+          </dd>
+        </div>
+      </dl>
+      {rows.length ? (
+        <table className="ad-table">
+          <thead>
+            <tr>
+              <th>Session</th>
+              <th>Person</th>
+              <th>Helped</th>
+              <th className="ad-num">When</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.id}>
+                <td>
+                  <button
+                    className="ap-link ad-q"
+                    onClick={() => onTrace(r.id)}
+                    title={r.question}
+                  >
+                    {r.question || r.id.slice(0, 12)}
+                  </button>
+                  {r.outcome === "good" || r.outcome === "right" ? (
+                    <span className="ap-muted ap-small"> · went well</span>
+                  ) : r.outcome === "bad" || r.outcome === "wrong" ? (
+                    <span className="ap-muted ap-small"> · went wrong</span>
+                  ) : r.outcome === "open" ? (
+                    <span className="ap-muted ap-small"> · still open</span>
+                  ) : null}
+                </td>
+                <td>
+                  <Person id={r.user} you={same(r.user, me)} />
+                </td>
+                <td>
+                  {r.helped === true ? (
+                    <span className="ad-chip ad-chip-ok">Helped</span>
+                  ) : r.helped === false ? (
+                    <span className="ad-chip">
+                      {r.applied ? "Applied, didn't help" : "Didn't help"}
+                    </span>
+                  ) : r.applied ? (
+                    <span className="ad-chip">Applied</span>
+                  ) : (
+                    <span className="ap-muted ap-small">—</span>
+                  )}
+                </td>
+                <td className="ad-num ap-muted" title={when(r.at)}>
+                  {ago(r.at)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="ap-muted ad-pad">
+          {days && s.sessions === 0
+            ? `Not served in the last ${days} days.`
+            : l.space === "mine"
+              ? "Not handed yet: it will be the next time this kind of task starts."
+              : "Not handed yet: agents get it the next time someone starts this kind of task."}
+        </p>
+      )}
+      {(left > 0 || s.hidden > 0) && (
+        <p className="ap-muted ap-small ad-pad">
+          {left > 0 ? `+ ${plural(left, "older session")}` : ""}
+          {left > 0 && s.hidden > 0 ? " · " : ""}
+          {s.hidden > 0
+            ? `${plural(s.hidden, "session")} by other people (counted, not listed)`
+            : ""}
+        </p>
+      )}
+    </div>
+  );
+}
+
+type DetailTab = "overview" | "learned" | "served" | "history";
+
+function Detail({
+  sel,
+  l: listed,
+  me,
+  admin,
+  days,
+  person,
+  onTrace,
+  onBack,
+  onChanged,
+}: {
+  sel: Selection;
+  l: Lesson;
+  me: string;
+  admin: boolean;
+  days: number | null;
+  person: string;
+  onTrace: (id: string) => void;
+  onBack: () => void;
+  onChanged: () => void;
+}) {
+  const id = lessonId(listed);
+  const [tab, setTab] = useState<DetailTab>("overview");
+  const [review, setReview] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [said, setSaid] = useState<{ text: string; error?: boolean } | null>(
+    null,
+  );
+  const [whole, setWhole] = useState<{ id: string; l?: Lesson } | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [versions, setVersions] = useState<number | null>(null);
+  const [rev, setRev] = useState(0);
+  useEffect(() => {
+    setTab("overview");
+    setReview(false);
+    setEditing(false);
+    setSaid(null);
+  }, [id]);
+  useEffect(() => {
+    let live = true;
+    // The lesson whole: every trail entry it lists, read as the list reads it.
+    call<Lessons>(sel, "lessons", {
+      key: listed.key,
+      limit: 50,
+      ...scoped(days, person),
+    }).then(
+      (w) =>
+        live &&
+        setWhole({
+          id,
+          l: w.lessons.find(
+            (x) => x.key === listed.key && x.owner === listed.owner,
+          ),
+        }),
+      () => live && setWhole({ id }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [id, days, person, rev]);
+  const l = (whole?.id === id && whole.l) || listed;
+  const mine = l.space === "mine";
+  const ratified = !!(l.ratified ?? l.evidence?.ratified);
+  const f = l.learned_from;
+  const s = l.served_in;
+  const own = mine && !!l.owner && same(l.owner, me);
+  // Who may change it: its owner, their own; an org admin, the team's.
+  const canEdit = mine ? own : admin;
+  const path = ["advice", mine ? "mine" : "team", l.category, l.situation];
+  useEffect(() => {
+    if (!editing && !review) return;
+    let live = true;
+    browse<{ history?: DocVersion[] }>({ op: "ls", path }, sel).then(
+      (r) => live && setVersions(r.history?.length ?? 1),
+      () => live && setVersions(null),
+    );
+    return () => {
+      live = false;
+    };
+  }, [editing, review, l.note_id]);
+  /** A change sent: said, and read again once it is written (now, or by the writer within a minute). */
+  const done = (r: { queued?: string }, text: string) => {
+    setSaid({
+      text: r.queued ? `${text}: it applies within a minute.` : `${text}.`,
+    });
+    const again = () => {
+      setRev((x) => x + 1);
+      onChanged();
+    };
+    if (r.queued) setTimeout(again, 45_000);
+    else again();
+  };
+  const send = async (body: Record<string, unknown>, text: string) => {
+    setSaid(null);
+    try {
+      done(
+        await call<{ queued?: string }>(
+          { org: sel.org, team: sel.team },
+          "admin",
+          body,
+        ),
+        text,
+      );
+      return true;
+    } catch (e) {
+      setSaid({ text: errorText(e), error: true });
+      return false;
+    }
+  };
+  /** The note written as `note` (with why), as its next version: the owner's own, or the team's by an admin. */
+  const write = (
+    note: string | null,
+    extra: Record<string, unknown>,
+    text: string,
+  ) =>
+    send(
+      mine
+        ? {
+            op: "edit_own_advice",
+            category: l.category,
+            situation: l.situation,
+            ...(note ? { note } : {}),
+            ...extra,
+          }
+        : {
+            op: "write_advice",
+            category: l.category,
+            situation: l.situation,
+            when: l.when,
+            note,
+            label: l.written_by?.label || "edited by an admin",
+            ...extra,
+          },
+      text,
+    );
+  const save = async (note: string, summary: string) => {
+    if (await write(note, { summary }, "Saved")) setEditing(false);
+  };
+  const remove = async () => {
+    const ok = mine
+      ? await write(null, { summary: "Removed" }, "Removed")
+      : await send(
+          { op: "hold_advice", keys: [l.key], hold: true },
+          "Held: no longer served to the team",
+        );
+    if (ok) setEditing(false);
+  };
+  const restore = async (episode: string, text: string, v: number) => {
+    await write(
+      text,
+      { restored: episode, summary: `Restored v${v}` },
+      `Restored v${v}`,
     );
   };
+  /** Reviewed and ratified: the team note as it is, or as the admin fixed it (written as theirs, which ratifies it). */
+  const ratifyAs = async (note: string, summary: string, changed: boolean) => {
+    if (!changed) await ratify(true);
+    else if (await write(note, { summary }, "Fixed and ratified"))
+      setReview(false);
+  };
+  // An admin's to ratify: a note on the list Serving waits on (`needsReview`: a team note served in the window,
+  // neither ratified nor held), and no other.
+  const toRatify = admin && needsReview(l);
+  const ratify = async (on: boolean) => {
+    setBusy(true);
+    try {
+      const r = await call<{ queued?: string }>(
+        { org: sel.org, team: sel.team },
+        "admin",
+        {
+          op: "ratify_advice",
+          keys: [l.key],
+          ratify: on,
+        },
+      );
+      setReview(false);
+      done(r, on ? "Ratified for the team" : "Ratification withdrawn");
+    } catch (e) {
+      setSaid({ text: errorText(e), error: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const repo = seededRepo(l);
+  const from = repo
+    ? `Compiled from ${repo}'s docs`
+    : mine
+      ? `Learned from ${l.owner && !same(l.owner, me) ? personLabel(l.owner) : "you"}`
+      : f.people > 0
+        ? `Learned from ${plural(f.people, "person", "people")}`
+        : "Learned from the team";
+  const tabs: [DetailTab, string, number | null][] = [
+    ["overview", "Overview", null],
+    ["learned", "Learned from", repo && !f.runs ? null : f.runs],
+    ["served", "Served", s.sessions],
+    ["history", "History", null],
+  ];
+  return (
+    <article className="ad-detail" aria-label={l.situation}>
+      <button className="ap-link ad-back" onClick={onBack}>
+        ← All advice
+      </button>
+      <div className="ad-head">
+        <h2>{l.situation || l.title}</h2>
+        {!editing && !review && (
+          <>
+            {/* A vote names a note by its key, which is a person's own only to them (`advice:mine:<key>`): none
+                on another person's own note. */}
+            {(!mine || own) && <Helpful key={l.note_id} sel={sel} l={l} />}
+            {canEdit && (
+              <button className="ad-ghost" onClick={() => setEditing(true)}>
+                <span aria-hidden>✎</span> Edit
+              </button>
+            )}
+            {toRatify ? (
+              <button className="ad-cta" onClick={() => setReview(true)}>
+                Review to ratify <span aria-hidden>→</span>
+              </button>
+            ) : !mine && ratified ? (
+              <span className="ad-chip ad-chip-ok ad-head-chip">
+                ✓ Ratified
+              </span>
+            ) : null}
+          </>
+        )}
+      </div>
+      {l.title && l.title !== l.situation && (
+        <p className="ad-sub">{inline(l.title)}</p>
+      )}
+      <div className="ad-by">
+        {mine && l.owner ? (
+          <Avatar id={l.owner} />
+        ) : (
+          <span className="ad-tag ad-tag-team">Team</span>
+        )}
+        <span>
+          {l.written_by ? `Written by an admin: ${l.written_by.label}` : from}
+        </span>
+        <span className="ap-muted">·</span>
+        <span className="ap-muted" title={when(l.learned_at)}>
+          {repo ? "compiled" : l.written_by ? "written" : "learned"}{" "}
+          {ago(l.learned_at)}
+        </span>
+        <span className="ap-muted">·</span>
+        <span className="ap-muted">{l.category}</span>
+      </div>
+      {admin && !mine && ratified && !editing && !review && (
+        <p className="ap-small">
+          <button
+            className="ap-link"
+            disabled={busy}
+            onClick={() => ratify(false)}
+          >
+            Withdraw ratification
+          </button>
+        </p>
+      )}
+      {said && (
+        <p className={said.error ? "ap-error" : "ap-said"} role="status">
+          {said.text}
+        </p>
+      )}
+      {(editing || review) && (
+        <Editor
+          key={`${l.note_id}${review ? "r" : "e"}`}
+          l={l}
+          next={(versions ?? 1) + 1}
+          mine={mine}
+          review={review}
+          onSave={save}
+          onRatify={ratifyAs}
+          onDelete={remove}
+          onCancel={() => {
+            setEditing(false);
+            setReview(false);
+          }}
+        />
+      )}
+      {!editing && !review && (
+        <>
+          <div className="ad-tabs" role="tablist">
+            {tabs.map(([t, label, n]) => (
+              <button
+                key={t}
+                role="tab"
+                aria-selected={tab === t}
+                className={`ad-tab${tab === t ? " on" : ""}`}
+                onClick={() => setTab(t)}
+              >
+                {label}
+                {n != null && <span className="ad-tab-n">{n}</span>}
+              </button>
+            ))}
+          </div>
+          <div className="ad-panel" role="tabpanel">
+            {tab === "overview" && <Overview key={id} l={l} />}
+            {tab === "learned" && repo && (
+              <CompiledFrom key={id} sel={sel} l={l} repo={repo} me={me} />
+            )}
+            {tab === "learned" && (!repo || f.runs > 0) && (
+              <Trail
+                title={
+                  l.written_by ? "Runs of this kind of task" : "Learned from"
+                }
+                summary={
+                  <>
+                    {plural(f.runs, "run")}
+                    {f.people > 1 ? ` · ${f.people} people` : ""}
+                    {f.runs ? ` · ${f.right} right, ${f.wrong} wrong` : ""}
+                  </>
+                }
+                dots={{
+                  ok: f.right,
+                  bad: f.wrong,
+                  other: f.runs - f.right - f.wrong,
+                }}
+                rows={f.trail}
+                hidden={
+                  f.hidden
+                    ? `+ ${plural(f.hidden, "run")} by other people (counted, not listed)`
+                    : null
+                }
+                more={f.more + (f.cut ?? 0)}
+                empty={
+                  days
+                    ? `No runs in the last ${days} days.`
+                    : "No runs left in the log."
+                }
+                render={(e) => (
+                  <FromRow key={e.id} e={e} me={me} onTrace={onTrace} />
+                )}
+              />
+            )}
+            {tab === "served" && (
+              <Served l={l} me={me} days={days} onTrace={onTrace} />
+            )}
+            {tab === "history" && (
+              <History
+                key={l.note_id}
+                sel={sel}
+                l={l}
+                canEdit={canEdit}
+                onRestore={restore}
+              />
+            )}
+          </div>
+        </>
+      )}
+    </article>
+  );
+}
 
+/**
+ * Advice: every lesson the reader may read, filtered by whose (`?show=`: `team`, `mine`, or for an admin a person),
+ * as a list to search, sort and filter beside the one picked (`#/learned/<lessonId>`; none: the first).
+ */
+export function Learned({
+  sel,
+  admin,
+  lesson,
+  onLesson,
+  onTrace,
+}: {
+  sel: Selection;
+  /** The org's admin: may pick a person whose own lessons stand in for theirs, and ratify team notes. */
+  admin: boolean;
+  /** The lesson the link names. */
+  lesson?: string;
+  onLesson: (id: string) => void;
+  /** Opens a run's or session's transcript. */
+  onTrace: (id: string) => void;
+  /** Opens a team lesson on the Serving tab. */
+  onAdvice?: (key: string) => void;
+}) {
+  const [n, setN] = useState(0);
+  const { range, setRange, days, person } = useAdviceScope(admin);
+  const [show, setShow] = useOption("show");
+  const showAs = show === "mine" && person ? person : show;
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState<SortBy>("newest");
+  const [desc, setDesc] = useState(true);
+  const [filter, setFilter] = useState<Filter>("all");
+  const [listOnly, setListOnly] = useState(!lesson);
+  // The view; `n` reads it again (after a change), the last read kept on screen until the new one comes.
+  const view = JSON.stringify([
+    sel.org,
+    sel.team,
+    sel.branch,
+    show,
+    days,
+    person,
+  ]);
+  const key = `${view}#${n}`;
+  // Every page of the view, read one after another: the first shows at once, the rest fill in behind it.
+  const [got, setGot] = useState<{
+    key: string;
+    data?: Lessons;
+    error?: unknown;
+    done: boolean;
+  } | null>(null);
+  useEffect(() => {
+    let live = true;
+    const ask = (after?: string) =>
+      call<Lessons>(sel, "lessons", {
+        page: LIST_PAGE,
+        trail: 1,
+        ...(after ? { after } : {}),
+        ...scoped(days, person),
+        ...(showAs ? { show: showAs } : {}),
+      });
+    (async () => {
+      try {
+        let data = await ask();
+        if (!live) return;
+        setGot({ key, data, done: !data.next });
+        while (live && data.next) {
+          const page = await ask(data.next);
+          data = {
+            ...data,
+            lessons: [...data.lessons, ...page.lessons],
+            next: page.next,
+          };
+          if (live) setGot({ key, data, done: !data.next });
+        }
+      } catch (error) {
+        if (live)
+          setGot((g) =>
+            g?.key.startsWith(`${view}#`) && g.data
+              ? { ...g, key, done: true }
+              : { key, error, done: true },
+          );
+      }
+    })();
+    return () => {
+      live = false;
+    };
+  }, [key]);
+  const cur =
+    got && got.key.slice(0, got.key.lastIndexOf("#")) === view ? got : null;
+  const v = cur?.data;
+  const me = v?.reader.user ?? "";
   const all = useMemo(() => v?.lessons ?? [], [v]);
-  const whose = (owner: string | null, s: string) =>
-    !s ||
-    (s === "team" ? owner === null : owner !== null && same(owner, s === "mine" ? person || me : s));
-  // An engine that pages answers the view asked for; an older one, every lesson, filtered here.
-  const shown = useMemo(
-    () => (paged ? all : all.filter((l) => whose(l.owner, show))),
-    [all, paged, show, me, person],
-  );
-  const groups: Group[] = useMemo(
-    () =>
-      v?.groups ??
-      Object.values(
-        all.reduce<Record<string, Group>>((by, l) => {
-          const g = (by[l.owner ?? ""] ??= {
-            owner: l.owner,
-            lessons: 0,
-            runs: 0,
-            sessions: 0,
-            helped: 0,
-          });
-          g.lessons += 1;
-          g.runs += l.learned_from.runs;
-          g.sessions += l.served_in.sessions;
-          g.helped += l.served_in.helped;
-          return by;
-        }, {}),
-      ),
-    [v, all],
-  );
-  const inView = (s: string) => groups.filter((g) => whose(g.owner, s));
 
-  // The lesson the link names: pages are read until it is on the page, then scrolled to.
-  const found = !!lesson && shown.some((l) => lessonId(l) === lesson);
-  useEffect(() => {
-    if (lesson && v && !found && next) loadMore();
-  }, [lesson, v, found, next]);
-  useEffect(() => {
-    if (lesson && v && found)
-      document.getElementById(`lesson-${lesson}`)?.scrollIntoView({ block: "start" });
-  }, [lesson, v, found]);
+  const list = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const kept = all.filter(
+      (l) =>
+        (filter === "all" ||
+          (filter === "review" && needsReview(l)) ||
+          (filter === "ratified" &&
+            l.space === "team" &&
+            !!(l.ratified ?? l.evidence?.ratified)) ||
+          (filter === "unserved" && l.served_in.sessions === 0) ||
+          (filter === "served" && l.served_in.sessions > 0) ||
+          (filter === "held" && (l.status === "held" || !!l.held))) &&
+        (!q ||
+          `${l.situation} ${l.title} ${l.category} ${l.when} ${l.owner ?? ""}`
+            .toLowerCase()
+            .includes(q)),
+    );
+    // Highest first; the newest breaks a tie.
+    const by: Record<SortBy, (a: Lesson, b: Lesson) => number> = {
+      newest: (a, b) => b.learned_at - a.learned_at,
+      served: (a, b) => b.served_in.sessions - a.served_in.sessions,
+      helpful: (a, b) =>
+        helpedShare(b) - helpedShare(a) ||
+        b.served_in.sessions - a.served_in.sessions,
+    };
+    const way = desc ? 1 : -1;
+    return [...kept].sort(
+      (a, b) => way * by[sort](a, b) || b.learned_at - a.learned_at,
+    );
+  }, [all, query, filter, sort, desc]);
+
+  const picked = (lesson && all.find((l) => lessonId(l) === lesson)) || list[0];
+
+  const groups = v?.groups ?? [];
+  const whose = (owner: string | null) =>
+    !show ||
+    (show === "team"
+      ? owner === null
+      : owner !== null && same(owner, show === "mine" ? person || me : show));
+  const totals = groups
+    .filter((g) => whose(g.owner))
+    .reduce(
+      (t, g) => ({
+        lessons: t.lessons + g.lessons,
+        runs: t.runs + g.runs,
+        sessions: t.sessions + g.sessions,
+        helped: t.helped + g.helped,
+      }),
+      { lessons: 0, runs: 0, sessions: 0, helped: 0 },
+    );
+  const review = all.filter(needsReview).length;
+  const span = days ? `in ${days} days` : "in all";
 
   const tooOld =
     cur?.error instanceof ApiError &&
     (cur.error.status === 404 || /unknown op/i.test(errorText(cur.error)))
-      ? "This deployment's engine predates learned advice: it shows once the engine is updated."
+      ? "This deployment's engine predates lessons: they show once the engine is updated."
       : null;
-  const totals = inView(show).reduce(
-    (t, g) => ({
-      lessons: t.lessons + g.lessons,
-      runs: t.runs + g.runs,
-      sessions: t.sessions + g.sessions,
-      helped: t.helped + g.helped,
-    }),
-    { lessons: 0, runs: 0, sessions: 0, helped: 0 },
-  );
-  const picked = lesson && !found && !next ? lesson : null;
-  const anyLessons = groups.some((g) => g.lessons > 0);
 
   return (
-    <div className="studio ap lr">
-      <header className="ap-head">
-        <h1>Advice</h1>
-        <span className="ap-muted">
-          What separated the runs that went right from those that didn&apos;t, handed to agents the
-          next time the same kind of task comes up
-        </span>
+    <div className="studio ap lr ad">
+      <header className="ad-top">
+        <div>
+          <h1>Advice</h1>
+          <p className="ap-muted">
+            Lessons learned from how your team&apos;s sessions went, handed to
+            agents when a similar request comes up.
+          </p>
+        </div>
         <RangeSeg range={range} setRange={setRange} />
       </header>
       {v && (
-        <p className="ap-scope ap-muted ap-small">
-          {/* As the server says it counted: an engine that predates counting as Advice does counts every lesson
-              the reader may read, over all time. */}
-          {v.as_usage
-            ? scopeText(person || (v.reader.everyone ? EVERYONE : ""), v.days ?? null, "sessions served")
-            : `Counting all the advice you may read${v.reader.everyone ? " (as an admin, everyone's)" : ""}, over all time`}
+        <p className="ap-scope ap-muted ap-small ad-scope">
+          {scopeText(
+            person || (v.reader.everyone ? EVERYONE : ""),
+            v.days ?? null,
+            "runs and sessions",
+          )}
         </p>
       )}
-
       {cur?.error ? (
         <p className="ap-pad ap-error" role="alert">
           {tooOld ?? errorText(cur.error)}{" "}
@@ -1038,78 +2648,140 @@ export function Learned({
             </button>
           )}
         </p>
-      ) : !cur ? (
+      ) : !v ? (
         <p className="ap-pad ap-muted">Reading what it learned…</p>
+      ) : !groups.some((g) => g.lessons > 0) && !all.length ? (
+        <div className="lr-list">
+          <Empty filtered={false} />
+        </div>
       ) : (
         <>
-          <dl className="ap-tiles">
+          <dl className="ad-tiles">
+            <div>
+              <dt>Served</dt>
+              <dd>
+                {totals.sessions.toLocaleString()}{" "}
+                <small>sessions {span}</small>
+              </dd>
+            </div>
+            <div>
+              <dt>Sessions it helped</dt>
+              <dd>
+                {totals.sessions
+                  ? `${Math.round((100 * totals.helped) / totals.sessions)}%`
+                  : "—"}{" "}
+                <small>
+                  {totals.helped.toLocaleString()} of{" "}
+                  {totals.sessions.toLocaleString()}
+                </small>
+              </dd>
+            </div>
             <div>
               <dt>Advice learned</dt>
-              <dd>{totals.lessons.toLocaleString()}</dd>
+              <dd>
+                {totals.lessons.toLocaleString()}{" "}
+                <small>from {totals.runs.toLocaleString()} runs</small>
+              </dd>
             </div>
             <div>
-              <dt>Runs learned from</dt>
-              <dd>{totals.runs.toLocaleString()}</dd>
-            </div>
-            <div>
-              <dt>Advice used</dt>
-              <dd>{totals.sessions.toLocaleString()} times</dd>
-            </div>
-            <div>
-              <dt>Helped</dt>
-              <dd>{totals.helped.toLocaleString()}</dd>
+              <dt>Needs review</dt>
+              <dd>
+                {cur?.done ? review.toLocaleString() : "…"}{" "}
+                <small>advice to ratify</small>
+              </dd>
             </div>
           </dl>
-          {picked && (
-            <p className="ap-pad ap-muted ap-small">
-              The advice this link names isn&apos;t in this view.{" "}
-              <button className="ap-link" onClick={() => setShow(null)}>
-                Show all
-              </button>
-            </p>
-          )}
-          <div className="lr-list">
-            {shown.length ? (
-              shown.map((l) => (
-                <LessonCard
-                  key={lessonId(l)}
-                  l={l}
-                  me={me}
-                  focused={lessonId(l) === lesson}
-                  days={v?.days ?? null}
-                  onLesson={onLesson}
-                  onTrace={onTrace}
-                  onAdvice={onAdvice}
-                  whole={() =>
-                    // Read as the page reads it, so the same answer the server keeps for it answers.
-                    call<Lessons>(sel, "lessons", { key: l.key, ...scoped(days, person) }).then((w) =>
-                      w.lessons.find((x) => x.key === l.key && x.owner === l.owner),
-                    )
-                  }
+          <div className={`ad-split${picked && !listOnly ? " picked" : ""}`}>
+            <aside className="ad-list" aria-label="Advice">
+              <div className="ad-tools">
+                <label className="ad-search">
+                  <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden>
+                    <circle
+                      cx="7"
+                      cy="7"
+                      r="4.5"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                    />
+                    <path
+                      d="M10.5 10.5L14 14"
+                      stroke="currentColor"
+                      strokeWidth="1.5"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                  <input
+                    type="search"
+                    placeholder="Search advice"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    aria-label="Search advice"
+                  />
+                </label>
+                <SortFilter
+                  sort={sort}
+                  setSort={setSort}
+                  desc={desc}
+                  setDesc={setDesc}
+                  filter={filter}
+                  setFilter={setFilter}
+                  show={show}
+                  setShow={setShow}
+                  range={range}
+                  setRange={setRange}
                 />
-              ))
+              </div>
+              {list.length ? (
+                <ul className="ad-items">
+                  {list.map((l) => (
+                    <ListItem
+                      key={lessonId(l)}
+                      l={l}
+                      me={me}
+                      on={picked === l}
+                      pick={() => {
+                        setListOnly(false);
+                        onLesson(lessonId(l));
+                      }}
+                    />
+                  ))}
+                </ul>
+              ) : (
+                <p className="ap-muted ad-pad">
+                  {query || filter !== "all"
+                    ? "Nothing matches."
+                    : "No advice in this view."}{" "}
+                  {show && (
+                    <button className="ap-link" onClick={() => setShow(null)}>
+                      Show all
+                    </button>
+                  )}
+                </p>
+              )}
+              {!cur?.done && (
+                <p className="ap-muted ap-small ad-pad">
+                  Reading {all.length} of {v.count}…
+                </p>
+              )}
+            </aside>
+            {picked ? (
+              <Detail
+                key={lessonId(picked)}
+                sel={sel}
+                l={picked}
+                me={me}
+                admin={admin}
+                days={v.days ?? days}
+                person={person}
+                onTrace={onTrace}
+                onBack={() => setListOnly(true)}
+                onChanged={() => setN((x) => x + 1)}
+              />
             ) : (
-              <Empty filtered={!!show && anyLessons} />
+              <p className="ap-muted ad-pad">Pick advice to read it.</p>
             )}
           </div>
-          {next && (
-            <p className="ap-pad">
-              {more?.key === key && !!more.error && (
-                <span className="ap-error" role="alert">
-                  {errorText(more.error)}{" "}
-                </span>
-              )}
-              <button
-                className="ap-btn2"
-                disabled={more?.key === key && more.busy}
-                onClick={loadMore}
-              >
-                {more?.key === key && more.busy
-                  ? "Reading more…"
-                  : `Show more (${(v?.count ?? 0) - shown.length} left)`}
-              </button>
-            </p>
-          )}
         </>
       )}
     </div>

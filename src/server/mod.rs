@@ -11562,6 +11562,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "hold_advice",
     "ratify_advice",
     "write_advice",
+    "edit_own_advice",
     "learn_advice",
     "advice_status",
     "advice_scripts",
@@ -13113,6 +13114,7 @@ async fn directory_change(
                 rewrite: Default::default(),
                 force: false,
                 note: None,
+                own: false,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             let doing = match (ratifying, if ratifying { ratify } else { hold }) {
@@ -13168,6 +13170,112 @@ async fn directory_change(
         );
         return Ok(json!({"org": org, "scope": scope.to_string(), "held": held}));
     }
+    if req["op"] == "edit_own_advice" {
+        // A person's own advice note changed as they write it, or taken out (no `note`): `crate::advice::write_note` in
+        // their own space, so only ever their own. A person signed in, never a key: a key has no advice of its own. It
+        // writes their advice map, as their own learn does: the writer lease's holder.
+        let org = req["org"].as_str().unwrap_or_default();
+        crate::check_name("org", org).map_err(|e| Invalid(e.to_string()))?;
+        if via.key.is_some() {
+            return Err(Refused(format!(
+                "{} is a key: only a person has advice of their own to change",
+                who.user()
+            ))
+            .into());
+        }
+        let team = req["team"].as_str().filter(|t| !t.is_empty());
+        let scope = if via.local_admin.is_some() {
+            Scope::org(org).map_err(|e| Invalid(e.to_string()))?
+        } else {
+            Directory::load(&store)
+                .await?
+                .resolve(who.user(), via, Some(org), team)
+                .map_err(|e| Refused(format!("{e:#}")))?
+        };
+        let text = |f: &str| -> Result<String> {
+            match &req[f] {
+                Value::Null => Ok(String::new()),
+                Value::String(s) => Ok(s.clone()),
+                _ => Err(Invalid(format!("{f} is text")).into()),
+            }
+        };
+        let note = crate::advice::AdminNote {
+            category: text("category")?,
+            situation: text("situation")?,
+            note: match &req["note"] {
+                Value::Null => None,
+                Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                _ => {
+                    return Err(Invalid(
+                        "note is the note's markdown; leave it out to take your note out".into(),
+                    )
+                    .into());
+                }
+            },
+            summary: text("summary")?,
+            restored: text("restored")?,
+            ..Default::default()
+        };
+        if !cell::mine(&scope) {
+            return Err(Refused(format!(
+                "{org} is served by its own cell: select it (?org={org} or x-memstore-org) to change your advice"
+            ))
+            .into());
+        }
+        let refused = |e: anyhow::Error| match e.downcast_ref::<crate::extract::Refused>() {
+            Some(r) => Refused(r.to_string()).into(),
+            None => e,
+        };
+        let space = crate::advice::Space::mine(who.user());
+        if !state.writer.holds() {
+            let would =
+                crate::advice::write_note(&store, &scope, &space, who.user(), None, &note, true)
+                    .await
+                    .map_err(refused)?;
+            let r = crate::advice_requests::Request {
+                op: "write".into(),
+                by: who.user().to_string(),
+                at: crate::now_micros(),
+                acl: vec![],
+                keys: [would.key.clone()].into(),
+                hold: false,
+                ratify: false,
+                min_wrong: 0,
+                resort: false,
+                rewrite: Default::default(),
+                force: false,
+                note: Some(note),
+                own: true,
+            };
+            let id = crate::advice_requests::queue(&store, &scope, &r).await?;
+            return Ok(json!({"org": org, "scope": scope.to_string(), "queued": id,
+                             "key": would.key, "action": would.action,
+                             "applies": QUEUED_FOR_WRITER}));
+        }
+        let _claim = crate::advice_loop::claim(&scope).ok_or_else(|| {
+            Refused(format!(
+                "advice is being learned in {scope}: try again when it is done"
+            ))
+        })?;
+        let wrote = crate::advice::write_note(
+            &state.writing_store(),
+            &scope,
+            &space,
+            who.user(),
+            None,
+            &note,
+            false,
+        )
+        .await
+        .map_err(refused)?;
+        eprintln!(
+            "edit_own_advice: {} {} their {} in {scope}",
+            who.user(),
+            wrote.action,
+            wrote.key
+        );
+        return Ok(json!({"org": org, "scope": scope.to_string(), "advice": wrote}));
+    }
     if req["op"] == "write_advice" {
         // A team note an org admin writes as it is, for one kind of task (`crate::advice::write_admin`): a team's
         // runbook, or a note learned elsewhere, served as written and pinned against learning; `note` left out takes
@@ -13214,6 +13322,9 @@ async fn directory_change(
                 }
             },
             label: text("label")?,
+            summary: text("summary")?,
+            restored: text("restored")?,
+            shared_from: text("shared_from")?,
         };
         let acl: Option<Vec<String>> = match &req["acl"] {
             Value::Null => None,
@@ -13258,6 +13369,7 @@ async fn directory_change(
                 rewrite: Default::default(),
                 force: false,
                 note: Some(note),
+                own: false,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             eprintln!(
@@ -13381,6 +13493,7 @@ async fn directory_change(
                 rewrite,
                 force,
                 note: None,
+                own: false,
             };
             let id = crate::advice_requests::queue(&store, &scope, &r).await?;
             eprintln!(
@@ -18235,6 +18348,18 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
                 Err(e) => Err(Refused(format!("{e:#}")).into()),
             },
             "write" => match &r.note {
+                // A person's own note, as they changed it (`edit_own_advice`).
+                Some(note) if r.own => crate::advice::write_note(
+                    store,
+                    scope,
+                    &crate::advice::Space::mine(&r.by),
+                    &r.by,
+                    None,
+                    note,
+                    false,
+                )
+                .await
+                .map(|w| format!("{} their own {}", w.action, w.key)),
                 Some(note) => {
                     let acl = (!r.acl.is_empty()).then_some(r.acl.as_slice());
                     crate::advice::write_admin(store, scope, &r.by, acl, note, false)

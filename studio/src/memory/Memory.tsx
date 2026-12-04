@@ -1133,8 +1133,8 @@ export function MemoryStudio({
             </>
           ) : section === "learned" ? (
             <>
+              {/* Whose advice it lists is in its own Sort & filter (Whose). */}
               <AdviceTabs on="learned" go={inAdvice} admin={admin} />
-              <ShowTabs />
               <Learned
                 key={memoryKey}
                 sel={sel}

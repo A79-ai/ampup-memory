@@ -103,6 +103,23 @@ pub async fn give(
             who.user()
         )));
     }
+    // An advice note (`advice:<key>`, a person's own `advice:mine:<key>`): only one the caller may read, the team's or
+    // their own, voted on by its document, citing the version read. `mine:` is always the caller's own: no one votes
+    // on another person's own note, which only they may read as theirs.
+    if let Some(lesson) = fact_id.strip_prefix("advice:") {
+        let doc = advice_doc(lesson, who.user());
+        let session = store.pin_lagging(scope, crate::MAIN).await?;
+        let Some((id, _, _)) = session.document(store, who, &doc, None).await? else {
+            return Err(refuse(format!(
+                "no advice {lesson} you can read in {scope}"
+            )));
+        };
+        let target = format!("advice:{doc}");
+        store
+            .write_feedback(scope, who.user(), &target, signal, reason, &[id])
+            .await?;
+        return Ok(target);
+    }
     // A skill (`skill:<name>` or `skill:<key>`, [`crate::skill_review`]): only one the caller may read, voted on by its
     // key, citing the version read (a skill no one may read any more takes its votes with it).
     if fact_id.starts_with("skill:") {
@@ -151,6 +168,68 @@ pub async fn give(
         )
         .await?;
     Ok(fact_id.to_string())
+}
+
+/// The document of advice note `lesson` (a team key, or `mine:<key>` for `owner`'s own): what a vote on it names.
+pub fn advice_doc(lesson: &str, owner: &str) -> String {
+    match lesson.strip_prefix(crate::advice::MINE_KEY) {
+        Some(bare) => crate::advice::Space::mine(owner).note(bare),
+        None => crate::advice::Space::team().note(lesson),
+    }
+}
+
+/// The votes on advice notes (`advice:<document>` targets, [`advice_doc`]), each person's newest: for each target
+/// that has any, how many said it helped, how many said it didn't, and `me`'s own (`positive` or `negative`), if they
+/// gave one. Never who gave the others. The caller asks only of notes the reader may read.
+pub async fn advice_votes(
+    store: &Store,
+    scope: &Scope,
+    me: &str,
+    targets: &[String],
+) -> Result<HashMap<String, (usize, usize, Option<String>)>> {
+    if targets.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = store.side_rows(&scope.namespace(), FEEDBACK).await?;
+    if rows.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let vis = store.visibility(scope, MAIN).await?;
+    let wanted: std::collections::HashSet<&str> = targets.iter().map(String::as_str).collect();
+    let mut newest: BTreeMap<(String, String), (i64, String)> = BTreeMap::new();
+    for b in rows.iter() {
+        let (commit, fact, giver, signal) = (
+            strings(b, "commit_id"),
+            strings(b, "fact_id"),
+            strings(b, "giver"),
+            strings(b, "signal"),
+        );
+        let at = timestamps(b, "recorded_at");
+        for i in 0..b.num_rows() {
+            if !wanted.contains(fact[i].as_str()) || !vis.committed.contains(&commit[i]) {
+                continue;
+            }
+            let t = at[i].unwrap_or_default();
+            let key = (fact[i].clone(), crate::auth::norm_id(&giver[i]));
+            if newest.get(&key).is_some_and(|(seen, _)| *seen >= t) {
+                continue;
+            }
+            newest.insert(key, (t, signal[i].clone()));
+        }
+    }
+    let me = crate::auth::norm_id(me);
+    let mut out: HashMap<String, (usize, usize, Option<String>)> = HashMap::new();
+    for ((target, giver), (_, signal)) in newest {
+        let v = out.entry(target).or_default();
+        match signal.as_str() {
+            "positive" => v.0 += 1,
+            _ => v.1 += 1,
+        }
+        if giver == me {
+            v.2 = Some(signal);
+        }
+    }
+    Ok(out)
 }
 
 /// A person's newest vote on a fact or skill: when, its signal, its reason, and the episodes it was given on.

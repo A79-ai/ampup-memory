@@ -173,13 +173,28 @@ pub async fn run(
     let from = after.map_or(0, |a| shown.partition_point(|v| order(v) <= a));
     let to = page.map_or(shown.len(), |n| (from + n).min(shown.len()));
     let next = (to < shown.len()).then(|| cursor(shown[to - 1]));
-    let lessons: Vec<Value> = shown[from..to]
+    let mut lessons: Vec<Value> = shown[from..to]
         .iter()
         .map(|v| match trail {
             Some(n) => cut_trails(v, n),
             None => (*v).clone(),
         })
         .collect();
+    // Each lesson's votes, read now (a vote is never kept with the lessons): how many said it helped and didn't, and
+    // the reader's own.
+    let target = |v: &Value| {
+        let key = v["key"].as_str().unwrap_or_default();
+        format!(
+            "advice:{}",
+            crate::feedback::advice_doc(key, v["owner"].as_str().unwrap_or_default())
+        )
+    };
+    let targets: Vec<String> = lessons.iter().map(target).collect();
+    let votes = crate::feedback::advice_votes(store, session.scope(), &me, &targets).await?;
+    for v in &mut lessons {
+        let (up, down, mine) = votes.get(&target(v)).cloned().unwrap_or_default();
+        v["votes"] = json!({"up": up, "down": down, "mine": mine});
+    }
     Ok(json!({
         "reader": {"user": reader.who.user(), "everyone": reader.every_session},
         "people": full.owners,
@@ -1145,6 +1160,13 @@ fn lesson(
     // What last wrote the note, beside its date (`learned_at`, that write's version).
     if let Some(w) = &l.wrote {
         v["wrote"] = json!({"by": w.by, "at": w.at, "runs": w.runs});
+    }
+    // What people did to it by hand: who edited, restored, shared or removed it, when, and why.
+    if !l.edits.is_empty() {
+        v["edits"] = json!(l.edits);
+    }
+    if l.held {
+        v["held"] = json!(true);
     }
     Some(v)
 }

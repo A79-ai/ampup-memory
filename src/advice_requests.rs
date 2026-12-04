@@ -66,6 +66,9 @@ pub struct Request {
     /// `write`: the team note an admin writes, or takes out ([`crate::advice::write_admin`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<crate::advice::AdminNote>,
+    /// `write`: the note is the asker's own (`edit_own_advice`), written in their space, not the team's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
 }
 
 /// How often the writer looks for queued requests: `AMPUP_MEMORY_ADVICE_REQUESTS_SECS`, default 30.
