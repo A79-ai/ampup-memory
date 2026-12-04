@@ -1371,3 +1371,20 @@
     transform: scale(1);
   }
 }
+
+/* The Playground on its own (MemoryPlayground): a box of its own height on the host's page, the conversation
+   scrolling inside it. */
+.memory-playground {
+  display: block;
+  height: 100%;
+  .memory,
+  .pane {
+    height: 100%;
+  }
+  .pane {
+    overflow: hidden;
+  }
+  .pane-inner.pane-fill {
+    padding: 0;
+  }
+}

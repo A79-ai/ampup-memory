@@ -163,8 +163,17 @@ export function Agent({
   connect,
   teams = [],
   onScope,
+  heading = true,
+  settings = true,
+  onAnswer,
 }: {
   sel: Selection;
+  /** Its own title and line: off where the host's page names it already (a first run's "Ask a question"). */
+  heading?: boolean;
+  /** Whether the settings rail starts open, where this reader hasn't opened or closed it before. */
+  settings?: boolean;
+  /** Told each time the conversation's own settings answer a question (not a compared arm's). */
+  onAnswer?: () => void;
   onFocus?: (f: Focus) => void;
   /** The teams whose memory the reader may ask, besides the org's own: the namespaces a question is scoped to. */
   teams?: string[];
@@ -194,9 +203,10 @@ export function Agent({
   // The settings rail, open unless this reader closed it (kept in this browser).
   const [rail, setRail] = useState(() => {
     try {
-      return localStorage.getItem(RAIL_KEY) !== "closed";
+      const kept = localStorage.getItem(RAIL_KEY);
+      return kept ? kept !== "closed" : settings;
     } catch {
-      return true;
+      return settings;
     }
   });
   const showRail = (open: boolean) => {
@@ -300,7 +310,10 @@ export function Agent({
             retry: retryable(e),
           }) as Result,
       )
-      .then(set);
+      .then((r) => {
+        set(r);
+        if (r.status === "ok" && key === PRIMARY) onAnswer?.();
+      });
   };
 
   const ask = (question: string) => {
@@ -431,13 +444,15 @@ export function Agent({
 
   return (
     <div className="pg" ref={root}>
-      <header className="pg-head">
-        <h1 className="pg-title">Playground</h1>
-        <p className="pg-sub">
-          Chat with your memory as an agent would, or search it. Every answer shows the tool calls
-          behind it.
-        </p>
-      </header>
+      {heading && (
+        <header className="pg-head">
+          <h1 className="pg-title">Playground</h1>
+          <p className="pg-sub">
+            Chat with your memory as an agent would, or search it. Every answer shows the tool calls
+            behind it.
+          </p>
+        </header>
+      )}
       <div className={`pg-body ${rail ? "" : "pg-body-full"}`}>
         <section className="pg-main" aria-label="Playground">
           <div className="pg-bar">

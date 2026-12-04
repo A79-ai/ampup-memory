@@ -1615,6 +1615,77 @@ export function MemoryStudio({
   );
 }
 
+export interface MemoryPlaygroundProps {
+  /** How it reaches the memory, as `MemoryStudio`'s. */
+  transport: Transport;
+  /** The org whose memory is asked. */
+  org: string;
+  /** What it calls the org to people; the org's name unless given. */
+  orgLabel?: string;
+  /** Light, dark, or the system's (`system`). */
+  theme?: "light" | "dark" | "system";
+  /** Where the host connects a source and an agent, for an empty memory's first step. */
+  connect?: { sources?: string; agents?: string };
+  /** The page that shows the whole Studio: what an answer cites opens there, at its own view. */
+  studio?: string;
+  /** Its own "Playground" title and line, off where the host's page names it already. */
+  heading?: boolean;
+  /** Whether the settings rail starts open, where this reader hasn't opened or closed it before. */
+  settings?: boolean;
+  /** Told each time a question is answered. */
+  onAnswer?: () => void;
+}
+
+/**
+ * The Playground on its own, for a host's page that is not the Studio (a first run's "Ask a question"): the same
+ * conversation, settings, comparison and cited answers as the Studio's Ask, without its sections. What an answer
+ * cites opens in the Studio at `studio`.
+ */
+export function MemoryPlayground({
+  transport,
+  org,
+  orgLabel,
+  theme = "system",
+  connect,
+  studio,
+  heading = true,
+  settings = true,
+  onAnswer,
+}: MemoryPlaygroundProps) {
+  setTransport(transport);
+  const [caps, setCaps] = useState<{ of: Transport; org: string; caps: Resolved } | null>(null);
+  useEffect(() => {
+    let live = true;
+    void probe(transport, { org }).then((c) => live && setCaps({ of: transport, org, caps: c }));
+    return () => {
+      live = false;
+    };
+  }, [transport, org]);
+  const can: Resolved = caps?.of === transport && caps.org === org ? caps.caps : given(transport);
+  const sel = useMemo<Selection>(() => ({ org }), [org]);
+  const root = { className: "memory-studio memory-playground", "data-studio-theme": theme };
+  return (
+    <Frame root={root} write={can.write} label={orgLabel}>
+      <div className="memory">
+        <div className="pane">
+          <div className="pane-inner pane-fill">
+            <Agent
+              sel={sel}
+              heading={heading}
+              settings={settings}
+              onAnswer={onAnswer}
+              connect={connect}
+              onFocus={(f) => {
+                if (studio) location.assign(`${studio}${toHash(f)}`);
+              }}
+            />
+          </div>
+        </div>
+      </div>
+    </Frame>
+  );
+}
+
 /** Which parts a question uses, as its link spells them: `f` facts, `a` advice, `e` episodes. */
 function partsOf(letters: string | undefined): AskParts {
   if (!letters) return ALL_PARTS;
