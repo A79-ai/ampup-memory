@@ -1768,8 +1768,8 @@ pub fn memory_report() -> String {
         crate::metrics::sized_part(holder, bytes);
     }
     // The index cache's own count beside the session's measured size (index and metadata caches together): the
-    // weight it holds against its capacity, by kind, and of it what vector partitions reserve that Lance doesn't
-    // count.
+    // weight it holds against its capacity, by kind, and of it what vector partitions hold that Lance doesn't count
+    // (their structures, and an IVF_SQ partition's room it couldn't give back).
     let index = INDEX_CACHE
         .read()
         .unwrap()
@@ -1779,8 +1779,8 @@ pub fn memory_report() -> String {
             let [vector, state, fts, scalar, other] = h.by_kind.map(|b| b >> 20);
             format!(
                 " (index {} of {} MB in {} entries: vector {vector} MB ({} partitions, largest {} MB, {} MB of it \
-                 reserved), vector states {state} MB, fts {fts} MB, scalar {scalar} MB, other {other} MB; {} entries \
-                 ({} MB) evicted since start)",
+                 not counted by Lance), vector states {state} MB, fts {fts} MB, scalar {scalar} MB, other {other} MB; \
+                 {} entries ({} MB) evicted since start)",
                 h.weight >> 20,
                 h.capacity >> 20,
                 h.entries,
