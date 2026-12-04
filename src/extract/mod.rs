@@ -3342,10 +3342,11 @@ async fn run_with(
     let mut reconciling: Option<(std::collections::HashSet<String>, bool)> = None;
     let mut done = Run::default();
     let mut tried = std::collections::HashSet::new();
-    // A run starts with a batch of what is read at once and doubles it up to 50: a batch commits only when the last of
-    // it is read and judged, so what lands at once (a first index's sessions) shows as read a batch at a time from the
-    // first minute, not all together at the end, and a backlog of thousands still goes 50 at a time.
-    let mut batch = ex.parallel(*PARALLEL).clamp(1, 50);
+    // A run starts with a batch of 4 (fewer where fewer are read at once) and doubles it up to 50: a batch commits only
+    // when the last of it is read and judged, so what lands at once (a first index's sessions) shows as read a few at a
+    // time from the first minute, not as one round of everything read in parallel, and a backlog of thousands still
+    // goes 50 at a time.
+    let mut batch = ex.parallel(*PARALLEL).clamp(1, 4);
     while done.episodes + done.failed < limit {
         let want = (limit - done.episodes - done.failed).min(ex.chunk(batch));
         batch = (batch * 2).min(50);
