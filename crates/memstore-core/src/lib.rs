@@ -14848,7 +14848,8 @@ fn extractions_schema() -> Result<Schema> {
         ("extractor", true, PrimitiveType::String),
         ("facts", true, PrimitiveType::Long),
         ("recorded_at", true, PrimitiveType::Timestamptz),
-        // What the read cost, as the model's API counted it (reads since costs were kept).
+        // What the read cost, as the model's API counted it (reads since costs were kept). Like `recorded_at`, kept in
+        // storage only: the table cache doesn't hold it, as no reader of the cached records reads it ([`coded`]).
         ("input_tokens", false, PrimitiveType::Long),
         ("output_tokens", false, PrimitiveType::Long),
     ])

@@ -12,8 +12,9 @@
 //! every search), and one pass over their `occurred_at` column (or `recorded_at`, [`Clock`]) picks the window.
 //! Whether an episode was read for facts is the extractions table's: each read an extraction commits names its
 //! episode. Those rows are indexed by episode once per version of the table and kept, so a call looks up only the
-//! episodes in its window. Only the listed episodes (at most [`Ask::list`]) are read, for their titles, once per
-//! server: an episode's id is its text's hash.
+//! episodes in its window: the index holds where each episode's rows are (16 bytes a row), and the rows themselves,
+//! already held by the table cache, say which episode and commit, never copied. Only the listed episodes (at most
+//! [`Ask::list`]) are read, for their titles, once per server: an episode's id is its text's hash.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -245,9 +246,7 @@ pub async fn of(
                 seen.insert(keys[1].clone());
             }
         }
-        let done = read
-            .get(e)
-            .is_some_and(|commits| commits.iter().any(|c| vis.committed.contains(c)));
+        let done = read.read(e, &vis.committed);
         let k = kinds.entry(kind.clone()).or_insert_with(|| Kind {
             kind,
             ..Default::default()
@@ -278,25 +277,63 @@ pub async fn of(
     Ok(out)
 }
 
-/// Per namespace, the extractions table's rows as last indexed, and the commits each episode was read for facts in.
-type ReadIndex = HashMap<String, (Arc<Vec<RecordBatch>>, Arc<HashMap<String, Vec<String>>>)>;
+/// Per namespace, the extractions table's rows as last indexed, and where in them each read for facts lies.
+type ReadIndex = HashMap<String, Arc<Reads>>;
 static READ: LazyLock<Mutex<ReadIndex>> = LazyLock::new(Default::default);
 
 /// What the skills compiler's reads are recorded as ([`crate::compile::compiler_id_with`]).
 const COMPILER: &str = "compile:";
 
-/// The commits in which each episode of `ns` was read for facts: a read an extraction recorded (none found is a read
-/// too), not a failed try, and not the skills compiler's, which reads episodes for skills, not facts. A read counts
-/// where its commit is committed in the session asked about.
-async fn read_for_facts(store: &Store, ns: &str) -> Result<Arc<HashMap<String, Vec<String>>>> {
-    let rows = store.side_rows(ns, EXTRACTIONS).await?;
-    if let Some((held, index)) = READ.lock().unwrap().get(ns)
-        && Arc::ptr_eq(held, &rows)
-    {
-        return Ok(index.clone());
+/// The reads for facts the extractions table records: a read an extraction recorded (none found is a read too), not
+/// a failed try, and not the skills compiler's, which reads episodes for skills, not facts. Each as its row's place
+/// in `rows` (batch, row), by a hash of its episode, in order: an episode's rows are found by a binary search, and its
+/// id and commits read from the rows as the table cache holds them. A large org's 1.2M records were held as a map of
+/// every episode's id to its commits' ids, each string copied out of the cached rows (about 370 bytes an episode).
+struct Reads {
+    rows: Arc<Vec<RecordBatch>>,
+    at: Vec<(u64, u32, u32)>,
+}
+
+impl Reads {
+    /// Whether `episode` was read for facts in a commit `committed` holds.
+    fn read(&self, episode: &str, committed: &crate::shared::LayeredSet<String>) -> bool {
+        let h = episode_hash(episode);
+        let from = self.at.partition_point(|(k, _, _)| *k < h);
+        self.at[from..]
+            .iter()
+            .take_while(|(k, _, _)| *k == h)
+            .any(|&(_, b, i)| {
+                let b = &self.rows[b as usize];
+                let (Some(ep), Some(commit)) =
+                    (crate::text(b, "episode_id"), crate::text(b, "commit_id"))
+                else {
+                    return false;
+                };
+                let i = i as usize;
+                ep.value(i) == episode && committed.contains(commit.value(i))
+            })
     }
-    let mut index: HashMap<String, Vec<String>> = HashMap::new();
-    for b in rows.iter() {
+}
+
+/// An episode's place in [`Reads`]: a hash of its id, the same in every call of the process.
+fn episode_hash(episode: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    episode.hash(&mut h);
+    h.finish()
+}
+
+/// The reads for facts of `ns`'s episodes ([`Reads`]), indexed once per version of its extractions table. A read
+/// counts where its commit is committed in the session asked about.
+async fn read_for_facts(store: &Store, ns: &str) -> Result<Arc<Reads>> {
+    let rows = store.side_rows(ns, EXTRACTIONS).await?;
+    if let Some(held) = READ.lock().unwrap().get(ns)
+        && Arc::ptr_eq(&held.rows, &rows)
+    {
+        return Ok(held.clone());
+    }
+    let mut at: Vec<(u64, u32, u32)> = vec![];
+    for (n, b) in rows.iter().enumerate() {
         // Read as the table cache holds them: the commit, episode and extractor coded ([`crate::coded`]).
         let (Some(commit), Some(ep), Some(by), Some(facts)) = (
             crate::text(b, "commit_id"),
@@ -307,23 +344,28 @@ async fn read_for_facts(store: &Store, ns: &str) -> Result<Arc<HashMap<String, V
             continue;
         };
         let facts = facts.as_primitive::<Int64Type>();
+        // The row before, kept: one read's rows side by side (one per extractor) name the same episode and commit.
+        let mut last: Option<usize> = None;
         for i in 0..b.num_rows() {
             if by.value(i).starts_with(COMPILER)
                 || (!facts.is_null(i) && facts.value(i) == FAILED_TRY)
             {
                 continue;
             }
-            let commits = index.entry(ep.value(i).to_string()).or_default();
-            if !commits.iter().any(|c| c == commit.value(i)) {
-                commits.push(commit.value(i).to_string());
+            if last
+                .is_some_and(|l| ep.value(l) == ep.value(i) && commit.value(l) == commit.value(i))
+            {
+                continue;
             }
+            last = Some(i);
+            at.push((episode_hash(ep.value(i)), n as u32, i as u32));
         }
     }
-    let index = Arc::new(index);
-    READ.lock()
-        .unwrap()
-        .insert(ns.to_string(), (rows, index.clone()));
-    Ok(index)
+    at.sort_unstable();
+    at.shrink_to_fit();
+    let reads = Arc::new(Reads { rows, at });
+    READ.lock().unwrap().insert(ns.to_string(), reads.clone());
+    Ok(reads)
 }
 
 /// What an episode is called, read from its body ([`title`]).
