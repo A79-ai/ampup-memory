@@ -5384,6 +5384,41 @@ fn keep_warm_idle() -> Duration {
         .map_or(Duration::from_secs(1800), Duration::from_secs)
 }
 
+/// Whether `scope` is an org's (or a team's) the directory no longer has, or one being purged: read before the org was
+/// deleted, it would otherwise be loaded, and fail to load, every round until it idled out of [`State::read_at`].
+fn gone(dir: &crate::people::directory::Directory, scope: &Scope) -> bool {
+    let Some(name) = scope.org_name().filter(|o| *o != crate::DEFAULT_ORG) else {
+        return false;
+    };
+    if dir.purging.contains(name) {
+        return true;
+    }
+    match dir.orgs.get(name) {
+        None => true,
+        Some(org) => scope
+            .team_name()
+            .is_some_and(|t| !org.teams.contains_key(t)),
+    }
+}
+
+/// The scopes in [`State::read_at`] less those [`gone`] from the directory this server holds, which are forgotten
+/// there. A server that serves one scope (no directory) keeps them all, as does one whose directory can't be read.
+async fn forget_gone(st: &State, store: &Store) {
+    if st.fixed() {
+        return;
+    }
+    let Ok(folded) = store.directory_behind().await else {
+        return;
+    };
+    st.read_at.lock().unwrap().retain(|s, _| {
+        let keep = *s == st.scope || !gone(&folded.dir, s);
+        if !keep {
+            eprintln!("keep-warm: {s} is no longer in the directory, and isn't kept warm");
+        }
+        keep
+    });
+}
+
 /// The tables Studio's Home reads that no search reads, so [`keep_warm`] never reloads them: the facts' rows (the
 /// root's counts, the week, the dream's decisions and the proposals each read them whole) and the aggregates.
 const HOME_TABLES: [&str; 2] = [crate::FACTS, crate::AGGREGATES];
@@ -5404,6 +5439,7 @@ async fn keep_tables_fresh(st: Arc<State>) {
         let hard = st.store.read().unwrap().hard_staleness();
         tokio::time::sleep(hard / 6).await;
         let store = st.store.read().unwrap().clone();
+        forget_gone(&st, &store).await;
         let mut scopes: Vec<Scope> = vec![st.scope.clone()];
         {
             let idle = keep_warm_idle();
@@ -5457,6 +5493,7 @@ async fn keep_warm(st: Arc<State>) {
         churning = search::index_cache_full() && (churning || evicted_now > evicted_at);
         evicted_at = evicted_now;
         let store = st.store.read().unwrap().clone();
+        forget_gone(&st, &store).await;
         let mut scopes: Vec<Scope> = vec![st.scope.clone()];
         {
             let idle = keep_warm_idle();
