@@ -157,6 +157,7 @@ fn question_item() -> Shape {
         ("tokens", Num),
         ("call", Text(900)),
         ("took", Text(900)),
+        ("tools", Shape::list(30, Text(160))),
     ])
 }
 
@@ -170,6 +171,8 @@ fn questions_answer() -> Shape {
         ("question", Text(300)),
         ("holds", Text(10)),
         ("quote", Text(300)),
+        ("remedy", Text(10)),
+        ("better", Text(300)),
     ]);
     Obj(vec![("labels", Shape::list(MAX_QUESTIONS, label))])
 }

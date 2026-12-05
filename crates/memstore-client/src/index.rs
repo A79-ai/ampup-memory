@@ -2562,6 +2562,8 @@ const TOOK_CALLS: usize = 3;
 /// The calls one labelling reads: the costliest of each tool first, a few a tool, so one busy tool doesn't fill it.
 const QUESTIONS_MAX: usize = 60;
 const QUESTIONS_PER_TOOL: usize = 15;
+/// The connector's tools a label may name as the better call, most used first.
+const OTHER_TOOLS_MAX: usize = 30;
 /// The type names a label reuses where one fits, so that two connectors' answers about one thing group together:
 /// the built-in schemas' own.
 const KNOWN_TYPES: &str = "person, team, project, account, deal, contact, lead, meeting, commitment, objection, \
@@ -2614,6 +2616,26 @@ fn questions_asked(sessions: &[Session]) -> (Vec<Value>, Vec<Asked>, (usize, u64
     for s in sessions {
         named.extend(s.servers.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
+    // Every tool the agents used on each server, its calls and tokens: what a cheaper call could be.
+    let mut used: HashMap<&str, HashMap<&str, (u64, u64)>> = HashMap::new();
+    for c in sessions.iter().flat_map(|s| &s.calls) {
+        if let Some((server, tool)) = mcp_parts(&c.tool) {
+            let e = used.entry(server).or_default().entry(tool).or_default();
+            e.0 += 1;
+            e.1 += c.tok;
+        }
+    }
+    let tools_of = |server: &str| -> Vec<String> {
+        let mut t: Vec<(&str, (u64, u64))> = used
+            .get(server)
+            .map(|m| m.iter().map(|(k, v)| (*k, *v)).collect())
+            .unwrap_or_default();
+        t.sort_by_key(|(k, (n, _))| (std::cmp::Reverse(*n), *k));
+        t.into_iter()
+            .take(OTHER_TOOLS_MAX)
+            .map(|(k, (n, tok))| format!("{k} ({n} calls, {} tok each)", tok / n.max(1)))
+            .collect()
+    };
     let mut all: Vec<(usize, &Call)> = sessions
         .iter()
         .enumerate()
@@ -2636,6 +2658,7 @@ fn questions_asked(sessions: &[Session]) -> (Vec<Value>, Vec<Asked>, (usize, u64
             "id": format!("q{}", items.len() + 1), "connector": connector, "tool": tool, "tokens": c.tok,
             "call": mask_emails(&clip(&redact(&c.sample), 900)),
             "took": mask_emails(&clip(&redact(&c.took), 900)),
+            "tools": tools_of(server),
         }));
         from.push(Asked {
             session: i,
@@ -2660,7 +2683,12 @@ names of people, customers or values; `holds`, `days` when that answer stays tru
 changes by the minute or the call did something rather than looked something up; `quote`, 3 to 12 words copied \
 exactly from `took` or from the call that show what was taken. Give calls that answer the same question the same \
 type and field, across tools and connectors. Leave out an item the agent took nothing from. Never invent a value; \
-never a secret.";
+never a secret. Then say how to stop paying for it: `remedy`, `facts` when the answer holds for days and the memory \
+should keep it (read once from the source, served after), or `call` when another of the connector's `tools` (each \
+with how often the agents used it and what it returned on average) gets the same answer for much less: a search, a \
+filter, a count or a narrower query instead of reading or listing everything. With `call`, `better` names that tool \
+first, then in one line how to call it (which filter or query); with `facts`, `better` is empty. Prefer `call` when \
+the answer changes by the minute.";
 
 /// What the model is asked, to label `asked` (the costly calls) with the question each answered.
 pub fn questions_prompt(asked: &[Value]) -> Result<String> {
@@ -2673,10 +2701,11 @@ pub fn questions_prompt(asked: &[Value]) -> Result<String> {
 
 pub fn questions_schema() -> Value {
     json!({"type": "object", "required": ["labels"], "properties": {"labels": {"type": "array", "items": {
-        "type": "object", "required": ["id", "type", "field", "question", "holds", "quote"],
+        "type": "object", "required": ["id", "type", "field", "question", "holds", "quote", "remedy", "better"],
         "properties": {"id": {"type": "string"}, "type": {"type": "string"}, "field": {"type": "string"},
             "question": {"type": "string"}, "holds": {"type": "string", "enum": ["days", "no"]},
-            "quote": {"type": "string"}}}}}})
+            "quote": {"type": "string"}, "remedy": {"type": "string", "enum": ["facts", "call"]},
+            "better": {"type": "string"}}}}}})
 }
 
 /// `s` as a schema name: lower case, words joined by `_`, at most 40 characters, or None where it has no letters.
@@ -2695,6 +2724,9 @@ fn ident(s: &str) -> Option<String> {
 #[derive(Default)]
 struct Asking {
     question: String,
+    /// Calls better kept as facts, and the cheaper calls named for the rest, each by how often it came.
+    facts: usize,
+    better: BTreeMap<String, usize>,
     tools: BTreeSet<String>,
     sessions: BTreeSet<usize>,
     calls: usize,
@@ -2733,11 +2765,25 @@ fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usi
         if !labelled.insert(i) {
             continue;
         }
-        if l["holds"] != "days" {
+        let f = &from[i];
+        // A better call counts only where it names another of the connector's tools the agents used.
+        let better = l["better"].as_str().unwrap_or_default().trim();
+        let named_tool = better
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .next()
+            .unwrap_or_default();
+        let call = l["remedy"] == "call"
+            && named_tool != f.tool
+            && asked[i]["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|t| t.split(' ').next() == Some(named_tool));
+        if l["holds"] != "days" && !call {
             passing += 1;
             continue;
         }
-        let f = &from[i];
         let e = by
             .entry((f.connector.clone(), format!("{ty}.{field}")))
             .or_insert_with(|| Asking {
@@ -2749,6 +2795,18 @@ fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usi
                     .collect(),
                 ..Default::default()
             });
+        if call {
+            // Less the usage the prompt showed beside the tool's name, where the model copied it.
+            let said = match (better.find(" ("), better.find(" tok each)")) {
+                (Some(a), Some(b)) if a < b => format!("{}{}", &better[..a], &better[b + 10..]),
+                _ => better.to_string(),
+            };
+            *e.better
+                .entry(said.chars().take(200).collect())
+                .or_default() += 1;
+        } else {
+            e.facts += 1;
+        }
         e.tools.insert(f.tool.clone());
         e.sessions.insert(f.session);
         e.calls += 1;
@@ -2757,8 +2815,18 @@ fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usi
     let mut rows: Vec<Value> = by
         .into_iter()
         .map(|((connector, key), a)| {
+            let call = a.better.values().sum::<usize>() > a.facts;
+            let better = call
+                .then(|| {
+                    a.better
+                        .iter()
+                        .max_by_key(|(_, n)| **n)
+                        .map(|(b, _)| b.clone())
+                })
+                .flatten();
             json!({"connector": connector, "key": key, "question": a.question, "tools": a.tools,
-                   "sessions": a.sessions.len(), "calls": a.calls, "tokens": a.tok})
+                   "sessions": a.sessions.len(), "calls": a.calls, "tokens": a.tok,
+                   "remedy": if call { "call" } else { "facts" }, "better": better})
         })
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r["tokens"].as_u64().unwrap_or(0)));
@@ -3057,6 +3125,10 @@ fn say_questions(q: &Value) {
             r["key"].as_str().unwrap_or_default(),
             r["question"].as_str().unwrap_or_default()
         );
+        match r["better"].as_str() {
+            Some(b) => println!("{:>38}instead: {b}", ""),
+            None => println!("{:>38}keep as facts", ""),
+        }
     }
 }
 
