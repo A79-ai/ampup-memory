@@ -980,6 +980,8 @@
     font-size: var(--t-sm);
     color: var(--muted);
     line-height: 1.5;
+    /* A long unbroken quote (a URL, a command) wraps inside the fact, never widening the page. */
+    overflow-wrap: anywhere;
   }
   .quote::before {
     content: "";
@@ -1043,6 +1045,10 @@
   }
   details.history[open] .icon-chevron {
     transform: rotate(90deg);
+  }
+  /* A folded group inside an open one keeps its own chevron closed. */
+  details.history:not([open]) > summary .icon-chevron {
+    transform: none;
   }
 
   /* Episodes */
@@ -1889,7 +1895,18 @@
   .layout-body {
     padding: var(--s4) var(--s5);
     display: grid;
+    /* One column as wide as the card: a long unbroken line (a command) wraps, never widening the page. */
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--s4);
+  }
+  .layout-note {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .layout-note > summary {
+    display: flex;
+    align-items: center;
+    gap: var(--s1);
   }
   .layout-who {
     display: flex;
@@ -1954,6 +1971,22 @@
   .layout-note ul {
     margin: var(--s1) 0 0;
     padding-left: var(--s5);
+  }
+  /* Chips, badges, amounts and dates sit side by side; only words read as a list. */
+  .layout-note ul:not(.layout-values-text):not(.layout-values-string) {
+    list-style: none;
+    padding-left: var(--s4);
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s1) var(--s2);
+  }
+  .layout-note > .unset {
+    display: block;
+    margin-top: var(--s1);
+    padding-left: var(--s4);
+  }
+  .layout-fields > .card {
+    margin-bottom: var(--s5);
   }
   .layout-why {
     margin-left: auto;

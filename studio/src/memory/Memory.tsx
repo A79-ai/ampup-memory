@@ -35,6 +35,7 @@ import {
 import { AdvicePage } from "../studio/AdvicePage";
 import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
+import { FactsPage } from "../studio/FactsPage";
 import { Trace } from "../studio/Trace";
 import {
   NAVIGATE,
@@ -77,6 +78,7 @@ import "../theme.css";
 //   #/not-answered              Not answered  #/conversation/<entry>/<view>  a conversation's trace, its filter
 //   #/review/<proposal>         Review (owner review: the inbox, or one proposal)
 //   #/graph/<entity>            Graph (the entities and their links, one picked)
+//   #/facts/<type>/<key>        Facts (every entity with how many facts it holds, one picked)
 //   #/held                      Waiting (what paired apps asked a local memory to remember, held for approval)
 //                               (People onwards: the org's admins')
 // After the view, its options as a query (`#/not-answered?days=7&open=<entry>`: hashOptions.ts): its window, the
@@ -177,6 +179,8 @@ function toHash(f: Focus | null): string {
       return at("review", encodeURIComponent(f.proposal ?? ""));
     case "graph":
       return at("graph", encodeURIComponent(f.entity ?? ""));
+    case "facts":
+      return at("facts", f.entity ? enc(f.entity) : "");
     case "held":
       return at("held");
   }
@@ -242,6 +246,8 @@ function fromHash(hash: string): Focus | null {
       };
     case "graph":
       return { kind: "graph", entity: decodeURIComponent(rest) || undefined };
+    case "facts":
+      return { kind: "facts", entity: segs.length ? segs : undefined };
     case "held":
       return { kind: "held" };
     case "ask": {
@@ -291,6 +297,7 @@ type Section =
   | "review"
   | "explorer"
   | "graph"
+  | "facts"
   | "search"
   | "ask"
   | "sessions"
@@ -308,6 +315,7 @@ const ADMIN: Section[] = ["people", "gaps", "branches", "owners"];
  */
 const SHOWS_SCHEMA: ReadonlySet<Section> = new Set([
   "explorer",
+  "facts",
   "search",
   "review",
   "schema",
@@ -369,6 +377,7 @@ function sectionOf(f: Focus | null, start: Section): Section {
       return "ask";
     case "review":
     case "graph":
+    case "facts":
       return f.kind;
     case "skill":
       // A skill under `skills/` is the Skills page's; one elsewhere (a piece of advice under `advice/`), or one
@@ -445,6 +454,14 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         to: { kind: "graph" },
         reads: true,
         hide: true,
+      },
+      // What the memory knows, rolled up by the entity it is about: each with how many facts it holds, one read.
+      {
+        id: "facts",
+        label: "Facts",
+        icon: "entity",
+        to: { kind: "facts" },
+        reads: true,
       },
       // Facts (a search) and Look up (a question through the agent tools): one page, two modes.
       {
@@ -1045,6 +1062,27 @@ export function MemoryStudio({
       <Frame root={root} write={can.write} label={orgLabel}>
         {nav}
         <section className="studio-goals">{handover}</section>
+      </Frame>
+    );
+  }
+
+  // Facts: every entity the reader may read, with how many facts it holds, one picked and read beside the list.
+  if (section === "facts") {
+    return (
+      <Frame root={root} write={can.write} label={orgLabel}>
+        {nav}
+        <section className="studio-goals">
+          <FactsPage
+            key={memoryKey}
+            sel={sel}
+            admin={admin}
+            me={me?.user}
+            schema={schema?.types}
+            entity={focus?.kind === "facts" ? focus.entity : undefined}
+            onPick={(entity) => go({ kind: "facts", entity })}
+            onFocus={go}
+          />
+        </section>
       </Frame>
     );
   }
