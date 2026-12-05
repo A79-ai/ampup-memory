@@ -1158,9 +1158,12 @@ pub async fn list_where(
     let view = store.lagging_view(scope, MAIN).await?;
     crate::phases::mark("qa_log view");
     let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
+    crate::phases::mark("qa_log rows");
     let (decoded, picks) = {
         // One decode and one pass of a scope's log at a time ([`turn`]); the listing below only shares what they hold.
+        // Marked once held: the wait for it (the scope's other lists ahead) apart from the decode and the pass.
         let _turn = turn(scope).await;
+        crate::phases::mark("qa_log turn held");
         let decoded = decoded(store, scope, rows).await?;
         // A pass over every row of the log, 0.8 s on staging ampup's 83k: off the async workers
         // ([`crate::running::cpu`]).

@@ -205,37 +205,15 @@ pub async fn recent(store: &Store, scope: &Scope, user: &str, except: &str) -> V
             && !automated(l)
             && !discarded(l)
     };
-    // Their sessions held for the next flush: a held row stands over the log's, so the log's row of one is read
-    // whatever it says.
-    let (server, ns) = (store.server_id(), scope.namespace());
-    let held = || -> std::collections::HashSet<String> {
-        BUFFER
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|((s, n, _), h)| *s == server && *n == ns && h.l.asker == user)
-            .map(|((_, _, id), _)| id.clone())
-            .collect()
-    };
-    // Only their sessions are copied out of the log, not every row of it (83k on a busy deployment), and of those
-    // only the ones it would list (a busy person's every session was copied, 0.2-0.4 s a start), but for the held.
-    // One held only since is read again whatever it says: all of theirs, as rarely as one lands meanwhile.
-    let before = held();
+    // Only their sessions are copied out of the log, not every row of it (83k on a busy deployment): every one of
+    // theirs, as a held row (one held for the next flush) stands over the log's, so the log's row of one is read
+    // whatever it says, and one held only while the log is read is held too. The entries are shared, not copied
+    // ([`crate::qa_log::list`]): one read of them all, rather than of those it would list and of all of them again
+    // whenever one was held meanwhile (each read waits its turn behind the scope's others, seconds on a busy server).
     let read = list_where(store, scope, |l| {
-        l.kind.as_deref() == Some(KIND)
-            && l.asker == user
-            && (listed(l) || before.contains(&l.answer_id))
+        l.kind.as_deref() == Some(KIND) && l.asker == user
     })
     .await;
-    let read = match read {
-        Ok(_) if !held().is_subset(&before) => {
-            list_where(store, scope, |l| {
-                l.kind.as_deref() == Some(KIND) && l.asker == user
-            })
-            .await
-        }
-        read => read,
-    };
     let all = match read {
         Ok(a) => a,
         Err(e) => {
@@ -532,6 +510,7 @@ pub(crate) fn requests(body: &str) -> Vec<Ask> {
 /// with [`opened`], or drops it with [`abandon`]. A `backfill` session (one sent long after it ran, [`BACKFILL`]) has
 /// no day's most; any other counts against the day's most entries and sessions, which backfilled ones never count
 /// toward.
+#[allow(clippy::too_many_arguments)]
 pub async fn start(
     store: &Store,
     scope: &Scope,
@@ -540,6 +519,7 @@ pub async fn start(
     args: &Value,
     named: Option<&str>,
     backfill: bool,
+    today: Option<Read>,
 ) -> Result<Logged> {
     // The mark is the server's to give: a caller naming its harness `…:backfill` is not one.
     // Cut first, then the mark taken out: cutting after could leave one (`x:backfillzzz` cut to `x:backfill`).
@@ -568,11 +548,20 @@ pub async fn start(
     // Only the named id's entry and this person's sessions of the last day are read ([`crate::qa_log::list_where`]):
     // no other is counted below, and every row of a session holds when it started. A busy person's every session was
     // copied out of the log, 0.2-0.4 s a start.
-    let all = crate::qa_log::list_where(store, scope, None, |l| {
+    let ours = |l: &Logged| {
         named == Some(l.answer_id.as_str())
             || (l.kind.as_deref() == Some(KIND) && l.asker == who.user() && l.asked_at >= since)
-    })
-    .await?;
+    };
+    // The start's own read of the log, [`open_in_thread`]'s, where it read them (all of this person's sessions of
+    // the last day, from a moment before) and no flush has taken a row from the buffer to the log since (one may
+    // still between this read and the buffer's below, as when the log is read here): the log isn't read again.
+    let today = today.filter(|r| {
+        named.is_none() && r.settled == SETTLED.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    let all = match today {
+        Some(read) => read.log.into_iter().filter(|l| ours(l)).collect(),
+        None => crate::qa_log::list_where(store, scope, None, ours).await?,
+    };
     // A named id is new: one the log has (anyone's, of any kind) is never taken over.
     if let Some(n) = named
         && all.iter().any(|l| l.answer_id == n)
@@ -734,7 +723,8 @@ pub async fn opened(
 /// session `who` named `id` (a harness's own session id, say), opened now if it isn't yet. A name is its caller's
 /// own: kept as the name and a hash of who named it, so no one else naming it reaches or takes it. A session someone
 /// else opened is left alone, and [`find`] refuses the caller. One opened `backfill` (at the end of a session sent
-/// long after it ran) is marked so ([`BACKFILL`]).
+/// long after it ran) is marked so ([`BACKFILL`]). With what it read of the log, which kept the session it stands for
+/// ([`find_in`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn open_named(
     store: &Store,
@@ -745,16 +735,17 @@ pub async fn open_named(
     context: &str,
     harness: Option<&str>,
     backfill: bool,
-) -> Result<String> {
+) -> Result<(String, Read)> {
     let own = {
         use sha2::Digest as _;
         let h = sha2::Sha256::digest(crate::people::directory::user_id(who.user()).as_bytes());
         let hash: String = h[..6].iter().map(|b| format!("{b:02x}")).collect();
         format!("{id}.{hash}")
     };
-    let sessions = list_where(store, scope, |l| l.answer_id == id || l.answer_id == own).await?;
+    let ours = |l: &Logged| l.answer_id == id || l.answer_id == own;
+    let (sessions, read) = read_where(store, scope, ours, ours).await?;
     if sessions.iter().any(|l| l.answer_id == id) {
-        return Ok(id.to_string());
+        return Ok((id.to_string(), read));
     }
     let named = (8..=MAX_ID).contains(&id.len())
         && id
@@ -764,7 +755,7 @@ pub async fn open_named(
         return Err(refuse(format!("no session {id} that you started")));
     }
     if sessions.iter().any(|l| l.answer_id == own) {
-        return Ok(own);
+        return Ok((own, read));
     }
     // Opened under the harness its caller says it is (a hook says, `claude-code:sdk` for a program), so a program's
     // session reopened by its id is still known as one ([`automated`]); `named` when it doesn't say.
@@ -773,9 +764,9 @@ pub async fn open_named(
         .filter(|h| !h.is_empty())
         .map_or("named".to_string(), |h| head(h, 40));
     let opening = json!({"harness": harness, "context": context});
-    let l = start(store, scope, who, acl, &opening, Some(&own), backfill).await?;
+    let l = start(store, scope, who, acl, &opening, Some(&own), backfill, None).await?;
     opened(store, scope, l, None).await?;
-    Ok(own)
+    Ok((own, read))
 }
 
 /// Longest session id a caller may name.
@@ -999,6 +990,9 @@ const MAX_HELD: usize = 20_000;
 /// never misses a row that left the buffer for the log between its two reads.
 static SETTLING: std::sync::LazyLock<tokio::sync::RwLock<()>> =
     std::sync::LazyLock::new(Default::default);
+/// How many times a flush has dropped rows from the buffer ([`settle`], [`settle_transcripts`]), counted under
+/// [`SETTLING`]'s write: a [`Read`] taken at the same count lists again without reading the log again.
+static SETTLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FLUSH_NOW: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(Default::default);
 /// One flush at a time.
@@ -1633,6 +1627,7 @@ async fn settle_transcripts(
         return;
     }
     let _settling = SETTLING.write().await;
+    SETTLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut buffer = BUFFER.lock().unwrap();
     let mut held = TRANSCRIPTS.lock().unwrap();
     let mut take = |k: &Key, t: &HeldTranscript| {
@@ -1716,6 +1711,7 @@ async fn recheck() {
 /// Drops the rows `done` from the buffer, each unless it changed since it was read for the flush.
 async fn settle(done: &[(Key, u64)]) {
     let _settling = SETTLING.write().await;
+    SETTLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut buffer = BUFFER.lock().unwrap();
     for (k, v) in done {
         if buffer.get(k).is_some_and(|h| h.version == *v) {
@@ -1971,8 +1967,86 @@ pub async fn list_where(
     scope: &Scope,
     keep: impl Fn(&Logged) -> bool,
 ) -> Result<Vec<Arc<Logged>>> {
+    let (all, held, pending, _) = log_and_held(store, scope, &keep, &keep).await?;
+    over(store, scope, all, held, pending).await
+}
+
+/// What a [`read_where`] took from the log: its own entries the read kept, before the held rows went over them, to be
+/// listed again ([`again_where`]) without reading the log again. A request that reads a session's row twice with
+/// nothing of its own written to the log between (its start, its end) reads the log once: each read of it waits its
+/// turn behind the scope's other reads ([`crate::qa_log::list_where`]), seconds each on a busy server.
+pub struct Read {
+    log: Vec<Arc<Logged>>,
+    /// [`SETTLED`] when the log was read.
+    settled: u64,
+}
+
+/// [`list_where`], and what it read of the log ([`Read`]). `keep` keeps the log's entries; `held` (kept by `keep`
+/// too) the rows held for the next flush that go over them.
+async fn read_where(
+    store: &Store,
+    scope: &Scope,
+    keep: impl Fn(&Logged) -> bool,
+    held: impl Fn(&Logged) -> bool,
+) -> Result<(Vec<Arc<Logged>>, Read)> {
+    let (all, held, pending, settled) =
+        log_and_held(store, scope, &keep, |l: &Logged| keep(l) && held(l)).await?;
+    let read = Read {
+        log: all.clone(),
+        settled,
+    };
+    Ok((over(store, scope, all, held, pending).await?, read))
+}
+
+/// The log's entries `keep` keeps and the rows held for the next flush `held` keeps, with the transcripts held, all
+/// read under one [`SETTLING`] read, and [`SETTLED`] then.
+#[allow(clippy::type_complexity)]
+async fn log_and_held(
+    store: &Store,
+    scope: &Scope,
+    keep: impl Fn(&Logged) -> bool,
+    held: impl Fn(&Logged) -> bool,
+) -> Result<(
+    Vec<Arc<Logged>>,
+    Vec<Logged>,
+    std::collections::HashSet<String>,
+    u64,
+)> {
     let settling = SETTLING.read().await;
-    let mut all = crate::qa_log::list_where(store, scope, None, &keep).await?;
+    let all = crate::qa_log::list_where(store, scope, None, &keep).await?;
+    let settled = SETTLED.load(std::sync::atomic::Ordering::SeqCst);
+    let (held, pending) = held_now(store, scope, held);
+    drop(settling);
+    Ok((all, held, pending, settled))
+}
+
+/// [`list_where`] again, from what `read` took of the log, where no flush has dropped a row from the buffer since
+/// (the held rows read now go over it, as a read of the log now would have them); else the log is read again. `keep`
+/// keeps only sessions `read`'s own keep kept.
+async fn again_where(
+    store: &Store,
+    scope: &Scope,
+    read: Read,
+    keep: impl Fn(&Logged) -> bool,
+) -> Result<Vec<Arc<Logged>>> {
+    let settling = SETTLING.read().await;
+    if SETTLED.load(std::sync::atomic::Ordering::SeqCst) != read.settled {
+        drop(settling);
+        return list_where(store, scope, keep).await;
+    }
+    let all: Vec<Arc<Logged>> = read.log.into_iter().filter(|l| keep(l)).collect();
+    let (held, pending) = held_now(store, scope, &keep);
+    drop(settling);
+    over(store, scope, all, held, pending).await
+}
+
+/// The rows held for the next flush of `scope` that `keep` keeps, and the transcripts held: read under [`SETTLING`]'s
+/// read, the same one the log was read under.
+fn held_now(
+    store: &Store,
+    scope: &Scope,
+    keep: impl Fn(&Logged) -> bool,
+) -> (Vec<Logged>, std::collections::HashSet<String>) {
     let (server, ns) = (store.server_id(), scope.namespace());
     let held: Vec<Logged> = BUFFER
         .lock()
@@ -1983,7 +2057,17 @@ pub async fn list_where(
         .collect();
     // Read under the same settling read: a transcript no longer held left for main before it began.
     let pending = held_transcripts(server, &ns);
-    drop(settling);
+    (held, pending)
+}
+
+/// The log's entries `all` with the `held` rows over them, `pending` the transcripts held for the next flush.
+async fn over(
+    store: &Store,
+    scope: &Scope,
+    mut all: Vec<Arc<Logged>>,
+    held: Vec<Logged>,
+    pending: std::collections::HashSet<String>,
+) -> Result<Vec<Arc<Logged>>> {
     if held.is_empty() {
         return Ok(all);
     }
@@ -2022,27 +2106,31 @@ pub async fn list_where(
 
 /// The session `who` has open for the conversation `args` names (`thread`, the harness's own id for it), started in
 /// the last day and neither ended nor discarded: the newest, if any. A thread is its caller's own: only `who`'s
-/// sessions are looked at.
+/// sessions are looked at. With what it read of the log: all of `who`'s sessions of the last day, which [`start`]
+/// counts next (none read when `args` names no thread).
 pub async fn open_in_thread(
     store: &Store,
     scope: &Scope,
     who: &Principal,
     args: &Value,
-) -> Result<Option<Logged>> {
+) -> Result<(Option<Logged>, Option<Read>)> {
     let Some(thread) = text(args, "thread").map(|t| head(t, MAX_THREAD)) else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let since = now_micros() - 86_400_000_000;
+    let today = |l: &Logged| {
+        l.kind.as_deref() == Some(KIND) && l.asker == who.user() && l.asked_at >= since
+    };
     let ours = |l: &Logged| {
-        l.kind.as_deref() == Some(KIND)
-            && l.asker == who.user()
-            && l.asked_at >= since
+        today(l)
             && l.session
                 .as_ref()
                 .is_some_and(|s| s.thread.as_deref() == Some(thread.as_str()))
     };
-    let open = list_where(store, scope, ours)
-        .await?
+    // The log's entries of all of them ([`start`] counts them next); the rows held for the next flush only of the
+    // thread's, as before: nothing else is listed here.
+    let (all, read) = read_where(store, scope, today, ours).await?;
+    let open = all
         .into_iter()
         .filter(|l| {
             ours(l)
@@ -2052,25 +2140,50 @@ pub async fn open_in_thread(
         })
         .max_by_key(|l| l.asked_at)
         .map(Arc::unwrap_or_clone);
-    Ok(open)
+    Ok((open, Some(read)))
 }
 
 /// Session `id`, as it stands, if `who` started it.
 pub async fn find(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Result<Logged> {
+    find_in(store, scope, who, id, None).await
+}
+
+/// [`find`], from what an earlier read of the log in the same request took ([`again_where`]): one that kept session
+/// `id` ([`open_named`]'s).
+pub async fn find_in(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    read: Option<Read>,
+) -> Result<Logged> {
     let mine =
         |l: &Logged| l.answer_id == id && l.asker == who.user() && l.kind.as_deref() == Some(KIND);
-    list_where(store, scope, mine)
-        .await?
-        .into_iter()
-        .find(|l| mine(l))
-        .map(Arc::unwrap_or_clone)
-        .ok_or_else(|| refuse(format!("no session {id} that you started")))
+    match read {
+        Some(r) => again_where(store, scope, r, mine).await?,
+        None => list_where(store, scope, mine).await?,
+    }
+    .into_iter()
+    .find(|l| mine(l))
+    .map(Arc::unwrap_or_clone)
+    .ok_or_else(|| refuse(format!("no session {id} that you started")))
 }
 
 /// A valid call from a session's owner is activity, even when it keeps no conversation or serves no new
 /// advice. Resume an idle end, leaving an explicit end final, and refresh the row before any model work.
 pub async fn active(store: &Store, scope: &Scope, who: &Principal, id: &str) -> Result<Logged> {
-    let mut l = Box::pin(find(store, scope, who, id)).await?;
+    active_in(store, scope, who, id, None).await
+}
+
+/// [`active`], from what an earlier read of the log in the same request took ([`find_in`]).
+pub async fn active_in(
+    store: &Store,
+    scope: &Scope,
+    who: &Principal,
+    id: &str,
+    read: Option<Read>,
+) -> Result<Logged> {
+    let mut l = Box::pin(find_in(store, scope, who, id, read)).await?;
     let mut buffer = BUFFER.lock().unwrap();
     // A step or an end may have landed while find read the catalog. Keep that newer row, except that the
     // catalog's explicit end always wins over an open row, as it does in list.
@@ -2670,6 +2783,9 @@ pub(crate) async fn commit_unless_held(
             .await
     })
     .await?;
+    // The commit runs on a task of its own, whose marks the request's line doesn't have: the wait for it, apart
+    // from the reads after it (which wait for the state it made).
+    crate::phases::mark("end: record committed");
     Ok(())
 }
 

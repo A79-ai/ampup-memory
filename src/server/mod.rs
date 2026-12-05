@@ -9639,7 +9639,7 @@ async fn handle(
                 &session,
                 &store,
                 (&who, &via),
-                id,
+                (id, None),
                 &event,
                 args["conversation_so_far"].as_str(),
                 crate::sessions::Part::of(&args),
@@ -9739,7 +9739,7 @@ async fn handle(
                         &session,
                         &store,
                         (&who, &via),
-                        id,
+                        (id, None),
                         &question,
                         (conversation, conversation),
                         (format, max_chars, procedures),
@@ -18192,11 +18192,14 @@ async fn open_session(
     // A start naming a conversation the caller has a session open for (the agent's own start, where the hooks
     // opened one before their line reached it, or the hooks' start after the agent's) is that session: one
     // conversation is one session, recorded and read for facts once. Its advice is the next get_advice's.
-    if let Some(l) = crate::sessions::open_in_thread(store, session.scope(), who, args).await? {
+    let (open, today) = crate::sessions::open_in_thread(store, session.scope(), who, args).await?;
+    if let Some(l) = open {
         return Ok((l, std::sync::Arc::new(crate::sessions::Served::None)));
     }
-    // Its row is written once the advice is found, in the background (`crate::sessions::opened`).
-    let l = crate::sessions::start(store, session.scope(), who, &acl, args, None, false).await?;
+    // Its row is written once the advice is found, in the background (`crate::sessions::opened`). It counts the
+    // person's sessions of the day from the log as the thread's look read it.
+    let l =
+        crate::sessions::start(store, session.scope(), who, &acl, args, None, false, today).await?;
     crate::phases::mark("session opened");
     let context = args["context"].as_str().unwrap_or_default().trim();
     // Nothing is routed for a program's session unless its scope asks ([`routes_for`]).
@@ -18521,7 +18524,7 @@ async fn session_advice(
     session: &Session,
     store: &Store,
     (who, via): (&Principal, &SignIn),
-    id: &str,
+    (id, read): (&str, Option<crate::sessions::Read>),
     question: &str,
     (conversation, seen): (Option<&str>, Option<&str>),
     asked: Asked,
@@ -18532,7 +18535,7 @@ async fn session_advice(
     if !via.may_write() {
         return Err(crate::runs::Refused(reads_only_why(who, via, None)).into());
     }
-    let mut l = crate::sessions::active(store, session.scope(), who, id).await?;
+    let mut l = crate::sessions::active_in(store, session.scope(), who, id, read).await?;
     recorder_writes(via, &l)?;
     // Where in the session the question came, read before it names the task: its first request, a later message
     // (with `seen`, the conversation it was asked in), or the agent's own words.
@@ -18693,7 +18696,7 @@ async fn session_moment(
     session: &Session,
     store: &Store,
     (who, via): (&Principal, &SignIn),
-    id: &str,
+    (id, read): (&str, Option<crate::sessions::Read>),
     question: &str,
     moment: crate::sessions::Moment,
     conversation: Option<&str>,
@@ -18702,7 +18705,14 @@ async fn session_moment(
     if !via.may_write() {
         return Err(crate::runs::Refused(reads_only_why(who, via, None)).into());
     }
-    let l = Box::pin(crate::sessions::active(store, session.scope(), who, id)).await?;
+    let l = Box::pin(crate::sessions::active_in(
+        store,
+        session.scope(),
+        who,
+        id,
+        read,
+    ))
+    .await?;
     crate::phases::mark("session active");
     recorder_writes(via, &l)?;
     // A hook's step (`decide`): the lines of the served notes that fit the step, not the note again.
@@ -19420,9 +19430,10 @@ async fn get_advice_step(
         conversation = None;
     }
     // The session the id stands for: a name the caller gave is its own, opened on first use.
-    let resolved = match id {
-        Some(i) if writes == Writes::Scope && event.is_ok() && moment.is_ok() => Some(
-            open_named(
+    // With what it read of the log: the session's first read of its row (`crate::sessions::active_in`) reads from it.
+    let (resolved, mut read) = match id {
+        Some(i) if writes == Writes::Scope && event.is_ok() && moment.is_ok() => {
+            let (resolved, read) = open_named(
                 state,
                 store,
                 scope,
@@ -19434,9 +19445,10 @@ async fn get_advice_step(
                 false,
             )
             .await
-            .map_err(runs_error)?,
-        ),
-        _ => None,
+            .map_err(runs_error)?;
+            (Some(resolved), read)
+        }
+        _ => (None, None),
     };
     resolved_out.clone_from(&resolved);
     crate::phases::mark("session resolved");
@@ -19453,7 +19465,7 @@ async fn get_advice_step(
                 session,
                 store,
                 (who, via),
-                id,
+                (id, read.take()),
                 event,
                 conversation,
                 crate::sessions::Part::of(args),
@@ -19480,7 +19492,7 @@ async fn get_advice_step(
                 session,
                 store,
                 (who, via),
-                id,
+                (id, read.take()),
                 question,
                 m,
                 conversation,
@@ -19512,7 +19524,7 @@ async fn get_advice_step(
                     session,
                     store,
                     (who, via),
-                    id,
+                    (id, read.take()),
                     question,
                     (conversation, args["conversation_so_far"].as_str()),
                     // A hook fits the advice to its context's cap (not offered to agents).
@@ -19631,7 +19643,7 @@ async fn session_fire(
     session: &Session,
     store: &Store,
     (who, via): (&Principal, &SignIn),
-    id: &str,
+    (id, read): (&str, Option<crate::sessions::Read>),
     event: &crate::sessions::Event,
     conversation: Option<&str>,
     part: Option<crate::sessions::Part>,
@@ -19641,7 +19653,7 @@ async fn session_fire(
         return Err(crate::runs::Refused(reads_only_why(who, via, None)).into());
     }
     // The session first: a stranger to it is told no more than that, whatever the server runs.
-    let mut l = crate::sessions::active(store, session.scope(), who, id).await?;
+    let mut l = crate::sessions::active_in(store, session.scope(), who, id, read).await?;
     crate::phases::mark("session read");
     recorder_writes(via, &l)?;
     // A stop that sends a part answers once it is kept ([`get_advice_tool`]).
@@ -19720,7 +19732,7 @@ async fn end_session(
         v => v.as_i64(),
     };
     let backfill = ran.is_some_and(|t| t <= crate::now_micros() - crate::sessions::BACKFILL_AGE_US);
-    let resolved = open_named(
+    let (resolved, read) = open_named(
         state,
         store,
         scope,
@@ -19733,9 +19745,10 @@ async fn end_session(
     )
     .await?;
     // Claimed before its row is read: an end of it already under way refuses this one for now, and one sent once that
-    // end lands reads the row it left.
+    // end lands reads the row it left (held for the next flush, read now over what the log held when the session was
+    // resolved; the log is read again if a flush took a row from the buffer since).
     let claim = crate::sessions::claim_end(scope, &resolved)?;
-    let l = crate::sessions::find(store, scope, who, &resolved).await?;
+    let l = crate::sessions::find_in(store, scope, who, &resolved, read).await?;
     recorder_writes(via, &l)?;
     let signed = provenance(who, "");
     let l = crate::sessions::end(store, scope, who.user(), &signed, l, args, Some(claim)).await?;
@@ -19752,7 +19765,8 @@ async fn end_session(
 /// gave it, opened on its first step or its end, so a harness can use its own session id and skip start_session. A
 /// caller whose sessions can't be kept to it (a key) opens nothing, and is refused by the step as before. A session
 /// it opens takes the `harness` the call names, if any, marked backfilled when `backfill`
-/// ([`crate::sessions::BACKFILL`]).
+/// ([`crate::sessions::BACKFILL`]). With what it read of the log, for the session's row to be read from
+/// ([`crate::sessions::find_in`]).
 #[allow(clippy::too_many_arguments)]
 async fn open_named(
     state: &State,
@@ -19764,9 +19778,9 @@ async fn open_named(
     context: &str,
     harness: Option<&str>,
     backfill: bool,
-) -> Result<String> {
+) -> Result<(String, Option<crate::sessions::Read>)> {
     if !via.may_write() {
-        return Ok(id.to_string());
+        return Ok((id.to_string(), None));
     }
     let acl = match own_acl(state, who, via, "session") {
         Ok(acl) => acl,
@@ -19774,13 +19788,15 @@ async fn open_named(
         // session that you started", which a client reads as one the memory already has. A key opens nothing and
         // is refused by the step, as before.
         Err(e) if via.is_person() || state.fixed() => return Err(e),
-        Err(_) => return Ok(id.to_string()),
+        Err(_) => return Ok((id.to_string(), None)),
     };
     let marked = via
         .recorded
         .then(|| crate::sessions::recorded_harness(harness));
     let harness = marked.as_deref().or(harness);
-    crate::sessions::open_named(store, scope, who, &acl, id, context, harness, backfill).await
+    crate::sessions::open_named(store, scope, who, &acl, id, context, harness, backfill)
+        .await
+        .map(|(id, read)| (id, Some(read)))
 }
 
 /// `start_session`'s answer: the session id, and the advice for the opening context.
