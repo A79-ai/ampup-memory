@@ -347,7 +347,9 @@ async fn read_for_facts(store: &Store, ns: &str) -> Result<Arc<Reads>> {
         // The row before, kept: one read's rows side by side (one per extractor) name the same episode and commit.
         let mut last: Option<usize> = None;
         for i in 0..b.num_rows() {
+            // The compiler's reads, a team lens's and failed tries aren't the org's reads for facts.
             if by.value(i).starts_with(COMPILER)
+                || by.value(i).starts_with(crate::LENS_ACTOR)
                 || (!facts.is_null(i) && facts.value(i) == FAILED_TRY)
             {
                 continue;

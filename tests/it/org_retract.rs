@@ -255,6 +255,36 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
         .commit(&acme, "extract:test", &[], &facts)
         .await
         .unwrap();
+    // The sales team's lens read the first version too: its fact lives in acme, tagged for the team, and goes
+    // with the version it cites as the org's own does.
+    let first = ep(sent[0].0, sent[0].1);
+    let mut lensed = Fact::new("deal:D1", "meeting_proposed", "Tuesday").from_episodes(&[&first]);
+    lensed.tags.push("lens-sales".into());
+    let read = memstore::Extraction {
+        episode_id: first.episode_id.clone(),
+        extractor: "lens:sales_email@v7".into(),
+        facts: 1,
+        tokens: None,
+    };
+    store
+        .commit_lens_extracted(&acme, "sales_email@v7", "test", &[lensed], &[read], None)
+        .await
+        .unwrap();
+    let sales_lens = Principal::new("amy@acme.com", &["sales"]).with_lens("lens-sales");
+    let lensed_read = async || -> usize {
+        store
+            .read(&acme, &sales_lens, None)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|f| f.is_lens())
+            .count()
+    };
+    assert_eq!(
+        lensed_read().await,
+        1,
+        "the sales lens's reader didn't read its fact"
+    );
 
     let retract = async |bearer: &str, sel: &[(&str, &str)], body: Value| {
         post(&format!("{s}/retract"), bearer, sel, &body).await
@@ -441,6 +471,11 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
         assert!(t.elapsed() < Duration::from_secs(15), "{values:?}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    assert_eq!(
+        lensed_read().await,
+        0,
+        "the sales lens's fact outlived the version it cites"
+    );
     // The same email re-sent with its newer body again stays: only the versions that were there went.
     let (status, _) = post(
         &format!("{s}/ingest"),

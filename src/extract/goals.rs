@@ -1215,6 +1215,10 @@ impl Listing {
         let mut cited: Vec<Box<[u32]>> = vec![];
         let mut sets: HashMap<Box<[u32]>, u32> = HashMap::new();
         crate::search::scan_each(store, scope, &filter, false, |commit, f| {
+            // A team lens's subjects are its team's reading: the org's extraction is never shown their names.
+            if f.is_lens() {
+                return;
+            }
             let ids = [Some(f.entity.as_str()), f.value_ref.as_deref()];
             let ids: Vec<&str> = ids.into_iter().flatten().filter(|id| of_type(id)).collect();
             if ids.is_empty() {

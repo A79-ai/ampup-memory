@@ -10,11 +10,18 @@ use std::collections::{BTreeMap, HashSet};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{Contract, Offer, REPLY_TOKENS_GUESS, prepare, schema_contract};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures::StreamExt;
+
+use super::{
+    Contract, Listing, Offer, PARALLEL, REPLY_TOKENS_GUESS, Refused, prepare, schema_contract,
+};
 use crate::episode_types;
 use crate::extract::Extractor;
-use crate::query::schema::Schema;
-use crate::{Episode, Scope, Store};
+use crate::query::schema::{self, Schema};
+use crate::{Episode, Extraction, FAILED_TRY, Fact, MAIN, Scope, Store};
 
 /// A lens as the console keeps it (`POST /orgs/:org/teams/:team/lenses`). A lens never changes once saved: an edit
 /// is a new lens, so its id names what it asks.
@@ -179,6 +186,15 @@ impl Ready {
             filter,
             unchecked,
         })
+    }
+
+    /// Whether the lens reads `ep`: its connector names it, the team schema's sources hold it, and it is a kind
+    /// extraction reads. What the dry run counts as selected, and what [`run`] reads.
+    pub fn selects(&self, org: &Scope, ep: &Episode) -> bool {
+        self.connector_names(ep)
+            && self.contract.claims(ep)
+            && crate::extract::typed(org, ep)
+            && episode_types::of(ep).is_some()
     }
 
     /// Whether the lens's connector names the episode's source.
@@ -382,4 +398,246 @@ pub fn parse_lenses(text: &str) -> Result<Vec<Lens>> {
         _ => bail!("lenses: expected a lens, a list of lenses or a team"),
     };
     serde_json::from_value(list).context("lenses: each needs id, name and connector")
+}
+
+/// Limits for a lens run.
+#[derive(Clone, Debug, Default)]
+pub struct RunOpts {
+    /// Decide at most this many episodes in this run.
+    pub max_episodes: usize,
+    /// Stop once the spend reaches this many dollars (needs `price`).
+    pub max_usd: Option<f64>,
+    /// Dollars per million input and output tokens.
+    pub price: Option<(f64, f64)>,
+}
+
+/// What a lens run decided.
+#[derive(Debug, Default, Serialize)]
+pub struct LensRun {
+    pub lens: String,
+    pub key: String,
+    pub tag: String,
+    /// Episodes the model read, and the facts it wrote of them.
+    pub read: usize,
+    pub facts: usize,
+    /// Facts left out: what the engine writes from the episode's own fields (the org holds them already), and those
+    /// about an entity someone owns (a lens's write is never held for an owner's review).
+    pub engine_facts_left: usize,
+    pub owned_facts_left: usize,
+    /// Decided without a model: a kind only the engine reads (a CRM record), or an episode an earlier lens of the
+    /// team decided (a team reads an episode once).
+    pub engine_read: usize,
+    pub read_by_earlier_lens: usize,
+    pub failed: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub usd: Option<f64>,
+    /// Why it stopped before deciding every selected episode, if it did.
+    pub stopped: Option<String>,
+}
+
+/// What one offer of a batch writes: the offer, the facts it kept, and the episodes it read.
+type OfferWrites = (Arc<Offer>, Vec<Fact>, Vec<Extraction>);
+
+/// Reads with `ready` the org episodes it selects that it hasn't decided, newest first, a batch at a time, and
+/// commits each batch's facts, tagged for `team`, with its decisions under the lens's key ([`Ready::key`]): a run
+/// that stops resumes where it stopped, and a second run decides nothing. An episode one of `earlier` (the keys of
+/// the team's lenses before this one) decided is recorded as decided without a read. Offered the team's schema laid
+/// over the org's, which is also what its facts are checked against at commit: where both declare a predicate, the
+/// org's definition stands in both. No relevance judgement yet: every selected episode is read.
+pub async fn run(
+    store: &Store,
+    org: &Scope,
+    team: &str,
+    ready: &Ready,
+    earlier: &[String],
+    ex: &Extractor,
+    opts: &RunOpts,
+) -> Result<LensRun> {
+    let tag = crate::lens_tag(team)
+        .with_context(|| format!("team {team:?}: its lens tag would be no valid tag"))?;
+    anyhow::ensure!(
+        org.team_name().is_none(),
+        "{org} is a team: a lens reads its org's scope"
+    );
+    if opts.max_usd.is_some() && opts.price.is_none() {
+        bail!("a dollar budget needs a price (AMPUP_MEMORY_EXTRACT_PRICE)");
+    }
+    let org_schema = store.schema(org, MAIN).await?;
+    let base = schema::overlay(org_schema.as_deref(), &ready.schema)
+        .with_context(|| format!("team schema {} on the org's", ready.schema.name))?;
+    let mut out = LensRun {
+        lens: ready.lens.id.clone(),
+        key: ready.key.clone(),
+        tag: tag.clone(),
+        ..Default::default()
+    };
+    let mut decided: HashSet<String> = store.extracted(org, &ready.key).await?;
+    let mut taken: HashSet<String> = HashSet::new();
+    for k in earlier.iter().filter(|k| **k != ready.key) {
+        taken.extend(store.extracted(org, k).await?);
+    }
+    let heads = store.current_episodes(org).await?;
+    let mut todo: Vec<&Episode> = heads
+        .values()
+        .filter(|ep| !decided.contains(&ep.episode_id) && ready.selects(org, ep))
+        .collect();
+    todo.sort_by(|a, b| (b.occurred_at, &b.episode_id).cmp(&(a.occurred_at, &a.episode_id)));
+    let total = todo.len();
+    todo.truncate(opts.max_episodes);
+    let spend = |i: u64, o: u64| {
+        opts.price
+            .map(|(pi, po)| (i as f64 * pi + o as f64 * po) / 1_000_000.0)
+    };
+    let (in0, out0) = ex.usage();
+    let mut offers: HashMap<&'static str, Arc<Offer>> = HashMap::new();
+    for batch in todo.chunks((*PARALLEL * 4).max(1)) {
+        // Owners are read at each batch: one set after is refused at commit, and the run stops.
+        let owned: HashSet<String> = store
+            .entity_owners(org)
+            .await?
+            .into_iter()
+            .map(|o| o.entity)
+            .collect();
+        let mut reads: Vec<Extraction> = vec![];
+        let mut jobs: Vec<(Episode, Arc<Offer>)> = vec![];
+        let decide = |id: &str, facts: i64| Extraction {
+            episode_id: id.to_string(),
+            extractor: ready.key.clone(),
+            facts,
+            tokens: None,
+        };
+        let wanted: Vec<&Episode> = batch
+            .iter()
+            .copied()
+            .filter(|ep| {
+                if taken.contains(&ep.episode_id) {
+                    out.read_by_earlier_lens += 1;
+                    reads.push(decide(&ep.episode_id, 0));
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
+        let bodies = store
+            .episode_bodies(org, wanted.iter().map(|e| e.episode_id.clone()).collect())
+            .await?;
+        for head in wanted {
+            let Some(body) = bodies.get(&head.episode_id) else {
+                out.failed += 1;
+                reads.push(decide(&head.episode_id, FAILED_TRY));
+                continue;
+            };
+            let ep = Episode {
+                body: body.clone(),
+                ..head.clone()
+            };
+            let Some(kind) = episode_types::of(&ep) else {
+                continue;
+            };
+            let offer = match offers.get(kind.name()) {
+                Some(o) => o.clone(),
+                None => {
+                    let o = Arc::new(Offer::new(ex, &base, &ready.contract, kind)?);
+                    offers.insert(kind.name(), o.clone());
+                    o
+                }
+            };
+            // A kind no model reads (a CRM record): the engine's facts of it are the org's already.
+            if !offer.kind.uses_model() {
+                out.engine_read += 1;
+                reads.push(decide(&ep.episode_id, 0));
+                continue;
+            }
+            jobs.push((ep, offer));
+        }
+        let listing = Listing::for_offers(store, org, MAIN, jobs.iter().map(|(_, o)| &**o)).await;
+        let listing = listing.as_ref();
+        let results: Vec<(Episode, Arc<Offer>, Result<super::Found>)> = futures::stream::iter(jobs)
+            .map(|(ep, o)| async move {
+                let r = ex.extract_offer(&o, &ep, listing).await;
+                (ep, o, r)
+            })
+            .buffer_unordered(ex.parallel(*PARALLEL))
+            .collect()
+            .await;
+        // Per offer (an episode type), as each is checked against what it offered.
+        let mut by_offer: BTreeMap<String, OfferWrites> = BTreeMap::new();
+        let mut down = None;
+        for (ep, o, r) in results {
+            match r {
+                Ok(found) => {
+                    let engine: HashSet<&str> =
+                        o.kind.engine_predicates().iter().copied().collect();
+                    let mut facts = vec![];
+                    for mut f in found.facts {
+                        if engine.contains(f.predicate.as_str()) {
+                            out.engine_facts_left += 1;
+                        } else if owned.contains(f.entity.as_str()) {
+                            out.owned_facts_left += 1;
+                        } else {
+                            f.tags.push(tag.as_str().into());
+                            facts.push(f);
+                        }
+                    }
+                    out.read += 1;
+                    out.facts += facts.len();
+                    let e = by_offer
+                        .entry(o.actor.clone())
+                        .or_insert_with(|| (o.clone(), vec![], vec![]));
+                    e.2.push(Extraction {
+                        tokens: found.tokens,
+                        ..decide(&ep.episode_id, facts.len() as i64)
+                    });
+                    e.1.extend(facts);
+                }
+                Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                    eprintln!("lens {} on {}: {e:#}", ready.lens.id, ep.episode_id);
+                    out.failed += 1;
+                    reads.push(decide(&ep.episode_id, FAILED_TRY));
+                }
+                Err(e) => {
+                    eprintln!("lens {} on {}: {e:#}", ready.lens.id, ep.episode_id);
+                    down = Some(format!("the model's API is unavailable: {e:#}"));
+                }
+            }
+        }
+        let lens = ready
+            .key
+            .strip_prefix(crate::LENS_ACTOR)
+            .unwrap_or(&ready.key);
+        for (actor, (offer, facts, read)) in by_offer {
+            store
+                .commit_lens_extracted(org, lens, &actor, &facts, &read, Some(&offer.checked))
+                .await?;
+            decided.extend(read.into_iter().map(|r| r.episode_id));
+        }
+        if !reads.is_empty() {
+            store
+                .commit_lens_extracted(org, lens, "decided", &[], &reads, None)
+                .await?;
+        }
+        let (i, o) = ex.usage();
+        (out.input_tokens, out.output_tokens) = (i - in0, o - out0);
+        out.usd = spend(out.input_tokens, out.output_tokens);
+        if let Some(why) = down {
+            out.stopped = Some(why);
+            break;
+        }
+        if let (Some(max), Some(usd)) = (opts.max_usd, out.usd)
+            && usd >= max
+        {
+            out.stopped = Some(format!("the budget: ${usd:.2} of ${max:.2}"));
+            break;
+        }
+    }
+    if out.stopped.is_none() && total > opts.max_episodes {
+        out.stopped = Some(format!(
+            "--max-episodes {}: {} of {total} decided",
+            opts.max_episodes,
+            opts.max_episodes.min(total)
+        ));
+    }
+    Ok(out)
 }

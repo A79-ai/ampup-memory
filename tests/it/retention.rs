@@ -420,6 +420,36 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         .commit(&acme, "extract:test", &[record], &[])
         .await
         .unwrap();
+    // A team lens's fact (`Store::commit_lens_extracted`) citing the old message: it ages out and is purged with it.
+    let mut lensed = Fact::new("deal:xqlensold", "owner", "xqlensold");
+    lensed.source_episodes = vec![old.clone().into()];
+    lensed.valid_from = chrono::Utc::now().timestamp_micros() - 100 * DAY;
+    lensed.tags.push("lens-a1".into());
+    let read = memstore::Extraction {
+        episode_id: old.clone(),
+        extractor: "lens:a1_slack@v1".into(),
+        facts: 1,
+        tokens: None,
+    };
+    store
+        .commit_lens_extracted(&acme, "a1_slack@v1", "test", &[lensed], &[read], None)
+        .await
+        .unwrap();
+    let a1_lens = memstore::Principal::new("carol@acme.com", &["a1"]).with_lens("lens-a1");
+    let lensed_read = async || -> usize {
+        store
+            .read(&acme, &a1_lens, None)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|f| f.is_lens())
+            .count()
+    };
+    assert_eq!(
+        lensed_read().await,
+        1,
+        "a1's lens reader didn't read its fact"
+    );
     let (legal, legal_fact) = seed_fact(
         &store,
         &acme,
@@ -619,6 +649,14 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         })
         .await;
     }
+    let t0 = Instant::now();
+    while lensed_read().await != 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "a1's lens still reads a fact whose only source aged out"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     // The old message no longer counts: one source each, and the legal channel's value, 400 days old, is stale.
     support(s, &bob, "xqyoungslack", "one source", |n, _| n == 1).await;
     support(s, &bob, "xqlegalslack", "not stated again", |n, f| {
@@ -762,7 +800,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     assert!(!in_files("xqscriptold").is_empty() && !in_files("xqscriptyoung").is_empty());
     // Until a purge the aged-out messages are still stored; the purge removes them from every file, the record of
     // the conflict the old one's fact was in with them, and nothing else.
-    assert!(!in_files("xqoldslack").is_empty());
+    assert!(!in_files("xqoldslack").is_empty() && !in_files("xqlensold").is_empty());
     assert!(!in_files(&old_fact).is_empty(), "the record is stored");
     for k in restatements.iter().chain(&served_keys) {
         assert!(!in_files(k).is_empty(), "{k} is stored");
@@ -771,11 +809,12 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     assert!(ok, "{out}{err}");
     let done: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(done["purged"]["episodes"], 2, "{out}");
-    assert_eq!(done["purged"]["facts"], 3, "{out}");
+    assert_eq!(done["purged"]["facts"], 4, "{out}");
     // The proposal built on the old message went with it: its quoted value is in no file, and the inbox
     // doesn't list it.
     for t in [
         "xqoldslack",
+        "xqlensold",
         "xqcuspslack",
         "xqgovvalue",
         "xqscriptold",

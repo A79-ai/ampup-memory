@@ -6507,17 +6507,27 @@ impl Store {
         let wanted: HashMap<&str, i64> = ends.iter().copied().collect();
         // A decode of every fact: off the async workers when there are many.
         let many = facts.rows.iter().map(RecordBatch::num_rows).sum::<usize>() >= running::CPU_ROWS;
-        let began = running::cpu(many, || {
-            let mut began: HashMap<String, i64> = HashMap::new();
+        let (began, lensed) = running::cpu(many, || {
+            let (mut began, mut lensed): (HashMap<String, i64>, Vec<String>) = Default::default();
             for b in facts.rows.iter() {
                 for (commit, f) in decode_facts(b, "source_episodes") {
                     if wanted.contains_key(f.fact_id.as_str()) && vis.committed.contains(&commit) {
+                        if f.is_lens() {
+                            lensed.push(f.fact_id.clone());
+                        }
                         began.insert(f.fact_id, f.valid_from);
                     }
                 }
             }
-            began
+            (began, lensed)
         });
+        // A team lens's fact is the team's reading: the org's own writes (its extraction, a merge, a dream) never end
+        // one. They never read one either ([`Vis::allows`] hides them), so this refuses only a reader that skipped it.
+        anyhow::ensure!(
+            lensed.is_empty() || LENS_WRITE.try_with(|_| ()).is_ok(),
+            "closure of a team lens's fact {} by a write that isn't the lens's",
+            lensed.join(", ")
+        );
         for (fact, end) in &wanted {
             let from = began
                 .get(*fact)
@@ -6796,6 +6806,30 @@ impl Store {
             .await
     }
 
+    /// What team lens `lens` read of an org's episodes (`<id>@v<n>`), as actor `lens:<lens>/<extractor>`: its tagged
+    /// facts with its reads (recorded under the lens's own key, so the org's own extraction never takes them for
+    /// its own), checked against `adds` laid over the scope's schema. No closures: a lens never ends a fact. On
+    /// main only, and never staged for owners: a commit an owner's approval would be needed for is refused whole
+    /// ([`governance::OwnerApprovalRequired`]), so the lens leaves facts about owned entities out beforehand.
+    pub async fn commit_lens_extracted(
+        &self,
+        scope: &Scope,
+        lens: &str,
+        extractor: &str,
+        facts: &[Fact],
+        extractions: &[Extraction],
+        adds: Option<&schema::Schema>,
+    ) -> Result<String> {
+        anyhow::ensure!(!extractions.is_empty(), "nothing extracted");
+        let actor = format!("{LENS_ACTOR}{lens}/{extractor}");
+        LENS_WRITE
+            .scope(
+                (),
+                self.commit_full(scope, MAIN, &actor, &[], facts, extractions, &[], adds),
+            )
+            .await
+    }
+
     /// [`Store::commit`] of episodes the commit queue holds without copying them: a bulk write (an ingest of record
     /// bodies) is held once while it waits for its turn. The caller keeps them to read on.
     pub async fn commit_shared(
@@ -7011,7 +7045,7 @@ impl Store {
     /// What read each of `ids` on main as `session` sees it (its commits), by any extractor: (extractor, the facts
     /// it kept, or [`FAILED_TRY`] for a failed try), one entry a read. An episode nothing has read yet is absent. A
     /// read the session can't see yet isn't counted, so it is never told an episode was read while the facts that
-    /// read made are still beyond it.
+    /// read made are still beyond it. A team lens's reads aren't the org's and never count.
     pub async fn episode_reads(
         &self,
         session: &Session,
@@ -7030,7 +7064,10 @@ impl Store {
                 longs(b, "facts"),
             );
             for i in 0..b.num_rows() {
-                if ids.contains(&ep[i]) && vis.committed.contains(&commit[i]) {
+                if ids.contains(&ep[i])
+                    && vis.committed.contains(&commit[i])
+                    && !by[i].starts_with(LENS_ACTOR)
+                {
                     out.entry(ep[i].clone())
                         .or_default()
                         .push((by[i].clone(), facts[i].unwrap_or(0)));
@@ -8514,6 +8551,9 @@ impl Store {
             for (commit, f) in decode_facts(b, "source_episodes") {
                 let key = format!("{}.{}", f.entity, f.predicate);
                 let Some(c) = out.get_mut(&key) else { continue };
+                if f.is_lens() {
+                    continue;
+                }
                 for (on_main, since, vis) in
                     [(true, &d.main_new, &main), (false, &d.branch_new, &theirs)]
                 {
@@ -8589,7 +8629,15 @@ impl Store {
                 strings(b, "predicate"),
                 strings(b, "value"),
             );
+            let tags = optional_strings(b, "tags");
             for i in 0..b.num_rows() {
+                // A team lens's facts are written on main and read by the team alone: never a branch's conflict.
+                if tags[i]
+                    .as_deref()
+                    .is_some_and(|t| split_list(t).iter().any(|t| is_lens_tag(t)))
+                {
+                    continue;
+                }
                 let key = (ent[i].clone(), pred[i].clone());
                 if main_new.contains(&commit[i]) {
                     main_changes
@@ -8741,6 +8789,10 @@ impl Store {
             for (commit, f) in decode_facts(b, "source_episodes") {
                 let key = (f.entity.clone(), f.predicate.to_string());
                 let Some(side) = keep.get(&key) else { continue };
+                // A merge never closes a team lens's fact ([`Store::check_closures`] refuses it).
+                if f.is_lens() {
+                    continue;
+                }
                 // The side not kept loses its writes since the base.
                 let lost = match side {
                     Side::Main => branch_new.contains(&commit),

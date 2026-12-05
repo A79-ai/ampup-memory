@@ -711,8 +711,29 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     extract(&store, &acme, "xqbobfact", &[&bob_org]).await;
     // Cites both: once Carol's episode is gone nobody may read it (a fact needs every source), so it goes.
     extract(&store, &acme, "xqmixedfact", &[&carol_org, &bob_org]).await;
+    // A team lens's fact in acme (a1's, `Store::commit_lens_extracted`) drawn from Carol's org note: exported with its
+    // tag, and her forget takes it like the org's own facts.
+    let mut lensed = Fact::new("deal:xqcarollens", "owner", "xqcarollens");
+    lensed.source_episodes = vec![carol_org.as_str().into()];
+    lensed.tags.push("lens-a1".into());
+    let read = memstore::Extraction {
+        episode_id: carol_org.clone(),
+        extractor: "lens:a1_notes@v1".into(),
+        facts: 1,
+        tokens: None,
+    };
+    store
+        .commit_lens_extracted(&acme, "a1_notes@v1", "test", &[lensed], &[read], None)
+        .await
+        .unwrap();
     index(&store, &[acme.clone(), a1.clone(), globex.clone()]).await;
-    let carol_tags = ["xqcarolteam", "xqcarolorg", "xqcarolfact", "xqmixedfact"];
+    let carol_tags = [
+        "xqcarolteam",
+        "xqcarolorg",
+        "xqcarolfact",
+        "xqmixedfact",
+        "xqcarollens",
+    ];
     let acme_tags = [
         "xqorgalpha",
         "xqorgwide",
@@ -804,6 +825,12 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         assert!(org_eps.contains(t), "{t} in {org_eps}");
     }
     assert!(org_facts.contains("xqbobsecret"), "{org_facts}");
+    assert!(
+        org_facts
+            .lines()
+            .any(|l| l.contains("xqcarollens") && l.contains("lens-a1")),
+        "a1's lens fact exported without its tag: {org_facts}"
+    );
     assert!(team_facts.contains("xqteamalpha") && team_facts.contains("xqcarolfact"));
     assert!(team_eps.contains("xqteamalpha") && team_eps.contains("xqcarolteam"));
     assert!(entities.contains("deal:xqbobfact"), "{entities}");
@@ -2346,10 +2373,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // her session transcript's three versions of two parts (the two she forgot too) and her session's conversation
     // so far.
     assert_eq!(done["forgotten"]["acme"]["episodes"], 18, "{body}");
-    // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), and her eight
-    // notes' own (each note is a fact citing it alone). The sentences she forgot go with them: the fact's, and the
-    // one she forgot before any fact was drawn from it.
-    assert_eq!(done["forgotten"]["acme"]["facts"], 17, "{body}");
+    // Her facts: nine extracted (the one she forgot and one Bob's words support too among them), a1's lens fact drawn
+    // from her note, and her eight notes' own (each note is a fact citing it alone). The sentences she forgot go with
+    // them: the fact's, and the one she forgot before any fact was drawn from it.
+    assert_eq!(done["forgotten"]["acme"]["facts"], 18, "{body}");
     assert_eq!(done["forgotten"]["acme"]["quotes"], 2, "{body}");
     // Her ownership, her decision and the proposal built on her note are in no file; the entity is unowned, the
     // inbox doesn't list the proposal, and a change to the entity publishes without review.

@@ -3251,7 +3251,9 @@ impl Store {
         let current: Vec<&Fact> = decoded
             .iter()
             .filter(|(c, f)| {
+                // A team lens's facts are the team's: they never decide the org's conflicts.
                 main.contains(&**c)
+                    && !f.is_lens()
                     && !vis.withheld(f)
                     && !ended.contains(&f.fact_id)
                     && f.valid_to.is_none_or(|t| t > now)

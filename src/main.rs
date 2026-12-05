@@ -528,6 +528,32 @@ doesn't ask)."
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// Run a team's lenses over the org (docs/PLAN_TEAM_LENSES.md): each reads the org episodes it selects with the
+    /// team schema and writes its facts into the org scope, tagged `lens-<team>`, read only through the team.
+    /// Lenses run in the file's order; an episode an earlier one decided is not read again. Resumable; a second run
+    /// reads nothing. Uses AMPUP_MEMORY_EXTRACT; AMPUP_MEMORY_EXTRACT_PRICE turns tokens into dollars
+    LensRun {
+        /// The org scope the lenses read (`org:<org>`)
+        scope: String,
+        /// The team the lenses are for
+        #[arg(long)]
+        team: String,
+        /// A JSON file of lenses: one, a list, or the console's team (`GET /orgs/:org/teams/:team`)
+        #[arg(long)]
+        lenses: PathBuf,
+        /// The team schema: a built-in's name or a JSON file. Default: the team scope's schema
+        #[arg(long)]
+        schema: Option<String>,
+        /// At most this many episodes per lens this run
+        #[arg(long, default_value_t = 100)]
+        max_episodes: usize,
+        /// Stop a lens once this many dollars are spent (needs AMPUP_MEMORY_EXTRACT_PRICE)
+        #[arg(long)]
+        max_usd: Option<f64>,
+        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Count what a team's lenses would read in the org (docs/PLAN_TEAM_LENSES.md): the org episodes each lens's
     /// connector names, those its team schema reads, those already decided under the lens's key, those its filter
     /// keeps and those left to judge, with tokens and dollars estimated from a sample of bodies. Reads and writes
@@ -2697,6 +2723,27 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             };
             return schema_set(&store, scope, schema, branch, how).await;
         }
+        Cmd::LensRun {
+            scope,
+            team,
+            lenses,
+            schema,
+            max_episodes,
+            max_usd,
+            local: Some(dir),
+        } => {
+            let store = local_store(dir).await?;
+            return lens_run(
+                &store,
+                scope,
+                team,
+                lenses,
+                schema.as_deref(),
+                *max_episodes,
+                *max_usd,
+            )
+            .await;
+        }
         Cmd::LensDryRun {
             scope,
             team,
@@ -3465,6 +3512,26 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             };
             compile(&store, &scope, sources.as_deref(), &branch, limit, how).await?
         }
+        Cmd::LensRun {
+            scope,
+            team,
+            lenses,
+            schema,
+            max_episodes,
+            max_usd,
+            ..
+        } => {
+            lens_run(
+                &store,
+                &scope,
+                &team,
+                &lenses,
+                schema.as_deref(),
+                max_episodes,
+                max_usd,
+            )
+            .await?
+        }
         Cmd::LensDryRun {
             scope,
             team,
@@ -3794,24 +3861,15 @@ fn episode_type(cmd: &EpisodeTypeCmd) -> Result<()> {
     Ok(())
 }
 
-/// `memstore lens-dry-run`: what each lens would read in the org, counted; nothing read or written.
-async fn lens_dry_run(
+/// The schema a team's lenses read with: `named` (a built-in's name or a JSON file) at its own version, else the
+/// team scope's schema at its version on main.
+async fn team_schema(
     store: &Store,
-    scope: &str,
+    org: &Scope,
     team: &str,
-    lenses: &std::path::Path,
     schema: Option<&str>,
-    sample: usize,
-) -> Result<()> {
-    use memstore::extract::goals::lens;
-    let org = Scope::parse(scope)?;
-    anyhow::ensure!(
-        org.team_name().is_none(),
-        "{org} is a team: a lens reads its org's scope (org:<org>)"
-    );
-    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
-    let price = extract_price()?;
-    let (schema, version) = match schema {
+) -> Result<(memstore::query::schema::Schema, u32)> {
+    Ok(match schema {
         Some(s) => {
             let text = match memstore::query::schema::builtin(s) {
                 Some(t) => t.to_string(),
@@ -3834,7 +3892,75 @@ async fn lens_dry_run(
             };
             ((**s).clone(), history.len() as u32)
         }
+    })
+}
+
+/// `memstore lens-run`: each lens, in the file's order, over what it hasn't decided.
+async fn lens_run(
+    store: &Store,
+    scope: &str,
+    team: &str,
+    lenses: &std::path::Path,
+    schema: Option<&str>,
+    max_episodes: usize,
+    max_usd: Option<f64>,
+) -> Result<()> {
+    use memstore::extract::goals::lens;
+    let org = Scope::parse(scope)?;
+    anyhow::ensure!(
+        org.team_name().is_none(),
+        "{org} is a team: a lens reads its org's scope (org:<org>)"
+    );
+    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
+    let opts = lens::RunOpts {
+        max_episodes,
+        max_usd,
+        price: extract_price()?,
     };
+    let (schema, version) = team_schema(store, &org, team, schema).await?;
+    let mut earlier: Vec<String> = vec![];
+    let mut runs = vec![];
+    for l in lens::parse_lenses(&std::fs::read_to_string(lenses)?)? {
+        let ready = lens::Ready::new(l, schema.clone(), version)?;
+        let r = lens::run(store, &org, team, &ready, &earlier, &ex, &opts).await?;
+        eprintln!(
+            "lens {}: {} read, {} facts, {} engine-read, {} read by an earlier lens, {} failed{}",
+            r.lens,
+            r.read,
+            r.facts,
+            r.engine_read,
+            r.read_by_earlier_lens,
+            r.failed,
+            r.stopped
+                .as_deref()
+                .map(|w| format!("; stopped: {w}"))
+                .unwrap_or_default()
+        );
+        earlier.push(ready.key.clone());
+        runs.push(r);
+    }
+    println!("{}", serde_json::to_string_pretty(&runs)?);
+    Ok(())
+}
+
+/// `memstore lens-dry-run`: what each lens would read in the org, counted; nothing read or written.
+async fn lens_dry_run(
+    store: &Store,
+    scope: &str,
+    team: &str,
+    lenses: &std::path::Path,
+    schema: Option<&str>,
+    sample: usize,
+) -> Result<()> {
+    use memstore::extract::goals::lens;
+    let org = Scope::parse(scope)?;
+    anyhow::ensure!(
+        org.team_name().is_none(),
+        "{org} is a team: a lens reads its org's scope (org:<org>)"
+    );
+    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
+    let price = extract_price()?;
+    let (schema, version) = team_schema(store, &org, team, schema).await?;
     let text = std::fs::read_to_string(lenses)?;
     let mut runs = vec![];
     for l in lens::parse_lenses(&text)? {
