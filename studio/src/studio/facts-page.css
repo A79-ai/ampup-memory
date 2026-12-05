@@ -1,0 +1,26 @@
+/* Studio's Facts page (FactsPage.tsx): Advice's layout (learned.css), with a type and a sort picker under the search. */
+.fp-filters {
+  display: flex;
+  gap: 8px;
+  padding: 0 14px 8px;
+}
+.fp-filters select {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+/* The entity's page as the Explorer draws it, in Advice's detail column. */
+.fp-entity {
+  background: transparent;
+}
+/* A long name (an email) wraps in the list's column. */
+.fp-list .ad-item-title {
+  overflow-wrap: anywhere;
+}

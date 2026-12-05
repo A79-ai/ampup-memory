@@ -1059,3 +1059,220 @@ async fn a_kept_repeat_stands_in_only_for_its_own_readers_and_goes_with_its_epis
         "carol still finds bob's forgotten send: {found}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_versions_pruned_passage_stays_hidden_from_everyone_and_goes_with_its_version() {
+    if !crate::own_process(
+        "dream_prune::an_older_versions_pruned_passage_stays_hidden_from_everyone_and_goes_with_its_version",
+    ) {
+        return;
+    }
+    let (dir, store, s, issuer) = serve_acme().await;
+    let s = s.as_str();
+    let [alice, bob, carol] =
+        ["alice", "bob", "carol"].map(|p| id_token(&issuer, &format!("{p}@acme.com")));
+    let acme = Scope::org("acme").unwrap();
+    let (b, bc) = (
+        ["user:bob@acme.com"],
+        ["user:bob@acme.com", "user:carol@acme.com"],
+    );
+
+    // Three of bob's documents, each kept in two versions whose first passage (the part that didn't change) is the
+    // same words. The handbook's and the checklist's versions are read by bob alone; the playbook's first version
+    // carol reads too, the second bob alone, so carol is still shown the first.
+    let head = |tag: &str| {
+        format!(
+            "{tag} {}",
+            "the invoice export runs nightly and retries the failed rows ".repeat(23)
+        )
+    };
+    let version = |doc: &str, head: &str, tail: &str, acl: &[&str], at: i64| {
+        let body = format!("{head}\n\n{tail} {}", "and then some more steps ".repeat(8));
+        let source = format!("mcp:remember_memory:bob@acme.com:notes:{doc}");
+        let mut e = Episode::sourced(&source, body.as_bytes(), acl).version_of(doc);
+        e.occurred_at = at;
+        e
+    };
+    let t0 = 1_700_000_000_000_000;
+    let (hb, pb, cl) = (
+        head("xqolderhandbook"),
+        head("xqolderplaybook"),
+        head("xqolderchecklist"),
+    );
+    let old = version("handbook", &hb, "xqhandbookfirst", &b, t0);
+    let new = version("handbook", &hb, "xqhandbooksecond", &b, t0 + 1_000_000);
+    let shared = version("playbook", &pb, "xqplaybookshared", &bc, t0);
+    let narrowed = version("playbook", &pb, "xqplaybookbobs", &b, t0 + 1_000_000);
+    let doomed = version("checklist", &cl, "xqchecklistfirst", &b, t0);
+    let checklist = version("checklist", &cl, "xqchecklistsecond", &b, t0 + 1_000_000);
+    let all = [&old, &new, &shared, &narrowed, &doomed, &checklist].map(|e| (*e).clone());
+    store.commit(&acme, "test", &all, &[]).await.unwrap();
+    passages::update(&store, &acme).await.unwrap();
+    let short = |id: &str| id[..16].to_string();
+    let chunks = async |id: &str| {
+        let mut c = indexed(&store, &acme, id).await;
+        c.sort();
+        c
+    };
+
+    // The handbook's and the checklist's older versions lose the passage their newer versions hold; the playbook's
+    // first version is still shown to carol, so it keeps its own.
+    let plan = memstore::prune::plan(&store, &acme).await.unwrap();
+    let mut planned: Vec<(&str, i32, &str, &str)> = plan
+        .copies
+        .iter()
+        .map(|c| (c.episode.as_str(), c.chunk, c.held_by.as_str(), c.class))
+        .collect();
+    planned.sort();
+    let mut want = vec![
+        (
+            old.episode_id.as_str(),
+            0,
+            new.episode_id.as_str(),
+            memstore::prune::OLDER,
+        ),
+        (
+            doomed.episode_id.as_str(),
+            0,
+            checklist.episode_id.as_str(),
+            memstore::prune::OLDER,
+        ),
+    ];
+    want.sort();
+    assert_eq!(planned, want, "{}", plan.summary());
+    let applied = memstore::prune::apply(&store, &acme, &plan).await.unwrap();
+    assert_eq!(
+        applied.by_class.get(memstore::prune::OLDER),
+        Some(&(1, 2, 2)),
+        "{applied:?}"
+    );
+    assert_eq!(chunks(&old.episode_id).await, vec![1]);
+    passages::update(&store, &acme).await.unwrap();
+    assert_eq!(chunks(&old.episode_id).await, vec![1]);
+
+    // No one is shown what they couldn't read: carol the playbook's first version only, alice nothing, bob the newest
+    // versions.
+    eventually!("carol finds the playbook she reads", {
+        let found = search(s, &carol, "xqolderplaybook invoice export nightly").await;
+        (found.contains(&short(&shared.episode_id)), found)
+    });
+    for q in [
+        "xqolderhandbook invoice export nightly",
+        "xqolderplaybook invoice export nightly",
+    ] {
+        let found = search(s, &carol, q).await;
+        for id in [&old.episode_id, &new.episode_id, &narrowed.episode_id] {
+            assert!(!found.contains(&short(id)), "carol found {id}: {found}");
+        }
+        let found = search(s, &alice, q).await;
+        for id in [&old, &new, &shared, &narrowed].map(|e| &e.episode_id) {
+            assert!(!found.contains(&short(id)), "alice found {id}: {found}");
+        }
+    }
+    let found = search(s, &bob, "xqolderhandbook invoice export nightly").await;
+    assert!(
+        found.contains(&short(&new.episode_id)) && !found.contains(&short(&old.episode_id)),
+        "bob: {found}"
+    );
+    let listed = admin_op(
+        s,
+        &alice,
+        json!({"op": "dream_decisions", "org": "acme", "kind": "prune"}),
+    )
+    .await;
+    assert!(!listed.to_string().contains("xqolder"), "{listed}");
+
+    // The newer handbook deleted at its source: the older one is bob's newest again, and the next pass gives it its
+    // passage back, for him alone.
+    let (status, body) = post(
+        &format!("{s}/retract?org=acme"),
+        ADMIN_KEY,
+        &json!({"episode_id": new.episode_id}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let plan = memstore::prune::plan(&store, &acme).await.unwrap();
+    let back: Vec<(&str, i32)> = plan
+        .restore
+        .iter()
+        .map(|r| (r.episode.as_str(), r.chunk))
+        .collect();
+    assert_eq!(back, [(old.episode_id.as_str(), 0)], "{}", plan.summary());
+    assert!(plan.copies.is_empty(), "{}", plan.summary());
+    let applied = memstore::prune::apply(&store, &acme, &plan).await.unwrap();
+    assert_eq!(applied.restored, 1, "{applied:?}");
+    assert_eq!(chunks(&old.episode_id).await, vec![0, 1]);
+    eventually!("bob finds the handbook's older version", {
+        let found = search(s, &bob, "xqolderhandbook invoice export nightly").await;
+        (found.contains(&short(&old.episode_id)), found)
+    });
+    for bearer in [&carol, &alice] {
+        let found = search(s, bearer, "xqolderhandbook invoice export nightly").await;
+        assert!(!found.contains(&short(&old.episode_id)), "{found}");
+    }
+
+    // Bob forgets the checklist's pruned version, then the prune is undone: none of it comes back.
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &bob,
+        "forget_memory",
+        json!({"episode_id": doomed.episode_id}),
+    )
+    .await;
+    assert!(!tool_text(&raw).1, "{raw}");
+    let listed = admin_op(
+        s,
+        &alice,
+        json!({"op": "dream_decisions", "org": "acme", "kind": "prune"}),
+    )
+    .await;
+    let decisions = listed["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 1, "{listed}");
+    let undone = admin_op(
+        s,
+        &alice,
+        json!({"op": "undo_dream_decision", "org": "acme", "id": decisions[0]["id"]}),
+    )
+    .await;
+    assert_eq!(undone["status"], "undone", "{undone}");
+    // (Its own passage stays where a forget leaves it, served to no one; the one the prune took out stays out.)
+    assert!(
+        !chunks(&doomed.episode_id).await.contains(&0),
+        "an undo wrote a forgotten version's passage back"
+    );
+    passages::update(&store, &acme).await.unwrap();
+    let plan = memstore::prune::plan(&store, &acme).await.unwrap();
+    assert!(
+        plan.restore.is_empty() && plan.copies.is_empty(),
+        "{}",
+        plan.summary()
+    );
+    assert!(!chunks(&doomed.episode_id).await.contains(&0));
+    let found = search(s, &bob, "xqolderchecklist invoice export nightly").await;
+    assert!(
+        !found.contains(&short(&doomed.episode_id)),
+        "a forgotten version came back: {found}"
+    );
+    assert!(
+        found.contains(&short(&checklist.episode_id)),
+        "bob lost the checklist: {found}"
+    );
+
+    // Forgetting bob deletes every version's text, the passage written back among it, from every file.
+    admin_op(
+        s,
+        ADMIN_KEY,
+        json!({"op": "forget_user", "user": "bob@acme.com", "org": "acme"}),
+    )
+    .await;
+    for tag in ["xqolderhandbook", "xqolderplaybook", "xqolderchecklist"] {
+        assert_eq!(files_with(dir.path(), tag), Vec::<PathBuf>::new(), "{tag}");
+    }
+    for e in &all {
+        assert!(
+            indexed(&store, &acme, &e.episode_id).await.is_empty(),
+            "a row of bob's outlived him"
+        );
+    }
+}

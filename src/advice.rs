@@ -785,6 +785,29 @@ struct Map {
     /// date, which is that write's. Absent for a note last written before writes were recorded.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     wrote: BTreeMap<String, LastWrite>,
+    /// What people did to each note by hand ([`write_note`]), oldest first: who edited, restored, shared or removed
+    /// it, when, and the summary they gave. A version learning wrote has no entry: what it was learned from is its
+    /// own record ([`Map::written`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    edits: BTreeMap<String, Vec<NoteEdit>>,
+}
+
+/// One change a person made to a note by hand ([`write_note`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct NoteEdit {
+    /// When (µs).
+    pub at: i64,
+    /// Who, as an ACL entry names them (`norm_id`).
+    pub by: String,
+    /// `edited`, `restored` (an earlier version written again), `shared` (a person's own note written as the
+    /// team's) or `removed`.
+    pub kind: String,
+    /// What they said they changed, if anything.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// The version written again (its episode id), for `restored`; whose note it was, for `shared`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub from: String,
 }
 
 /// What last wrote a note's text ([`Map::wrote`]).
@@ -2024,11 +2047,22 @@ async fn write_admin_map(
     scope: &Scope,
     map: &mut Map,
     actor: &str,
+    docs: Vec<Episode>,
+) -> Result<()> {
+    write_map_in(store, scope, map, actor, docs, &Space::team()).await
+}
+
+/// [`write_admin_map`] for the map of `space`.
+async fn write_map_in(
+    store: &Store,
+    scope: &Scope,
+    map: &mut Map,
+    actor: &str,
     mut docs: Vec<Episode>,
+    space: &Space,
 ) -> Result<()> {
     map.changed_at = Some(crate::now_micros());
     let map = &*map;
-    let space = Space::team();
     let entries: Vec<&str> = map.acl.iter().map(String::as_str).collect();
     let served = map.served_notes();
     docs.extend([
@@ -2111,6 +2145,8 @@ pub(crate) struct Listed {
     pub seeded: Option<String>,
     /// What last wrote its note ([`Map::wrote`]).
     pub wrote: Option<LastWrite>,
+    /// What people did to the note by hand, oldest first ([`Map::edits`]).
+    pub edits: Vec<NoteEdit>,
 }
 
 /// What the session judge found of one item of a note ([`crate::sessions`]'s verdicts), across the judged sessions
@@ -2790,6 +2826,7 @@ async fn listed_of(
                 admin: map.admin.get(&k).map(|p| (p.label.clone(), p.at)),
                 seeded: map.seeded.get(&k).cloned(),
                 wrote: map.wrote.get(&k).cloned(),
+                edits: map.edits.get(&k).cloned().unwrap_or_default(),
             });
         }
     }
@@ -2818,6 +2855,7 @@ async fn listed_of(
             admin: None,
             seeded: None,
             wrote: None,
+            edits: map.edits.get(k).cloned().unwrap_or_default(),
         });
     }
     times.merged = started.elapsed();
@@ -5113,6 +5151,15 @@ pub struct AdminNote {
     /// Where it came from, as the admin says: shown with it wherever it is listed or served.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// What the writer changed, in their words: kept in the note's history ([`NoteEdit`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// The earlier version (its episode id) this note writes again, where it does.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub restored: String,
+    /// Whose own note this team note was shared from, where it was.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shared_from: String,
 }
 
 /// What a [`write_admin`] did, or would do on a dry run.
@@ -5160,11 +5207,38 @@ pub async fn write_admin(
     w: &AdminNote,
     dry_run: bool,
 ) -> Result<AdminWrote> {
+    write_note(store, scope, &Space::team(), by, acl, w, dry_run).await
+}
+
+/// [`write_admin`] in `space`: the team's (an org admin), or a person's own (`Space::mine`, `by` its owner, the caller
+/// checks), where it edits a note the person already has, as they write it: pinned as the team's is, so learning leaves
+/// it as they wrote it until they remove it. A person's own note taken out (no `note`) is held: served to no one, its
+/// versions kept. Either way the change is kept in the note's history ([`Map::edits`]) with `w.summary`.
+pub async fn write_note(
+    store: &Store,
+    scope: &Scope,
+    space: &Space,
+    by: &str,
+    acl: Option<&[String]>,
+    w: &AdminNote,
+    dry_run: bool,
+) -> Result<AdminWrote> {
     let k = key(&w.category, &w.situation);
     if slug(&w.category).is_empty() || slug(&w.situation).is_empty() {
         return Err(Refused("category and situation each need a word".into()).into());
     }
-    let space = Space::team();
+    let own = space.owner.is_some();
+    let edit = |kind: &str| NoteEdit {
+        at: crate::now_micros(),
+        by: crate::auth::acl::norm_id(by.trim()),
+        kind: kind.into(),
+        summary: w.summary.trim().chars().take(ADMIN_LABEL_MAX).collect(),
+        from: match kind {
+            "restored" => w.restored.trim().to_string(),
+            "shared" => w.shared_from.trim().to_string(),
+            _ => String::new(),
+        },
+    };
     let session = store.pin(scope, crate::MAIN).await?;
     // The map as it is, whoever it was written for: read as one audience, a map kept for another would look absent,
     // and writing an empty one over it would lose every note.
@@ -5205,6 +5279,9 @@ pub async fn write_admin(
         })
         .cloned()
         .unwrap_or_else(|| w.situation.trim().to_string());
+    if own && !map.notes.contains_key(&k) {
+        return Err(Refused(format!("you have no advice of your own for {k} to change")).into());
+    }
     let replaced = if map.admin.contains_key(&k) {
         Some("admin")
     } else if !map.notes.contains_key(&k) {
@@ -5218,6 +5295,16 @@ pub async fn write_admin(
     let mut served = None;
     let mut situation_kept = None;
     let action = match &w.note {
+        // A person's own note taken out is held: served to no one, its versions kept, as an admin's hold keeps a
+        // team note's.
+        None if own => {
+            map.held.insert(k.clone());
+            map.edits
+                .entry(k.clone())
+                .or_default()
+                .push(edit("removed"));
+            "removed"
+        }
         None => {
             if !map.admin.contains_key(&k) {
                 return Err(Refused(format!(
@@ -5247,11 +5334,18 @@ pub async fn write_admin(
                 }
             }
             situation_kept = Some(runs || linked);
+            map.edits
+                .entry(k.clone())
+                .or_default()
+                .push(edit("removed"));
             "removed"
         }
         Some(note) => {
             let note = note.trim();
-            let label = w.label.trim();
+            let label = match w.label.trim() {
+                "" if own => "edited by its owner",
+                l => l,
+            };
             if label.is_empty() {
                 return Err(Refused(
                     "label says where the note came from (a team's runbook, a note learned elsewhere): it is shown \
@@ -5282,6 +5376,11 @@ pub async fn write_admin(
                 .categories
                 .get(&category)
                 .is_some_and(|cat| cat.situations.contains_key(&situation));
+            if new_situation && own {
+                return Err(
+                    Refused(format!("you have no advice of your own for {k} to change")).into(),
+                );
+            }
             if new_situation && w.when.trim().is_empty() {
                 return Err(Refused(format!(
                     "when is needed for a new situation ({k}): the line routing reads for it"
@@ -5320,6 +5419,14 @@ pub async fn write_admin(
             map.wrote.insert(k.clone(), LastWrite::now("admin", 0));
             // A situation curation merged into another is one of its own again: its tasks sort here.
             map.merged.remove(&k);
+            let kind = if !w.restored.trim().is_empty() {
+                "restored"
+            } else if !w.shared_from.trim().is_empty() {
+                "shared"
+            } else {
+                "edited"
+            };
+            map.edits.entry(k.clone()).or_default().push(edit(kind));
             if dry_run {
                 served = Some(served_text(&text, chrono::Utc::now().date_naive()));
             }
@@ -5337,7 +5444,8 @@ pub async fn write_admin(
     };
     let acl = map.acl.clone();
     if !dry_run {
-        write_admin_map(store, scope, &mut map, "advice:admin", docs).await?;
+        let actor = if own { "advice:own" } else { "advice:admin" };
+        write_map_in(store, scope, &mut map, actor, docs, space).await?;
         // What the advice page kept shows each note as it was: worked out again on its next read here.
         crate::kept_answers::changed(&scope.namespace(), "a team note written by an admin");
     }
@@ -5523,6 +5631,7 @@ async fn learn_space(
             seeded: map.seeded,
             admin: map.admin,
             wrote: map.wrote,
+            edits: map.edits,
             ..Map::default()
         };
     }

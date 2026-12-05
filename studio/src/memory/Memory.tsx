@@ -35,6 +35,7 @@ import {
 import { AdvicePage } from "../studio/AdvicePage";
 import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
+import { FactsPage } from "../studio/FactsPage";
 import { Trace } from "../studio/Trace";
 import {
   NAVIGATE,
@@ -77,6 +78,7 @@ import "../theme.css";
 //   #/not-answered              Not answered  #/conversation/<entry>/<view>  a conversation's trace, its filter
 //   #/review/<proposal>         Review (owner review: the inbox, or one proposal)
 //   #/graph/<entity>            Graph (the entities and their links, one picked)
+//   #/facts/<type>/<key>        Facts (every entity with how many facts it holds, one picked)
 //   #/held                      Waiting (what paired apps asked a local memory to remember, held for approval)
 //                               (People onwards: the org's admins')
 // After the view, its options as a query (`#/not-answered?days=7&open=<entry>`: hashOptions.ts): its window, the
@@ -177,6 +179,8 @@ function toHash(f: Focus | null): string {
       return at("review", encodeURIComponent(f.proposal ?? ""));
     case "graph":
       return at("graph", encodeURIComponent(f.entity ?? ""));
+    case "facts":
+      return at("facts", f.entity ? enc(f.entity) : "");
     case "held":
       return at("held");
   }
@@ -242,6 +246,8 @@ function fromHash(hash: string): Focus | null {
       };
     case "graph":
       return { kind: "graph", entity: decodeURIComponent(rest) || undefined };
+    case "facts":
+      return { kind: "facts", entity: segs.length ? segs : undefined };
     case "held":
       return { kind: "held" };
     case "ask": {
@@ -291,6 +297,7 @@ type Section =
   | "review"
   | "explorer"
   | "graph"
+  | "facts"
   | "search"
   | "ask"
   | "sessions"
@@ -308,6 +315,7 @@ const ADMIN: Section[] = ["people", "gaps", "branches", "owners"];
  */
 const SHOWS_SCHEMA: ReadonlySet<Section> = new Set([
   "explorer",
+  "facts",
   "search",
   "review",
   "schema",
@@ -369,12 +377,15 @@ function sectionOf(f: Focus | null, start: Section): Section {
       return "ask";
     case "review":
     case "graph":
+    case "facts":
       return f.kind;
     case "skill":
       // A skill under `skills/` is the Skills page's; one elsewhere (a piece of advice under `advice/`), or one
       // opened from the tree's folder of its source (`skills/<source>/<key>`), is read in the Explorer, beside the
       // tree.
-      return f.path[0] === "skills" && f.path.length < 3 ? "skills" : "explorer";
+      return f.path[0] === "skills" && f.path.length < 3
+        ? "skills"
+        : "explorer";
     case "folder":
       return f.path[0] === "skills"
         ? "skills"
@@ -443,6 +454,14 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         to: { kind: "graph" },
         reads: true,
         hide: true,
+      },
+      // What the memory knows, rolled up by the entity it is about: each with how many facts it holds, one read.
+      {
+        id: "facts",
+        label: "Facts",
+        icon: "entity",
+        to: { kind: "facts" },
+        reads: true,
       },
       // Facts (a search) and Look up (a question through the agent tools): one page, two modes.
       {
@@ -855,7 +874,9 @@ export function MemoryStudio({
   // Below 900px the tree is a drawer over the page, closed at first and on every move. Wider, it is a column beside
   // the page (hosted, shown by the "Folders" button), open at first and while the user moves through it.
   const [drawer, setDrawer] = useState(
-    () => typeof matchMedia === "function" && matchMedia("(min-width: 901px)").matches,
+    () =>
+      typeof matchMedia === "function" &&
+      matchMedia("(min-width: 901px)").matches,
   );
   // Whether the tree is on screen: always when wide, unless the host draws the sections (then the "Folders" button
   // shows it); narrow, only while its drawer is open. Hidden, it reads nothing.
@@ -1045,6 +1066,27 @@ export function MemoryStudio({
     );
   }
 
+  // Facts: every entity the reader may read, with how many facts it holds, one picked and read beside the list.
+  if (section === "facts") {
+    return (
+      <Frame root={root} write={can.write} label={orgLabel}>
+        {nav}
+        <section className="studio-goals">
+          <FactsPage
+            key={memoryKey}
+            sel={sel}
+            admin={admin}
+            me={me?.user}
+            schema={schema?.types}
+            entity={focus?.kind === "facts" ? focus.entity : undefined}
+            onPick={(entity) => go({ kind: "facts", entity })}
+            onFocus={go}
+          />
+        </section>
+      </Frame>
+    );
+  }
+
   // Owner review and the graph: any member's, read as them (memstore decides who may decide).
   if (section === "review" || section === "graph") {
     return (
@@ -1133,8 +1175,8 @@ export function MemoryStudio({
             </>
           ) : section === "learned" ? (
             <>
+              {/* Whose advice it lists is in its own Sort & filter (Whose). */}
               <AdviceTabs on="learned" go={inAdvice} admin={admin} />
-              <ShowTabs />
               <Learned
                 key={memoryKey}
                 sel={sel}
@@ -1229,7 +1271,9 @@ export function MemoryStudio({
   );
   // A skill opened from the tree's folder of its source: `skills/<source>/<key>`.
   const treeSkill =
-    focus?.kind === "skill" && focus.path[0] === "skills" && focus.path.length === 3;
+    focus?.kind === "skill" &&
+    focus.path[0] === "skills" &&
+    focus.path.length === 3;
   const crumbs = reveal && reveal.length > 0 && (
     <nav className="crumbs" aria-label="Location">
       <button onClick={() => go({ kind: "folder", path: [] })}>Memory</button>
@@ -1611,6 +1655,94 @@ export function MemoryStudio({
     <Frame root={root} write={can.write} label={orgLabel}>
       {nav}
       <div className="memory">{body}</div>
+    </Frame>
+  );
+}
+
+export interface MemoryPlaygroundProps {
+  /** How it reaches the memory, as `MemoryStudio`'s. */
+  transport: Transport;
+  /** The org whose memory is asked. */
+  org: string;
+  /** What it calls the org to people; the org's name unless given. */
+  orgLabel?: string;
+  /** Light, dark, or the system's (`system`). */
+  theme?: "light" | "dark" | "system";
+  /** Where the host connects a source and an agent, for an empty memory's first step. */
+  connect?: { sources?: string; agents?: string };
+  /** The page that shows the whole Studio: what an answer cites opens there, at its own view. */
+  studio?: string;
+  /** Its own "Playground" title and line, off where the host's page names it already. */
+  heading?: boolean;
+  /** Whether the settings rail starts open, where this reader hasn't opened or closed it before. */
+  settings?: boolean;
+  /** Told each time a question is answered. */
+  onAnswer?: () => void;
+  /**
+   * Under the latest answer, an offer to ask the same question without memory, side by side: for a first run, where
+   * the difference memory makes is the point. Off by default; the composer's compare toggle is always there.
+   */
+  offerWithoutMemory?: boolean;
+}
+
+/**
+ * The Playground on its own, for a host's page that is not the Studio (a first run's "Ask a question"): the same
+ * conversation, settings, comparison and cited answers as the Studio's Ask, without its sections. What an answer
+ * cites opens in the Studio at `studio`.
+ */
+export function MemoryPlayground({
+  transport,
+  org,
+  orgLabel,
+  theme = "system",
+  connect,
+  studio,
+  heading = true,
+  settings = true,
+  onAnswer,
+  offerWithoutMemory = false,
+}: MemoryPlaygroundProps) {
+  setTransport(transport);
+  const [caps, setCaps] = useState<{
+    of: Transport;
+    org: string;
+    caps: Resolved;
+  } | null>(null);
+  useEffect(() => {
+    let live = true;
+    void probe(transport, { org }).then(
+      (c) => live && setCaps({ of: transport, org, caps: c }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [transport, org]);
+  const can: Resolved =
+    caps?.of === transport && caps.org === org ? caps.caps : given(transport);
+  const sel = useMemo<Selection>(() => ({ org }), [org]);
+  const root = {
+    className: "memory-studio memory-playground",
+    "data-studio-theme": theme,
+  };
+  return (
+    <Frame root={root} write={can.write} label={orgLabel}>
+      <div className="memory">
+        <div className="pane">
+          <div className="pane-inner pane-fill">
+            <Agent
+              sel={sel}
+              heading={heading}
+              settings={settings}
+              onAnswer={onAnswer}
+              offerWithoutMemory={offerWithoutMemory}
+              connect={connect}
+              onFocus={(f) => {
+                if (studio) location.assign(`${studio}${toHash(f)}`);
+              }}
+            />
+          </div>
+        </div>
+      </div>
     </Frame>
   );
 }

@@ -2774,9 +2774,12 @@ pub const COPIES: &str = "copied_passage";
 /// A prune's class for passages a source holds word for word more than once (in two of its episodes, or twice in
 /// one), for the same readers.
 pub const REPEATS: &str = "repeated_passage";
+/// A prune's class for passages of an older version of a document that the document's newest version holds word for
+/// word, read by exactly the same people: no reader of the older version is shown it.
+pub const OLDER_VERSIONS: &str = "older_version_passage";
 /// The prune classes that take passage rows out of the index and leave their episodes whole: their records name
 /// rows ([`copy_rows`]), not episodes.
-pub const PASSAGE_CLASSES: &[&str] = &[COPIES, REPEATS];
+pub const PASSAGE_CLASSES: &[&str] = &[COPIES, REPEATS, OLDER_VERSIONS];
 
 /// Whether a prune record's class takes passage rows out (one of [`PASSAGE_CLASSES`]).
 pub fn passage_class(body: &serde_json::Value) -> bool {

@@ -7,19 +7,24 @@
 //! one storage round trip per term, field and part: 10 to 30 s searches. `AMPUP_MEMORY_INDEX_CACHE_HOT` (percent,
 //! default 50) is the share kept for entries read again; the rest holds new ones until their second read.
 //!
-//! An entry weighs what Lance says it holds plus what it holds that Lance doesn't count ([`unseen_bytes`]), and an
-//! IVF_SQ partition gives back the room it reserved before it is kept ([`fit`]).
+//! An entry weighs what Lance says it holds plus what it holds that Lance doesn't count ([`unseen_bytes`]), and a
+//! vector partition gives back what it holds twice before it is kept ([`fit`]): an IVF_SQ one the room it reserved,
+//! and every one its own copy of its index's schema ([`shared_schema`]).
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use arrow_array::{RecordBatch, UInt8Array, UInt64Array};
+use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use futures::Future;
 use lance::cache::{CacheBackend, CacheCodec, CacheEntry, Context, InternalCacheKey};
 use lance::index::vector::ivf::v2::PartitionEntry;
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::flat::index::FlatIndex;
+use lance_index::vector::quantizer::QuantizerStorage;
 use lance_index::vector::sq::ScalarQuantizer;
 use lance_index::vector::storage::VectorStore;
 
@@ -72,38 +77,122 @@ const fn sq_lists(chunks: usize) -> usize {
     chunks * SQ_CHUNK + (chunks + 1) * std::mem::size_of::<u32>()
 }
 
-/// Gives back the room an IVF_SQ partition `entry` reserved and doesn't use, while this caller holds it alone (as a
-/// partition just loaded is), and says what it then holds that Lance doesn't count: its lists sized to the chunks
-/// they hold, a few hundred bytes. Its storage is replaced by a copy of itself, whose lists are allocated at their
-/// length; the chunks share their arrays with the original, so no row is copied, and the original's lists are freed
-/// here. Shared (Lance inserts a partition it already holds again, after a filtered search lists its rows), it is
-/// left as it is, and weighs what it reserved unless the cache holds this same partition already ([`IndexCache`]'s
+/// Gives back what a vector partition `entry` holds twice, while this caller holds it alone (as a partition just
+/// loaded is), and says what it then holds that Lance doesn't count.
+/// - Its schema: Lance builds each partition it loads a schema of its own from its index file's
+///   (`IvfQuantizationStorage::load_partition`), a few KB of fields and metadata that every partition of the index
+///   repeats and no size counts. Its storage is rebuilt on the copy the cache's other partitions of that index share
+///   ([`shared_schema`]), from the same arrays, so no row is copied. A production server's cache held 57k IVF_RQ
+///   partitions, most of a few rows (an index update's delta), and 235 MB of their schemas, which grew with every
+///   index update while the cache filled.
+/// - An IVF_SQ partition's lists: room for 1,024 chunks however few it holds ([`unseen_bytes`]). Its storage is
+///   replaced by a copy of itself, whose lists are allocated at their length; the chunks share their arrays with the
+///   original, so no row is copied, and the original's lists are freed here. Its lists then take a few hundred bytes.
+///
+/// Either way it then holds what no size of Lance's counts ([`PARTITION_HELD`]), which it weighs.
+///
+/// Shared (Lance inserts a partition it already holds again, after a filtered search lists its rows), it is left as
+/// it is, and weighs what it reserved unless the cache holds this same partition already ([`IndexCache`]'s
 /// insert): never less than it holds.
 fn fit(entry: &mut CacheEntry) -> usize {
-    let Some(p) = Arc::get_mut(entry)
-        .and_then(|e| e.downcast_mut::<PartitionEntry<FlatIndex, ScalarQuantizer>>())
-    else {
+    let Some(e) = Arc::get_mut(entry) else {
         return unseen_bytes(entry);
     };
-    p.storage = p.storage.clone();
+    if let Some(p) = e.downcast_mut::<PartitionEntry<FlatIndex, RabitQuantizer>>() {
+        if let Some(storage) = on_shared_schema(&p.storage) {
+            p.storage = storage;
+        }
+        return PARTITION_HELD;
+    }
+    let Some(p) = e.downcast_mut::<PartitionEntry<FlatIndex, ScalarQuantizer>>() else {
+        return unseen_bytes(entry);
+    };
+    // Rebuilt or not, the copy is what gives the lists' room back.
+    p.storage = on_shared_schema(&p.storage)
+        .as_ref()
+        .unwrap_or(&p.storage)
+        .clone();
     let chunks = p.storage.to_batches().map_or(1, |b| b.count());
-    sq_lists(chunks)
+    sq_lists(chunks) + PARTITION_HELD
 }
 
-/// Whether `entry` is a vector index's partition, and if so what it holds that Lance doesn't count: an IVF_SQ
-/// partition's room for chunks ([`unseen_bytes`]); nothing for an IVF_RQ one (`AMPUP_MEMORY_INDEX_RQ_BITS`), whose
-/// codes Lance counts as they are.
+/// `storage` rebuilt on the schema the cache's partitions of its index share, if it holds a copy of its own: its one
+/// batch of rows, the same arrays under the shared schema, made into storage as Lance makes a partition it reads.
+/// Its row ids were remapped as it was read, so nothing remaps them again. `None` leaves it as it is: its schema is
+/// the shared one already, or it holds more than one batch, or Lance refuses it.
+fn on_shared_schema<S: QuantizerStorage>(storage: &S) -> Option<S> {
+    let schema = shared_schema(storage.schema());
+    if Arc::ptr_eq(&schema, storage.schema()) {
+        return None;
+    }
+    let mut batches = storage.to_batches().ok()?;
+    let batch = batches.next()?;
+    if batches.next().is_some() {
+        return None;
+    }
+    let batch = batch.with_schema(schema).ok()?;
+    S::try_from_batch(batch, storage.metadata(), storage.distance_type(), None).ok()
+}
+
+/// The schemas the cached vector partitions share: one copy of each, by its hash, held only while a partition holds
+/// it. A partition's own copy is the one shared when none is held.
+static SCHEMAS: Mutex<Schemas> = Mutex::new(Schemas {
+    by_hash: None,
+    prune_at: 64,
+});
+
+struct Schemas {
+    by_hash: Option<HashMap<u64, Weak<Schema>>>,
+    /// The count past which the copies no partition holds any more are dropped.
+    prune_at: usize,
+}
+
+/// The copy of `schema` the cached partitions share: `schema` itself if none is held (an equal one under the same
+/// hash), which is then the one shared.
+fn shared_schema(schema: &SchemaRef) -> SchemaRef {
+    let mut hasher = std::hash::DefaultHasher::new();
+    schema.hash(&mut hasher);
+    let hash = hasher.finish();
+    let mut held = SCHEMAS.lock().unwrap();
+    let Schemas { by_hash, prune_at } = &mut *held;
+    let by_hash = by_hash.get_or_insert_with(HashMap::new);
+    if let Some(s) = by_hash.get(&hash).and_then(Weak::upgrade)
+        && s == *schema
+    {
+        return s;
+    }
+    if by_hash.len() >= *prune_at {
+        by_hash.retain(|_, s| s.strong_count() > 0);
+        *prune_at = (by_hash.len() * 2).max(64);
+    }
+    by_hash.insert(hash, Arc::downgrade(schema));
+    schema.clone()
+}
+
+/// What a vector partition holds that Lance doesn't count once its schema is shared ([`fit`]), whatever its kind:
+/// the structures around its rows (each array's, its buffers', its storage's, the row set a filtered search lists)
+/// and the allocator's rounding of its many small allocations. Lance counts the rows' bytes and its own struct, and a
+/// partition of a few rows, as an index update's delta mostly holds, weighs 20 to 30 KB, so this was a fifth of
+/// each partition kept and never weighed: memory that grew with every partition the cache took in, past the cap
+/// and outside every size the memory log reads (a production server's grew by about 100 MB an hour with its cache
+/// filling). Measured on a local store by the bytes freed as the cache let its partitions go against their weight:
+/// 4.6 KB more a partition for IVF_SQ and 5.9 KB for IVF_RQ, with the schema shared; this is under both.
+const PARTITION_HELD: usize = 4 << 10;
+
+/// Whether `entry` is a vector index's partition, and if so what it holds that Lance doesn't count: its structures
+/// ([`PARTITION_HELD`]), and an IVF_SQ partition's room for chunks too ([`unseen_bytes`]); an IVF_RQ one
+/// (`AMPUP_MEMORY_INDEX_RQ_BITS`) has no such room.
 fn partition(entry: &CacheEntry) -> Option<usize> {
     if entry
         .downcast_ref::<PartitionEntry<FlatIndex, ScalarQuantizer>>()
         .is_some()
     {
-        Some(sq_lists(1024))
+        Some(sq_lists(1024) + PARTITION_HELD)
     } else if entry
         .downcast_ref::<PartitionEntry<FlatIndex, RabitQuantizer>>()
         .is_some()
     {
-        Some(0)
+        Some(PARTITION_HELD)
     } else {
         None
     }

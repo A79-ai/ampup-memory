@@ -178,6 +178,8 @@ struct Call {
     after: u64,
     /// Its input and the start of what it returned, for a note's writer.
     sample: String,
+    /// The source the console can connect that it reached (GitHub, Linear, ...): see [`source_of`].
+    source: Option<&'static str>,
 }
 
 struct Session {
@@ -355,6 +357,19 @@ pub async fn run(opts: Options) -> Result<()> {
         true => Some(write_page(&data)?),
         false => None,
     };
+    // The sources the console can connect that these sessions reached, most used first.
+    let mut reached: Vec<(&str, usize)> = SOURCES
+        .iter()
+        .map(|k| {
+            let n = sessions
+                .iter()
+                .filter(|s| s.calls.iter().any(|c| c.source == Some(*k)))
+                .count();
+            (*k, n)
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    reached.sort_by_key(|r| std::cmp::Reverse(r.1));
     if indexed.skipped.is_none() {
         // The notes' outcome as a code: how many were written, or that they weren't.
         let unwritten = written.starts_with("not written:");
@@ -387,6 +402,11 @@ pub async fn run(opts: Options) -> Result<()> {
                     .filter(|k| k["repeats"].as_u64() > Some(0))
                     .collect::<Vec<_>>(),
             },
+            // The connectable sources the sessions reached, and in how many: names and counts alone.
+            "sources": reached
+                .iter()
+                .map(|(k, n)| json!({ "kind": k, "sessions": n }))
+                .collect::<Vec<_>>(),
         });
         if opts.notes > 0 && total > 0 {
             more["notes"] = json!({
@@ -429,6 +449,16 @@ pub async fn run(opts: Options) -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    if !reached.is_empty() {
+        println!(
+            "Sources your sessions reached: {}.",
+            reached
+                .iter()
+                .map(|(k, n)| format!("{k} in {n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     match &indexed.skipped {
         Some(why) => println!("Not sent to the memory ({why})."),
         None => println!(
@@ -866,6 +896,7 @@ fn calls_of(entries: &[Value], cwd: &str) -> Vec<Call> {
             };
             let shown = super::compact(input);
             calls.push(Call {
+                source: source_of(name, input),
                 id: b["id"].as_str().unwrap_or_default().to_string(),
                 kind: kind.filter(|_| !key.is_empty()),
                 key: clip(&key, KEY_MAX),
@@ -893,6 +924,86 @@ fn calls_of(entries: &[Value], cwd: &str) -> Vec<Call> {
         }
     }
     calls
+}
+
+/// The sources the console connects, as `source_of` names them; the console's onboarding offers the ones a
+/// person's sessions reached first.
+const SOURCES: [&str; 11] = [
+    "github",
+    "slack",
+    "linear",
+    "sentry",
+    "hubspot",
+    "salesforce",
+    "dynamics",
+    "gong",
+    "granola",
+    "fireflies",
+    "fathom",
+];
+
+/// Which connectable source a tool call reached, if any: an MCP server's tool named for it
+/// (`mcp__linear__list_issues`, `mcp__plugin_sentry_sentry__...`), a page of its site fetched, or its command line
+/// run (`gh`, `sentry-cli`, `sf`). Only the source's name is kept, never what was asked of it.
+fn source_of(name: &str, input: &Value) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if let Some(server) = lower.strip_prefix("mcp__") {
+        // The server's part of the name: `linear` in `mcp__linear__x`, `plugin_sentry_sentry` in a plugin's.
+        let server = server.split("__").next().unwrap_or_default();
+        let named = |s: &str| server.split(['_', '-']).any(|w| w == s);
+        return SOURCES
+            .iter()
+            .copied()
+            .find(|s| named(s))
+            .or_else(|| (named("dynamics") || named("dynamics365")).then_some("dynamics"));
+    }
+    match name {
+        "WebFetch" => {
+            let url = input["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let host = url
+                .split("://")
+                .nth(1)
+                .unwrap_or(&url)
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let on = |d: &str| host == d || host.ends_with(&format!(".{d}"));
+            [
+                ("github.com", "github"),
+                ("slack.com", "slack"),
+                ("linear.app", "linear"),
+                ("sentry.io", "sentry"),
+                ("hubspot.com", "hubspot"),
+                ("salesforce.com", "salesforce"),
+                ("force.com", "salesforce"),
+                ("dynamics.com", "dynamics"),
+                ("gong.io", "gong"),
+                ("granola.ai", "granola"),
+                ("fireflies.ai", "fireflies"),
+                ("fathom.video", "fathom"),
+            ]
+            .into_iter()
+            .find(|(d, _)| on(d))
+            .map(|(_, s)| s)
+        }
+        "Bash" => {
+            let cmd = input["command"].as_str().unwrap_or_default();
+            // Each command of a chain, by its first word: `cd x && gh pr view 1`.
+            cmd.split(['&', ';', '|', '\n'])
+                .filter_map(|part| part.split_whitespace().next())
+                .find_map(|word| match word.rsplit('/').next().unwrap_or(word) {
+                    "gh" => Some("github"),
+                    "sentry-cli" => Some("sentry"),
+                    "sf" | "sfdx" => Some("salesforce"),
+                    _ => None,
+                })
+        }
+        _ => None,
+    }
 }
 
 /// A call's kind of repeat and its key; none for one that isn't a repeat (an edit, a quick check).

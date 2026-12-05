@@ -757,16 +757,18 @@ function EntityPane({
               <>
                 {shape && shape.preds.length > 0 && (
                   <Layout
-                    entity={e.entity}
                     type={n.type}
                     shape={shape}
                     facts={current}
                     onFocus={onFocus}
                   />
                 )}
-                <div className="h-section">
-                  What is true now <span className="count">{current.length}</span>
-                </div>
+                {/* Folds, as Connections and History below it do. */}
+                <details className="history en-now" open>
+                  <summary className="h-section">
+                    <Icon name="chevron" size={14} /> What is true now{" "}
+                    <span className="count">{current.length}</span>
+                  </summary>
                 {current.length ? (
                   <EntityFacts
                     page={e}
@@ -783,6 +785,7 @@ function EntityPane({
                     Every fact about it has ended; its history is below.
                   </div>
                 )}
+                </details>
                 <Disputes
                   conflicts={conflicts}
                   page={e}

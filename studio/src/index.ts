@@ -8,6 +8,8 @@
 // does), so a library stylesheet doesn't carry the fonts inlined.
 
 export {
+  MemoryPlayground,
+  type MemoryPlaygroundProps,
   MemoryStudio,
   type MemoryStudioProps,
   type StudioNavGroup,

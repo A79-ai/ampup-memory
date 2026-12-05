@@ -744,6 +744,8 @@ fn summary(d: &Decision) -> String {
             let mb = d.pruned["bytes"].as_u64().unwrap_or(0) as f64 / 1_048_576.0;
             let what = if d.pruned["class"] == crate::prune::REPEATED {
                 "word-for-word repeats of what the same source holds elsewhere for the same people"
+            } else if d.pruned["class"] == crate::prune::OLDER {
+                "older versions' passages that the newest version holds word for word for the same people"
             } else {
                 "word-for-word copies of what another source holds for the same people"
             };

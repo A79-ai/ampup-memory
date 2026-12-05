@@ -1371,3 +1371,49 @@
     transform: scale(1);
   }
 }
+
+/* The Playground on its own (MemoryPlayground): a box of its own height on the host's page, the conversation
+   scrolling inside it. */
+.memory-playground {
+  display: block;
+  height: 100%;
+  .memory,
+  .pane {
+    height: 100%;
+  }
+  .pane {
+    overflow: hidden;
+  }
+  .pane-inner.pane-fill {
+    padding: 0;
+  }
+
+  /* A first run's offer under the latest answer: the same question without memory, beside it. */
+  .pg-offer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s3);
+    margin: var(--s4) 0 var(--s2);
+    padding: var(--s3) var(--s4);
+    border: 1px dashed var(--line-strong);
+    border-radius: var(--r);
+    background: var(--sunken);
+    font-size: var(--t-sm);
+  }
+  .pg-offer > div {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    flex: 1 1 240px;
+  }
+  .pg-offer span {
+    color: var(--muted);
+  }
+  .pg-offer .pg-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+}
