@@ -1441,7 +1441,7 @@ pub async fn serve_with(
             // While the API is down (every call this round failed for want of it), wait twice as long
             // each round, up to five minutes, rather than asking it about every episode every few seconds.
             let mut wait = every;
-            let mut walk = ScopeWalk::default();
+            let mut walk = ScopeWalk::default().young();
             loop {
                 tokio::time::sleep(wait).await;
                 if !st.writer.holds() {
@@ -5704,6 +5704,10 @@ struct ScopeWalk {
     /// For a loop with a horizon: how often a scope with nothing to do is gone over until then (None: every
     /// round).
     soon: Option<Duration>,
+    /// For a loop that reads what was just committed (extraction): how soon a scope it found nothing in is gone
+    /// over again while its version is younger than the floor (None: once, at the floor). Its read may have been
+    /// served a cached copy from before another server's commit, which a read past the staleness window refreshes.
+    young: Option<Duration>,
     /// How old a version must be before a pass can have read every table as of it (the cache's hard staleness
     /// limit and a margin), from the store at each round.
     floor: Duration,
@@ -5771,6 +5775,7 @@ impl ScopeWalk {
             horizon,
             recheck: Duration::from_secs(6 * 3600),
             soon: None,
+            young: None,
             floor: Duration::from_secs(180),
             seen: HashMap::new(),
             quiet: HashMap::new(),
@@ -5789,6 +5794,14 @@ impl ScopeWalk {
         self
     }
 
+    /// Scopes found with nothing to do while their version is younger than the floor are gone over again once the
+    /// cache's staleness window has passed, not only at the floor: what another server just committed is read
+    /// within about one and a half of that window rather than the floor's minutes.
+    fn young(mut self) -> Self {
+        self.young = Some(Duration::ZERO);
+        self
+    }
+
     /// This loop went over `scope` (handed out by the last [`ScopeWalk::next`]) and found nothing left to do: it
     /// is left out until its version changes, if that version has stood for the horizon.
     fn settled(&mut self, scope: &Scope) {
@@ -5798,10 +5811,12 @@ impl ScopeWalk {
         let stood = Duration::from_micros((crate::now_micros() - since).max(0) as u64);
         // Too soon after the change for this pass to have seen it all: once more when it can have.
         if stood < self.floor {
-            self.quiet.insert(
-                scope.clone(),
-                (*version, Instant::now() + (self.floor - stood)),
-            );
+            let wait = match self.young {
+                Some(young) => (self.floor - stood).min(young),
+                None => self.floor - stood,
+            };
+            self.quiet
+                .insert(scope.clone(), (*version, Instant::now() + wait));
             return;
         }
         if stood < self.horizon {
@@ -5833,6 +5848,10 @@ impl ScopeWalk {
         keep: &(dyn Fn(&Scope) -> bool + Sync),
     ) -> Vec<Scope> {
         self.floor = store.hard_staleness() + Duration::from_secs(120);
+        if self.young.is_some() {
+            // A third of the window: a read once the copy is past it refreshes it behind, and the next one is fresh.
+            self.young = Some((store.max_staleness() / 3).max(Duration::from_secs(5)));
+        }
         // What has been committed where, from the ledger's cached copy. Unreadable: every scope is gone over, as
         // if nothing were known.
         let versions = match store.scope_versions().await {
