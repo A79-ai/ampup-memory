@@ -3624,16 +3624,26 @@ pub async fn identity_check() -> Vec<Check> {
                             )),
                         },
                     );
+                    // Its keys are read here too: serve starts without them (a sign-in reads them), so only this
+                    // says that they can't be read.
+                    let auth0_keys = match auth.auth0() {
+                        Some(a) => Some(a.fetch_keys().await),
+                        None => None,
+                    };
                     check(
                         "AMPUP_MEMORY_AUTH0_ISSUER",
-                        match auth.auth0() {
-                            None => Ok("unset: no sign-in through the platform's Auth0 tenant".into()),
-                            Some(a) => Ok(format!(
+                        match (auth.auth0(), auth0_keys) {
+                            (Some(a), Some(Err(e))) => Err(anyhow::anyhow!(
+                                "{} discovered, but its signing keys couldn't be read: {e:#}",
+                                a.issuer()
+                            )),
+                            (Some(a), _) => Ok(format!(
                                 "{} discovered; tokens for client {}, each for the org bound to its Auth0 organization; operators: {}",
                                 a.issuer(),
                                 a.client_ids().join(", "),
                                 a.operators().unwrap_or("none")
                             )),
+                            (None, _) => Ok("unset: no sign-in through the platform's Auth0 tenant".into()),
                         },
                     );
                 }

@@ -468,7 +468,10 @@ pub struct Auth0 {
 
 impl Auth0 {
     /// Reads `<issuer>.well-known/openid-configuration` and its keys, vetted as an org's provider is (https
-    /// on a public address, pinned; this machine too with `local`).
+    /// on a public address, pinned; this machine too with `local`). The document is asked for again for a while
+    /// if it can't be read ([`OidcConfig::discover_patiently`]). Keys that can't be read now don't stop the
+    /// server: a token's check reads them when it holds none ([`OidcConfig::key`], at most once a minute), and
+    /// refuses every token until they are read.
     pub async fn discover(
         issuer: &str,
         client_ids: Vec<String>,
@@ -489,17 +492,26 @@ impl Auth0 {
         let fetch = FetchPolicy::Vetted {
             allow_loopback: local,
         };
-        let oidc = OidcConfig::discover_issuer(issuer, client_ids, fetch)
+        let what = "AMPUP_MEMORY_AUTH0_ISSUER";
+        let oidc = OidcConfig::discover_patiently(issuer, client_ids, fetch, what)
             .await
-            .context("AMPUP_MEMORY_AUTH0_ISSUER")?;
-        oidc.fetch_keys()
-            .await
-            .context("AMPUP_MEMORY_AUTH0_ISSUER's keys")?;
+            .context(what)?;
+        if let Err(e) = oidc.fetch_keys().await {
+            eprintln!(
+                "{what}'s keys: {e:#}: serving without them; a sign-in with the tenant's tokens reads them, and is \
+                 refused until they are read"
+            );
+        }
         Ok(Auth0 {
             oidc,
             resources,
             operators,
         })
+    }
+
+    /// Reads its signing keys now; how many there are (`memstore identity check`).
+    pub async fn fetch_keys(&self) -> Result<usize> {
+        self.oidc.fetch_keys().await
     }
 
     /// Its client ids and this deployment's resources: what a token of the tenant's may be issued to.

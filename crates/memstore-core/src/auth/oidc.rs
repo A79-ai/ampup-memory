@@ -23,6 +23,11 @@ pub struct OidcConfig {
 const JWKS_MIN_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long an issuer's keys are trusted before they are re-read.
 const JWKS_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
+/// How long a server's start keeps asking for its own identity provider's discovery document
+/// ([`OidcConfig::discover_patiently`]) before it gives up.
+const DISCOVERY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(60);
+/// The longest wait between two of those asks.
+const DISCOVERY_MOST_APART: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl OidcConfig {
     /// Reads `<issuer>/.well-known/openid-configuration`.
@@ -31,7 +36,42 @@ impl OidcConfig {
             !audiences.is_empty(),
             "an OIDC issuer needs its client ids (AMPUP_MEMORY_OIDC_AUDIENCE)"
         );
-        Self::discover_issuer(issuer, audiences, FetchPolicy::Trusted).await
+        Self::discover_patiently(
+            issuer,
+            audiences,
+            FetchPolicy::Trusted,
+            "AMPUP_MEMORY_OIDC_ISSUER",
+        )
+        .await
+    }
+
+    /// [`Self::discover_issuer`] for the server's own provider, read once as it starts: its discovery document
+    /// is asked for again (1 s, 2 s, 4 s, ... apart, at most [`DISCOVERY_MOST_APART`]) for up to
+    /// [`DISCOVERY_PATIENCE`], so a provider that doesn't answer once (a request that timed out on a new pod)
+    /// doesn't stop the server. A document that says no keys' URL isn't asked for again. Never an org's
+    /// provider, read as a request waits. `what` names it in the log.
+    pub async fn discover_patiently(
+        issuer: &str,
+        audiences: Vec<String>,
+        fetch: FetchPolicy,
+        what: &str,
+    ) -> Result<Self> {
+        let until = std::time::Instant::now() + DISCOVERY_PATIENCE;
+        let mut apart = std::time::Duration::from_secs(1);
+        loop {
+            match Self::document(issuer, fetch).await {
+                Ok(doc) => return Self::from_document(issuer, audiences, fetch, &doc),
+                Err(e) if std::time::Instant::now() + apart < until => {
+                    eprintln!(
+                        "{what}: {issuer}'s discovery document: {e:#}; asking again in {} s",
+                        apart.as_secs()
+                    );
+                    tokio::time::sleep(apart).await;
+                    apart = (apart * 2).min(DISCOVERY_MOST_APART);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// An org's provider: its client ids come with each check ([`Self::verify_for`]). With
@@ -42,13 +82,29 @@ impl OidcConfig {
         audiences: Vec<String>,
         fetch: FetchPolicy,
     ) -> Result<Self> {
-        let issuer = issuer.trim_end_matches('/').to_string();
-        let doc: serde_json::Value = fetch
+        let doc = Self::document(issuer, fetch).await?;
+        Self::from_document(issuer, audiences, fetch, &doc)
+    }
+
+    /// `<issuer>/.well-known/openid-configuration`, read.
+    async fn document(issuer: &str, fetch: FetchPolicy) -> Result<serde_json::Value> {
+        let issuer = issuer.trim_end_matches('/');
+        fetch
             .get_json(
                 &format!("{issuer}/.well-known/openid-configuration"),
                 "OIDC discovery document",
             )
-            .await?;
+            .await
+    }
+
+    /// The provider `doc`, `issuer`'s discovery document, describes.
+    fn from_document(
+        issuer: &str,
+        audiences: Vec<String>,
+        fetch: FetchPolicy,
+        doc: &serde_json::Value,
+    ) -> Result<Self> {
+        let issuer = issuer.trim_end_matches('/').to_string();
         let jwks_uri = match doc["jwks_uri"].as_str() {
             Some(u) => u.to_string(),
             None if fetch == FetchPolicy::Trusted => {
