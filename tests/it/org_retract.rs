@@ -1086,6 +1086,87 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
     let now = live().await;
     assert!(!now.contains(&run1) && !now.contains(&run1_said), "{now:?}");
     assert!(now.contains(&work) && now.contains(&carol), "{now:?}");
+
+    // A session the sweep ended idle, its record deleted the same way, stays deleted: its row from before its end is
+    // no session still open, for the next sweep to end again and write the same record back.
+    let open = async || -> String {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
+            "arguments": {"context": "xqbench summarize the benchmark notes"}}});
+        let (status, v) = post(&format!("{s}/mcp?org=acme"), &bob, &[], &call).await;
+        assert_eq!(status, 200, "{v}");
+        let started: Value =
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap_or("{}"))
+                .unwrap_or_default();
+        let sid = started["session_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(!sid.is_empty(), "{v}");
+        sid
+    };
+    // What the server wrote, read by this store as it is now.
+    let fresh = || {
+        store.invalidate(memstore::SYSTEM_NS, memstore::LEDGER);
+        for t in [memstore::EPISODES, memstore::RETRACTIONS, memstore::QA_LOG] {
+            store.invalidate(&acme.namespace(), t);
+        }
+    };
+    // A flush commits every test's held rows in this process: another's gone catalog fails it, not this one's.
+    let sweep = async || {
+        let _ = memstore::sessions::flush().await;
+        fresh();
+        memstore::sessions::sweep(&store, &acme, None, false, Duration::ZERO, |a| {
+            format!("mcp:remember_memory:{a}:")
+        })
+        .await
+        .unwrap();
+        let _ = memstore::sessions::flush().await;
+        fresh();
+    };
+    let record = |sid: &str| format!("mcp:remember_memory:bob@acme.com:memstore:session:{sid}");
+    let kept = async |sid: &str| -> usize {
+        store
+            .current_episodes(&acme)
+            .await
+            .unwrap()
+            .into_values()
+            .filter(|e| e.source.starts_with(&record(sid)))
+            .count()
+    };
+    let listed = async |sid: &str| {
+        memstore::sessions::list(&store, &acme)
+            .await
+            .unwrap()
+            .iter()
+            .any(|l| l.answer_id == sid)
+    };
+    let stays_deleted = async |sid: &str| {
+        for _ in 0..2 {
+            sweep().await;
+            assert_eq!(kept(sid).await, 0, "its record came back");
+            assert!(!listed(sid).await, "its session came back");
+        }
+    };
+    let sid = open().await;
+    sweep().await;
+    assert_eq!(kept(&sid).await, 1, "the idle end kept no record");
+    let (status, v) = forget(
+        &alice,
+        json!({"org": "acme", "sources": [record(&sid), format!("{}:conversation", record(&sid))]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(&v["deleted"]["episodes"], &json!(1), "{v}");
+    stays_deleted(&sid).await;
+    // And one whose delete stopped after the retraction, before the erase (its server stopped): the same.
+    let sid = open().await;
+    sweep().await;
+    assert_eq!(kept(&sid).await, 1, "the idle end kept no record");
+    store
+        .retract_released(&acme, "alice@acme.com", &record(&sid))
+        .await
+        .unwrap();
+    stays_deleted(&sid).await;
 }
 
 /// A skill's proposed revision (`/skills/review`) goes with what it rests on. It is the engine's own record, read by

@@ -1757,6 +1757,11 @@ struct Pass {
     /// Rows the view didn't let be read for a commit or an episode it didn't know (yet): a view of the same state that
     /// knows more may.
     unread: Vec<At>,
+    /// The answers a row of which cites an episode taken away ([`crate::View::is_taken`]): each goes whole, never back
+    /// to a row of it from before (a session's row from before its end, which would read as a session still open, to
+    /// be ended again and its record written again). Only a removal takes an episode, and a removal makes the pass
+    /// again, so a pass grown from this one keeps them gone.
+    taken: HashSet<String>,
 }
 
 impl Pass {
@@ -1786,6 +1791,18 @@ impl Pass {
         if l.cited.iter().any(|f| view.vis.retracted_facts.contains(f)) {
             return true;
         }
+        let id = l.answer_id.as_str();
+        if self.taken.contains(id) {
+            return true;
+        }
+        // One citing an episode taken away goes whole, its earlier rows too, wherever they come in the log.
+        if view.is_committed(&r.commit) && l.episodes.iter().any(|e| view.is_taken(e)) {
+            self.taken.insert(id.to_string());
+            self.newest.remove(id);
+            self.prs.remove(id);
+            self.reviews.remove(id);
+            return true;
+        }
         // An answer citing an episode retracted or erased since is gone with it, even one logged while the erasure
         // ran (its rows are swept by the next erasure in the scope); one whose commit or episode the view doesn't
         // know may be read by a later view.
@@ -1793,7 +1810,6 @@ impl Pass {
             self.unread.push(at);
             return true;
         }
-        let id = l.answer_id.as_str();
         if let Some(p) = &r.prs {
             if late {
                 return false;

@@ -1578,9 +1578,10 @@ async fn commit_held(group: Vec<(Key, HeldTranscript)>) -> Vec<(Key, HeldTranscr
         }
         let all: Vec<Episode> = group.iter().map(|(_, t)| (*t.ep).clone()).collect();
         let held = store.held_but_time(&scope, &all).await?;
+        let taken = taken(&store, &scope, &all).await?;
         let rest: Vec<Episode> = all
             .into_iter()
-            .filter(|e| !held.contains(&e.episode_id))
+            .filter(|e| !held.contains(&e.episode_id) && !taken.contains(&e.episode_id))
             .collect();
         if !held.is_empty() {
             eprintln!(
@@ -2752,6 +2753,30 @@ async fn keep_conversation(
     Ok(true)
 }
 
+/// Those of `episodes`, a session's records about to be written, that something took away on main
+/// ([`crate::View::is_taken`]: deleted, released, aged out or forgotten). The same record written again would bring
+/// back what was taken (a release holds nothing back, and a newer row's ACL stands over a forget's), so the engine
+/// writes none of them again.
+async fn taken(
+    store: &Store,
+    scope: &Scope,
+    episodes: &[Episode],
+) -> Result<std::collections::HashSet<String>> {
+    let view = store.lagging_view(scope, MAIN).await?;
+    let taken: std::collections::HashSet<String> = episodes
+        .iter()
+        .filter(|e| view.is_taken(&e.episode_id))
+        .map(|e| e.episode_id.clone())
+        .collect();
+    if !taken.is_empty() {
+        eprintln!(
+            "sessions {scope}: {} records taken away on main, not written back",
+            taken.len()
+        );
+    }
+    Ok(taken)
+}
+
 /// Commits `ep`, the engine's record of a session (its conversation so far, its transcript), on main, unless main
 /// holds it already but for its time ([`Store::held_but_time`]): the same session's record sent again (its end
 /// after a reopen, the judge recovering what an end kept, a keep after a reopen) is the same episode with a new
@@ -2773,6 +2798,9 @@ pub(crate) async fn commit_unless_held(
             "sessions {scope}: {} held on main already, not written again",
             ep.episode_id
         );
+        return Ok(());
+    }
+    if !taken(store, scope, one).await?.is_empty() {
         return Ok(());
     }
     let (store, scope_of, actor, ep) =

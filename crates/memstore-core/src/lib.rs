@@ -1941,6 +1941,11 @@ impl View {
         !self.added.episodes.contains_key(episode) && self.vis.is_gone(episode)
     }
 
+    /// [`Vis::is_taken`], but an episode recorded since the state was built is there.
+    pub fn is_taken(&self, episode: &str) -> bool {
+        !self.added.episodes.contains_key(episode) && self.vis.is_taken(episode)
+    }
+
     /// What this view holds that `fresh`, a build of the same tables, took away ([`Vis::lost_since`]), or a commit or
     /// episode it added that `fresh` doesn't hold under the same ACL: the lagging read's promise, checked
     /// ([`vis_oracle`]).
@@ -3611,6 +3616,18 @@ impl Vis {
                 .acls
                 .get(episode)
                 .is_none_or(|acl| acl.iter().all(|a| a == FORGOTTEN))
+    }
+
+    /// Whether something took the episode away, as opposed to it not being known yet: a delete or a release, its
+    /// retention, or its author forgetting it. Not a newer version superseding it, which leaves the record in place.
+    /// What rests on a taken episode (a session that kept it, a logged answer citing it) goes whole, not back to an
+    /// earlier row of it: that row would bring back what was taken.
+    pub fn is_taken(&self, episode: &str) -> bool {
+        (self.is_retracted(episode) && !self.superseded.contains_key(episode))
+            || self
+                .acls
+                .get(episode)
+                .is_some_and(|acl| acl.iter().all(|a| a == FORGOTTEN))
     }
 
     /// Who made a committed commit.

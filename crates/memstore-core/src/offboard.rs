@@ -2836,6 +2836,33 @@ impl Store {
                     .collect(),
             );
         }
+        // The answers with a row citing what goes, every row of each: read before the log is rewritten.
+        if erasing
+            && name == QA_LOG
+            && let Some(e) = erasure.as_mut()
+            && self
+                .has_table(&TableIdent::new(
+                    NamespaceIdent::new(ns.into()),
+                    QA_LOG.into(),
+                ))
+                .await?
+        {
+            let log = self.table(ns, QA_LOG).await?;
+            let (gone, stored) = (&e.gone, e.stored.as_ref());
+            let mut answers = HashSet::new();
+            for b in crate::scan_rows(&log, Some(&["answer_id", "episodes"]), None).await? {
+                for (a, eps) in strings(&b, "answer_id")
+                    .into_iter()
+                    .zip(strings(&b, "episodes"))
+                {
+                    let mut of = eps.split(',').map(str::trim).filter(|e| !e.is_empty());
+                    if of.any(|e| gone.contains(e) || stored.is_some_and(|s| !s.contains(e))) {
+                        answers.insert(a);
+                    }
+                }
+            }
+            e.gone_answers = answers;
+        }
         // The proposals citing what goes: read before the table is rewritten, so a decision's row goes with
         // its proposal's whatever file either is in.
         if erasing
@@ -2972,6 +2999,11 @@ pub struct Erasure<'a> {
     naming: Option<HashSet<String>>,
     /// The episode ids stored when the answer log is rewritten.
     stored: Option<HashSet<String>>,
+    /// The answers of the log with a row citing what goes (or what is no longer stored), read before the log is
+    /// rewritten: every row of each goes, not only the rows citing it. A session's rows from before its end cite
+    /// nothing, and one left would read as the session still open, which the sweep would end again, writing its
+    /// record back.
+    gone_answers: HashSet<String>,
     /// The review proposals citing a gone episode, read when the governance table is rewritten: they go, with
     /// the decisions on them.
     gone_proposals: HashSet<String>,
@@ -2989,6 +3021,7 @@ impl<'a> Erasure<'a> {
             dropped_records: HashSet::new(),
             naming: None,
             stored: None,
+            gone_answers: HashSet::new(),
             gone_proposals: HashSet::new(),
             counts: Forgotten::default(),
         }
@@ -3064,7 +3097,16 @@ impl<'a> Erasure<'a> {
             // A logged answer cited facts of its episodes, and feedback is on a fact of its episodes: each goes
             // with them, as does one citing an episode no longer stored at all. So does a learned script, which
             // quotes the code of the transcripts it was drawn from.
-            QA_LOG | FEEDBACK | crate::scripts::SCRIPTS => {
+            QA_LOG => {
+                let answers = &self.gone_answers;
+                Some(Box::new(move |b| {
+                    Ok(strings(b, "answer_id")
+                        .iter()
+                        .map(|a| Some(!answers.contains(a)))
+                        .collect())
+                }))
+            }
+            FEEDBACK | crate::scripts::SCRIPTS => {
                 let stored = self.stored.as_ref();
                 Some(Box::new(move |b| {
                     Ok(strings(b, "episodes")
