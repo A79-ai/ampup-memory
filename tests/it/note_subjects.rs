@@ -49,12 +49,8 @@ async fn a_note_is_kept_on_every_thing_it_names_for_its_readers_alone() {
     );
     let thread = Episode::sourced("slack:acme:thread:9", b"acme is renewing", &["user:carol"]);
     let facts = [
-        Fact::new(
-            "topic:ledger_lark",
-            "note",
-            "Initech pays by wire only",
-        )
-        .from_episodes(&[&meeting]),
+        Fact::new("topic:ledger_lark", "note", "Initech pays by wire only")
+            .from_episodes(&[&meeting]),
         Fact::new("account:initech", "stage", "pilot").from_episodes(&[&meeting]),
         Fact::new("account:acme", "stage", "renewal").from_episodes(&[&thread]),
     ];
