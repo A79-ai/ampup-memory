@@ -1,0 +1,469 @@
+name: Release
+
+# Two kinds of release, each from its own tags, so a change to one never re-releases the other:
+#
+# - `v*` (the server): the ampup-memory CLI as a GitHub release of this repository, per platform a tarball of
+#   ampup-memory and ampup-memory-client with its checksum, and install.sh, which anyone can run with no sign-in:
+#     curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
+#   and on PyPI as `ampup-memory-cli`, a wheel per platform with both binaries (the pypi job at the end):
+#     uv tool install ampup-memory-cli    (or pipx install, pip install; uvx --from ampup-memory-cli ampup-memory ...)
+# - `client-v*` (the client): ampup-memory-client alone (what the Claude Code, Cursor and Codex plugins run, a few
+#   MB), per platform, installed with AMPUP_MEMORY_INSTALL=client.
+#
+# The binaries were memstore and memstore-client before the rename: each archive holds a `memstore` (and
+# `memstore-client`) link to the binary, install.sh makes the same links, and a client release also carries its
+# archive by the old name (`memstore-client-<target>.tar.gz`, the binary in it as `memstore-client`), for a plugin's
+# install.sh from before the rename to update from.
+#
+# Push a tag to release it (git tag v0.1.0 && git push origin v0.1.0); a tag with a `-` in it (v0.2.0-rc.1) is a
+# pre-release. Run it by hand (workflow_dispatch) on a tag to build and publish that tag again: files already on its
+# release are replaced. Only the workflow's own GITHUB_TOKEN is used, and only the publish job may write.
+#
+# Each build is checked as it comes off the runner (.github/scripts/release-check.sh: ampup-memory serves a local
+# store, and ampup-memory-client is its client), and once published, installed with install.sh and checked again.
+#
+# Every archive carries LICENSE, NOTICE and THIRD-PARTY-NOTICES.txt: the licenses of every crate linked into the
+# binaries, ONNX Runtime's and the embedding model's, kept current by .github/scripts/third-party-notices.sh.
+#
+# Platforms: Linux x86_64 and arm64 and Apple Silicon macOS. On Linux, ampup-memory needs glibc 2.39 or newer (built on
+# Ubuntu 24.04), and ampup-memory-client, what the plugins run, needs only 2.28 (Debian 10, RHEL 8, Ubuntu 20.04 and
+# later): it is built with cargo-zigbuild against glibc 2.28's symbols, and the build fails if it asks for a newer one.
+# Built on the runner like the server, it needed 2.39 and wouldn't start on Debian 12 or Ubuntu 22.04. Intel
+# macOS (13.4 or newer) is built only when its ONNX Runtime can be: ort ships no prebuilt library for Intel Macs, so
+# .github/scripts/onnxruntime-x86_64-apple-darwin.sh builds one from github.com/microsoft/onnxruntime, and that
+# repository answers 404 since 2026-11-18, which failed every release (the publish job needs every build). The Intel
+# build is off until the source is reachable again: put its two matrix entries back (build, and macos-15-intel under
+# verify) and it is cross-compiled on the Apple Silicon runner, checked there under Rosetta and installed on an Intel
+# runner, as before. v0.2.3 is the last release with an Intel macOS build.
+#
+# macOS builds are signed with a Developer ID and notarized when the signing secrets are set
+# (.github/scripts/macos-sign.sh names them); without them they're unsigned, and install.sh clears the quarantine
+# flag of an unsigned binary. The secrets live in the `release` environment, which only release tags (v*,
+# client-v*) may use: the build job names it, and nothing a pull request runs can reach them.
+on:
+  push:
+    tags: ["v*", "client-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # A client this run built and checks never replaces itself with the latest public release midway (its
+  # session-start hook would): the release would package the previous one.
+  AMPUP_MEMORY_CLIENT_UPDATE: "off"
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    # Dispatched on anything but a release tag, it builds nothing.
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/client-v')
+    runs-on: ${{ matrix.runner }}
+    environment: release # the signing secrets (above)
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-15 }
+          # Intel macOS is off while ONNX Runtime's source is unreachable (the header says how to put it back):
+          # - { target: x86_64-apple-darwin, runner: macos-15 }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: What this release is
+        id: kind
+        run: |
+          case "$GITHUB_REF_NAME" in
+            client-v*) echo "kind=client" >> "$GITHUB_OUTPUT"; echo "version=${GITHUB_REF_NAME#client-}" >> "$GITHUB_OUTPUT" ;;
+            *) echo "kind=server" >> "$GITHUB_OUTPUT"; echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT" ;;
+          esac
+      - uses: ./.github/actions/rust
+        with:
+          target: release
+      # Intel macOS, cross-compiled: ONNX Runtime built from source (~35 CPU-minutes, so 15 or so on this runner;
+      # cached, though a tag's cache serves only that tag's reruns), and Rosetta to run the build's checks.
+      - name: Cache ONNX Runtime for Intel macOS
+        if: matrix.target == 'x86_64-apple-darwin'
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/onnxruntime
+          key: onnxruntime-x86_64-apple-darwin-${{ hashFiles('licenses/onnxruntime/VERSION', '.github/scripts/onnxruntime-x86_64-apple-darwin.sh') }}
+      - name: ONNX Runtime for Intel macOS
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          rustup target add x86_64-apple-darwin
+          arch -x86_64 /usr/bin/true 2>/dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+          .github/scripts/onnxruntime-x86_64-apple-darwin.sh "$RUNNER_TEMP/onnxruntime"
+          echo "ORT_LIB_LOCATION=$RUNNER_TEMP/onnxruntime" >> "$GITHUB_ENV"
+      # The Studio, which build.rs embeds in ampup-memory from studio/dist: built first, with Node pinned and its
+      # packages as studio/package-lock.json locks them, for a server release (a client release ships no server).
+      # STUDIO_DIST: .github/scripts/release-check.sh checks the binary serves this build.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.kind.outputs.kind == 'server'
+        with:
+          node-version: 24.22.2
+          cache: npm
+          cache-dependency-path: studio/package-lock.json
+      - name: Build the Studio
+        if: steps.kind.outputs.kind == 'server'
+        run: |
+          npm --prefix studio ci
+          npm --prefix studio run build
+          test -s studio/dist/index.html
+          du -sh studio/dist
+          echo "STUDIO_DIST=$PWD/studio/dist" >> "$GITHUB_ENV"
+      # Python: the server's wheel (a server release), and zig with cargo-zigbuild for the Linux client below.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: steps.kind.outputs.kind == 'server' || runner.os == 'Linux'
+        with:
+          python-version: "3.12"
+      # zig links the Linux client against an old glibc's symbols (the Platforms note at the top); pinned, from PyPI.
+      - name: Install zig and cargo-zigbuild
+        if: runner.os == 'Linux'
+        run: python3 -m pip install -q ziglang==0.17.1 cargo-zigbuild==0.24.1 && cargo-zigbuild --version
+      # Both, for either kind: the check runs ampup-memory-client against ampup-memory. Only this release's kind is
+      # packaged.
+      - name: Build
+        # --version names the release, which the plugin compares with the latest to keep the client current.
+        # .cargo/release.toml: the dependencies that do no numeric work optimized for size, which makes the server a
+        # fifth smaller than with the release profile alone.
+        env:
+          AMPUP_MEMORY_RELEASE: ${{ steps.kind.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [ "$TARGET" = x86_64-apple-darwin ]; then
+            # The oldest macOS it runs on, as its ONNX Runtime is built for (the script's deploy_target).
+            export MACOSX_DEPLOYMENT_TARGET=13.4
+            cargo build --release --config .cargo/release.toml --locked --target "$TARGET" --bin ampup-memory --bin ampup-memory-client
+            # Where every other platform's build is, for the steps below.
+            mkdir -p target/release
+            cp "target/$TARGET/release/ampup-memory" "target/$TARGET/release/ampup-memory-client" target/release/
+            file target/release/ampup-memory target/release/ampup-memory-client
+          elif [ "$RUNNER_OS" = Linux ]; then
+            cargo build --release --config .cargo/release.toml --locked --bin ampup-memory
+            # The client for glibc 2.28 (the `.2.28` suffix is cargo-zigbuild's), where every other build is.
+            cargo zigbuild --release --config .cargo/release.toml --locked --target "$TARGET.2.28" --bin ampup-memory-client
+            cp "target/$TARGET/release/ampup-memory-client" target/release/
+          else
+            cargo build --release --config .cargo/release.toml --locked --bin ampup-memory --bin ampup-memory-client
+          fi
+      # Stripped before signing (stripping a signed binary breaks its signature), and both checked as they ship.
+      - name: Strip
+        run: strip target/release/ampup-memory target/release/ampup-memory-client
+      # The Linux client's glibc floor, from the symbol versions it asks for: no newer than 2.28 (the Platforms note).
+      - name: The Linux client needs glibc 2.28 at most
+        if: runner.os == 'Linux'
+        run: |
+          need=$(objdump -T target/release/ampup-memory-client | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          test -n "$need"
+          echo "ampup-memory-client needs $need"
+          test "$(printf '%s\n' "$need" GLIBC_2.28 | sort -V | tail -1)" = GLIBC_2.28
+      # Every macOS build: signed with the Developer ID certificate and notarized by Apple when the signing secrets
+      # are set, unsigned as before (and it says so) when they aren't. .github/scripts/macos-sign.sh says which.
+      - name: Sign and notarize
+        if: runner.os == 'macOS'
+        env:
+          MACOS_SIGNING_CERT_P12: ${{ secrets.MACOS_SIGNING_CERT_P12 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: .github/scripts/macos-sign.sh target/release/ampup-memory target/release/ampup-memory-client
+      - name: Check the build
+        run: .github/scripts/release-check.sh target/release/ampup-memory target/release/ampup-memory-client
+      # The committed THIRD-PARTY-NOTICES.txt must be what the script makes of this Cargo.lock (a crate under a
+      # license about.toml doesn't accept fails it too), checked on the Linux builds; the release publishes nothing
+      # unless every build passed.
+      - name: Third-party notices are current
+        if: runner.os == 'Linux'
+        run: |
+          .github/scripts/third-party-notices.sh "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+          cmp -s THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" || {
+            diff -u THIRD-PARTY-NOTICES.txt "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" | head -40
+            echo "::error file=THIRD-PARTY-NOTICES.txt::stale: run .github/scripts/third-party-notices.sh THIRD-PARTY-NOTICES.txt"
+            exit 1
+          }
+      - name: Package
+        env:
+          KIND: ${{ steps.kind.outputs.kind }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          # The binaries beside the license, the notice and the third-party notices, all at the archive's top, each
+          # binary with a link by its old name (memstore, memstore-client).
+          docs=(LICENSE NOTICE THIRD-PARTY-NOTICES.txt)
+          for f in "${docs[@]}"; do test -s "$f" || { echo "::error::$f is missing"; exit 1; }; done
+          pkg=$RUNNER_TEMP/pkg
+          mkdir -p "$pkg"
+          if [ "$KIND" = client ]; then bins=(ampup-memory-client); else bins=(ampup-memory ampup-memory-client); fi
+          names=()
+          for b in "${bins[@]}"; do
+            cp "target/release/$b" "$pkg/$b"
+            old=memstore${b#ampup-memory}
+            ln -s "$b" "$pkg/$old"
+            names+=("$b" "$old")
+          done
+          cp "${docs[@]}" "$pkg/"
+          sum() { if command -v sha256sum >/dev/null; then sha256sum "$1" > "$1.sha256"; else shasum -a 256 "$1" > "$1.sha256"; fi; cat "$1.sha256"; }
+          name=ampup-memory; [ "$KIND" = client ] && name=ampup-memory-client
+          asset=$name-$TARGET.tar.gz
+          tar -czf "$asset" -C "$pkg" "${names[@]}" "${docs[@]}"
+          tar -tzvf "$asset"
+          sum "$asset"
+          # The client by its old name too, the binary itself as memstore-client (never a link): what a plugin's
+          # install.sh from before the rename downloads and installs. Dropped with the memstore-client link.
+          if [ "$KIND" = client ]; then
+            legacy=$RUNNER_TEMP/legacy
+            mkdir -p "$legacy"
+            cp target/release/ampup-memory-client "$legacy/memstore-client"
+            asset=memstore-client-$TARGET.tar.gz
+            tar -czf "$asset" -C "$legacy" memstore-client -C "$pkg" "${docs[@]}"
+            sum "$asset"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ampup-memory-${{ matrix.target }}
+          path: |
+            ampup-memory-*${{ matrix.target }}.tar.gz*
+            memstore-client-${{ matrix.target }}.tar.gz*
+          retention-days: 1 # only carries the build to this run's publish job; the release keeps the files
+      # A server release as a Python package too: ampup-memory-cli, a wheel per platform with both binaries in it
+      # (and ampup-memory-client again as memstore-client, its old name, as the client's wheel had it), installed in
+      # a fresh venv and checked as the build was, before the pypi job below may upload it (PyPI never takes a
+      # version twice).
+      - name: Wheel
+        if: steps.kind.outputs.kind == 'server'
+        env:
+          VERSION: ${{ steps.kind.outputs.version }}
+        run: |
+          # The platform tag, from the binary itself: Linux's glibc floor (the server's, above: the wheel holds both),
+          # macOS's oldest version the binary says it runs on (11 and later as <major>_0, as pip looks for them) and its
+          # architecture (an Intel build is made on Apple Silicon).
+          bin=target/release/ampup-memory
+          case "$RUNNER_OS" in
+            Linux) platform=manylinux_2_39_$(uname -m) ;;
+            macOS)
+              minos=$(vtool -show-build "$bin" | awk '$1 == "minos" { print $2; exit }')
+              major=${minos%%.*} minor=${minos#*.}; minor=${minor%%.*}
+              [ "$major" -ge 11 ] && minor=0
+              platform=macosx_${major}_${minor}_$(lipo -archs "$bin")
+              ;;
+          esac
+          wheel=$(python3 harness/wheel.py target/release/ampup-memory-client ampup-memory-cli "$GITHUB_REF_NAME" \
+            "$platform" wheels --with="$bin" --alias=memstore-client LICENSE NOTICE THIRD-PARTY-NOTICES.txt)
+          ls -l "$wheel"
+          # Into a fresh venv; a build for another architecture than the runner's (the Intel Mac's) into a directory,
+          # as pip won't install it as such, its binaries then run under Rosetta.
+          if [ "${platform##*_}" = "$(uname -m)" ]; then
+            python3 -m venv "$RUNNER_TEMP/venv"
+            "$RUNNER_TEMP/venv/bin/pip" install -q "$wheel"
+            installed=$RUNNER_TEMP/venv/bin
+          else
+            python3 -m pip install -q --only-binary=:all: --platform "$platform" --target "$RUNNER_TEMP/wheel" "$wheel"
+            installed=$RUNNER_TEMP/wheel/bin
+          fi
+          for b in ampup-memory ampup-memory-client memstore-client; do
+            test "$("$installed/$b" --version 2>/dev/null | cut -d' ' -f2)" = "$VERSION"
+          done
+          .github/scripts/release-check.sh "$installed/ampup-memory" "$installed/ampup-memory-client"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.kind.outputs.kind == 'server'
+        with:
+          name: wheel-${{ matrix.target }}
+          path: wheels/*.whl
+          retention-days: 1 # only carries the build to this run's pypi job
+
+
+  # Windows (x86_64; Windows on Arm runs it emulated): the client alone, for a client release, what the Claude Code
+  # plugin runs there. Built on a Windows runner and packaged as the other platforms are, its binary as
+  # ampup-memory-client.exe (no link by the old name: no plugin from before the rename ran on Windows).
+  # It runs for every release, its steps for a client release alone: a skipped job would skip publish and every
+  # job after it.
+  windows-client:
+    name: Build x86_64-pc-windows-msvc
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: startsWith(github.ref, 'refs/tags/client-v')
+      - name: Install the pinned toolchain
+        if: startsWith(github.ref, 'refs/tags/client-v')
+        run: rustup toolchain install && rustc -V
+      # Windows-only code is checked here, not in pull requests' CI (ci.yml), which starts a Windows runner only for
+      # a change to the committed launcher.
+      - name: Clippy on Windows
+        if: startsWith(github.ref, 'refs/tags/client-v')
+        run: cargo clippy -p memstore-client -p ampup-memory-launcher --all-targets --locked -- -D warnings
+      - name: Build
+        if: startsWith(github.ref, 'refs/tags/client-v')
+        env:
+          # --version names the release, which the plugin compares with the latest to keep the client current.
+          AMPUP_MEMORY_RELEASE: ${{ github.ref_name }}
+        run: |
+          export AMPUP_MEMORY_RELEASE="${AMPUP_MEMORY_RELEASE#client-}"
+          cargo build --release --locked --bin ampup-memory-client
+          v=$(target/release/ampup-memory-client.exe --version | cut -d' ' -f2)
+          echo "built ampup-memory-client $v"
+          test "$v" = "$AMPUP_MEMORY_RELEASE"
+      # It must run on a fresh Windows, which has no Visual C++ runtime: the runner has one, so running it here
+      # can't tell. The C runtime is linked in (.cargo/config.toml), so no import names its DLL.
+      - name: Needs no Visual C++ runtime
+        if: startsWith(github.ref, 'refs/tags/client-v')
+        run: |
+          if grep -aqiE 'vcruntime[0-9]*\.dll|msvcp[0-9]*\.dll' target/release/ampup-memory-client.exe; then
+            echo "::error::ampup-memory-client.exe imports the Visual C++ runtime: a fresh Windows can't start it"; exit 1
+          fi
+      - name: Package
+        if: startsWith(github.ref, 'refs/tags/client-v')
+        run: |
+          pkg=$RUNNER_TEMP/pkg
+          mkdir -p "$pkg"
+          cp target/release/ampup-memory-client.exe LICENSE NOTICE THIRD-PARTY-NOTICES.txt "$pkg/"
+          asset=ampup-memory-client-x86_64-pc-windows-msvc.tar.gz
+          tar -czf "$asset" -C "$pkg" ampup-memory-client.exe LICENSE NOTICE THIRD-PARTY-NOTICES.txt
+          tar -tzvf "$asset"
+          sha256sum "$asset" | sed 's/ \*/  /' > "$asset.sha256"
+          cat "$asset.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: startsWith(github.ref, 'refs/tags/client-v')
+        with:
+          name: ampup-memory-x86_64-pc-windows-msvc
+          path: ampup-memory-client-x86_64-pc-windows-msvc.tar.gz*
+          retention-days: 1 # only carries the build to this run's publish jobs; the release keeps the files
+
+  publish:
+    name: Publish the release
+    needs: [build, windows-client]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          pattern: ampup-memory-*
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=""
+          case "$GITHUB_REF_NAME" in *-v*-*|v*-*) prerelease="--prerelease" ;; esac
+          case "$GITHUB_REF_NAME" in
+            client-v*) title="ampup-memory-client ${GITHUB_REF_NAME#client-}" ;;
+            *) title="ampup-memory $GITHUB_REF_NAME" ;;
+          esac
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* install.sh --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* install.sh $prerelease --generate-notes --title "$title"
+          fi
+
+  verify:
+    name: Install on ${{ matrix.runner }}
+    needs: publish
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15] # and macos-15-intel with the Intel build (header)
+    # As a stranger installs it: install.sh from this tag, downloading from this repository's public releases with
+    # no token.
+    env:
+      AMPUP_MEMORY_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      # A client release is checked against the newest server release, as a user would run them together: no
+      # version named, so install.sh picks it.
+      - name: Install the server
+        env:
+          AMPUP_MEMORY_INSTALL_DIR: ${{ runner.temp }}/bin
+        run: |
+          case "$GITHUB_REF_NAME" in client-v*) ;; *) export AMPUP_MEMORY_VERSION="$GITHUB_REF_NAME" ;; esac
+          sh install.sh
+      - name: Install the client alone, as the plugins need
+        if: startsWith(github.ref_name, 'client-v')
+        env:
+          AMPUP_MEMORY_VERSION: ${{ github.ref_name }}
+          AMPUP_MEMORY_INSTALL_DIR: ${{ runner.temp }}/client
+          AMPUP_MEMORY_INSTALL: client
+        run: sh install.sh
+      - name: Check what it installed
+        run: |
+          # The server by its new name, or by its old one where the newest server release is from before the rename;
+          # each check through the old name's link too.
+          server=$RUNNER_TEMP/bin/ampup-memory
+          [ -x "$server" ] || server=$RUNNER_TEMP/bin/memstore
+          if [ -x "$RUNNER_TEMP/client/ampup-memory-client" ]; then
+            client=$RUNNER_TEMP/client
+          else
+            client=$RUNNER_TEMP/bin
+          fi
+          test -L "$client/memstore-client"
+          .github/scripts/release-check.sh "$server" "$client/ampup-memory-client"
+          .github/scripts/release-check.sh "$server" "$client/memstore-client"
+
+  # The Windows client as the plugin installs it there: the plugin's install.sh under Git Bash, from this release.
+  verify-windows:
+    name: Install on windows-2022
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/client-v')
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    env:
+      AMPUP_MEMORY_CLIENT_REPO: ${{ github.repository }}
+      AMPUP_MEMORY_VERSION: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install and run it
+        run: |
+          export AMPUP_MEMORY_INSTALL_DIR="$RUNNER_TEMP/client"
+          sh plugins/ampup-memory/bin/install.sh
+          test "$("$AMPUP_MEMORY_INSTALL_DIR/ampup-memory-client.exe" --version | cut -d' ' -f2)" = "${GITHUB_REF_NAME#client-}"
+
+  # A server release's wheels to PyPI as ampup-memory-cli (`uv tool install ampup-memory-cli`), once every platform
+  # built and the release installed everywhere. Through trusted publishing: PyPI trusts this repository's
+  # release.yml (a publisher on pypi.org for ampup-memory-cli: owner A79-ai, repository ampup-memory, workflow
+  # release.yml, no environment), so there is no token. .github/scripts/pypi-publishable.py decides whether a release
+  # goes, with the settings below; a skip is no failure.
+  pypi:
+    name: Publish ampup-memory-cli to PyPI
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      # contents: to check the repo out (a job that lists its permissions gets only those).
+      contents: read
+      id-token: write
+    env:
+      # 0.1.x on PyPI is the client alone, numbered by the client's releases: the server's start at 0.2.0.
+      PYPI_FROM: "0.2.0"
+      # At most a release a week: each is ~85 MiB a platform, and PyPI caps the project's total (10 GiB unless it
+      # raises it). The GitHub release and install.sh have every one.
+      PYPI_MIN_DAYS: "7"
+      # PyPI's per-file limit for the project: raise it here when PyPI raises it.
+      PYPI_FILE_LIMIT_MIB: "100"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist
+          pattern: wheel-*
+          merge-multiple: true
+      - name: Whether it goes
+        id: gate
+        run: |
+          ls -l dist
+          python3 -I .github/scripts/pypi-publishable.py ampup-memory-cli "$GITHUB_REF_NAME" dist/*.whl >> "$GITHUB_OUTPUT"
+      - uses: pypa/gh-action-pypi-publish@ed0c53931b1dc9bd32cbe73a98c7f6766f8a527e # v1.13.0
+        if: steps.gate.outputs.publish == 'true'
+        with:
+          skip-existing: true
