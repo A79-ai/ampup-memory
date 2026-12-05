@@ -33,6 +33,11 @@ pub(super) struct Reads {
     absent: crate::absence::Checked,
 }
 
+/// The team lens a team scope's readers read its org under ([`crate::lens_tag`]): None for any other scope.
+fn lens_of(own: &Scope) -> Option<String> {
+    own.team_name().and_then(crate::lens_tag)
+}
+
 /// Items and source episodes a request's reads returned.
 #[derive(Default)]
 struct Seen {
@@ -287,6 +292,18 @@ impl Reads {
         self.seen.lock().unwrap().facts.clone()
     }
 
+    /// The reader `who` reads session `s` as: under the caller's team's lens ([`crate::Principal::with_lens`]) where
+    /// `s` is that team's own org, read through the team; as `who` everywhere else. A read that doesn't ask reads the
+    /// org without the lens, so it never gets a lens fact (fail closed).
+    pub fn reader(&self, s: &Session, who: &Principal) -> Principal {
+        let own = self.own.scope();
+        let org = own.org_name().and_then(|o| Scope::org(o).ok());
+        match lens_of(own) {
+            Some(tag) if Some(s.scope()) == org.as_ref() => who.clone().with_lens(&tag),
+            _ => who.clone(),
+        }
+    }
+
     /// The scopes read besides the caller's own, in the setting's order: what `get_advice` also routes over.
     pub fn also(&self) -> &[Session] {
         &self.also
@@ -385,8 +402,9 @@ impl Reads {
         explain: bool,
     ) -> Result<(Scoped<search::Hit>, Vec<(usize, search::Miss)>)> {
         let one = move |s: &Session| {
+            let who = self.reader(s, who);
             let s = s.clone();
-            async move { kept_search(store, &s, who, query, k, valid_at, filter, rank, explain).await }
+            async move { kept_search(store, &s, &who, query, k, valid_at, filter, rank, explain).await }
         };
         if !self.fans_out() {
             let (items, missed) = one(&self.own).await?;
@@ -648,7 +666,10 @@ impl Reads {
         // Every scope at once, the caller's own first in the answer.
         let found = futures::future::try_join_all(
             self.sessions()
-                .map(|s| s.read_in(store, who, col, values, valid_at))
+                .map(|s| async move {
+                    let who = self.reader(s, who);
+                    s.read_in(store, &who, col, values, valid_at).await
+                })
                 .collect::<Vec<_>>(),
         )
         .await?;
@@ -666,7 +687,10 @@ impl Reads {
         // Every scope at once, the caller's own first in the answer.
         let found = futures::future::try_join_all(
             self.sessions()
-                .map(|s| s.read_where(store, who, filter, valid_at))
+                .map(|s| async move {
+                    let who = self.reader(s, who);
+                    s.read_where(store, &who, filter, valid_at).await
+                })
                 .collect::<Vec<_>>(),
         )
         .await?;

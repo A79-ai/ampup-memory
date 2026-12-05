@@ -1179,6 +1179,68 @@ async fn isolation_holds_across_two_server_processes_on_a_rest_catalog() {
             }
         }
     }
+
+    // a1's lens writes into o1, beside o1's own, and a1 reads o1: a1's readers (carol, a1's key) read the lens's fact
+    // through a1; o1's own readers (bob, alice, o1's key) never do, through either process.
+    let lens = format!("xi{o1}lens");
+    // An org episode of a source of its own: a search across scopes leaves out a fact citing a source a kept fact of
+    // the caller's own scope cites, and every scope's seed is `note:owner`.
+    let org_ep = Episode::new(
+        "note:lensed",
+        format!("{lens} owner note").as_bytes(),
+        &["*"],
+    );
+    let mut f = Fact::new(&format!("deal:{lens}"), "owner", &lens).from_episodes(&[&org_ep]);
+    f.tags = vec!["lens-a1".into()];
+    let o1_scope = Scope::org(&o1).unwrap();
+    store
+        .commit_lens(&o1_scope, "a1@v1", &[org_ep], &[f])
+        .await
+        .unwrap();
+    // Searched through the index, as a team's reads of its org are.
+    index(&store, std::slice::from_ref(&o1_scope)).await;
+    let (status, body) = admin_as(
+        a,
+        &alice,
+        &json!({"op": "set_settings", "org": o1, "team": "a1", "settings": {"reads": [format!("org:{o1}")]}}),
+    )
+    .await;
+    assert_eq!(status, 200, "alice letting a1 read o1: {body}");
+    for s in [a, b] {
+        for (who, bearer, sel) in [
+            ("carol in a1", &carol, sel_a1.as_str()),
+            ("a1's key", &a1_key, ""),
+        ] {
+            until(
+                s,
+                sel,
+                bearer,
+                &ids,
+                &format!("{who} reads a1's lens"),
+                |got| {
+                    got.as_deref()
+                        .is_some_and(|r| r.contains(&format!("owner: {lens}")))
+                },
+            )
+            .await;
+        }
+        for (who, bearer, sel) in [
+            ("bob in o1", &bob, sel1.as_str()),
+            ("alice in o1", &alice, sel1.as_str()),
+            ("o1's key", &o1_key, ""),
+        ] {
+            let got = reads(s, sel, bearer, &ids).await.unwrap_or_default();
+            assert!(
+                got.contains(t1.as_str()),
+                "{who} on {s} lost o1's own: {got}"
+            );
+            assert!(
+                !got.contains(&format!("\"value\":\"{lens}\""))
+                    && !got.contains(&format!("owner: {lens}")),
+                "{who} on {s} read a1's lens: {got}"
+            );
+        }
+    }
 }
 
 /// What `bearer`'s Home through `s` (selection `sel`) answers, every part of it, as text.

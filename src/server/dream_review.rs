@@ -522,7 +522,8 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
     // A fact the caller may read: committed, not retracted, and every episode it comes from theirs to read (a
     // dream's record aside: it is the decision, not its evidence).
     let readable = |c: &str, f: &Fact| {
-        vis.committed.contains(c)
+        !f.is_lens()
+            && vis.committed.contains(c)
             && !vis.withheld(f)
             && f.source_episodes
                 .iter()

@@ -599,7 +599,8 @@ async fn view(store: &Store, scope: &Scope) -> Result<View> {
         .fact_rows_of(&ns, &facts)
         .await
         .iter()
-        .filter(|(c, f)| vis.committed.contains(&**c) && !vis.withheld(f))
+        // A team lens's facts are its team's: a dream weighs, links and ends the org's own ([`crate::LENS_TAG`]).
+        .filter(|(c, f)| vis.committed.contains(&**c) && !f.is_lens() && !vis.withheld(f))
         .cloned()
         .collect();
     Ok(View {

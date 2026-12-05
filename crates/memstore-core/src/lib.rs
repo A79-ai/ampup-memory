@@ -302,6 +302,14 @@ impl Scope {
         }
     }
 
+    /// A team scope's team name (None for any other scope).
+    pub fn team_name(&self) -> Option<&str> {
+        match self {
+            Scope::Team(id) => Some(id.split_once('/').map_or(id.as_str(), |(_, t)| t)),
+            _ => None,
+        }
+    }
+
     /// A team's scope in an org.
     pub fn team(org: &str, team: &str) -> Result<Self> {
         check_name("org", org)?;
@@ -341,6 +349,9 @@ pub struct Principal {
     tokens: Arc<Vec<String>>,
     /// The episodes this closure may read, for the last visibility snapshot it was asked about.
     seen: Arc<Mutex<Option<SeenAt>>>,
+    /// The team lens whose facts this reader reads ([`lens_tag`]): None for every reader but a team's, reading its
+    /// org through the team ([`Principal::with_lens`]). A fact carrying a lens tag is read only under that lens.
+    lens: Option<Arc<str>>,
 }
 
 /// A visibility snapshot id and the episodes readable at it.
@@ -369,6 +380,32 @@ impl Principal {
             user,
             groups,
             seen: Default::default(),
+            lens: None,
+        }
+    }
+
+    /// This reader, reading the facts of the team lens `tag` too ([`lens_tag`]), and no other lens's. Only for a
+    /// team's readers reading its org: the server makes one of a team's reader, never of what a request says.
+    pub fn with_lens(mut self, tag: &str) -> Self {
+        self.lens = Some(tag.into());
+        self
+    }
+
+    /// The team lens whose facts this reader reads ([`Principal::with_lens`]).
+    pub fn lens(&self) -> Option<&str> {
+        self.lens.as_deref()
+    }
+
+    /// What decides what this reader is answered, for a key of answers kept between readers: their ACL entries,
+    /// and their lens as an entry no ACL holds.
+    pub fn view_tokens(&self) -> Arc<Vec<String>> {
+        match &self.lens {
+            None => self.tokens.clone(),
+            Some(l) => {
+                let mut t = self.tokens.to_vec();
+                t.push(format!("\u{0}lens:{l}"));
+                Arc::new(t)
+            }
         }
     }
 
@@ -401,11 +438,13 @@ impl Principal {
     pub fn add_groups(&mut self, more: impl IntoIterator<Item = String>) {
         self.groups.extend(more);
         let all = self.reads_all();
+        let lens = self.lens.take();
         *self = Self::with_tokens(
             std::mem::take(&mut self.user),
             std::mem::take(&mut self.groups),
             all,
         );
+        self.lens = lens;
     }
 
     /// ACL entries are `*`, `user:<id>`, `group:<id>` or `role:<name>` (a Snowflake role, held when the
@@ -554,6 +593,9 @@ pub struct FactRow<'a> {
     pub value: &'a str,
     /// Its stored quote.
     pub quote: Option<&'a str>,
+    /// Its tags as the `tags` column holds them (`,a,b,`: [`tags_column`]), or None for a row of none: what decides
+    /// which lens's reader reads it ([`LENS_TAG`]).
+    pub tags: Option<&'a str>,
 }
 
 /// Whether `f` claims a note's shape: its predicate on a note's entity, or under a note's id.
@@ -745,6 +787,58 @@ pub fn valid_tag(t: &str) -> bool {
         && t.len() <= 32
         && t.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// What a team lens's facts carry: `lens-<team>`. They are written into the org's scope, beside the org's own facts,
+/// and read only by readers of that lens ([`Principal::with_lens`]): every other reader, the org's own included, never
+/// gets one ([`Vis::allows`]). Only a lens writes one (`lens:` actors); a caller's write carrying one is refused.
+pub const LENS_TAG: &str = "lens-";
+
+/// Whether `t` is a team lens's tag ([`LENS_TAG`]).
+pub fn is_lens_tag(t: &str) -> bool {
+    t.starts_with(LENS_TAG)
+}
+
+/// Team `team`'s lens tag, if it makes one ([`valid_tag`]: a team name of up to 27 characters).
+pub fn lens_tag(team: &str) -> Option<String> {
+    let t = format!("{LENS_TAG}{team}");
+    valid_tag(&t).then_some(t)
+}
+
+/// The actor of a team lens's writes (`lens:<id>@v<n>`, [`Store::commit_lens`]).
+pub const LENS_ACTOR: &str = "lens:";
+
+/// Refuses facts carrying a [`LENS_TAG`] written by anything but a lens's own write ([`Store::commit_lens`], whatever
+/// the actor is named): a caller adding one would hide an org fact from the org's own readers.
+fn lens_writer(facts: &[Fact]) -> Result<()> {
+    if LENS_WRITE.try_with(|_| ()).is_ok() {
+        return Ok(());
+    }
+    match facts
+        .iter()
+        .find_map(|f| f.tags.iter().find(|t| is_lens_tag(t)))
+    {
+        Some(t) => anyhow::bail!(
+            "tag {t:?}: tags starting {LENS_TAG:?} are AmpUp Memory's own, written only by a team lens"
+        ),
+        None => Ok(()),
+    }
+}
+
+impl Fact {
+    /// Whether a team lens wrote this fact ([`LENS_TAG`]): what a reading of the org's own facts that doesn't go
+    /// through [`Vis::allows`] (a summary, a share, a dream's weighing) leaves out.
+    pub fn is_lens(&self) -> bool {
+        self.tags.iter().any(|t| is_lens_tag(t))
+    }
+}
+
+/// Whether a reader under `lens` reads a fact tagged `tags` ([`LENS_TAG`]): one carrying no lens tag, or only theirs.
+fn lens_reads<S: AsRef<str>>(tags: &[S], lens: Option<&str>) -> bool {
+    tags.iter()
+        .map(|t| t.as_ref())
+        .filter(|t| is_lens_tag(t))
+        .all(|t| Some(t) == lens)
 }
 
 /// Tags as the `tags` column holds them: `,a,b,` (each wrapped in commas, so a tag matches whole), or none.
@@ -1827,6 +1921,8 @@ impl View {
 }
 
 tokio::task_local! {
+    /// Set while a team lens writes its facts ([`Store::commit_lens`]): the one write that may carry a [`LENS_TAG`].
+    static LENS_WRITE: ();
     /// Set while a visibility state is built in the background ([`Store::refresh_vis_later`]): no read waits for it.
     static VIS_BACKGROUND: ();
     /// The state each scope's reads that may lag were served in this request ([`one_state_per_request`]).
@@ -3912,6 +4008,7 @@ impl Vis {
                 Some(f.valid_from),
                 self.valid_to(f, who),
                 &f.source_episodes,
+                lens_reads(&f.tags, who.lens()),
                 who,
                 valid_at,
             )
@@ -3922,24 +4019,28 @@ impl Vis {
         Reading {
             vis: self,
             seen: self.seen(who),
+            lens: who.lens(),
             commit: std::cell::RefCell::new(None),
             cited: std::cell::RefCell::new(None),
             reused: std::cell::Cell::new(0),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn allows_parts<S: AsRef<str>>(
         &self,
         commit: &str,
         valid_from: Option<i64>,
         valid_to: Option<i64>,
         sources: &[S],
+        lens_ok: bool,
         who: &Principal,
         valid_at: Option<i64>,
     ) -> bool {
         let seen = self.seen(who);
         allows_with(
             self.committed.contains(commit),
+            lens_ok,
             valid_from,
             valid_to,
             sources,
@@ -3949,18 +4050,19 @@ impl Vis {
     }
 }
 
-/// What [`Vis::allows`] decides of a fact's parts, beside the fact's own withholding: its commit committed, valid at
-/// `valid_at` (any time: None), and citing at least one episode, every one of which the reader `sees` (D-6, fail
-/// closed).
+/// What [`Vis::allows`] decides of a fact's parts, beside the fact's own withholding: its commit committed, a lens
+/// fact read only under its lens (`lens_ok`: [`lens_reads`]), valid at `valid_at` (any time: None), and citing at
+/// least one episode, every one of which the reader `sees` (D-6, fail closed).
 fn allows_with<S: AsRef<str>>(
     committed: bool,
+    lens_ok: bool,
     valid_from: Option<i64>,
     valid_to: Option<i64>,
     sources: &[S],
     valid_at: Option<i64>,
     mut sees: impl FnMut(&str) -> bool,
 ) -> bool {
-    if !committed {
+    if !committed || !lens_ok {
         return false;
     }
     if let Some(t) = valid_at
@@ -3980,6 +4082,8 @@ type CitedSeen = (Vec<String>, bool, Vec<u32>);
 pub struct Reading<'a> {
     vis: &'a Vis,
     seen: Arc<roaring::RoaringBitmap>,
+    /// The reader's lens ([`Principal::lens`]).
+    lens: Option<&'a str>,
     /// The last commit asked about and whether it is committed: a batch's rows mostly share one.
     commit: std::cell::RefCell<Option<(String, bool)>>,
     /// The last episodes a fact asked about cited, whether the reader sees every one, and their places: a batch's
@@ -4023,8 +4127,15 @@ impl Reading<'_> {
         }
         let ends = vis.ends_where(f.fact_id, f.valid_to, |e| self.sees(e).is_some());
         let sees_all = self.sees_all(f.source_episodes, places);
+        let lens_ok = lens_reads(
+            &f.tags
+                .map(|t| t.split(',').filter(|t| !t.is_empty()).collect::<Vec<_>>())
+                .unwrap_or_default(),
+            self.lens,
+        );
         allows_with(
             self.committed(f.commit),
+            lens_ok,
             Some(f.valid_from),
             ends,
             f.source_episodes,
@@ -6670,6 +6781,21 @@ impl Store {
         self.commit_on(scope, MAIN, actor, episodes, facts).await
     }
 
+    /// [`Store::commit`] of team lens `lens`'s facts (`<id>@v<n>`) into an org's scope, as actor `lens:<lens>`: the
+    /// only write whose facts may carry a [`LENS_TAG`]. No caller's write reaches it.
+    pub async fn commit_lens(
+        &self,
+        scope: &Scope,
+        lens: &str,
+        episodes: &[Episode],
+        facts: &[Fact],
+    ) -> Result<String> {
+        let actor = format!("{LENS_ACTOR}{lens}");
+        LENS_WRITE
+            .scope((), self.commit(scope, &actor, episodes, facts))
+            .await
+    }
+
     /// [`Store::commit`] of episodes the commit queue holds without copying them: a bulk write (an ingest of record
     /// bodies) is held once while it waits for its turn. The caller keeps them to read on.
     pub async fn commit_shared(
@@ -7299,6 +7425,7 @@ impl Store {
         let _writes = RequestWrites::to(scope);
         self.check_fence()?;
         validate_write(episodes, facts)?;
+        lens_writer(facts)?;
         // An org past its expiry takes no new memory (`crate::limits`), whichever way it comes; what changes only
         // what it holds (facts read from it, retractions) goes on.
         if !episodes.is_empty()
@@ -8679,6 +8806,7 @@ impl Store {
         facts: &[Fact],
     ) -> Result<String> {
         validate_write(episodes, facts)?;
+        lens_writer(facts)?;
         episode_types::check_stored(episodes)?;
         let facts = &self.typed(scope, MAIN, facts, None).await?;
         self.check_about(scope, MAIN, episodes).await?;
@@ -13487,10 +13615,19 @@ impl Store {
                 .collect()
         };
         let old = held_by(search::scan(self, scope, &of(from), true).await?);
-        let held: HashSet<(String, String)> =
+        // A team lens's facts ([`LENS_TAG`]) are a reading of their own: one holds a value for its lens alone, so the
+        // org's own fact of the same value still moves, and the other way round.
+        let lens_of = |f: &Fact| {
+            f.tags
+                .iter()
+                .find(|t| is_lens_tag(t))
+                .map(|t| t.to_string())
+        };
+        let held: HashSet<(String, String, Option<String>)> =
             held_by(search::scan(self, scope, &of(into), true).await?)
                 .into_iter()
-                .map(|(_, f)| (f.predicate.to_string(), f.value))
+                .map(|(_, f)| (f.predicate.to_string(), lens_of(&f), f.value))
+                .map(|(p, l, v)| (p, v, l))
                 .collect();
         // Each moved fact is committed by the writer of the original, so withdrawing an extractor still takes
         // what it wrote wherever it now sits; the closures that ended the original carry over to the copy, so
@@ -13521,7 +13658,7 @@ impl Store {
             g.value_num = None;
             g.value_ts = None;
             g.value_ref = None;
-            if held.contains(&(g.predicate.to_string(), g.value.clone())) {
+            if held.contains(&(g.predicate.to_string(), g.value.clone(), lens_of(&g))) {
                 continue;
             }
             for (end, episode) in vis.closures.get(&f.fact_id).into_iter().flatten() {
@@ -13542,10 +13679,12 @@ impl Store {
                 .split_once(':')
                 .map_or(from, |(_, s)| s)
                 .replace('_', " ");
-            if !held.contains(&(query::schema::ALIAS.into(), words.clone())) {
+            if !held.contains(&(query::schema::ALIAS.into(), words.clone(), None)) {
                 let mut alias = Fact::new(into, query::schema::ALIAS, &words);
+                // The org's own alias: of the org's own facts' episodes, never a lens's.
                 alias.source_episodes = old
                     .iter()
+                    .filter(|(_, f)| !f.is_lens())
                     .flat_map(|(_, f)| f.source_episodes.clone())
                     .collect();
                 alias.source_episodes.sort();
@@ -13559,7 +13698,15 @@ impl Store {
             return Ok(0);
         }
         for (by, facts) in &moved {
-            self.commit(scope, by, &[], facts).await?;
+            // A lens's facts move as its own write, tags and all ([`Store::commit_lens`]).
+            match facts.iter().any(Fact::is_lens) {
+                true => {
+                    LENS_WRITE
+                        .scope((), self.commit(scope, by, &[], facts))
+                        .await?
+                }
+                false => self.commit(scope, by, &[], facts).await?,
+            };
         }
         if !closures.is_empty() {
             self.commit_full(scope, MAIN, actor, &[], &[], &[], &closures, None)

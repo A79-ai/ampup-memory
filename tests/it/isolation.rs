@@ -2298,6 +2298,177 @@ async fn cross_scope_reads(
             && !body.contains("xteamalpha2"),
         "a1's key reading acme through a1: {body}"
     );
+    // A lens's facts: a1's lens (`lens-a1`) writes into acme, beside acme's own. One restates acme's own fact of the
+    // same episode (the pair a lens makes of what the org already read), one says something acme's doesn't, one
+    // cites bob's episode. a1's readers read them through a1; acme's own readers, a2's (reading acme too, under its
+    // own lens) and a reader of no lens never do, and no reader gets one whose episode they can't read.
+    let org_ep = Episode::new("note:xorgalpha", b"xorgalpha owner note", &["*"]);
+    let tagged = |entity: &str, value: &str, ep: &Episode| {
+        let mut f = Fact::new(entity, "owner", value).from_episodes(&[ep]);
+        f.tags = vec!["lens-a1".into()];
+        f
+    };
+    let gone_ep = Episode::new("note:xlensgone", b"xlensgone owner note", &["*"]);
+    let lens_facts = [
+        tagged("deal:xorgalpha", "xorgalpha", &org_ep),
+        tagged("deal:xorgalpha", "xlensalpha1 owner", &org_ep),
+        tagged("deal:xbobonlyorg", "xlensbob owner", &bobs),
+        tagged("deal:xlensgone", "xlensgone", &gone_ep),
+    ];
+    // Only a lens's own write carries a lens's tag, whatever another write's actor is named.
+    for actor in ["test", "lens:a1@v1"] {
+        let refused = store
+            .commit(
+                &acme,
+                actor,
+                std::slice::from_ref(&org_ep),
+                &lens_facts[..1],
+            )
+            .await;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("AmpUp Memory's own")),
+            "a lens tag written as {actor}: {refused:?}"
+        );
+    }
+    store
+        .commit_lens(
+            &acme,
+            "a1@v1",
+            &[org_ep.clone(), gone_ep.clone()],
+            &lens_facts,
+        )
+        .await
+        .unwrap();
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "team": "a2", "settings": {"reads": ["org:acme"]}}),
+    )
+    .await;
+    let lens_ids: Vec<String> = lens_facts.iter().map(|f| f.fact_id.clone()).collect();
+    let t = Instant::now();
+    loop {
+        let (status, body) = search(carol.clone(), "?org=acme&team=a1").await;
+        assert_eq!(status, 200, "carol reading a1: {body}");
+        if body.contains("xlensalpha1") && body.contains("deal:xlensgone") {
+            assert!(
+                body.contains("lens-a1"),
+                "carol's lens fact without its tag: {body}"
+            );
+            assert!(
+                !body.contains("xlensbob"),
+                "carol read a lens fact of bob's episode: {body}"
+            );
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "carol never reads a1's lens through a1: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme&team=a1",
+        &carol,
+        "search_memory",
+        json!({"query": "xlensalpha1 owner"}),
+    )
+    .await;
+    let (text, failed) = tool_text(&raw);
+    assert!(
+        !failed && text.contains("owner: xlensalpha1"),
+        "carol's search_memory in a1: {raw}"
+    );
+    for (who, sel, what) in [
+        ("bob@acme.com", "?org=acme", "bob reading acme"),
+        ("alice@acme.com", "?org=acme", "acme's admin reading acme"),
+        (
+            "dan@acme.com",
+            "?org=acme&team=a2",
+            "dan reading acme through a2",
+        ),
+        ("carol@acme.com", "?org=acme", "carol reading acme itself"),
+    ] {
+        let (status, body) = search(person(who), sel).await;
+        assert_eq!(status, 200, "{what}: {body}");
+        assert!(body.contains("xorgalpha"), "{what} lost acme's own: {body}");
+        assert!(
+            !body.contains("lens-a1") && !lens_ids.iter().any(|id| body.contains(id.as_str())),
+            "{what} read a1's lens: {body}"
+        );
+        let (_, raw) = mcp_call(
+            s,
+            sel,
+            &person(who),
+            "search_memory",
+            json!({"query": "xlensalpha1 owner"}),
+        )
+        .await;
+        assert!(
+            !raw.contains("owner: xlensalpha1"),
+            "{what}, search_memory: {raw}"
+        );
+        checked += 1;
+    }
+    // A caller's write never carries a lens's tag.
+    let org_ep_id = before
+        .episodes
+        .iter()
+        .find(|(_, _, tag)| tag == "xorgalpha")
+        .map(|(id, _, _)| id.clone())
+        .unwrap();
+    let (status, body) = post(
+        &format!("{s}/facts?org=acme"),
+        &alice,
+        &json!({"facts": [{"entity": "owner:xorgalpha", "predicate": "owner", "value": "xorgalpha", "tags": ["lens-a1"],
+                           "quote": "xorgalpha owner note", "source_episodes": [org_ep_id]}]}),
+    )
+    .await;
+    assert!(
+        status >= 400 && body.contains("AmpUp Memory's own"),
+        "alice wrote a lens tag through /facts: {status} {body}"
+    );
+    // A lens fact goes with its org episode: acme's admin retracting the episode's source in acme takes it from a1's
+    // readers too.
+    let (status, body) = post(
+        &format!("{s}/retract?org=acme"),
+        &alice,
+        &json!({"source": "note:xlensgone"}),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "alice retracting note:xlensgone in acme: {body}"
+    );
+    let t = Instant::now();
+    loop {
+        let (status, body) = search(carol.clone(), "?org=acme&team=a1").await;
+        assert_eq!(status, 200, "carol reading a1: {body}");
+        if !body.contains("deal:xlensgone") {
+            assert!(
+                body.contains("xlensalpha1"),
+                "carol lost a1's other lens facts: {body}"
+            );
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "carol still reads a lens fact of a retracted episode: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    admin(
+        s,
+        json!({"op": "set_settings", "org": "acme", "team": "a2", "settings": {"reads": []}}),
+    )
+    .await;
+    store
+        .retract_fact_ids(&acme, "test", &lens_ids)
+        .await
+        .unwrap();
+    checked += 4;
     // Bob's episode goes again, so the reads below see acme's memory as seeded.
     store
         .erase_episodes(&acme, [bobs.episode_id.clone()].into())

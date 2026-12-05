@@ -20804,6 +20804,13 @@ async fn post_facts(
                 })?,
             _ => return Err(ToolError(format!("fact {i}: tags is a list")).into()),
         };
+        if let Some(t) = tags.iter().find(|t| crate::is_lens_tag(t)) {
+            return Err(ToolError(format!(
+                "fact {i}: tag {t:?}: tags starting {:?} are AmpUp Memory's own, written only by a team lens",
+                crate::LENS_TAG
+            ))
+            .into());
+        }
         let mut f = crate::Fact::new(&entity, &predicate, &value);
         f.tags = tags.into_iter().map(crate::SharedStr::from).collect();
         f.source_episodes = cited.into_iter().map(crate::SharedStr::from).collect();

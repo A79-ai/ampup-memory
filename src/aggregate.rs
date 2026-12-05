@@ -191,7 +191,9 @@ impl StoreAggregates for Store {
                 for (commit, f) in facts.iter() {
                     // A value a merge set aside for the other side's never held on main: left out, or the newest
                     // version would be it and the value kept would read as superseded.
+                    // A team lens's facts are its team's, never the org's summaries' ([`crate::LENS_TAG`]).
                     if vis.committed.contains(&**commit)
+                        && !f.is_lens()
                         && !vis.withheld(f)
                         && !vis.closed_by_merge(&f.fact_id)
                         && !f.source_episodes.is_empty()

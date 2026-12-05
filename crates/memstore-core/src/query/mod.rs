@@ -1200,7 +1200,7 @@ impl Exec<'_> {
         Ok(views::Key::new(
             self.session.vis_arc(),
             files,
-            self.who.tokens(),
+            &self.who.view_tokens(),
             what,
         ))
     }
@@ -2842,7 +2842,7 @@ impl Exec<'_> {
                 self.session.scope().namespace(),
                 self.session.vis().removals,
                 facts_generation,
-                self.who.tokens(),
+                &self.who.view_tokens(),
                 keyed,
             );
             if q.refresh {
