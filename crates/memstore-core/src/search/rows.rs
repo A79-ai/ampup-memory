@@ -196,6 +196,55 @@ impl<T> RowCache<T> {
         decode: impl Fn(&RecordBatch) -> Result<Vec<T>>,
     ) -> Result<(Vec<Arc<T>>, usize)> {
         let frags = frag_keys(ds, ids);
+        let (mut have, missing, cleared) = self.lookup(&frags, ids);
+        let taken = missing.len();
+        if !missing.is_empty() {
+            let batch = take(ds, &missing, columns).await?;
+            let rows = decode(&batch)?;
+            anyhow::ensure!(
+                rows.len() == missing.len(),
+                "took {} index rows for {} ids",
+                rows.len(),
+                missing.len()
+            );
+            let rows: Vec<(u64, Arc<T>)> = missing
+                .into_iter()
+                .zip(rows.into_iter().map(Arc::new))
+                .collect();
+            let mut held = self.held.lock().unwrap();
+            // Cleared meanwhile (an index was deleted): these rows answer this read only.
+            if self.cleared.load(Ordering::SeqCst) == cleared {
+                let keep: Vec<_> = rows
+                    .iter()
+                    .filter_map(|(id, r)| frags.get(&(id >> 32)).map(|f| (f, *id, r.clone())))
+                    .collect();
+                let bytes: usize = keep.iter().map(|(_, _, r)| (self.size)(r)).sum();
+                self.room(&mut held, keep.len(), bytes);
+                for (frag, id, r) in keep {
+                    let n = (self.size)(&r);
+                    match held.0.by.entry(frag.clone()).or_default().insert(id, r) {
+                        None => held.0.rows += 1,
+                        Some(old) => held.0.bytes = held.0.bytes.saturating_sub((self.size)(&old)),
+                    }
+                    held.0.bytes += n;
+                }
+            }
+            have.extend(rows);
+        }
+        Ok((ids.iter().map(|id| have[id].clone()).collect(), taken))
+    }
+
+    /// Of the rows `ids` of `ds`, those in memory now, by row id; nothing is taken from `ds`.
+    pub fn in_memory(&self, ds: &Dataset, ids: &[u64]) -> HashMap<u64, Arc<T>> {
+        self.lookup(&frag_keys(ds, ids), ids).0
+    }
+
+    /// The rows `ids` (of fragments `frags`) in memory, the ids that aren't, and the clear count they were read at.
+    fn lookup(
+        &self,
+        frags: &HashMap<u64, Frag>,
+        ids: &[u64],
+    ) -> (HashMap<u64, Arc<T>>, Vec<u64>, u64) {
         let mut have: HashMap<u64, Arc<T>> = HashMap::new();
         let mut missing: Vec<u64> = vec![];
         let cleared;
@@ -242,63 +291,7 @@ impl<T> RowCache<T> {
                 held.0.by.entry(frag.clone()).or_default().insert(id, r);
             }
         }
-        let taken = missing.len();
-        if !missing.is_empty() {
-            // Lance's take panics when every row asked for is in a fragment the part no longer has ([`keep_held`]):
-            // an error here instead, naming them.
-            if !ds.manifest().uses_stable_row_ids() {
-                let held: std::collections::HashSet<u64> =
-                    ds.manifest().fragments.iter().map(|f| f.id).collect();
-                let gone = missing
-                    .iter()
-                    .filter(|id| !held.contains(&(*id >> 32)))
-                    .count();
-                anyhow::ensure!(
-                    gone == 0,
-                    "{gone} of {} index rows asked of {} version {} are in fragments it no longer has",
-                    missing.len(),
-                    ds.uri(),
-                    ds.version().version
-                );
-            }
-            let batch = ds
-                .take_rows(
-                    &missing,
-                    ProjectionRequest::from_columns(columns.iter(), ds.schema()),
-                )
-                .await?;
-            let rows = decode(&batch)?;
-            anyhow::ensure!(
-                rows.len() == missing.len(),
-                "took {} index rows for {} ids",
-                rows.len(),
-                missing.len()
-            );
-            let rows: Vec<(u64, Arc<T>)> = missing
-                .into_iter()
-                .zip(rows.into_iter().map(Arc::new))
-                .collect();
-            let mut held = self.held.lock().unwrap();
-            // Cleared meanwhile (an index was deleted): these rows answer this read only.
-            if self.cleared.load(Ordering::SeqCst) == cleared {
-                let keep: Vec<_> = rows
-                    .iter()
-                    .filter_map(|(id, r)| frags.get(&(id >> 32)).map(|f| (f, *id, r.clone())))
-                    .collect();
-                let bytes: usize = keep.iter().map(|(_, _, r)| (self.size)(r)).sum();
-                self.room(&mut held, keep.len(), bytes);
-                for (frag, id, r) in keep {
-                    let n = (self.size)(&r);
-                    match held.0.by.entry(frag.clone()).or_default().insert(id, r) {
-                        None => held.0.rows += 1,
-                        Some(old) => held.0.bytes = held.0.bytes.saturating_sub((self.size)(&old)),
-                    }
-                    held.0.bytes += n;
-                }
-            }
-            have.extend(rows);
-        }
-        Ok((ids.iter().map(|id| have[id].clone()).collect(), taken))
+        (have, missing, cleared)
     }
 
     /// Forget every row (an index is deleted: memory that was forgotten must not stay here), and keep out the
@@ -678,6 +671,30 @@ struct Held {
     over: usize,
 }
 
+/// The rows `ids` of `ds`, `columns` of them, in one read, with nothing kept in memory.
+pub async fn take(ds: &Dataset, ids: &[u64], columns: &[&str]) -> Result<RecordBatch> {
+    // Lance's take panics when every row asked for is in a fragment the part no longer has ([`keep_held`]):
+    // an error here instead, naming them.
+    if !ds.manifest().uses_stable_row_ids() {
+        let held: std::collections::HashSet<u64> =
+            ds.manifest().fragments.iter().map(|f| f.id).collect();
+        let gone = ids.iter().filter(|id| !held.contains(&(*id >> 32))).count();
+        anyhow::ensure!(
+            gone == 0,
+            "{gone} of {} index rows asked of {} version {} are in fragments it no longer has",
+            ids.len(),
+            ds.uri(),
+            ds.version().version
+        );
+    }
+    Ok(ds
+        .take_rows(
+            ids,
+            ProjectionRequest::from_columns(columns.iter(), ds.schema()),
+        )
+        .await?)
+}
+
 /// The row ids a scan returns, with its `_score` (a full-text search) or `_distance` (a vector search) when it
 /// has one, in its order. Reads no column of the rows: only what the indexes (and a filter) need.
 pub async fn ids(mut scan: Scanner) -> Result<Vec<(u64, Option<f32>)>> {
@@ -809,6 +826,18 @@ pub async fn nearest_flat(
     k: usize,
     filter: Option<&str>,
 ) -> Result<Option<Vec<(u64, Option<f32>)>>> {
+    nearest_flat_among(ds, column, q, k, filter, None).await
+}
+
+/// [`nearest_flat`] of the rows `among` names alone, when given (and `filter` then unused).
+pub async fn nearest_flat_among(
+    ds: &Dataset,
+    column: &str,
+    q: &arrow_array::Float32Array,
+    k: usize,
+    filter: Option<&str>,
+    among: Option<&std::collections::HashSet<u64>>,
+) -> Result<Option<Vec<(u64, Option<f32>)>>> {
     use lance::index::DatasetIndexExt;
     let key = (
         ds.uri().to_string(),
@@ -908,15 +937,16 @@ pub async fn nearest_flat(
         return Ok(None);
     };
     let (all, vecs) = (&flat.0, &flat.1);
-    let allowed: Option<std::collections::HashSet<u64>> = match filter {
-        Some(f) => {
+    let allowed: Option<std::collections::HashSet<u64>> = match (among, filter) {
+        (Some(_), _) => None,
+        (None, Some(f)) => {
             let mut scan = ds.scan();
             scan.filter(f)?;
             Some(ids(scan).await?.into_iter().map(|(id, _)| id).collect())
         }
-        None => None,
+        (None, None) => None,
     };
-    let mut near = flat_candidates(all, vecs, q, allowed.as_ref())?;
+    let mut near = flat_candidates(all, vecs, q, among.or(allowed.as_ref()))?;
     truncate_nearest(&mut near, k);
     Ok(Some(
         near.into_iter().map(|(d, id)| (id, Some(d))).collect(),

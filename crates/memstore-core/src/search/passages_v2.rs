@@ -228,20 +228,50 @@ pub(super) fn clear_rows() {
 
 /// The texts rows `ids` of `texts`, as (key, text).
 pub(super) async fn text_rows(texts: &Dataset, ids: &[u64]) -> Result<Vec<Arc<(String, String)>>> {
+    Ok(text_rows_counted(texts, ids).await?.0)
+}
+
+/// [`text_rows`], with how many were taken from `texts` (not in memory).
+pub(super) async fn text_rows_counted(
+    texts: &Dataset,
+    ids: &[u64],
+) -> Result<(Vec<Arc<(String, String)>>, usize)> {
     TEXT_ROWS
-        .get(texts, ids, &["key", "text"], |b| Ok(decode_text(b)))
+        .get_counted(texts, ids, &["key", "text"], |b| Ok(decode_text(b)))
         .await
 }
 
-/// Every occurrence of these keys in `occ`, by key, newest first (then by episode and chunk).
+/// Of the texts rows `ids` of `texts`, those in memory now, by row id, as (key, text); nothing is read.
+pub(super) fn texts_in_memory(texts: &Dataset, ids: &[u64]) -> HashMap<u64, Arc<(String, String)>> {
+    TEXT_ROWS.in_memory(texts, ids)
+}
+
+/// The keys of the texts rows `ids` of `texts`, in order: their keys only, never their texts, and nothing kept.
+pub(super) async fn keys_of_rows(texts: &Dataset, ids: &[u64]) -> Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let b = search::rows::take(texts, ids, &["key"]).await?;
+    let keys = crate::strings(&b, "key");
+    anyhow::ensure!(
+        keys.len() == ids.len(),
+        "took {} text keys for {} ids",
+        keys.len(),
+        ids.len()
+    );
+    Ok(keys)
+}
+
+/// Every occurrence of these keys in `occ`, by key, newest first (then by episode and chunk), with how many
+/// occurrence rows were taken from `occ` (not in memory).
 pub(super) async fn occurrences_of(
     occ: &Dataset,
     keys: &[String],
-) -> Result<HashMap<String, Vec<Arc<Occ>>>> {
+) -> Result<(HashMap<String, Vec<Arc<Occ>>>, usize)> {
     let mut out: HashMap<String, Vec<Arc<Occ>>> = HashMap::new();
     let parts: Vec<Vec<String>> = keys.chunks(500).map(<[String]>::to_vec).collect();
     use futures::StreamExt;
-    let found: Vec<Result<Vec<Arc<Occ>>>> = futures::stream::iter(parts)
+    let found: Vec<Result<(Vec<Arc<Occ>>, usize)>> = futures::stream::iter(parts)
         .map(|keys| async move {
             let mut scan = occ.scan();
             scan.filter(&key_list(&keys))?;
@@ -251,14 +281,17 @@ pub(super) async fn occurrences_of(
                 .map(|(id, _)| id)
                 .collect();
             OCC_ROWS
-                .get(occ, &ids, OCC_COLUMNS, |b| Ok(decode_occ(b)))
+                .get_counted(occ, &ids, OCC_COLUMNS, |b| Ok(decode_occ(b)))
                 .await
         })
         .buffer_unordered(4)
         .collect()
         .await;
+    let mut taken = 0;
     for rows in found {
-        for o in rows? {
+        let (rows, n) = rows?;
+        taken += n;
+        for o in rows {
             out.entry(o.key.clone()).or_default().push(o);
         }
     }
@@ -271,7 +304,7 @@ pub(super) async fn occurrences_of(
                 .then(a.passage.chunk.cmp(&b.passage.chunk))
         });
     }
-    Ok(out)
+    Ok((out, taken))
 }
 
 /// The texts of these keys, by key.
@@ -293,16 +326,21 @@ pub(super) async fn texts_of(texts: &Dataset, keys: &[String]) -> Result<HashMap
 }
 
 /// The keys of the texts occurrences that `filter` keeps hold, when they are at most `max` rows; None when there are
-/// more (the texts are then filtered after the scan).
+/// more (the texts are then filtered after the scan). The rows are counted first, by the occurrences' indexes, so a
+/// filter over `max` reads no keys.
 pub(super) async fn keys_where(
     occ: &Dataset,
     filter: &str,
     max: usize,
 ) -> Result<Option<HashSet<String>>> {
+    if occ.count_rows(Some(filter.to_string())).await? > max {
+        return Ok(None);
+    }
     let mut scan = occ.scan();
-    scan.filter(filter)?
-        .project(&["key"])?
-        .limit(Some(max as i64 + 1), None)?;
+    scan.filter(filter)?.project(&["key"])?.limit(
+        Some(i64::try_from(max).unwrap_or(i64::MAX).saturating_add(1)),
+        None,
+    )?;
     let batches: Vec<RecordBatch> = scan.try_into_stream().await?.try_collect().await?;
     let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
     if rows > max {
@@ -314,6 +352,33 @@ pub(super) async fn keys_where(
             .flat_map(|b| crate::strings(b, "key"))
             .collect(),
     ))
+}
+
+/// The texts rows a search is restricted to: their row ids, and the same as the mask a scan is given.
+pub(super) struct Among {
+    pub rows: HashSet<u64>,
+    pub mask: lance::dataset::scanner::RowAddrMask,
+}
+
+/// The rows of `texts` holding these keys, for a search of those texts alone: one scan by the texts' key index, the
+/// keys handed to it as an expression rather than a statement to parse.
+pub(super) async fn among(texts: &Dataset, keys: &HashSet<String>) -> Result<Among> {
+    use datafusion::prelude::{col, lit};
+    let rows: HashSet<u64> = if keys.is_empty() {
+        HashSet::new()
+    } else {
+        let mut scan = texts.scan();
+        scan.filter_expr(col("key").in_list(keys.iter().map(|k| lit(k.as_str())).collect(), false));
+        search::rows::ids(scan)
+            .await?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    };
+    let mask = lance::dataset::scanner::RowAddrMask::from_allowed(
+        lance::dataset::scanner::RowAddrTreeMap::from_iter(rows.iter().copied()),
+    );
+    Ok(Among { rows, mask })
 }
 
 /// The keys `occ`'s rows of these data files name.

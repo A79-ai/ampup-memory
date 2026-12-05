@@ -7,6 +7,8 @@
 //!   opens for them); carol, who may read none, never reads it;
 //! - a filter keeps it only when one occurrence the reader may read passes the filter alone: alice's copy never
 //!   lets her read it as bob's Slack message, nor as about bob's deal;
+//! - a date window does the same whether the index is told which texts its occurrences name or it is applied after
+//!   ranking: bob's copy inside it never lets alice, whose copies are outside it, read the text;
 //! - forgetting one of alice's copies leaves her the other; forgetting both takes it from her, never from bob;
 //! - erasing alice's copies leaves the text held for bob's alone; erasing his takes the text, its vector and its
 //!   occurrences out of the index;
@@ -298,6 +300,66 @@ async fn a_text_several_people_hold_reaches_each_only_through_their_own_copy() {
         &[],
     )
     .await;
+
+    // A date window, given to the index as the texts its occurrences name (when they are few enough), else applied
+    // after ranking: either way the text reaches a reader only through a copy of their own inside the window. The
+    // window around bob's copy puts the text among those searched for alice too, and she still reads nothing.
+    let window = |from: i64, to: i64| json!({"evidence": {"occurred": {"gte": from, "lte": to}}});
+    let around_bob = window(now - 3 * day / 2, now);
+    let around_alice_old = window(now - 7 * day / 2, now - 5 * day / 2);
+    let since_alice_new = window(now - 5 * day / 2, now);
+    for after_ranking in [false, true] {
+        if after_ranking {
+            // No filter is few enough to hand the index.
+            unsafe {
+                std::env::set_var("AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_ROWS", "0");
+                std::env::set_var("AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_SHARE", "0");
+            }
+        }
+        let (pre, post) = memstore::search::passages::filter_paths();
+        // Each refused reader searches with no text held in memory, so their search reads the text from the index
+        // (after ranking: its places first, and its text only if one of them passes) and must not show it.
+        memstore::search::passages::forget_open("");
+        finds(s, "alice", &alice, around_bob.clone(), &[]).await;
+        finds(s, "bob", &bob, around_bob.clone(), &["slack:bob"]).await;
+        finds(s, "carol", &carol, around_bob.clone(), &[]).await;
+        memstore::search::passages::forget_open("");
+        finds(s, "bob", &bob, around_alice_old.clone(), &[]).await;
+        finds(
+            s,
+            "alice",
+            &alice,
+            around_alice_old.clone(),
+            &["note:alice-old"],
+        )
+        .await;
+        finds(s, "carol", &carol, around_alice_old.clone(), &[]).await;
+        finds(
+            s,
+            "alice",
+            &alice,
+            since_alice_new.clone(),
+            &["note:alice-new"],
+        )
+        .await;
+        finds(s, "bob", &bob, since_alice_new.clone(), &["slack:bob"]).await;
+        let (pre_now, post_now) = memstore::search::passages::filter_paths();
+        if after_ranking {
+            assert!(
+                post_now > post && pre_now == pre,
+                "the windows were applied after ranking"
+            );
+        } else {
+            assert!(
+                pre_now > pre && post_now == post,
+                "the windows went to the index"
+            );
+        }
+    }
+    unsafe {
+        std::env::remove_var("AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_ROWS");
+        std::env::remove_var("AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_SHARE");
+    }
 
     // Alice forgets her newer copy: she reads the older; bob his own.
     assert!(

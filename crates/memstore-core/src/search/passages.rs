@@ -41,8 +41,46 @@ const MAX_PREFILTER_IDS: usize = 5000;
 /// ...and at most one in this many of the scope's episodes: a reader who sees most of a scope is filtered
 /// after the scan (on CRMArena's 4,227 episodes, every reader's 4,227 ids went into both scans' filter).
 const PREFILTER_SHARE: usize = 4;
-/// A passage search this slow logs its phases.
-const SLOW_SEARCH: std::time::Duration = std::time::Duration::from_secs(1);
+/// A passage search this slow logs its phases (`AMPUP_MEMORY_RANK_PASSAGE_SLOW_MS`, in milliseconds).
+const SLOW_SEARCH_MS: f32 = 1000.0;
+/// Of the deduplicated layout, a filter that keeps at most this many occurrences
+/// (`AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_ROWS`), or this share of them (`AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_SHARE`) if
+/// that is more, is given to the index as the texts those occurrences name; one that keeps more is applied after
+/// ranking. At 20,000 rows alone, a production deployment's 1.5M occurrences let a date filter of more than about
+/// 1.3 days through to after ranking, where 99% of each round's candidates failed it and the search widened three
+/// or four times (30 s at the median, 110 s at worst). A filter over 5% leaves at least about one candidate in
+/// twenty to it.
+const PREFILTER_ROWS: f32 = 20_000.0;
+const PREFILTER_ROWS_SHARE: f32 = 0.05;
+/// ...but the share never past this many occurrences (`AMPUP_MEMORY_RANK_PASSAGE_PREFILTER_MAX_ROWS`): a list of that
+/// many keys, and the row set made of them, is held for the search's length, and 5% of a far larger index would be
+/// hundreds of thousands.
+const PREFILTER_MAX_ROWS: f32 = 100_000.0;
+/// Fallbacks to filtering after ranking since the last line saying so, and when that was (seconds since the epoch):
+/// one line a minute at most, as a search with only `as_of` may fall back every time.
+static AFTER_UNLOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AFTER_LOGGED_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`search::knob`] for a count or share: a value that isn't a finite number of at least 0 is taken as unset.
+fn count_knob(name: &str, default: f32) -> f32 {
+    let v = search::knob(name, default);
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        default
+    }
+}
+/// Searches of the deduplicated layout whose filter went to the index as their texts' keys, and those whose filter
+/// was applied after ranking instead, since the process started.
+static FILTER_PREFILTERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FILTER_AFTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many searches of the deduplicated layout gave their filter to the index as text keys, and how many applied it
+/// after ranking, since the process started: (prefiltered, after).
+pub fn filter_paths() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (FILTER_PREFILTERED.load(Relaxed), FILTER_AFTER.load(Relaxed))
+}
 /// A search hit shows about this much of its chunk: enough to judge it, short enough that
 /// twenty fit in one answer. Reading the passage by id gives the whole text.
 pub const SNIPPET_BYTES: usize = 400;
@@ -1832,9 +1870,13 @@ async fn search_once(
     };
     let seen = |p: &Passage, text: &str| wanted(p) && !vis.holds_forgotten(&p.source, text);
     let visible = |p: &Passage| seen(p, &p.text);
-    // An index row's place: its file current and held, and the reader sees it there.
+    // An index row's place, every check but its text's own: its file current and held, and `wanted`.
+    let placed = |file: &str, p: &Passage| {
+        files.contains_key(file) && index.held.contains(file) && wanted(p)
+    };
+    // An index row's place the reader sees: placed, and no sentence of its text forgotten by its source.
     let shown = |file: &str, p: &Passage, text: &str| {
-        files.contains_key(file) && index.held.contains(file) && seen(p, text)
+        placed(file, p) && !vis.holds_forgotten(&p.source, text)
     };
     let tail = tail(store, scope, &files, &index.held, &wanted).await?;
     mark!("tail");
@@ -1864,17 +1906,63 @@ async fn search_once(
     let text = text.map(str::trim).filter(|t| !t.is_empty());
     // The deduplicated layout's filter is on its occurrences: the texts searched are those of the occurrences it
     // keeps, when they are few enough to list, else every text, filtered after.
-    let rsql = match (index.v2, &sql, index.occurrences.as_ref()) {
-        (false, _, _) => sql.clone(),
-        (true, Some(f), Some(o)) if !nothing && text.is_some() => {
-            match v2::keys_where(o, f, PREFILTER_SHARE * MAX_PREFILTER_IDS).await? {
-                Some(keys) if keys.is_empty() => {
-                    nothing = true;
-                    None
+    // How the filter reached the index, for the slow-search line: as this many texts, or after ranking.
+    let mut filter_keys: Option<String> = None;
+    // Of the deduplicated layout, the texts rows the filter's occurrences name, which alone are searched. Only which
+    // rows are candidates: each candidate's places are all checked after (`Cand::pick`), the filter among them.
+    let mut among: Option<v2::Among> = None;
+    // Whether the deduplicated layout's filter is applied after ranking (too many occurrences to list).
+    let mut after_ranking = false;
+    let rsql = match (
+        index.v2,
+        &sql,
+        index.occurrences.as_ref(),
+        index.passages.as_ref(),
+    ) {
+        (false, _, _, _) => sql.clone(),
+        (true, Some(f), Some(o), Some(t)) if !nothing && text.is_some() => {
+            use std::sync::atomic::Ordering::Relaxed;
+            // Occurrence rows from the manifest; counted when a fragment's deletions don't say how many.
+            let rows = match o.manifest().fragments.iter().map(|f| f.num_rows()).sum() {
+                Some(n) => n,
+                None => o.count_rows(None).await?,
+            };
+            let share = (count_knob("PASSAGE_PREFILTER_SHARE", PREFILTER_ROWS_SHARE) as f64
+                * rows as f64)
+                .min(count_knob("PASSAGE_PREFILTER_MAX_ROWS", PREFILTER_MAX_ROWS) as f64);
+            let cap =
+                (count_knob("PASSAGE_PREFILTER_ROWS", PREFILTER_ROWS) as f64).max(share) as usize;
+            match v2::keys_where(o, f, cap).await? {
+                Some(keys) => {
+                    FILTER_PREFILTERED.fetch_add(1, Relaxed);
+                    let a = v2::among(t, &keys).await?;
+                    filter_keys = Some(format!("{} texts of {} keys", a.rows.len(), keys.len()));
+                    nothing |= a.rows.is_empty();
+                    among = Some(a);
                 }
-                Some(keys) => Some(v2::key_list(&keys.into_iter().collect::<Vec<_>>())),
-                None => None,
+                None => {
+                    FILTER_AFTER.fetch_add(1, Relaxed);
+                    after_ranking = true;
+                    filter_keys = Some(format!("after ranking (over {cap} occurrences)"));
+                    let unlogged = AFTER_UNLOGGED.fetch_add(1, Relaxed) + 1;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let last = AFTER_LOGGED_AT.load(Relaxed);
+                    if now >= last + 60
+                        && AFTER_LOGGED_AT
+                            .compare_exchange(last, now, Relaxed, Relaxed)
+                            .is_ok()
+                    {
+                        AFTER_UNLOGGED.fetch_sub(unlogged, Relaxed);
+                        eprintln!(
+                            "memstore: passage search in {scope}: its filter keeps more than {cap} occurrences, so \
+                             it is applied after ranking ({unlogged} such searches since this was last said)"
+                        );
+                    }
+                }
             }
+            None
         }
         _ => None,
     };
@@ -1959,6 +2047,19 @@ async fn search_once(
     // soon as it can be: the keyword one while the query is embedded, the vector one when the embedding is in.
     // On a production deployment the embedding took 0.3-1 s of a search.
     let sql = rsql;
+    // What the index searches: the texts `among` names, else the rows `sql` keeps, else all.
+    let restrict = |scan: &mut lance::dataset::scanner::Scanner| -> Result<()> {
+        if let Some(a) = &among {
+            scan.with_row_addr_prefilter(a.mask.clone()).prefilter(true);
+        } else if let Some(f) = &sql {
+            scan.filter(f)?.prefilter(true);
+        }
+        Ok(())
+    };
+    let flat = async |ds: &Dataset, q: &Float32Array, fetch: usize| {
+        let among = among.as_ref().map(|a| &a.rows);
+        search::rows::nearest_flat_among(ds, "vec", q, fetch, sql.as_deref(), among).await
+    };
     let index_ref = &index;
     // What the vector lists' reranks did since the last round's line (`search::rerank`).
     let reranked = std::sync::Mutex::new(search::rerank::Reranked::default());
@@ -1969,14 +2070,11 @@ async fn search_once(
         };
         let q_t = std::time::Instant::now();
         let ids = match q {
-            Some(q) => match search::rows::nearest_flat(ds, "vec", q, fetch, sql.as_deref()).await?
-            {
+            Some(q) => match flat(ds, q, fetch).await? {
                 Some(ids) => ids,
                 None => {
                     let mut scan = ds.scan();
-                    if let Some(f) = &sql {
-                        scan.filter(f)?.prefilter(true);
-                    }
+                    restrict(&mut scan)?;
                     search::probe(scan.nearest("vec", q, search::rerank::fetch(fetch))?);
                     let mut ids = search::rows::ids(scan).await?;
                     let r = search::rerank::exact(ds, "vec", q, &mut ids, Some(fetch)).await;
@@ -1986,9 +2084,7 @@ async fn search_once(
             },
             None => {
                 let mut scan = ds.scan();
-                if let Some(f) = &sql {
-                    scan.filter(f)?.prefilter(true);
-                }
+                restrict(&mut scan)?;
                 scan.full_text_search(
                     FullTextSearchQuery::new(fts.clone()).limit(Some(fetch as i64)),
                 )?;
@@ -1997,8 +2093,8 @@ async fn search_once(
         };
         let ms = q_t.elapsed().as_millis();
         let wanted: Vec<u64> = ids.iter().map(|(id, _)| *id).collect();
-        let rows = candidates(index_ref, ds, &wanted).await?;
-        anyhow::Ok(Some((ids, ms, rows)))
+        let (rows, taken) = candidates(index_ref, ds, &wanted, &placed, after_ranking).await?;
+        anyhow::Ok(Some((ids, ms, rows, taken)))
     };
     let embedded_at = std::sync::Mutex::new(None);
     let first_vector = async {
@@ -2017,9 +2113,12 @@ async fn search_once(
     let (mut first_keyword, mut first_vector) = (first_keyword?, first_vector);
     // What each row id of the ranked part stands for, as read so far.
     let mut known: HashMap<u64, Cand> = HashMap::new();
+    // Rows taken from the index (not in memory) for the round under way: keys, texts and occurrences.
+    let mut taken = Taken::default();
     for first in [&mut first_keyword, &mut first_vector] {
-        if let Some((_, _, rows)) = first.as_mut() {
+        if let Some((_, _, rows, t)) = first.as_mut() {
             known.extend(std::mem::take(rows));
+            taken.add(*t);
         }
     }
     if let Some(at) = embedded_at.into_inner().unwrap() {
@@ -2031,6 +2130,8 @@ async fn search_once(
     // Per round, for the slow search's line: how many it asked for, each query's own time and row count,
     // the rows' fetch, and how many of those rows the caller may see.
     let mut rounds: Vec<String> = vec![];
+    // The share of the first round's list rows the reader may see.
+    let mut first_share = 1.0;
     if let Some(ds) = ds {
         loop {
             let round_t = std::time::Instant::now();
@@ -2042,9 +2143,7 @@ async fn search_once(
                     continue;
                 }
                 let mut scan = ds.scan();
-                if let Some(f) = &sql {
-                    scan.filter(f)?.prefilter(true);
-                }
+                restrict(&mut scan)?;
                 if let Some(q) = q_vec.as_ref().filter(|_| by_vector) {
                     search::probe(scan.nearest("vec", q, search::rerank::fetch(fetch))?);
                 } else {
@@ -2053,7 +2152,7 @@ async fn search_once(
                     )?;
                 }
                 // Row ids only: the rows come from the row cache (see `search::rows`).
-                let (q_vec, sql) = (q_vec.as_ref(), &sql);
+                let (q_vec, flat) = (q_vec.as_ref(), &flat);
                 // The first round's lists were read already, beside the query's embedding.
                 let read = if by_vector {
                     first_vector.take()
@@ -2061,15 +2160,13 @@ async fn search_once(
                     first_keyword.take()
                 };
                 queries.push(async move {
-                    if let Some((ids, ms, _)) = read {
+                    if let Some((ids, ms, _, _)) = read {
                         return anyhow::Ok((by_vector, ids, ms));
                     }
                     let q_t = std::time::Instant::now();
                     // Without a vector index, the embeddings held in memory are searched.
                     let flat = match q_vec.filter(|_| by_vector) {
-                        Some(q) => {
-                            search::rows::nearest_flat(ds, "vec", q, fetch, sql.as_deref()).await?
-                        }
+                        Some(q) => flat(ds, q, fetch).await?,
                         None => None,
                     };
                     let ids = match (flat, q_vec.filter(|_| by_vector)) {
@@ -2109,7 +2206,12 @@ async fn search_once(
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
-            known.extend(candidates(&index, ds, &unread).await?);
+            // Keys first where few rows are likely visible: a filter applied after ranking, or a round widened
+            // because too few were.
+            let keys_first = after_ranking || !rounds.is_empty();
+            let (rows, t) = candidates(&index, ds, &unread, &placed, keys_first).await?;
+            known.extend(rows);
+            taken.add(t);
             let fetched = round_t.elapsed().as_millis() - queried;
             let mut seen = 0;
             for (by_vector, list) in lists {
@@ -2135,15 +2237,46 @@ async fn search_once(
                 }
             }
             rounds.push(format!(
-                "{round} rows fetched in {fetched} ms, {seen} of {} visible",
+                "{round} rows fetched in {fetched} ms ({taken} taken), {seen} of {} visible",
                 ids.len()
             ));
+            taken = Taken::default();
             mark!("scan");
+            if rounds.len() == 1 {
+                first_share = seen as f64 / ids.len().max(1) as f64;
+            }
             let episodes = hits.keys().map(|(e, _)| e).collect::<HashSet<_>>().len();
             if episodes >= k || !saturated || fetch >= search::MAX_FETCH {
                 break;
             }
-            fetch = (fetch * 4).min(search::MAX_FETCH);
+            let next = (fetch * 4).min(search::MAX_FETCH);
+            // A search whose filter is applied after ranking, and under 1% of whose first round's rows the reader
+            // could see (`AMPUP_MEMORY_RANK_PASSAGE_WIDEN_MIN_SHARE`), isn't widened to a round of more than 10,000
+            // rows (`AMPUP_MEMORY_RANK_PASSAGE_WIDEN_MAX_ROWS`): on a production deployment, a round of tens of
+            // thousands of rows for such a search took 8-28 s and still found few. Only there: a reader who sees few
+            // of an unfiltered index's rows still gets every round, as before.
+            let lists_n = if q_vec.is_some() && !fts.is_empty() {
+                2
+            } else {
+                1
+            };
+            let rows = (next * lists_n).saturating_sub(known.len());
+            if after_ranking
+                && first_share < count_knob("PASSAGE_WIDEN_MIN_SHARE", 0.01) as f64
+                && rows as f32 > count_knob("PASSAGE_WIDEN_MAX_ROWS", 10_000.0)
+            {
+                rounds.push(format!(
+                    "not widened to fetch {next} (about {rows} new rows; {:.2}% of the first round visible)",
+                    first_share * 100.0
+                ));
+                eprintln!(
+                    "memstore: passage search in {scope}: not widened to {next} rows a list, {:.2}% of the first \
+                     round being visible to its reader ({episodes} of {k} episodes found)",
+                    first_share * 100.0
+                );
+                break;
+            }
+            fetch = next;
         }
     }
 
@@ -2176,15 +2309,16 @@ async fn search_once(
     mark!("tail ranked");
     let out = fuse(hits.into_values().collect(), k, rank);
     mark!("fused");
-    if t0.elapsed() >= SLOW_SEARCH {
+    if t0.elapsed().as_secs_f64() * 1000.0 >= count_knob("PASSAGE_SLOW_MS", SLOW_SEARCH_MS) as f64 {
         let phases: Vec<String> = took.iter().map(|(w, ms)| format!("{w} {ms:.0}")).collect();
         eprintln!(
             "slow passage search in {scope}: {} ms (ms since start: {}; {} tail passages, prefilter {:?} ids; \
-             {searched} of {} keyword terms searched; rounds: {})",
+             filter {}; {searched} of {} keyword terms searched; rounds: {})",
             t0.elapsed().as_millis(),
             phases.join(", "),
             tail_len,
             narrow_len,
+            filter_keys.as_deref().unwrap_or("in the index"),
             q_terms.len(),
             rounds.join(" | "),
         );
@@ -2197,6 +2331,9 @@ async fn search_once(
 enum Cand {
     One(Arc<(String, Passage)>),
     Many(Arc<(String, String)>, Arc<Vec<Arc<v2::Occ>>>),
+    /// A text of the deduplicated layout none of whose places passes this search's checks short of the text
+    /// (`placed`): it can't be shown, so its text was never read.
+    Hidden,
 }
 
 impl Cand {
@@ -2213,44 +2350,145 @@ impl Cand {
                         ..o.passage.clone()
                     })
             }
+            Cand::Hidden => None,
         }
     }
 }
 
-/// What the rows `ids` of `ds` (the index's part searched by keyword and vector) stand for.
-async fn candidates(index: &OpenIndex, ds: &Dataset, ids: &[u64]) -> Result<HashMap<u64, Cand>> {
-    if !index.v2 {
-        let rows = ROWS.get(ds, ids, COLUMNS, |b| Ok(decode(b))).await?;
-        return Ok(ids
-            .iter()
-            .copied()
-            .zip(rows.into_iter().map(Cand::One))
-            .collect());
+/// Rows a search took from the index rather than from memory: texts (or first-layout passages) and occurrences.
+#[derive(Clone, Copy, Default)]
+struct Taken {
+    /// Texts' keys alone (of the deduplicated layout: read before deciding which texts to read).
+    keys: usize,
+    texts: usize,
+    occurrences: usize,
+}
+
+impl Taken {
+    fn add(&mut self, o: Taken) {
+        self.keys += o.keys;
+        self.texts += o.texts;
+        self.occurrences += o.occurrences;
     }
-    let texts = v2::text_rows(ds, ids).await?;
-    let keys: Vec<String> = texts
+}
+
+impl std::fmt::Display for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} keys, {} texts, {} occurrences",
+            self.keys, self.texts, self.occurrences
+        )
+    }
+}
+
+/// What the rows `ids` of `ds` (the index's part searched by keyword and vector) stand for, and the rows taken
+/// from the index to know.
+///
+/// Of the deduplicated layout with `keys_first`, `keep` (a place's data file and passage) is every check of a place but
+/// its text's own: a text none of whose places it keeps is [`Cand::Hidden`], its text not read. Either way only
+/// [`Cand::pick`] shows a row.
+async fn candidates(
+    index: &OpenIndex,
+    ds: &Dataset,
+    ids: &[u64],
+    keep: &impl Fn(&str, &Passage) -> bool,
+    keys_first: bool,
+) -> Result<(HashMap<u64, Cand>, Taken)> {
+    if !index.v2 {
+        let (rows, n) = ROWS
+            .get_counted(ds, ids, COLUMNS, |b| Ok(decode(b)))
+            .await?;
+        let taken = Taken {
+            keys: 0,
+            texts: n,
+            occurrences: 0,
+        };
+        return Ok((
+            ids.iter()
+                .copied()
+                .zip(rows.into_iter().map(Cand::One))
+                .collect(),
+            taken,
+        ));
+    }
+    // Texts in memory already are used as they are. With `keys_first`, of the rest the keys are read first, then
+    // every place each occurs, and a text is read only when one of its places passes every check but the text's own
+    // (`keep`): on a production deployment, a filter applied after ranking threw away 99% of the texts read for it.
+    // Without, the rest are read whole (one read fewer, and every text kept in memory for the next search): most
+    // rows of an unfiltered first round are visible.
+    let in_memory = v2::texts_in_memory(ds, ids);
+    let unread: Vec<u64> = ids
         .iter()
-        .map(|t| t.0.clone())
+        .copied()
+        .filter(|id| !in_memory.contains_key(id))
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let occs: HashMap<String, Arc<Vec<Arc<v2::Occ>>>> = match &index.occurrences {
-        Some(o) => v2::occurrences_of(o, &keys)
-            .await?
-            .into_iter()
-            .map(|(k, v)| (k, Arc::new(v)))
-            .collect(),
-        None => HashMap::new(),
+    let mut by_id: HashMap<u64, Arc<(String, String)>> = in_memory;
+    let occurrences = async |keys: Vec<String>| match &index.occurrences {
+        Some(o) => v2::occurrences_of(o, &keys).await,
+        None => Ok((HashMap::new(), 0)),
     };
-    Ok(ids
-        .iter()
-        .copied()
-        .zip(texts)
-        .map(|(id, t)| {
-            let o = occs.get(&t.0).cloned().unwrap_or_default();
-            (id, Cand::Many(t, o))
-        })
-        .collect())
+    let distinct = |keys: Vec<String>| -> Vec<String> {
+        keys.into_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let (occs, taken) = if keys_first {
+        let unread_keys = v2::keys_of_rows(ds, &unread).await?;
+        let keys = by_id
+            .values()
+            .map(|t| t.0.clone())
+            .chain(unread_keys.iter().cloned())
+            .collect();
+        let (occs, n_occs) = occurrences(distinct(keys)).await?;
+        let passes = |key: &str| {
+            occs.get(key)
+                .is_some_and(|v| v.iter().any(|o| keep(&o.file, &o.passage)))
+        };
+        let read: Vec<u64> = unread
+            .iter()
+            .zip(&unread_keys)
+            .filter(|(_, k)| passes(k))
+            .map(|(id, _)| *id)
+            .collect();
+        let (texts, n_texts) = v2::text_rows_counted(ds, &read).await?;
+        by_id.extend(read.into_iter().zip(texts));
+        let taken = Taken {
+            keys: unread.len(),
+            texts: n_texts,
+            occurrences: n_occs,
+        };
+        (occs, taken)
+    } else {
+        let (texts, n_texts) = v2::text_rows_counted(ds, &unread).await?;
+        by_id.extend(unread.into_iter().zip(texts));
+        let (occs, n_occs) =
+            occurrences(distinct(by_id.values().map(|t| t.0.clone()).collect())).await?;
+        let taken = Taken {
+            keys: 0,
+            texts: n_texts,
+            occurrences: n_occs,
+        };
+        (occs, taken)
+    };
+    let occs: HashMap<String, Arc<Vec<Arc<v2::Occ>>>> =
+        occs.into_iter().map(|(k, v)| (k, Arc::new(v))).collect();
+    Ok((
+        ids.iter()
+            .map(|id| {
+                // Only a row keys-first left unread: none of its places passes `keep`.
+                let cand = match by_id.get(id) {
+                    Some(t) => Cand::Many(t.clone(), occs.get(&t.0).cloned().unwrap_or_default()),
+                    None => Cand::Hidden,
+                };
+                (*id, cand)
+            })
+            .collect(),
+        taken,
+    ))
 }
 
 /// A search without text of the deduplicated layout: the occurrences `sql` keeps (at most [`MAX_SCAN_ROWS`]) that
