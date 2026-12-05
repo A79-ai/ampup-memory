@@ -4867,6 +4867,9 @@ fn whole_document(transcript: &str, harness: Harness) -> Option<Vec<Value>> {
 /// calls and answers it holds.
 struct Segment {
     prompts: Vec<String>,
+    /// Each later ask with the agent's answer just before it, `(answer, ask)`: where a person corrects the agent or
+    /// says how they want the work done.
+    replies: Vec<(String, String)>,
     trace: String,
     outcome: Option<String>,
     calls: usize,
@@ -5145,6 +5148,7 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
     }
     let mut seg = Segment {
         prompts: vec![],
+        replies: vec![],
         trace: String::new(),
         outcome: None,
         calls: 0,
@@ -5155,16 +5159,21 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
     // the end, and every call that opened, pushed to or merged a PR.
     let mut lines: Vec<(String, bool)> = vec![];
     let mut last_said: Option<usize> = None;
+    let mut answer: Option<String> = None;
     for s in steps {
         match s {
             Step::Asked(t) => {
                 if let Some(i) = last_said.take() {
                     lines[i].1 = true;
                 }
+                if let Some(a) = answer.take() {
+                    seg.replies.push((a, t.clone()));
+                }
                 lines.push((format!("User: {}", plain(&clip(&t, 1_000))), true));
                 seg.prompts.push(t);
             }
             Step::Said(t) => {
+                answer = Some(t.clone());
                 last_said = Some(lines.len());
                 lines.push((format!("{label}: {}", plain(&clip(&t, 600))), false));
                 seg.said += 1;

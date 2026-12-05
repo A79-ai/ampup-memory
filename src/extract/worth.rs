@@ -366,3 +366,51 @@ pub async fn notes_worth(notes: &[(String, String)]) -> Vec<bool> {
         }
     }
 }
+
+/// What the decisions model is asked of a lesson learned from one person's corrections.
+const GENERAL: &str = "Most software teams would want their AI coding agents to follow this practice: it is a way of \
+    working (how to check work, when to ask, what never to do, how to report), not one person's taste in wording, \
+    and not a fact about one task, repository or tool's setup.";
+/// [`GENERAL`] at least this likely, to show a lesson as one other teams could use.
+const GENERAL_AT: f64 = 0.5;
+const LESSONS: &str = "Lessons an AI coding agent drew from one person's corrections in their past work sessions, \
+    each being considered for showing as advice other teams' agents could use too.";
+
+/// Which of `lessons` (each a title and what to do) other teams would want too: all of them where there is no
+/// decisions model, or it couldn't be asked.
+pub async fn advice_general(lessons: &[(String, String)]) -> Vec<bool> {
+    let all = vec![true; lessons.len()];
+    if lessons.is_empty() {
+        return all;
+    }
+    let Some(d) = decider() else {
+        return all;
+    };
+    let questions = lessons
+        .iter()
+        .enumerate()
+        .map(|(i, (title, what))| {
+            (
+                format!("l{i}"),
+                Question::Likely(format!(
+                    "{GENERAL} The lesson: {title}. {}",
+                    what.replace('\n', " ")
+                )),
+            )
+        })
+        .collect();
+    match d.decide(&json!(LESSONS), questions).await {
+        Ok(a) => (0..lessons.len())
+            .map(|i| {
+                a.get(&format!("l{i}"))
+                    .is_none_or(|a| a.likely() >= GENERAL_AT)
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!(
+                "index feedback: the decisions model couldn't judge the lessons ({e:#}): all kept"
+            );
+            all
+        }
+    }
+}

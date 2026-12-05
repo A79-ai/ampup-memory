@@ -158,6 +158,38 @@ pre.schema { margin: 0; font: 12.5px/1.5 var(--mono); background: var(--card); b
 .hrow ul { margin: 6px 0 0; padding-left: 18px; font: 12.5px/1.6 var(--mono); color: var(--ink-soft) } .hrow li { overflow-wrap: anywhere }
 @media (max-width: 720px) { .hrow { grid-template-columns: 1fr auto } .hrow .what { grid-column: 1 / -1; grid-row: 2 } }
 [hidden] { display: none !important }
+/* connectors */
+.conns { display: flex; flex-direction: column; padding: 6px 18px }
+.crow { display: grid; grid-template-columns: 200px 1fr 84px; gap: 4px 14px; align-items: center; padding: 12px 0; border-bottom: 1px solid var(--rule) }
+.crow:last-child { border-bottom: 0 }
+.crow .nm { font-weight: 700; overflow-wrap: anywhere; min-width: 0 }
+.crow .sub { grid-column: 1 / -1; font-size: .82rem; color: var(--ink-soft) }
+.crow .track { height: 18px; background: var(--grid); border-radius: 4px; overflow: hidden; display: flex }
+.crow .fill { height: 100% } .crow .fill.txt { background: var(--k-lookup) } .crow .fill.img { background: color-mix(in srgb, var(--k-lookup) 45%, var(--card)) }
+.crow.host .fill.txt { background: var(--k-agent) } .crow.host .fill.img { background: color-mix(in srgb, var(--k-agent) 45%, var(--card)) }
+.crow .val { font: 600 14px var(--mono); text-align: right }
+.crow details { grid-column: 1 / -1 } .crow summary { cursor: pointer; font-size: .85rem; color: var(--accent) }
+.tscroll { overflow-x: auto; margin-top: 8px }
+table.t { border-collapse: collapse; width: 100%; font-size: .85rem }
+table.t th, table.t td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--rule); vertical-align: top }
+table.t th { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--ink-soft) }
+table.t td.n { font: 13px var(--mono); text-align: right; white-space: nowrap }
+table.t code, .schemas code { font: 12.5px var(--mono); overflow-wrap: anywhere }
+table.t td:first-child code { white-space: nowrap; overflow-wrap: normal }
+/* schemas */
+.schemas { display: flex; flex-direction: column; gap: 18px }
+.scard { background: var(--card); border: 1.5px solid var(--rule); border-radius: 12px; padding: 18px; display: flex; flex-direction: column; gap: 14px; min-width: 0 }
+.scard header { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap }
+.tbl { display: flex; flex-direction: column; gap: 6px; border-left: 3px solid var(--note-edge); padding-left: 12px }
+.tbl .ent { font-size: .9rem; color: var(--ink-soft) }
+.preds { display: flex; flex-wrap: wrap; gap: 6px }
+.pred { font: 12px var(--mono); border: 1.5px solid var(--rule); border-radius: 6px; padding: 2px 8px; background: var(--paper) }
+.pred small { color: var(--ink-soft) }
+ul.skipped { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 6px; font-size: .9rem; color: var(--ink-soft) }
+ul.skipped b { color: var(--ink) }
+.quotes { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: .85rem }
+.quotes q { font-style: italic } .quotes span { font: 11.5px var(--mono); display: block; opacity: .8 }
+@media (max-width: 720px) { .crow { grid-template-columns: 1fr 70px } .crow .track { grid-column: 1 / -1; grid-row: 2 } }
 details.explain { border: 1.5px solid var(--rule); border-radius: 10px; padding: 12px 16px }
 details.explain > summary { cursor: pointer; font-weight: 700 }
 details.explain[open] > summary { margin-bottom: 14px }
@@ -208,6 +240,31 @@ details.explain[open] > summary { margin-bottom: 14px }
     <p>Every source your memory holds that you can read, by connector, against the <span class="hdays">last 14 days</span>. <b>Covered</b> goes back past the window's start. <b>Missing early days</b> begins inside it, so the days before need a backfill. <b>Quiet</b> has nothing in the window, so it may have stopped. Claude Code is counted from this machine: the sessions in the window, and which of them reached memory.</p>
     <div class="panel holds" id="holds"></div>
     <p class="caption" id="holds-note"></p>
+  </section>
+
+  <section id="conn-sec">
+    <span class="eyebrow">Where the tokens went</span>
+    <h2>The connectors your agents read most</h2>
+    <p>Every connector your sessions called, by the tool output it sent back to the agent. A screenshot counts as about <span id="img-tok">1,500</span> tokens. Open a connector to see its tools. Your agents' own tools (shell, file reads, edits) are the last row, for scale.</p>
+    <div class="panel conns" id="conns"></div>
+    <p class="caption" id="conn-note"></p>
+  </section>
+
+  <section id="schema-sec">
+    <span class="eyebrow">Cheat sheets for your connectors</span>
+    <h2>Fact tables that fit how you use them</h2>
+    <p>For each connector your agents use to look things up, the tables a memory could keep so the next session reads a row instead of calling again. The example rows come from your own calls, and every value in them appears word for word in the call it cites.</p>
+    <div class="schemas" id="schemas"></div>
+    <details class="explain" id="skipped-box"><summary id="skipped-sum">Connectors left out</summary><ul class="skipped" id="skipped"></ul></details>
+    <p class="caption" id="schema-note"></p>
+  </section>
+
+  <section id="advice-sec">
+    <span class="eyebrow">Learned from you</span>
+    <h2>Advice from your own corrections</h2>
+    <p>Messages where you corrected your agent or said how you want work done, kept where the lesson would help other teams' agents too. Each one quotes you. They are candidates: memory shares advice with your team only once three people have said the same thing.</p>
+    <div class="notes" id="advice"></div>
+    <p class="caption" id="advice-note"></p>
   </section>
 
   <details class="explain">
@@ -267,27 +324,6 @@ details.explain[open] > summary { margin-bottom: 14px }
     <div class="panel bars" id="bars"></div>
   </section>
 
-  <section id="notes-sec">
-    <span class="eyebrow">What memory would have written</span>
-    <h2>Notes that would have helped</h2>
-    <p id="notes-about">Each note was written from the first session that found it, and it lists the later sessions it would have helped. A note learned from 3 or more sessions is <b>ready</b>. One learned from fewer is a <b>candidate</b>: memory keeps it, but doesn't hand it out until more sessions show it works.</p>
-    <p class="caption" id="notes-how"></p>
-    <div class="tabs" id="note-tabs"></div>
-    <div class="notes" id="notes"></div>
-    <button class="more" id="more-notes" type="button">Show more notes</button>
-  </section>
-
-  <section id="tables-sec">
-    <span class="eyebrow">Cheat sheets</span>
-    <h2>Fact tables worth keeping</h2>
-    <p>Some things are expensive to look up: a 2,000-line file, a slow test command, a docs page. A fact table is a cheat sheet. The agent reads one row instead of doing the whole lookup again. Pick the tables you want and memory fills them in from every session that ends from now on.</p>
-    <div class="tables" id="tables"></div>
-    <div class="copyrow">
-      <button class="keep" id="copy" type="button">Copy schema</button>
-      <span class="caption" id="copy-note">It covers the tables you picked. Its <code>extract</code> section tells memory to fill them from each Claude Code and Codex session from now on.</span>
-    </div>
-    <details class="explain"><summary>Show the schema</summary><pre class="schema" id="schema"></pre></details>
-  </section>
 
   <section class="signup" id="indexed">
     <div>
@@ -311,42 +347,6 @@ details.explain[open] > summary { margin-bottom: 14px }
 <script>
 const DATA = /*DATA*/null;
 const KINDS = { read: 'Files re-read', run: 'Commands re-run', err: 'Errors hit again', lookup: 'Lookups re-done', search: 'Searches re-run', agent: 'Sub-agents re-asked' };
-const TYPES = { advice: 'Advice', skill: 'Skill', note: 'Note', fact: 'Fact' };
-const SCHEMA = {
-  name: 'coding', version: 1,
-  description: 'Cheat sheets for what coding agents keep looking up again: files, commands, errors, outside lookups and where things live, so a session reads a row instead of redoing the lookup.',
-  default_type: 'file',
-  types: {
-    file: { description: 'A source file the agent keeps re-reading, named by its path from the repository root (file:src/main.rs).', predicates: {
-      purpose: { type: 'text', card: 'one', freshness_days: 30, description: 'What the file is for, in one or two sentences.' },
-      key_symbols: { type: 'text', card: 'many', list: true, description: 'The functions, types and routes in it that sessions went looking for.' },
-      entry_points: { type: 'text', card: 'many', description: 'Where to start reading for a given job, with line ranges.' },
-      gotcha: { type: 'text', card: 'many', freshness_days: 60, description: 'A trap in this file a past session fell into.' } } },
-    command: { description: 'A build, test, deploy or query command, named by its normalized form (command:cargo test).', predicates: {
-      what_it_checks: { type: 'text', card: 'one' },
-      typical_duration_s: { type: 'number', card: 'one' },
-      fails_when: { type: 'text', card: 'many', freshness_days: 60 },
-      output_summary: { type: 'text', card: 'one', description: "What its output says when it passes, so a session needn't read it all." },
-      cheaper_variant: { type: 'text', card: 'many', description: 'A narrower or faster form that answers the same question.' } } },
-    error: { description: 'A failure, named by its error text with numbers and paths stripped.', predicates: {
-      signature: { type: 'text', card: 'one' },
-      cause: { type: 'text', card: 'many' },
-      fix: { type: 'text', card: 'many', description: 'The fix that worked, as the session that found it did it.' },
-      seen_in: { type: 'text', card: 'many', list: true } } },
-    lookup: { description: 'An expensive outside read (docs, an API, an MCP tool, a web page) whose answer holds for a while.', predicates: {
-      question: { type: 'text', card: 'one' },
-      answer: { type: 'text', card: 'one', freshness_days: 14 },
-      source: { type: 'text', card: 'one' } } },
-    codebase_map: { description: 'Where something lives: the answer to a search the agent keeps re-running.', predicates: {
-      lives_in: { type: 'text', card: 'many', list: true },
-      how_to_find: { type: 'text', card: 'one' } } },
-  },
-  guidance: [
-    'Before reading a large file, running a slow command or fetching docs, check its row: the purpose, output summary or answer may be enough.',
-    'When a session learns something a row should hold (a fix, a cheaper command), it ends with it said plainly, so extraction keeps it.',
-  ],
-  extract: { sources: { prefixes: ['claude-code:', 'codex:'] }, facts_per_episode: 20 },
-};
 const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const fmt = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -378,7 +378,7 @@ function hero() {
   $('gen').textContent = `Generated ${DATA.generated} UTC from ${DATA.sessions} Claude Code sessions, ${DATA.prompts.toLocaleString()} prompts and ${DATA.calls.toLocaleString()} tool calls. Main repos: ${DATA.repos.map(r => r[0]).join(', ')}.`;
   const I = DATA.indexed;
   // Who wrote the notes, as it happened: the memory's server, the person's Claude Code, or nobody.
-  const by = { memory: ", and the notes were written by Claude on your memory's server, from the redacted samples on this page", claude: ', and the notes were written by your own Claude Code' }[DATA.notes_by] || '';
+  const by = { memory: ", and the advice and fact tables were written by Claude on your memory's server, from redacted samples", claude: ', and the advice and fact tables were written by your own Claude Code' }[DATA.notes_by] || '';
   const sent = I.skipped
     ? `Nothing was sent to your memory (${esc(I.skipped)}).`
     : I.sent
@@ -454,68 +454,6 @@ function bars() {
     </div>`).join('');
 }
 
-let noteFilter = 'all', noteLimit = 9;
-function notes() {
-  // Only the notes a model wrote: a repeat with none is already under What it cost, and a note made up from its
-  // name would say nothing.
-  const all = DATA.items.filter(i => i.written);
-  if (!DATA.items.length) { hide('notes-sec'); return; }
-  if (!all.length) {
-    $('notes-about').hidden = true; $('note-tabs').hidden = true; $('more-notes').hidden = true; $('notes').innerHTML = '';
-    const why = String(DATA.notes_written || '').replace(/^not written:\s*/, '');
-    $('notes-how').textContent = `No notes were written this time: ${why}`;
-    return;
-  }
-  $('notes-how').textContent = `${plural(all.length, 'note')} written by ${DATA.notes_by === 'claude' ? 'your own Claude Code' : "Claude on your memory's server"}.`;
-  const items = all.filter(i => noteFilter === 'all' || i.type === noteFilter);
-  const tabs = $('note-tabs'), counts = {};
-  all.forEach(i => counts[i.type] = (counts[i.type] || 0) + 1);
-  tabs.innerHTML = '';
-  for (const t of ['all', ...Object.keys(TYPES).filter(t => counts[t])]) {
-    const b = document.createElement('button'); b.type = 'button'; b.className = 'chip';
-    b.setAttribute('aria-pressed', noteFilter === t);
-    b.textContent = t === 'all' ? `All (${all.length})` : `${TYPES[t]} (${counts[t]})`;
-    b.onclick = () => { noteFilter = t; noteLimit = 9; notes(); };
-    tabs.appendChild(b);
-  }
-  $('notes').innerHTML = items.slice(0, noteLimit).map(i => `
-    <article class="sticky">
-      <div class="top"><span>${esc(TYPES[i.type] || i.type)}${i.table ? ' · ' + esc(i.table) : ''}</span><span class="pill">${i.status === 'ready' ? 'ready' : 'candidate'}</span></div>
-      <h3>${esc(i.title)}</h3>
-      <p>${esc(i.text)}</p>
-      <p class="helped"><b>Would have helped:</b> ${esc(i.would_have_helped)}</p>
-      <div class="meta">${esc(i.repo)} · first found ${esc(i.first_day || '?')} · repeated in ${i.sessions - 1} later session${i.sessions === 2 ? '' : 's'}${i.later_days && i.later_days.length ? ' (' + esc(i.later_days.slice(0, 4).join(', ')) + ')' : ''} · ~${fmt(i.saves_tokens_estimate || 0)} tokens</div>
-    </article>`).join('');
-  $('more-notes').hidden = items.length <= noteLimit;
-}
-$('more-notes').onclick = () => { noteLimit += 12; notes(); };
-
-let keep = new Set();
-function tables() {
-  const ts = DATA.fact_tables.filter(t => t.tokens_absorbed > 0);
-  if (!ts.length) { hide('tables-sec'); return; }
-  if (!keep.size) ts.slice(0, 3).forEach(t => keep.add(t.table));
-  $('tables').innerHTML = ts.map(t => `
-    <div class="tcard" data-on="${keep.has(t.table)}">
-      <div class="row"><code>${esc(t.table)}</code><span class="tok num">${fmt(t.tokens_absorbed)}</span></div>
-      <p class="caption">${esc(t.description)} Covers ${plural(t.keys, 'thing')} repeated ${plural(t.repeats, 'time')}.</p>
-      <ul>${t.examples.slice(0, 4).map(e => `<li>${esc(e.slice(0, 90))}</li>`).join('')}</ul>
-      <button class="keep" type="button" data-t="${esc(t.table)}">${keep.has(t.table) ? 'Keeping ✓' : 'Keep this table'}</button>
-    </div>`).join('');
-  document.querySelectorAll('.tcard .keep').forEach(b => b.onclick = () => { const t = b.dataset.t; keep.has(t) ? keep.delete(t) : keep.add(t); tables(); });
-  const schema = JSON.parse(JSON.stringify(SCHEMA));
-  schema.types = {};
-  for (const t of Object.keys(SCHEMA.types)) if (keep.has(t)) schema.types[t] = SCHEMA.types[t];
-  if (!schema.types[schema.default_type]) schema.default_type = Object.keys(schema.types)[0];
-  $('schema').textContent = JSON.stringify(schema, null, 2);
-}
-$('copy').onclick = async () => {
-  const text = $('schema').textContent;
-  try { await navigator.clipboard.writeText(text); $('copy').textContent = 'Copied'; }
-  catch { const r = document.createRange(); r.selectNodeContents($('schema')); const s = getSelection(); s.removeAllRanges(); s.addRange(r); $('copy').textContent = 'Selected: press ⌘C'; }
-  setTimeout(() => $('copy').textContent = 'Copy schema', 2000);
-};
-
 function indexed() {
   const I = DATA.indexed;
   $('su-tok').textContent = fmt(DATA.respent_tokens); $('su-days').textContent = windowOf(DATA.days);
@@ -547,7 +485,72 @@ function holds() {
     </div>`).join('');
   $('holds-note').innerHTML = `A connector you connected that has nothing in your memory isn't listed: it hasn't sent anything you can read. A connector's own backfill is set where it is connected; a source this machine's server reads goes further back with <code>ampup-memory sources add … --since DATE</code>.`;
 }
-function render() { holds(); hero(); legend(); timeline(); bars(); notes(); tables(); indexed(); }
+const ins = () => DATA.insights || {};
+function connectors() {
+  const U = DATA.usage;
+  if (!U) { hide('conn-sec'); return; }
+  $('img-tok').textContent = (U.image_tokens_each || 1500).toLocaleString();
+  const cost = c => c.out_tok + c.image_tok;
+  const rows = U.connectors.filter(c => cost(c) > 0);
+  const max = Math.max(1, ...rows.map(cost));
+  const row = (c, host) => {
+    const t = cost(c), w = x => (x / Math.max(max, host ? t : 0) * 100).toFixed(2);
+    const tools = (c.tools || []).map(x => `<tr><td><code>${esc(x.tool)}</code></td><td class="n">${fmt(x.out_tok + x.image_tok)}</td><td class="n">${x.calls.toLocaleString()}</td><td class="n">${fmt(x.avg_out_tok)}</td><td class="n">${x.sessions}</td></tr>`).join('');
+    return `<div class="crow${host ? ' host' : ''}"><span class="nm">${esc(host ? "Your agents' own tools" : c.name)}</span>
+      <div class="track" title="${fmt(c.out_tok)} text, ${fmt(c.image_tok)} screenshots"><div class="fill txt" style="width:${w(c.out_tok)}%"></div><div class="fill img" style="width:${w(c.image_tok)}%"></div></div>
+      <span class="val num">${fmt(t)}</span>
+      <span class="sub">${plural(c.calls, 'call')} in ${plural(c.sessions, 'session')} · ${fmt(c.avg_out_tok)} a call${c.images ? ` · ${plural(c.images, 'screenshot')}` : ''}${host ? ' · bar not to scale with the connectors above' : ''}</span>
+      ${tools ? `<details><summary>${plural((c.tools || []).length, 'tool')}</summary><div class="tscroll"><table class="t"><thead><tr><th>Tool</th><th>Tokens</th><th>Calls</th><th>A call</th><th>Sessions</th></tr></thead><tbody>${tools}</tbody></table></div></details>` : ''}
+    </div>`;
+  };
+  // The eight costliest, the rest folded away: a connector called once for a few tokens is no story.
+  const top = rows.slice(0, 8), rest = rows.slice(8);
+  $('conns').innerHTML = top.map(c => row(c, false)).join('')
+    + (rest.length ? `<details class="crow"><summary>${plural(rest.length, 'more connector')}, ${fmt(rest.reduce((a, c) => a + cost(c), 0))} together</summary>${rest.map(c => row(c, false)).join('')}</details>` : '')
+    + (U.host.calls ? row(U.host, true) : '');
+  const all = rows.reduce((a, c) => a + cost(c), 0);
+  $('conn-note').textContent = rows.length
+    ? `Connectors returned ${fmt(all)} tokens in the ${windowOf(DATA.days)}; your agents' own tools ${fmt(cost(U.host))}.` + (U.memory.calls ? ` AmpUp Memory's own tools (${fmt(U.memory.out_tok)}) are left out.` : '')
+    : 'Your sessions called no connector in this window.';
+}
+function schemas() {
+  const S = ins().schemas;
+  if (!S) { $('schemas').innerHTML = ''; hide('skipped-box'); $('schema-note').textContent = `Not written this time: ${ins().skipped || 'nothing to read'}.`; return; }
+  if (S.error) { $('schemas').innerHTML = ''; hide('skipped-box'); $('schema-note').textContent = `Not written this time: ${S.error}`; return; }
+  const kept = (S.connectors || []).filter(c => (c.tables || []).length);
+  const left = (S.connectors || []).filter(c => !(c.tables || []).length);
+  $('schemas').innerHTML = kept.map(c => {
+    const tables = c.tables.map(t => `<div class="tbl"><code>${esc(t.name)}</code><span class="ent">${esc(t.entity)}</span>
+      <div class="preds">${t.predicates.map(p => `<span class="pred">${esc(p.name)} <small>${esc(p.type)}${p.card === 'many' ? ', many' : ''}</small></span>`).join('')}</div>
+      <span class="caption">Spares calls to ${t.answers.map(a => `<code>${esc(a)}</code>`).join(', ')}</span></div>`).join('');
+    const rows = (c.rows || []).map(r => `<tr><td><code>${esc(r.table)}</code></td><td>${esc(r.entity)}</td><td>${r.values.map(v => `<b>${esc(v.predicate)}</b> ${esc(v.value)}`).join('<br>')}</td></tr>`).join('');
+    return `<article class="scard"><header><h3>${esc(c.connector)}</h3><span class="caption">${plural(c.tables.length, 'table')}</span></header>${tables}
+      ${rows ? `<div><span class="eyebrow">Example rows, from your calls</span><div class="tscroll"><table class="t"><thead><tr><th>Table</th><th>Row</th><th>Values</th></tr></thead><tbody>${rows}</tbody></table></div></div>` : ''}</article>`;
+  }).join('') || '<p>No connector you used looks things up that a table could keep.</p>';
+  $('skipped-sum').textContent = `${plural(left.length, 'connector')} left out, and why`;
+  $('skipped').innerHTML = left.map(c => `<li><b>${esc(c.connector)}</b>: ${esc(c.skip || 'nothing that holds long enough to keep')}</li>`).join('');
+  if (!left.length) hide('skipped-box');
+  $('schema-note').textContent = '';
+}
+function advice() {
+  const F = ins().feedback;
+  if (!F || F.error || !(F.advice || []).length) {
+    $('advice').innerHTML = '';
+    $('advice-note').textContent = !F ? `Not written this time: ${ins().skipped || 'nothing to read'}.` : F.error ? `Not written this time: ${F.error}` : `None of ${plural(F.candidates, 'message')} that read as feedback taught something other teams would want.`;
+    return;
+  }
+  $('advice').innerHTML = F.advice.map(a => `
+    <article class="sticky">
+      <div class="top"><span>${a.general === 'high' ? 'Most teams' : 'Many teams'}</span><span class="pill">candidate</span></div>
+      <h3>${esc(a.title)}</h3>
+      <p><b>When</b> ${esc(a.when)}</p>
+      <p><b>Do</b> ${esc(a.do)}</p>
+      <p class="helped"><b>Why</b> ${esc(a.why)}</p>
+      <ul class="quotes">${a.sources.slice(0, 3).map(q => `<li><q>${esc(q.quote)}</q><span>${esc(q.day)} · ${esc(q.repo)}</span></li>`).join('')}${a.sources.length > 3 ? `<li><span>and ${a.sources.length - 3} more</span></li>` : ''}</ul>
+    </article>`).join('');
+  $('advice-note').textContent = `From ${plural(F.candidates, 'message')} of yours that read as feedback.`;
+}
+function render() { holds(); hero(); connectors(); schemas(); advice(); legend(); timeline(); bars(); indexed(); }
 if (DATA) render();
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', timeline);
 new MutationObserver(timeline).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });

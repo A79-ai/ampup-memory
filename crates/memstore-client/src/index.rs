@@ -30,7 +30,7 @@
 //! The report is one HTML page (`index.html`, the data in it), written under the client's config directory with
 //! `--open` (and opened in the browser) or `--report-only`; otherwise what it found is the console's to show.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -152,6 +152,8 @@ const REFUSED: [&str; 6] = [
     "User rejected",
     "[Request interrupted",
 ];
+/// What one image a tool returned (a screenshot) costs, in tokens, about: a full screenshot is near this.
+const IMAGE_TOKENS: u64 = 1_500;
 /// A command's or a tool's answer under this many tokens is a check, not something learned ([`calls_of`]).
 const SMALL_ANSWER: u64 = 150;
 /// A repeat's key, at most this many characters.
@@ -169,6 +171,12 @@ const ARCS_MAX: usize = 3_000;
 struct Call {
     /// The tool call's id in the transcript: the same in a forked session's copy of it.
     id: String,
+    /// The tool's name as the agent called it (`Read`, `mcp__<server>__<tool>`).
+    tool: String,
+    /// What the agent sent it, its input, in tokens.
+    sent: u64,
+    /// Images it returned (a screenshot), each counted as [`IMAGE_TOKENS`] beside `tok`.
+    images: u64,
     kind: Option<&'static str>,
     key: String,
     /// What it returned, in tokens: its own output, counted once.
@@ -180,6 +188,9 @@ struct Call {
     sample: String,
     /// The source the console can connect that it reached (GitHub, Linear, ...): see [`source_of`].
     source: Option<&'static str>,
+    /// For a connector's call that returned much ([`QUESTION_MIN_TOK`]): what the agent did right after it, its next
+    /// words and the calls that followed, so a labeller can tell what it took from the answer. Empty otherwise.
+    took: String,
 }
 
 struct Session {
@@ -198,6 +209,11 @@ struct Session {
     short: bool,
     /// The top of the checkout it ran in, while it is still on this machine: where its project's skills are.
     root: Option<PathBuf>,
+    /// The names its MCP servers gave themselves, by server id, where one did ([`server_names`]).
+    servers: HashMap<String, String>,
+    /// The person's messages that may correct the agent or say how they want work done, each with the agent's answer
+    /// before it ([`feedback_candidates`]), redacted.
+    replies: Vec<(String, String)>,
 }
 
 /// A session too short to keep: under [`SHORT_TRACE`] characters of conversation in all (opened and left, a slash
@@ -329,11 +345,12 @@ pub async fn run(opts: Options) -> Result<()> {
         _ => None,
     };
 
+    // The repeats' notes are no longer written: the page shows connectors, their fact tables and advice instead.
     let (items, written, used) = notes(
         &client,
         &sessions,
         &repeats,
-        opts.notes,
+        0,
         &opts.model,
         opts.notes_with,
     )
@@ -342,14 +359,37 @@ pub async fn run(opts: Options) -> Result<()> {
         &sessions, &repeats, items, &written, &indexed, opts.days, now,
     );
     data["holds"] = held.clone();
-    // Who wrote the notes, for the page to say so truly: nobody, where none was written.
-    let written_n = data["items"]
+    // Feedback advice and connectors' schemas, written where the notes are.
+    // Nothing goes to the memory's server where sending is off (`--report-only`, AMPUP_MEMORY_CAPTURE=off): the
+    // passes run through the person's own Claude Code, or not at all.
+    let sends = indexed.skipped.is_none();
+    data["insights"] = match opts.notes {
+        0 => json!({"skipped": "no model asked (--notes 0)"}),
+        _ if !sends && opts.notes_with == NotesWith::Memory => json!({"skipped": format!(
+            "nothing was sent to your memory ({}), so its server wrote nothing: run with --notes-with claude to \
+             have your own Claude Code write them", indexed.skipped.as_deref().unwrap_or_default())}),
+        _ => {
+            insights(
+                &client,
+                &sessions,
+                &data["usage"],
+                &opts.model,
+                opts.notes_with,
+            )
+            .await
+        }
+    };
+    // Who wrote the advice and fact tables, for the page to say so truly: nobody, where neither was written.
+    let wrote = data["insights"]["feedback"]["advice"]
         .as_array()
-        .map_or(0, |a| a.iter().filter(|i| i["written"] == true).count());
-    data["notes_by"] = match (written_n, opts.notes_with) {
-        (0, _) => Value::Null,
-        (_, NotesWith::Memory) => json!("memory"),
-        (_, NotesWith::Claude) => json!("claude"),
+        .is_some_and(|a| !a.is_empty())
+        || data["insights"]["schemas"]["connectors"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+    data["notes_by"] = match (wrote, opts.notes_with) {
+        (false, _) => Value::Null,
+        (true, NotesWith::Memory) => json!("memory"),
+        (true, NotesWith::Claude) => json!("claude"),
     };
     // The page is written where it is asked for (`--open`) or is all there is (`--report-only`): a person who indexes
     // sees what it found in the org's console, never sent off to a local file.
@@ -500,6 +540,7 @@ pub async fn run(opts: Options) -> Result<()> {
         println!("Your skills: {line}");
     }
     println!("Notes: {written}");
+    say_questions(&data["insights"]["questions"]);
     if let (Some(i), Some(o)) = (used["in"].as_u64(), used["out"].as_u64()) {
         println!(
             "Tokens the notes took: {} in, {} out{}.",
@@ -564,14 +605,32 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
     // held whole.
     use std::io::BufRead as _;
     let mut kept = false;
+    // A transcript with an owner entry was run by a program on the person's account (`claude -p`, an SDK harness);
+    // with one ask and no more, it is a headless run, whatever entrypoint it claims.
+    let mut owned = false;
+    // Whose asks it has: a person's, a program's (`turnOrigin`). One with a program's and no person's is skipped
+    // before its lines are parsed, which on a machine that runs evaluations is most of them.
+    let (mut by_person, mut by_sdk) = (false, false);
     let mut text = String::new();
+    let mut servers = HashMap::new();
     for line in std::io::BufReader::new(std::fs::File::open(path).ok()?).lines() {
         let line = line.ok()?;
         kept |= line.contains("AmpUp Memory session: ");
+        owned |= line.contains("\"type\":\"session-owner\"");
+        by_person |= line.contains("\"turnOrigin\":\"human\"");
+        by_sdk |= line.contains("\"turnOrigin\":\"sdk\"");
+        if line.contains("\"mcp_instructions_delta\"")
+            && let Ok(v) = serde_json::from_str::<Value>(&line)
+        {
+            server_names(&v["attachment"], &mut servers);
+        }
         if line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"") {
             text.push_str(&line);
             text.push('\n');
         }
+    }
+    if by_sdk && !by_person {
+        return None;
     }
     let entries = entries_of(&text, Harness::ClaudeCode);
     drop(text);
@@ -605,12 +664,20 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
     };
     let repo = super::repo_name(&json!({ "cwd": home }));
     let calls = calls_of(&entries, &cwd);
+    // Every ask a program's (`turnOrigin: sdk`), none a person's: a harness drove it.
+    let origins: Vec<&str> = entries
+        .iter()
+        .filter(|e| e["type"] == "user" && e["isMeta"] != true && e["isCompactSummary"] != true)
+        .filter_map(|e| e["turnOrigin"].as_str())
+        .collect();
+    let by_program = !origins.is_empty() && origins.iter().all(|o| *o == "sdk");
     let seg = segment(&entries, Harness::ClaudeCode);
     drop(entries);
-    if seg.prompts.is_empty() {
+    if seg.prompts.is_empty() || (owned && seg.prompts.len() == 1) || by_program {
         return None;
     }
     let short = too_short(seg.prompts.len(), seg.calls, &seg.trace);
+    let replies = feedback_candidates(&seg.replies);
     let end = (!kept && !short).then(|| {
         let mut args = json!({"session_id": id, "harness": Harness::ClaudeCode.name(), "transcript": seg.trace,
                               "occurred_at": (start * 1e6) as i64});
@@ -641,6 +708,8 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
         end,
         short,
         root,
+        servers,
+        replies,
     })
 }
 
@@ -851,29 +920,45 @@ async fn save_personal_skills(client: &Client, chosen: &[String], share: &str) -
 
 /// The session's tool calls in order, each with its repeat key and what it returned.
 fn calls_of(entries: &[Value], cwd: &str) -> Vec<Call> {
-    // What each call returned, by its id: (text, failed).
-    let mut results: HashMap<&str, (String, bool)> = HashMap::new();
+    // What each call returned, by its id: (text, failed, images).
+    let mut results: HashMap<&str, (String, bool, u64)> = HashMap::new();
     for e in entries.iter().filter(|e| e["type"] == "user") {
         for b in e["message"]["content"].as_array().into_iter().flatten() {
             if b["type"] == "tool_result"
                 && let Some(id) = b["tool_use_id"].as_str()
             {
-                results.insert(id, (result_text(&b["content"]), b["is_error"] == true));
+                let images = b["content"].as_array().map_or(0, |a| {
+                    a.iter().filter(|c| c["type"] == "image").count() as u64
+                });
+                results.insert(
+                    id,
+                    (result_text(&b["content"]), b["is_error"] == true, images),
+                );
             }
         }
     }
     let mut calls = vec![];
-    for e in entries
+    // Where each call and each of the agent's own words stand in the transcript, for what it did after a call.
+    let (mut at, mut words): (Vec<usize>, Vec<(usize, &str)>) = (vec![], vec![]);
+    for (n, e) in entries
         .iter()
-        .filter(|e| e["type"] == "assistant" && e["isSidechain"] != true)
+        .enumerate()
+        .filter(|(_, e)| e["type"] == "assistant" && e["isSidechain"] != true)
     {
         for b in e["message"]["content"].as_array().into_iter().flatten() {
+            if b["type"] == "text" {
+                if let Some(t) = b["text"].as_str().filter(|t| !t.trim().is_empty()) {
+                    words.push((n, t));
+                }
+                continue;
+            }
             if b["type"] != "tool_use" {
                 continue;
             }
+            at.push(n);
             let name = b["name"].as_str().unwrap_or_default();
             let input = &b["input"];
-            let (out, failed) = b["id"]
+            let (out, failed, images) = b["id"]
                 .as_str()
                 .and_then(|id| results.get(id))
                 .cloned()
@@ -898,13 +983,33 @@ fn calls_of(entries: &[Value], cwd: &str) -> Vec<Call> {
             calls.push(Call {
                 source: source_of(name, input),
                 id: b["id"].as_str().unwrap_or_default().to_string(),
+                tool: name.to_string(),
+                sent: input.to_string().chars().count() as u64 / 4,
+                images,
                 kind: kind.filter(|_| !key.is_empty()),
                 key: clip(&key, KEY_MAX),
                 tok,
                 after: 0,
                 sample: format!("{name} {shown}\n-> {}", clip(&out, SAMPLE_MAX)),
+                took: String::new(),
             });
         }
+    }
+    // What the agent did after a connector's costly answer: its next words, and the calls that followed.
+    for i in 0..calls.len() {
+        if !asks_question(&calls[i]) {
+            continue;
+        }
+        let said = words
+            .iter()
+            .find(|(n, _)| *n > at[i])
+            .map_or(String::new(), |(_, t)| clip(t, TOOK_WORDS));
+        let next: Vec<String> = calls[i + 1..]
+            .iter()
+            .take(TOOK_CALLS)
+            .map(|c| clip(c.sample.lines().next().unwrap_or_default(), 200))
+            .collect();
+        calls[i].took = format!("said: {said}\nthen: {}", next.join("\n      "));
     }
     // What came after an error, the steps that dealt with it: kept beside its own cost, not in it.
     for i in 0..calls.len() {
@@ -1078,6 +1183,158 @@ fn keyed(name: &str, input: &Value, cwd: &str) -> (Option<&'static str>, String)
         }
         _ => (None, String::new()),
     }
+}
+
+/// The names MCP servers gave themselves in their instructions (`## <server id> <Name>: …`), from an attachment that
+/// adds them: only a short capitalised phrase is taken as a name, never the first words of a sentence.
+fn server_names(attachment: &Value, into: &mut HashMap<String, String>) {
+    for b in attachment["addedBlocks"].as_array().into_iter().flatten() {
+        let Some(rest) = b.as_str().and_then(|t| t.strip_prefix("## ")) else {
+            continue;
+        };
+        let Some((id, after)) = rest.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Some((head, _)) = after.trim_start().split_once(':') else {
+            continue;
+        };
+        let words: Vec<&str> = head.split_whitespace().collect();
+        if (1..=3).contains(&words.len())
+            && words
+                .iter()
+                .all(|w| w.chars().next().is_some_and(char::is_uppercase))
+        {
+            into.insert(id.to_string(), words.join(" "));
+        }
+    }
+}
+
+/// An MCP tool's server and tool (`mcp__<server>__<tool>`); none for one of the host's own tools.
+fn mcp_parts(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix("mcp__")?.split_once("__")
+}
+
+/// What a connector is called on the page: the name it gave itself, else one its server id spells out
+/// (`claude_ai_Gmail`, `plugin_slack_slack`), else its id.
+fn connector_name(id: &str, named: &HashMap<String, String>) -> String {
+    if let Some(n) = named.get(id) {
+        return n.clone();
+    }
+    if let Some(n) = id.strip_prefix("claude_ai_") {
+        return n.replace('_', " ");
+    }
+    if id.starts_with("plugin_") {
+        return id.rsplit('_').next().unwrap_or(id).to_string();
+    }
+    id.to_string()
+}
+
+/// The tools' output by connector (an MCP server, merged by name where two ids are one service), each with its
+/// tools, the costliest first; the host's own tools as one row beside them, and the memory's own tools apart.
+fn connectors(sessions: &[Session]) -> Value {
+    #[derive(Default)]
+    struct Tally {
+        calls: u64,
+        out: u64,
+        sent: u64,
+        images: u64,
+        sessions: HashSet<usize>,
+    }
+    impl Tally {
+        fn add(&mut self, i: usize, c: &Call) {
+            self.calls += 1;
+            self.out += c.tok;
+            self.sent += c.sent;
+            self.images += c.images;
+            self.sessions.insert(i);
+        }
+        fn cost(&self) -> u64 {
+            self.out + self.images * IMAGE_TOKENS
+        }
+        fn json(&self) -> Value {
+            json!({"calls": self.calls, "out_tok": self.out, "sent_tok": self.sent, "images": self.images,
+                   "image_tok": self.images * IMAGE_TOKENS, "sessions": self.sessions.len(),
+                   "avg_out_tok": self.cost() / self.calls.max(1)})
+        }
+    }
+    let mut named: HashMap<String, String> = HashMap::new();
+    for s in sessions {
+        named.extend(s.servers.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    // By connector name: its ids, its tally and its tools'.
+    type Conn = (BTreeSet<String>, Tally, HashMap<String, Tally>);
+    let mut by: HashMap<String, Conn> = HashMap::new();
+    let (mut host, mut host_tools, mut memory) = (
+        Tally::default(),
+        HashMap::<String, Tally>::new(),
+        Tally::default(),
+    );
+    for (i, s) in sessions.iter().enumerate() {
+        for c in &s.calls {
+            match mcp_parts(&c.tool) {
+                _ if super::transcripts::memory_tool(&c.tool) => memory.add(i, c),
+                Some((server, tool)) => {
+                    let e = by
+                        .entry(connector_name(server, &named).to_lowercase())
+                        .or_default();
+                    e.0.insert(server.to_string());
+                    e.1.add(i, c);
+                    e.2.entry(tool.to_string()).or_default().add(i, c);
+                }
+                None => {
+                    host.add(i, c);
+                    host_tools.entry(c.tool.clone()).or_default().add(i, c);
+                }
+            }
+        }
+    }
+    let tools_json = |tools: &HashMap<String, Tally>, max: usize| {
+        let mut t: Vec<(&String, &Tally)> = tools.iter().collect();
+        t.sort_by_key(|(n, t)| (std::cmp::Reverse(t.cost()), (*n).clone()));
+        t.into_iter()
+            .take(max)
+            .map(|(n, t)| {
+                let mut v = t.json();
+                v["tool"] = json!(n);
+                v
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut rows: Vec<(u64, Value)> = by
+        .values()
+        .map(|(ids, t, tools)| {
+            let first = ids.iter().next().cloned().unwrap_or_default();
+            let mut name = connector_name(&first, &named);
+            // An id with no name of its own is told apart by what it does.
+            if name == first && first.len() >= 32 {
+                let mut top: Vec<(&String, &Tally)> = tools.iter().collect();
+                top.sort_by_key(|(_, t)| std::cmp::Reverse(t.calls));
+                name = format!(
+                    "{} ({})",
+                    &first[..8],
+                    top.iter()
+                        .take(3)
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            let mut v = t.json();
+            v["name"] = json!(name);
+            v["ids"] = json!(ids);
+            v["tools"] = json!(tools_json(tools, 12));
+            (t.cost(), v)
+        })
+        .collect();
+    rows.sort_by_key(|(c, _)| std::cmp::Reverse(*c));
+    let mut h = host.json();
+    h["tools"] = json!(tools_json(&host_tools, 10));
+    json!({
+        "image_tokens_each": IMAGE_TOKENS,
+        "connectors": rows.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+        "host": h,
+        "memory": memory.json(),
+    })
 }
 
 /// `path` from the session's directory, when it is under it.
@@ -1960,8 +2217,17 @@ pub fn notes_prompt(asked: &[Value]) -> Result<String> {
 /// none of them: the sample is in the prompt and the notes come back as structured output. Answers them and what they
 /// took (`{in, out, cost_usd}`).
 fn write_notes(asked: &[Value], model: &str) -> Result<(Vec<Value>, Value)> {
-    let schema = notes_schema();
-    let prompt = notes_prompt(asked)?;
+    let (v, used) = claude_json(&notes_prompt(asked)?, &notes_schema(), model)?;
+    let notes = v["notes"]
+        .as_array()
+        .cloned()
+        .context("claude's answer has no notes")?;
+    Ok((notes, used))
+}
+
+/// `prompt` answered by `claude -p` as JSON of `schema` (see [`write_notes`] for how it is run): the answer, and what
+/// it took (`{in, out, cost_usd}`).
+fn claude_json(prompt: &str, schema: &Value, model: &str) -> Result<(Value, Value)> {
     let mut child = std::process::Command::new("claude")
         .args([
             "-p",
@@ -2058,16 +2324,14 @@ fn write_notes(asked: &[Value], model: &str) -> Result<(Vec<Value>, Value)> {
             clip(v["result"].as_str().unwrap_or("claude failed"), 300)
         );
     }
-    let notes = v["structured_output"]["notes"]
-        .as_array()
-        .cloned()
+    let answer = Some(v["structured_output"].clone())
+        .filter(Value::is_object)
         .or_else(|| {
             v["result"]
                 .as_str()
                 .and_then(|r| serde_json::from_str::<Value>(r).ok())
-                .and_then(|r| r["notes"].as_array().cloned())
         })
-        .context("claude's answer has no notes")?;
+        .context("claude answered no JSON object")?;
     let u = &v["usage"];
     let tokens_in: u64 = [
         "input_tokens",
@@ -2080,7 +2344,720 @@ fn write_notes(asked: &[Value], model: &str) -> Result<(Vec<Value>, Value)> {
     let used = json!({"in": tokens_in,
                       "out": u["output_tokens"].as_u64().unwrap_or(0),
                       "cost_usd": v["total_cost_usd"]});
-    Ok((notes, used))
+    Ok((answer, used))
+}
+
+/// Words a message that corrects the agent, or says how the person wants work done, mostly has. A message without
+/// any is a new ask, not feedback; the model decides which of the rest teach something.
+const FEEDBACK_MARKS: [&str; 30] = [
+    "don't",
+    "dont",
+    "do not",
+    "never",
+    "always",
+    "instead",
+    "stop ",
+    "prefer",
+    "please use",
+    "should",
+    "shouldn't",
+    "wrong",
+    "why did",
+    "why are you",
+    "not what",
+    "no,",
+    "avoid",
+    "make sure",
+    "from now on",
+    "rather",
+    "too much",
+    "too long",
+    "homework",
+    "i told you",
+    "again",
+    "you missed",
+    "you forgot",
+    "not working",
+    "use ",
+    "remember",
+];
+/// A message this long or shorter is a reply; longer is a new brief.
+const FEEDBACK_MAX: usize = 1_200;
+/// The most candidate messages one session gives, and the most the model reads.
+const FEEDBACK_PER_SESSION: usize = 12;
+const FEEDBACK_ASKED: usize = 150;
+
+/// The replies that may be feedback: short enough to be a reply, with a mark of one ([`FEEDBACK_MARKS`]), redacted.
+fn feedback_candidates(replies: &[(String, String)]) -> Vec<(String, String)> {
+    replies
+        .iter()
+        .filter(|(_, ask)| {
+            let n = ask.chars().count();
+            let l = ask.to_lowercase();
+            (12..=FEEDBACK_MAX).contains(&n) && FEEDBACK_MARKS.iter().any(|m| l.contains(m))
+        })
+        .take(FEEDBACK_PER_SESSION)
+        .map(|(a, ask)| (clip(&redact(a), 400), redact(ask)))
+        .collect()
+}
+
+/// The candidate messages the model reads, one session at a time in turn so none fills the list: each with its id,
+/// repository, day, the agent's answer before it and the message.
+fn feedback_asked(sessions: &[Session]) -> Vec<Value> {
+    let mut out = vec![];
+    for round in 0..FEEDBACK_PER_SESSION {
+        for s in sessions.iter().rev() {
+            if let Some((a, ask)) = s.replies.get(round)
+                && out.len() < FEEDBACK_ASKED
+            {
+                out.push(
+                    json!({"id": out.len(), "repo": s.repo, "day": day_label(s.start),
+                                "agent_said": a, "person_said": ask}),
+                );
+            }
+        }
+    }
+    out
+}
+
+const FEEDBACK_PROMPT: &str = "These are messages a person sent their coding agent, each right after the agent's \
+answer (`agent_said`, clipped). Pick those where the person corrected the agent, or said how they want work done, \
+AND where the lesson would help other people's coding agents too: a working practice (how to check work before \
+calling it done, when to ask and when not to, what never to do, how to report), not this person's taste in wording, \
+not a fact about one task, one repository or one tool's setup. Merge messages that teach the same thing, citing each. \
+For each lesson: `title` (one line), `when` (the situation it applies in), `do` (what the agent should do, one or two \
+sentences), `why` (what went wrong without it, from the messages), `sources` (each message it comes from: its `id` \
+and a `quote`, a few words copied exactly from `person_said` that say the lesson), `general` \
+(high when nearly any team would want it, medium when many would). At most 12, the most general first. No names of \
+people, companies or hosts; never a secret. A lesson says what the person asked for, never its opposite, and a \
+message asking for something no other team would want teaches nothing. An empty list is a fine answer.";
+
+pub fn feedback_schema() -> Value {
+    json!({"type": "object", "required": ["advice"], "properties": {"advice": {"type": "array", "items": {
+        "type": "object", "required": ["title", "when", "do", "why", "sources", "general"],
+        "properties": {"title": {"type": "string"}, "when": {"type": "string"}, "do": {"type": "string"},
+                       "why": {"type": "string"}, "sources": {"type": "array", "items": {"type": "object", "required": ["id", "quote"],
+                           "properties": {"id": {"type": "integer"}, "quote": {"type": "string"}}}},
+                       "general": {"type": "string", "enum": ["high", "medium"]}}}}}})
+}
+
+/// A connector is worth a schema when its calls returned this many tokens, and its average call this many: one that
+/// answers a line acts rather than looks something up.
+const SCHEMA_MIN_TOK: u64 = 5_000;
+const SCHEMA_MIN_AVG: u64 = 150;
+/// The connectors the model reads, the tools of each, and samples of each tool.
+const SCHEMA_CONNECTORS: usize = 10;
+const SCHEMA_TOOLS: usize = 5;
+const SCHEMA_SAMPLES: usize = 3;
+
+/// What the model reads to propose each connector's fact tables: per connector worth one ([`SCHEMA_MIN_TOK`]), its
+/// costliest tools with their counts and a few real calls each (input and the start of what it returned, redacted),
+/// by sample id.
+fn schema_asked(sessions: &[Session], usage: &Value) -> Vec<Value> {
+    let mut named: HashMap<String, String> = HashMap::new();
+    for s in sessions {
+        named.extend(s.servers.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    let mut samples: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for s in sessions.iter().rev() {
+        for c in &s.calls {
+            let Some((server, tool)) = mcp_parts(&c.tool) else {
+                continue;
+            };
+            let k = (server.to_string(), tool.to_string());
+            let v = samples.entry(k).or_default();
+            if v.len() < SCHEMA_SAMPLES && c.tok > 0 && !v.iter().any(|x| x == &c.sample) {
+                v.push(c.sample.clone());
+            }
+        }
+    }
+    let mut n = 0;
+    usage["connectors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["out_tok"].as_u64().unwrap_or(0) >= SCHEMA_MIN_TOK)
+        .filter(|c| c["avg_out_tok"].as_u64().unwrap_or(0) >= SCHEMA_MIN_AVG)
+        .take(SCHEMA_CONNECTORS)
+        .map(|c| {
+            let name = c["name"].as_str().unwrap_or_default();
+            let tools: Vec<Value> = c["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(SCHEMA_TOOLS)
+                .map(|t| {
+                    let tool = t["tool"].as_str().unwrap_or_default();
+                    // By the connector's server ids: a name made from its tools names no server.
+                    let got: Vec<String> = c["ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| samples.get(&(id.as_str()?.to_string(), tool.to_string())))
+                        .flatten()
+                        .take(SCHEMA_SAMPLES)
+                        .cloned()
+                        .collect();
+                    json!({"tool": tool, "calls": t["calls"], "tokens_returned": t["out_tok"],
+                           "samples": got.iter().map(|x| { n += 1; json!({"id": format!("s{n}"), "call": mask_emails(&clip(&redact(x), 1_200))}) }).collect::<Vec<_>>()})
+                })
+                .collect();
+            json!({"connector": name, "calls": c["calls"], "sessions": c["sessions"], "tools": tools})
+        })
+        .collect()
+}
+
+const SCHEMA_PROMPT: &str = "A person's coding agents called these connectors' tools over many sessions (counts and \
+a few real calls each: the input and the start of what came back). For each connector, propose the fact tables a \
+memory should keep so that next time the agent reads a row instead of making the call again: what it looked up that \
+holds for a while (a log index's fields, an issue's status and owner, a page's purpose), not what it did (a click, \
+a screenshot, a status that changes by the minute). Per table: `name` (snake_case), `entity` (what one row is about \
+and how it is keyed, from the calls' arguments), `predicates` (name, type text|number|date, card one|many, one-line \
+description), `answers` (the tools whose calls a row would spare). Then 3 to 5 example `rows`, each taken from one \
+sample: its table, entity key, the values (predicate and value, each value copied exactly from the sample, never \
+summarised) and `from` (the sample id). Where nothing holds long enough to keep, give no tables and say why in \
+`skip`: a connector that drives the agent's own app, browser or UI (clicks, screenshots, task lists, a pull request's \
+or a session's live status) is skipped. Never invent a value; never a secret.";
+
+/// What the model is asked, to draw lessons from `asked` (the candidate messages): the same through Claude Code or
+/// the memory's server, which holds this text itself and takes only the messages.
+pub fn feedback_prompt(asked: &[Value]) -> Result<String> {
+    Ok(format!(
+        "{FEEDBACK_PROMPT}\n\n{}",
+        serde_json::to_string_pretty(asked)?
+    ))
+}
+
+/// What the model is asked, to propose fact tables from `asked` (the connectors, their tools and samples).
+pub fn schema_prompt(asked: &[Value]) -> Result<String> {
+    Ok(format!(
+        "{SCHEMA_PROMPT}\n\n{}",
+        serde_json::to_string_pretty(asked)?
+    ))
+}
+
+pub fn schema_schema() -> Value {
+    json!({"type": "object", "required": ["connectors"], "properties": {"connectors": {"type": "array", "items": {
+        "type": "object", "required": ["connector", "tables", "rows"],
+        "properties": {
+            "connector": {"type": "string"}, "skip": {"type": "string"},
+            "tables": {"type": "array", "items": {"type": "object", "required": ["name", "entity", "predicates", "answers"],
+                "properties": {"name": {"type": "string"}, "entity": {"type": "string"},
+                    "answers": {"type": "array", "items": {"type": "string"}},
+                    "predicates": {"type": "array", "items": {"type": "object", "required": ["name", "type", "card", "description"],
+                        "properties": {"name": {"type": "string"}, "type": {"type": "string"}, "card": {"type": "string"},
+                                       "description": {"type": "string"}}}}}}},
+            "rows": {"type": "array", "items": {"type": "object", "required": ["table", "entity", "values", "from"],
+                "properties": {"table": {"type": "string"}, "entity": {"type": "string"}, "from": {"type": "string"},
+                    "values": {"type": "array", "items": {"type": "object", "required": ["predicate", "value"],
+                        "properties": {"predicate": {"type": "string"}, "value": {"type": "string"}}}}}}}}}}}})
+}
+
+/// A connector's call is worth asking what the agent took from it when it returned this many tokens: an answer that
+/// size is what memory would spare the next time.
+const QUESTION_MIN_TOK: u64 = 1_000;
+/// What a labeller sees of the agent's next words after the call, and how many of its next calls.
+const TOOK_WORDS: usize = 600;
+const TOOK_CALLS: usize = 3;
+/// The calls one labelling reads: the costliest of each tool first, a few a tool, so one busy tool doesn't fill it.
+const QUESTIONS_MAX: usize = 60;
+const QUESTIONS_PER_TOOL: usize = 15;
+/// The type names a label reuses where one fits, so that two connectors' answers about one thing group together:
+/// the built-in schemas' own.
+const KNOWN_TYPES: &str = "person, team, project, account, deal, contact, lead, meeting, commitment, objection, \
+competitor, issue, pr, repo, service, change, incident, decision, procedure, feature, channel, thread, topic";
+
+/// MCP servers that drive the agent's own app, browser, screen or sessions rather than read a source of the team's,
+/// by the start of their server id: what they return describes the moment, never something to keep.
+const OWN_APP_SERVERS: [&str; 12] = [
+    "ccd_",
+    "Claude_Browser",
+    "claude-in-chrome",
+    "Control_Chrome",
+    "computer-use",
+    "playwright",
+    "plugin_playwright",
+    "puppeteer",
+    "visualize",
+    "show-your-work",
+    "terminal",
+    "claude-artifacts",
+];
+/// Tools that return their own server's manual, not anything of the team's.
+const MANUAL_TOOLS: [&str; 3] = ["guide", "read_me", "help"];
+
+/// Whether `c` is a connector's call whose answer was worth asking about: an MCP tool that reads a source (not the
+/// memory's own, nor one driving the agent's app or returning its manual), worked, returned text rather than an
+/// image, and returned much.
+fn asks_question(c: &Call) -> bool {
+    mcp_parts(&c.tool).is_some_and(|(server, tool)| {
+        !super::transcripts::memory_tool(tool)
+            && !OWN_APP_SERVERS.iter().any(|p| server.starts_with(p))
+            && !MANUAL_TOOLS.contains(&tool)
+    }) && c.kind != Some("err")
+        && c.images == 0
+        && c.tok >= QUESTION_MIN_TOK
+}
+
+/// Where a labelled call came from, kept on this machine to sum the labels: its session, connector, tool and cost.
+struct Asked {
+    session: usize,
+    connector: String,
+    tool: String,
+    tok: u64,
+}
+
+/// The connectors' costly calls a labeller reads (each its id, connector, tool, cost, the call and what the agent did
+/// after it, redacted), and beside them where each came from; also how many such calls there were and what they cost.
+fn questions_asked(sessions: &[Session]) -> (Vec<Value>, Vec<Asked>, (usize, u64)) {
+    let mut named: HashMap<String, String> = HashMap::new();
+    for s in sessions {
+        named.extend(s.servers.iter().map(|(k, v)| (k.clone(), v.clone())));
+    }
+    let mut all: Vec<(usize, &Call)> = sessions
+        .iter()
+        .enumerate()
+        .flat_map(|(i, s)| s.calls.iter().map(move |c| (i, c)))
+        .filter(|(_, c)| asks_question(c))
+        .collect();
+    let total = (all.len(), all.iter().map(|(_, c)| c.tok).sum());
+    all.sort_by_key(|(_, c)| std::cmp::Reverse(c.tok));
+    let mut per_tool: HashMap<&str, usize> = HashMap::new();
+    let (mut items, mut from) = (vec![], vec![]);
+    for (i, c) in all {
+        let n = per_tool.entry(c.tool.as_str()).or_default();
+        if *n >= QUESTIONS_PER_TOOL {
+            continue;
+        }
+        *n += 1;
+        let (server, tool) = mcp_parts(&c.tool).unwrap_or_default();
+        let connector = connector_name(server, &named);
+        items.push(json!({
+            "id": format!("q{}", items.len() + 1), "connector": connector, "tool": tool, "tokens": c.tok,
+            "call": mask_emails(&clip(&redact(&c.sample), 900)),
+            "took": mask_emails(&clip(&redact(&c.took), 900)),
+        }));
+        from.push(Asked {
+            session: i,
+            connector,
+            tool: tool.to_string(),
+            tok: c.tok,
+        });
+        if items.len() == QUESTIONS_MAX {
+            break;
+        }
+    }
+    (items, from, total)
+}
+
+const QUESTIONS_PROMPT: &str = "Each item is one call a person's coding agent made to a connector's tool that \
+returned a lot: the call (its input and the start of what came back) and `took`, what the agent did right after \
+(its next words and calls). Say what the agent took from the answer: the value it would not have needed the call \
+for, had a memory already held it. Per item you label: `id`; `type`, what one record of it is about (snake_case; \
+one of these where it fits: {types}); `field`, the value it took (snake_case: status, assignee, \
+competitor_mentioned, error_message); `question`, the question the call answered, in one general line with no \
+names of people, customers or values; `holds`, `days` when that answer stays true for days or longer, `no` when it \
+changes by the minute or the call did something rather than looked something up; `quote`, 3 to 12 words copied \
+exactly from `took` or from the call that show what was taken. Give calls that answer the same question the same \
+type and field, across tools and connectors. Leave out an item the agent took nothing from. Never invent a value; \
+never a secret.";
+
+/// What the model is asked, to label `asked` (the costly calls) with the question each answered.
+pub fn questions_prompt(asked: &[Value]) -> Result<String> {
+    Ok(format!(
+        "{}\n\n{}",
+        QUESTIONS_PROMPT.replace("{types}", KNOWN_TYPES),
+        serde_json::to_string_pretty(asked)?
+    ))
+}
+
+pub fn questions_schema() -> Value {
+    json!({"type": "object", "required": ["labels"], "properties": {"labels": {"type": "array", "items": {
+        "type": "object", "required": ["id", "type", "field", "question", "holds", "quote"],
+        "properties": {"id": {"type": "string"}, "type": {"type": "string"}, "field": {"type": "string"},
+            "question": {"type": "string"}, "holds": {"type": "string", "enum": ["days", "no"]},
+            "quote": {"type": "string"}}}}}})
+}
+
+/// `s` as a schema name: lower case, words joined by `_`, at most 40 characters, or None where it has no letters.
+fn ident(s: &str) -> Option<String> {
+    let words: Vec<String> = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let out: String = words.join("_").chars().take(40).collect();
+    out.starts_with(|c: char| c.is_ascii_alphabetic())
+        .then_some(out)
+}
+
+/// One question's tally: the first wording of it, the tools and sessions that asked it, and what they paid.
+#[derive(Default)]
+struct Asking {
+    question: String,
+    tools: BTreeSet<String>,
+    sessions: BTreeSet<usize>,
+    calls: usize,
+    tok: u64,
+}
+
+/// The labels summed by question: per connector and `type.field`, the calls, sessions and tokens that went to it,
+/// costliest first. A label counts only where its quote is in the call or in what the agent did after it, and an
+/// answer that doesn't hold is counted apart. Names and counts only: no value leaves the labels.
+fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usize, u64)) -> Value {
+    let mut by: BTreeMap<(String, String), Asking> = BTreeMap::new();
+    let (mut unquoted, mut passing, mut labelled) = (0, 0, BTreeSet::new());
+    for l in labels.as_array().into_iter().flatten() {
+        let Some(i) = l["id"]
+            .as_str()
+            .and_then(|id| id.strip_prefix('q')?.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+            .filter(|n| *n < from.len())
+        else {
+            continue;
+        };
+        let quote = l["quote"].as_str().unwrap_or_default();
+        let seen = [&asked[i]["took"], &asked[i]["call"]]
+            .iter()
+            .any(|t| says(t.as_str().unwrap_or_default(), quote));
+        if quote.split_whitespace().count() < 3 || !seen {
+            unquoted += 1;
+            continue;
+        }
+        let (Some(ty), Some(field)) = (
+            ident(l["type"].as_str().unwrap_or_default()),
+            ident(l["field"].as_str().unwrap_or_default()),
+        ) else {
+            continue;
+        };
+        if !labelled.insert(i) {
+            continue;
+        }
+        if l["holds"] != "days" {
+            passing += 1;
+            continue;
+        }
+        let f = &from[i];
+        let e = by
+            .entry((f.connector.clone(), format!("{ty}.{field}")))
+            .or_insert_with(|| Asking {
+                question: l["question"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(200)
+                    .collect(),
+                ..Default::default()
+            });
+        e.tools.insert(f.tool.clone());
+        e.sessions.insert(f.session);
+        e.calls += 1;
+        e.tok += f.tok;
+    }
+    let mut rows: Vec<Value> = by
+        .into_iter()
+        .map(|((connector, key), a)| {
+            json!({"connector": connector, "key": key, "question": a.question, "tools": a.tools,
+                   "sessions": a.sessions.len(), "calls": a.calls, "tokens": a.tok})
+        })
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r["tokens"].as_u64().unwrap_or(0)));
+    json!({"questions": rows, "asked": asked.len(), "labelled": labelled.len(), "unquoted": unquoted,
+           "passing": passing, "costly_calls": total.0, "costly_tokens": total.1})
+}
+
+/// `text` with each email address's name part replaced (`<person>@example.com`): an example row shows what a table
+/// holds, not who is in it.
+pub fn mask_emails(text: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || "._%+-".contains(c);
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '@' {
+            let mut start = out.chars().count();
+            let mut kept: Vec<char> = out.chars().collect();
+            while start > 0 && word(kept[start - 1]) {
+                start -= 1;
+            }
+            let domain: String = chars[i + 1..].iter().take_while(|c| word(**c)).collect();
+            if start < kept.len() && domain.contains('.') {
+                kept.truncate(start);
+                out = kept.into_iter().collect::<String>() + "<person>@";
+                i += 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Whether `text` holds `quote`, ignoring case, spacing and quote marks: what a model copied from it.
+fn says(text: &str, quote: &str) -> bool {
+    let norm = |t: &str| {
+        t.to_lowercase()
+            .replace(['"', '\'', '`', '\\'], "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let q = norm(quote);
+    !q.is_empty() && norm(text).contains(&q)
+}
+
+/// One pass's answer and what it took (`{in, out, cost_usd}`): through the person's Claude Code, or on the memory's
+/// server (`POST /index/notes` with the `task`), which holds the same prompt and checks the answer itself.
+async fn ask_model(
+    client: &Client,
+    with: NotesWith,
+    task: &str,
+    asked: &[Value],
+    model: &str,
+) -> Result<(Value, Value)> {
+    let (prompt, schema) = match task {
+        "feedback" => (feedback_prompt(asked)?, feedback_schema()),
+        "questions" => (questions_prompt(asked)?, questions_schema()),
+        _ => (schema_prompt(asked)?, schema_schema()),
+    };
+    match with {
+        NotesWith::Claude => claude_json(&prompt, &schema, model),
+        NotesWith::Memory => {
+            if client.unsigned_remote() {
+                bail!("nobody is signed in to {}", client.url);
+            }
+            let client = Client::from_env(NOTES_WAIT);
+            let v = client
+                .post(
+                    "/index/notes",
+                    &json!({"task": task, "items": asked, "model": model}),
+                )
+                .await?;
+            if let Some(e) = v["error"].as_str() {
+                bail!("{e}");
+            }
+            // A server older than this client writes notes whatever the task: it has no answer to give.
+            if !v["answer"].is_object() {
+                bail!(
+                    "the memory's server is older than this report: run index again with --notes-with claude"
+                );
+            }
+            Ok((
+                v["answer"].clone(),
+                json!({"in": v["tokens"]["in"], "out": v["tokens"]["out"], "cost_usd": v["cost_usd"]}),
+            ))
+        }
+    }
+}
+
+/// The feedback advice and the connectors' schemas, written by Claude through the person's Claude Code or on the
+/// memory's server: what each read (`asked`), and what came back or why nothing did.
+async fn insights(
+    client: &Client,
+    sessions: &[Session],
+    usage: &Value,
+    model: &str,
+    with: NotesWith,
+) -> Value {
+    let fb = feedback_asked(sessions);
+    let sc = schema_asked(sessions, usage);
+    let (qa, q_from, q_total) = questions_asked(sessions);
+    // What each pass is asked, for an evaluation to replay on other models (`AMPUP_MEMORY_INDEX_DUMP=<dir>`): the
+    // prompt, the answer's schema and the items, as the model gets them. Kept on this machine only.
+    if let Ok(dir) = std::env::var("AMPUP_MEMORY_INDEX_DUMP") {
+        let dir = PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&dir);
+        for (name, prompt, schema, asked) in [
+            (
+                "feedback",
+                feedback_prompt(&fb).unwrap_or_default(),
+                feedback_schema(),
+                &fb,
+            ),
+            (
+                "schema",
+                schema_prompt(&sc).unwrap_or_default(),
+                schema_schema(),
+                &sc,
+            ),
+            (
+                "questions",
+                questions_prompt(&qa).unwrap_or_default(),
+                questions_schema(),
+                &qa,
+            ),
+        ] {
+            let v = json!({"pass": name, "prompt": prompt, "schema": schema, "asked": asked});
+            if let Err(e) = std::fs::write(dir.join(format!("{name}.json")), v.to_string()) {
+                eprintln!(
+                    "Couldn't write the {name} pass's input to {}: {e}",
+                    dir.display()
+                );
+            }
+        }
+        eprintln!("Wrote the passes' inputs to {}", dir.display());
+        // Captured for an evaluation only: no model is asked.
+        if std::env::var("AMPUP_MEMORY_INDEX_DUMP_ONLY").is_ok_and(|v| v == "1") {
+            return json!({"skipped": "inputs dumped only (AMPUP_MEMORY_INDEX_DUMP_ONLY=1)"});
+        }
+    }
+    let feedback = match fb.is_empty() {
+        true => json!({"candidates": 0, "advice": [], "note": "no message read as feedback"}),
+        false => {
+            eprintln!(
+                "Reading {} of your messages for advice others could use",
+                fb.len()
+            );
+            match ask_model(client, with, "feedback", &fb, model).await {
+                Ok((v, used)) => {
+                    // A source counts only where its quote is in the message it names: a lesson none of whose
+                    // sources say it is dropped.
+                    let (mut dropped, mut advice) = (0, vec![]);
+                    for a in v["advice"].as_array().into_iter().flatten() {
+                        let sources: Vec<Value> = a["sources"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|src| {
+                                let m = fb.get(src["id"].as_u64()? as usize)?;
+                                let said = m["person_said"].as_str().unwrap_or_default();
+                                let quote = src["quote"].as_str().unwrap_or_default();
+                                (quote.split_whitespace().count() >= 3 && says(said, quote)).then(
+                                    || {
+                                        json!({
+                                    "repo": m["repo"], "day": m["day"], "quote": quote,
+                                    "said": clip(said, 300)})
+                                    },
+                                )
+                            })
+                            .collect();
+                        if sources.is_empty() {
+                            dropped += 1;
+                            continue;
+                        }
+                        let mut a = a.clone();
+                        a["sources"] = json!(sources);
+                        a["status"] = json!("candidate");
+                        advice.push(a);
+                    }
+                    json!({"candidates": fb.len(), "advice": advice, "dropped_unquoted": dropped, "used": used})
+                }
+                Err(e) => json!({"candidates": fb.len(), "advice": [], "error": format!("{e:#}")}),
+            }
+        }
+    };
+    let schemas = match sc.is_empty() {
+        true => json!({"connectors": [], "note": "no connector returned enough to keep"}),
+        false => {
+            eprintln!("Proposing fact tables for {} connectors", sc.len());
+            match ask_model(client, with, "schema", &sc, model).await {
+                Ok((v, used)) => {
+                    // Each value checked against the sample its row names: a row with none found there is dropped.
+                    let samples: HashMap<&str, &str> = sc
+                        .iter()
+                        .flat_map(|c| c["tools"].as_array().into_iter().flatten())
+                        .flat_map(|t| t["samples"].as_array().into_iter().flatten())
+                        .filter_map(|x| Some((x["id"].as_str()?, x["call"].as_str()?)))
+                        .collect();
+                    let mut dropped = 0;
+                    let connectors: Vec<Value> = v["connectors"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|c| {
+                            let mut c = c.clone();
+                            let rows: Vec<Value> = c["rows"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|r| {
+                                    let sample = samples
+                                        .get(r["from"].as_str()?)
+                                        .copied()
+                                        .unwrap_or_default();
+                                    let values: Vec<Value> = r["values"]
+                                        .as_array()
+                                        .into_iter()
+                                        .flatten()
+                                        .filter(|x| {
+                                            says(sample, x["value"].as_str().unwrap_or_default())
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    if values.is_empty() {
+                                        dropped += 1;
+                                        return None;
+                                    }
+                                    let mut r = r.clone();
+                                    r["values"] = json!(values);
+                                    Some(r)
+                                })
+                                .collect();
+                            c["rows"] = json!(rows);
+                            c
+                        })
+                        .collect();
+                    json!({"connectors": connectors, "asked": sc.iter().map(|c| c["connector"].clone()).collect::<Vec<_>>(),
+                           "dropped_rows": dropped, "used": used})
+                }
+                Err(e) => json!({"connectors": [], "error": format!("{e:#}")}),
+            }
+        }
+    };
+    let questions = match qa.is_empty() {
+        true => {
+            json!({"questions": [], "costly_calls": 0, "note": "no connector's call returned much"})
+        }
+        false => {
+            eprintln!(
+                "Asking what your agents took from {} of {} costly connector calls",
+                qa.len(),
+                q_total.0
+            );
+            match ask_model(client, with, "questions", &qa, model).await {
+                Ok((v, used)) => {
+                    let mut q = questions_summed(&v["labels"], &qa, &q_from, q_total);
+                    q["used"] = used;
+                    q
+                }
+                Err(e) => json!({"questions": [], "error": format!("{e:#}")}),
+            }
+        }
+    };
+    json!({"feedback": feedback, "schemas": schemas, "questions": questions})
+}
+
+/// What the agents kept paying connectors to answer, costliest first: the questions a memory's fields would answer.
+fn say_questions(q: &Value) {
+    if let Some(e) = q["error"].as_str() {
+        println!("Questions: not labelled ({e})");
+        return;
+    }
+    let rows = q["questions"].as_array().cloned().unwrap_or_default();
+    if q["costly_calls"].as_u64().unwrap_or(0) == 0 {
+        return;
+    }
+    println!(
+        "Questions your agents paid connectors to answer: {} of {} costly calls ({} tokens) labelled, {} answers \
+         that don't hold, {} labels without a quote dropped",
+        q["labelled"],
+        q["costly_calls"],
+        short(q["costly_tokens"].as_u64().unwrap_or(0)),
+        q["passing"],
+        q["unquoted"]
+    );
+    for r in rows.iter().take(15) {
+        println!(
+            "  {:>7} tok  {:>3} calls  {:>3} sessions  {} {}: {}",
+            short(r["tokens"].as_u64().unwrap_or(0)),
+            r["calls"],
+            r["sessions"],
+            r["connector"].as_str().unwrap_or_default(),
+            r["key"].as_str().unwrap_or_default(),
+            r["question"].as_str().unwrap_or_default()
+        );
+    }
 }
 
 /// The page's data.
@@ -2164,6 +3141,7 @@ fn report(
         })
         .collect();
     json!({
+        "usage": connectors(sessions),
         "generated": time_label(now),
         "days": days,
         "sessions": sessions.len(),
