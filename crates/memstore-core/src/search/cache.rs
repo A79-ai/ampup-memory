@@ -10,6 +10,9 @@
 //! An entry weighs what Lance says it holds plus what it holds that Lance doesn't count ([`unseen_bytes`]), and a
 //! vector partition gives back what it holds twice before it is kept ([`fit`]): an IVF_SQ one the room it reserved,
 //! and every one its own copy of its index's schema ([`shared_schema`]).
+//!
+//! A vector segment an index update or tidy replaced is dropped once readers have moved past it
+//! ([`IndexCache::drop_replaced`]), rather than left until the cap pushes it out.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -333,6 +336,8 @@ pub(crate) struct Held {
     /// Entries evicted since the process started, and their bytes.
     pub evicted: u64,
     pub evicted_bytes: u64,
+    /// Entries of replaced vector segments dropped since the process started ([`IndexCache::drop_replaced`]).
+    pub dropped_replaced: u64,
 }
 
 impl IndexCache {
@@ -358,6 +363,7 @@ impl IndexCache {
             by_kind,
             evicted: EVICTED.load(std::sync::atomic::Ordering::Relaxed),
             evicted_bytes: EVICTED_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+            dropped_replaced: DROPPED_REPLACED.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -495,3 +501,205 @@ impl CacheBackend for IndexCache {
         )
     }
 }
+
+/// What [`IndexCache::drop_replaced`] remembers of an index part: the version it last saw published and the vector
+/// segments (index UUIDs) it had, and the segments the move before that replaced, with their partition counts.
+#[derive(Default)]
+struct Seen {
+    version: u64,
+    segments: Vec<uuid::Uuid>,
+    replaced: Vec<(uuid::Uuid, usize)>,
+}
+
+static SEEN: std::sync::LazyLock<Mutex<HashMap<String, Seen>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The vector segments of `ds` (the `vec` index of every part, fact or passage); none if its index list can't be
+/// read.
+async fn vector_segments(ds: &lance::Dataset) -> Option<Vec<uuid::Uuid>> {
+    use lance::index::DatasetIndexExt;
+    let indices = ds.load_indices().await.ok()?;
+    Some(
+        indices
+            .iter()
+            .filter(|i| i.name == "vec")
+            .map(|i| i.uuid)
+            .collect(),
+    )
+}
+
+/// Records the key of every lookup made through it and answers none: a [`LanceCache`] over it derives a key the way
+/// the session's own does (its namespaces, the key type's fields), without touching the session's cache.
+#[derive(Debug, Default)]
+struct KeyRecorder(Mutex<Vec<InternalCacheKey>>);
+
+#[async_trait]
+impl CacheBackend for KeyRecorder {
+    async fn get(&self, key: &InternalCacheKey, _: Option<CacheCodec>) -> Option<CacheEntry> {
+        self.0.lock().unwrap().push(*key);
+        None
+    }
+    async fn insert(&self, _: &InternalCacheKey, _: CacheEntry, _: usize, _: Option<CacheCodec>) {}
+    async fn get_or_insert<'a>(
+        &self,
+        _: &InternalCacheKey,
+        loader: Pin<Box<dyn Future<Output = lance::Result<(CacheEntry, usize)>> + Send + 'a>>,
+        _: Option<CacheCodec>,
+    ) -> lance::Result<(CacheEntry, bool)> {
+        loader.await.map(|(e, _)| (e, false))
+    }
+    async fn clear(&self) {}
+    async fn num_entries(&self) -> usize {
+        0
+    }
+    async fn size_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// The key of a vector segment's state (`IvfIndexStateCacheKey`, private to Lance): the segment's UUID, with no
+/// fragment-reuse index (memstore never defers index remapping, so it has none), in its dataset's namespace.
+struct StateKey(uuid::Uuid);
+
+impl lance::cache::CacheKey for StateKey {
+    type ValueType = u8;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        self.0.to_string().into()
+    }
+
+    fn type_name() -> &'static str {
+        "IvfIndexState"
+    }
+
+    fn schema() -> lance::cache::CacheKeySchema {
+        lance::cache::CacheKeySchema::new("lance.index.ivf-state-key", 1)
+    }
+
+    fn write_key(&self, builder: &mut lance::cache::KeyBuilder) {
+        builder.write_fixed_bytes(self.0.as_bytes());
+        builder.write_none();
+    }
+}
+
+/// The keys the session caches vector segment `uuid` of the dataset at `uri` under: its state, in the dataset's
+/// namespace, and each of its `partitions` partitions (IVF_RQ's and IVF_SQ's), in the segment's (`for_dataset(uri)`,
+/// then `for_index(uuid)`, as Lance opens a vector index).
+async fn segment_keys(
+    uri: &str,
+    uuid: &uuid::Uuid,
+    partitions: usize,
+) -> (InternalCacheKey, Vec<InternalCacheKey>) {
+    use lance::index::vector::ivf::v2::IVFPartitionKey;
+    let recorder = Arc::new(KeyRecorder::default());
+    let dataset = lance::cache::LanceCache::with_backend(recorder.clone()).with_key_prefix(uri);
+    dataset.get_with_key(&StateKey(*uuid)).await;
+    let segment = dataset.with_key_prefix(&uuid.hyphenated().to_string());
+    for p in 0..partitions {
+        segment
+            .get_with_key(&IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(p))
+            .await;
+        segment
+            .get_with_key(&IVFPartitionKey::<FlatIndex, ScalarQuantizer>::new(p))
+            .await;
+    }
+    let mut keys = std::mem::take(&mut *recorder.0.lock().unwrap());
+    let state = keys.remove(0);
+    (state, keys)
+}
+
+impl IndexCache {
+    /// Drops what the cache holds of the vector segments `ds` no longer has, once a reader has opened `ds` (an index
+    /// part, at a newer version than the last it opened) for the searches that follow.
+    ///
+    /// Every index update writes a new delta segment and the tidy merges it into the one beside the settled segment,
+    /// each under a new UUID, and the nightly tidy rewrites the settled one too. Lance keys what it caches of a
+    /// segment by its UUID, so nothing reads a replaced segment's partitions and state again, but the cache can't
+    /// tell them from the rest and kept them until the cap pushed them out: a production server's index cache never
+    /// evicted, and filled to its cap 6 to 8 hours after each start, mostly with segments long replaced (57k
+    /// partitions held for about 1.2 GB of live ones; its vector states alone 65 to 671 MB).
+    ///
+    /// The keys are derived the way Lance derives them ([`segment_keys`]); a replaced segment's partition count is
+    /// read from its state, opened through the version before (still on storage for an hour, `drop_old_versions`),
+    /// and only when the cache holds that state: a segment never searched has nothing here. A search still running on
+    /// the version before keeps what it holds (removing an entry drops only the cache's handle) and may put a
+    /// partition back after this; the segments replaced at the move before are dropped again at the next move, for
+    /// that. Keyword and scalar segments are left to the cache's own eviction: their keys can't be derived (posting
+    /// lists are keyed by term).
+    pub(crate) async fn drop_replaced(&self, ds: &lance::Dataset) {
+        use lance::index::DatasetIndexInternalExt;
+        let uri = ds.uri().to_string();
+        let version = ds.version().version;
+        let (before, again) = match SEEN.lock().unwrap().get(&uri) {
+            Some(s) if s.version == version => return,
+            Some(s) => (Some((s.version, s.segments.clone())), s.replaced.clone()),
+            None => (None, Vec::new()),
+        };
+        // Unread, nothing is taken for replaced (and what was seen is kept for the next move).
+        let Some(now) = vector_segments(ds).await else {
+            return;
+        };
+        let mut replaced = Vec::new();
+        if let Some((at, segments)) = before {
+            let gone: Vec<_> = segments.into_iter().filter(|u| !now.contains(u)).collect();
+            let mut old = None;
+            for uuid in gone {
+                let (state, _) = segment_keys(&uri, &uuid, 0).await;
+                if self.cache.peek(&state).is_none() {
+                    continue;
+                }
+                if old.is_none() {
+                    old = ds.checkout_version(at).await.ok();
+                }
+                let partitions = match &old {
+                    Some(o) => o
+                        .open_vector_index(
+                            "vec",
+                            &uuid,
+                            &lance_index::metrics::NoOpMetricsCollector,
+                        )
+                        .await
+                        .map_or(0, |i| i.ivf_model().num_partitions()),
+                    None => 0,
+                };
+                replaced.push((uuid, partitions));
+            }
+        }
+        let (mut states, mut partitions, mut bytes) = (0, 0, 0);
+        let segments: Vec<(uuid::Uuid, usize)> = replaced.iter().chain(&again).copied().collect();
+        for (uuid, n) in segments {
+            let (state, keys) = segment_keys(&uri, &uuid, n).await;
+            if let Some((_, v)) = self.cache.remove(&state) {
+                states += 1;
+                bytes += key_bytes() + v.size_bytes;
+            }
+            for k in keys {
+                if let Some((_, v)) = self.cache.remove(&k) {
+                    partitions += 1;
+                    bytes += key_bytes() + v.size_bytes;
+                }
+            }
+        }
+        if states + partitions > 0 {
+            DROPPED_REPLACED.fetch_add(states + partitions, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "memstore: index cache dropped {} vector segments {uri} no longer has: {states} states and \
+                 {partitions} partitions, {} MB",
+                replaced.len() + again.len(),
+                bytes >> 20
+            );
+        }
+        SEEN.lock().unwrap().insert(
+            uri,
+            Seen {
+                version,
+                segments: now,
+                replaced,
+            },
+        );
+    }
+}
+
+/// Entries [`IndexCache::drop_replaced`] dropped since the process started: not evictions (`on_evict` doesn't see
+/// them, and the churn checks read evictions), counted apart.
+static DROPPED_REPLACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

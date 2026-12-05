@@ -1450,6 +1450,7 @@ async fn recheck(
         }
         None => None,
     };
+    let reloaded = cached.is_none() || unchanged.is_none();
     let fresh = Arc::new(match (cached, unchanged) {
         (Some(o), Some(manifest_version)) => OpenIndex {
             checked: std::time::Instant::now(),
@@ -1469,11 +1470,31 @@ async fn recheck(
             fresh
         }
     });
-    let mut open = OPEN.lock().unwrap();
-    if DROPPED.load(std::sync::atomic::Ordering::SeqCst) == dropped {
-        open.insert(uri, fresh.clone());
+    let published = {
+        let mut open = OPEN.lock().unwrap();
+        let current = DROPPED.load(std::sync::atomic::Ordering::SeqCst) == dropped;
+        if current {
+            open.insert(uri, fresh.clone());
+        }
+        current
+    };
+    if published && reloaded {
+        drop_replaced(&[&fresh.open, &fresh.closed]).await;
     }
     Ok(fresh)
+}
+
+/// Once `parts` are the ones searches open (a re-check published them), drops what the index cache holds of the
+/// vector segments they replaced ([`cache::IndexCache::drop_replaced`]). Runs in the index's turn, so one part's
+/// moves are seen in order.
+pub(crate) async fn drop_replaced(parts: &[&Option<Dataset>]) {
+    let Some(index) = INDEX_CACHE.read().unwrap().clone() else {
+        return;
+    };
+    let parts: Vec<Dataset> = parts.iter().filter_map(|d| (*d).clone()).collect();
+    for ds in &parts {
+        index.drop_replaced(ds).await;
+    }
 }
 
 /// Of parts re-opened as (before, now), those dropped meanwhile (an erasure in another process dropped the index) or
@@ -1786,7 +1807,7 @@ pub fn memory_report() -> String {
             format!(
                 " (index {} of {} MB in {} entries: vector {vector} MB ({} partitions, largest {} MB, {} MB of it \
                  not counted by Lance), vector states {state} MB, fts {fts} MB, scalar {scalar} MB, other {other} MB; \
-                 {} entries ({} MB) evicted since start)",
+                 {} entries ({} MB) evicted since start, {} of replaced vector segments dropped)",
                 h.weight >> 20,
                 h.capacity >> 20,
                 h.entries,
@@ -1794,7 +1815,8 @@ pub fn memory_report() -> String {
                 h.largest_partition >> 20,
                 h.partitions_unseen >> 20,
                 h.evicted,
-                h.evicted_bytes >> 20
+                h.evicted_bytes >> 20,
+                h.dropped_replaced
             )
         });
     format!(

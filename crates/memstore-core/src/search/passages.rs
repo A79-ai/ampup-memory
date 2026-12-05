@@ -1444,9 +1444,16 @@ async fn recheck(
         search::forget_rebuilt_copies(&[(&o.passages, &fresh.passages)]);
     }
     let fresh = Arc::new(fresh);
-    let mut open = OPEN.lock().unwrap();
-    if DROPPED.load(std::sync::atomic::Ordering::SeqCst) == dropped {
-        open.insert(p_uri, fresh.clone());
+    let published = {
+        let mut open = OPEN.lock().unwrap();
+        let current = DROPPED.load(std::sync::atomic::Ordering::SeqCst) == dropped;
+        if current {
+            open.insert(p_uri, fresh.clone());
+        }
+        current
+    };
+    if published && !(cached.is_some() && same) {
+        search::drop_replaced(&[&fresh.passages]).await;
     }
     Ok(fresh)
 }
