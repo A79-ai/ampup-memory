@@ -924,7 +924,10 @@ pub async fn serve_with(
         bg.background("note_facts", async move {
             let mut walk = ScopeWalk::default();
             loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
+                tokio::time::sleep(
+                    crate::note_facts::backfill_every().min(Duration::from_secs(30)),
+                )
+                .await;
                 if !st.writer.holds() {
                     continue;
                 }

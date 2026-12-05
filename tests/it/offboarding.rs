@@ -544,6 +544,8 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     unsafe { std::env::set_var("AMPUP_MEMORY_SHARED_ANSWERS", "object") };
     // Who read a scope's Studio lately is written down every second (`memstore::recent_readers`).
     unsafe { std::env::set_var("AMPUP_MEMORY_HOME_READERS_SECS", "1") };
+    // Each note without its fact is looked for every second (`memstore::note_facts::backfill`), not every six hours.
+    unsafe { std::env::set_var("AMPUP_MEMORY_NOTE_FACTS_SECS", "1") };
     let roots = [warehouse.as_path(), index_dir.as_path()];
     let in_files =
         |tag: &str| -> Vec<PathBuf> { roots.iter().flat_map(|r| files_with(r, tag)).collect() };
@@ -2274,6 +2276,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in ["xqscriptmixed", "xqscriptbobkeeps", "xqscriptcarols"] {
         assert!(!in_files(t).is_empty(), "{t} never stored");
     }
+    // The server's pass that writes the fact of each note without one (`note_facts::backfill`, every second here)
+    // has gone over acme since she forgot: the notes whose fact she forgot are among those it finds without one, and
+    // their facts, what she forgot, are not written again (the facts she is forgotten with below count none).
+    tokio::time::sleep(Duration::from_secs(3)).await;
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,

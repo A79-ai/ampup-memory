@@ -28,8 +28,14 @@ const TEXT_MAX: usize = 4000;
 const ACTOR: &str = "memstore:notes";
 /// The most things one note is kept on: a note naming more is about none of them in particular.
 const MAX_SUBJECTS: usize = 10;
-/// How often a scope's notes are checked for one without its fact, in this process.
-const BACKFILL_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// How often a scope's notes are checked for one without its fact, in this process (`AMPUP_MEMORY_NOTE_FACTS_SECS`,
+/// default six hours).
+pub fn backfill_every() -> Duration {
+    std::env::var("AMPUP_MEMORY_NOTE_FACTS_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(6 * 3600), Duration::from_secs)
+}
 /// The most facts one commit of a backfill writes.
 const BACKFILL_CHUNK: usize = 200;
 
@@ -242,14 +248,14 @@ pub async fn subjects_named(
 static CHECKED: LazyLock<Mutex<HashMap<Scope, Instant>>> = LazyLock::new(Default::default);
 
 /// Writes the fact of each note of `scope` that has none: one written before notes were facts, or by a path that
-/// didn't write it. A note forgotten (its ACL no one's) or retracted gets none: nothing is written of what a forget
-/// took. Once per [`BACKFILL_EVERY`] a scope, in this process. Answers how many were written.
+/// didn't write it. A note forgotten (its ACL no one's) or retracted, or whose fact was forgotten, gets none: nothing
+/// is written of what a forget took. Once per [`backfill_every`] a scope, in this process. Answers how many were written.
 pub async fn backfill(store: &Store, scope: &Scope) -> Result<usize> {
     {
         let checked = CHECKED.lock().unwrap();
         if checked
             .get(scope)
-            .is_some_and(|t| t.elapsed() < BACKFILL_EVERY)
+            .is_some_and(|t| t.elapsed() < backfill_every())
         {
             return Ok(0);
         }
@@ -276,10 +282,15 @@ pub async fn backfill(store: &Store, scope: &Scope) -> Result<usize> {
         // Read again just before writing: a person removed from the org (forgotten, offboarded) or disabled since,
         // or the org being deleted, has no fact written of their notes while their erasure runs.
         let dir = store.directory().await?;
+        // A note whose fact its writer forgot (retracted by id, or its text holding a sentence they forgot) is among
+        // the missing, the view keeping that fact from its readers: its fact is never written again, which would put
+        // what they forgot back in the facts table.
+        let vis = store.visibility(scope, crate::MAIN).await?;
         let facts: Vec<Fact> = chunk
             .iter()
             .filter(|(_, source, at)| still_theirs(&dir.dir, scope, source, *at))
             .filter_map(|(id, source, at)| fact_of(id, source, bodies.get(*id)?, *at))
+            .filter(|f| !vis.withheld(f))
             .collect();
         if facts.is_empty() {
             continue;
