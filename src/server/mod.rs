@@ -15031,6 +15031,7 @@ async fn passage_pool(
         diverse: true,
         group: 0,
         classic: false,
+        widen_until: None,
     };
     let filter = search::passages::PassageFilter {
         occurred_from: when.0,
@@ -15176,6 +15177,7 @@ async fn unmentioned(
         diverse: false,
         group: 0,
         classic: false,
+        widen_until: None,
     };
     // Each name at once, and its facts and source text at once: each is a search of its own, with an embedding of
     // its own, and one after another they cost a search what the search itself did.
@@ -15326,10 +15328,14 @@ async fn facts(
 )> {
     let started = std::time::Instant::now();
     // Judged (a first prompt's recall, [`crate::recall_judge`]): a wider pool, judged down to `k` before the hits
-    // are filled in, as one page.
-    let wide = match judge {
-        true => k.max(crate::recall_judge::POOL),
-        false => k,
+    // are filled in, as one page. Only while the judging can still run: it never does without a decisions model,
+    // and skips a search that took too long, so past then search's own first `k` are all a wider pool would show.
+    let judged_until = judge
+        .then(|| crate::recall_judge::runs_until(query, started))
+        .flatten();
+    let wide = match judged_until {
+        Some(_) => k.max(crate::recall_judge::POOL),
+        None => k,
     };
     // A page: an offset, or a cursor (`<offset>.<fingerprint>.<pins>`) that reads what its first page read.
     let fingerprint = {
@@ -15390,6 +15396,11 @@ async fn facts(
             false => search::knob("GROUP", search::GROUP as f32) as usize,
         },
         classic,
+        // Past the hits this page shows, a deeper pool's are only for the judge, which doesn't run past
+        // `judged_until`. An explanation reads every pool's misses, as before.
+        widen_until: judged_until
+            .filter(|_| !explain)
+            .map(|until| (offset + k + 1, until)),
     };
     // Only facts carrying every tag asked for, and matching `filter`, before ranking.
     let mut only: Vec<search::Filter> = tags

@@ -60,6 +60,16 @@ pub fn off() -> bool {
     std::env::var("AMPUP_MEMORY_RECALL_JUDGE").is_ok_and(|v| v.eq_ignore_ascii_case("off"))
 }
 
+/// Until when the judging can still run for a search of `query` that started at `started`: past
+/// [`SEARCHED_BY`], it skips the search. None when it never runs: judging off, an empty query, no decisions model.
+/// A judged search widens its pool for more hits to judge only before then (`search::Rank::widen_until`).
+pub fn runs_until(query: &str, started: Instant) -> Option<Instant> {
+    if off() || query.trim().is_empty() || !matches!(Decider::on_extraction_route(), Ok(Some(_))) {
+        return None;
+    }
+    Some(started + SEARCHED_BY)
+}
+
 /// A fact as the model reads it: `entity · predicate: value`.
 pub fn line(f: &crate::Fact) -> String {
     format!("{} · {}: {}", f.entity, f.predicate, f.value)

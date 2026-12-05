@@ -94,6 +94,10 @@ pub struct Rank {
     /// asked for; no keyword rescoring of vector-only candidates, no time window, no near-duplicate folding and
     /// no groups. Passages ignore it.
     pub classic: bool,
+    /// Once a fact search holds this many hits, it ranks a deeper pool for the rest of its `k` only before this
+    /// instant. A judged search asks for more hits than it shows, so the recall judge can move some up, and the
+    /// judge skips a search that took longer than this. None: deeper pools until `k`, however long it takes.
+    pub widen_until: Option<(usize, std::time::Instant)>,
 }
 
 impl Rank {
@@ -104,6 +108,7 @@ impl Rank {
             diverse: false,
             group: 0,
             classic: false,
+            widen_until: None,
         }
     }
     /// Match alone.
@@ -113,6 +118,7 @@ impl Rank {
             diverse: false,
             group: 0,
             classic: false,
+            widen_until: None,
         }
     }
 }
@@ -4860,6 +4866,7 @@ pub async fn search(
         diverse: false,
         group: 0,
         classic: false,
+        widen_until: None,
     };
     session.search(store, who, query, k, valid_at, rank).await
 }
@@ -5102,6 +5109,13 @@ async fn search_why_once(
             out.push(h);
         }
         if out.len() >= k || !deeper || pool >= MAX_FETCH {
+            break;
+        }
+        // Enough hits for what is shown, and too late for the rest to be judged (`Rank::widen_until`).
+        if let Some((enough, until)) = rank.widen_until
+            && out.len() >= enough
+            && std::time::Instant::now() >= until
+        {
             break;
         }
         pool = (pool * 4).min(MAX_FETCH);
