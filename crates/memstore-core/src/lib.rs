@@ -5444,6 +5444,9 @@ pub struct Store {
     plan_generation: Arc<Mutex<HashMap<String, u64>>>,
     /// Per scope: decoded facts data files not covered by the search index, by file key.
     tail: Arc<Mutex<HashMap<String, DecodedFiles>>>,
+    /// Per scope: held while its unindexed files are read ([`Store::fact_files`]), so readers that miss them
+    /// together wait for one read and take what it decoded rather than each decoding them again.
+    tail_reads: VisBuilds,
     vis: Arc<Mutex<HashMap<(String, String), CachedVis>>>,
     /// Per visibility key: held while that state is built, so readers that miss it together wait for one
     /// build and take what it built rather than each building it again.
@@ -5579,6 +5582,7 @@ impl Store {
             plans: Arc::default(),
             plan_generation: Arc::default(),
             tail: Arc::default(),
+            tail_reads: Arc::default(),
             vis: Arc::default(),
             vis_builds: Arc::default(),
             side_builds: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -5671,6 +5675,7 @@ impl Store {
         self.plans = other.plans.clone();
         self.plan_generation = other.plan_generation.clone();
         self.tail = other.tail.clone();
+        self.tail_reads = other.tail_reads.clone();
         self.vis = other.vis.clone();
         self.vis_builds = other.vis_builds.clone();
         self.side_builds = other.side_builds.clone();
@@ -12315,7 +12320,20 @@ impl Store {
         let ns = scope.namespace();
         let (table, tasks) = self.facts_plan(&ns).await?;
         let current: HashSet<String> = tasks.iter().map(file_key).collect();
-        let mut cached = self.tail.lock().unwrap().remove(&ns).unwrap_or_default();
+        // One read of the scope's unindexed files at a time ([`GateHeld`]). A rewrite of the facts table (an
+        // erasure, a compaction) makes every file new to the index, so until the index takes them over the whole
+        // table is unindexed: every search, kept answer and warm that came at once used to decode all of it, each
+        // its own copy, and a large org's dozen readers took gigabytes. Those that wait take the files the first
+        // decoded from the cache below.
+        let held = GateHeld::take(&self.tail_reads, &(ns.clone(), String::new()));
+        let _reading = held.gate.clone().lock_owned().await;
+        let mut cached = self
+            .tail
+            .lock()
+            .unwrap()
+            .get(&ns)
+            .cloned()
+            .unwrap_or_default();
         // The read cache may already hold some of these files decoded.
         if let Some(e) = self
             .cache
