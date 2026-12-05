@@ -2693,8 +2693,9 @@ refuses, what triggers it); the cause of a failure once found, saying why it fai
 setup was wrong: a missing import, a wrong setting, a race. An error message alone, or the error class, where it \
 was thrown and the name it couldn't find, is an `event`, not a cause, however much it explains); who owns or \
 decided something. It must be something the system or team set or does, not content the agent was handed (text, \
-a script, a document, a list of rows to copy). Write `value` as a general statement a later session could use \
-without this one: what, of which thing, and the value.\n\
+a script, a document, a list of rows to copy). A guess or a hedge (\"appears to be\", \"likely\", \"probably\") \
+is not `stated`: label it by what was actually seen. Write `value` as a general statement a later session could \
+use without this one: what, of which thing, and the value.\n\
 - `event`: something that happened once (who created it, when it was cleared, that it was signed or merged, an \
 error message seen at one time). True for good, but about that occasion only: a later session would not ask it \
 again.\n\
@@ -2702,8 +2703,13 @@ again.\n\
 describes that run or that window, not the system, even when it repeats.\n\
 - `state`: what something is right now and will be different soon: a status, the version or image running, \
 whether a job is done, which items exist or were used lately.\n\
+- `nothing`: the agent took nothing from the answer.\n\
 - `action`: the call did something rather than look something up, or the agent only copied, saved or moved what \
 came back.\n\
+\n\
+When unsure, test it: asked the same question next week, with nothing changed on purpose in between, would the \
+answer be the same? Yes: `stated`. No, because time passed or things moved on: `measured` or `state`. It was \
+only ever about that one time: `event`.\n\
 \n\
 Then say how to stop paying for it, `remedy`:\n\
 - `facts` only for `stated` with an `asked_again` (never for `event`, `measured` or `state`): the memory keeps \
@@ -2721,8 +2727,9 @@ the rule behind a status), in at most 20 words, with `behind_quote`, 3 to 12 wor
 the call that say it; else both empty. Never guess one: no quote, no `behind`.\n\
 \n\
 Give calls that answer the same question the same type and field, and the same `value` wording where the answer \
-is the same, across tools and connectors. Leave out an item the agent took nothing from. Never invent a value; \
-never a secret.";
+is the same, across tools and connectors. Label every item, one label each, in order: an item the agent took \
+nothing from gets `stability` `nothing`, `remedy` `none` and the other fields empty. Judge each item on its own, \
+as carefully as the first. Never invent a value; never a secret.";
 
 /// What the model is asked, to label `asked` (the costly calls) with the question each answered.
 pub fn questions_prompt(asked: &[Value]) -> Result<String> {
@@ -2735,7 +2742,8 @@ pub fn questions_prompt(asked: &[Value]) -> Result<String> {
 
 /// How long an answer stays true: `stated` until someone changes it (the only kind kept as facts), `event` once
 /// and for good but about that occasion, `measured` for one moment or window, `state` for now, `action` none.
-pub const STABILITY: [&str; 5] = ["stated", "event", "measured", "state", "action"];
+/// `nothing` where the agent took nothing: every call is labelled, so none is passed over by chance.
+pub const STABILITY: [&str; 6] = ["stated", "event", "measured", "state", "action", "nothing"];
 
 pub fn questions_schema() -> Value {
     json!({"type": "object", "required": ["labels"], "properties": {"labels": {"type": "array", "items": {
@@ -2768,8 +2776,8 @@ struct Asking {
     /// Calls better kept as facts, and the cheaper calls named for the rest, each by how often it came.
     facts: usize,
     better: BTreeMap<String, usize>,
-    /// The first few answers kept as facts, as the model wrote them.
-    kept: Vec<String>,
+    /// The first few answers kept as facts, as the model wrote them, each with its own question.
+    kept: Vec<Value>,
     tools: BTreeSet<String>,
     sessions: BTreeSet<usize>,
     calls: usize,
@@ -2794,6 +2802,9 @@ fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usi
         else {
             continue;
         };
+        if l["stability"] == "nothing" {
+            continue;
+        }
         let quote = l["quote"].as_str().unwrap_or_default();
         let seen = [&asked[i]["took"], &asked[i]["call"]]
             .iter()
@@ -2883,8 +2894,15 @@ fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usi
             e.facts += 1;
             let value = l["value"].as_str().unwrap_or_default().trim();
             let value = mask_emails(&clip(value, 200));
-            if !value.is_empty() && e.kept.len() < 3 && !e.kept.contains(&value) {
-                e.kept.push(value);
+            if !value.is_empty() && e.kept.len() < 3 && !e.kept.iter().any(|k| k["value"] == value)
+            {
+                let question: String = l["question"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(200)
+                    .collect();
+                e.kept.push(json!({"question": question, "value": value}));
             }
         }
         e.tools.insert(f.tool.clone());
@@ -3219,13 +3237,13 @@ fn say_questions(q: &Value) {
             Some(b) => println!("{:>38}instead: {b}", ""),
             None => {
                 println!("{:>38}keep as facts", "");
-                for v in r["kept"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    println!("{:>40}{v}", "");
+                // Facts filed under one field but asking different questions each say their own.
+                for k in r["kept"].as_array().into_iter().flatten() {
+                    let q = k["question"].as_str().unwrap_or_default();
+                    if q != r["question"].as_str().unwrap_or_default() {
+                        println!("{:>40}{q}", "");
+                    }
+                    println!("{:>40}{}", "", k["value"].as_str().unwrap_or_default());
                 }
             }
         }
