@@ -2673,22 +2673,56 @@ fn questions_asked(sessions: &[Session]) -> (Vec<Value>, Vec<Asked>, (usize, u64
     (items, from, total)
 }
 
-const QUESTIONS_PROMPT: &str = "Each item is one call a person's coding agent made to a connector's tool that \
-returned a lot: the call (its input and the start of what came back) and `took`, what the agent did right after \
-(its next words and calls). Say what the agent took from the answer: the value it would not have needed the call \
-for, had a memory already held it. Per item you label: `id`; `type`, what one record of it is about (snake_case; \
-one of these where it fits: {types}); `field`, the value it took (snake_case: status, assignee, \
-competitor_mentioned, error_message); `question`, the question the call answered, in one general line with no \
-names of people, customers or values; `holds`, `days` when that answer stays true for days or longer, `no` when it \
-changes by the minute or the call did something rather than looked something up; `quote`, 3 to 12 words copied \
-exactly from `took` or from the call that show what was taken. Give calls that answer the same question the same \
-type and field, across tools and connectors. Leave out an item the agent took nothing from. Never invent a value; \
-never a secret. Then say how to stop paying for it: `remedy`, `facts` when the answer holds for days and the memory \
-should keep it (read once from the source, served after), or `call` when another of the connector's `tools` (each \
-with how often the agents used it and what it returned on average) gets the same answer for much less: a search, a \
-filter, a count or a narrower query instead of reading or listing everything. With `call`, `better` names that tool \
-first, then in one line how to call it (which filter or query); with `facts`, `better` is empty. Prefer `call` when \
-the answer changes by the minute.";
+const QUESTIONS_PROMPT: &str = "Each item is one call a person's coding agent made to a connector's tool that returned a lot: the call (its \
+input and the start of what came back) and `took`, what the agent did right after (its next words and calls). \
+Say what the agent took from the answer: the value it would not have needed the call for, had a memory already \
+held it. Per item you label: `id`; `type`, what one record of it is about (snake_case; one of these where it \
+fits: {types}); `field`, the value it took (snake_case: status, assignee, error_message); `question`, the \
+question the call answered, in one general line with no names of people, customers or values; `value`, the \
+answer itself in at most 20 words, as the call or `took` gives it; `quote`, 3 to 12 words copied exactly from \
+`took` or from the call that show what was taken.\n\
+\n\
+`asked_again`: a question a different session, on a different day and task, would ask that this answer settles, \
+in one general line; empty when you can't think of one.\n\
+\n\
+`stability`, how long that answer stays true:\n\
+- `stated`: true until someone changes it on purpose, and a later session could ask it again: a setting, limit, \
+threshold, schedule or sequence of steps as configured; a definition, rule, schema or mapping (which name means \
+which id, where a thing lives, which tool does what); how a part of the system behaves (what it skips, what it \
+refuses, what triggers it); the cause of a failure once found, saying why it failed (what in the code, data or \
+setup was wrong: a missing import, a wrong setting, a race. An error message alone, or the error class, where it \
+was thrown and the name it couldn't find, is an `event`, not a cause, however much it explains); who owns or \
+decided something. It must be something the system or team set or does, not content the agent was handed (text, \
+a script, a document, a list of rows to copy). Write `value` as a general statement a later session could use \
+without this one: what, of which thing, and the value.\n\
+- `event`: something that happened once (who created it, when it was cleared, that it was signed or merged, an \
+error message seen at one time). True for good, but about that occasion only: a later session would not ask it \
+again.\n\
+- `measured`: a number taken at one moment: a latency, duration, count, rate, size, cost or percentile. It \
+describes that run or that window, not the system, even when it repeats.\n\
+- `state`: what something is right now and will be different soon: a status, the version or image running, \
+whether a job is done, which items exist or were used lately.\n\
+- `action`: the call did something rather than look something up, or the agent only copied, saved or moved what \
+came back.\n\
+\n\
+Then say how to stop paying for it, `remedy`:\n\
+- `facts` only for `stated` with an `asked_again` (never for `event`, `measured` or `state`): the memory keeps \
+it, read once from the source and served after.\n\
+- `call` when another of the connector's `tools` (each with how often the agents used it and what it returned on \
+average) gets the same answer for much less: a search, a filter, a count, an aggregation or a narrower query \
+instead of reading or listing everything. `better` names that tool first, then in one line how to call it.\n\
+- `none` when neither fits: a `measured` or `state` answer the agent must look up fresh and already looked up \
+the cheapest way.\n\
+With `facts` or `none`, `better` is empty.\n\
+\n\
+`behind`: for an `event`, `measured` or `state` answer, the `stated` fact that explains it where the call or \
+`took` says so (the configured timeout behind a latency, the schedule behind a delay, the limit behind a count, \
+the rule behind a status), in at most 20 words, with `behind_quote`, 3 to 12 words copied exactly from `took` or \
+the call that say it; else both empty. Never guess one: no quote, no `behind`.\n\
+\n\
+Give calls that answer the same question the same type and field, and the same `value` wording where the answer \
+is the same, across tools and connectors. Leave out an item the agent took nothing from. Never invent a value; \
+never a secret.";
 
 /// What the model is asked, to label `asked` (the costly calls) with the question each answered.
 pub fn questions_prompt(asked: &[Value]) -> Result<String> {
@@ -2699,13 +2733,20 @@ pub fn questions_prompt(asked: &[Value]) -> Result<String> {
     ))
 }
 
+/// How long an answer stays true: `stated` until someone changes it (the only kind kept as facts), `event` once
+/// and for good but about that occasion, `measured` for one moment or window, `state` for now, `action` none.
+pub const STABILITY: [&str; 5] = ["stated", "event", "measured", "state", "action"];
+
 pub fn questions_schema() -> Value {
     json!({"type": "object", "required": ["labels"], "properties": {"labels": {"type": "array", "items": {
-        "type": "object", "required": ["id", "type", "field", "question", "holds", "quote", "remedy", "better"],
+        "type": "object",
+        "required": ["id", "type", "field", "question", "value", "asked_again", "stability", "quote", "remedy", "better", "behind",
+            "behind_quote"],
         "properties": {"id": {"type": "string"}, "type": {"type": "string"}, "field": {"type": "string"},
-            "question": {"type": "string"}, "holds": {"type": "string", "enum": ["days", "no"]},
-            "quote": {"type": "string"}, "remedy": {"type": "string", "enum": ["facts", "call"]},
-            "better": {"type": "string"}}}}}})
+            "question": {"type": "string"}, "value": {"type": "string"}, "asked_again": {"type": "string"},
+            "stability": {"type": "string", "enum": STABILITY}, "quote": {"type": "string"},
+            "remedy": {"type": "string", "enum": ["facts", "call", "none"]}, "better": {"type": "string"},
+            "behind": {"type": "string"}, "behind_quote": {"type": "string"}}}}}})
 }
 
 /// `s` as a schema name: lower case, words joined by `_`, at most 40 characters, or None where it has no letters.
@@ -2727,6 +2768,8 @@ struct Asking {
     /// Calls better kept as facts, and the cheaper calls named for the rest, each by how often it came.
     facts: usize,
     better: BTreeMap<String, usize>,
+    /// The first few answers kept as facts, as the model wrote them.
+    kept: Vec<String>,
     tools: BTreeSet<String>,
     sessions: BTreeSet<usize>,
     calls: usize,
@@ -2738,7 +2781,10 @@ struct Asking {
 /// answer that doesn't hold is counted apart. Names and counts only: no value leaves the labels.
 fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usize, u64)) -> Value {
     let mut by: BTreeMap<(String, String), Asking> = BTreeMap::new();
-    let (mut unquoted, mut passing, mut labelled) = (0, 0, BTreeSet::new());
+    let (mut unquoted, mut labelled) = (0, BTreeSet::new());
+    // Answers that don't hold, by how long they do; and the stated facts found beneath them.
+    let mut passing: BTreeMap<String, usize> = BTreeMap::new();
+    let mut beneath: Vec<Value> = vec![];
     for l in labels.as_array().into_iter().flatten() {
         let Some(i) = l["id"]
             .as_str()
@@ -2780,8 +2826,37 @@ fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usi
                 .flatten()
                 .filter_map(Value::as_str)
                 .any(|t| t.split(' ').next() == Some(named_tool));
-        if l["holds"] != "days" && !call {
-            passing += 1;
+        // A label from a server older than this client says `holds` instead.
+        let stability = match l["stability"].as_str() {
+            Some(s) => s,
+            None if l["holds"] == "days" => "stated",
+            None => "state",
+        };
+        // The rule or setting a passing answer stands on, where the call or what came after says it.
+        let behind = l["behind"].as_str().unwrap_or_default().trim();
+        let behind_quote = l["behind_quote"].as_str().unwrap_or_default();
+        if !behind.is_empty()
+            && behind_quote.split_whitespace().count() >= 3
+            && [&asked[i]["took"], &asked[i]["call"]]
+                .iter()
+                .any(|t| says(t.as_str().unwrap_or_default(), behind_quote))
+        {
+            beneath.push(
+                json!({"connector": f.connector, "fact": mask_emails(&clip(behind, 200)),
+                "under": format!("{ty}.{field}"), "session": f.session}),
+            );
+        }
+        // A stated answer no other session would ask for again isn't worth keeping either.
+        let again = l["asked_again"]
+            .as_str()
+            .is_none_or(|q| !q.trim().is_empty());
+        let stability = if stability == "stated" && !again {
+            "once"
+        } else {
+            stability
+        };
+        if stability != "stated" && !call {
+            *passing.entry(stability.to_string()).or_insert(0usize) += 1;
             continue;
         }
         let e = by
@@ -2806,6 +2881,11 @@ fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usi
                 .or_default() += 1;
         } else {
             e.facts += 1;
+            let value = l["value"].as_str().unwrap_or_default().trim();
+            let value = mask_emails(&clip(value, 200));
+            if !value.is_empty() && e.kept.len() < 3 && !e.kept.contains(&value) {
+                e.kept.push(value);
+            }
         }
         e.tools.insert(f.tool.clone());
         e.sessions.insert(f.session);
@@ -2826,12 +2906,14 @@ fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usi
                 .flatten();
             json!({"connector": connector, "key": key, "question": a.question, "tools": a.tools,
                    "sessions": a.sessions.len(), "calls": a.calls, "tokens": a.tok,
-                   "remedy": if call { "call" } else { "facts" }, "better": better})
+                   "remedy": if call { "call" } else { "facts" }, "better": better,
+                   "kept": if call { vec![] } else { a.kept }})
         })
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r["tokens"].as_u64().unwrap_or(0)));
     json!({"questions": rows, "asked": asked.len(), "labelled": labelled.len(), "unquoted": unquoted,
-           "passing": passing, "costly_calls": total.0, "costly_tokens": total.1})
+           "passing": passing.values().sum::<usize>(), "passing_by": passing, "beneath": beneath,
+           "costly_calls": total.0, "costly_tokens": total.1})
 }
 
 /// `text` with each email address's name part replaced (`<person>@example.com`): an example row shows what a table
@@ -3108,11 +3190,19 @@ fn say_questions(q: &Value) {
     }
     println!(
         "Questions your agents paid connectors to answer: {} of {} costly calls ({} tokens) labelled, {} answers \
-         that don't hold, {} labels without a quote dropped",
+         that don't hold ({}), {} labels without a quote dropped",
         q["labelled"],
         q["costly_calls"],
         short(q["costly_tokens"].as_u64().unwrap_or(0)),
         q["passing"],
+        q["passing_by"]
+            .as_object()
+            .map(|m| m
+                .iter()
+                .map(|(k, v)| format!("{v} {k}"))
+                .collect::<Vec<_>>()
+                .join(", "))
+            .unwrap_or_default(),
         q["unquoted"]
     );
     for r in rows.iter().take(15) {
@@ -3127,7 +3217,31 @@ fn say_questions(q: &Value) {
         );
         match r["better"].as_str() {
             Some(b) => println!("{:>38}instead: {b}", ""),
-            None => println!("{:>38}keep as facts", ""),
+            None => {
+                println!("{:>38}keep as facts", "");
+                for v in r["kept"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    println!("{:>40}{v}", "");
+                }
+            }
+        }
+    }
+    let beneath = q["beneath"].as_array().cloned().unwrap_or_default();
+    if !beneath.is_empty() {
+        println!(
+            "  Facts found beneath answers that don't hold (the rule or setting that explains them):"
+        );
+        for b in beneath.iter().take(15) {
+            println!(
+                "    {} (under {}): {}",
+                b["connector"].as_str().unwrap_or_default(),
+                b["under"].as_str().unwrap_or_default(),
+                b["fact"].as_str().unwrap_or_default()
+            );
         }
     }
 }

@@ -169,10 +169,14 @@ fn questions_answer() -> Shape {
         ("type", Text(64)),
         ("field", Text(64)),
         ("question", Text(300)),
-        ("holds", Text(10)),
+        ("value", Text(300)),
+        ("asked_again", Text(300)),
+        ("stability", Text(10)),
         ("quote", Text(300)),
         ("remedy", Text(10)),
         ("better", Text(300)),
+        ("behind", Text(300)),
+        ("behind_quote", Text(300)),
     ]);
     Obj(vec![("labels", Shape::list(MAX_QUESTIONS, label))])
 }
@@ -441,6 +445,14 @@ pub(super) async fn run(ask: Ask) -> Result<Value> {
             )
             .await?;
             let mut a = questions_answer().keep(&o).unwrap_or_default();
+            // A client older than the stabilities reads `holds`.
+            for l in a["labels"].as_array_mut().into_iter().flatten() {
+                l["holds"] = json!(if l["stability"] == "stated" {
+                    "days"
+                } else {
+                    "no"
+                });
+            }
             mask_strings(&mut a);
             let mut out = used(&v, ask.model);
             out["answer"] = a;
