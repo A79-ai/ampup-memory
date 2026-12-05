@@ -4880,13 +4880,41 @@ const ENGINE_SOURCES: [&str; 3] = [
     crate::advice_traces::SOURCE,
 ];
 
-/// The most sources one `forget_source` names (as many as one `/ingest` batch writes).
-const MAX_FORGET_SOURCES: usize = MAX_INGEST_EPISODES;
+/// The most sources one `forget_source` lists. Each call that deletes rewrites the scope's tables and renews this
+/// server's store (its caches dropped and warmed again, minutes on a large scope), so a cleanup of thousands of
+/// sources goes in a few large calls, not hundreds of small ones. Five thousand sources of about a hundred bytes
+/// each fit the admin body limit ([`MAX_BODY`]) with room to spare.
+const MAX_FORGET_SOURCES: usize = 5_000;
+
+/// Whether `source` is one exact `remember_memory` record a `forget_source` list may name: a person's note, or one of
+/// their sessions' records, conversations or transcripts (`mcp:remember_memory:<person>:<more>`, the person an email
+/// or a service key's `key:<org>/<name>`). Nothing else the server files there: not what it shares as the org's
+/// (`mcp:remember_memory:memstore:…`), an imported run's traces, a person's runs or advice traces, nor what it folds
+/// for them under `memstore:` (a profile, a notes dream's records, the record of what a note's writer was served),
+/// which an erasure of what they cite takes with it.
+fn listable_remember_source(source: &str) -> bool {
+    let Some((author, rest)) = crate::profile::author_of(source) else {
+        return false;
+    };
+    let person = (author.starts_with("key:") || author.contains('@'))
+        && !author.starts_with(crate::runs::IMPORT);
+    let server_own = rest.starts_with("memstore:")
+        && !rest.starts_with(crate::SESSION_SOURCE)
+        && !rest.starts_with(crate::TRANSCRIPT_SOURCE);
+    person
+        && !rest.trim().is_empty()
+        && !server_own
+        && !rest.starts_with("run:")
+        && !crate::advice_traces::is_trace(source)
+}
 
 /// What a `forget_source` names, and how its audit names that: a `source_prefix` naming a source family and something
 /// in it (`<kind>:<more>`, [`narrow_prefix`]: never a whole org or a whole connector), or `sources`, a list of exact
-/// sources. Never under a source the server files itself ([`RESERVED_SOURCES`], [`ENGINE_SOURCES`]): its notes,
-/// sessions, goals, skills and advice go by their own ways (`forget_memory`, `forget_user`, retention).
+/// sources. Never under a source the server files itself ([`RESERVED_SOURCES`], [`ENGINE_SOURCES`]): its goals,
+/// skills and advice go by their own ways (`forget_memory`, `forget_user`, retention). One exception, in a list of
+/// exact sources alone: agents' notes and sessions' records by their exact source ([`listable_remember_source`]),
+/// so an org's admins can delete what was recorded by mistake (an automated run's sessions) without forgetting the
+/// person who ran it. Never by prefix: no request names a whole person's or client's notes.
 fn forget_source_targets(req: &Value) -> Result<(Vec<crate::AclTarget>, String)> {
     use crate::people::directory::Invalid;
     let engine = |s: &str| {
@@ -4899,7 +4927,7 @@ fn forget_source_targets(req: &Value) -> Result<(Vec<crate::AclTarget>, String)>
     let refuse_engine = |s: &str| -> Result<()> {
         match engine(s) {
             true => Err(Invalid(format!(
-                "{s:?} is under a source the server files itself ({}, {}): those go by their own ways (forget_memory, forget_user, retention)",
+                "{s:?} is under a source the server files itself ({}, {}): those go by their own ways (forget_memory, forget_user, retention); a list may name an agent's note or a session's record by its exact source",
                 RESERVED_SOURCES.join(", "),
                 ENGINE_SOURCES.join(", ")
             ))
@@ -4935,7 +4963,9 @@ fn forget_source_targets(req: &Value) -> Result<(Vec<crate::AclTarget>, String)>
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| Invalid("sources are non-empty strings".into()))?;
-                refuse_engine(s)?;
+                if !listable_remember_source(s) {
+                    refuse_engine(s)?;
+                }
                 out.push(crate::AclTarget::Source(s.to_string()));
             }
             Ok((out, format!("{} sources", a.len())))
@@ -13716,7 +13746,8 @@ async fn directory_change(
         return fact_retract::handle(state, &store, via, &req).await;
     }
     if req["op"] == "forget_source" {
-        // An import undone: an org's admins in their own org, the operator anywhere (`crate::offboard::forget_sources`).
+        // An import undone, or agents' notes and sessions' records by their exact sources: an org's admins in their
+        // own org, the operator anywhere (`crate::offboard::forget_sources`).
         let actor = Actor {
             user: who.user().to_string(),
             superuser,
@@ -13726,25 +13757,33 @@ async fn directory_change(
         };
         let org = req["org"]
             .as_str()
-            .ok_or_else(|| Invalid("which org?".into()))?;
+            .ok_or_else(|| Invalid("which org?".into()))?
+            .to_string();
         let (targets, named) = forget_source_targets(&req)?;
         let dry_run = req["dry_run"] == true;
-        let done = crate::offboard::forget_sources(
-            &store,
-            &actor,
-            org,
-            req["team"].as_str(),
-            &targets,
-            &named,
-            dry_run,
-        )
-        .await?;
-        if !dry_run {
-            // This server's own caches of what was rewritten go with a fresh store, and the training log with it.
-            renew_store(state);
-            sweep_train_log(&store, Some(org)).await;
-        }
-        return Ok(done);
+        let team = req["team"].as_str().map(String::from);
+        let state = state.clone();
+        // A delete of thousands of sources rewrites the scope's tables, minutes on a large one: it runs on its own,
+        // as a clear does, so a caller that stops waiting never leaves it without this server's caches renewed.
+        let deleting = tokio::spawn(async move {
+            let done = crate::offboard::forget_sources(
+                &store,
+                &actor,
+                &org,
+                team.as_deref(),
+                &targets,
+                &named,
+                dry_run,
+            )
+            .await?;
+            if !dry_run {
+                // This server's own caches of what was rewritten go with a fresh store, and the training log with it.
+                renew_store(&state);
+                sweep_train_log(&store, Some(&org)).await;
+            }
+            Ok(done)
+        });
+        return deleting.await.context("the delete stopped")?;
     }
     if req["op"] == "forget_user"
         || req["op"] == "export_org"

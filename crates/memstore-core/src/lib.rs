@@ -737,6 +737,58 @@ impl AclTarget {
     }
 }
 
+/// Several [`AclTarget`]s matched at once: the ids and exact sources they name looked up, the rest compared one by
+/// one, so a list of thousands of exact sources costs a lookup per episode rather than a comparison per target.
+pub(crate) struct Targets<'a> {
+    ids: HashSet<&'a str>,
+    sources: HashSet<&'a str>,
+    rest: Vec<&'a AclTarget>,
+}
+
+impl<'a> Targets<'a> {
+    pub(crate) fn new(targets: &'a [AclTarget]) -> Self {
+        let mut t = Targets {
+            ids: HashSet::new(),
+            sources: HashSet::new(),
+            rest: vec![],
+        };
+        for target in targets {
+            match target {
+                AclTarget::Episode(id) => {
+                    t.ids.insert(id.as_str());
+                }
+                AclTarget::Source(s) => {
+                    t.sources.insert(s.as_str());
+                }
+                _ => t.rest.push(target),
+            }
+        }
+        t
+    }
+
+    /// Whether any target names the episode `episode_id` from `source`.
+    pub(crate) fn matches(&self, episode_id: &str, source: &str) -> bool {
+        self.ids.contains(episode_id)
+            || self.sources.contains(source)
+            || self.rest.iter().any(|t| t.matches(episode_id, source))
+    }
+
+    /// Whether a target names `episode_id` by its id.
+    fn names(&self, episode_id: &str) -> bool {
+        self.ids.contains(episode_id)
+    }
+
+    /// Whether a target that holds only for what exists now (a prefix, a source's other versions) names it.
+    fn spans(&self, episode_id: &str, source: &str) -> bool {
+        self.rest.iter().any(|t| {
+            matches!(
+                t,
+                AclTarget::SourcePrefix(_) | AclTarget::SourceExcept { .. }
+            ) && t.matches(episode_id, source)
+        })
+    }
+}
+
 /// A fact as stored. Servers hold every row of a large scope's facts decoded (the search index's rows and the facts
 /// table's, one copy shared: [`fact_rows`]), so its size is what a million rows cost: the fields that repeat across
 /// rows (the predicate, the typed columns, the episodes cited, the tags, and a commit's quotes and cites) are
@@ -13311,19 +13363,16 @@ impl Store {
         self.sent_here.lock().unwrap().clear(&scope.namespace());
         // Only a delete holds back the exact id or source it names; the others write the episodes they took.
         let superseded = mark != Mark::Delete;
+        let matcher = Targets::new(targets);
         let mut ids: Vec<String> = self
             .current_episodes(scope)
             .await?
             .into_values()
-            .filter(|e| targets.iter().any(|t| t.matches(&e.episode_id, &e.source)))
+            .filter(|e| matcher.matches(&e.episode_id, &e.source))
             .map(|e| e.episode_id)
             .collect();
         ids.sort();
-        let named = |id: &str| {
-            targets
-                .iter()
-                .any(|t| matches!(t, AclTarget::Episode(e) if e == id))
-        };
+        let named = |id: &str| matcher.names(id);
         // A delete writes the exact id or source named, unless already committed, then each episode matched by
         // id: what a purge removes, and what stays retracted if it is written again under another source. A
         // supersession names only the episodes it retires.
@@ -13356,15 +13405,7 @@ impl Store {
             .superseded
             .iter()
             .chain(released)
-            .filter(|(id, source)| {
-                mark != Mark::Supersede
-                    && targets.iter().any(|t| {
-                        matches!(
-                            t,
-                            AclTarget::SourcePrefix(_) | AclTarget::SourceExcept { .. }
-                        ) && t.matches(id, source)
-                    })
-            })
+            .filter(|(id, source)| mark != Mark::Supersede && matcher.spans(id, source))
             .map(|(id, _)| id.as_str())
             .collect();
         dormant.sort();

@@ -2661,6 +2661,7 @@ impl Store {
             None,
         )
         .await?;
+        let matcher = crate::Targets::new(targets);
         Ok(rows
             .iter()
             .flat_map(|b| {
@@ -2668,7 +2669,7 @@ impl Store {
                     .into_iter()
                     .zip(strings(b, "source"))
             })
-            .filter(|(id, source)| targets.iter().any(|t| t.matches(id, source)))
+            .filter(|(id, source)| matcher.matches(id, source))
             .map(|(id, _)| id)
             .collect())
     }

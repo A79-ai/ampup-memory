@@ -996,6 +996,96 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
     assert_eq!(status, 200, "{v}");
     assert_eq!(&v["deleted"]["episodes"], &json!(1), "{v}");
     assert!(!live().await.contains(&travel));
+
+    // Agents' notes and sessions' records recorded by mistake (an automated run's): acme's admin deletes them by
+    // their exact sources, with the fact citing one, and nothing else of that person's or anyone else's.
+    let note = async |source: &str, text: &str| -> String {
+        let (status, v) = post(
+            &format!("{s}/ingest"),
+            ADMIN_KEY,
+            &in_acme,
+            &batch(source, text, &[all.as_str()]),
+        )
+        .await;
+        assert_eq!(status, 200, "{v}");
+        v["episode_ids"][0].as_str().unwrap().to_string()
+    };
+    let run = "mcp:remember_memory:bob@acme.com:memstore:session:run-1";
+    let run_said = format!("{run}:conversation");
+    let run1 = note(run, "Session run-1: a benchmark task").await;
+    let run1_said = note(&run_said, "User: a benchmark task").await;
+    let work = note(
+        "mcp:remember_memory:bob@acme.com:claude-code:app",
+        "bob's real work",
+    )
+    .await;
+    let carol = note(
+        "mcp:remember_memory:carol@acme.com:memstore:session:run-1",
+        "Session run-1: carol's own",
+    )
+    .await;
+    let mut f = Fact::new("task:bench", "status", "a benchmark task");
+    f.source_episodes = vec![run1.as_str().into()];
+    store
+        .commit(&acme, "extract:test", &[], &[f])
+        .await
+        .unwrap();
+    let runs = json!({"org": "acme", "sources": [run, run_said]});
+    for (who, bearer, body, want) in [
+        ("an acme member", bob.as_str(), runs.clone(), 403),
+        (
+            "a person's every note",
+            alice.as_str(),
+            json!({"org": "acme", "source_prefix": "mcp:remember_memory:bob@acme.com:"}),
+            400,
+        ),
+        (
+            "a person's profile",
+            alice.as_str(),
+            json!({"org": "acme", "sources": ["mcp:remember_memory:bob@acme.com:memstore:profile"]}),
+            400,
+        ),
+        (
+            "a person's advice trace",
+            alice.as_str(),
+            json!({"org": "acme", "sources": ["mcp:remember_memory:bob@acme.com:advice-trace:s1:t"]}),
+            400,
+        ),
+        (
+            "what the org shares",
+            alice.as_str(),
+            json!({"org": "acme", "sources": ["mcp:remember_memory:memstore:shared-fact:agent:repo:app:x"]}),
+            400,
+        ),
+        (
+            "a goal",
+            alice.as_str(),
+            json!({"org": "acme", "sources": ["goal:g1"]}),
+            400,
+        ),
+    ] {
+        let (status, v) = forget(bearer, body).await;
+        assert_eq!(status, want, "{who}: {v}");
+    }
+    let mut dry = runs.clone();
+    dry["dry_run"] = json!(true);
+    let (status, v) = forget(&alice, dry).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (&v["episodes"], &v["current"], &v["facts"]),
+        (&json!(2), &json!(2), &json!(1)),
+        "{v}"
+    );
+    let (status, v) = forget(&alice, runs).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(
+        (&v["deleted"]["episodes"], &v["deleted"]["facts"]),
+        (&json!(2), &json!(1)),
+        "{v}"
+    );
+    let now = live().await;
+    assert!(!now.contains(&run1) && !now.contains(&run1_said), "{now:?}");
+    assert!(now.contains(&work) && now.contains(&carol), "{now:?}");
 }
 
 /// A skill's proposed revision (`/skills/review`) goes with what it rests on. It is the engine's own record, read by
