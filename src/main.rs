@@ -528,6 +528,29 @@ doesn't ask)."
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// Count what a team's lenses would read in the org (docs/PLAN_TEAM_LENSES.md): the org episodes each lens's
+    /// connector names, those its team schema reads, those already decided under the lens's key, those its filter
+    /// keeps and those left to judge, with tokens and dollars estimated from a sample of bodies. Reads and writes
+    /// nothing else. Uses AMPUP_MEMORY_EXTRACT (for the prompts) and AMPUP_MEMORY_EXTRACT_PRICE
+    LensDryRun {
+        /// The org scope the lenses read (`org:<org>`)
+        scope: String,
+        /// The team the lenses are for
+        #[arg(long)]
+        team: String,
+        /// A JSON file of lenses: one, a list, or the console's team (`GET /orgs/:org/teams/:team`)
+        #[arg(long)]
+        lenses: PathBuf,
+        /// The team schema: a built-in's name or a JSON file. Default: the team scope's schema
+        #[arg(long)]
+        schema: Option<String>,
+        /// Bodies read per lens to estimate tokens
+        #[arg(long, default_value_t = 200)]
+        sample: usize,
+        /// A `serve --local` directory, instead of the catalog the environment names
+        #[arg(long)]
+        local: Option<PathBuf>,
+    },
     /// Read the history the scope schema's `extract` section names with what the schema offers now: episodes
     /// no version of it read are read whole, those an earlier version read are asked only what was added since.
     /// Newest first, resumable; a second run reads nothing. Uses AMPUP_MEMORY_EXTRACT;
@@ -2674,6 +2697,17 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             };
             return schema_set(&store, scope, schema, branch, how).await;
         }
+        Cmd::LensDryRun {
+            scope,
+            team,
+            lenses,
+            schema,
+            sample,
+            local: Some(dir),
+        } => {
+            let store = local_store(dir).await?;
+            return lens_dry_run(&store, scope, team, lenses, schema.as_deref(), *sample).await;
+        }
         Cmd::Backfill {
             scope,
             dry_run,
@@ -3431,6 +3465,14 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             };
             compile(&store, &scope, sources.as_deref(), &branch, limit, how).await?
         }
+        Cmd::LensDryRun {
+            scope,
+            team,
+            lenses,
+            schema,
+            sample,
+            ..
+        } => lens_dry_run(&store, &scope, &team, &lenses, schema.as_deref(), sample).await?,
         Cmd::Backfill {
             scope,
             dry_run,
@@ -3749,6 +3791,88 @@ fn episode_type(cmd: &EpisodeTypeCmd) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// `memstore lens-dry-run`: what each lens would read in the org, counted; nothing read or written.
+async fn lens_dry_run(
+    store: &Store,
+    scope: &str,
+    team: &str,
+    lenses: &std::path::Path,
+    schema: Option<&str>,
+    sample: usize,
+) -> Result<()> {
+    use memstore::extract::goals::lens;
+    let org = Scope::parse(scope)?;
+    anyhow::ensure!(
+        org.team_name().is_none(),
+        "{org} is a team: a lens reads its org's scope (org:<org>)"
+    );
+    let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
+    let price = extract_price()?;
+    let (schema, version) = match schema {
+        Some(s) => {
+            let text = match memstore::query::schema::builtin(s) {
+                Some(t) => t.to_string(),
+                None => std::fs::read_to_string(s)
+                    .map_err(|e| anyhow::anyhow!("schema {s}: not a built-in, and {e}"))?,
+            };
+            let parsed = memstore::query::schema::Schema::parse(&text)?;
+            let v = parsed.version;
+            (parsed, v)
+        }
+        None => {
+            let team_scope = Scope::team(org.org_name().unwrap_or_default(), team)?;
+            // A team nothing was written to has no tables yet, so no schema either.
+            let history = store
+                .schema_history(&team_scope, memstore::MAIN)
+                .await
+                .unwrap_or_default();
+            let Some(s) = history.last() else {
+                anyhow::bail!("{team_scope} has no schema: name one with --schema")
+            };
+            ((**s).clone(), history.len() as u32)
+        }
+    };
+    let text = std::fs::read_to_string(lenses)?;
+    let mut runs = vec![];
+    for l in lens::parse_lenses(&text)? {
+        let ready = lens::Ready::new(l, schema.clone(), version)?;
+        let r = lens::dry_run(store, &org, &ready, &ex, sample, price).await?;
+        eprintln!(
+            "lens {} ({}, {}): {} selected = {} decided + {} kept by filter + {} to judge{}",
+            r.lens,
+            r.name,
+            r.connector,
+            r.selected,
+            r.decided,
+            r.kept_by_filter,
+            r.to_judge,
+            if r.sums { "" } else { "  (DOES NOT SUM)" }
+        );
+        runs.push(r);
+    }
+    // An episode two of the team's lenses select is read twice, and the team gets each fact twice.
+    let mut by: std::collections::HashMap<&str, Vec<&str>> = Default::default();
+    for r in &runs {
+        for id in &r.selected_ids {
+            by.entry(id).or_default().push(&r.lens);
+        }
+    }
+    let mut overlaps: std::collections::BTreeMap<String, usize> = Default::default();
+    for lenses in by.values().filter(|l| l.len() > 1) {
+        let mut l = lenses.clone();
+        l.sort();
+        *overlaps.entry(l.join(" + ")).or_default() += 1;
+    }
+    for (pair, n) in &overlaps {
+        eprintln!("{n} episodes selected by more than one lens: {pair}");
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&serde_json::json!({ "lenses": runs, "overlaps": overlaps }))?
+    );
     Ok(())
 }
 

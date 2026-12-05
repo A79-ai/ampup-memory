@@ -64,6 +64,8 @@ use crate::{Episode, Extraction, FAILED_TRY, Fact, MAIN, Scope, SharedStr, Store
 /// [`READS_VERSION`] for goal-blind reads), so a bump reads no episode again.
 /// g2: the subjects already in memory, example rows, and the outcome guard.
 /// g3: whole values (a longer statement is more facts), drafted text as information, and the writer's id.
+pub mod lens;
+
 pub(super) const PROMPT_VERSION: &str = "g3";
 /// What a strictly typed scope's goal-blind reads are recorded under (`<extractor>+schema:<name>@g1`): the prompt
 /// version they were first recorded with. Not bumped with [`PROMPT_VERSION`], so a new prompt reads new episodes
