@@ -2679,7 +2679,8 @@ Say what the agent took from the answer: the value it would not have needed the 
 held it. Per item you label: `id`; `type`, what one record of it is about (snake_case; one of these where it \
 fits: {types}); `field`, the value it took (snake_case: status, assignee, error_message); `question`, the \
 question the call answered, in one general line with no names of people, customers or values; `value`, the \
-answer itself in at most 20 words, as the call or `took` gives it; `quote`, 3 to 12 words copied exactly from \
+answer itself in at most 20 words, as the call or `took` gives it: the answer alone, never what the agent did, \
+read or planned next; `quote`, 3 to 12 words copied exactly from \
 `took` or from the call that show what was taken.\n\
 \n\
 `asked_again`: a question a different session, on a different day and task, would ask that this answer settles, \
@@ -2688,12 +2689,13 @@ in one general line; empty when you can't think of one.\n\
 `stability`, how long that answer stays true:\n\
 - `stated`: true until someone changes it on purpose, and a later session could ask it again: a setting, limit, \
 threshold, schedule or sequence of steps as configured; a definition, rule, schema or mapping (which name means \
-which id, where a thing lives, which tool does what); how a part of the system behaves (what it skips, what it \
+which id, where a thing lives); how a part of the system behaves (what it skips, what it \
 refuses, what triggers it); the cause of a failure once found, saying why it failed (what in the code, data or \
 setup was wrong: a missing import, a wrong setting, a race. An error message alone, or the error class, where it \
 was thrown and the name it couldn't find, is an `event`, not a cause, however much it explains); who owns or \
 decided something. It must be something the system or team set or does, not content the agent was handed (text, \
-a script, a document, a list of rows to copy). A guess or a hedge (\"appears to be\", \"likely\", \"probably\") \
+a script, a document, a list of rows to copy), nor which of the connector's tools does the job its name says \
+(the connector lists them anyway: that is `nothing`). A guess or a hedge (\"appears to be\", \"likely\", \"probably\") \
 is not `stated`: label it by what was actually seen. Write `value` as a general statement a later session could \
 use without this one: what, of which thing, and the value.\n\
 - `event`: something that happened once (who created it, when it was cleared, that it was signed or merged, an \
@@ -2787,7 +2789,20 @@ struct Asking {
 /// The labels summed by question: per connector and `type.field`, the calls, sessions and tokens that went to it,
 /// costliest first. A label counts only where its quote is in the call or in what the agent did after it, and an
 /// answer that doesn't hold is counted apart. Names and counts only: no value leaves the labels.
-fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usize, u64)) -> Value {
+fn questions_summed(
+    labels: &Value,
+    asked: &[Value],
+    from: &[Asked],
+    total: (usize, u64),
+    checked: Option<&BTreeMap<String, (bool, String)>>,
+) -> Value {
+    // Whether the facts check dropped the candidate `key` (`q12:v`, a label's value; `q12:b`, the fact beneath it),
+    // and as what.
+    let dropped = |key: String| match checked.and_then(|c| c.get(&key)) {
+        Some((false, judged)) => Some(judged.clone()),
+        _ => None,
+    };
+    let mut checked_out: BTreeMap<String, usize> = BTreeMap::new();
     let mut by: BTreeMap<(String, String), Asking> = BTreeMap::new();
     let (mut unquoted, mut labelled) = (0, BTreeSet::new());
     // Answers that don't hold, by how long they do; and the stated facts found beneath them.
@@ -2843,7 +2858,9 @@ fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usi
             None if l["holds"] == "days" => "stated",
             None => "state",
         };
-        // The rule or setting a passing answer stands on, where the call or what came after says it.
+        let id = l["id"].as_str().unwrap_or_default();
+        // The rule or setting a passing answer stands on, where the call or what came after says it: a fact like
+        // any other, unless the check dropped it.
         let behind = l["behind"].as_str().unwrap_or_default().trim();
         let behind_quote = l["behind_quote"].as_str().unwrap_or_default();
         if !behind.is_empty()
@@ -2852,10 +2869,14 @@ fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usi
                 .iter()
                 .any(|t| says(t.as_str().unwrap_or_default(), behind_quote))
         {
-            beneath.push(
-                json!({"connector": f.connector, "fact": mask_emails(&clip(behind, 200)),
+            if let Some(judged) = dropped(format!("{id}:b")) {
+                *checked_out.entry(judged).or_insert(0usize) += 1;
+            } else {
+                beneath.push(
+                    json!({"connector": f.connector, "fact": mask_emails(&clip(behind, 200)),
                 "under": format!("{ty}.{field}"), "session": f.session}),
-            );
+                );
+            }
         }
         // A stated answer no other session would ask for again isn't worth keeping either.
         let again = l["asked_again"]
@@ -2868,6 +2889,11 @@ fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usi
         };
         if stability != "stated" && !call {
             *passing.entry(stability.to_string()).or_insert(0usize) += 1;
+            continue;
+        }
+        // A stated answer the check is sure isn't a fact (transient, the agent's action, not worth keeping, a guess).
+        if !call && let Some(judged) = dropped(format!("{id}:v")) {
+            *checked_out.entry(judged).or_insert(0usize) += 1;
             continue;
         }
         let e = by
@@ -2929,7 +2955,13 @@ fn questions_summed(labels: &Value, asked: &[Value], from: &[Asked], total: (usi
         })
         .collect();
     rows.sort_by_key(|r| std::cmp::Reverse(r["tokens"].as_u64().unwrap_or(0)));
-    json!({"questions": rows, "asked": asked.len(), "labelled": labelled.len(), "unquoted": unquoted,
+    let facts = rows
+        .iter()
+        .flat_map(|r| r["kept"].as_array().cloned().unwrap_or_default())
+        .count()
+        + beneath.len();
+    json!({"questions": rows, "facts": facts, "checked": checked.is_some(),
+           "checked_out": checked_out.values().sum::<usize>(), "checked_out_by": checked_out, "asked": asked.len(), "labelled": labelled.len(), "unquoted": unquoted,
            "passing": passing.values().sum::<usize>(), "passing_by": passing, "beneath": beneath,
            "costly_calls": total.0, "costly_tokens": total.1})
 }
@@ -2973,6 +3005,58 @@ fn says(text: &str, quote: &str) -> bool {
     };
     let q = norm(quote);
     !q.is_empty() && norm(text).contains(&q)
+}
+
+/// The facts check of the labels' candidates, on the memory's server (`POST /index/notes`, task `check`): by
+/// candidate (`q12:v`, a stated label's value; `q12:b`, the fact found beneath an answer), whether it stays and what
+/// the decisions model judged it. Asked whichever writes the labels: the person's Claude Code has no decisions model.
+async fn check_facts(
+    client: &Client,
+    labels: &Value,
+) -> std::result::Result<BTreeMap<String, (bool, String)>, String> {
+    let mut items = vec![];
+    for l in labels.as_array().into_iter().flatten() {
+        let id = l["id"].as_str().unwrap_or_default();
+        let question = l["question"].as_str().unwrap_or_default();
+        let stated =
+            l["stability"] == "stated" || (l["stability"].is_null() && l["holds"] == "days");
+        let value = l["value"].as_str().unwrap_or_default().trim();
+        if stated && !value.is_empty() {
+            items.push(json!({"id": format!("{id}:v"), "question": question, "fact": value}));
+        }
+        let behind = l["behind"].as_str().unwrap_or_default().trim();
+        if !behind.is_empty() {
+            items.push(json!({"id": format!("{id}:b"), "question": question, "fact": behind}));
+        }
+    }
+    if items.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if client.unsigned_remote() {
+        return Err(format!("nobody is signed in to {}", client.url));
+    }
+    let v = Client::from_env(NOTES_WAIT)
+        .post("/index/notes", &json!({"task": "check", "items": items}))
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    if let Some(e) = v["error"].as_str() {
+        return Err(e.to_string());
+    }
+    let Some(checks) = v["answer"]["checks"].as_array() else {
+        return Err("the memory's server is older than this report: facts weren't checked".into());
+    };
+    Ok(checks
+        .iter()
+        .filter_map(|c| {
+            Some((
+                c["id"].as_str()?.to_string(),
+                (
+                    c["keep"].as_bool().unwrap_or(true),
+                    c["judged"].as_str().unwrap_or_default().to_string(),
+                ),
+            ))
+        })
+        .collect())
 }
 
 /// One pass's answer and what it took (`{in, out, cost_usd}`): through the person's Claude Code, or on the memory's
@@ -3185,8 +3269,18 @@ async fn insights(
             );
             match ask_model(client, with, "questions", &qa, model).await {
                 Ok((v, used)) => {
-                    let mut q = questions_summed(&v["labels"], &qa, &q_from, q_total);
+                    let checked = check_facts(client, &v["labels"]).await;
+                    let mut q = questions_summed(
+                        &v["labels"],
+                        &qa,
+                        &q_from,
+                        q_total,
+                        checked.as_ref().ok(),
+                    );
                     q["used"] = used;
+                    if let Err(e) = checked {
+                        q["check_error"] = json!(e);
+                    }
                     q
                 }
                 Err(e) => json!({"questions": [], "error": format!("{e:#}")}),
@@ -3223,6 +3317,29 @@ fn say_questions(q: &Value) {
             .unwrap_or_default(),
         q["unquoted"]
     );
+    match (q["checked"].as_bool(), q["check_error"].as_str()) {
+        (_, Some(e)) => println!("  Facts not checked ({e})"),
+        (Some(true), _) if q["checked_out"] == 0 => {
+            println!(
+                "  {} facts to keep; the facts check dropped none",
+                q["facts"]
+            )
+        }
+        (Some(true), _) => println!(
+            "  {} facts to keep; the facts check dropped {} ({})",
+            q["facts"],
+            q["checked_out"],
+            q["checked_out_by"]
+                .as_object()
+                .map(|m| m
+                    .iter()
+                    .map(|(k, v)| format!("{v} {k}"))
+                    .collect::<Vec<_>>()
+                    .join(", "))
+                .unwrap_or_default()
+        ),
+        _ => {}
+    }
     for r in rows.iter().take(15) {
         println!(
             "  {:>7} tok  {:>3} calls  {:>3} sessions  {} {}: {}",
@@ -3240,7 +3357,7 @@ fn say_questions(q: &Value) {
                 // Facts filed under one field but asking different questions each say their own.
                 for k in r["kept"].as_array().into_iter().flatten() {
                     let q = k["question"].as_str().unwrap_or_default();
-                    if q != r["question"].as_str().unwrap_or_default() {
+                    if !q.is_empty() && q != r["question"].as_str().unwrap_or_default() {
                         println!("{:>40}{q}", "");
                     }
                     println!("{:>40}{}", "", k["value"].as_str().unwrap_or_default());
@@ -3250,9 +3367,7 @@ fn say_questions(q: &Value) {
     }
     let beneath = q["beneath"].as_array().cloned().unwrap_or_default();
     if !beneath.is_empty() {
-        println!(
-            "  Facts found beneath answers that don't hold (the rule or setting that explains them):"
-        );
+        println!("  Also facts: the rule or setting found beneath answers that don't hold:");
         for b in beneath.iter().take(15) {
             println!(
                 "    {} (under {}): {}",

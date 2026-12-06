@@ -23,7 +23,7 @@
 
 use serde_json::json;
 
-use crate::decide::{Decider, Question};
+use crate::decide::{Answer, Decider, Question};
 use crate::extract::Extractor;
 use crate::{Fact, Scope};
 
@@ -413,4 +413,108 @@ pub async fn advice_general(lessons: &[(String, String)]) -> Vec<bool> {
             all
         }
     }
+}
+
+/// What the facts check asks of each candidate fact a Memory Replay took from a costly call's answer.
+const FACTUAL: &str = "An agent paid for a tool call to answer the question. Should the candidate be stored as a fact \
+a teammate's agent can reuse next week instead of calling again? Judge the candidate itself, not the question.\n\n\
+Good facts (fact):\n\
+- \"Pod has a 12 GiB memory limit\" (a configured limit)\n\
+- \"Server returns 502 when the notes model writes nothing\" (how the system behaves)\n\
+- \"Session judge skips sessions tagged as a program's\" (a rule)\n\
+- \"The worker retries failed tasks at the next hourly cycle\" (a schedule)\n\
+- \"The outdated-SDK alert fires when outdated versions handle at least 20% of traffic\" (a threshold)\n\
+- \"Edits fail to save: the ORM cannot resolve the foreign key to the avatar table\" (a standing failure's cause)\n\
+- \"The MCP server logs each auth attempt with a has_header flag and a redacted token prefix\" (behaviour)\n\n\
+Not facts:\n\
+- \"p95 latency was 420 ms\", \"3 pods are running\", \"the deploy finished at 14:02\" (transient)\n\
+- \"The agent grepped for the markers\", \"agent rolled back the monitor\" (action)\n\
+- \"GMAIL_FETCH_EMAILS fetches Gmail emails with a search query\", \"SLACK_SEARCH_MESSAGES searches Slack\" \
+(low_value: a tool's name for its obvious job)\n\
+- \"The doc says Q3 targets are 40 accounts\" (low_value: content the agent was handed)\n\
+- \"the plan's monthly credit allowance for the org\" (vague: names a setting without saying what it is)\n\
+- \"The questionnaires appear to live in the shared drive\" (hedged)\n\n\
+If the candidate mixes a fact with the agent's action, judge the fact part.";
+const FACTUAL_CHOICES: [(&str, &str); 6] = [
+    (
+        "fact",
+        "A setting, limit, rule, mapping, schema, default, how a system behaves, or why something fails, stated \
+         plainly: it stays true until someone changes it on purpose.",
+    ),
+    (
+        "transient",
+        "A measurement, a count, a current status, a one-off event, or what one run returned: it may differ next \
+         time with nothing changed on purpose.",
+    ),
+    (
+        "action",
+        "It says what the agent did, tried or planned, not something about the system.",
+    ),
+    (
+        "low_value",
+        "True but not worth keeping: which tool or endpoint name does an obvious thing (the connector lists it \
+         anyway), or text the agent was only handed (a document's or message's content).",
+    ),
+    (
+        "vague",
+        "It names a setting, rule or thing without saying what it is, its value or what it does.",
+    ),
+    (
+        "hedged",
+        "Hedged or guessed: it appears, looks like, is likely or probably so.",
+    ),
+];
+/// A candidate is dropped where the check gives one reason it is not a fact better than even odds (at 0.6, a hedged
+/// guess judged hedged at 0.56 stayed; nothing that is a fact was judged otherwise above 0.5 in 105 candidates).
+const NOT_FACT_AT: f64 = 0.5;
+/// Candidates checked at once.
+const FACTUAL_AT_ONCE: usize = 8;
+
+/// For each candidate fact (the question its call answered, and the fact), whether it stays: the decisions model
+/// drops one it is sure is transient, the agent's own action, not worth keeping or a guess, and keeps the rest.
+/// Each is asked on its own, the candidate as the whole state: asked forty to a state, the same candidates came back
+/// judged differently run to run. With no decisions model, or where it fails, `None`: nothing was checked.
+pub async fn facts_factual(facts: &[(String, String)]) -> Option<Vec<(bool, String, f64)>> {
+    use futures::StreamExt;
+    if facts.is_empty() {
+        return Some(vec![]);
+    }
+    let d = decider()?;
+    // Owned states, so the futures borrow nothing (a server's handler future must be Send for every lifetime).
+    let states: Vec<serde_json::Value> = facts
+        .iter()
+        .map(|(question, fact)| json!(format!("Question: {question}\nCandidate fact: {fact}")))
+        .collect();
+    let asked = futures::stream::iter(states.into_iter().map(|state| {
+        let d = d.clone();
+        async move {
+            let q = Question::Choice(FACTUAL.to_string(), FACTUAL_CHOICES.to_vec());
+            d.decide(&state, vec![("v".to_string(), q)]).await
+        }
+    }))
+    .buffered(FACTUAL_AT_ONCE)
+    .collect::<Vec<_>>()
+    .await;
+    let mut out = vec![];
+    for a in asked {
+        match a {
+            Ok(a) => out.push(match a.get("v") {
+                Some(Answer::Choice {
+                    choice,
+                    probability,
+                    ..
+                }) => (
+                    choice == "fact" || *probability < NOT_FACT_AT,
+                    choice.clone(),
+                    *probability,
+                ),
+                _ => (true, String::new(), 0.0),
+            }),
+            Err(e) => {
+                eprintln!("index questions: the decisions model couldn't check the facts ({e:#})");
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
