@@ -2894,7 +2894,7 @@ fn questions_summed(
             *passing.entry(stability.to_string()).or_insert(0usize) += 1;
             continue;
         }
-        // A stated answer the check is sure isn't a fact (transient, the agent's action, not worth keeping, a guess).
+        // A stated answer the check doesn't judge a fact (transient, the agent's action, not worth keeping, a guess).
         if !call && let Some(judged) = dropped(format!("{id}:v")) {
             *checked_out.entry(judged).or_insert(0usize) += 1;
             continue;

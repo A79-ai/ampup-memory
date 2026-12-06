@@ -437,6 +437,9 @@ that moves with time)\n\
 - \"GMAIL_FETCH_EMAILS fetches Gmail emails with a search query\", \"SLACK_SEARCH_MESSAGES searches Slack\" \
 (low_value: a tool's name for its obvious job)\n\
 - \"The doc says Q3 targets are 40 accounts\" (low_value: content the agent was handed)\n\
+- \"The voice named Calm Narrator has id x8Kq2\", \"Coach avatar id av_93f1, default voice v_77\" (low_value: one \
+record's ids, which a lookup by name returns)\n\
+- \"PR 812's branch is feat/search-ui\" (transient: true of one PR only)\n\
 - \"the plan's monthly credit allowance for the org\" (vague: names a setting without saying what it is)\n\
 - \"The team channel's id was identified\" (vague: says it was found, not what it is)\n\
 - \"The questionnaires appear to live in the shared drive\" (hedged)\n\n\
@@ -459,7 +462,7 @@ const FACTUAL_CHOICES: [(&str, &str); 6] = [
     (
         "low_value",
         "True but not worth keeping: which tool or endpoint name does an obvious thing (the connector lists it \
-         anyway), or text the agent was only handed (a document's or message's content).",
+         anyway), one record's ids a lookup by name returns, or text the agent was only handed (a document's or message's content).",
     ),
     (
         "vague",
@@ -470,14 +473,11 @@ const FACTUAL_CHOICES: [(&str, &str); 6] = [
         "Hedged or guessed: it appears, looks like, is likely or probably so.",
     ),
 ];
-/// A candidate is dropped where the check gives one reason it is not a fact better than even odds (at 0.6, a hedged
-/// guess judged hedged at 0.56 stayed; nothing that is a fact was judged otherwise above 0.5 in 105 candidates).
-const NOT_FACT_AT: f64 = 0.5;
 /// Candidates checked at once.
 const FACTUAL_AT_ONCE: usize = 8;
 
 /// For each candidate fact (the question its call answered, and the fact), whether it stays: the decisions model
-/// drops one it is sure is transient, the agent's own action, not worth keeping or a guess, and keeps the rest.
+/// keeps one only when it judges it a fact, over transient, the agent's action, low value, vague or hedged.
 /// Each is asked on its own, the candidate as the whole state: asked forty to a state, the same candidates came back
 /// judged differently run to run. With no decisions model, or where it fails, `None`: nothing was checked.
 pub async fn facts_factual(facts: &[(String, String)]) -> Option<Vec<(bool, String, f64)>> {
@@ -510,7 +510,9 @@ pub async fn facts_factual(facts: &[(String, String)]) -> Option<Vec<(bool, Stri
                     probability,
                     ..
                 }) => (
-                    choice == "fact" || *probability < NOT_FACT_AT,
+                    // Kept only when judged a fact: no probability bar, as the fact option's share spreads over
+                    // five ways of not being one (a bar at 0.7 dropped 8 of 30 reviewed facts).
+                    choice == "fact",
                     choice.clone(),
                     *probability,
                 ),

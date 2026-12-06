@@ -9,7 +9,7 @@
 //! - `questions`: for each of the connectors' costly calls, what the agent took from its answer, as a type and field
 //!   with the question it answered and a quote that shows it;
 //! - `check`: for each candidate fact a Memory Replay took from those answers (the question and the fact), whether
-//!   it is one: the decisions model drops one it is sure is transient, the agent's own action, not worth keeping or
+//!   it is one: the decisions model keeps only what it judges a fact, not transient, the agent's own action, not worth keeping or
 //!   a guess ([`crate::extract::worth::facts_factual`]). No chat model is asked.
 //!
 //! The caller sends only the repeats (`items`: what its sessions went back for, each with its id and first sample)
