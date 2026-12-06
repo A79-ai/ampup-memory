@@ -9,8 +9,8 @@
 //! - `questions`: for each of the connectors' costly calls, what the agent took from its answer, as a type and field
 //!   with the question it answered and a quote that shows it;
 //! - `check`: for each candidate fact a Memory Replay took from those answers (the question and the fact), whether
-//!   it is one: the decisions model keeps only what it judges a fact, not transient, the agent's own action, not worth keeping or
-//!   a guess ([`crate::extract::worth::facts_factual`]). No chat model is asked.
+//!   it is one, by the same filter extraction keeps facts by ([`crate::extract::worth::facts_factual`]). No chat
+//!   model is asked.
 //!
 //! The caller sends only the repeats (`items`: what its sessions went back for, each with its id and first sample)
 //! and a model by name; the prompt is this server's ([`crate::hook::index::notes_prompt`], the same text `claude -p`
@@ -447,7 +447,7 @@ pub(super) async fn run(ask: Ask) -> Result<Value> {
             .items
             .iter()
             .zip(said)
-            .map(|(i, (keep, choice, p))| json!({"id": i["id"], "keep": keep, "judged": choice, "p": p}))
+            .map(|(i, (keep, choice))| json!({"id": i["id"], "keep": keep, "judged": choice}))
             .collect();
         return Ok(json!({"answer": {"checks": checks}, "model": "decisions",
                          "tokens": {"in": 0, "out": 0}, "cost_usd": null}));
