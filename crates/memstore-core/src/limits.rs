@@ -243,6 +243,38 @@ pub static UNATTRIBUTED: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// What model calls cost in US dollars, by org (`_system` for none), model and who bills it: `router` for what the
+/// router (OpenRouter) charges on its own credits, `byok` for what the provider charges on the deployment's own key
+/// attached to the router account. Read from each reply's `usage` ([`spent`]). Served on `/metrics` as
+/// `memstore_model_spend_usd_total`.
+pub static SPEND: LazyLock<prometheus::CounterVec> = LazyLock::new(|| {
+    prometheus::CounterVec::new(
+        prometheus::Opts::new(
+            "memstore_model_spend_usd_total",
+            "US dollars model calls cost, by org, model and who bills it (router credits, or byok: the provider on our own key)",
+        ),
+        &["org", "model", "billed"],
+    )
+    .unwrap()
+});
+
+/// Counts what a model call (`model`) cost, from its reply's `usage` as OpenRouter gives it (`cost`, and where
+/// `is_byok`, `cost_details.upstream_inference_cost`), against the org this task works for ([`crate::log_org`]).
+/// A reply without a cost (another API, or a cached reply) counts nothing.
+pub fn spent(model: &str, usage: &Value) {
+    let org = crate::usage::org_or_system(crate::log_org::current().as_deref());
+    if let Some(c) = usage["cost"].as_f64().filter(|c| *c > 0.0) {
+        SPEND.with_label_values(&[&org, model, "router"]).inc_by(c);
+    }
+    if usage["is_byok"].as_bool() == Some(true)
+        && let Some(c) = usage["cost_details"]["upstream_inference_cost"]
+            .as_f64()
+            .filter(|c| *c > 0.0)
+    {
+        SPEND.with_label_values(&[&org, model, "byok"]).inc_by(c);
+    }
+}
+
 /// The tokens a model call (`model`) just read and wrote, counted against the org this task works for
 /// ([`crate::log_org`]).
 pub fn count(model: &str, tokens: u64) {
