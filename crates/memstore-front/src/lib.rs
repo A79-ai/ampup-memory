@@ -13,6 +13,9 @@
 //!   `connect`, short-lived access tokens standing for each app's own engine key, `devices list|revoke|add`.
 //! - [`apps`]: each cloud app's steps, and the instructions to paste into it.
 
+// Without `personal`, the helpers only its commands use (engine stop/restart, backups' file helpers) go unused.
+#![cfg_attr(not(feature = "personal"), allow(dead_code))]
+
 pub mod apps;
 mod engine;
 mod files;
@@ -20,6 +23,8 @@ pub mod front;
 mod held;
 pub mod oauth;
 mod origins;
+#[cfg(feature = "personal")]
+pub mod personal;
 mod supervise;
 
 use std::path::PathBuf;
@@ -27,6 +32,8 @@ use std::path::PathBuf;
 use anyhow::Result;
 
 pub use front::ServeFlags as FrontFlags;
+#[cfg(feature = "personal")]
+pub use personal::{PERSONAL_ABOUT, PersonalCmd};
 
 /// `ampup-memory front --help`.
 pub const FRONT_ABOUT: &str = "Run the front, the always-on public door to a personal memory:

@@ -38,3 +38,10 @@ tokio-rustls.workspace = true
 tower.workspace = true
 x509-parser.workspace = true
 zip.workspace = true
+age = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+
+[features]
+# `ampup-memory personal`: init, status, doctor, backup, restore, origins.
+personal = ["dep:age", "dep:tar", "dep:flate2"]

@@ -38,8 +38,8 @@ This is deliberate, and v1 keeps it that way:
    (`chrome-extension://...` in Chrome, `moz-extension://...` in Firefox, different on each install), and
    **Save and test** tells you when the server refuses it.
 
-   If a personal server starts your engine, add the origin to that server's allowed origins (it restarts the
-   engine with them); its keyed port is its port + 1 (8081).
+   In personal mode, `ampup-memory personal origins add <the origin>` (it restarts the engine with it); the
+   keyed port is the engine's port + 1 (8081).
 
    By hand, start the engine with the origin listed:
 
