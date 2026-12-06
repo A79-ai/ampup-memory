@@ -442,6 +442,8 @@ record's ids, which a lookup by name returns)\n\
 - \"PR 812's branch is feat/search-ui\" (transient: true of one PR only)\n\
 - \"the plan's monthly credit allowance for the org\" (vague: names a setting without saying what it is)\n\
 - \"The team channel's id was identified\" (vague: says it was found, not what it is)\n\
+- \"The client has no fallback for a retired model\", \"Only cache hits are logged\" (vague: doesn't say which \
+client or cache)\n\
 - \"The questionnaires appear to live in the shared drive\" (hedged)\n\n\
 If the candidate mixes a fact with the agent's action, judge the fact part.";
 const FACTUAL_CHOICES: [(&str, &str); 6] = [
@@ -466,7 +468,8 @@ const FACTUAL_CHOICES: [(&str, &str); 6] = [
     ),
     (
         "vague",
-        "It names a setting, rule or thing without saying what it is, its value or what it does.",
+        "It names a setting, rule or thing without saying what it is, its value or what it does, or doesn't say \
+         which system, service or component it is about.",
     ),
     (
         "hedged",

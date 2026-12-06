@@ -2698,7 +2698,8 @@ missing or unsafe, and in what). It must be something the system or team set or 
 a script, a document, a list of rows to copy), nor which of the connector's tools does the job its name says \
 (the connector lists them anyway: that is `nothing`). A guess or a hedge (\"appears to be\", \"likely\", \"probably\") \
 is not `stated`: label it by what was actually seen. Write `value` as a general statement a later session could \
-use without this one: what, of which thing, and the value.\n\
+use without this one: name the thing it is about (which service, cache, table, client or job, never just \
+`the client` or `it`), and the value.\n\
 - `event`: something that happened once (who created it, when it was cleared, that it was signed or merged, an \
 error message seen at one time). True for good, but about that occasion only: a later session would not ask it \
 again.\n\
@@ -2729,7 +2730,8 @@ With `facts` or `none`, `better` is empty.\n\
 the rule behind a status, where the alerts of the monitors that exist are routed, a TODO or FIXME in the code \
 behind a slow or failing path, the code's own words kept). Not a date or a count that moves with time: logs that \
 reach back to a day are `state`, logs kept for N days are `stated`. In at most 20 words, with `behind_quote`, 3 to 12 words copied exactly from `took` or \
-the call that say it; else both empty. Never guess one: no quote, no `behind`.\n\
+the call that say it; else both empty. Never guess one: no quote, no `behind`; and \
+never a premise the agent started from rather than found. Name the thing it is about, as for `value`.\n\
 \n\
 Give calls that answer the same question the same type and field, and the same `value` wording where the answer \
 is the same, across tools and connectors. Label every item, one label each, in order: an item the agent took \
