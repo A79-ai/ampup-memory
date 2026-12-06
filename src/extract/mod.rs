@@ -3452,26 +3452,30 @@ async fn run_with(
             .buffer_unordered(ex.parallel(*PARALLEL))
             .collect()
             .await;
-        // A session's record says much that is true for an hour: only what is judged worth a person's memory is
-        // kept ([`worth`]), every record this round read judged together, so a model that is slow to start (a
-        // CLI) is asked once a batch of records, not once a record. Its other refusals go with the facts when none is left,
+        // A session's record, or a pull request, issue or commit, says much that is true for an hour: only what is
+        // judged a fact is kept ([`worth`]), every such episode this round read judged together, so a model that is
+        // slow to start (a CLI) is asked once a batch of episodes, not once an episode. Its other refusals go with the facts when none is left,
         // so a record with nothing worth keeping is read, not tried again.
-        let records: Vec<usize> = (0..found.len())
-            .filter(|&i| found[i].1.is_ok() && ended_record(&found[i].0, arrived))
+        let records: Vec<(usize, worth::Kind)> = (0..found.len())
+            .filter(|&i| found[i].1.is_ok())
+            .filter_map(|i| {
+                worth::Kind::of(&found[i].0.source, ended_record(&found[i].0, arrived))
+                    .map(|k| (i, k))
+            })
             .collect();
         if !records.is_empty() {
-            let read: Vec<(String, Vec<Fact>)> = records
+            let read: Vec<(String, worth::Kind, Vec<Fact>)> = records
                 .iter()
-                .map(|&i| {
+                .map(|&(i, kind)| {
                     let facts = match &mut found[i].1 {
                         Ok((facts, ..)) => std::mem::take(facts),
                         Err(_) => vec![],
                     };
-                    (found[i].0.episode_id.clone(), facts)
+                    (found[i].0.episode_id.clone(), kind, facts)
                 })
                 .collect();
             let kept = worth::keeping_round(ex, scope, read).await;
-            for (i, facts) in records.into_iter().zip(kept) {
+            for ((i, _), facts) in records.into_iter().zip(kept) {
                 if let Ok(r) = &mut found[i].1 {
                     if facts.is_empty() {
                         r.1.clear();
