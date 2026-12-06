@@ -2680,7 +2680,7 @@ held it. Per item you label: `id`; `type`, what one record of it is about (snake
 fits: {types}); `field`, the value it took (snake_case: status, assignee, error_message); `question`, the \
 question the call answered, in one general line with no names of people, customers or values; `value`, the \
 answer itself in at most 20 words, as the call or `took` gives it: the answer alone, never what the agent did, \
-read or planned next; `quote`, 3 to 12 words copied exactly from \
+read or planned next, and for an answer about now, only that: a setting it mentions goes in `behind`; `quote`, 3 to 12 words copied exactly from \
 `took` or from the call that show what was taken.\n\
 \n\
 `asked_again`: a question a different session, on a different day and task, would ask that this answer settles, \
@@ -2693,7 +2693,8 @@ which id, where a thing lives); how a part of the system behaves (what it skips,
 refuses, what triggers it); the cause of a failure once found, saying why it failed (what in the code, data or \
 setup was wrong: a missing import, a wrong setting, a race. An error message alone, or the error class, where it \
 was thrown and the name it couldn't find, is an `event`, not a cause, however much it explains); who owns or \
-decided something. It must be something the system or team set or does, not content the agent was handed (text, \
+decided something; a limitation the code itself admits (a TODO, FIXME or HACK comment saying what is slow, \
+missing or unsafe, and in what). It must be something the system or team set or does, not content the agent was handed (text, \
 a script, a document, a list of rows to copy), nor which of the connector's tools does the job its name says \
 (the connector lists them anyway: that is `nothing`). A guess or a hedge (\"appears to be\", \"likely\", \"probably\") \
 is not `stated`: label it by what was actually seen. Write `value` as a general statement a later session could \
@@ -2725,7 +2726,9 @@ With `facts` or `none`, `better` is empty.\n\
 \n\
 `behind`: for an `event`, `measured` or `state` answer, the `stated` fact that explains it where the call or \
 `took` says so (the configured timeout behind a latency, the schedule behind a delay, the limit behind a count, \
-the rule behind a status), in at most 20 words, with `behind_quote`, 3 to 12 words copied exactly from `took` or \
+the rule behind a status, where the alerts of the monitors that exist are routed, a TODO or FIXME in the code \
+behind a slow or failing path, the code's own words kept). Not a date or a count that moves with time: logs that \
+reach back to a day are `state`, logs kept for N days are `stated`. In at most 20 words, with `behind_quote`, 3 to 12 words copied exactly from `took` or \
 the call that say it; else both empty. Never guess one: no quote, no `behind`.\n\
 \n\
 Give calls that answer the same question the same type and field, and the same `value` wording where the answer \

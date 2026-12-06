@@ -425,21 +425,27 @@ Good facts (fact):\n\
 - \"The worker retries failed tasks at the next hourly cycle\" (a schedule)\n\
 - \"The outdated-SDK alert fires when outdated versions handle at least 20% of traffic\" (a threshold)\n\
 - \"Edits fail to save: the ORM cannot resolve the foreign key to the avatar table\" (a standing failure's cause)\n\
-- \"The MCP server logs each auth attempt with a has_header flag and a redacted token prefix\" (behaviour)\n\n\
+- \"The MCP server logs each auth attempt with a has_header flag and a redacted token prefix\" (behaviour)\n\
+- \"Staging monitors page through the on-call notifier\" (routing)\n\
+- \"lookup_by_email scans every org; the code marks it TODO: make this faster\" (a limitation the \
+code admits)\n\
+- \"Prod logs are kept for 21 days\" (a retention setting)\n\n\
 Not facts:\n\
-- \"p95 latency was 420 ms\", \"3 pods are running\", \"the deploy finished at 14:02\" (transient)\n\
+- \"p95 latency was 420 ms\", \"3 pods are running\", \"the deploy finished at 14:02\", \"prod logs only reach back to Nov 12\" (transient: a date \
+that moves with time)\n\
 - \"The agent grepped for the markers\", \"agent rolled back the monitor\" (action)\n\
 - \"GMAIL_FETCH_EMAILS fetches Gmail emails with a search query\", \"SLACK_SEARCH_MESSAGES searches Slack\" \
 (low_value: a tool's name for its obvious job)\n\
 - \"The doc says Q3 targets are 40 accounts\" (low_value: content the agent was handed)\n\
 - \"the plan's monthly credit allowance for the org\" (vague: names a setting without saying what it is)\n\
+- \"The team channel's id was identified\" (vague: says it was found, not what it is)\n\
 - \"The questionnaires appear to live in the shared drive\" (hedged)\n\n\
 If the candidate mixes a fact with the agent's action, judge the fact part.";
 const FACTUAL_CHOICES: [(&str, &str); 6] = [
     (
         "fact",
-        "A setting, limit, rule, mapping, schema, default, how a system behaves, or why something fails, stated \
-         plainly: it stays true until someone changes it on purpose.",
+        "A setting, limit, rule, mapping, routing, schema, default, how a system behaves, why something fails, or a \
+         limitation the code admits (a TODO or FIXME), stated plainly: it stays true until someone changes it on purpose.",
     ),
     (
         "transient",
