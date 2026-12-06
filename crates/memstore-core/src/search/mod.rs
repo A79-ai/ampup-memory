@@ -1444,7 +1444,9 @@ async fn recheck(
             let files = open_part(base, scope, Part::Files)
                 .await?
                 .map(|f| f.version().version);
+            // Handles from a session since replaced (an index was deleted meanwhile) are opened again.
             let same = files == o.files_version
+                && in_current_session(&[&o.open, &o.closed])
                 && (manifest == o.manifest_version || !parts_moved(base, scope, o).await?);
             same.then_some(manifest)
         }
@@ -1736,6 +1738,20 @@ pub(crate) fn fts_build(params: InvertedIndexParams) -> InvertedIndexParams {
         Some(limit) => params.memory_limit_mb((limit / 10) >> 20),
         None => params,
     }
+}
+
+/// Whether every handle in `parts` was opened in the shared session as it is now. A handle opened before
+/// [`new_caches`] replaced the session holds the old one, and with it everything the old one cached (up to the
+/// whole index cache), for as long as the handle is held. A re-check that took its handles before an index was
+/// deleted and compared them after found another scope's index unchanged, carried them on and published them: the
+/// old session stayed alive behind them, and the next delete's race could carry them again, so each delete could
+/// leave one more full index cache that nothing counted or freed. Re-checks open such handles again.
+pub(crate) fn in_current_session(parts: &[&Option<Dataset>]) -> bool {
+    let now = session();
+    parts
+        .iter()
+        .filter_map(|d| d.as_ref())
+        .all(|d| Arc::ptr_eq(&d.session(), &now))
 }
 
 /// Replace the shared session with an empty one: an index deleted for good (forgotten memory among it) must
@@ -6746,15 +6762,25 @@ mod index_tests {
 
         // Deleted for good, then rebuilt at the same path with other rows: the old caches answer nothing.
         // (In this test, not one of its own: a removal swaps the session other tests would compare.)
+        // A handle still held then (a re-check under way) is from the replaced session: a re-check opens it again.
+        let held = Some(opened[1].clone());
+        assert!(in_current_session(&[&held]));
         drop(opened);
         let before = session();
         remove_dir(&dir.display().to_string()).await.unwrap();
         assert!(!Arc::ptr_eq(&before, &session()), "the caches were kept");
+        assert!(
+            !in_current_session(&[&held, &None]),
+            "a handle from the replaced session passes as current"
+        );
+        drop((held, before));
         let uri = dir.join("a.lance").display().to_string();
         let (schema, b) = rows(1000, 10);
         let ds = append_rows(&uri, vec![b], schema).await.unwrap().unwrap();
         assert_eq!(ds.count_rows(None).await.unwrap(), 10);
-        let mut scan = open_ds(&uri).await.unwrap().scan();
+        let reopened = open_ds(&uri).await.unwrap();
+        assert!(in_current_session(&[&Some(reopened.clone())]));
+        let mut scan = reopened.scan();
         scan.full_text_search(lance_index::scalar::FullTextSearchQuery::new(
             "word7".into(),
         ))
