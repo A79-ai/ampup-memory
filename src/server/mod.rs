@@ -912,8 +912,7 @@ pub async fn serve_with(
                 if !st.writer.holds() {
                     continue;
                 }
-                let store = st.store.read().unwrap().clone();
-                sweep_train_log(&store, None).await;
+                sweep_train_log(&st, None).await;
             }
         });
     }
@@ -13660,6 +13659,8 @@ async fn directory_change(
         let purging = tokio::spawn(async move {
             let done =
                 crate::offboard::purge_team(&store, &actor, &org, &team, confirm.as_deref()).await;
+            // Not held through the training log's purge below: the store is replaced, and its caches go with it.
+            drop(store);
             let refused = done.as_ref().err().is_some_and(|e| {
                 e.downcast_ref::<crate::people::directory::Invalid>()
                     .is_some()
@@ -13724,6 +13725,8 @@ async fn directory_change(
                 )?;
             }
             let done = crate::offboard::clear_org(&store, &actor, &org, confirm.as_deref()).await;
+            // Not held through the training log's purge below: the store is replaced, and its caches go with it.
+            drop(store);
             // Nothing of what was there is served from this server's caches, nor kept in the training log: also
             // after a clear that stopped partway (run again, it finishes). Not after a refusal, which changed nothing.
             let refused = done.as_ref().err().is_some_and(|e| {
@@ -13779,8 +13782,10 @@ async fn directory_change(
             .await?;
             if !dry_run {
                 // This server's own caches of what was rewritten go with a fresh store, and the training log with it.
+                // The replaced store is let go of first: the sweep reads through the fresh one.
                 renew_store(&state);
-                sweep_train_log(&store, Some(&org)).await;
+                drop(store);
+                sweep_train_log(&state, Some(&org)).await;
             }
             Ok(done)
         });
@@ -13826,18 +13831,21 @@ async fn directory_change(
                 rules.as_deref(),
             )
             .await?;
-            sweep_train_log(&store, Some(org)).await;
+            sweep_train_log(state, Some(org)).await;
             return Ok(done);
         }
         if req["op"] != "purge_retracted" {
             let user = req["user"].as_str().unwrap_or_default();
+            // Not held through the forget: it replaces the store, and this one's caches go with it.
+            drop(store);
             return forget_user_for_good(state, &actor, user, org).await;
         }
         let org = org.ok_or_else(|| Invalid("which org?".into()))?;
         let done = crate::offboard::purge_retracted(&store, &actor, org).await?;
-        // This server's own caches of what was rewritten go with a fresh store.
+        // This server's own caches of what was rewritten go with a fresh store, which the sweep reads through.
         renew_store(state);
-        sweep_train_log(&store, Some(org)).await;
+        drop(store);
+        sweep_train_log(state, Some(org)).await;
         return Ok(done);
     }
     let deleting = match req["op"].as_str() {
@@ -14067,22 +14075,51 @@ async fn forget_user_for_good(
     let store = state.store.read().unwrap().clone();
     let done = crate::offboard::forget_user(&store, actor, user, org).await?;
     renew_store(state);
-    sweep_train_log(&store, org).await;
+    drop(store);
+    sweep_train_log(state, org).await;
     Ok(done)
 }
 
 /// Removes from the training log, if there is one, what the memory has just lost: the calls that read an episode or a
 /// run that is gone from `org` (every org with `None`). A failure is logged: the timer sweeps again.
-async fn sweep_train_log(store: &Store, org: Option<&str>) {
+async fn sweep_train_log(state: &State, org: Option<&str>) {
     if !crate::extract::train_log::enabled() {
         return;
     }
-    match crate::train_data::sweep(store, org).await {
+    // One pass at a time per org: each lists every marker of the org, and on a large org deletes sent one after
+    // another started passes faster than they finished, each holding its own list. A caller whose turn comes after a
+    // pass that began since it asked has had its sweep, as a search index re-check does (`search::recheck`).
+    let asked = Instant::now();
+    let turn = SWEEPS
+        .lock()
+        .unwrap()
+        .entry(org.unwrap_or_default().to_string())
+        .or_default()
+        .clone();
+    let mut last = turn.lock().await;
+    if last.is_some_and(|began| began >= asked) {
+        return;
+    }
+    let began = Instant::now();
+    // Each marker is checked through the store served then: a pass outlives the deletes sent after it on a large org,
+    // and one that held the store such a delete replaced kept that store's caches (its tables, decoded facts and
+    // visibility states) alive until it ended, one more store for every delete meanwhile.
+    let current = || (**state.store.read().unwrap()).clone();
+    match crate::train_data::sweep_with(&current, org).await {
         Ok(done) if done.purged > 0 => eprintln!("training log: purged {} calls", done.purged),
         Ok(_) => {}
         Err(e) => eprintln!("training log: sweep failed: {e:#}"),
     }
+    *last = Some(began);
 }
+
+/// Per org ("" for every org's), the turn of its training-log sweeps here, holding when the last pass that finished
+/// began ([`sweep_train_log`]).
+static SWEEPS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, SweepTurn>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// An org's sweep turn: when the last pass that finished began.
+type SweepTurn = Arc<tokio::sync::Mutex<Option<Instant>>>;
 
 /// Has the training log keep the calls of the orgs whose settings say so (`Settings::train_log`), as the directory
 /// stands now. A directory that can't be read leaves what was followed: before the first read, nobody's.

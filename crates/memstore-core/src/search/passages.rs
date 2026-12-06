@@ -1416,7 +1416,12 @@ async fn recheck(
     let version = files.as_ref().map(|f| f.version().version);
     let version_of = |d: &Option<Dataset>| d.as_ref().map(|d| d.version().version);
     let same = match &cached {
-        Some(o) if o.v2 == v2 && o.files_version == version => {
+        // Handles from a session since replaced are opened again, as for the facts index (`search::recheck`).
+        Some(o)
+            if o.v2 == v2
+                && o.files_version == version
+                && search::in_current_session(&[&o.passages, &o.occurrences]) =>
+        {
             o.manifest_version == manifest_version
                 || (version_of(&open(&r_uri).await?) == version_of(&o.passages)
                     && match &o_uri {
