@@ -13,7 +13,9 @@
 //! by one (2026-12-06), this question matched 47 of their calls; the three likelihood questions it replaces (will
 //! it hold a month, is it the person's own, is it private) matched 41, and dropped settings and limits as looked up
 //! or as statuses. On 252 facts from 19 sessions it kept 89 where those kept 107, the same verdicts on a second run,
-//! keeping the team's decisions and dropping more of what a session did.
+//! keeping the team's decisions and dropping more of what a session did. Told that customers' requirements, people's
+//! roles and the timing a team plans around are facts too (2026-12-06), it kept 97 of the 252, again the same on a
+//! second run, and 44 of the 48 reviewed calls: three settings the person had called vague were kept.
 //!
 //! The model only judges; nothing is rewritten. It is the decisions model on the route extraction takes
 //! ([`crate::decide::Decider::on_extraction_route`]), OpenAI's or OpenRouter's. Where that route has none (a Gemini
@@ -35,8 +37,11 @@ pub const FACT_CHOICES: [(&str, &str); 6] = [
     (
         "fact",
         "A setting, limit, rule, mapping, routing, schema, default, how a system or tool behaves, why something \
-         fails, a limitation the code admits (a TODO or FIXME), or a decision or convention the team holds to and \
-         its reason, stated plainly: it stays true until someone changes it on purpose.",
+         fails, a limitation the code admits (a TODO or FIXME), a decision or convention the team holds to and its \
+         reason, or how a feature is decided to work even before it is built. Beyond code too: what a customer or \
+         partner requires or was promised, who holds which role, terms or prices agreed, and the timing the team \
+         plans around (a renewal month, a buying season). Stated plainly: it stays true until someone changes it \
+         on purpose.",
     ),
     (
         "transient",
@@ -46,14 +51,15 @@ pub const FACT_CHOICES: [(&str, &str); 6] = [
     ),
     (
         "action",
-        "It says what the agent or person did, tried or plans to do next, not something about the system.",
+        "It says what the agent or person did, tried or plans to do next (a task, a step, a to-do), not something \
+         about the system, the work or the people in it.",
     ),
     (
         "low_value",
         "True but not worth keeping: which tool or endpoint name does an obvious thing, one record's ids a lookup by \
          name returns, text that was only handed over (a document's or message's content), or general knowledge \
-         about an outside product, company or market that anyone could look up, unless it is a limit or behaviour \
-         the team's own systems run into.",
+         about an outside product, company or market that anyone could look up, unless it is a limit or \
+         behaviour the team's own systems run into.",
     ),
     (
         "vague",
@@ -80,20 +86,26 @@ const FACT_EXAMPLES: &str = "Good facts (fact):\n\
 - \"The voice provider accepts a turn timeout of -1 or 1 to 300 seconds\" (a limit our system runs into)\n\
 - \"Campus outreach offers a free pilot before the placement drive, not a demo booking\" (a decision the team \
 holds to)\n\
-- \"Pull requests are opened by the agent and merged by a person\" (a convention)\n\n\
+- \"Pull requests are opened by the agent and merged by a person\" (a convention)\n\
+- \"Northwind requires a signed security questionnaire before its trial starts\" (a customer's requirement)\n\
+- \"Dana Ortiz runs procurement at Northwind\" (a role)\n\
+- \"Retail customers renew in January, so renewal outreach starts in October\" (timing the team plans around)\n\
+- \"The exporter will write one CSV per table, keeping column order\" (how a feature is decided to work)\n\n\
 Not facts:\n\
 - \"p95 latency was 420 ms\", \"3 pods are running\", \"the deploy finished at 14:02\", \"prod logs only reach back \
 to Nov 12\" (transient)\n\
 - \"PR 812 was merged after CI passed\", \"the branch was rebased onto main\", \"two lint errors were pre-existing\" \
 (transient: a status or one run)\n\
 - \"PR 640 moved the cache to Redis\" (transient: a change, told as what was done)\n\
-- \"The agent grepped for the markers\", \"we will add a URL box next\" (action)\n\
+- \"The agent grepped for the markers\", \"next: add the URL box and open a PR\" (action)\n\
+- \"Northwind's email asking for the questionnaire arrived this morning\" (transient: one event)\n\
 - \"GMAIL_FETCH_EMAILS fetches Gmail emails with a search query\" (low_value: a tool's name for its obvious job)\n\
 - \"The doc says Q3 targets are 40 accounts\" (low_value: content the agent was handed)\n\
 - \"The voice named Calm Narrator has id x8Kq2\", \"PR 812's branch is feat/search-ui\" (low_value or transient: one \
 record's ids)\n\
 - \"The team channel's id was identified\" (vague: says something was found, not what it is)\n\
 - \"The registrar sells domains at cost\" (low_value: general knowledge about an outside company)\n\
+- \"The work was done in repository acme/api\" (vague: says where, nothing about it)\n\
 - \"the plan's monthly credit allowance for the org\", \"The client has no fallback for a retired model\" (vague)\n\
 - \"The questionnaires appear to live in the shared drive\" (hedged)\n\n\
 If a statement mixes a fact with an action or a status, judge the fact part.";
