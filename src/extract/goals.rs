@@ -773,6 +773,18 @@ struct Prepared {
     prompts: Vec<String>,
 }
 
+/// What a session's record is told to leave out. A coding session says where its work stands at every turn and
+/// what the agent did; the code host and CI keep that, and it is out of date within days. Written down, it was most
+/// of what a session gave (6 in 10 facts from staging sessions, each then judged and dropped, [`super::worth`]).
+const SESSION_STATUS: &str = "This text is one session of a person working with an AI coding agent: what they \
+asked, and what the agent did and found. Most of it is the session's own progress. Don't write that down: whether \
+a pull request, branch, commit, deploy or job was opened, merged, pushed, rebased, passing or pending; a test or \
+check run and its counts; what the agent did, ran, edited, created or reported; what is still to do or planned \
+next; what is running where right now (a local server, a port, an open tab); which repository or folder the work \
+was in. Write down what stays true after the session: how a system or feature behaves and why, a setting or limit \
+and its value, a decision or convention and its reason, the cause found for a problem, and what was learned about \
+customers, partners and people (a requirement, a commitment, a role). A session with none of that gives no facts.";
+
 fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Prepared> {
     let units = offer
         .kind
@@ -853,8 +865,13 @@ fn prepare(offer: &Offer, ep: &Episode, listing: Option<&Listing>) -> Result<Pre
         ),
     };
     if offer.statements {
+        // A session's record is read under its type's instructions and what to leave out of it.
+        let instructions = match super::session_source(&ep.source) {
+            true => format!("{} {SESSION_STATUS}", offer.kind.instructions()),
+            false => offer.kind.instructions().to_string(),
+        };
         let frame = super::statements::Frame {
-            instructions: offer.kind.instructions(),
+            instructions: &instructions,
             when,
             day,
             guidance,
