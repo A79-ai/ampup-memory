@@ -2181,6 +2181,32 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     list("?org=acme", &carol, "sources").await;
     list("?org=acme&team=a1", &carol, "sources").await;
     list("?org=acme", &bob, "sources").await;
+    // Each of these listings is in its scope's file before anything below. Counting the files that name them isn't
+    // enough: her earlier reads wrote her into a1's file already, so the count can be met while her listing of a1
+    // still waits for the server's next write, and that write, landing after the forget below took her out of acme,
+    // would leave her out of a1.
+    let sources = json!({"op": "ls", "path": ["sources"]});
+    let listed = async |scope: &Scope, user: &str| {
+        let t = std::time::Instant::now();
+        loop {
+            let readers = store.recent_readers(scope).await.unwrap();
+            if readers
+                .iter()
+                .any(|r| r.user == user && r.reads.contains(&sources))
+            {
+                break;
+            }
+            assert!(
+                t.elapsed() < Duration::from_secs(30),
+                "{user}'s listing of {}'s sources isn't written down",
+                scope.namespace()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    listed(&acme, "carol@acme.com").await;
+    listed(&a1, "carol@acme.com").await;
+    listed(&acme, "bob@acme.com").await;
     let written = |user: &str, n: usize| {
         let t = std::time::Instant::now();
         while readers_with(user).len() != n {
