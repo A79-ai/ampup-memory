@@ -831,6 +831,38 @@ async fn an_org_s_schema_is_read_by_its_members_and_set_by_its_admins() {
     assert!(status == 403 || status == 404, "{status}: {got}");
     assert!(got.get("schema").is_none(), "{got}");
 
+    // What memory saved (`savings`, measured against the holdout, and `reuse`, the estimate from every person's
+    // reads) counts every person's sessions: acme's admin reads it, a member and an outsider don't.
+    for op in ["savings", "reuse"] {
+        let ask = |bearer: String| {
+            let s = s.clone();
+            async move {
+                let r = CLIENT
+                    .post(format!("{s}/browse"))
+                    .bearer_auth(bearer)
+                    .header("x-memstore-org", "acme")
+                    .body(json!({"op": op, "days": 7}).to_string())
+                    .send()
+                    .await
+                    .unwrap();
+                (
+                    r.status().as_u16(),
+                    r.json::<Value>().await.unwrap_or(Value::Null),
+                )
+            }
+        };
+        let (status, got) = ask(alice.clone()).await;
+        assert_eq!(status, 200, "acme's admin was refused {op}: {got}");
+        for (who, bearer) in [("a member", &bob), ("another org's admin", &gary)] {
+            let (status, got) = ask(bearer.clone()).await;
+            assert!(
+                (400..500).contains(&status),
+                "{who} read {op}: {status} {got}"
+            );
+            assert!(got.get("days").is_none(), "{who} read {op}: {got}");
+        }
+    }
+
     // The CLI, signed in with a key (a person's browser sign-in can't be scripted): the operator's reads and
     // sets; a file key in the org admin's name is refused.
     let file = dir.path().join("schema.json");

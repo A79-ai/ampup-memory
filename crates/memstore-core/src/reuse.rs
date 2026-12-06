@@ -86,8 +86,8 @@ impl Store {
         Ok(true)
     }
 
-    /// The size in bytes of each of `ids` committed on main; one not committed there (forgotten, deleted, never
-    /// committed), or whose body doesn't read, is left out.
+    /// The size in bytes of each of `ids` committed on main and not forgotten; one deleted, never committed,
+    /// forgotten ([`crate::FORGOTTEN`] its whole ACL) or whose body doesn't read is left out.
     pub async fn episode_sizes(
         &self,
         scope: &Scope,
@@ -99,7 +99,12 @@ impl Store {
         for b in self.rows(&ns, EPISODES).await?.rows.iter() {
             let (commit, id) = (strings(b, "commit_id"), strings(b, "episode_id"));
             for i in 0..b.num_rows() {
-                if ids.contains(&id[i]) && vis.committed.contains(&commit[i]) {
+                let forgotten = || {
+                    vis.acls
+                        .get(&id[i])
+                        .is_some_and(|a| !a.is_empty() && a.iter().all(|e| e == crate::FORGOTTEN))
+                };
+                if ids.contains(&id[i]) && vis.committed.contains(&commit[i]) && !forgotten() {
                     live.insert(id[i].clone());
                 }
             }
