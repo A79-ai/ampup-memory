@@ -693,6 +693,22 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     )
     .await;
 
+    // A message already past 30 days when it arrives is never read, and nobody held it: reads go on as before (in
+    // debug builds the visibility oracle checks the state made from the last one against a fresh build).
+    let late = seed(&store, &acme, "slack:C1:4.0", "xqlateslack", 100 * DAY).await;
+    until(
+        s,
+        "?org=acme",
+        &bob,
+        &[&late, &young],
+        "an aged message arriving late",
+        |r| {
+            r.as_ref()
+                .is_some_and(|r| !r.contains("xqlateslack") && r.contains("xqyoungslack"))
+        },
+    )
+    .await;
+
     // A message that turns 30 days old while the server runs goes on its own: nothing is written meanwhile.
     let cusp = seed(
         &store,
@@ -808,14 +824,16 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     let (ok, out, err) = memstore(&home, &["org", "purge", "acme"]);
     assert!(ok, "{out}{err}");
     let done: Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(done["purged"]["episodes"], 2, "{out}");
-    assert_eq!(done["purged"]["facts"], 4, "{out}");
+    // The old message, the cusp one and the one that arrived aged; their facts and the lens's.
+    assert_eq!(done["purged"]["episodes"], 3, "{out}");
+    assert_eq!(done["purged"]["facts"], 5, "{out}");
     // The proposal built on the old message went with it: its quoted value is in no file, and the inbox
     // doesn't list it.
     for t in [
         "xqoldslack",
         "xqlensold",
         "xqcuspslack",
+        "xqlateslack",
         "xqgovvalue",
         "xqscriptold",
         &old_fact,
@@ -870,7 +888,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
     for want in [
         "retention: slack:=30d slack:C-legal:=forever",
         "retention: slack:=1y slack:C-legal:=forever",
-        r#"purge retracted memory: {\"episodes\":2"#,
+        r#"purge retracted memory: {\"episodes\":3"#,
     ] {
         assert!(body.contains(want), "{want} not in acme's audit: {body}");
     }
