@@ -643,6 +643,7 @@ pub async fn serve_with(
     metrics.register_dir(store.directory_metrics());
     metrics.register(Box::new(crate::extract::MODEL_TOKENS.clone()));
     metrics.register(Box::new(crate::limits::UNATTRIBUTED.clone()));
+    metrics.register(Box::new(crate::limits::SPEND.clone()));
     metrics.register(Box::new(crate::extract::REFUSED_FACTS.clone()));
     metrics.register(Box::new(crate::extract::EXTRACTED_FACTS.clone()));
     metrics.register(Box::new(crate::search::embed_cache::LOOKUPS.clone()));

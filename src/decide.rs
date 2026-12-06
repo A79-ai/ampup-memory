@@ -277,6 +277,7 @@ impl Decider {
                 v["usage"]["prompt_tokens"].as_u64().unwrap_or_default()
                     + v["usage"]["completion_tokens"].as_u64().unwrap_or_default(),
             );
+            crate::limits::spent(&self.model, &v["usage"]);
             let latency_ms = started.elapsed().as_millis() as u64;
             // Routing's waits on this model follow how long it takes.
             crate::advice_route::heard(&self.model, started.elapsed());

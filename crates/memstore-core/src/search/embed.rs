@@ -774,6 +774,7 @@ async fn embed_api_in(
                         .or_else(|| out["usage"]["prompt_tokens"].as_u64())
                         .unwrap_or(0),
                 );
+                crate::limits::spent(model, &out["usage"]);
                 let data = out["data"]
                     .as_array()
                     .with_context(|| format!("{label}: no data in the reply"))?;
