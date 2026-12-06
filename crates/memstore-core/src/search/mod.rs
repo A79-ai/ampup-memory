@@ -3021,6 +3021,37 @@ pub(crate) fn through(
     out
 }
 
+/// Whether `scope`'s fact index has a build to finish: rows an interrupted update wrote wait for the files they are of
+/// to be marked ([`Progress`]), or the facts table holds at least a chunk ([`chunk_rows`]) of rows in files the index
+/// doesn't mark (dropped by an erasure, or its files replaced by a rewrite). Until it is done, searches scan the rows
+/// it lacks (31 to 65 s a search on a staging org of 650k facts), so housekeeping that holds the scope's index turn a
+/// long while (a prune) waits for it. Reads the progress, the index's marks and the table's metadata, not its rows.
+pub async fn build_waiting(store: &Store, scope: &Scope) -> Result<bool> {
+    let base = store.index_base();
+    let held = match open_part(base, scope, Part::Files).await? {
+        Some(f) => covered(&f).await?,
+        None => HashSet::new(),
+    };
+    // Progress naming only marked files is what an update left after marking them: nothing waits there.
+    let progress = Progress::load(&base_uri(base, scope)).await?;
+    if progress
+        .files()
+        .iter()
+        .any(|k| k != CARRIED && !held.contains(k))
+    {
+        return Ok(true);
+    }
+    let Some(rows) = store.fact_file_rows(scope).await? else {
+        return Ok(false);
+    };
+    let lacking: u64 = rows
+        .iter()
+        .filter(|(k, _)| !held.contains(*k))
+        .map(|(_, n)| *n)
+        .sum();
+    Ok(lacking >= chunk_rows() as u64)
+}
+
 /// The index's columns a row's identity is read from ([`fact_identities`]), with its data file.
 const FACT_IDENTITY: [&str; 19] = [
     "data_file",

@@ -2209,6 +2209,26 @@ pub async fn serve_with(
             tokio::time::sleep(every).await;
         }
     }));
+    // An index round as soon as this server holds the writer lease, not only at the refresh after it (the first
+    // refresh runs before the lease is taken, the next one `catalog_refresh` later): an update a process before it
+    // left unfinished (a deploy, a crash) goes on from its last recorded chunk (`search::Progress`) within a minute
+    // or so. Its turns wait out a holder that stopped without letting go (`writer::TTL`), which the refresh's 30 s
+    // waits take two rounds to. A round already under way (the refresh's) is let finish first. A worker only: its
+    // walk leaves out orgs being purged, while a serving server's round takes the scopes it serves when it starts,
+    // and one started this early would run under the deletes that follow a start (an org purge drops the index
+    // once, at its end, and fails on an update still writing there).
+    if state.role == Role::Worker {
+        let first = state.clone();
+        let wait = chrono::Duration::from_std(writer::TTL + Duration::from_secs(15))
+            .unwrap_or(chrono::Duration::seconds(75));
+        tokio::spawn(async move {
+            while !first.stopping.load(std::sync::atomic::Ordering::Acquire)
+                && !index_round(&first, wait)
+            {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
     anyhow::ensure!(
         !state.any_scope
             || (state.fixed() && ["127.0.0.1", "localhost", "::1"].contains(&bind.as_str())),
@@ -6663,15 +6683,26 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
             async move { rewarm.rewarm().await },
         ));
     }
+    // The index update follows in the background, one round at a time; a scope's turn held elsewhere is waited for
+    // 30 s, and tried again the next round.
+    index_round(state, chrono::Duration::seconds(30));
+    Ok(())
+}
+
+/// A round of index updates over the scopes this server indexes, in the background: only on the writer lease's
+/// holder and when no other round runs ([`Indexing`]), each scope's index turn waited for up to `wait`. Whether it
+/// started.
+fn index_round(state: &Arc<State>, wait: chrono::Duration) -> bool {
     // A worker's walk over the directory, kept across rounds (it remembers the scopes whose tables it has
     // completed).
     static WALK: std::sync::LazyLock<tokio::sync::Mutex<ScopeWalk>> =
         std::sync::LazyLock::new(Default::default);
     // Only the server that holds the writer lease updates the index: two updating it at once undo each
     // other's work (`writer`). The others read what it writes.
-    if state.writer.holds()
-        && let Some(turn) = Indexing::claim()
-    {
+    if !state.writer.holds() {
+        return false;
+    }
+    if let Some(turn) = Indexing::claim() {
         let mut scopes = vec![state.scope.clone()];
         scopes.extend(state.served.lock().unwrap().iter().cloned());
         scopes.dedup();
@@ -6698,7 +6729,7 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
                     let turn = writer::Turn::acquire(
                         &store,
                         &format!("index:{scope}"),
-                        chrono::Utc::now() + chrono::Duration::seconds(30),
+                        chrono::Utc::now() + wait,
                     )
                     .await?;
                     let indexed = turn.store(&store);
@@ -6747,8 +6778,9 @@ async fn refresh(state: &Arc<State>) -> Result<()> {
             }
             drop(turn);
         });
+        return true;
     }
-    Ok(())
+    false
 }
 
 async fn handle(
