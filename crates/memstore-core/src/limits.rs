@@ -243,17 +243,19 @@ pub static UNATTRIBUTED: LazyLock<prometheus::IntCounter> = LazyLock::new(|| {
     .unwrap()
 });
 
-/// What model calls cost in US dollars, by org (`_system` for none), model and who bills it: `router` for what the
-/// router (OpenRouter) charges on its own credits, `byok` for what the provider charges on the deployment's own key
-/// attached to the router account. Read from each reply's `usage` ([`spent`]). Served on `/metrics` as
+/// What model calls cost in US dollars, by org (`_system` for none), model, activity and who bills it. The activity
+/// is the work the call was made for, as [`crate::loads::caller`] names it: a background loop's name (`extract`,
+/// `dream`, `advice_learn`, `compile`, …), `request` for a request's own work, `other` outside both. `billed` is
+/// `router` for what the router (OpenRouter) charges on its own credits, `byok` for what the provider charges on the
+/// deployment's own key attached to the router account. Read from each reply's `usage` ([`spent`]). Served on `/metrics` as
 /// `memstore_model_spend_usd_total`.
 pub static SPEND: LazyLock<prometheus::CounterVec> = LazyLock::new(|| {
     prometheus::CounterVec::new(
         prometheus::Opts::new(
             "memstore_model_spend_usd_total",
-            "US dollars model calls cost, by org, model and who bills it (router credits, or byok: the provider on our own key)",
+            "US dollars model calls cost, by org, model, activity (the loop or request it was for) and who bills it (router credits, or byok: the provider on our own key)",
         ),
-        &["org", "model", "billed"],
+        &["org", "model", "activity", "billed"],
     )
     .unwrap()
 });
@@ -263,15 +265,20 @@ pub static SPEND: LazyLock<prometheus::CounterVec> = LazyLock::new(|| {
 /// A reply without a cost (another API, or a cached reply) counts nothing.
 pub fn spent(model: &str, usage: &Value) {
     let org = crate::usage::org_or_system(crate::log_org::current().as_deref());
+    let activity = crate::loads::caller();
     if let Some(c) = usage["cost"].as_f64().filter(|c| *c > 0.0) {
-        SPEND.with_label_values(&[&org, model, "router"]).inc_by(c);
+        SPEND
+            .with_label_values(&[&org, model, activity, "router"])
+            .inc_by(c);
     }
     if usage["is_byok"].as_bool() == Some(true)
         && let Some(c) = usage["cost_details"]["upstream_inference_cost"]
             .as_f64()
             .filter(|c| *c > 0.0)
     {
-        SPEND.with_label_values(&[&org, model, "byok"]).inc_by(c);
+        SPEND
+            .with_label_values(&[&org, model, activity, "byok"])
+            .inc_by(c);
     }
 }
 
