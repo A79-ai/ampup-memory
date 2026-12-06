@@ -100,8 +100,8 @@ If a statement mixes a fact with an action or a status, judge the fact part.";
 
 /// It tells what is private.
 const PRIVATE: &str = "This statement reveals private money or ownership matters of a named person or company \
-    (salary or pay, equity or ownership shares, a cap table), or health. (Secrets never reach here: the hooks \
-    redact them.)";
+    (salary or pay, equity or ownership shares, a cap table), or health. (Secrets are not judged here: a \
+    session's hooks redact them before it is sent.)";
 /// [`PRIVATE`] this likely or more drops a fact.
 const PRIVATE_AT: f64 = 0.85;
 
@@ -317,7 +317,11 @@ async fn chatted(ex: &Extractor, facts: &[(Kind, String)]) -> Vec<Why> {
         let listed: String = part
             .iter()
             .enumerate()
-            .map(|(i, (kind, said))| format!("{}. ({}) {said}\n", i + 1, kind_label(*kind)))
+            // One line each: a statement's own line breaks can't start another's numbered line.
+            .map(|(i, (kind, said))| {
+                let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!("{}. ({}) {said}\n", i + 1, kind_label(*kind))
+            })
             .collect();
         let prompt = format!(
             "Statements written down for a team's long-term memory, each marked with where it came from: (session) \
@@ -418,7 +422,7 @@ pub async fn keeping_round(
     };
     read.into_iter()
         .zip(verdicts)
-        .map(|((episode, _, facts), verdict)| {
+        .map(|((episode, kind, facts), verdict)| {
             let total = facts.len();
             let mut dropped: std::collections::BTreeMap<String, usize> = Default::default();
             let kept: Vec<Fact> = facts
@@ -432,14 +436,17 @@ pub async fn keeping_round(
                     }
                 })
                 .collect();
-            if kept.len() < total {
-                let why: Vec<String> = dropped.iter().map(|(w, n)| format!("{n} {w}")).collect();
-                eprintln!(
-                    "extract {episode}: kept {} of {total} facts as worth keeping ({})",
-                    kept.len(),
+            let why: Vec<String> = dropped.iter().map(|(w, n)| format!("{n} {w}")).collect();
+            eprintln!(
+                "extract {episode} ({}): kept {} of {total} facts as worth keeping ({})",
+                kind_label(kind),
+                kept.len(),
+                if why.is_empty() {
+                    "none dropped".into()
+                } else {
                     why.join(", ")
-                );
-            }
+                }
+            );
             kept
         })
         .collect()

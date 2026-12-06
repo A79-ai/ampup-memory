@@ -2044,8 +2044,32 @@ pub(super) async fn run(
                 .buffer_unordered(ex.parallel(*PARALLEL))
                 .collect()
                 .await;
-            // Oldest first: an email's repeat of an item merges into the one the earliest email opened.
+            // A pull request, issue or commit says much that is true for an hour: only what is judged a fact is
+            // kept, as from a session's record ([`super::worth`]).
             let mut results = results;
+            let judged: Vec<(usize, super::worth::Kind)> = (0..results.len())
+                .filter(|&i| results[i].2.is_ok())
+                .filter_map(|i| super::worth::Kind::of(&results[i].0.source, false).map(|k| (i, k)))
+                .collect();
+            if !judged.is_empty() {
+                let read = judged
+                    .iter()
+                    .map(|&(i, kind)| {
+                        let facts = match &mut results[i].2 {
+                            Ok(found) => std::mem::take(&mut found.facts),
+                            Err(_) => vec![],
+                        };
+                        (results[i].0.episode_id.clone(), kind, facts)
+                    })
+                    .collect();
+                let kept = super::worth::keeping_round(ex, scope, read).await;
+                for ((i, _), facts) in judged.into_iter().zip(kept) {
+                    if let Ok(found) = &mut results[i].2 {
+                        found.facts = facts;
+                    }
+                }
+            }
+            // Oldest first: an email's repeat of an item merges into the one the earliest email opened.
             results.sort_by(|a, b| {
                 (a.0.occurred_at, &a.0.episode_id).cmp(&(b.0.occurred_at, &b.0.episode_id))
             });
