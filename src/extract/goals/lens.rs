@@ -229,8 +229,10 @@ pub struct DryRun {
     pub never_read: usize,
     /// What the lens reads: named by the connector, in the schema's sources, a kind extraction reads.
     pub selected: usize,
-    /// Of `selected`, those with a decision under the lens's key already (read, skipped or failed).
+    /// Of `selected`, those with a decision under the lens's key already (read or failed), or skipped by the judge
+    /// that judges now ([`Judge::skip_key`]): `skipped` of them.
     pub decided: usize,
+    pub skipped: usize,
     /// Of the undecided, those the filter's terms keep from the episode's head.
     pub kept_by_filter: usize,
     /// The undecided the filter didn't keep: left to the relevance judgement (step 3).
@@ -254,6 +256,16 @@ pub struct DryRun {
     /// The episodes selected, for counting those two lenses of one team both select.
     #[serde(skip)]
     pub selected_ids: HashSet<String>,
+    /// The judge's version, and of the episodes it was asked about (an even spread of those left to judge): how many,
+    /// how many it found relevant, and how many it gave no answer for.
+    pub judge: Option<String>,
+    pub judged: usize,
+    pub judged_relevant: usize,
+    pub judged_unanswered: usize,
+    pub judge_usd: f64,
+    /// Each episode judged: its id, source, the text the judge read (its head) and the likelihood it gave.
+    #[serde(skip)]
+    pub judged_episodes: Vec<(String, String, String, Option<f64>)>,
 }
 
 /// The first two `:`-separated segments of a source (`slack:acme`, `hubspot:deal`): how the dry run groups them.
@@ -263,16 +275,24 @@ fn family(source: &str) -> String {
 
 /// Counts what `lens` would read in `org`, and estimates what reading it costs from `sample` bodies at most. Reads
 /// the episodes' heads, the lens key's decisions and the sampled bodies; writes nothing.
+#[allow(clippy::too_many_arguments)]
 pub async fn dry_run(
     store: &Store,
     org: &Scope,
     ready: &Ready,
     ex: &Extractor,
+    judge: Option<&Judge>,
     sample: usize,
+    judge_sample: usize,
     price: Option<(f64, f64)>,
 ) -> Result<DryRun> {
     let heads = store.current_episodes(org).await?;
-    let decided: HashSet<String> = store.extracted(org, &ready.key).await?;
+    let mut decided: HashSet<String> = store.extracted(org, &ready.key).await?;
+    let skipped: HashSet<String> = match judge {
+        Some(j) => store.extracted(org, &j.skip_key(&ready.key)).await?,
+        None => HashSet::new(),
+    };
+    decided.extend(skipped.iter().cloned());
     let mut out = DryRun {
         lens: ready.lens.id.clone(),
         name: ready.lens.name.clone(),
@@ -307,6 +327,7 @@ pub async fn dry_run(
         *families.entry(family(&ep.source)).or_default() += 1;
         if decided.contains(&ep.episode_id) {
             out.decided += 1;
+            out.skipped += skipped.contains(&ep.episode_id) as usize;
         } else {
             if ready.filter_keeps(ep) {
                 out.kept_by_filter += 1;
@@ -371,6 +392,9 @@ pub async fn dry_run(
         }
     }
     out.sampled = n;
+    if let Some(j) = judge.filter(|_| judge_sample > 0) {
+        judge_some(store, org, ready, ex, j, &to_read, judge_sample, &mut out).await?;
+    }
     if n > 0 {
         let scale = to_read.len() as f64 / n as f64;
         out.input_tokens = (tin as f64 * scale) as u64;
@@ -380,6 +404,70 @@ pub async fn dry_run(
         });
     }
     Ok(out)
+}
+
+/// Asks `judge` about `n` of the episodes left to judge in `to_read` (an even spread, oldest to newest), and records
+/// each answer in `out`. Writes nothing.
+#[allow(clippy::too_many_arguments)]
+async fn judge_some(
+    store: &Store,
+    org: &Scope,
+    ready: &Ready,
+    ex: &Extractor,
+    judge: &Judge,
+    to_read: &[&Episode],
+    n: usize,
+    out: &mut DryRun,
+) -> Result<()> {
+    let left: Vec<&Episode> = to_read
+        .iter()
+        .copied()
+        .filter(|e| !ready.filter_keeps(e))
+        .collect();
+    let step = (left.len() / n.max(1)).max(1);
+    let picked: Vec<&Episode> = left.iter().step_by(step).take(n).copied().collect();
+    let bodies = store
+        .episode_bodies(org, picked.iter().map(|e| e.episode_id.clone()).collect())
+        .await?;
+    let mut asked: Vec<(&Episode, String)> = vec![];
+    for head in picked {
+        let Some(body) = bodies.get(&head.episode_id) else {
+            continue;
+        };
+        let ep = Episode {
+            body: body.clone(),
+            ..head.clone()
+        };
+        let Some(kind) = episode_types::of(&ep) else {
+            continue;
+        };
+        let Ok(offer) = Offer::new(ex, &ready.schema, &ready.contract, kind) else {
+            continue;
+        };
+        if !offer.kind.uses_model() {
+            continue;
+        }
+        if let Some(t) = judged_text(&offer, &ep) {
+            asked.push((head, t));
+        }
+    }
+    let usd0 = judge.usd();
+    let texts: Vec<String> = asked.iter().map(|(_, t)| t.clone()).collect();
+    let answers = judge.relevance(ready, &texts).await;
+    out.judge = Some(judge.version().to_string());
+    for ((ep, text), p) in asked.into_iter().zip(answers) {
+        out.judged += 1;
+        match p {
+            Some(p) if p >= RELEVANT_AT => out.judged_relevant += 1,
+            Some(_) => {}
+            None => out.judged_unanswered += 1,
+        }
+        let head: String = text.chars().take(JUDGE_CHARS).collect();
+        out.judged_episodes
+            .push((ep.episode_id.clone(), ep.source.clone(), head, p));
+    }
+    out.judge_usd = judge.usd() - usd0;
+    Ok(())
 }
 
 /// The lenses in a file: one lens, a list of them, or a team as the console's `GET /orgs/:org/teams/:team` gives it
@@ -429,6 +517,14 @@ pub struct LensRun {
     pub engine_read: usize,
     pub read_by_earlier_lens: usize,
     pub failed: usize,
+    /// The relevance judgement ([`Judge`]): its version, episodes it found relevant (read) and those it skipped
+    /// (recorded under [`Judge::skip_key`]), those it gave no answer for (left undecided), and what it cost.
+    pub judge: Option<String>,
+    pub kept_by_judge: usize,
+    pub skipped: usize,
+    pub unjudged: usize,
+    pub kept_by_filter: usize,
+    pub judge_usd: f64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub usd: Option<f64>,
@@ -439,12 +535,127 @@ pub struct LensRun {
 /// What one offer of a batch writes: the offer, the facts it kept, and the episodes it read.
 type OfferWrites = (Arc<Offer>, Vec<Fact>, Vec<Extraction>);
 
+/// What a lens asks of an episode its filter didn't keep, about the episode's text (the state): whether the team
+/// would want any of it remembered. Followed by the team, its goals and the fact types it keeps. The first wording
+/// ("text only about other teams' work holds nothing") scored relevant sales calls 0.23 to 0.49 (recall 0.62 at 0.5,
+/// though it ranked them well, AUC 0.88): one thing the team keeps is enough, whatever else the text is about.
+const RELEVANT: &str = "The text in the state holds at least one thing this team would want remembered for what it \
+    keeps track of (below). One such thing is enough, however much of the text is about something else. Count \
+    anything said by or about a customer, prospect, partner, competitor, deal, commitment, decision, plan, problem \
+    or piece of work that what the team keeps track of names. Only text with nothing at all of that (an automated \
+    notice, a newsletter, small talk, or work wholly outside what the team keeps track of) holds nothing for it.";
+
+/// How likely the judge must find an episode relevant ([`RELEVANT`]) for the lens to read it. Set on the first
+/// calibration sample (staging, 200 episodes labelled blind): low, as a wrong skip loses facts and a wrong keep costs
+/// only a read; checked on a fresh sample before use.
+pub const RELEVANT_AT: f64 = 0.3;
+
+/// How much of an episode's text, as extraction renders it, the judge reads: the head of a long call or thread.
+const JUDGE_CHARS: usize = 16_000;
+
+/// Between a lens's key and the judge's version in the key a skip is recorded under ([`Judge::skip_key`]).
+pub const SKIP: &str = "~skip:";
+
+/// The relevance judgement: a decisions model asked, per episode, whether the lens's team would want anything in it.
+/// Its version names the question, the bar and the model, so a skip one judge recorded is judged again by another.
+pub struct Judge {
+    decider: crate::decide::Decider,
+    version: String,
+}
+
+impl Judge {
+    pub fn new(decider: crate::decide::Decider) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            RELEVANT,
+            RELEVANT_AT.to_bits(),
+            JUDGE_CHARS,
+            decider.model(),
+        )
+            .hash(&mut h);
+        let version = format!("j2-{:08x}", h.finish() as u32);
+        Judge { decider, version }
+    }
+
+    /// The decisions model on the route extraction takes: the org's episodes go nowhere extraction doesn't send them.
+    pub fn from_env() -> Result<Option<Self>> {
+        Ok(crate::decide::Decider::on_extraction_route()?.map(Self::new))
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// The key this judge records `key`'s skips under: an episode it skipped is decided for this judge only.
+    pub fn skip_key(&self, key: &str) -> String {
+        format!("{key}{SKIP}{}", self.version)
+    }
+
+    /// What the judge has spent, in dollars, as the API reports it.
+    pub fn usd(&self) -> f64 {
+        self.decider.spent().1
+    }
+
+    /// How likely each of `texts` (an episode's rendered text) holds something for `ready`'s team; `None` where the
+    /// model gave no answer or its request failed: such an episode stays undecided, never skipped.
+    pub async fn relevance(&self, ready: &Ready, texts: &[String]) -> Vec<Option<f64>> {
+        let question = format!(
+            "{RELEVANT} The team: {}. What it keeps track of: {}. The kinds of facts it keeps: {}.",
+            ready.lens.name,
+            ready.lens.goals.trim(),
+            ready.types.join(", ")
+        );
+        futures::stream::iter(texts.iter().enumerate())
+            .map(|(i, text)| {
+                let question = question.clone();
+                async move {
+                    let mut t = text.as_str();
+                    if let Some((at, _)) = t.char_indices().nth(JUDGE_CHARS) {
+                        t = &t[..at];
+                    }
+                    let asked = vec![(
+                        "relevant".to_string(),
+                        crate::decide::Question::Likely(question),
+                    )];
+                    let p = match self.decider.decide(&serde_json::json!(t), asked).await {
+                        Ok(a) => a.get("relevant").map(|a| a.likely()),
+                        Err(e) => {
+                            eprintln!("lens {}: the judge failed: {e:#}", ready.lens.id);
+                            None
+                        }
+                    };
+                    (i, p)
+                }
+            })
+            .buffer_unordered(*PARALLEL)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .fold(vec![None; texts.len()], |mut out, (i, p)| {
+                out[i] = p;
+                out
+            })
+    }
+}
+
+/// An episode's text as extraction reads it under `offer`, for the judge; `None` where its type can't read it (the
+/// extraction records that failure).
+fn judged_text(offer: &Offer, ep: &Episode) -> Option<String> {
+    let units = offer.kind.read_units(ep).ok()?;
+    Some(episode_types::render(&units))
+}
+
 /// Reads with `ready` the org episodes it selects that it hasn't decided, newest first, a batch at a time, and
 /// commits each batch's facts, tagged for `team`, with its decisions under the lens's key ([`Ready::key`]): a run
 /// that stops resumes where it stopped, and a second run decides nothing. An episode one of `earlier` (the keys of
 /// the team's lenses before this one) decided is recorded as decided without a read. Offered the team's schema laid
 /// over the org's, which is also what its facts are checked against at commit: where both declare a predicate, the
-/// org's definition stands in both. No relevance judgement yet: every selected episode is read.
+/// org's definition stands in both. An episode the filter doesn't keep is read only if `judge` finds it relevant;
+/// one it skips is recorded under its skip key, one it gives no answer for stays undecided. With no judge, every
+/// selected episode is read. An earlier lens's skips don't take an episode from this one: each lens judges by its
+/// own goals.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     store: &Store,
     org: &Scope,
@@ -452,6 +663,7 @@ pub async fn run(
     ready: &Ready,
     earlier: &[String],
     ex: &Extractor,
+    judge: Option<&Judge>,
     opts: &RunOpts,
 ) -> Result<LensRun> {
     let tag = crate::lens_tag(team)
@@ -470,9 +682,15 @@ pub async fn run(
         lens: ready.lens.id.clone(),
         key: ready.key.clone(),
         tag: tag.clone(),
+        judge: judge.map(|j| j.version().to_string()),
         ..Default::default()
     };
     let mut decided: HashSet<String> = store.extracted(org, &ready.key).await?;
+    let skip_key = judge.map(|j| j.skip_key(&ready.key));
+    if let Some(k) = &skip_key {
+        decided.extend(store.extracted(org, k).await?);
+    }
+    let usd0 = judge.map(Judge::usd).unwrap_or_default();
     let mut taken: HashSet<String> = HashSet::new();
     for k in earlier.iter().filter(|k| **k != ready.key) {
         taken.extend(store.extracted(org, k).await?);
@@ -501,6 +719,7 @@ pub async fn run(
             .collect();
         let mut reads: Vec<Extraction> = vec![];
         let mut jobs: Vec<(Episode, Arc<Offer>)> = vec![];
+        let mut down: Option<String> = None;
         let decide = |id: &str, facts: i64| Extraction {
             episode_id: id.to_string(),
             extractor: ready.key.clone(),
@@ -552,6 +771,45 @@ pub async fn run(
             }
             jobs.push((ep, offer));
         }
+        // The relevance judgement, for what the filter didn't keep.
+        let mut skips: Vec<Extraction> = vec![];
+        if let Some(j) = judge {
+            let (ask, keep): (Vec<_>, Vec<_>) = jobs
+                .into_iter()
+                .partition(|(ep, _)| !ready.filter_keeps(ep));
+            out.kept_by_filter += keep.len();
+            jobs = keep;
+            let (texts, unreadable): (Vec<_>, Vec<_>) = ask
+                .into_iter()
+                .map(|(ep, o)| (judged_text(&o, &ep), ep, o))
+                .partition(|(t, _, _)| t.is_some());
+            // Unreadable by its type: extraction records the failure.
+            jobs.extend(unreadable.into_iter().map(|(_, ep, o)| (ep, o)));
+            let asked: Vec<String> = texts.iter().map(|(t, _, _)| t.clone().unwrap()).collect();
+            let answers = j.relevance(ready, &asked).await;
+            let none = !answers.is_empty() && answers.iter().all(Option::is_none);
+            for ((_, ep, o), p) in texts.into_iter().zip(answers) {
+                match p {
+                    Some(p) if p >= RELEVANT_AT => {
+                        out.kept_by_judge += 1;
+                        jobs.push((ep, o));
+                    }
+                    Some(_) => {
+                        out.skipped += 1;
+                        skips.push(Extraction {
+                            extractor: skip_key.clone().unwrap(),
+                            ..decide(&ep.episode_id, 0)
+                        });
+                    }
+                    None => out.unjudged += 1,
+                }
+            }
+            if none {
+                down = Some(
+                    "the judge (a decisions model) gave no answer for a whole batch".to_string(),
+                );
+            }
+        }
         let listing = Listing::for_offers(store, org, MAIN, jobs.iter().map(|(_, o)| &**o)).await;
         let listing = listing.as_ref();
         let results: Vec<(Episode, Arc<Offer>, Result<super::Found>)> = futures::stream::iter(jobs)
@@ -564,7 +822,6 @@ pub async fn run(
             .await;
         // Per offer (an episode type), as each is checked against what it offered.
         let mut by_offer: BTreeMap<String, OfferWrites> = BTreeMap::new();
-        let mut down = None;
         for (ep, o, r) in results {
             match r {
                 Ok(found) => {
@@ -618,6 +875,12 @@ pub async fn run(
                 .commit_lens_extracted(org, lens, "decided", &[], &reads, None)
                 .await?;
         }
+        if !skips.is_empty() {
+            store
+                .commit_lens_extracted(org, lens, "skipped", &[], &skips, None)
+                .await?;
+        }
+        out.judge_usd = judge.map(Judge::usd).unwrap_or_default() - usd0;
         let (i, o) = ex.usage();
         (out.input_tokens, out.output_tokens) = (i - in0, o - out0);
         out.usd = spend(out.input_tokens, out.output_tokens);
@@ -625,7 +888,7 @@ pub async fn run(
             out.stopped = Some(why);
             break;
         }
-        if let (Some(max), Some(usd)) = (opts.max_usd, out.usd)
+        if let (Some(max), Some(usd)) = (opts.max_usd, out.usd.map(|u| u + out.judge_usd))
             && usd >= max
         {
             out.stopped = Some(format!("the budget: ${usd:.2} of ${max:.2}"));
