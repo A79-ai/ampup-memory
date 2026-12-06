@@ -4306,6 +4306,93 @@ fn cites_of(filter: &Filter) -> Option<&Cited> {
     }
 }
 
+/// Rows `range` of `b`, a facts batch as the table cache holds it, decoded. A batch the cache let go of some columns of
+/// is read from the rows it keeps ([`crate::fact_rows::shed_rows`]): a slice of one has neither.
+fn decode_range(
+    b: &RecordBatch,
+    sources: &str,
+    range: std::ops::Range<usize>,
+) -> Vec<(String, Fact)> {
+    match crate::fact_rows::shed_rows(b) {
+        Some(rows) => rows[range]
+            .iter()
+            .map(|(c, f)| (c.to_string(), Fact::clone(f)))
+            .collect(),
+        None => crate::decode_facts(&b.slice(range.start, range.len()), sources),
+    }
+}
+
+/// `step` over each [`crate::cpu::STEP_ROWS`] rows of `batches` (facts batches, as the table cache holds them), each
+/// of its outputs handed to `each`. The steps run off the async workers, one after another ([`crate::cpu::run`]), and
+/// each one's outputs are handed to `each` here before the next starts: what is held is one step's outputs, never
+/// every row decoded, and a caller dropped meanwhile (its request gone) stops after the step under way. The unindexed
+/// tail of a scope is all of its facts while its index is missing or rebuilt (615k on one org); a tail of one step's
+/// rows or fewer, the usual, is gone over here at once.
+async fn each_step<T: Send + 'static>(
+    batches: Vec<RecordBatch>,
+    step: impl Fn(&RecordBatch, std::ops::Range<usize>) -> Vec<T> + Send + Sync + 'static,
+    mut each: impl FnMut(T),
+) {
+    let rows = crate::cpu::STEP_ROWS;
+    let total: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if total <= rows {
+        for b in &batches {
+            step(b, 0..b.num_rows()).into_iter().for_each(&mut each);
+        }
+        return;
+    }
+    // Said when a caller goes away before the scan ends: how far it got.
+    struct Abandoned {
+        total: usize,
+        done: usize,
+        started: std::time::Instant,
+    }
+    impl Drop for Abandoned {
+        fn drop(&mut self) {
+            if self.done < self.total {
+                eprintln!(
+                    "memstore: a scan of {} unindexed fact rows stopped after {} rows ({} ms): its caller went away",
+                    self.total,
+                    self.done,
+                    self.started.elapsed().as_millis()
+                );
+            }
+        }
+    }
+    let mut progress = Abandoned {
+        total,
+        done: 0,
+        started: std::time::Instant::now(),
+    };
+    let step = Arc::new(step);
+    for b in batches {
+        let n = b.num_rows();
+        for start in (0..n).step_by(rows) {
+            let end = (start + rows).min(n);
+            let (b, step) = (b.clone(), step.clone());
+            let out = crate::cpu::run(move || step(&b, start..end)).await;
+            out.into_iter().for_each(&mut each);
+            progress.done += end - start;
+        }
+    }
+}
+
+/// [`each_step`] over the rows of `batches` decoded, those `pick` picks (and as it gives them).
+async fn each_picked<T: Send + 'static>(
+    batches: Vec<RecordBatch>,
+    sources: &'static str,
+    pick: impl Fn(String, Fact) -> Option<T> + Send + Sync + 'static,
+    each: impl FnMut(T),
+) {
+    let step = move |b: &RecordBatch, range| {
+        decode_range(b, sources, range)
+            .into_iter()
+            .filter_map(|(commit, f)| pick(commit, f))
+            .collect()
+    };
+    each_step(batches, step, each).await
+}
+
 /// Every fact row matching `filter`, as (commit id, fact), before visibility filtering: from the
 /// index (the filter as a prefilter, served by its scalar indexes) for files it holds that are
 /// still current, and from the unindexed tail in memory. With `history`, superseded rows (the
@@ -4427,15 +4514,21 @@ pub async fn scan_each(
             }
         }
     }
-    for (_, rows) in &tail {
-        for b in rows.iter() {
-            for (commit, f) in crate::decode_facts(b, "source_episodes") {
-                if (history || f.valid_to.is_none()) && filter.matches(&f) {
-                    each(commit, f);
-                }
-            }
-        }
-    }
+    let batches: Vec<RecordBatch> = tail
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().cloned())
+        .collect();
+    drop(tail);
+    let filter = filter.clone();
+    each_picked(
+        batches,
+        "source_episodes",
+        move |commit, f| {
+            ((history || f.valid_to.is_none()) && filter.matches(&f)).then_some((commit, f))
+        },
+        |(commit, f)| each(commit, f),
+    )
+    .await;
     crate::phases::mark("fact tail read");
     Ok(())
 }
@@ -4485,15 +4578,34 @@ pub async fn newest_versions(
     let index = open_cached(store, scope).await?;
     let multi = index.multi_keys().await?;
     let (_, tail) = store.fact_files(scope, &index.held).await?;
+    // Of the keys asked, those with rows the index doesn't hold, found off the async workers ([`each_step`]): the
+    // tail is every fact while the index is missing.
+    let asked: Arc<HashSet<u64>> = Arc::new(
+        keys.iter()
+            .map(|(e, p)| key_hash(&Key::Entity(e, p).text()))
+            .collect(),
+    );
     let mut unindexed = HashSet::new();
-    for (_, rows) in &tail {
-        for b in rows.iter() {
-            let (e, p) = (crate::strings(b, "entity"), crate::strings(b, "predicate"));
-            for i in 0..b.num_rows() {
-                unindexed.insert(key_hash(&Key::Entity(&e[i], &p[i]).text()));
-            }
-        }
-    }
+    let batches: Vec<RecordBatch> = tail
+        .iter()
+        .flat_map(|(_, rows)| rows.iter().cloned())
+        .collect();
+    drop(tail);
+    let step = move |b: &RecordBatch, range: std::ops::Range<usize>| {
+        let b = b.slice(range.start, range.len());
+        let (e, p) = (
+            crate::strings(&b, "entity"),
+            crate::strings(&b, "predicate"),
+        );
+        (0..b.num_rows())
+            .map(|i| key_hash(&Key::Entity(&e[i], &p[i]).text()))
+            .filter(|h| asked.contains(h))
+            .collect()
+    };
+    each_step(batches, step, |h| {
+        unindexed.insert(h);
+    })
+    .await;
     let mut by_pred: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
     for (e, p) in keys {
         let h = key_hash(&Key::Entity(e, p).text());
@@ -5257,6 +5369,17 @@ pub fn bounded(mut misses: Vec<Miss>) -> Vec<Miss> {
     misses
 }
 
+/// How many of a query's words (`q_stems`, as the full-text index holds them) a fact's text holds.
+fn stems_matched(fact: &Fact, q_stems: &HashSet<String>) -> usize {
+    stems(&format!(
+        "{} {}",
+        fact_text(&fact.entity, &fact.predicate, &fact.value),
+        fact.quote.as_deref().unwrap_or_default()
+    ))
+    .intersection(q_stems)
+    .count()
+}
+
 /// A fact search taking this many ms logs its phases, as a passage search does (`AMPUP_MEMORY_RANK_SLOW_MS`).
 const SLOW_FACT_MS: f32 = 1_000.0;
 
@@ -5381,15 +5504,7 @@ async fn ranked(
         {
             return None;
         }
-        Some(
-            stems(&format!(
-                "{} {}",
-                fact_text(&fact.entity, &fact.predicate, &fact.value),
-                fact.quote.as_deref().unwrap_or_default()
-            ))
-            .intersection(&q_stems)
-            .count(),
-        )
+        Some(stems_matched(fact, &q_stems))
     };
     // A fact the principal may see, found by a keyword ranking (with its score there, and which one) or by
     // vector (with its distance), or both. Preparation is shared across lists for the same physical row.
@@ -5703,11 +5818,30 @@ async fn ranked(
             slow.mark("files");
             // The unindexed tail's embeddings (below), started now rather than after the index lists: the tail
             // cache usually holds them (`warm`), and when it doesn't they cost the query's embedding wait at most.
-            let tail_facts: Vec<(String, Fact)> = tail
+            // A tail too large to embed is found by keyword only, and gone over at the end, off the async workers
+            // ([`each_picked`]): never all decoded at once here.
+            let tail_rows: usize = tail
                 .iter()
                 .flat_map(|(_, rows)| rows.iter())
-                .flat_map(|b| crate::decode_facts(b, "source_episodes"))
-                .collect();
+                .map(RecordBatch::num_rows)
+                .sum();
+            let (tail_facts, big_tail): (Vec<(String, Fact)>, Vec<RecordBatch>) =
+                match tail_rows > TAIL_EMBED_MAX {
+                    false => (
+                        tail.iter()
+                            .flat_map(|(_, rows)| rows.iter())
+                            .flat_map(|b| crate::decode_facts(b, "source_episodes"))
+                            .collect(),
+                        vec![],
+                    ),
+                    true => (
+                        vec![],
+                        tail.iter()
+                            .flat_map(|(_, rows)| rows.iter().cloned())
+                            .collect(),
+                    ),
+                };
+            drop(tail);
             let tail_vecs = match tail_facts.len() {
                 0 => None,
                 n if n > TAIL_EMBED_MAX => None,
@@ -5837,6 +5971,7 @@ async fn ranked(
                 index,
                 current,
                 tail_facts,
+                big_tail,
                 tail_vecs,
                 keyword,
                 by_keyword,
@@ -5845,7 +5980,17 @@ async fn ranked(
             ))
         }
     );
-    let (index, current, tail_facts, tail_vecs, keyword, by_keyword, mut fetched, scorers) = found?;
+    let (
+        index,
+        current,
+        tail_facts,
+        big_tail,
+        tail_vecs,
+        keyword,
+        by_keyword,
+        mut fetched,
+        scorers,
+    ) = found?;
     let (q_vec, by_vector, vector_rows, distances) = vector_side?;
     // Per part, the keyword scores of the rows only vector lists found (None where the any-terms query doesn't match).
     let mut scores: Vec<Option<HashMap<u64, Option<f32>>>> = vec![None; fetched.len()];
@@ -6073,6 +6218,37 @@ async fn ranked(
                 true,
             );
         }
+    }
+    // A tail too large to embed (every fact, while the index is missing): by keyword only, so only its facts sharing a
+    // word with the query count. Those are picked off the async workers ([`each_picked`]), with the filter, and only
+    // they are checked against what this reader may see, here, as `prepare` checks them.
+    if !big_tail.is_empty() {
+        let (q_stems, only) = (Arc::new(q_stems.clone()), filter.cloned());
+        let pick = move |commit: String, fact: Fact| {
+            if only.as_ref().is_some_and(|flt| !flt.matches(&fact)) {
+                return None;
+            }
+            let matched = stems_matched(&fact, &q_stems);
+            (matched > 0).then_some((commit, fact, matched))
+        };
+        each_picked(
+            big_tail,
+            "source_episodes",
+            pick,
+            |(commit, fact, matched)| {
+                if vis.allows(&commit, &fact, who, valid_at) {
+                    consider(
+                        std::borrow::Cow::Owned(fact),
+                        &commit,
+                        matched,
+                        Some((0, 0.0)),
+                        None,
+                        true,
+                    );
+                }
+            },
+        )
+        .await;
     }
     slow.mark("tail");
     settle(&mut newest, &mut looked_up).await?;
