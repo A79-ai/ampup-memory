@@ -188,6 +188,18 @@ ampup-memory workspace gc                                   # delete those past 
 | `ampup-memory audit [--org o] [--since 7d] [--kind k] [--json]` | The audit log. |
 | `ampup-memory keys new\|revoke` | Keys in a keys file: admin keys, and a single-scope server's (an org's keys: `apikey`). |
 
+## Personal mode
+
+One person's memory on their own machine, reached from all of their devices and apps: [personal.md](personal.md).
+
+| Command | What it does |
+|---|---|
+| `ampup-memory personal init [--dir DIR] [--port P] [--keyed-port K] [--model M]` | Set personal mode up and start the engine with a keyed port. |
+| `ampup-memory personal status\|doctor [--dir DIR]` | How it is; checks, each with its fix. |
+| `ampup-memory personal backup\|restore …` | Encrypted backups with the engine stopped, and restoring one into an empty directory. |
+| `ampup-memory personal origins add\|remove\|list` | The browser extensions the engine lets in. |
+| `ampup-memory front`, `connect`, `devices`, `ca`, `held` | The public door, pairing apps and laptops, the home network's CA, approving what apps write. |
+
 ## Maintenance and checks
 
 | Command | What it does |

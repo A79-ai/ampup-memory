@@ -468,7 +468,7 @@ pub fn serve(flags: ServeFlags) -> Result<()> {
     }
     let keyed = c.keyed_port.ok_or_else(|| {
         anyhow!(
-            "front.json names no keyed port for the engine: set personal mode up (the personal server's `init` \
+            "front.json names no keyed port for the engine: set personal mode up (`ampup-memory personal init` \
              starts the engine with one and saves it there)"
         )
     })?;
