@@ -80,6 +80,15 @@ async fn answers(store: &Store, scope: &Scope) -> Result<HashSet<String>> {
 
 /// Removes from the log what the memory has forgotten, in `org` (every org with `None`).
 pub async fn sweep(store: &Store, org: Option<&str>) -> Result<Swept> {
+    sweep_with(&|| store.clone(), org).await
+}
+
+/// [`sweep`], checking each marker through the store `current` gives at the time: a server's sweep outlives the
+/// stores it replaces after deletes meanwhile, and holding one for a whole sweep kept its caches alive with it.
+pub async fn sweep_with(
+    current: &(dyn Fn() -> Store + Send + Sync),
+    org: Option<&str>,
+) -> Result<Swept> {
     let mut done = Swept::default();
     let mut answered: HashMap<Scope, Option<HashSet<String>>> = HashMap::new();
     let mut first_unknown: Option<String> = None;
@@ -94,11 +103,12 @@ pub async fn sweep(store: &Store, org: Option<&str>) -> Result<Swept> {
             done.dangling += 1;
             continue;
         }
+        let store = current();
         let alive: Result<bool> = match m.kind.as_str() {
-            "episode" => episode_alive(store, &m.scope, &m.id, &m.acl).await,
+            "episode" => episode_alive(&store, &m.scope, &m.id, &m.acl).await,
             "run" => {
                 if !answered.contains_key(&m.scope) {
-                    let a = answers(store, &m.scope).await.ok();
+                    let a = answers(&store, &m.scope).await.ok();
                     answered.insert(m.scope.clone(), a);
                 }
                 match &answered[&m.scope] {
