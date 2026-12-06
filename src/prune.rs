@@ -82,6 +82,9 @@ const SAMPLES: usize = 10;
 const PLAN_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// How soon the sweep looks again at a scope whose fact index had a build to finish ([`crate::search::build_waiting`]).
 const BUILD_RECHECK: Duration = Duration::from_secs(5 * 60);
+/// The longest the sweep leaves a scope for its fact index build: a build that keeps failing, or that erasures keep
+/// starting over, doesn't put the prune off for good.
+const BUILD_WAIT_MAX: Duration = Duration::from_secs(6 * 3600);
 
 /// Where a prune records what it retired for one set of readers: `dream/prune/<key>`, a hash of the versions and
 /// when (never an episode's id: a key naming one counts as citing it, [`cited`]).
@@ -1355,6 +1358,8 @@ pub async fn expire(store: &Store, scope: &Scope) -> Result<usize> {
 }
 
 static LOOKED: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> = LazyLock::new(Default::default);
+/// Since when the sweep has left each scope for its fact index build ([`BUILD_WAIT_MAX`]).
+static WAITED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
 
 /// The server's step for `scope` (its session sweep, every minute, on the writer): at most once a day a scope, a
 /// plan in the background, logged as counts and ids, and applied where pruning is on ([`Mode`], the scope's
@@ -1395,12 +1400,22 @@ pub fn sweep(store: &Store, scope: &Scope) {
             // A fact index with a build to finish goes first: an apply holds the scope's index turn throughout (52
             // minutes on a staging org after a restart, its interrupted fact index build waiting all that while and
             // every search scanning the facts it lacked). Pruning saves storage; it can wait for the next look.
-            if on && matches!(crate::search::build_waiting(&store, &scope).await, Ok(true)) {
+            let since = WAITED.lock().unwrap().get(&key).copied();
+            if on
+                && since.is_none_or(|s| s.elapsed() < BUILD_WAIT_MAX)
+                && matches!(crate::search::build_waiting(&store, &scope).await, Ok(true))
+            {
+                WAITED
+                    .lock()
+                    .unwrap()
+                    .entry(key.clone())
+                    .or_insert_with(Instant::now);
                 eprintln!(
                     "prune {scope}: left for later: its fact index has a build to finish first"
                 );
                 return Ok(true);
             }
+            WAITED.lock().unwrap().remove(&key);
             // A plan reads every older version of a scope's notes: one heavy job at a time.
             let _turn = crate::priority::heavy_turn().await;
             let p = plan(&store, &scope).await?;
