@@ -45,7 +45,13 @@ pub enum Question {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
     Likely(f64),
-    Choice { choice: String, confidence: f64 },
+    /// `confidence` is the API's (how far the choice stands above the next); `probability` the choice's own, where
+    /// the API gives each option's (else the confidence).
+    Choice {
+        choice: String,
+        confidence: f64,
+        probability: f64,
+    },
 }
 
 impl Answer {
@@ -59,7 +65,7 @@ impl Answer {
 
     /// Whether this is `option`, chosen with at least `min` confidence.
     pub fn chose(&self, option: &str, min: f64) -> bool {
-        matches!(self, Answer::Choice { choice, confidence } if choice == option && *confidence >= min)
+        matches!(self, Answer::Choice { choice, confidence, .. } if choice == option && *confidence >= min)
     }
 }
 
@@ -277,6 +283,7 @@ impl Decider {
                 v["usage"]["prompt_tokens"].as_u64().unwrap_or_default()
                     + v["usage"]["completion_tokens"].as_u64().unwrap_or_default(),
             );
+            crate::limits::spent(&self.model, &v["usage"]);
             let latency_ms = started.elapsed().as_millis() as u64;
             // Routing's waits on this model follow how long it takes.
             crate::advice_route::heard(&self.model, started.elapsed());
@@ -315,9 +322,20 @@ impl Decider {
                 let answer = match a["type"].as_str() {
                     Some("noul") => a["noul"].as_f64().map(Answer::Likely),
                     Some("predicate") => a["probability"].as_f64().map(Answer::Likely),
-                    Some("choice") => a["choice"].as_str().map(|c| Answer::Choice {
-                        choice: c.to_string(),
-                        confidence: a["confidence"].as_f64().unwrap_or_default(),
+                    Some("choice") => a["choice"].as_str().map(|c| {
+                        let confidence = a["confidence"].as_f64().unwrap_or_default();
+                        let probability = a["probabilities"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|p| p["value"] == c)
+                            .and_then(|p| p["probability"].as_f64())
+                            .unwrap_or(confidence);
+                        Answer::Choice {
+                            choice: c.to_string(),
+                            confidence,
+                            probability,
+                        }
                     }),
                     _ => None,
                 };

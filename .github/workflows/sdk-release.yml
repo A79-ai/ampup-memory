@@ -1,0 +1,134 @@
+name: SDK release
+
+# The Python and TypeScript clients in sdk/, published as `ampup-memory` to PyPI and to npm.
+# - A merge to main that touches sdk/ publishes the next version: the newest published one's patch plus one, or the
+#   packages' own version when the PR raised it above that (bump both sdk/python/pyproject.toml and
+#   sdk/typescript/package.json for a minor or major release). The run writes the version into the packages it builds;
+#   the files in the repository keep the last version a PR set.
+# - A tag `sdk-vX.Y.Z` pushed by an admin publishes X.Y.Z, which both packages must already say.
+# - Dispatched on any other branch, it builds and checks without publishing.
+# .github/scripts/sdk-version.sh decides which.
+#
+# Each package is built, installed into a clean environment and imported before anything is uploaded. Both registries
+# take the upload through trusted publishing, with no token: PyPI and npm each trust this workflow in the
+# `sdk-release` environment (the project's publisher settings on pypi.org and npmjs.com), and that environment admits
+# main and sdk-v* tags only. npm adds provenance. Neither registry takes a version twice (both jobs skip what is
+# already there), so a re-run of a failed publish job publishes the same version. A merge's release is not tagged:
+# release tags are admins' alone (the repository's tag ruleset), and the version script reads the registries instead.
+on:
+  push:
+    branches: [main]
+    paths: ["sdk/**"]
+    tags: ["sdk-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sdk-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      publish: ${{ steps.version.outputs.publish }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      # Every sdk-v* tag: the version script counts them with the registries' versions.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Version
+        id: version
+        run: .github/scripts/sdk-version.sh "$GITHUB_REF" >> "$GITHUB_OUTPUT"
+      - name: Python package
+        run: |
+          python3 -m venv "$RUNNER_TEMP/build"
+          "$RUNNER_TEMP/build/bin/pip" install --quiet build
+          "$RUNNER_TEMP/build/bin/python" -m build --outdir dist/python sdk/python
+          python3 -m venv "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check/bin/pip" install --quiet dist/python/*.whl
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/check/bin/python" -I -c '
+          import ampup_memory
+          from ampup_memory import AmpUpMemory, AmpUpMemoryError, micros
+          AmpUpMemory("http://127.0.0.1:1", None).close()
+          print("imported", ampup_memory.__name__, sorted(ampup_memory.__all__))'
+      - name: TypeScript package
+        run: |
+          cd sdk/typescript
+          npm ci
+          npm run build
+          mkdir -p ../../dist/npm
+          npm pack --pack-destination ../../dist/npm
+          check="$RUNNER_TEMP/npm-check"
+          mkdir -p "$check" && cd "$check"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/dist/npm/*.tgz
+          node --input-type=module -e '
+          import { AmpUpMemory, AmpUpMemoryError, micros } from "ampup-memory";
+          new AmpUpMemory("http://127.0.0.1:1", null);
+          console.log("imported ampup-memory", typeof AmpUpMemoryError, micros(new Date(0)));'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sdk-dist
+          path: dist/
+          retention-days: 7
+
+  pypi:
+    name: Publish ampup-memory to PyPI
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: sdk-release
+    permissions:
+      contents: read
+      id-token: write # trusted publishing
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: sdk-dist
+          path: dist
+      # v1.14 or newer: its twine reads the Metadata-Version 2.5 that current hatchling writes.
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/python/
+          skip-existing: true
+
+  npm:
+    name: Publish ampup-memory to npm
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: sdk-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: sdk-dist
+          path: dist
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      # Trusted publishing needs npm 11.5.1 or newer.
+      - run: npm install --global npm@11.21.2 && npm --version
+      - name: Publish
+        run: |
+          tgz=$(ls dist/npm/*.tgz)
+          ver=$(tar -xOzf "$tgz" package/package.json | node -p 'JSON.parse(require("fs").readFileSync(0)).version')
+          if npm view "ampup-memory@$ver" version >/dev/null 2>&1; then
+            echo "::notice::ampup-memory $ver is on npm already"
+            exit 0
+          fi
+          npm publish "$tgz" --access public --provenance

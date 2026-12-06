@@ -7,7 +7,10 @@
 //! - `schema`: the fact tables that fit how the agents use each connector, with example rows from real calls, an
 //!   email address in them kept to its domain;
 //! - `questions`: for each of the connectors' costly calls, what the agent took from its answer, as a type and field
-//!   with the question it answered and a quote that shows it.
+//!   with the question it answered and a quote that shows it;
+//! - `check`: for each candidate fact a Memory Replay took from those answers (the question and the fact), whether
+//!   it is one: the decisions model keeps only what it judges a fact, not transient, the agent's own action, not worth keeping or
+//!   a guess ([`crate::extract::worth::facts_factual`]). No chat model is asked.
 //!
 //! The caller sends only the repeats (`items`: what its sessions went back for, each with its id and first sample)
 //! and a model by name; the prompt is this server's ([`crate::hook::index::notes_prompt`], the same text `claude -p`
@@ -57,6 +60,10 @@ pub(super) const MAX_ITEMS: usize = 40;
 const MAX_FEEDBACK: usize = 150;
 const MAX_CONNECTORS: usize = 10;
 const MAX_QUESTIONS: usize = 60;
+const MAX_CHECKS: usize = 120;
+/// Candidates a check may ask for each of a person's calls of the day: each is its own decisions request, so a check
+/// of [`MAX_CHECKS`] counts as six calls, not one.
+const CHECKS_PER_CALL: usize = 20;
 /// The repeats' JSON, at most this many characters.
 const MAX_BODY: usize = 200_000;
 
@@ -67,6 +74,7 @@ enum Task {
     Feedback,
     Schema,
     Questions,
+    Check,
 }
 
 /// What a call asks: the task, its items and the model.
@@ -181,6 +189,16 @@ fn questions_answer() -> Shape {
     Obj(vec![("labels", Shape::list(MAX_QUESTIONS, label))])
 }
 
+/// A candidate fact the check reads: the question its call answered, and the fact.
+fn check_item() -> Shape {
+    use Shape::*;
+    Obj(vec![
+        ("id", Text(12)),
+        ("question", Text(300)),
+        ("fact", Text(300)),
+    ])
+}
+
 /// The feedback answer's shape.
 fn feedback_answer() -> Shape {
     use Shape::*;
@@ -234,9 +252,10 @@ impl Ask {
             "feedback" => Task::Feedback,
             "schema" => Task::Schema,
             "questions" => Task::Questions,
+            "check" => Task::Check,
             t => {
                 return Err(format!(
-                    "task is notes, feedback, schema or questions, not {t}"
+                    "task is notes, feedback, schema, questions or check, not {t}"
                 ));
             }
         };
@@ -249,6 +268,7 @@ impl Ask {
             Task::Feedback => MAX_FEEDBACK,
             Task::Schema => MAX_CONNECTORS,
             Task::Questions => MAX_QUESTIONS,
+            Task::Check => MAX_CHECKS,
         };
         if items.len() > most {
             return Err(format!("at most {most} items a call"));
@@ -266,6 +286,7 @@ impl Ask {
             let shape = match task {
                 Task::Feedback => feedback_item(),
                 Task::Questions => question_item(),
+                Task::Check => check_item(),
                 _ => connector_item(),
             };
             // Only what the prompt names, cut to size, and each item numbered here: nothing else reaches the model.
@@ -316,21 +337,32 @@ fn max_per_day() -> usize {
 static CALLS: LazyLock<Mutex<HashMap<String, Vec<std::time::Instant>>>> =
     LazyLock::new(Default::default);
 
-/// Takes one of `who`'s calls of the day (in any scope), or says why there is none left.
-pub(super) fn take(who: &Principal) -> Result<(), String> {
+impl Ask {
+    /// The calls of the day it counts as: one, or for a check one per [`CHECKS_PER_CALL`] candidates.
+    pub(super) fn calls(&self) -> usize {
+        match self.task {
+            Task::Check => self.items.len().div_ceil(CHECKS_PER_CALL).max(1),
+            _ => 1,
+        }
+    }
+}
+
+/// Takes `n` of `who`'s calls of the day (in any scope), or says why there aren't that many left.
+pub(super) fn take(who: &Principal, n: usize) -> Result<(), String> {
     let day = std::time::Duration::from_secs(86_400);
     let mut calls = CALLS.lock().unwrap();
     let mine = calls.entry(who.user().to_string()).or_default();
     mine.retain(|t| t.elapsed() < day);
     let max = max_per_day();
-    if mine.len() >= max {
+    if mine.len() + n > max {
         return Err(format!(
             "{} has had index notes written {max} times today, the most a day: run index again tomorrow, or \
              write them through your own Claude Code (--notes-with claude)",
             who.user()
         ));
     }
-    mine.push(std::time::Instant::now());
+    let now = std::time::Instant::now();
+    mine.extend(std::iter::repeat_n(now, n));
     Ok(())
 }
 
@@ -394,12 +426,38 @@ fn mask_strings(v: &mut Value) {
 /// Answers the call: notes (`{notes, model, tokens: {in, out}, cost_usd}`), or a feedback or schema answer
 /// (`{answer, model, tokens, cost_usd}`).
 pub(super) async fn run(ask: Ask) -> Result<Value> {
+    if ask.task == Task::Check {
+        let facts: Vec<(String, String)> = ask
+            .items
+            .iter()
+            .map(|i| {
+                (
+                    i["question"].as_str().unwrap_or_default().to_string(),
+                    i["fact"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        let Some(said) = crate::extract::worth::facts_factual(&facts).await else {
+            return Err(super::ToolError(
+                "no decisions model is configured on this server to check facts".into(),
+            )
+            .into());
+        };
+        let checks: Vec<Value> = ask
+            .items
+            .iter()
+            .zip(said)
+            .map(|(i, (keep, choice, p))| json!({"id": i["id"], "keep": keep, "judged": choice, "p": p}))
+            .collect();
+        return Ok(json!({"answer": {"checks": checks}, "model": "decisions",
+                         "tokens": {"in": 0, "out": 0}, "cost_usd": null}));
+    }
     let Some(cx) = Extractor::from_env()? else {
         return Err(super::ToolError("no model is configured on this server".into()).into());
     };
     let cx = cx.with_model(ask.model);
     match ask.task {
-        Task::Notes => {}
+        Task::Notes | Task::Check => {}
         Task::Feedback => {
             let (v, o) = answer(
                 &cx,
