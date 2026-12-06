@@ -265,6 +265,7 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
         extractor: "lens:sales_email@v7".into(),
         facts: 1,
         tokens: None,
+        usd: None,
     };
     store
         .commit_lens_extracted(&acme, "sales_email@v7", "test", &[lensed], &[read], None)
@@ -657,6 +658,7 @@ async fn an_org_retracts_its_own_episodes_and_nobody_elses() {
         extractor: "extract:test".into(),
         facts,
         tokens: None,
+        usd: None,
     };
     store
         .commit_extracted(

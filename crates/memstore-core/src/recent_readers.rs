@@ -70,7 +70,7 @@ pub fn bounded(mut readers: Vec<RecentReader>) -> Vec<RecentReader> {
 impl Store {
     /// The scope's facts table, for where its file is, loaded now (a handle read before a delete, a clear or a purge
     /// of the scope would name files those took away): none when the scope has no facts table any more.
-    async fn readers_table(&self, ns: &str) -> Result<Option<iceberg::table::Table>> {
+    pub(crate) async fn readers_table(&self, ns: &str) -> Result<Option<iceberg::table::Table>> {
         if !self.has_facts_table(ns).await? {
             return Ok(None);
         }

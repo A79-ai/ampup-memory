@@ -159,6 +159,25 @@
     outline: none;
     box-shadow: var(--focus);
   }
+  /* What reuse saved (the admins'): one panel over the two, its figures side by side. */
+  .hm-saved {
+    margin-bottom: var(--s5);
+  }
+  .hm-saved-figs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--s4);
+    align-items: end;
+  }
+  .hm-saved-figs > div {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+    min-width: 0;
+  }
+  .hm-saved-figs .hm-fig {
+    font-size: 1.25rem;
+  }
   /* Two panels under the figures: where this week's facts came from, and the sources by their newest. */
   .hm-panels {
     display: grid;
@@ -393,7 +412,8 @@
     font-size: var(--t-sm);
   }
   @media (max-width: 600px) {
-    .hm-stats {
+    .hm-stats,
+    .hm-saved-figs {
       grid-template-columns: minmax(0, 1fr);
     }
   }

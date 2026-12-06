@@ -721,6 +721,7 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         extractor: "lens:a1_notes@v1".into(),
         facts: 1,
         tokens: None,
+        usd: None,
     };
     store
         .commit_lens_extracted(&acme, "a1_notes@v1", "test", &[lensed], &[read], None)

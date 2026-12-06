@@ -105,7 +105,7 @@ pub struct Reader<'a> {
 
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
 /// `other`, never the caller's own text. `home` and `scopes` the server answers itself; the rest [`run`] does.
-const OPS: [&str; 14] = [
+const OPS: [&str; 15] = [
     "home",
     "scopes",
     "facts",
@@ -119,6 +119,7 @@ const OPS: [&str; 14] = [
     "branches",
     "schema",
     "savings",
+    "reuse",
     "landing",
 ];
 
@@ -197,6 +198,21 @@ pub async fn run(
                     .ok_or_else(|| bad("days is a whole number of days, 1 to 365"))?,
             };
             crate::savings::run(store, session.scope(), days).await
+        }
+        // What memory saved by being reused, as an estimate (`crate::fact_reuse`): every person's reads, so the
+        // memory's admins alone.
+        "reuse" => {
+            if !reader.every_session {
+                return Err(bad("only this memory's admins read what it saved"));
+            }
+            let days = match &req["days"] {
+                Value::Null => 30,
+                v => v
+                    .as_u64()
+                    .filter(|d| (1..=crate::fact_reuse::KEEP_DAYS as u64).contains(d))
+                    .ok_or_else(|| bad("days is a whole number of days, 1 to 35"))?,
+            };
+            crate::fact_reuse::run(store, session.scope(), days).await
         }
         // What it learned, lesson by lesson, with where each came from and where it was served (`/lessons`).
         "lessons" => crate::lessons::run(store, session, reader, req).await,

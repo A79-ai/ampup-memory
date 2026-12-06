@@ -87,6 +87,7 @@ pub mod notes_dream;
 #[cfg(feature = "control-plane")]
 #[rustfmt::skip] // its files aren't in the public repository, where rustfmt would look for them and fail
 pub mod onboard;
+pub mod fact_reuse;
 pub mod people;
 pub mod pii;
 pub mod preflight;

@@ -88,9 +88,34 @@ export interface HomeSummary {
   schema?: { types: number };
 }
 
+/** One group of reads in `/browse {op: "reuse"}` (`asked`: what agents asked for; `recall`: what hooks served). */
+interface ReuseSum {
+  reads: number;
+  facts_served: number;
+  facts_used: number;
+  episodes: number;
+  episode_uses: number;
+  reread_tokens: number;
+  reread_usd: number | null;
+  extraction_usd: number | null;
+  saved_usd: number | null;
+}
+
+/** `/browse {op: "reuse"}` (the memory's admins): what reuse saved over the window, an estimate. */
+interface Reuse {
+  days: number;
+  read_as: string;
+  asked: ReuseSum;
+  recall: ReuseSum;
+  extraction: { usd_per_fact: number | null; facts_unpriced: number; since_days: number };
+}
+
 /** How many times Home asks again for a part still worked out (an ask that failed included), before it leaves it
  * out. */
 const ASK_AGAIN = 5;
+
+/** The days the reuse panel counts back over: as Home's chart. */
+const REUSE_DAYS = 30;
 
 /**
  * The parts Home asks for, each in a read of its own, all at once: what Home or the page around it shows (the lessons
@@ -419,6 +444,9 @@ export function Home({
     }),
   );
   const activity = activityGot.data;
+  // What reuse saved (the admins'): its own read, not a Home part, so a server without it only leaves the panel out.
+  const reuseGot = useGot(key, admin, () => browse<Reuse>({ op: "reuse", days: REUSE_DAYS }, sel));
+  const reuse = reuseGot.data;
   const proposalsGot = useGot(key, each && can.review, () => review.proposals(sel));
   const proposals = proposalsGot.data;
   // Only the count: one conflict and the total.
@@ -633,6 +661,8 @@ export function Home({
             )}
           </div>
 
+          {admin && reuse && <Saved r={reuse} />}
+
           <div className="hm-panels">
             <section className="hm-panel" aria-labelledby="hm-month">
               <h2 className="hm-panel-h" id="hm-month">
@@ -755,6 +785,72 @@ function DreamSummary({ list, href }: { list: DreamList; href: HrefOf }) {
         </a>
       )}
     </div>
+  );
+}
+
+/** Dollars as Home shows them: to the cent, or to two significant digits under one. */
+function usd(n: number): string {
+  const a = Math.abs(n);
+  const sign = n < 0 ? "\u2212" : "";
+  // Under a cent (a new memory's first days): its first two digits that aren't zero, not a rounded $0.00.
+  const digits = a > 0 && a < 0.01 ? Math.min(6, 1 - Math.floor(Math.log10(a))) : 2;
+  return `${sign}$${a.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: digits })}`;
+}
+
+/**
+ * What reuse saved in the window: the episodes agents didn't read again (their text at a reading model's input list
+ * price), less what extracting the facts they were served cost. An estimate, said so beside it; a hook's recall apart.
+ */
+function Saved({ r }: { r: Reuse }) {
+  const a = r.asked;
+  const how =
+    `An estimate: each episode a served fact came from, counted once per person and day, priced as ${r.read_as} ` +
+    `would read it at list price, less what extracting each fact served cost (averaged over the last ` +
+    `${r.extraction.since_days} days). Not a comparison with sessions without memory.`;
+  return (
+    <section className="hm-panel hm-saved" aria-labelledby="hm-saved" title={how}>
+      <h2 className="hm-panel-h" id="hm-saved">
+        Saved by reuse
+        <span className="hm-when">last {r.days} days · estimate</span>
+      </h2>
+      {a.reads === 0 ? (
+        <p className="hm-quiet-line">No agent has been served facts yet: once they are, what that saved shows here</p>
+      ) : (
+        <>
+          <div className="hm-saved-figs">
+            <div>
+              <span className="hm-stat-label">Saved</span>
+              <span className="hm-n">{a.saved_usd == null ? "\u2014" : usd(a.saved_usd)}</span>
+            </div>
+            <div>
+              <span className="hm-stat-label">Re-reading avoided</span>
+              <span className="hm-fig">{a.reread_usd == null ? "\u2014" : usd(a.reread_usd)}</span>
+              <span className="hm-note">
+                {a.reread_tokens.toLocaleString()} tokens across {a.episode_uses.toLocaleString()} reads of{" "}
+                {a.episodes.toLocaleString()} {a.episodes === 1 ? "episode" : "episodes"}
+              </span>
+            </div>
+            <div>
+              <span className="hm-stat-label">Extraction</span>
+              <span className="hm-fig">
+                {a.extraction_usd == null || r.extraction.usd_per_fact == null
+                  ? "not measured yet"
+                  : usd(-a.extraction_usd)}
+              </span>
+              <span className="hm-note">
+                {a.facts_used.toLocaleString()} {a.facts_used === 1 ? "fact" : "facts"} used, from{" "}
+                {a.reads.toLocaleString()} {a.reads === 1 ? "search" : "searches"}
+              </span>
+            </div>
+          </div>
+          {r.recall.reads > 0 && (
+            <p className="hm-foot">
+              Hooks also recalled {r.recall.facts_served.toLocaleString()} facts unasked; not counted as saved.
+            </p>
+          )}
+        </>
+      )}
+    </section>
   );
 }
 

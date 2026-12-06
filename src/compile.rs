@@ -1171,6 +1171,7 @@ pub async fn run_with(
             extractor: id.clone(),
             facts: n,
             tokens: None,
+            usd: None,
         };
         // Not compile sources (or documents): recorded, so later runs don't look at them again.
         let (mine, other): (Vec<Episode>, Vec<Episode>) = todo

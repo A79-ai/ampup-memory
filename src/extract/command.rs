@@ -320,6 +320,7 @@ pub async fn ask(cli: &Cli, model: &str, prompt: &str, quick: bool) -> Result<Va
     let out = String::from_utf8_lossy(&out);
     let err = String::from_utf8_lossy(&err);
     let clip = |s: &str| s.trim().chars().take(400).collect::<String>();
+    let mut list_cost: Option<f64> = None;
     let (text, read, wrote) = match cli {
         Cli::Claude(_) => {
             let v: Value = serde_json::from_str(out.trim()).map_err(|_| {
@@ -342,6 +343,8 @@ pub async fn ask(cli: &Cli, model: &str, prompt: &str, quick: bool) -> Result<Va
             }
             let u = &v["usage"];
             let n = |k: &str| u[k].as_u64().unwrap_or(0);
+            // What Claude Code says the run cost at list price (on a subscription, nothing is billed per call).
+            list_cost = v["total_cost_usd"].as_f64();
             (
                 v["result"].as_str().unwrap_or_default().to_string(),
                 n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens"),
@@ -403,6 +406,6 @@ pub async fn ask(cli: &Cli, model: &str, prompt: &str, quick: bool) -> Result<Va
     Ok(json!({
         "choices": [{"index": 0, "finish_reason": "stop",
                      "message": {"role": "assistant", "content": text}}],
-        "usage": {"prompt_tokens": read, "completion_tokens": wrote},
+        "usage": {"prompt_tokens": read, "completion_tokens": wrote, "list_cost": list_cost},
     }))
 }
