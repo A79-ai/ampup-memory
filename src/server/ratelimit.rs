@@ -23,7 +23,9 @@
 //! - `AMPUP_MEMORY_MAX_SEARCHES` (default: the CPUs this server may use, at least 2): searches (`search_memory`,
 //!   `/search`) answered at once, and all but one of them at most one caller's. The rest wait their turn, in the
 //!   order they came, rather than all scan at once and each take many times as long: a caller's burst of twenty
-//!   searches no longer holds up everyone else's.
+//!   searches no longer holds up everyone else's. Within those turns, a search's CPU-bound steps (a scan of facts no
+//!   index holds yet, as while an index is rebuilt) run off the async workers, at most one fewer than the CPUs at once
+//!   and never more than this cap (`memstore_core::cpu`), so they leave a core to every other request.
 //! - `AMPUP_MEMORY_HEADER_TIMEOUT_SECS` (default 660): how long a connection may take to send a request's headers,
 //!   idle ones included. Longer than load balancers keep idle connections to a backend (600 s), so the balancer
 //!   always closes first; a server reached directly can take less.

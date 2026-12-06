@@ -311,6 +311,12 @@ impl Digest {
     }
 }
 
+/// [`Digest::of`] one batch, off the async workers ([`crate::cpu::run`]): a checksum of every cell, seconds of work for
+/// a large scope's table, which a rewrite takes twice (as it reads the rows, and again from the files it wrote).
+async fn digest_of(b: RecordBatch) -> Result<Digest> {
+    crate::cpu::run(move || Digest::of([&b])).await
+}
+
 impl std::fmt::Display for Digest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} rows, checksum {:032x}", self.rows, self.sum)
@@ -1501,7 +1507,7 @@ impl Store {
                 .await?;
             let mut whole = Digest::default();
             while let Some(b) = batches.try_next().await? {
-                whole = whole.plus(Digest::of([&b])?);
+                whole = whole.plus(digest_of(b).await?);
             }
             drop(batches);
             if whole != after {
@@ -3371,15 +3377,24 @@ async fn stream_rows(
     };
     let mut take = async |mask: &mut FileMask, b: RecordBatch| -> Result<()> {
         let m = mask.next(&b, keep)?;
-        let kept = arrow_select::filter::filter_record_batch(&b, &m)?;
-        if kept.num_rows() < b.num_rows() {
-            let gone =
-                arrow_select::filter::filter_record_batch(&b, &arrow_arith::boolean::not(&m)?)?;
-            r.dropped = r.dropped.plus(Digest::of([&gone])?);
-        }
-        drop(b);
+        // The rows split and checksummed off the async workers ([`crate::cpu::run`]), the batch going with them.
+        let (kept, kept_digest, dropped_digest) = crate::cpu::run(move || -> Result<_> {
+            let kept = arrow_select::filter::filter_record_batch(&b, &m)?;
+            let dropped = match kept.num_rows() < b.num_rows() {
+                true => Digest::of([&arrow_select::filter::filter_record_batch(
+                    &b,
+                    &arrow_arith::boolean::not(&m)?,
+                )?])?,
+                false => Digest::default(),
+            };
+            drop(b);
+            let digest = Digest::of([&kept])?;
+            Ok((kept, digest, dropped))
+        })
+        .await?;
+        r.dropped = r.dropped.plus(dropped_digest);
         if kept.num_rows() > 0 {
-            r.kept = r.kept.plus(Digest::of([&kept])?);
+            r.kept = r.kept.plus(kept_digest);
             if let Some(w) = out.as_deref_mut() {
                 w.write(kept).await?;
             }
@@ -3874,7 +3889,7 @@ async fn digest_task(
         let mut batches = task_batches(table, task.clone())?;
         let mut d = Digest::default();
         while let Some(b) = batches.try_next().await? {
-            d = d.plus(Digest::of([&b])?);
+            d = d.plus(digest_of(b).await?);
         }
         Ok(d)
     })

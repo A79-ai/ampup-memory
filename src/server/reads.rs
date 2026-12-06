@@ -63,9 +63,12 @@ struct Searched {
 }
 
 /// Each scope's fact searches, kept per reader, ask and memory state ([`crate::kept_answers`]): a search asked again
-/// at the same state is answered at once. Only an answer ranked with all its vectors is kept.
+/// at the same state is answered at once. Only an answer ranked with all its vectors is kept. A search whose askers all
+/// went away (a timeout, a disconnect) stops ([`crate::kept_answers::Kept::stopped_unwatched`]).
 static SEARCHES: std::sync::LazyLock<crate::kept_answers::Kept<Searched>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new_if(500, |s| s.whole));
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::new_if(500, |s: &Searched| s.whole).stopped_unwatched()
+    });
 
 /// The searches [`SEARCHES`] keeps, for the server's memory log: each answer's hits and misses with their facts.
 pub(super) fn memory_report() -> String {

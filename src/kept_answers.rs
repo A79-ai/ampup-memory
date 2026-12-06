@@ -90,6 +90,17 @@ async fn timed_work<T>(ns: &str, why: &str, job: impl Future<Output = Result<T>>
     got
 }
 
+/// Resolves once no read waits on `tx`'s outcome: only the running entry's receiver is left ([`Running::done`]). Looked
+/// at a few times a second; the work stops at its next await (a search's, after the batch of rows under way).
+async fn unwatched<T>(tx: &watch::Sender<Option<T>>) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if tx.receiver_count() <= 1 {
+            return;
+        }
+    }
+}
+
 /// How many kept answers are worked out again in the background at once across the server, while an older one is
 /// answered ([`Kept::get`]): a visit a while after the last finds every answer its pages read behind main, and
 /// their refreshes, all started at once, held the workers that visit's own reads were waiting for (six at once, 1-6 s
@@ -494,6 +505,8 @@ pub struct Kept<T> {
     any_age: bool,
     /// Whether its answers leave out the sessions that don't count ([`Kept::leaves_out_uncounted`]).
     leaves_out: bool,
+    /// Whether a read's work stops once no read waits for it ([`Kept::stopped_unwatched`]).
+    stop_unwatched: bool,
 }
 
 impl<T: Send + Sync + 'static> Kept<T> {
@@ -519,6 +532,7 @@ impl<T: Send + Sync + 'static> Kept<T> {
             keepable,
             any_age: false,
             leaves_out: false,
+            stop_unwatched: false,
         }
     }
 
@@ -528,6 +542,16 @@ impl<T: Send + Sync + 'static> Kept<T> {
     pub fn leaves_out_uncounted(self) -> Self {
         Kept {
             leaves_out: true,
+            ..self
+        }
+    }
+
+    /// These answers' work, started by a read, stops once no read waits for it any more (each asker gone: a timeout, a
+    /// disconnect), rather than running on to be kept for the next read: a search asked again is rarely asked the same,
+    /// and a search over a scope whose index is missing computes for a minute on every core it gets.
+    pub fn stopped_unwatched(self) -> Self {
+        Kept {
+            stop_unwatched: true,
             ..self
         }
     }
@@ -710,12 +734,21 @@ impl<T: Send + Sync + 'static> Kept<T> {
                     let job = Box::pin(past_endings(work()));
                     let (job, ns) = (ahead_if(ahead, job), ns.to_string());
                     let why = if ahead { "ahead" } else { "read" };
+                    let stop_unwatched = self.stop_unwatched && !ahead;
                     tokio::spawn(async move {
                         let shed = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        let got = PART_SHED
-                            .scope(shed.clone(), timed_work(&ns, why, job))
-                            .await
-                            .map(Arc::new);
+                        let work = PART_SHED.scope(shed.clone(), timed_work(&ns, why, job));
+                        let got = match stop_unwatched {
+                            false => work.await,
+                            true => tokio::select! {
+                                got = work => got,
+                                () = unwatched(&tx) => {
+                                    eprintln!("kept answer in {ns}: no read waits for it any more: stopped");
+                                    Err(anyhow!("every read that asked for it went away"))
+                                }
+                            },
+                        }
+                        .map(Arc::new);
                         // Not kept when a part was left out for memory ([`part_shed`]).
                         if let Ok(answer) = &got
                             && !shed.load(std::sync::atomic::Ordering::Relaxed)

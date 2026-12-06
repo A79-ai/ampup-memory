@@ -21,6 +21,7 @@ pub mod cell;
 pub mod coded;
 pub mod conflicts;
 pub mod corroboration;
+pub mod cpu;
 pub mod episode_types;
 pub mod fact_rows;
 pub mod freshness;
@@ -12910,9 +12911,13 @@ impl Store {
     /// ACL; no body), read fresh: a change sent right after another must see it, or it could skip an
     /// episode that needs it. An older row that matches a target must not stand in for a newer one
     /// that doesn't, so targets are matched against these.
+    ///
+    /// Built off the async workers ([`crate::cpu::run`]): a large scope's episodes take seconds to go over, and a
+    /// delete (`forget_source`) reads them first.
     pub async fn current_episodes(&self, scope: &Scope) -> Result<HashMap<String, Episode>> {
         let vis = self.fresh_visibility(scope, MAIN).await?;
-        self.current_episodes_seen(scope, &vis).await
+        let rows = self.rows(&scope.namespace(), EPISODES).await?.rows;
+        Ok(crate::cpu::run(move || newest_episodes(&rows, &vis)).await)
     }
 
     /// [`Store::current_episodes`] as `vis` sees them, from the episodes table as this store holds it (refreshed
@@ -12923,55 +12928,8 @@ impl Store {
         scope: &Scope,
         vis: &Vis,
     ) -> Result<HashMap<String, Episode>> {
-        let ns = scope.namespace();
-        let mut newest: HashMap<String, (i64, Episode)> = HashMap::new();
-        for b in self.rows(&ns, EPISODES).await?.rows.iter() {
-            let (commit, id, source, have) = (
-                strings(b, "commit_id"),
-                strings(b, "episode_id"),
-                strings(b, "source"),
-                strings(b, "acl"),
-            );
-            let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
-            let (about, indexed, document) = (
-                optional_strings(b, "about"),
-                optional_bools(b, "index_text"),
-                optional_strings(b, "document"),
-            );
-            for i in 0..b.num_rows() {
-                let at = at[i].unwrap_or(i64::MIN);
-                // A retracted episode is gone: no ACL change brings it back.
-                if !vis.committed.contains(&commit[i]) || vis.is_retracted(&id[i]) {
-                    continue;
-                }
-                let row = Episode {
-                    episode_id: id[i].clone(),
-                    source: source[i].clone(),
-                    occurred_at: occurred[i].unwrap_or_default(),
-                    acl: split_list(&have[i]),
-                    about: about[i].as_deref().map(split_list).unwrap_or_default(),
-                    index_text: indexed[i].unwrap_or(true),
-                    body: vec![],
-                    recorded_at: Some(at),
-                    document: document[i].clone(),
-                };
-                match newest.get_mut(&id[i]) {
-                    Some((seen, _)) if *seen > at => {}
-                    // rows recorded at the same instant (one batch) are one state: their ACLs union
-                    Some((seen, have)) if *seen == at => {
-                        for a in row.acl {
-                            if !have.acl.contains(&a) {
-                                have.acl.push(a);
-                            }
-                        }
-                    }
-                    _ => {
-                        newest.insert(id[i].clone(), (at, row));
-                    }
-                }
-            }
-        }
-        Ok(newest.into_iter().map(|(id, (_, e))| (id, e)).collect())
+        let rows = self.rows(&scope.namespace(), EPISODES).await?.rows;
+        Ok(newest_episodes(&rows, vis))
     }
 
     /// [`Store::current_episodes_seen`], only those whose newest version `keep` keeps (by its source and document):
@@ -16877,6 +16835,59 @@ fn body_path(episodes: &Table, episode_id: &str) -> String {
         episodes.metadata().location().trim_end_matches('/'),
         episode_id
     )
+}
+
+/// Each committed, unretracted episode's newest row among the episodes table's `rows`, as `vis` sees them
+/// ([`Store::current_episodes_seen`]).
+fn newest_episodes(rows: &[RecordBatch], vis: &Vis) -> HashMap<String, Episode> {
+    let mut newest: HashMap<String, (i64, Episode)> = HashMap::new();
+    for b in rows {
+        let (commit, id, source, have) = (
+            strings(b, "commit_id"),
+            strings(b, "episode_id"),
+            strings(b, "source"),
+            strings(b, "acl"),
+        );
+        let (at, occurred) = (timestamps(b, "recorded_at"), timestamps(b, "occurred_at"));
+        let (about, indexed, document) = (
+            optional_strings(b, "about"),
+            optional_bools(b, "index_text"),
+            optional_strings(b, "document"),
+        );
+        for i in 0..b.num_rows() {
+            let at = at[i].unwrap_or(i64::MIN);
+            // A retracted episode is gone: no ACL change brings it back.
+            if !vis.committed.contains(&commit[i]) || vis.is_retracted(&id[i]) {
+                continue;
+            }
+            let row = Episode {
+                episode_id: id[i].clone(),
+                source: source[i].clone(),
+                occurred_at: occurred[i].unwrap_or_default(),
+                acl: split_list(&have[i]),
+                about: about[i].as_deref().map(split_list).unwrap_or_default(),
+                index_text: indexed[i].unwrap_or(true),
+                body: vec![],
+                recorded_at: Some(at),
+                document: document[i].clone(),
+            };
+            match newest.get_mut(&id[i]) {
+                Some((seen, _)) if *seen > at => {}
+                // rows recorded at the same instant (one batch) are one state: their ACLs union
+                Some((seen, have)) if *seen == at => {
+                    for a in row.acl {
+                        if !have.acl.contains(&a) {
+                            have.acl.push(a);
+                        }
+                    }
+                }
+                _ => {
+                    newest.insert(id[i].clone(), (at, row));
+                }
+            }
+        }
+    }
+    newest.into_iter().map(|(id, (_, e))| (id, e)).collect()
 }
 
 /// Facts rows of a batch as (commit id, fact). `sources` names the source-episodes column,
