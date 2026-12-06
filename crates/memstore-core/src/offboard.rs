@@ -16,7 +16,8 @@
 //!   lands); then every older snapshot is expired and every file only those referenced is deleted, so
 //!   nothing of the removed rows is left in any snapshot or file. No catalog rename is needed (BigLake's
 //!   Iceberg REST catalog has none). Their episodes' bodies are deleted, and the scope's search indexes
-//!   are deleted (they are rebuilt from the tables).
+//!   are deleted (they are rebuilt from the tables, reusing the vectors of the facts that stay, which are kept
+//!   through the deletion by their text's hash and without the text: `search::keep_fact_vectors`).
 //!
 //! Every step can be run again: a delete or forget that stopped halfway is finished by running it again.
 
@@ -2847,8 +2848,11 @@ impl Store {
             progress(&format!("{ns}.{name}: deleting {} bodies", gone.len()));
             self.delete_bodies(ns, gone).await?;
             // The indexes hold fact and passage text: deleted before the episodes go (so an index update
-            // between the two can't keep them) and after (in case one ran meanwhile).
-            crate::search::drop_namespace_index(self, ns).await?;
+            // between the two can't keep them) and after (in case one ran meanwhile). The vectors of the facts that
+            // stay are kept for the update that builds the index again, by their text's hash and without the text.
+            progress(&format!("{ns}.{name}: keeping the fact vectors"));
+            crate::search::keep_fact_vectors(self, ns, gone).await?;
+            crate::search::drop_namespace_index_keeping_vectors(self, ns).await?;
         }
         // Tests: a run killed before this table's rewrite (the episodes': after their bodies went, before their rows).
         if erasing && std::env::var("AMPUP_MEMORY_STOP_BEFORE_REWRITE").is_ok_and(|t| t == name) {
@@ -2957,7 +2961,7 @@ impl Store {
             .await?;
         drop(erased);
         if erasing && name == EPISODES {
-            crate::search::drop_namespace_index(self, ns).await?;
+            crate::search::drop_namespace_index_keeping_vectors(self, ns).await?;
             // And the bodies, where every row of what it deletes went (not one person's rows of an id others share):
             // one written back meanwhile, by a write that read it before it went (an ACL change of a profile
             // version, say), belongs to no row left.

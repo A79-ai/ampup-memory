@@ -1603,6 +1603,9 @@ pub(crate) struct Reuse {
     parts: Vec<Dataset>,
     /// Per text (the first 16 bytes of its SHA-256), its part and row id.
     at: HashMap<[u8; 16], (usize, u64)>,
+    /// Which of `parts` is the facts' vectors kept through an erasure ([`keep_fact_vectors`]), whose rows are a
+    /// text's full hash and its vector rather than the text, and the version of it read.
+    kept: Option<(usize, u64)>,
 }
 
 impl Reuse {
@@ -1633,7 +1636,53 @@ impl Reuse {
                 }
             }
         }
-        Ok(Reuse { parts, at })
+        Ok(Reuse {
+            parts,
+            at,
+            kept: None,
+        })
+    }
+
+    /// And the vectors kept of scope's facts through an erasure ([`keep_fact_vectors`]), for the texts the parts
+    /// don't hold: an erasure drops the whole index, so the update after it finds nothing else to reuse.
+    pub(crate) async fn with_kept(mut self, base: &str, scope: &Scope) -> Result<Reuse> {
+        let ds = match open_ds(&kept_uri(base, &scope.namespace())).await {
+            Ok(d) => d,
+            Err(lance::Error::DatasetNotFound { .. }) => return Ok(self),
+            Err(e) => {
+                eprintln!(
+                    "memstore: index of {}: kept vectors not read ({e}); embedding those texts",
+                    scope.namespace()
+                );
+                return Ok(self);
+            }
+        };
+        let p = self.parts.len();
+        let mut scan = ds.scan();
+        scan.project(&["key"])?.with_row_id();
+        let mut batches = scan.try_into_stream().await?;
+        while let Some(b) = batches.try_next().await? {
+            let keys = b
+                .column_by_name("key")
+                .context("no key")?
+                .as_fixed_size_binary();
+            let ids = b
+                .column_by_name("_rowid")
+                .context("no _rowid")?
+                .as_primitive::<arrow_array::types::UInt64Type>();
+            for i in 0..b.num_rows() {
+                let h: [u8; 16] = keys.value(i)[..16].try_into()?;
+                self.at.entry(h).or_insert((p, ids.value(i)));
+            }
+        }
+        self.kept = Some((p, ds.version().version));
+        self.parts.push(ds);
+        Ok(self)
+    }
+
+    /// The version of the kept vectors it read, if it read them.
+    pub(crate) fn kept_version(&self) -> Option<u64> {
+        self.kept.map(|(_, v)| v)
     }
 
     /// The vectors it holds of `texts`, by text. A read that fails leaves its texts out (they are embedded): reuse
@@ -1653,34 +1702,39 @@ impl Reuse {
         }
         // In row order, a run of nearby rows a take, several takes at once: a take of rows spread over the part
         // waits on one object-store read after another (5,000 of a production deployment's from GCS: 13 s alone, 4 s as 16 at once).
-        let mut takes: Vec<(Dataset, Vec<(u64, String)>)> = vec![];
-        for (d, mut rows) in self.parts.iter().zip(wanted) {
+        let mut takes: Vec<(usize, Vec<(u64, String)>)> = vec![];
+        for (p, mut rows) in wanted.into_iter().enumerate() {
             rows.sort_unstable_by_key(|r| r.0);
             while !rows.is_empty() {
                 let rest = rows.split_off(rows.len().min(512));
-                takes.push((d.clone(), std::mem::replace(&mut rows, rest)));
+                takes.push((p, std::mem::replace(&mut rows, rest)));
             }
         }
         use futures::StreamExt;
         let taken: Vec<_> = futures::stream::iter(takes)
-            .map(|(d, rows)| async move {
+            .map(|(p, rows)| {
+                let d = self.parts[p].clone();
+                let kept = self.kept.is_some_and(|(k, _)| k == p);
+                (kept, d, rows)
+            })
+            .map(|(kept, d, rows)| async move {
                 let ids: Vec<u64> = rows.iter().map(|r| r.0).collect();
                 let got = d
                     .take_rows(
                         &ids,
                         lance::dataset::ProjectionRequest::from_columns(
-                            ["text", "vec"],
+                            [if kept { "key" } else { "text" }, "vec"],
                             d.schema(),
                         ),
                     )
                     .await;
-                (d, rows, got)
+                (kept, d, rows, got)
             })
             .buffer_unordered(16)
             .collect()
             .await;
         let mut out = HashMap::new();
-        for (d, rows, got) in taken {
+        for (kept, d, rows, got) in taken {
             let b = match got {
                 Ok(b) if b.num_rows() == rows.len() => b,
                 Ok(b) => {
@@ -1700,13 +1754,15 @@ impl Reuse {
                     continue;
                 }
             };
-            let (t, v) = (
-                b.column(0).as_string::<i32>(),
-                b.column(1).as_fixed_size_list(),
-            );
+            let v = b.column(1).as_fixed_size_list();
             for (i, (_, text)) in rows.iter().enumerate() {
-                // A hash shared by two texts: the other's vector is no use.
-                if t.value(i) == text.as_str() {
+                // A hash shared by two texts: the other's vector is no use. A kept vector has the text's whole
+                // hash instead of the text.
+                let same = match kept {
+                    true => b.column(0).as_fixed_size_binary().value(i) == kept_key(text),
+                    false => b.column(0).as_string::<i32>().value(i) == text.as_str(),
+                };
+                if same {
                     let row = v.value(i);
                     let f = row.as_primitive::<arrow_array::types::Float32Type>();
                     out.insert(text.clone(), f.values().to_vec());
@@ -2652,34 +2708,18 @@ pub(crate) async fn drop_duplicates(ds: &mut Dataset, key: &[&str]) -> Result<us
     if copies.is_empty() {
         return Ok(0);
     }
-    copies.sort_unstable();
-    let mut ranges: Vec<(u64, u64)> = vec![];
-    for id in &copies {
-        match ranges.last_mut() {
-            Some((_, end)) if *end + 1 == *id => *end = *id,
-            _ => ranges.push((*id, *id)),
-        }
-    }
-    let uri = ds.uri().to_string();
-    for part in ranges.chunks(256) {
-        let filter = part
-            .iter()
-            .map(|(a, b)| format!("(_rowid >= {a} AND _rowid <= {b})"))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        // Row ids are where the rows are in the version read, so no retry from a newer one: a write beside
-        // this one (none on a server, which updates an index one update at a time) leaves the copies to the
-        // next check.
-        ds.delete(&filter)
-            .await
-            .with_context(|| format!("drop copies in {uri}"))?;
-    }
+    let (n, uri) = (copies.len(), ds.uri().to_string());
+    // Row ids are where the rows are in the version read, so no retry from a newer one: a write beside
+    // this one (none on a server, which updates an index one update at a time) leaves the copies to the
+    // next check.
+    delete_row_ids(ds, copies)
+        .await
+        .with_context(|| format!("drop copies in {uri}"))?;
     eprintln!(
-        "memstore: dropped {} rows of {uri} written twice ({} rows left)",
-        copies.len(),
+        "memstore: dropped {n} rows of {uri} written twice ({} rows left)",
         ds.count_rows(None).await?
     );
-    Ok(copies.len())
+    Ok(n)
 }
 
 /// Deletes the versions of an index part that stopped being current more than
@@ -3220,6 +3260,20 @@ async fn facts_present(parts: &[Dataset], fresh: &[String]) -> Result<HashMap<[u
     Ok(out)
 }
 
+/// The vectors a facts index update may reuse: those of the rows it clears ([`Reuse::of`]), and those an erasure
+/// kept ([`keep_fact_vectors`]).
+async fn reuse_facts(
+    before: &[Dataset],
+    clear: &[String],
+    base: &str,
+    scope: &Scope,
+) -> Result<Reuse> {
+    Reuse::of(before.to_vec(), clear)
+        .await?
+        .with_kept(base, scope)
+        .await
+}
+
 /// Bring a scope's index up to date: drop rows of files no longer current, write the facts
 /// table's unindexed data files into `open`/`closed` a chunk at a time ([`Progress`]), rebuild the
 /// text and key indexes, then mark the files in `files` (the commit point of an index update).
@@ -3284,10 +3338,11 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
         closed_before = open_part(base, scope, Part::Closed).await?;
     }
     let before: Vec<Dataset> = open_before.iter().chain(&closed_before).cloned().collect();
-    // Carrying, most rows need no vector: found only once a chunk has rows to write.
+    // Carrying, most rows need no vector: found only once a chunk has rows to write. The vectors an erasure kept
+    // (`keep_fact_vectors`) serve the texts the parts don't hold.
     let mut reuse = match carrying {
         true => None,
-        false => Some(Reuse::of(before.clone(), &clear).await?),
+        false => Some(reuse_facts(&before, &clear, base, scope).await?),
     };
     if !clear.is_empty() {
         store.check_fence()?;
@@ -3469,7 +3524,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
                 continue;
             }
             if reuse.is_none() {
-                reuse = Some(Reuse::of(before.clone(), &clear).await?);
+                reuse = Some(reuse_facts(&before, &clear, base, scope).await?);
             }
             let (l, n) = to_lance(file, &b, reuse.as_ref().unwrap()).await?;
             reused += n;
@@ -3574,6 +3629,14 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize)> {
     let dir = base_uri(base, scope);
     drop_open(|k| k == dir);
     record_facts_coverage(store, scope, heads).await?;
+    // The index holds every fact again: the vectors an erasure kept for it go, unless another erasure kept more since
+    // (it dropped this index again, and the next update reads them).
+    if let Some(v) = reuse.as_ref().and_then(Reuse::kept_version) {
+        let uri = kept_uri(base, &scope.namespace());
+        if open_ds(&uri).await.is_ok_and(|d| d.version().version == v) {
+            delete_tree(&uri).await?;
+        }
+    }
     for (part, name) in [
         (Part::Open, "open"),
         (Part::Closed, "closed"),
@@ -6636,8 +6699,16 @@ pub async fn subdirs(dir: &str) -> Result<Vec<String>> {
 pub async fn remove_dir(dir: &str) -> Result<()> {
     // Rows of the deleted indexes (forgotten memory among them) leave memory with them.
     forget_cached();
+    let removed = delete_tree(dir).await;
+    // Again once the files are gone: a read during the delete may have opened and cached them meanwhile.
+    forget_cached();
+    removed
+}
+
+/// Delete `dir` and everything under it; nothing there is fine.
+async fn delete_tree(dir: &str) -> Result<()> {
     let local = dir.strip_prefix("file://").unwrap_or(dir);
-    let removed = if !local.contains("://") {
+    if !local.contains("://") {
         match std::fs::remove_dir_all(local) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(e).with_context(|| format!("delete index {local}"))
@@ -6652,10 +6723,7 @@ pub async fn remove_dir(dir: &str) -> Result<()> {
             }
             _ => Ok(()),
         }
-    };
-    // Again once the files are gone: a read during the delete may have opened and cached them meanwhile.
-    forget_cached();
-    removed
+    }
 }
 
 /// Forget what this process holds of every index: open handles, cached rows and vectors, and the Lance
@@ -6687,6 +6755,370 @@ pub async fn drop_namespace_index(store: &Store, ns: &str) -> Result<()> {
     // whether the index went or not.
     rerank::forget_under(&dir)?;
     removed
+}
+
+/// [`drop_namespace_index`] for an erasure: every index of `ns` goes but the vectors [`keep_fact_vectors`] kept of
+/// its facts, which hold no text and only the vectors of texts the facts table still holds.
+pub async fn drop_namespace_index_keeping_vectors(store: &Store, ns: &str) -> Result<()> {
+    anyhow::ensure!(
+        !ns.is_empty() && !ns.contains('/') && !ns.contains(".."),
+        "bad namespace {ns:?}"
+    );
+    let dir = format!("{}/{ns}", store.index_base().trim_end_matches('/'));
+    let kept = kept_name();
+    *TAIL_CACHE.lock().unwrap() = Default::default();
+    forget_cached();
+    // Listed and deleted twice: what a first listing missed, or an update in flight wrote again meanwhile, goes too.
+    // Only the second pass's failures count: a directory an update was writing into fails to delete on the first.
+    let mut removed = Ok(());
+    for _ in 0..2 {
+        removed = Ok(());
+        for (name, file) in entries(&dir).await? {
+            if name == kept {
+                continue;
+            }
+            let r = match file {
+                true => delete_file(&format!("{dir}/{name}")).await,
+                false => delete_tree(&format!("{dir}/{name}")).await,
+            };
+            if let Err(e) = r {
+                removed = Err(e);
+            }
+        }
+    }
+    forget_cached();
+    rerank::forget_under(&dir)?;
+    removed
+}
+
+/// The files and directories directly under `dir`, by name, each with whether it is a file; none when it doesn't
+/// exist.
+async fn entries(dir: &str) -> Result<Vec<(String, bool)>> {
+    let local = dir.strip_prefix("file://").unwrap_or(dir);
+    if !local.contains("://") {
+        return match std::fs::read_dir(local) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+            Err(e) => Err(e).with_context(|| format!("list {local}")),
+            Ok(rd) => rd
+                .map(|e| {
+                    let e = e?;
+                    Ok((
+                        e.file_name().to_string_lossy().into_owned(),
+                        !e.file_type()?.is_dir(),
+                    ))
+                })
+                .collect::<std::io::Result<_>>()
+                .with_context(|| format!("list {local}")),
+        };
+    }
+    let (os, path) = lance::io::ObjectStore::from_uri(dir).await?;
+    let listed = os.list_with_delimiter(Some(&path)).await?;
+    let dirs = listed.common_prefixes.iter().map(|p| (p, false));
+    let files = listed.objects.iter().map(|o| (&o.location, true));
+    Ok(dirs
+        .chain(files)
+        .filter_map(|(p, file)| Some((p.filename()?.to_string(), file)))
+        .collect())
+}
+
+/// Delete the file at `uri`; none there is fine.
+async fn delete_file(uri: &str) -> Result<()> {
+    let local = uri.strip_prefix("file://").unwrap_or(uri);
+    if !local.contains("://") {
+        return match std::fs::remove_file(local) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("delete {local}"))
+            }
+            _ => Ok(()),
+        };
+    }
+    let (os, path) = lance::io::ObjectStore::from_uri(uri).await?;
+    match os.delete(&path).await {
+        Err(e) if !e.to_string().to_lowercase().contains("not found") => {
+            Err(e).with_context(|| format!("delete {uri}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Where an erasure keeps the vectors of a namespace's facts for the index update after it
+/// ([`keep_fact_vectors`]), beside its indexes and named for the index's configuration (embedding model and
+/// width), so a vector is only ever reused by an index of the same model.
+fn kept_name() -> String {
+    format!("kept-vectors-{}.lance", dir_name())
+}
+
+fn kept_uri(base: &str, ns: &str) -> String {
+    format!("{}/{ns}/{}", base.trim_end_matches('/'), kept_name())
+}
+
+/// A kept vector's key: the whole SHA-256 of the text it embeds (its first 16 bytes are [`text_hash`]).
+fn kept_key(text: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).into()
+}
+
+fn kept_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        Field::new("key", DataType::FixedSizeBinary(32), false),
+        Field::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dims(),
+            ),
+            false,
+        ),
+    ]))
+}
+
+/// Rows a file of kept vectors holds (as many as an index update writes at once, [`chunk_rows`]'s default): what is
+/// held in memory while it is written, and what a compaction rewrites when a row of it goes.
+const KEPT_FILE_ROWS: usize = 5_000;
+
+/// Keep the vectors of `ns`'s facts through an erasure, before it drops the namespace's indexes
+/// ([`drop_namespace_index_keeping_vectors`]): the update after an erasure builds the index again from the facts
+/// table, and with nothing left to reuse it embedded every fact again (a staging org of 615k facts, deleting a few
+/// sources every two minutes: an hour of model calls after each, searches unindexed meanwhile). Only the vectors of
+/// the texts of facts that stay (in the facts table, citing none of the episodes `gone`) are kept, by the text's
+/// hash, never the text: the vectors already kept are pruned to those (the rows that go are compacted away and
+/// every older version deleted, so no file holds them), and the ones the fact index holds that aren't kept yet are
+/// added. Reads hold only hashes (16 bytes a text), never the vectors, and a file of vectors at a time is written. Anything that fails deletes the kept vectors instead (the next update embeds again, as before); only a
+/// failure to delete them fails the erasure.
+pub async fn keep_fact_vectors(store: &Store, ns: &str, gone: &HashSet<String>) -> Result<()> {
+    anyhow::ensure!(
+        !ns.is_empty() && !ns.contains('/') && !ns.contains(".."),
+        "bad namespace {ns:?}"
+    );
+    let uri = kept_uri(store.index_base(), ns);
+    let t = std::time::Instant::now();
+    match keep_vectors_in(store, ns, &uri, gone).await {
+        Ok(None) => Ok(()),
+        Ok(Some((kept, added, dropped))) => {
+            eprintln!(
+                "memstore: index of {ns}: kept {kept} fact vectors through the erasure ({added} added, {dropped} \
+                 dropped) in {} ms",
+                t.elapsed().as_millis()
+            );
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!(
+                "memstore: index of {ns}: fact vectors not kept through the erasure ({e:#}); the next update \
+                 embeds them again"
+            );
+            delete_tree(&uri)
+                .await
+                .context("delete the vectors kept through an erasure")
+        }
+    }
+}
+
+/// [`keep_fact_vectors`]: the vectors kept, added and dropped; None when there was nothing to keep.
+async fn keep_vectors_in(
+    store: &Store,
+    ns: &str,
+    uri: &str,
+    gone: &HashSet<String>,
+) -> Result<Option<(usize, usize, usize)>> {
+    let dir = format!(
+        "{}/{ns}/{}",
+        store.index_base().trim_end_matches('/'),
+        dir_name()
+    );
+    let mut parts = vec![];
+    for name in ["open", "closed"] {
+        match open_ds(&format!("{dir}/{name}.lance")).await {
+            Ok(d) => parts.push(d),
+            Err(lance::Error::DatasetNotFound { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let kept = match open_ds(uri).await {
+        Ok(d) => Some(d),
+        Err(lance::Error::DatasetNotFound { .. }) => None,
+        Err(e) => return Err(e.into()),
+    };
+    if parts.is_empty() && kept.is_none() {
+        return Ok(None);
+    }
+    let live = fact_text_hashes(store, ns, gone).await?;
+    // What is kept already, pruned to the texts the facts table holds (a copy goes too).
+    let (mut have, mut dropped) = (HashSet::new(), 0);
+    if let Some(mut ds) = kept {
+        let mut gone = vec![];
+        let mut scan = ds.scan();
+        scan.project(&["key"])?.with_row_id();
+        let mut batches = scan.try_into_stream().await?;
+        while let Some(b) = batches.try_next().await? {
+            let keys = b
+                .column_by_name("key")
+                .context("no key")?
+                .as_fixed_size_binary();
+            let ids = b
+                .column_by_name("_rowid")
+                .context("no _rowid")?
+                .as_primitive::<arrow_array::types::UInt64Type>();
+            for i in 0..b.num_rows() {
+                let h: [u8; 16] = keys.value(i)[..16].try_into()?;
+                if !(live.contains(&h) && have.insert(h)) {
+                    gone.push(ids.value(i));
+                }
+            }
+        }
+        if !gone.is_empty() {
+            dropped = gone.len();
+            delete_row_ids(&mut ds, gone).await?;
+        }
+        // The files holding rows that went are written again without them, and every older version (with the files
+        // only it used) is deleted: no file holds a vector of a text the facts no longer have. Also when this pass
+        // deleted nothing: an erasure stopped between its delete and here left them, and this one finishes it.
+        if ds.fragments().iter().any(|f| f.deletion_file.is_some()) {
+            let options = lance::dataset::optimize::CompactionOptions {
+                target_rows_per_fragment: KEPT_FILE_ROWS,
+                materialize_deletions_threshold: 0.0,
+                num_threads: Some(1),
+                ..Default::default()
+            };
+            lance::dataset::optimize::compact_files(&mut ds, options, None).await?;
+            anyhow::ensure!(
+                ds.fragments().iter().all(|f| f.deletion_file.is_none()),
+                "{uri}: a file still holds deleted rows after its compaction"
+            );
+        }
+        let policy = lance::dataset::cleanup::CleanupPolicy {
+            before_version: Some(ds.version().version),
+            delete_unverified: true,
+            error_if_tagged_old_versions: false,
+            ..Default::default()
+        };
+        ds.cleanup_with_policy(policy).await?;
+    }
+    // The index's vectors not kept yet: their rows found by text hash, then taken a run of nearby rows at a time
+    // and appended a file at a time.
+    let mut added = 0;
+    for part in &parts {
+        let mut wanted: Vec<u64> = vec![];
+        let mut scan = part.scan();
+        scan.project(&["text"])?.with_row_id();
+        let mut batches = scan.try_into_stream().await?;
+        while let Some(b) = batches.try_next().await? {
+            let t = b
+                .column_by_name("text")
+                .context("no text")?
+                .as_string::<i32>();
+            let ids = b
+                .column_by_name("_rowid")
+                .context("no _rowid")?
+                .as_primitive::<arrow_array::types::UInt64Type>();
+            for i in 0..b.num_rows() {
+                let h = text_hash(t.value(i));
+                if live.contains(&h) && have.insert(h) {
+                    wanted.push(ids.value(i));
+                }
+            }
+        }
+        wanted.sort_unstable();
+        for file in wanted.chunks(KEPT_FILE_ROWS) {
+            use futures::StreamExt;
+            // A file's runs taken several at once (a take waits on its object-store reads), in order.
+            let runs: Vec<(Dataset, Vec<u64>)> = file
+                .chunks(512)
+                .map(|run| (part.clone(), run.to_vec()))
+                .collect();
+            let batches: Vec<RecordBatch> = futures::stream::iter(runs)
+                .map(|(part, run)| async move {
+                    let b = part
+                        .take_rows(
+                            &run,
+                            lance::dataset::ProjectionRequest::from_columns(
+                                ["text", "vec"],
+                                part.schema(),
+                            ),
+                        )
+                        .await?;
+                    anyhow::ensure!(
+                        b.num_rows() == run.len(),
+                        "took {} rows of {} for vectors to keep",
+                        b.num_rows(),
+                        run.len()
+                    );
+                    let t = b.column(0).as_string::<i32>();
+                    let keys = arrow_array::FixedSizeBinaryArray::try_from_iter(
+                        (0..b.num_rows()).map(|i| kept_key(t.value(i))),
+                    )?;
+                    Ok(RecordBatch::try_new(
+                        kept_schema(),
+                        vec![Arc::new(keys), b.column(1).clone()],
+                    )?)
+                })
+                .buffered(8)
+                .try_collect()
+                .await?;
+            append_rows(uri, batches, kept_schema()).await?;
+            added += file.len();
+        }
+    }
+    Ok(Some((have.len(), added, dropped)))
+}
+
+/// The [`text_hash`] of every fact text the facts table of `ns` holds now (as the index embeds it, [`fact_text`])
+/// but those of facts citing an episode in `gone` (the erasure takes them, whatever table it rewrites first), read a
+/// data file at a time.
+async fn fact_text_hashes(
+    store: &Store,
+    ns: &str,
+    gone: &HashSet<String>,
+) -> Result<HashSet<[u8; 16]>> {
+    let table = store.table(ns, crate::FACTS).await?;
+    let mut out = HashSet::new();
+    if table.metadata().current_snapshot().is_none() {
+        return Ok(out);
+    }
+    let scan = table
+        .scan()
+        .select(["entity", "predicate", "value", "source_episodes"])
+        .build()?;
+    for task in crate::planned(scan).await? {
+        for b in crate::read_task(&table, task).await? {
+            let (e, p, v, src) = (
+                crate::strings(&b, "entity"),
+                crate::strings(&b, "predicate"),
+                crate::strings(&b, "value"),
+                crate::strings(&b, "source_episodes"),
+            );
+            for i in 0..b.num_rows() {
+                if !src[i].split(',').any(|ep| gone.contains(ep.trim())) {
+                    out.insert(text_hash(&fact_text(&e[i], &p[i], &v[i])));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Delete the rows `ids` (row ids of `ds`'s version, any order) from `ds`, by ranges of consecutive ids.
+async fn delete_row_ids(ds: &mut Dataset, mut ids: Vec<u64>) -> Result<()> {
+    ids.sort_unstable();
+    let mut ranges: Vec<(u64, u64)> = vec![];
+    for id in &ids {
+        match ranges.last_mut() {
+            Some((_, end)) if *end + 1 == *id => *end = *id,
+            _ => ranges.push((*id, *id)),
+        }
+    }
+    let uri = ds.uri().to_string();
+    for part in ranges.chunks(256) {
+        let filter = part
+            .iter()
+            .map(|(a, b)| format!("(_rowid >= {a} AND _rowid <= {b})"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        ds.delete(&filter)
+            .await
+            .with_context(|| format!("delete rows of {uri}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
