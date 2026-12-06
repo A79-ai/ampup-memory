@@ -13768,8 +13768,10 @@ async fn directory_change(
         let team = req["team"].as_str().map(String::from);
         let state = state.clone();
         // A delete of thousands of sources rewrites the scope's tables, minutes on a large one: it runs on its own,
-        // as a clear does, so a caller that stops waiting never leaves it without this server's caches renewed.
+        // as a clear does, so a caller that stops waiting never leaves it without this server's caches renewed. Its
+        // outcome is logged here, as the caller may be gone by then.
         let deleting = tokio::spawn(async move {
+            let started = std::time::Instant::now();
             let done = crate::offboard::forget_sources(
                 &store,
                 &actor,
@@ -13779,14 +13781,27 @@ async fn directory_change(
                 &named,
                 dry_run,
             )
-            .await?;
-            if !dry_run {
-                // This server's own caches of what was rewritten go with a fresh store, and the training log with it.
-                // The replaced store is let go of first: the sweep reads through the fresh one.
-                renew_store(&state);
-                drop(store);
-                sweep_train_log(&state, Some(&org)).await;
+            .await;
+            if dry_run {
+                return done;
             }
+            let took = started.elapsed().as_secs();
+            match &done {
+                Ok(v) => eprintln!(
+                    "forget_source in org {org} team {team:?} by {}: done in {took} s: {v}",
+                    actor.user
+                ),
+                Err(e) => eprintln!(
+                    "forget_source in org {org} team {team:?} by {}: failed after {took} s: {e:#}",
+                    actor.user
+                ),
+            }
+            let done = done?;
+            // This server's own caches of what was rewritten go with a fresh store, and the training log with it.
+            // The replaced store is let go of first: the sweep reads through the fresh one.
+            renew_store(&state);
+            drop(store);
+            sweep_train_log(&state, Some(&org)).await;
             Ok(done)
         });
         return deleting.await.context("the delete stopped")?;
