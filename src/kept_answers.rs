@@ -47,7 +47,8 @@
 //! - An answer is worked out once at a time: a read that finds the reader's being worked out waits for it rather
 //!   than working it out again, if it is at the same state, or (a read that may lag) at one an answer kept from
 //!   would be served at, as above. The work runs on its own, so a request that
-//!   stops waiting (a page closed, a read answered without it) doesn't stop it: the next read finds it kept.
+//!   stops waiting (a page closed, a read answered without it) doesn't stop it: the next read finds it kept. Searches
+//!   are the exception ([`Kept::stopped_unwatched`]): one no read waits for any more stops.
 //! - An answer served from an earlier state than the one asked for (while the next is worked out) is noted
 //!   ([`not_sharable`]): an answer built from it is not one to share with other servers under the asked state's key
 //!   ([`crate::shared_answers`]), only to show.
