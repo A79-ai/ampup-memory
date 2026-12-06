@@ -530,8 +530,11 @@ doesn't ask)."
     },
     /// Run a team's lenses over the org (docs/PLAN_TEAM_LENSES.md): each reads the org episodes it selects with the
     /// team schema and writes its facts into the org scope, tagged `lens-<team>`, read only through the team.
-    /// Lenses run in the file's order; an episode an earlier one decided is not read again. Resumable; a second run
-    /// reads nothing. Uses AMPUP_MEMORY_EXTRACT; AMPUP_MEMORY_EXTRACT_PRICE turns tokens into dollars
+    /// Lenses run in the file's order; an episode an earlier one read is not read again. A lens reads all it selects,
+    /// unless named with --judge-lens: then an episode its filter doesn't keep is read only if the relevance judge
+    /// (the decisions model on extraction's route) finds it relevant; one it skips is recorded, one it doesn't answer
+    /// for stays undecided. Resumable; a second run reads
+    /// nothing. Uses AMPUP_MEMORY_EXTRACT; AMPUP_MEMORY_EXTRACT_PRICE turns tokens into dollars
     LensRun {
         /// The org scope the lenses read (`org:<org>`)
         scope: String,
@@ -550,6 +553,10 @@ doesn't ask)."
         /// Stop a lens once this many dollars are spent (needs AMPUP_MEMORY_EXTRACT_PRICE)
         #[arg(long)]
         max_usd: Option<f64>,
+        /// Judge relevance for this lens (its id; repeatable). Judge only where most of what a lens selects is
+        /// off-team: a wrong skip loses facts (docs/PLAN_TEAM_LENSES.md, step 3)
+        #[arg(long = "judge-lens")]
+        judge_lens: Vec<String>,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -573,6 +580,17 @@ doesn't ask)."
         /// Bodies read per lens to estimate tokens
         #[arg(long, default_value_t = 200)]
         sample: usize,
+        /// Ask the relevance judge about this many of each --judge-lens lens's episodes left to judge (writes nothing
+        /// to the store)
+        #[arg(long, default_value_t = 0, requires = "judge_lens")]
+        judge: usize,
+        /// A lens to judge a sample of (its id; repeatable)
+        #[arg(long = "judge-lens")]
+        judge_lens: Vec<String>,
+        /// With --judge: a directory for each lens's judged episodes, `<lens>.label.jsonl` (id, source, the text the
+        /// judge read: to label blind) and `<lens>.scores.jsonl` (id, likelihood)
+        #[arg(long, requires = "judge")]
+        judge_out: Option<PathBuf>,
         /// A `serve --local` directory, instead of the catalog the environment names
         #[arg(long)]
         local: Option<PathBuf>,
@@ -2730,6 +2748,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             schema,
             max_episodes,
             max_usd,
+            judge_lens,
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
@@ -2741,6 +2760,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 schema.as_deref(),
                 *max_episodes,
                 *max_usd,
+                judge_lens,
             )
             .await;
         }
@@ -2750,10 +2770,24 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             lenses,
             schema,
             sample,
+            judge,
+            judge_out,
+            judge_lens,
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
-            return lens_dry_run(&store, scope, team, lenses, schema.as_deref(), *sample).await;
+            return lens_dry_run(
+                &store,
+                scope,
+                team,
+                lenses,
+                schema.as_deref(),
+                *sample,
+                *judge,
+                judge_out.as_deref(),
+                judge_lens,
+            )
+            .await;
         }
         Cmd::Backfill {
             scope,
@@ -3519,6 +3553,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             schema,
             max_episodes,
             max_usd,
+            judge_lens,
             ..
         } => {
             lens_run(
@@ -3529,6 +3564,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 schema.as_deref(),
                 max_episodes,
                 max_usd,
+                &judge_lens,
             )
             .await?
         }
@@ -3538,8 +3574,24 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             lenses,
             schema,
             sample,
+            judge,
+            judge_out,
+            judge_lens,
             ..
-        } => lens_dry_run(&store, &scope, &team, &lenses, schema.as_deref(), sample).await?,
+        } => {
+            lens_dry_run(
+                &store,
+                &scope,
+                &team,
+                &lenses,
+                schema.as_deref(),
+                sample,
+                judge,
+                judge_out.as_deref(),
+                &judge_lens,
+            )
+            .await?
+        }
         Cmd::Backfill {
             scope,
             dry_run,
@@ -3896,6 +3948,7 @@ async fn team_schema(
 }
 
 /// `memstore lens-run`: each lens, in the file's order, over what it hasn't decided.
+#[allow(clippy::too_many_arguments)]
 async fn lens_run(
     store: &Store,
     scope: &str,
@@ -3904,6 +3957,7 @@ async fn lens_run(
     schema: Option<&str>,
     max_episodes: usize,
     max_usd: Option<f64>,
+    judge_lens: &[String],
 ) -> Result<()> {
     use memstore::extract::goals::lens;
     let org = Scope::parse(scope)?;
@@ -3917,17 +3971,31 @@ async fn lens_run(
         max_usd,
         price: extract_price()?,
     };
+    let all = lens::parse_lenses(&std::fs::read_to_string(lenses)?)?;
+    judged_lenses_exist(&all, judge_lens)?;
+    let judge = match judge_lens.is_empty() {
+        true => None,
+        false => Some(lens::Judge::from_env()?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "--judge-lens: no decisions model on extraction's route to judge relevance (AMPUP_MEMORY_DECIDE)"
+            )
+        })?),
+    };
     let (schema, version) = team_schema(store, &org, team, schema).await?;
     let mut earlier: Vec<String> = vec![];
     let mut runs = vec![];
-    for l in lens::parse_lenses(&std::fs::read_to_string(lenses)?)? {
+    for l in all {
+        let judged = judge.as_ref().filter(|_| judge_lens.contains(&l.id));
         let ready = lens::Ready::new(l, schema.clone(), version)?;
-        let r = lens::run(store, &org, team, &ready, &earlier, &ex, &opts).await?;
+        let r = lens::run(store, &org, team, &ready, &earlier, &ex, judged, &opts).await?;
         eprintln!(
-            "lens {}: {} read, {} facts, {} engine-read, {} read by an earlier lens, {} failed{}",
+            "lens {}: {} read, {} facts, {} skipped by the judge, {} unjudged, {} engine-read, {} read by an \
+             earlier lens, {} failed{}",
             r.lens,
             r.read,
             r.facts,
+            r.skipped,
+            r.unjudged,
             r.engine_read,
             r.read_by_earlier_lens,
             r.failed,
@@ -3943,7 +4011,22 @@ async fn lens_run(
     Ok(())
 }
 
+/// Every --judge-lens names a lens of the file.
+fn judged_lenses_exist(
+    lenses: &[memstore::extract::goals::lens::Lens],
+    judge_lens: &[String],
+) -> Result<()> {
+    for id in judge_lens {
+        anyhow::ensure!(
+            lenses.iter().any(|l| &l.id == id),
+            "--judge-lens {id}: no such lens in the file"
+        );
+    }
+    Ok(())
+}
+
 /// `memstore lens-dry-run`: what each lens would read in the org, counted; nothing read or written.
+#[allow(clippy::too_many_arguments)]
 async fn lens_dry_run(
     store: &Store,
     scope: &str,
@@ -3951,6 +4034,9 @@ async fn lens_dry_run(
     lenses: &std::path::Path,
     schema: Option<&str>,
     sample: usize,
+    judge_sample: usize,
+    judge_out: Option<&std::path::Path>,
+    judge_lens: &[String],
 ) -> Result<()> {
     use memstore::extract::goals::lens;
     let org = Scope::parse(scope)?;
@@ -3961,11 +4047,44 @@ async fn lens_dry_run(
     let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
     let price = extract_price()?;
     let (schema, version) = team_schema(store, &org, team, schema).await?;
-    let text = std::fs::read_to_string(lenses)?;
+    let all = lens::parse_lenses(&std::fs::read_to_string(lenses)?)?;
+    judged_lenses_exist(&all, judge_lens)?;
+    let judge = lens::Judge::from_env()?;
+    anyhow::ensure!(
+        judge_sample == 0 || judge.is_some(),
+        "--judge: no decisions model on extraction's route (AMPUP_MEMORY_DECIDE)"
+    );
+    if let Some(d) = judge_out {
+        std::fs::create_dir_all(d)?;
+    }
     let mut runs = vec![];
-    for l in lens::parse_lenses(&text)? {
+    for l in all {
+        let judged = judge.as_ref().filter(|_| judge_lens.contains(&l.id));
         let ready = lens::Ready::new(l, schema.clone(), version)?;
-        let r = lens::dry_run(store, &org, &ready, &ex, sample, price).await?;
+        let r = lens::dry_run(
+            store,
+            &org,
+            &ready,
+            &ex,
+            judged,
+            sample,
+            judge_sample,
+            price,
+        )
+        .await?;
+        if let Some(d) = judge_out {
+            let (mut label, mut scores) = (String::new(), String::new());
+            for (id, source, text, p) in &r.judged_episodes {
+                label.push_str(
+                    &serde_json::json!({"id": id, "source": source, "text": text}).to_string(),
+                );
+                label.push('\n');
+                scores.push_str(&serde_json::json!({"id": id, "p": p}).to_string());
+                scores.push('\n');
+            }
+            std::fs::write(d.join(format!("{}.label.jsonl", r.lens)), label)?;
+            std::fs::write(d.join(format!("{}.scores.jsonl", r.lens)), scores)?;
+        }
         eprintln!(
             "lens {} ({}, {}): {} selected = {} decided + {} kept by filter + {} to judge{}",
             r.lens,
