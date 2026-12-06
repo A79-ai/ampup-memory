@@ -377,6 +377,11 @@ async fn until(
 
 /// Every file under `root` whose bytes hold `tag` (a data file's rows uncompressed: [`crate::stored_bytes`]).
 fn files_with(root: &Path, tag: &str) -> Vec<PathBuf> {
+    files_with_bytes(root, tag.as_bytes())
+}
+
+/// Every file under `root` whose bytes hold `tag`, as [`files_with`].
+fn files_with_bytes(root: &Path, tag: &[u8]) -> Vec<PathBuf> {
     let mut out = vec![];
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -388,7 +393,7 @@ fn files_with(root: &Path, tag: &str) -> Vec<PathBuf> {
             if p.is_dir() {
                 stack.push(p);
             } else if let Some(bytes) = crate::stored_bytes(&p)
-                && bytes.windows(tag.len()).any(|w| w == tag.as_bytes())
+                && bytes.windows(tag.len()).any(|w| w == tag)
             {
                 out.push(p);
             }
@@ -2307,6 +2312,35 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     // has gone over acme since she forgot: the notes whose fact she forgot are among those it finds without one, and
     // their facts, what she forgot, are not written again (the facts she is forgotten with below count none).
     tokio::time::sleep(Duration::from_secs(3)).await;
+    // The vectors of her facts are in the fact index, by text, and in what an erasure keeps of a scope's facts for the
+    // index's next build (`search::keep_fact_vectors`: the vector and the hash of the text, never the text), kept here
+    // as an earlier erasure would have, so her forget below has her vectors to drop from it.
+    index(&store, &[acme.clone(), a1.clone()]).await;
+    for s in [&acme, &a1] {
+        memstore::search::keep_fact_vectors(&store, &s.namespace(), &HashSet::new())
+            .await
+            .unwrap();
+    }
+    let mut carol_vectors = vec![];
+    for tag in ["xqcarolfact", "xqmixedfact"] {
+        let text = format!("deal:{tag} owner {tag}");
+        let vector: Vec<u8> = memstore::search::embed_text(&text)
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        assert!(
+            !files_with_bytes(&index_dir, &vector).is_empty(),
+            "{tag}'s vector is in no index file"
+        );
+        let hash: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()).into();
+        assert!(
+            !files_with_bytes(&index_dir, &hash).is_empty(),
+            "{tag}'s vector isn't kept"
+        );
+        carol_vectors.push((tag, hash, vector));
+    }
     // Acme's admin forgets Carol.
     let (status, body) = admin_as(
         s,
@@ -2534,6 +2568,20 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
             in_files(t).is_empty(),
             "{t} still stored: {:?}",
             in_files(t)
+        );
+    }
+    // Nor does any index file hold her facts' vectors or their texts' hashes: not the vectors kept of acme's and
+    // a1's facts for their indexes' next build either.
+    for (tag, hash, vector) in &carol_vectors {
+        assert_eq!(
+            files_with_bytes(&index_dir, vector),
+            Vec::<PathBuf>::new(),
+            "{tag}'s vector still stored"
+        );
+        assert_eq!(
+            files_with_bytes(&index_dir, hash),
+            Vec::<PathBuf>::new(),
+            "{tag}'s text hash still stored"
         );
     }
     for t in acme_tags
