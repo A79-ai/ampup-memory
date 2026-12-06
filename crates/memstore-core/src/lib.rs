@@ -2793,7 +2793,8 @@ impl Vis {
                 if !commits.contains(commit.value(i)) {
                     continue;
                 }
-                if let Some(t) = ends {
+                // One already past its retention is hidden for good: only those still kept make the state stale.
+                if let Some(t) = ends.filter(|t| *t > now_us) {
                     added.fresh_until = Some(added.fresh_until.map_or(t, |f| f.min(t)));
                 }
                 let at = (!recorded.is_null(i)).then(|| recorded.value(i));
@@ -3554,7 +3555,13 @@ impl Vis {
         if self
             .retracted
             .iter()
-            .any(|e| !prev.retracted.contains(e) && !replaced(e, prev.acls.get(e)))
+            // Only one `prev` held: a new episode hidden as it lands (its source deleted, or past retention) was
+            // never there to lose.
+            .any(|e| {
+                !prev.retracted.contains(e)
+                    && prev.acls.contains_key(e)
+                    && !replaced(e, prev.acls.get(e))
+            })
         {
             return Some("an episode retracted, forgotten or aged out");
         }
