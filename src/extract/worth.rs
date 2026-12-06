@@ -1,24 +1,27 @@
-//! Whether what was written down from a session is worth keeping: a decisions model ([`crate::decide`]) reads each
-//! fact a session's record gave, and each note written for something its sessions repeated, and only what it
-//! judges worth a person's memory is kept.
+//! Whether what extraction wrote down is worth keeping: a decisions model ([`crate::decide`]) reads each fact a
+//! session's record or a repository's pull request, issue or commit gave, and each note written for something its
+//! sessions repeated, and only what it judges worth a person's memory is kept.
+//!
+//! One question decides a fact, the same wherever it came from: is it a fact, or transient, the agent's own
+//! action, not worth keeping, vague or a guess ([`FACT_CHOICES`])? It is kept only when the top pick is `fact`.
+//! A second question drops what is private ([`PRIVATE`]). What each kind of episode is, and so what is transient
+//! in it, is said per kind ([`Kind`]): a kind not listed there is not judged. What a person asked to keep (a note,
+//! `remember_memory`) and what the engine writes itself are never judged.
 //!
 //! A session's record says a great deal that is true for an hour: a pull request is open, a check is running, a
-//! commit isn't pushed. Read as facts they are a changelog nobody asked for, and they are what a person meets
-//! first when they index their past sessions. Of 163 facts a first index of 14 real sessions gave (read one by
-//! one, 2026-11-30), 46% were worth keeping, 35% were such statuses and 12% were what a research task had looked
-//! up about other companies. Asked the three questions below, a decisions model kept 85% right at [`DURABLE_AT`]
-//! (three in four of the good ones), dropped fifteen of the nineteen looked-up ones without a good one at
-//! [`OWN_AT`], and marked a founders' ownership split, alone, above [`PRIVATE_AT`].
+//! commit isn't pushed. Read as facts they are a changelog nobody asked for. On 48 candidates a person reviewed one
+//! by one (2026-12-06), this question matched 47 of their calls; the three likelihood questions it replaces (will
+//! it hold a month, is it the person's own, is it private) matched 41, and dropped settings and limits as looked up
+//! or as statuses. On 252 facts from 19 sessions it kept 89 where those kept 107, the same verdicts on a second run,
+//! keeping the team's decisions and dropping more of what a session did.
 //!
 //! The model only judges; nothing is rewritten. It is the decisions model on the route extraction takes
 //! ([`crate::decide::Decider::on_extraction_route`]), OpenAI's or OpenRouter's. Where that route has none (a Gemini
 //! key, Ollama, Anthropic, the Claude Code or Codex CLI, a command line, a server of its own), the person chose the
 //! model with the one switch ([`crate::extract::llm`]) and nothing set `AMPUP_MEMORY_DECIDE`, the chat model
-//! extraction runs on is asked the same three questions instead: once for every session record a round of
-//! extraction read, their facts together in short prompts ([`CHAT_FACTS`] a call), each answered with a letter. So
-//! a CLI that takes seconds a run, two at a time, is run once more for every [`CHAT_FACTS`] facts of a round, not
-//! once a session, and every record is still judged before its facts are kept, an index of many past sessions too. When the judge fails, or its
-//! reply is cut off, everything is kept as before: a fact is never lost to a judge that couldn't be asked.
+//! extraction runs on is asked the same question instead: once for every record a round of extraction read, their
+//! facts together in short prompts ([`CHAT_FACTS`] a call), each answered with a letter. When the judge fails, or
+//! its reply is cut off, everything is kept as before: a fact is never lost to a judge that couldn't be asked.
 //! `AMPUP_MEMORY_EXTRACT_JUDGE=off` turns it off.
 
 use serde_json::json;
@@ -27,42 +30,134 @@ use crate::decide::{Answer, Decider, Question};
 use crate::extract::Extractor;
 use crate::{Fact, Scope};
 
-/// It will still hold, and matter, later.
-const DURABLE: &str = "It is very likely that this statement will still be true and worth knowing a month from \
-    now: it records a decision and its reason, why something happened, a rule or constraint that must hold, how a \
-    problem was fixed, or how something is done or works. It is NOT merely a status that was true only when \
-    written, such as a pull request being open, merged or stacked, a check running or passing, a commit hash, \
-    something not yet pushed or deployed, a count of tests, a disk or budget figure, or a plan for the next step.";
-/// It is theirs, not something anyone could look up.
-const OWN: &str = "This statement is about the person's own work: their code, systems, repositories, tools, \
-    team, products, customers or projects, or a preference or decision of theirs. It is NOT general knowledge \
-    about an outside company, a public figure, a market, or a published paper that anyone could look up.";
+/// What a fact is, and the five ways of not being one: the choice every fact is judged by.
+pub const FACT_CHOICES: [(&str, &str); 6] = [
+    (
+        "fact",
+        "A setting, limit, rule, mapping, routing, schema, default, how a system or tool behaves, why something \
+         fails, a limitation the code admits (a TODO or FIXME), or a decision or convention the team holds to and \
+         its reason, stated plainly: it stays true until someone changes it on purpose.",
+    ),
+    (
+        "transient",
+        "A measurement, a count, a current status (a pull request open or merged, a check passing, a branch \
+         rebased), a one-off event, or what one run returned: it may differ next time with nothing changed on \
+         purpose. Also a change told only as what was done, saying nothing of how the system now behaves.",
+    ),
+    (
+        "action",
+        "It says what the agent or person did, tried or plans to do next, not something about the system.",
+    ),
+    (
+        "low_value",
+        "True but not worth keeping: which tool or endpoint name does an obvious thing, one record's ids a lookup by \
+         name returns, text that was only handed over (a document's or message's content), or general knowledge \
+         about an outside product, company or market that anyone could look up, unless it is a limit or behaviour \
+         the team's own systems run into.",
+    ),
+    (
+        "vague",
+        "It names a setting, rule or thing without saying what it is, its value or what it does, or doesn't say \
+         which system, service or component it is about.",
+    ),
+    (
+        "hedged",
+        "Hedged or guessed: it appears, looks like, is likely or probably so.",
+    ),
+];
+
+/// Examples of each choice.
+const FACT_EXAMPLES: &str = "Good facts (fact):\n\
+- \"Pod has a 12 GiB memory limit\" (a configured limit)\n\
+- \"Server returns 502 when the notes model writes nothing\" (how the system behaves)\n\
+- \"Session judge skips sessions tagged as a program's\" (a rule)\n\
+- \"The worker retries failed tasks at the next hourly cycle\" (a schedule)\n\
+- \"The outdated-SDK alert fires when outdated versions handle at least 20% of traffic\" (a threshold)\n\
+- \"Edits fail to save: the ORM cannot resolve the foreign key to the avatar table\" (a standing failure's cause)\n\
+- \"Staging monitors page through the on-call notifier\" (routing)\n\
+- \"lookup_by_email scans every org; the code marks it TODO: make this faster\" (a limitation the code admits)\n\
+- \"Prod logs are kept for 21 days\" (a retention setting)\n\
+- \"The voice provider accepts a turn timeout of -1 or 1 to 300 seconds\" (a limit our system runs into)\n\
+- \"Campus outreach offers a free pilot before the placement drive, not a demo booking\" (a decision the team \
+holds to)\n\
+- \"Pull requests are opened by the agent and merged by a person\" (a convention)\n\n\
+Not facts:\n\
+- \"p95 latency was 420 ms\", \"3 pods are running\", \"the deploy finished at 14:02\", \"prod logs only reach back \
+to Nov 12\" (transient)\n\
+- \"PR 812 was merged after CI passed\", \"the branch was rebased onto main\", \"two lint errors were pre-existing\" \
+(transient: a status or one run)\n\
+- \"PR 640 moved the cache to Redis\" (transient: a change, told as what was done)\n\
+- \"The agent grepped for the markers\", \"we will add a URL box next\" (action)\n\
+- \"GMAIL_FETCH_EMAILS fetches Gmail emails with a search query\" (low_value: a tool's name for its obvious job)\n\
+- \"The doc says Q3 targets are 40 accounts\" (low_value: content the agent was handed)\n\
+- \"The voice named Calm Narrator has id x8Kq2\", \"PR 812's branch is feat/search-ui\" (low_value or transient: one \
+record's ids)\n\
+- \"The team channel's id was identified\" (vague: says something was found, not what it is)\n\
+- \"The registrar sells domains at cost\" (low_value: general knowledge about an outside company)\n\
+- \"the plan's monthly credit allowance for the org\", \"The client has no fallback for a retired model\" (vague)\n\
+- \"The questionnaires appear to live in the shared drive\" (hedged)\n\n\
+If a statement mixes a fact with an action or a status, judge the fact part.";
+
 /// It tells what is private.
 const PRIVATE: &str = "This statement reveals private money or ownership matters of a named person or company \
-    (salary or pay, equity or ownership shares, a cap table), or health, or a credential.";
-/// A note about a repeat spares a later session real work.
-const SPARES: &str = "This note would spare a later work session real effort: it states something about the \
-    person's own code, systems or procedures that is not obvious and will still hold after the next edit. It is \
-    NOT about the assistant's own tools (a task list, a plan update, a status call), and not a restating of what \
-    a tool printed.";
-
-/// [`DURABLE`] at least this likely, to keep a fact.
-const DURABLE_AT: f64 = 0.5;
-/// [`OWN`] at least this likely.
-const OWN_AT: f64 = 0.3;
-/// [`PRIVATE`] this likely or more drops it.
+    (salary or pay, equity or ownership shares, a cap table), or health. (Secrets are not judged here: a \
+    session's hooks redact them before it is sent.)";
+/// [`PRIVATE`] this likely or more drops a fact.
 const PRIVATE_AT: f64 = 0.85;
-/// [`SPARES`] at least this likely, to keep a note.
-const SPARES_AT: f64 = 0.5;
 
-/// What the model is told it is reading.
-const STATE: &str = "Statements an AI coding agent wrote down from one of a person's past work sessions. Each is \
-    being considered for that person's long-term memory, to be shown to them and recalled in later sessions.";
+/// The kinds of episode whose facts are judged: each says what the statements are and where they came from, so
+/// what is transient in it reads right. A kind of episode not here is not judged: calls, email, Slack, incidents and
+/// chat histories each wait for a sample of their own (a deal's stage is state memory keeps and ends when it
+/// changes, not a status to drop).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// A coding agent's session, from its record.
+    Session,
+    /// A pull request, issue or commit of the team's own repositories.
+    Code,
+}
 
-/// What judges: the decisions model on extraction's route, else the chat model extraction runs on.
-enum Judge {
-    Decisions(Decider),
-    Chat(Extractor),
+impl Kind {
+    /// The kind `source` is, if its facts are judged: a session's record (`record`), else by where it came from.
+    /// What a person asked to keep is never judged.
+    pub fn of(source: &str, record: bool) -> Option<Kind> {
+        if record {
+            return Some(Kind::Session);
+        }
+        // By the source's own prefix, as its episode type claims it: a note someone remembered starts with
+        // `mcp:remember_memory:`, whatever it quotes, and is never judged.
+        ["github:", "git:", "linear:"]
+            .iter()
+            .any(|p| source.starts_with(p))
+            .then_some(Kind::Code)
+    }
+
+    /// What the model is told it is reading.
+    fn state(self) -> &'static str {
+        match self {
+            Kind::Session => {
+                "A statement an AI coding agent wrote down from one of a person's past work sessions, considered for \
+                 the team's long-term memory, to be recalled in later sessions instead of found again. Most of what \
+                 a session says is about its own progress: what it found, counted, ran, opened, proposed or was \
+                 asked to do. That is transient or action, not fact."
+            }
+            Kind::Code => {
+                "A statement written down from a pull request, issue or commit in the team's own repositories, \
+                 considered for the team's long-term memory, to be recalled in later work instead of found again. \
+                 That a pull request is open, merged or reviewed, or that an issue was filed, is transient; how the \
+                 code now behaves and why is fact."
+            }
+        }
+    }
+}
+
+/// The question every fact is asked.
+fn question(kind: Kind) -> String {
+    format!(
+        "{} Should it be kept as a fact a teammate's agent can rely on next month? Judge the statement itself.\n\n\
+         {FACT_EXAMPLES}",
+        kind.state()
+    )
 }
 
 /// Whether judging is on (`AMPUP_MEMORY_EXTRACT_JUDGE` isn't off).
@@ -83,16 +178,21 @@ fn decider() -> Option<Decider> {
     match Decider::on_extraction_route() {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("extract: no decisions model to judge a session's facts ({e:#}): all kept");
+            eprintln!("extract: no decisions model to judge facts ({e:#}): all kept");
             None
         }
     }
 }
 
-/// What judges a session's facts read by `ex`: its route's decisions model, else `ex` itself where the one switch
-/// chose the model (`AMPUP_MEMORY_LLM`, or `llm.json`: [`crate::extract::llm::chosen`]) and nothing set
-/// `AMPUP_MEMORY_DECIDE` (`off`, or naming a route, keeps its meaning: no decisions model, nothing judged). A
-/// deployment that names its extraction route itself (`AMPUP_MEMORY_EXTRACT`) judges only with a decisions model.
+/// What judges facts read by `ex`: its route's decisions model, else `ex` itself where the one switch chose the
+/// model (`AMPUP_MEMORY_LLM`, or `llm.json`: [`crate::extract::llm::chosen`]) and nothing set `AMPUP_MEMORY_DECIDE`
+/// (`off`, or naming a route, keeps its meaning: no decisions model, nothing judged). A deployment that names its
+/// extraction route itself (`AMPUP_MEMORY_EXTRACT`) judges only with a decisions model.
+enum Judge {
+    Decisions(Decider),
+    Chat(Extractor),
+}
+
 fn judge(ex: &Extractor) -> Option<Judge> {
     if !judging() {
         return None;
@@ -107,7 +207,7 @@ fn judge(ex: &Extractor) -> Option<Judge> {
         }
         Ok(None) => Some(Judge::Chat(ex.unbatched())),
         Err(e) => {
-            eprintln!("extract: no decisions model to judge a session's facts ({e:#}): all kept");
+            eprintln!("extract: no decisions model to judge facts ({e:#}): all kept");
             None
         }
     }
@@ -126,70 +226,64 @@ fn line(f: &Fact) -> String {
     )
 }
 
-/// Why a fact isn't kept.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Why {
-    /// True only when written.
-    Status,
-    /// Anyone could look it up.
-    LookedUp,
-    Private,
-}
+/// Why a fact isn't kept: the choice it was judged (not `fact`), or `private`. None: kept.
+type Why = Option<String>;
 
-/// The decisions model's verdict on each of `facts` (none: kept), or why it couldn't be asked.
-async fn decided(d: &Decider, facts: &[Fact]) -> anyhow::Result<Vec<Option<Why>>> {
-    let questions = facts
-        .iter()
-        .enumerate()
-        .flat_map(|(i, f)| {
-            let said = line(f);
-            [("d", DURABLE), ("o", OWN), ("p", PRIVATE)].map(|(k, q)| {
-                (
-                    format!("{k}{i}"),
-                    Question::Likely(format!("{q} The statement: {said}")),
-                )
-            })
-        })
-        .collect();
-    let answers = d.decide(&json!(STATE), questions).await?;
-    let likely = |k: &str, i: usize| answers.get(&format!("{k}{i}")).map(|a| a.likely());
-    Ok((0..facts.len())
-        .map(|i| {
-            // A question it didn't answer says nothing against the fact.
-            if likely("p", i).is_some_and(|p| p >= PRIVATE_AT) {
-                Some(Why::Private)
-            } else if likely("o", i).is_some_and(|p| p < OWN_AT) {
-                Some(Why::LookedUp)
-            } else if likely("d", i).is_some_and(|p| p < DURABLE_AT) {
-                Some(Why::Status)
-            } else {
-                None
-            }
-        })
-        .collect())
+/// Facts the decisions model is asked about at once: each its own request, as asked forty to a state the same
+/// candidates came back judged differently run to run.
+const AT_ONCE: usize = 8;
+
+/// The decisions model's verdict on one statement, or why it couldn't be asked.
+async fn decided_one(d: &Decider, kind: Kind, said: String) -> anyhow::Result<Why> {
+    let questions = vec![
+        (
+            "v".to_string(),
+            Question::Choice(question(kind), FACT_CHOICES.to_vec()),
+        ),
+        (
+            "p".to_string(),
+            Question::Likely(format!("{PRIVATE} The statement: {said}")),
+        ),
+    ];
+    let a = d
+        .decide(&json!(format!("Statement: {said}")), questions)
+        .await?;
+    // A question it didn't answer says nothing against the fact.
+    if a.get("p").is_some_and(|p| p.likely() >= PRIVATE_AT) {
+        return Ok(Some("private".into()));
+    }
+    Ok(match a.get("v") {
+        Some(Answer::Choice { choice, .. }) if choice != "fact" => Some(choice.clone()),
+        _ => None,
+    })
 }
 
 /// Facts a chat model judges in one call: a line each, so a round's records fit one short prompt.
 const CHAT_FACTS: usize = 80;
 
-/// The three questions as a chat model is asked them: one letter a statement.
-const CHAT_ASK: &str = "Answer for each numbered statement with one letter:\n\
-    K: worth keeping. It will very likely still be true and worth knowing a month from now (a decision and its \
-    reason, why something happened, a rule or constraint that must hold, how a problem was fixed, how something \
-    is done or works), and it is about the person's own work: their code, systems, repositories, tools, team, \
-    products, customers or projects, or a preference or decision of theirs.\n\
-    S: a status true only when written: a pull request open, merged or stacked, a check running or passing, a \
-    commit hash, something not yet pushed or deployed, a count of tests, a disk or budget figure, a plan for the \
-    next step.\n\
-    L: general knowledge about an outside company, a public figure, a market or a published paper, which anyone \
-    could look up.\n\
-    P: it reveals private money or ownership matters of a named person or company (salary or pay, equity or \
-    ownership shares, a cap table), or health, or a credential.\n\
-    Answer with one line a statement, its number and its letter (\"1 K\"), and nothing else.";
+/// The choice as a chat model is asked it: one letter a statement.
+fn chat_ask() -> String {
+    let letters: String = FACT_CHOICES
+        .iter()
+        .map(|(name, says)| format!("{}: {name}. {says}\n", chat_letter(name)))
+        .collect();
+    format!(
+        "Answer for each numbered statement with one letter:\n{letters}P: private. {PRIVATE}\n\n{FACT_EXAMPLES}\n\n\
+         Answer with one line a statement, its number and its letter (\"1 F\"), and nothing else."
+    )
+}
 
-/// A chat model's letters, by statement number (from 1): lines such as `3 S`, `3. S` or `3: s`. A line it didn't
+/// The letter a choice is answered with.
+fn chat_letter(choice: &str) -> char {
+    match choice {
+        "low_value" => 'L',
+        c => c.chars().next().unwrap_or('F').to_ascii_uppercase(),
+    }
+}
+
+/// A chat model's letters, by statement number (from 1): lines such as `3 T`, `3. T` or `3: t`. A line it didn't
 /// answer, or answered with anything else, is no verdict.
-fn letters(reply: &str, n: usize) -> Vec<Option<Why>> {
+fn letters(reply: &str, n: usize) -> Vec<Why> {
     let mut out = vec![None; n];
     for l in reply.lines() {
         let l = l.trim().trim_start_matches(['-', '*']).trim();
@@ -202,11 +296,14 @@ fn letters(reply: &str, n: usize) -> Vec<Option<Why>> {
         let (Some(c), None) = (word.next(), word.next()) else {
             continue;
         };
-        out[i - 1] = match c.to_ascii_uppercase() {
-            'S' => Some(Why::Status),
-            'L' => Some(Why::LookedUp),
-            'P' => Some(Why::Private),
-            _ => None,
+        let c = c.to_ascii_uppercase();
+        out[i - 1] = if c == 'P' {
+            Some("private".into())
+        } else {
+            FACT_CHOICES
+                .iter()
+                .find(|(name, _)| chat_letter(name) == c && *name != "fact")
+                .map(|(name, _)| name.to_string())
         };
     }
     out
@@ -214,15 +311,24 @@ fn letters(reply: &str, n: usize) -> Vec<Option<Why>> {
 
 /// The chat model's verdict on each of `facts`, [`CHAT_FACTS`] a call; a call that fails or is cut off keeps its
 /// facts, and says so.
-async fn chatted(ex: &Extractor, facts: &[Fact]) -> Vec<Option<Why>> {
+async fn chatted(ex: &Extractor, facts: &[(Kind, String)]) -> Vec<Why> {
     let mut out = Vec::with_capacity(facts.len());
     for part in facts.chunks(CHAT_FACTS) {
         let listed: String = part
             .iter()
             .enumerate()
-            .map(|(i, f)| format!("{}. {}\n", i + 1, line(f)))
+            // One line each: a statement's own line breaks can't start another's numbered line.
+            .map(|(i, (kind, said))| {
+                let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!("{}. ({}) {said}\n", i + 1, kind_label(*kind))
+            })
             .collect();
-        let prompt = format!("{STATE}\n\n{CHAT_ASK}\n\n{listed}");
+        let prompt = format!(
+            "Statements written down for a team's long-term memory, each marked with where it came from: (session) \
+             an AI coding agent's work session, (code) a pull request, issue or commit of the team's repositories.\n\n\
+             {}\n\n{listed}",
+            chat_ask()
+        );
         // A line a statement is a few tokens; the rest is room for a model that thinks before it answers.
         let max_tokens = 2_000 + 10 * part.len() as u32;
         match ex.complete_whole(&prompt, max_tokens).await {
@@ -248,47 +354,61 @@ async fn chatted(ex: &Extractor, facts: &[Fact]) -> Vec<Option<Why>> {
     out
 }
 
-/// Of each session record's facts (`read`: its episode id and the facts it gave, read by `ex` in one round of
+fn kind_label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Session => "session",
+        Kind::Code => "code",
+    }
+}
+
+/// Of each episode's facts (`read`: its episode id, its kind and the facts it gave, read by `ex` in one round of
 /// extraction in `scope`), those worth keeping. All of them where nothing judges, or the judge couldn't be asked.
-/// The decisions model is asked once a record, as it always was; a chat model once for every record's facts.
 pub async fn keeping_round(
     ex: &Extractor,
     scope: &Scope,
-    read: Vec<(String, Vec<Fact>)>,
+    read: Vec<(String, Kind, Vec<Fact>)>,
 ) -> Vec<Vec<Fact>> {
-    if read.iter().all(|(_, f)| f.is_empty()) {
-        return read.into_iter().map(|(_, f)| f).collect();
+    if read.iter().all(|(_, _, f)| f.is_empty()) {
+        return read.into_iter().map(|(_, _, f)| f).collect();
     }
     let Some(judge) = judge(ex) else {
-        return read.into_iter().map(|(_, f)| f).collect();
+        return read.into_iter().map(|(_, _, f)| f).collect();
     };
-    let verdicts: Vec<Vec<Option<Why>>> = match &judge {
-        // As many records at once as extraction reads ([`crate::extract::PARALLEL`]), as when each was judged
-        // beside its own read: a bulk index doesn't send the whole round at once.
+    let verdicts: Vec<Vec<Why>> = match &judge {
         Judge::Decisions(d) => {
             use futures::StreamExt;
-            let asks: Vec<_> = read
-                .iter()
-                .map(|(episode, facts)| async move {
-                    if facts.is_empty() {
-                        return vec![];
-                    }
-                    decided(d, facts).await.unwrap_or_else(|e| {
-                        eprintln!(
-                            "extract {episode}: the decisions model couldn't judge its facts ({e:#}): all kept"
-                        );
-                        vec![None; facts.len()]
+            let mut out = vec![];
+            for (episode, kind, facts) in &read {
+                // Owned, so the futures borrow nothing (a server's background future must be Send for every
+                // lifetime).
+                let asks: Vec<_> = facts
+                    .iter()
+                    .map(|f| {
+                        let (d, kind, said) = (d.clone(), *kind, line(f));
+                        async move { decided_one(&d, kind, said).await }
                     })
-                })
-                .collect();
-            futures::stream::iter(asks)
-                .buffered(*crate::extract::PARALLEL)
-                .collect()
-                .await
+                    .collect();
+                let asked: Vec<anyhow::Result<Why>> = futures::stream::iter(asks)
+                    .buffered(AT_ONCE)
+                    .collect()
+                    .await;
+                // A fact it couldn't judge is kept; the episode's other verdicts stand.
+                let failed = asked.iter().filter(|a| a.is_err()).count();
+                if let Some(Err(e)) = asked.iter().find(|a| a.is_err()) {
+                    eprintln!(
+                        "extract {episode}: the decisions model couldn't judge {failed} of its facts ({e:#}): kept"
+                    );
+                }
+                out.push(asked.into_iter().map(|a| a.unwrap_or(None)).collect());
+            }
+            out
         }
         Judge::Chat(ex) => {
-            let all: Vec<Fact> = read.iter().flat_map(|(_, f)| f.iter().cloned()).collect();
-            let ids: Vec<&str> = read.iter().map(|(e, _)| e.as_str()).collect();
+            let all: Vec<(Kind, String)> = read
+                .iter()
+                .flat_map(|(_, kind, f)| f.iter().map(|f| (*kind, line(f))))
+                .collect();
+            let ids: Vec<&str> = read.iter().map(|(e, _, _)| e.as_str()).collect();
             let log = crate::extract::train_log::Ctx::new(
                 "extract_judge",
                 scope,
@@ -296,39 +416,52 @@ pub async fn keeping_round(
             );
             let mut flat = log.run(chatted(ex, &all)).await.into_iter();
             read.iter()
-                .map(|(_, f)| flat.by_ref().take(f.len()).collect())
+                .map(|(_, _, f)| flat.by_ref().take(f.len()).collect())
                 .collect()
         }
     };
     read.into_iter()
         .zip(verdicts)
-        .map(|((episode, facts), verdict)| {
+        .map(|((episode, kind, facts), verdict)| {
             let total = facts.len();
-            let (mut status, mut looked_up, mut private) = (0, 0, 0);
+            let mut dropped: std::collections::BTreeMap<String, usize> = Default::default();
             let kept: Vec<Fact> = facts
                 .into_iter()
                 .zip(verdict.into_iter().chain(std::iter::repeat(None)))
-                .filter_map(|(f, why)| {
-                    match why {
-                        None => return Some(f),
-                        Some(Why::Status) => status += 1,
-                        Some(Why::LookedUp) => looked_up += 1,
-                        Some(Why::Private) => private += 1,
+                .filter_map(|(f, why)| match why {
+                    None => Some(f),
+                    Some(w) => {
+                        *dropped.entry(w).or_default() += 1;
+                        None
                     }
-                    None
                 })
                 .collect();
-            if kept.len() < total {
-                eprintln!(
-                    "extract {episode}: kept {} of {total} facts of this session's record as worth keeping ({status} \
-                     true only when written, {looked_up} looked up, {private} private)",
-                    kept.len(),
-                );
-            }
+            let why: Vec<String> = dropped.iter().map(|(w, n)| format!("{n} {w}")).collect();
+            eprintln!(
+                "extract {episode} ({}): kept {} of {total} facts as worth keeping ({})",
+                kind_label(kind),
+                kept.len(),
+                if why.is_empty() {
+                    "none dropped".into()
+                } else {
+                    why.join(", ")
+                }
+            );
             kept
         })
         .collect()
 }
+
+/// A note about a repeat spares a later session real work.
+const SPARES: &str = "This note would spare a later work session real effort: it states something about the \
+    person's own code, systems or procedures that is not obvious and will still hold after the next edit. It is \
+    NOT about the assistant's own tools (a task list, a plan update, a status call), and not a restating of what \
+    a tool printed.";
+/// [`SPARES`] at least this likely, to keep a note.
+const SPARES_AT: f64 = 0.5;
+/// What the model is told it is reading, for notes.
+const STATE: &str = "Statements an AI coding agent wrote down from one of a person's past work sessions. Each is \
+    being considered for that person's long-term memory, to be shown to them and recalled in later sessions.";
 
 /// Which of `notes` (each a title and its text) written for what sessions repeated are worth showing: all of
 /// them where there is no decisions model, or it couldn't be asked.
