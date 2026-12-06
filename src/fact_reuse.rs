@@ -1,0 +1,394 @@
+//! What memory saved by being reused: each time a read serves facts, the agent didn't read again the episodes those
+//! facts came from. `/browse {op: "reuse"}` (the memory's admins) puts a price on that: the episodes' text at a
+//! reading model's list price, less what extracting the facts served cost.
+//!
+//! - **What is counted** ([`note`]). Every read that served facts (a hook's recall, an agent's `search_memory` or
+//!   `query_memory`, `/search`), by kind: the reads, the facts served, and for each episode those facts came from, how
+//!   many times it was stood in for. An episode counts once per caller, kind and UTC day: a fact served on each of a
+//!   session's twenty prompts stands in for one reading of its episode, not twenty. Counts and episode ids alone:
+//!   never a fact, a quote or who read.
+//! - **Kept** in the scope's book ([`crate::reuse`]), one section per server process, each written by its own process
+//!   every [`FLUSH_EVERY`] and at shutdown, the others' kept as read: a section is that process's whole count, so a
+//!   write lost to another server's at the same moment is made whole by the next. Days older than [`KEEP_DAYS`] go.
+//! - **Priced** ([`run`]). An episode stood in for is its body's size, at four bytes a token, at [`READ_AS`]'s input
+//!   list price ([`crate::pricing`]): what an agent would have paid to read it again. Only episodes committed on main
+//!   now are sized: one forgotten or deleted since counts nothing, as does one of another memory a read also covered.
+//!   Less, per fact served (each once per caller, kind and day, as its episode is), what extracting a fact cost over the last [`SPEND_DAYS`] (`extractions.cost_usd`: what
+//!   the read was billed, or its list price), so a fact served often is charged its extraction each time: the figure
+//!   errs low.
+//! - **Recall apart.** A hook's recall serves facts on every prompt whether the agent needed them or not, so
+//!   `saved` counts only what agents asked for (`asked`); what recall served is answered beside it, never added in.
+//!
+//! An estimate, not a comparison: what memory changed for sessions' cost, against sessions without it, is the
+//! holdout's (`crate::savings`); the two are never added together.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{Scope, Store, now_micros};
+
+/// Days a book keeps.
+pub const KEEP_DAYS: i64 = 35;
+/// How often a process writes its counts.
+pub const FLUSH_EVERY: Duration = Duration::from_secs(60);
+/// The model an episode read again is priced as: what agents read with.
+pub const READ_AS: &str = "claude-sonnet-5-5";
+/// The days of extraction reads a fact's extraction cost is averaged over.
+pub const SPEND_DAYS: i64 = 90;
+/// Bytes a token, for an episode's text.
+const BYTES_PER_TOKEN: f64 = 4.0;
+/// Distinct episodes a kind keeps a day in one section; past it, uses are counted unsized (`overflow`).
+const MAX_EPISODES: usize = 5_000;
+/// Server sections a book keeps, the most recently counted first.
+const MAX_SECTIONS: usize = 64;
+/// How long an answer is kept for the next ask.
+const ANSWER_FOR: Duration = Duration::from_secs(600);
+/// What a hook serves unasked: counted, never in `saved`.
+const UNASKED: [&str; 2] = ["recall", "start_session"];
+const DAY_MICROS: i64 = 86_400_000_000;
+
+/// One kind of read, one day.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+struct Kind {
+    reads: u64,
+    facts: u64,
+    /// Facts served, each once per caller a day: what extraction is charged for.
+    #[serde(default)]
+    used: u64,
+    /// Episode uses past [`MAX_EPISODES`]: counted, not sized.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    overflow: u64,
+    /// Each episode stood in for, and how many times.
+    #[serde(default)]
+    episodes: BTreeMap<String, u64>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// One process's counts: by UTC day (its start, µs), by kind.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+struct Book {
+    #[serde(default)]
+    days: BTreeMap<i64, BTreeMap<String, Kind>>,
+}
+
+impl Book {
+    fn prune(&mut self, now: i64) {
+        let oldest = day_of(now) - KEEP_DAYS * DAY_MICROS;
+        self.days.retain(|d, _| *d >= oldest);
+    }
+
+    fn newest(&self) -> i64 {
+        self.days.keys().next_back().copied().unwrap_or(0)
+    }
+
+    fn add(&mut self, other: &Book) {
+        for (day, kinds) in &other.days {
+            let mine = self.days.entry(*day).or_default();
+            for (name, k) in kinds {
+                let m = mine.entry(name.clone()).or_default();
+                m.reads += k.reads;
+                m.facts += k.facts;
+                m.used += k.used;
+                m.overflow += k.overflow;
+                for (e, n) in &k.episodes {
+                    *m.episodes.entry(e.clone()).or_default() += n;
+                }
+            }
+        }
+    }
+}
+
+/// The book's file: each process's section by its name.
+#[derive(Default, Serialize, Deserialize)]
+struct File {
+    #[serde(default)]
+    servers: BTreeMap<String, Book>,
+}
+
+/// This process's counts, per scope (by namespace).
+struct Held {
+    scope: Scope,
+    book: Book,
+    dirty: bool,
+    /// (day, kind, caller, episode) already counted today, hashed.
+    seen: HashSet<u64>,
+    seen_day: i64,
+}
+
+static HELD: LazyLock<Mutex<HashMap<String, Held>>> = LazyLock::new(Default::default);
+/// Answers kept, by scope and days: when worked out, and the answer.
+static ANSWERS: LazyLock<Mutex<HashMap<(String, u64), Answer>>> = LazyLock::new(Default::default);
+/// An answer kept: when it was worked out, and it.
+type Answer = (Instant, Value);
+
+/// This process's section name: its host and when it started.
+static SECTION: LazyLock<String> = LazyLock::new(|| {
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "local".into());
+    format!("{host}-{}", now_micros())
+});
+
+fn day_of(t: i64) -> i64 {
+    t - t.rem_euclid(DAY_MICROS)
+}
+
+/// Count a read of `scope` by `caller` that served `served` (each fact's id and the episodes it came from), as `kind`.
+pub fn note(scope: &Scope, caller: &str, kind: &str, served: &[(String, Vec<String>)]) {
+    if served.is_empty() {
+        return;
+    }
+    let now = now_micros();
+    let day = day_of(now);
+    let episodes: HashSet<&str> = served
+        .iter()
+        .flat_map(|(_, e)| e.iter().map(String::as_str))
+        .collect();
+    let mut all = HELD.lock().unwrap();
+    let h = all.entry(scope.namespace()).or_insert_with(|| Held {
+        scope: scope.clone(),
+        book: Book::default(),
+        dirty: false,
+        seen: HashSet::new(),
+        seen_day: day,
+    });
+    if h.seen_day != day {
+        h.seen.clear();
+        h.seen_day = day;
+        h.book.prune(now);
+    }
+    let k = h
+        .book
+        .days
+        .entry(day)
+        .or_default()
+        .entry(kind.to_string())
+        .or_default();
+    k.reads += 1;
+    k.facts += served.len() as u64;
+    for (f, _) in served {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        ("fact", kind, caller, f).hash(&mut hasher);
+        if h.seen.insert(hasher.finish()) {
+            k.used += 1;
+        }
+    }
+    for e in episodes {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (kind, caller, e).hash(&mut hasher);
+        if !h.seen.insert(hasher.finish()) {
+            continue;
+        }
+        let full = k.episodes.len() >= MAX_EPISODES;
+        match k.episodes.get_mut(e) {
+            Some(n) => *n += 1,
+            None if !full => {
+                k.episodes.insert(e.to_string(), 1);
+            }
+            None => k.overflow += 1,
+        }
+    }
+    h.dirty = true;
+}
+
+/// Write each scope's counts this process holds that changed since its last write: every [`FLUSH_EVERY`], and at
+/// shutdown.
+pub async fn write_due(store: &Store) {
+    let due: Vec<(Scope, Book)> = {
+        let mut all = HELD.lock().unwrap();
+        all.values_mut()
+            .filter(|h| h.dirty)
+            .map(|h| {
+                h.dirty = false;
+                (h.scope.clone(), h.book.clone())
+            })
+            .collect()
+    };
+    for (scope, book) in due {
+        match write(store, &scope, book).await {
+            Ok(true) => {}
+            // The scope is gone: nothing of it is held to be written again.
+            Ok(false) => {
+                HELD.lock().unwrap().remove(&scope.namespace());
+            }
+            Err(e) => {
+                eprintln!("fact reuse of {scope}: not written: {e:#}");
+                if let Some(h) = HELD.lock().unwrap().get_mut(&scope.namespace()) {
+                    h.dirty = true;
+                }
+            }
+        }
+    }
+}
+
+async fn read_file(store: &Store, scope: &Scope) -> Result<File> {
+    // One that doesn't read (a newer server's, or cut short) is no counts, not a failure.
+    Ok(store
+        .reuse_book(scope)
+        .await?
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default())
+}
+
+async fn write(store: &Store, scope: &Scope, book: Book) -> Result<bool> {
+    let now = now_micros();
+    let mut file = read_file(store, scope).await?;
+    file.servers.insert(SECTION.clone(), book);
+    for b in file.servers.values_mut() {
+        b.prune(now);
+    }
+    file.servers.retain(|_, b| !b.days.is_empty());
+    if file.servers.len() > MAX_SECTIONS {
+        let mut by_newest: Vec<(i64, String)> = file
+            .servers
+            .iter()
+            .map(|(k, b)| (b.newest(), k.clone()))
+            .collect();
+        by_newest.sort_by(|a, b| b.cmp(a));
+        for (_, k) in by_newest.into_iter().skip(MAX_SECTIONS) {
+            if k != *SECTION {
+                file.servers.remove(&k);
+            }
+        }
+    }
+    store
+        .put_reuse_book(scope, serde_json::to_vec(&file)?)
+        .await
+}
+
+/// Every process's counts for `scope`: the file's sections, with this process's own as it holds it now.
+async fn merged(store: &Store, scope: &Scope) -> Result<Book> {
+    let mut file = read_file(store, scope).await?;
+    if let Some(h) = HELD.lock().unwrap().get(&scope.namespace()) {
+        file.servers.insert(SECTION.clone(), h.book.clone());
+    }
+    let mut out = Book::default();
+    for b in file.servers.values() {
+        out.add(b);
+    }
+    Ok(out)
+}
+
+/// The figures for one group of kinds over the window.
+#[derive(Default)]
+struct Sum {
+    reads: u64,
+    facts: u64,
+    used: u64,
+    uses: u64,
+    unsized_uses: u64,
+    episodes: HashSet<String>,
+    tokens: f64,
+}
+
+/// `/browse {op: "reuse"}` for `scope`'s last `days` days (UTC, today included).
+pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
+    let key = (scope.namespace(), days);
+    if let Some((at, v)) = ANSWERS.lock().unwrap().get(&key)
+        && at.elapsed() < ANSWER_FOR
+    {
+        return Ok(v.clone());
+    }
+    let v = work_out(store, scope, days).await?;
+    let mut kept = ANSWERS.lock().unwrap();
+    kept.retain(|_, (at, _)| at.elapsed() < ANSWER_FOR);
+    kept.insert(key, (Instant::now(), v.clone()));
+    Ok(v)
+}
+
+async fn work_out(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
+    let now = now_micros();
+    let since = day_of(now) - (days as i64 - 1) * DAY_MICROS;
+    let book = merged(store, scope).await?;
+    let window: Vec<(&i64, &BTreeMap<String, Kind>)> = book.days.range(since..).collect();
+    let ids: HashSet<String> = window
+        .iter()
+        .flat_map(|(_, kinds)| kinds.values().flat_map(|k| k.episodes.keys().cloned()))
+        .collect();
+    let sizes = store.episode_sizes(scope, &ids).await?;
+    let spend = store
+        .extraction_spend(scope, now - SPEND_DAYS * DAY_MICROS)
+        .await?;
+    let read_price = crate::pricing::price(READ_AS).map(|p| p.input / 1e6);
+    let per_fact = spend.per_fact();
+
+    let (mut asked, mut unasked) = (Sum::default(), Sum::default());
+    let mut by_kind: BTreeMap<String, Sum> = BTreeMap::new();
+    let mut by_day: BTreeMap<i64, (Sum, Sum)> = BTreeMap::new();
+    for (day, kinds) in &window {
+        for (name, k) in kinds.iter() {
+            let unasked_kind = UNASKED.contains(&name.as_str());
+            let add = |s: &mut Sum| {
+                s.reads += k.reads;
+                s.facts += k.facts;
+                s.used += k.used;
+                s.unsized_uses += k.overflow;
+                for (e, n) in &k.episodes {
+                    match sizes.get(e) {
+                        Some(bytes) => {
+                            s.uses += n;
+                            s.tokens += *n as f64 * *bytes as f64 / BYTES_PER_TOKEN;
+                            s.episodes.insert(e.clone());
+                        }
+                        None => s.unsized_uses += n,
+                    }
+                }
+            };
+            add(if unasked_kind {
+                &mut unasked
+            } else {
+                &mut asked
+            });
+            add(by_kind.entry(name.clone()).or_default());
+            let d = by_day.entry(**day).or_default();
+            add(if unasked_kind { &mut d.1 } else { &mut d.0 });
+        }
+    }
+    let priced = |s: &Sum| {
+        let reread = read_price.map(|p| s.tokens * p);
+        let extraction = per_fact.map(|c| s.used as f64 * c);
+        json!({
+            "reads": s.reads,
+            "facts_served": s.facts,
+            "facts_used": s.used,
+            "episodes": s.episodes.len(),
+            "episode_uses": s.uses,
+            "unsized_uses": s.unsized_uses,
+            "reread_tokens": s.tokens.round() as u64,
+            "reread_usd": reread,
+            "extraction_usd": extraction,
+            "saved_usd": reread.zip(extraction.or(Some(0.0))).map(|(r, x)| r - x),
+        })
+    };
+    Ok(json!({
+        "days": days,
+        "since": since,
+        "method": "reuse-v1",
+        "read_as": READ_AS,
+        "priced_as": crate::pricing::PRICED_AS,
+        "asked": priced(&asked),
+        "recall": priced(&unasked),
+        "by_kind": by_kind.iter().map(|(k, s)| (k.clone(), priced(s))).collect::<serde_json::Map<_, _>>(),
+        "by_day": by_day.iter().map(|(d, (a, u))| json!({
+            "day": d,
+            "saved_usd": read_price.map(|p| a.tokens * p - per_fact.unwrap_or(0.0) * a.used as f64),
+            "facts_served": a.facts,
+            "recall_facts": u.facts,
+        })).collect::<Vec<_>>(),
+        "extraction": {
+            "since_days": SPEND_DAYS,
+            "usd_per_fact": per_fact,
+            "reads_priced": spend.reads,
+            "usd": spend.usd,
+            "facts_priced": spend.facts,
+            "facts_unpriced": spend.facts_unpriced,
+        },
+    }))
+}

@@ -725,6 +725,7 @@ pub async fn run(
             extractor: ready.key.clone(),
             facts,
             tokens: None,
+            usd: None,
         };
         let wanted: Vec<&Episode> = batch
             .iter()
@@ -845,6 +846,7 @@ pub async fn run(
                         .or_insert_with(|| (o.clone(), vec![], vec![]));
                     e.2.push(Extraction {
                         tokens: found.tokens,
+                        usd: found.usd,
                         ..decide(&ep.episode_id, facts.len() as i64)
                     });
                     e.1.extend(facts);

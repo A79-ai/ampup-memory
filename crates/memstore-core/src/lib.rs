@@ -44,6 +44,7 @@ pub mod shared_str;
 pub use coded::{Text, text};
 pub mod retention;
 pub mod retry;
+pub mod reuse;
 pub mod running;
 pub mod scripts;
 pub mod search;
@@ -483,6 +484,8 @@ pub struct Extraction {
     pub facts: i64,
     /// The input and output tokens the read cost, where it was counted (once per read: one of its rows).
     pub tokens: Option<(i64, i64)>,
+    /// What the read cost in US dollars, where it was counted (as `tokens`): billed, or at list price.
+    pub usd: Option<f64>,
 }
 
 /// `fact_id` stopped being true at `valid_to`, as committed episode `episode_id` shows: a closure
@@ -9060,6 +9063,12 @@ impl Store {
                     rows.iter().map(|r| r.1.tokens.map(|t| t.1)),
                 )),
             ),
+            (
+                "cost_usd",
+                Arc::new(arrow_array::Float64Array::from_iter(
+                    rows.iter().map(|r| r.1.usd),
+                )),
+            ),
         ];
         self.append_own(ns, EXTRACTIONS, &table, columns, OnConflict::Recommit)
             .await?;
@@ -15092,6 +15101,9 @@ fn extractions_schema() -> Result<Schema> {
         // storage only: the table cache doesn't hold it, as no reader of the cached records reads it ([`coded`]).
         ("input_tokens", false, PrimitiveType::Long),
         ("output_tokens", false, PrimitiveType::Long),
+        // What the read cost in US dollars, as its API billed it or, failing that, at list price
+        // (`memstore::fact_reuse`); kept in storage only, as the tokens are.
+        ("cost_usd", false, PrimitiveType::Double),
     ])
 }
 
@@ -16829,7 +16841,7 @@ pub fn timestamps(b: &RecordBatch, col: &str) -> Vec<Option<i64>> {
 
 /// Episode bodies sit under the episodes table's own location, so storage credentials
 /// vended per table (Snowflake Horizon) cover them.
-fn body_path(episodes: &Table, episode_id: &str) -> String {
+pub(crate) fn body_path(episodes: &Table, episode_id: &str) -> String {
     format!(
         "{}/bodies/{}",
         episodes.metadata().location().trim_end_matches('/'),

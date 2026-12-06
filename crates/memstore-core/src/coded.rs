@@ -58,7 +58,7 @@ const HELD: [Held; 2] = [
     Held {
         table: crate::EXTRACTIONS,
         coded: &["commit_id", "episode_id", "extractor"],
-        unheld: &["recorded_at", "input_tokens", "output_tokens"],
+        unheld: &["recorded_at", "input_tokens", "output_tokens", "cost_usd"],
         whole: true,
     },
 ];

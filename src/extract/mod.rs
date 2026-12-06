@@ -478,6 +478,9 @@ tokio::task_local! {
     /// The tokens the replies in one scope reported (a read's calls, retries included), for what each read
     /// cost: set by whoever wants the count, untouched elsewhere.
     pub(crate) static CALL_TOKENS: std::cell::Cell<(u64, u64)>;
+    /// What the replies in one scope cost in US dollars ([`Extractor::usd_of`]), and whether every one of them was
+    /// priced: kept beside [`CALL_TOKENS`] by a read that records its cost (`extractions.cost_usd`).
+    pub(crate) static CALL_USD: std::cell::Cell<(f64, bool)>;
 }
 
 /// Tokens a model's replies reported, as its API counts them: those paid for, and those of the replies the
@@ -1686,6 +1689,31 @@ impl Extractor {
             let (i, o) = t.get();
             t.set((i + read, o + wrote));
         });
+        let usd = self.usd_of(v, read, wrote);
+        let _ = CALL_USD.try_with(|t| {
+            let (d, all) = t.get();
+            t.set((d + usd.unwrap_or(0.0), all && usd.is_some()));
+        });
+    }
+
+    /// What a reply cost in US dollars: what the router billed (`usage.cost`, and on the deployment's own key the
+    /// provider's `upstream_inference_cost`), else what the CLI said it cost at list price (`usage.list_cost`, from
+    /// `claude -p`), else the tokens at the model's list price ([`crate::pricing`]). None for a model priced nowhere.
+    fn usd_of(&self, v: &Value, read: u64, wrote: u64) -> Option<f64> {
+        let u = &v["usage"];
+        let billed = u["cost"].as_f64().unwrap_or(0.0)
+            + u["cost_details"]["upstream_inference_cost"]
+                .as_f64()
+                .filter(|_| u["is_byok"].as_bool() == Some(true))
+                .unwrap_or(0.0);
+        if billed > 0.0 {
+            return Some(billed);
+        }
+        if let Some(c) = u["list_cost"].as_f64() {
+            return Some(c);
+        }
+        let p = crate::pricing::price(&self.model)?;
+        Some((read as f64 * p.input + wrote as f64 * p.output) / 1e6)
     }
 
     /// The text of a reply.
@@ -3501,6 +3529,7 @@ async fn run_with(
             extractor: id.clone(),
             facts: FAILED_TRY,
             tokens: None,
+            usd: None,
         };
         let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
         let mut ok: Vec<Reading> = own.into_iter().map(|e| (e, vec![], vec![])).collect();
@@ -3635,6 +3664,7 @@ async fn run_with(
                             extractor: id.clone(),
                             facts: r.facts.len() as i64,
                             tokens: None,
+                            usd: None,
                         });
                         if r.echoes > 0 {
                             eprintln!(

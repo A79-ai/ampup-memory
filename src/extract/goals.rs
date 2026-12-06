@@ -556,6 +556,8 @@ pub(super) struct Found {
     pub(super) dropped: Vec<Value>,
     /// The input and output tokens the read cost (none when no model was asked).
     tokens: Option<(i64, i64)>,
+    /// What the read cost in US dollars, where every reply in it was priced (`crate::extract::Extractor::usd_of`).
+    usd: Option<f64>,
 }
 
 impl Extractor {
@@ -587,23 +589,30 @@ impl Extractor {
             ));
         }
         // What this read costs, counted apart from the reads running beside it: every window's request.
-        let (replies, (i, o)) = super::CALL_TOKENS
-            .scope(std::cell::Cell::new((0, 0)), async {
-                // A reply with no facts to read costs the episode a try, and a later run asks again: the cache
-                // keeps only one [`read_reply`] reads.
-                // A few windows' requests at a time, in order: one episode's windows don't take every slot.
-                let asks: Vec<_> = p
-                    .prompts
-                    .iter()
-                    .map(|prompt| {
-                        self.complete_if(prompt, MAX_REPLY_TOKENS, |r| read_reply(r).is_some())
+        let ((replies, (i, o)), (usd, priced)) = super::CALL_USD
+            .scope(std::cell::Cell::new((0.0, true)), async {
+                let r = super::CALL_TOKENS
+                    .scope(std::cell::Cell::new((0, 0)), async {
+                        // A reply with no facts to read costs the episode a try, and a later run asks again: the cache
+                        // keeps only one [`read_reply`] reads.
+                        // A few windows' requests at a time, in order: one episode's windows don't take every slot.
+                        let asks: Vec<_> = p
+                            .prompts
+                            .iter()
+                            .map(|prompt| {
+                                self.complete_if(prompt, MAX_REPLY_TOKENS, |r| {
+                                    read_reply(r).is_some()
+                                })
+                            })
+                            .collect();
+                        let r: Vec<Result<String>> = futures::stream::iter(asks)
+                            .buffered(super::statements::WINDOWS_IN_FLIGHT)
+                            .collect()
+                            .await;
+                        (r, super::CALL_TOKENS.with(|t| t.get()))
                     })
-                    .collect();
-                let r: Vec<Result<String>> = futures::stream::iter(asks)
-                    .buffered(super::statements::WINDOWS_IN_FLIGHT)
-                    .collect()
                     .await;
-                (r, super::CALL_TOKENS.with(|t| t.get()))
+                (r, super::CALL_USD.with(|t| t.get()))
             })
             .await;
         let (mut read, mut unparsed) = (vec![], vec![]);
@@ -631,6 +640,7 @@ impl Extractor {
         }));
         Ok(Found {
             tokens: Some((i as i64, o as i64)),
+            usd: priced.then_some(usd),
             ..found
         })
     }
@@ -1794,6 +1804,7 @@ fn settle(
         facts,
         dropped,
         tokens: None,
+        usd: None,
     }
 }
 
@@ -2021,6 +2032,7 @@ pub(super) async fn run(
                 extractor: k.clone(),
                 facts: FAILED_TRY,
                 tokens: None,
+                usd: None,
             };
             let mut failed: Vec<Extraction> = unreadable.into_iter().map(try_failed).collect();
             let jobs: Vec<(Episode, Arc<Offer>)> = todo
@@ -2170,11 +2182,13 @@ pub(super) async fn run(
                             // The read's cost goes on one of its two rows: the contract's.
                             for extractor in [k.clone(), version_key(g.version)] {
                                 let tokens = found.tokens.filter(|_| extractor == k);
+                                let usd = found.usd.filter(|_| extractor == k);
                                 e.1.push(Extraction {
                                     episode_id: ep.episode_id.clone(),
                                     extractor,
                                     facts: found.facts.len() as i64,
                                     tokens,
+                                    usd,
                                 });
                             }
                             e.0.extend(found.facts);
@@ -2856,6 +2870,7 @@ pub async fn backfill(
                 extractor: vk.clone(),
                 facts: FAILED_TRY,
                 tokens: None,
+                usd: None,
             })
             .collect();
         out.failed += reads.len();
@@ -2900,6 +2915,7 @@ pub async fn backfill(
                             extractor: vk.clone(),
                             facts: 0,
                             tokens: None,
+                            usd: None,
                         });
                         continue;
                     }
@@ -2945,6 +2961,7 @@ pub async fn backfill(
                         extractor: vk.clone(),
                         facts: n,
                         tokens: found.tokens,
+                        usd: found.usd,
                     });
                     // Read whole: the contract has read it, and its everyday extraction leaves it be.
                     if o.delta_from.is_none() {
@@ -2953,6 +2970,7 @@ pub async fn backfill(
                             extractor: KEY.to_string(),
                             facts: n,
                             tokens: None,
+                            usd: None,
                         });
                     }
                     out.facts += found.facts.len();
@@ -2967,6 +2985,7 @@ pub async fn backfill(
                         extractor: vk.clone(),
                         facts: FAILED_TRY,
                         tokens: None,
+                        usd: None,
                     });
                 }
                 Err(e) => {

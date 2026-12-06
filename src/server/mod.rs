@@ -2379,9 +2379,36 @@ pub async fn serve_with(
     Ok(())
 }
 
+/// Counts what a read served toward what memory saved (`crate::fact_reuse`), and starts the writer of those counts
+/// with the first.
+fn note_reuse(state: &Arc<State>, scope: &Scope, caller: &str, kind: &str, reads: &Reads) {
+    static WRITING: std::sync::Once = std::sync::Once::new();
+    WRITING.call_once(|| {
+        let state = state.clone();
+        tokio::spawn(crate::loads::by("fact_reuse", async move {
+            loop {
+                tokio::time::sleep(crate::fact_reuse::FLUSH_EVERY).await;
+                let store = state.store.read().unwrap().clone();
+                crate::fact_reuse::write_due(&store).await;
+            }
+        }));
+    });
+    crate::fact_reuse::note(scope, caller, kind, &reads.served_sources());
+}
+
 /// Writes the buffered audit events, the held session rows and the Studio readers not written down yet, each bounded:
 /// a catalog that doesn't answer doesn't keep the process from stopping.
 async fn flush_buffers(state: &State) {
+    let store = state.store.read().unwrap().clone();
+    if tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::fact_reuse::write_due(&store),
+    )
+    .await
+    .is_err()
+    {
+        eprintln!("fact reuse not written at shutdown: the catalog took over 10s");
+    }
     // A reader seen within the last write's interval is still read by the next server's warm-up.
     if tokio::time::timeout(Duration::from_secs(10), home_readers::write_due(state))
         .await
@@ -8970,6 +8997,13 @@ async fn handle(
             crate::echo::note(&scope, who.user(), &reads.took().1);
             // And which facts, to check against how the session went (`crate::served_checks`).
             crate::served_checks::note(&scope, who.user(), &reads.served_facts());
+            // And what memory stood in for (`crate::fact_reuse`): a hook's recall apart from what an agent asked.
+            let kind = if hook {
+                "recall"
+            } else {
+                path.trim_start_matches("/mcp ")
+            };
+            note_reuse(&state, &scope, who.user(), kind, &reads);
         }
         // A start refused at a most a day says when one more fits, as the next start (refused before it reads) will.
         if answer
@@ -10185,6 +10219,13 @@ async fn handle(
                 if let Some(w) = &who {
                     crate::echo::note(&scope, w.user(), &reads.took().1);
                     crate::served_checks::note(&scope, w.user(), &reads.served_facts());
+                    note_reuse(
+                        &state,
+                        &scope,
+                        w.user(),
+                        route.trim_start_matches('/'),
+                        &reads,
+                    );
                 }
                 let mut r = reply(StatusCode::OK, v);
                 // server-side search time, for benchmarks that call through a tunnel

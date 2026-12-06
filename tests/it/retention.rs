@@ -430,6 +430,7 @@ async fn old_messages_age_out_for_everyone_and_a_purge_removes_them() {
         extractor: "lens:a1_slack@v1".into(),
         facts: 1,
         tokens: None,
+        usd: None,
     };
     store
         .commit_lens_extracted(&acme, "a1_slack@v1", "test", &[lensed], &[read], None)
