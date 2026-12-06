@@ -2331,7 +2331,7 @@ impl Store {
         gone.extend(sole.iter().cloned());
         let authored_rows = |id: &str, source: &str| authored(source) || sole.contains(id);
         let mut out = self
-            .erase_in(ns, Erasure::rows(gone, &authored_rows))
+            .erase_in(ns, Erasure::rows(gone, &authored_rows), &quiet)
             .await?;
         out.episodes = theirs.union(&sole).count();
         out.answers += asked;
@@ -2442,7 +2442,7 @@ impl Store {
             return Ok(Forgotten::default());
         }
         let n = gone.len();
-        let mut out = self.erase_in(ns, Erasure::of(gone)).await?;
+        let mut out = self.erase_in(ns, Erasure::of(gone), &quiet).await?;
         out.episodes = n;
         Ok(out)
     }
@@ -2584,6 +2584,7 @@ impl Store {
         gone: &HashSet<String>,
         dropped: &HashSet<String>,
     ) -> Result<HashSet<String>> {
+        use futures::StreamExt;
         let mut out = HashSet::new();
         if gone.is_empty() {
             return Ok(out);
@@ -2629,21 +2630,28 @@ impl Store {
                 };
             }
         }
+        // Many bodies at once: one at a time, each a round trip to the object store, a scope with many such records
+        // spent minutes here.
         let io = table.file_io();
-        for id in records {
-            let path = body_path(&table, &id);
-            if !io.exists(&path).await? {
-                out.insert(id);
-                continue;
+        let named: Vec<Option<String>> = futures::stream::iter(records.into_iter().map(|id| {
+            let (io, path) = (io.clone(), body_path(&table, &id));
+            async move {
+                if !crate::with_retries(|| async { Ok(io.exists(&path).await?) }).await? {
+                    return anyhow::Ok(Some(id));
+                }
+                let body =
+                    crate::with_retries(|| async { Ok(io.new_input(path.clone())?.read().await?) })
+                        .await?;
+                let names = String::from_utf8_lossy(&body)
+                    .split(|c: char| !c.is_ascii_hexdigit())
+                    .any(|w| w.len() == 64 && gone.contains(w));
+                Ok(names.then_some(id))
             }
-            let body = io.new_input(path)?.read().await?;
-            if String::from_utf8_lossy(&body)
-                .split(|c: char| !c.is_ascii_hexdigit())
-                .any(|w| w.len() == 64 && gone.contains(w))
-            {
-                out.insert(id);
-            }
-        }
+        }))
+        .buffer_unordered(BODY_IO)
+        .try_collect()
+        .await?;
+        out.extend(named.into_iter().flatten());
         Ok(out)
     }
 
@@ -2697,10 +2705,21 @@ impl Store {
     /// does): for a row the engine derived that must not outlive what it was drawn from (a person's profile
     /// version committed just as a note it cites was forgotten or deleted).
     pub async fn erase_episodes(&self, scope: &Scope, ids: HashSet<String>) -> Result<Forgotten> {
+        self.erase_episodes_with(scope, ids, &quiet).await
+    }
+
+    /// [`Store::erase_episodes`], telling `progress` each table's steps as they go: an erasure of thousands of
+    /// episodes in a large scope takes minutes.
+    pub async fn erase_episodes_with(
+        &self,
+        scope: &Scope,
+        ids: HashSet<String>,
+        progress: Progress<'_>,
+    ) -> Result<Forgotten> {
         let ns = scope.namespace();
         self.sweep_rewrites(&ns).await?;
         let n = ids.len();
-        let mut out = self.erase_in(&ns, Erasure::of(ids)).await?;
+        let mut out = self.erase_in(&ns, Erasure::of(ids), progress).await?;
         out.episodes = n;
         Ok(out)
     }
@@ -2719,10 +2738,15 @@ impl Store {
     /// Delete what `erasure` names from one namespace ([`Erasure`]): a table at a time, each rewritten leaving its
     /// rows out, the facts first and the episodes last, so a run stopped halfway finds the same episodes again.
     /// `episodes` is left as the erasure holds it.
-    async fn erase_in(&self, ns: &str, mut erasure: Erasure<'_>) -> Result<Forgotten> {
+    async fn erase_in(
+        &self,
+        ns: &str,
+        mut erasure: Erasure<'_>,
+        progress: Progress<'_>,
+    ) -> Result<Forgotten> {
         let _losing = crate::Losing::of(ns);
         for name in ERASED_TABLES {
-            self.rewrite_ns(ns, None, name, false, Some(&mut erasure), &quiet)
+            self.rewrite_ns(ns, None, name, false, Some(&mut erasure), progress)
                 .await?;
         }
         Ok(erasure.counts)
@@ -2782,17 +2806,25 @@ impl Store {
     /// erasing a version it wrote as a note it names was forgotten, a scheduled purge) may delete it first. Only a
     /// body still there after its delete failed fails the erasure.
     async fn delete_bodies(&self, ns: &str, ids: &HashSet<String>) -> Result<()> {
+        use futures::StreamExt;
         let episodes = self.table(ns, EPISODES).await?;
         let io = episodes.file_io();
-        for id in ids {
-            let path = body_path(&episodes, id);
-            if let Err(e) = io.delete(&path).await
-                && io.exists(&path).await?
-            {
-                return Err(anyhow::Error::from(e))
-                    .with_context(|| format!("delete the body of episode {id}"));
+        let ids: Vec<String> = ids.iter().cloned().collect();
+        futures::stream::iter(ids.into_iter().map(|id| {
+            let (io, path) = (io.clone(), body_path(&episodes, &id));
+            async move {
+                if let Err(e) = io.delete(&path).await
+                    && crate::with_retries(|| async { Ok(io.exists(&path).await?) }).await?
+                {
+                    return Err(anyhow::Error::from(e))
+                        .with_context(|| format!("delete the body of episode {id}"));
+                }
+                anyhow::Ok(())
             }
-        }
+        }))
+        .buffer_unordered(BODY_IO)
+        .try_collect::<Vec<()>>()
+        .await?;
         Ok(())
     }
 
@@ -2807,9 +2839,13 @@ impl Store {
         progress: Progress<'_>,
     ) -> Result<Option<Compacted>> {
         let erasing = erasure.is_some();
+        if erasing {
+            progress(&format!("{ns}.{name}: erasing"));
+        }
         if erasing && name == EPISODES {
-            self.delete_bodies(ns, &erasure.as_ref().unwrap().gone)
-                .await?;
+            let gone = &erasure.as_ref().unwrap().gone;
+            progress(&format!("{ns}.{name}: deleting {} bodies", gone.len()));
+            self.delete_bodies(ns, gone).await?;
             // The indexes hold fact and passage text: deleted before the episodes go (so an index update
             // between the two can't keep them) and after (in case one ran meanwhile).
             crate::search::drop_namespace_index(self, ns).await?;
@@ -2879,7 +2915,14 @@ impl Store {
             && let Some(e) = erasure.as_mut()
             && e.naming.is_none()
         {
+            progress(&format!(
+                "{ns}.{name}: finding the records that name what goes"
+            ));
             let naming = self.records_naming(ns, &e.gone, &e.dropped_facts).await?;
+            progress(&format!(
+                "{ns}.{name}: {} records name what goes",
+                naming.len()
+            ));
             self.delete_bodies(ns, &naming).await?;
             e.naming = Some(naming);
         }
@@ -3194,6 +3237,9 @@ fn profile_cites(body: &[u8]) -> Vec<String> {
     }
     out
 }
+
+/// Episode bodies an erasure reads or deletes at once.
+const BODY_IO: usize = 32;
 
 /// A source file of a rewrite of at most this many bytes and [`WHOLE_FILE_ROWS`] rows is read whole, together with
 /// its neighbours (a ledger's one-commit files are tiny and many); a bigger one is read a batch at a time.
@@ -4335,13 +4381,25 @@ pub async fn forget_sources(
     }
     // Before anything changes: a catalog that can't rewrite a table would leave the delete halfway.
     store.check_rewrites().await?;
+    // Each step logged: the erasure takes minutes on a large scope, and only its last table's rewrite changes what a
+    // dry run counts.
+    let started = std::time::Instant::now();
+    let label = scope.to_string();
+    let log: Progress<'_> = &move |m: &str| {
+        eprintln!(
+            "memstore: forget_source in {label} [{:.1}s]: {m}",
+            started.elapsed().as_secs_f64()
+        )
+    };
     // Gone for every reader at once, before the tables are rewritten one by one.
     let retracted = store.release_all(&scope, &actor.user, targets).await?;
+    log(&format!("{} episodes retracted", retracted.len()));
     // Every stored version, read after the retraction, so a record sent just before it goes too.
     let gone = store.stored_from(&ns, targets).await?;
+    log(&format!("{} stored episodes to erase", gone.len()));
     let erased = match gone.is_empty() {
         true => Forgotten::default(),
-        false => store.erase_episodes(&scope, gone).await?,
+        false => store.erase_episodes_with(&scope, gone, log).await?,
     };
     let detail = format!(
         "delete sources {named}: {} ({} were current)",
