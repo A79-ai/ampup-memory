@@ -13830,8 +13830,18 @@ async fn directory_change(
             }
             let done = done?;
             // This server's own caches of what was rewritten go with a fresh store, and the training log with it.
-            // The replaced store is let go of first: the sweep reads through the fresh one.
-            renew_store(&state);
+            // Only the scope the delete rewrote goes cold: the fresh store holds what this one held of every other
+            // scope, whose tables the delete never touched. A cutoff run as a delete every few minutes otherwise made
+            // every scope of every org cold each time, its tables reloaded and its visibility built again on the next
+            // read. The replaced store is let go of first: the sweep reads through the fresh one.
+            let rewrote = match team.as_deref() {
+                Some(t) => Scope::team(&org, t),
+                None => Scope::org(&org),
+            };
+            match &rewrote {
+                Ok(scope) => renew_store_without(&state, scope),
+                Err(_) => renew_store(&state),
+            }
             drop(store);
             sweep_train_log(&state, Some(&org)).await;
             Ok(done)
