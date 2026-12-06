@@ -1,19 +1,22 @@
-//! The browser origins the engine lets reach its keyed port, for the AmpUp Memory browser extension.
+//! `origins`: the browser origins the engine lets reach its keyed port, for the AmpUp Memory browser extension.
 //!
 //! The engine refuses a request carrying an `Origin` it isn't told about (`AMPUP_MEMORY_ALLOWED_ORIGINS`, a
 //! comma-separated list of exact origins), and a browser extension's requests always carry its own. The list is
-//! kept in front.json (`allowed_origins`) and passed to the engine the front's keeper starts
-//! ([`crate::engine::start`]). The engine reads it only when it starts.
+//! kept in front.json (`allowed_origins`) and passed to every engine started from here ([`engine::start`]: `init`,
+//! the front's keeper, `backup`, `import`). The engine reads it only when it starts, so a change restarts a running
+//! engine the way `init` does.
 //!
 //! An allowed origin still needs a key: only the keyed port lets it in. The engine's own port (this machine's admin,
 //! no key) refuses every origin that isn't a loopback address, whatever the list says; one that is (an https page on
 //! localhost, 127.0.0.1 or ::1) it lets in once listed, so those are never accepted here.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
-use crate::front;
+use crate::engine::{self, State};
+use crate::{files, front};
 
 /// The engine's variable.
 pub const ENV: &str = "AMPUP_MEMORY_ALLOWED_ORIGINS";
@@ -152,15 +155,245 @@ pub fn engine_value(dir: &Path) -> Option<String> {
         Ok((ok, bad)) => {
             if !bad.is_empty() {
                 eprintln!(
-                    "ampup-memory front: front.json allowed_origins: left out {} (not an origin this server lets in)",
+                    "ampup-memory personal: front.json allowed_origins: left out {} (not an origin this server lets in; `ampup-memory personal \
+                     origins remove <it>`)",
                     bad.join(", ")
                 );
             }
             (!ok.is_empty()).then(|| ok.join(","))
         }
         Err(e) => {
-            eprintln!("ampup-memory front: starting the engine without browser origins: {e:#}");
+            eprintln!("ampup-memory personal: starting the engine without browser origins: {e:#}");
             None
         }
     }
+}
+
+/// The origins the running engine `pid` lets in (empty where none); None where its environment can't be read.
+pub fn running(pid: u32) -> Option<Vec<String>> {
+    let v = engine::env_value_of(pid, ENV)?;
+    Some(
+        v.unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// Whether the running engine `pid` lets in other origins than front.json names: None where that can't be told.
+pub fn stale(dir: &Path, pid: u32) -> Option<bool> {
+    let (want, _) = saved(dir).ok()?;
+    let have = running(pid)?;
+    Some(want.iter().collect::<BTreeSet<_>>() != have.iter().collect::<BTreeSet<_>>())
+}
+
+/// The origins, and whether the engine `serving` (its pid, where it serves) lets them in, in words.
+pub fn words(dir: &Path, serving: Option<u32>) -> String {
+    let (ok, bad) = match saved(dir) {
+        Ok(v) => v,
+        Err(e) => return format!("{e:#}"),
+    };
+    let mut s = if ok.is_empty() {
+        "none (a browser extension needs `ampup-memory personal origins add <its origin>`)"
+            .to_string()
+    } else {
+        ok.join(", ")
+    };
+    match serving.map(|pid| (pid, stale(dir, pid))) {
+        Some((_, Some(false))) if !ok.is_empty() => s += " (the engine lets them in)",
+        Some((pid, Some(true))) => {
+            s += &format!(
+                "; the running engine (pid {pid}) lets in {}: `ampup-memory personal init` restarts it with these",
+                match running(pid).unwrap_or_default() {
+                    v if v.is_empty() => "none".to_string(),
+                    v => v.join(", "),
+                }
+            )
+        }
+        Some((_, None)) => s += " (couldn't read what the running engine lets in)",
+        None if !ok.is_empty() => s += " (the engine starts with them)",
+        _ => {}
+    }
+    if !bad.is_empty() {
+        s += &format!(
+            "; left out (not origins this server lets in): {}",
+            bad.join(", ")
+        );
+    }
+    s
+}
+
+fn data_dir(dir: Option<&Path>) -> Result<std::path::PathBuf> {
+    let dir = files::resolve_dir(dir)?;
+    if !dir.is_dir() {
+        bail!(
+            "{} doesn't exist: run `ampup-memory personal init` first",
+            dir.display()
+        );
+    }
+    Ok(dir)
+}
+
+/// `origins list`.
+pub fn list(dir: Option<&Path>) -> Result<()> {
+    let dir = files::resolve_dir(dir)?;
+    let port = files::read_personal(&dir)
+        .as_ref()
+        .and_then(files::personal_port)
+        .unwrap_or(files::DEFAULT_PORT);
+    let (ok, bad) = saved(&dir)?;
+    let serving = match engine::state(&dir, port) {
+        State::Serving { pid, .. } => Some(pid),
+        _ => None,
+    };
+    let have = serving.and_then(running);
+    if ok.is_empty() && bad.is_empty() {
+        println!(
+            "No browser origins are allowed ({}): no browser extension reaches the engine. Add one with \
+             `ampup-memory personal origins add <origin>`.",
+            front::config_path(&dir).display()
+        );
+    }
+    for o in &ok {
+        let state = match (&have, serving) {
+            (Some(h), _) if h.contains(o) => "the engine lets it in",
+            (Some(_), Some(_)) => {
+                "the running engine doesn't yet: `ampup-memory personal init` restarts it"
+            }
+            (None, Some(_)) => "couldn't read what the running engine lets in",
+            _ => "the engine starts with it",
+        };
+        println!("{o}  ({state})");
+    }
+    for o in &bad {
+        println!(
+            "{o}  (left out: not an origin this server lets in; `ampup-memory personal origins remove '{o}'`)"
+        );
+    }
+    if let Some(h) = &have {
+        let extra: Vec<&String> = h.iter().filter(|o| !ok.contains(o)).collect();
+        if !extra.is_empty() {
+            println!(
+                "The running engine also lets in {}, no longer in {}: `ampup-memory personal init` restarts it \
+                 without them",
+                extra
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                front::config_path(&dir).display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// `origins add`.
+pub fn add(dir: Option<&Path>, origin: &str) -> Result<()> {
+    let o = normalize(origin)?;
+    let dir = data_dir(dir)?;
+    let mut c = front::load(&dir)?;
+    if c.allowed_origins
+        .iter()
+        .any(|a| normalize(a).ok().as_deref() == Some(o.as_str()))
+    {
+        println!(
+            "{o} is already allowed ({})",
+            front::config_path(&dir).display()
+        );
+    } else {
+        c.allowed_origins.push(o.clone());
+        front::save(&dir, &c)?;
+        println!(
+            "allowed {o}: saved in {} (with a key, it reaches the engine's keyed port)",
+            front::config_path(&dir).display()
+        );
+    }
+    apply(&dir)
+}
+
+/// `origins remove`. Takes an entry as written too, so one that isn't an origin can be removed.
+pub fn remove(dir: Option<&Path>, origin: &str) -> Result<()> {
+    let dir = data_dir(dir)?;
+    let want = normalize(origin).ok();
+    let mut c = front::load(&dir)?;
+    let before = c.allowed_origins.len();
+    c.allowed_origins
+        .retain(|a| a.trim() != origin.trim() && (want.is_none() || normalize(a).ok() != want));
+    if c.allowed_origins.len() == before {
+        bail!(
+            "{} isn't allowed: `ampup-memory personal origins list` shows what is",
+            want.as_deref().unwrap_or(origin.trim())
+        );
+    }
+    front::save(&dir, &c)?;
+    println!(
+        "removed {}: saved in {}",
+        want.as_deref().unwrap_or(origin.trim()),
+        front::config_path(&dir).display()
+    );
+    apply(&dir)
+}
+
+/// After a change: the engine reads the origins only when it starts, so a running engine that lets in others is
+/// restarted the way `init` restarts it (under the start lock, stopped with SIGTERM so it drains, started in the
+/// clean environment with the same ports). One that can't be stopped from here is left, with what to do.
+fn apply(dir: &Path) -> Result<()> {
+    let Some(personal) = files::read_personal(dir) else {
+        println!(
+            "Personal mode isn't set up in {}: `ampup-memory personal init` starts the engine with these.",
+            dir.display()
+        );
+        return Ok(());
+    };
+    let port = files::personal_port(&personal).unwrap_or(files::DEFAULT_PORT);
+    // No session's autostart, backup or front's keeper starts or stops the engine meanwhile.
+    let _lock = engine::take_start_lock(dir, engine::START_WAIT)?;
+    match engine::state(dir, port) {
+        State::Serving { pid, .. } => {
+            if stale(dir, pid) == Some(false) {
+                println!("The running engine (pid {pid}) already lets in exactly these.");
+                return Ok(());
+            }
+            let s = match engine::stoppable(dir) {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    println!(
+                        "The engine stopped meanwhile: it starts with these (`ampup-memory personal init`, or the \
+                         front's keeper)."
+                    );
+                    return Ok(());
+                }
+                Err(e) => {
+                    println!(
+                        "The engine reads these only when it starts, and it can't be restarted from here: {e:#}"
+                    );
+                    return Ok(());
+                }
+            };
+            let keyed = front::keyed_port(dir, port);
+            println!(
+                "restarting the engine (pid {}) so it lets in these (it reads them only when it starts)…",
+                s.pid
+            );
+            drop(engine::stop(dir, &s, engine::STOP_WITHIN)?);
+            let pid = engine::start(dir, port, keyed).context(
+                "the engine didn't start again: run `ampup-memory personal init` (the origins are saved)",
+            )?;
+            println!(
+                "The engine is serving again on port {port}, keyed port {keyed} (pid {pid}), with these."
+            );
+        }
+        State::Stopped => println!(
+            "The engine isn't running: it starts with these (`ampup-memory personal init`, or the front's keeper)."
+        ),
+        st => println!(
+            "The engine reads these when it starts; it isn't serving here now ({}): run `ampup-memory personal \
+             init` once that is sorted.",
+            engine::describe(&st, port)
+        ),
+    }
+    Ok(())
 }

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::files::ENGINE_LOCK;
+use crate::files::{ENGINE_LOCK, START_LOCK};
 
 /// The only variables an engine started from here gets from this environment, besides [`ENGINE_SETTINGS`]:
 /// where home is, what runs, the locale, and who you are and where Claude Code and Codex keep their sign-in (a
@@ -349,3 +349,215 @@ pub fn describe(s: &State, port: u16) -> String {
         ),
     }
 }
+
+/// This program as the engine: personal mode runs the engine from the same binary (`serve --local`), in a process
+/// of its own.
+#[derive(Debug, Clone)]
+pub struct Engine {
+    pub bin: PathBuf,
+    pub version: String,
+}
+
+/// This binary, the engine personal mode starts, and the version it prints.
+pub fn this() -> Result<Engine> {
+    let bin = std::env::current_exe().context("where this program is")?;
+    let out = clean_env(&mut Command::new(&bin))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("couldn't run {}", bin.display()))?;
+    let version = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+        .to_string();
+    Ok(Engine { bin, version })
+}
+
+/// The names (never the values) of the variables in a running process's environment: `ps -E` on macOS,
+/// `/proc/<pid>/environ` on Linux. None where they can't be read.
+pub fn env_names_of(pid: u32) -> Option<Vec<String>> {
+    Some(env_of(pid)?.into_iter().map(|(k, _)| k).collect())
+}
+
+/// The value of one variable in a running process's environment, for a variable that holds no secret (the browser
+/// origins the engine lets in): Some(None) where it isn't set, None where the environment can't be read. `ps -E`
+/// splits on spaces, so a value with spaces reads as its first word.
+pub fn env_value_of(pid: u32, name: &str) -> Option<Option<String>> {
+    Some(
+        env_of(pid)?
+            .into_iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v),
+    )
+}
+
+fn env_of(pid: u32) -> Option<Vec<(String, String)>> {
+    if let Ok(raw) = std::fs::read(format!("/proc/{pid}/environ")) {
+        return Some(
+            raw.split(|b| *b == 0)
+                .filter_map(|kv| {
+                    let kv = String::from_utf8_lossy(kv);
+                    kv.split_once('=')
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                })
+                .filter(|(k, _)| !k.is_empty())
+                .collect(),
+        );
+    }
+    let cmd = command_of(pid)?;
+    let out = Command::new(tool("ps"))
+        .args(["-E", "-ww", "-o", "command=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let all = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    // The environment follows the command line.
+    let env = all.strip_prefix(cmd.as_str()).unwrap_or(&all);
+    Some(
+        env.split_whitespace()
+            .filter_map(|t| t.split_once('='))
+            .filter(|(k, _)| {
+                !k.is_empty()
+                    && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !k.starts_with(|c: char| c.is_ascii_digit())
+            })
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    )
+}
+
+/// Takes `<dir>/autostart.lock`, which the client's session-start autostart also takes: while it is held here,
+/// no session starts an engine on this directory. Waits for a start under way (up to `within`).
+pub fn take_start_lock(dir: &Path, within: Duration) -> Result<File> {
+    let path = dir.join(START_LOCK);
+    let start = Instant::now();
+    loop {
+        if let Some(f) = try_take(&path)? {
+            return Ok(f);
+        }
+        if start.elapsed() > within {
+            bail!(
+                "an engine start on {} has been under way for {}s ({} is held): try again in a minute",
+                dir.display(),
+                within.as_secs(),
+                path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// What can stop the engine that owns `dir`, or why nothing here should.
+#[derive(Debug)]
+pub struct Stoppable {
+    pub pid: u32,
+    /// The port it serves, from its command line.
+    pub port: Option<u16>,
+    /// Its keyed port (`--keyed-port P`), from its command line.
+    pub keyed_port: Option<u16>,
+}
+
+/// The engine that owns `dir`, where personal mode may stop it: a plain `serve --local` process, not the engine's
+/// launchd or systemd service, nor an engine command at work on the directory. None where nothing owns it.
+pub fn stoppable(dir: &Path) -> Result<Option<Stoppable>> {
+    let Some(pid) = lock_holder(dir) else {
+        return Ok(None);
+    };
+    if let Some(f) = service_for(dir) {
+        bail!(
+            "{} is served by the engine's own background service ({}), which launchd or systemd restarts when it \
+             stops, so it can't be stopped from here safely. Stop it with `ampup-memory service uninstall` (the data \
+             stays), then run this again and `ampup-memory personal init` to serve it from here",
+            dir.display(),
+            f.display()
+        );
+    }
+    if pid == 0 {
+        bail!(
+            "{} is in use by a process whose pid {} doesn't say: stop it, then try again",
+            dir.display(),
+            dir.join(ENGINE_LOCK).display()
+        );
+    }
+    let command = command_of(pid).unwrap_or_default();
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let serve_at = words.iter().position(|w| *w == "serve");
+    if serve_at.is_none() || !words.contains(&"--local") {
+        bail!(
+            "{} is in use by pid {pid} ({}), an engine command at work on it, not a server: wait for it to finish, \
+             then try again",
+            dir.display(),
+            if command.is_empty() { "?" } else { &command }
+        );
+    }
+    // The directory after `--local`, where one is named, must be this one (a pid in a stale lock file may have
+    // been reused). `--local` alone serves the default directory.
+    let local_at = words.iter().position(|w| *w == "--local").unwrap_or(0);
+    if let Some(named) = words.get(local_at + 1).filter(|w| !w.starts_with('-'))
+        && !command.contains(&dir.display().to_string())
+        && crate::files::canonical(Path::new(named)).ok().as_deref() != Some(dir)
+    {
+        bail!(
+            "{} is locked by pid {pid}, which serves another directory ({command}): stop it, then try again",
+            dir.display()
+        );
+    }
+    // `serve [SCOPE] [PORT] ... --local DIR`: the port is the first number after `serve`, before any flag.
+    let port = words[serve_at.unwrap_or(0) + 1..]
+        .iter()
+        .take_while(|w| !w.starts_with('-'))
+        .find_map(|w| w.parse().ok());
+    Ok(Some(Stoppable {
+        pid,
+        port,
+        keyed_port: keyed_port_of(&command),
+    }))
+}
+
+/// The `--keyed-port P` (or `--keyed-port=P`) on an engine's command line.
+pub fn keyed_port_of(command: &str) -> Option<u16> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    words.iter().enumerate().find_map(|(i, w)| {
+        if *w == "--keyed-port" {
+            words.get(i + 1)?.parse().ok()
+        } else {
+            w.strip_prefix("--keyed-port=")?.parse().ok()
+        }
+    })
+}
+
+/// Stops the engine `s` (SIGTERM; it drains and finishes in-flight requests) and waits until `dir` is free.
+/// Returns `dir`'s engine lock, held, so no engine opens the directory until it is dropped.
+pub fn stop(dir: &Path, s: &Stoppable, within: Duration) -> Result<File> {
+    let status = Command::new(tool("kill"))
+        .args(["-TERM", &s.pid.to_string()])
+        .stdin(Stdio::null())
+        .status()
+        .context("couldn't run kill")?;
+    if !status.success() && lock_holder(dir).is_some() {
+        bail!("couldn't signal pid {} to stop", s.pid);
+    }
+    let path = dir.join(ENGINE_LOCK);
+    let start = Instant::now();
+    loop {
+        if let Some(f) = try_take(&path)? {
+            return Ok(f);
+        }
+        if start.elapsed() > within {
+            bail!(
+                "the engine (pid {}) was asked to stop but hasn't after {}s: it may still be finishing requests. Nothing was \
+                 archived or changed; once it is gone, `ampup-memory personal init` starts it again",
+                s.pid,
+                within.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// How long an engine may take to stop: it drains for 5 s and finishes in-flight requests for up to 60 s.
+pub const STOP_WITHIN: Duration = Duration::from_secs(90);
+/// How long to wait for someone else's engine start (the engine's own start waits up to 120 s).
+pub const START_WAIT: Duration = Duration::from_secs(130);

@@ -296,6 +296,11 @@ doesn't ask)."
     /// The front's local CA for the home network: `ca init` once, `ca export` for each device
     #[command(subcommand)]
     Ca(memstore_front::CaCmd),
+    /// Personal mode, one person's memory on their own machine: `init` sets it up and starts the engine, `status`
+    /// and `doctor` say how it is, `backup` and `restore` keep it, `origins` lets a browser extension in
+    #[cfg(feature = "personal")]
+    #[command(subcommand, long_about = memstore_front::PERSONAL_ABOUT)]
+    Personal(memstore_front::PersonalCmd),
     /// Open the Studio, the web page for looking at your memory, in a browser: the local server's
     /// (`serve --local` or the service) at http://127.0.0.1:<port>/studio/
     Studio {
@@ -1675,7 +1680,7 @@ fn main() -> Result<()> {
     done
 }
 
-/// The front and its commands (`front`, `connect`, `devices`, `ca`): a process of their own that reaches the engine
+/// The front and its commands (`front`, `connect`, `devices`, `ca`, `personal`): a process of their own that reaches the engine
 /// over loopback HTTP alone, with its own runtime (the front's), no catalog, no context and no Sentry. Any other
 /// command is handed back.
 fn front_command(cli: Cli) -> std::result::Result<Cli, Result<()>> {
@@ -1684,6 +1689,8 @@ fn front_command(cli: Cli) -> std::result::Result<Cli, Result<()>> {
         Cmd::Connect(a) => memstore_front::connect(a),
         Cmd::Devices(d) => memstore_front::devices(d),
         Cmd::Ca(c) => memstore_front::ca(c),
+        #[cfg(feature = "personal")]
+        Cmd::Personal(p) => memstore_front::personal::run(p),
         _ => return Ok(cli),
     };
     Err(match done {
@@ -3825,6 +3832,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
         #[cfg(feature = "control-plane")]
         Cmd::Cloud(_) | Cmd::Init(_) => unreachable!("handled before the catalog"),
+        #[cfg(feature = "personal")]
+        Cmd::Personal(_) => unreachable!("handled before the catalog"),
     }
     Ok(())
 }
