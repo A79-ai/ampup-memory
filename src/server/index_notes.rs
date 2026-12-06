@@ -61,6 +61,9 @@ const MAX_FEEDBACK: usize = 150;
 const MAX_CONNECTORS: usize = 10;
 const MAX_QUESTIONS: usize = 60;
 const MAX_CHECKS: usize = 120;
+/// Candidates a check may ask for each of a person's calls of the day: each is its own decisions request, so a check
+/// of [`MAX_CHECKS`] counts as six calls, not one.
+const CHECKS_PER_CALL: usize = 20;
 /// The repeats' JSON, at most this many characters.
 const MAX_BODY: usize = 200_000;
 
@@ -334,21 +337,32 @@ fn max_per_day() -> usize {
 static CALLS: LazyLock<Mutex<HashMap<String, Vec<std::time::Instant>>>> =
     LazyLock::new(Default::default);
 
-/// Takes one of `who`'s calls of the day (in any scope), or says why there is none left.
-pub(super) fn take(who: &Principal) -> Result<(), String> {
+impl Ask {
+    /// The calls of the day it counts as: one, or for a check one per [`CHECKS_PER_CALL`] candidates.
+    pub(super) fn calls(&self) -> usize {
+        match self.task {
+            Task::Check => self.items.len().div_ceil(CHECKS_PER_CALL).max(1),
+            _ => 1,
+        }
+    }
+}
+
+/// Takes `n` of `who`'s calls of the day (in any scope), or says why there aren't that many left.
+pub(super) fn take(who: &Principal, n: usize) -> Result<(), String> {
     let day = std::time::Duration::from_secs(86_400);
     let mut calls = CALLS.lock().unwrap();
     let mine = calls.entry(who.user().to_string()).or_default();
     mine.retain(|t| t.elapsed() < day);
     let max = max_per_day();
-    if mine.len() >= max {
+    if mine.len() + n > max {
         return Err(format!(
             "{} has had index notes written {max} times today, the most a day: run index again tomorrow, or \
              write them through your own Claude Code (--notes-with claude)",
             who.user()
         ));
     }
-    mine.push(std::time::Instant::now());
+    let now = std::time::Instant::now();
+    mine.extend(std::iter::repeat_n(now, n));
     Ok(())
 }
 

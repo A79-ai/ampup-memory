@@ -9041,7 +9041,7 @@ async fn handle(
         if let Some(l) = crate::limits::model_gate(scope.org_name()) {
             return Ok(reply(limit_status(&l), l.body()));
         }
-        if let Err(why) = index_notes::take(&who) {
+        if let Err(why) = index_notes::take(&who, ask.calls()) {
             return Ok(reply(StatusCode::TOO_MANY_REQUESTS, json!({"error": why})));
         }
         crate::usage::METER.op(crate::usage::Op::Ask { byok: state.byok }, who.user());
