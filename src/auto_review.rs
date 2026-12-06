@@ -84,9 +84,9 @@ pub async fn round(
         // Only a well-formed answer decides: one of the two options, with a confidence in [0, 1]. An approval
         // also needs to be sure enough. Anything else leaves it for its owners.
         let decision = match answers.get(&c.id) {
-            Some(Answer::Choice { choice, confidence })
-                if confidence.is_finite() && (0.0..=1.0).contains(confidence) =>
-            {
+            Some(Answer::Choice {
+                choice, confidence, ..
+            }) if confidence.is_finite() && (0.0..=1.0).contains(confidence) => {
                 match choice.as_str() {
                     "approve" if *confidence >= APPROVE_AT => Some((true, *confidence)),
                     "reject" => Some((false, *confidence)),
