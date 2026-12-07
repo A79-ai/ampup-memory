@@ -430,19 +430,18 @@ jobs:
           test "$("$AMPUP_MEMORY_INSTALL_DIR/ampup-memory-client.exe" --version | cut -d' ' -f2)" = "${GITHUB_REF_NAME#client-}"
 
   # A server release's wheels to PyPI as ampup-memory-cli (`uv tool install ampup-memory-cli`), once every platform
-  # built and the release installed everywhere. Through trusted publishing: PyPI trusts this repository's
-  # release.yml (a publisher on pypi.org for ampup-memory-cli: owner A79-ai, repository ampup-memory, workflow
-  # release.yml, no environment), so there is no token. .github/scripts/pypi-publishable.py decides whether a release
-  # goes, with the settings below; a skip is no failure.
+  # built and the release installed everywhere. With the `PYPI_API_TOKEN` secret of the `release` environment, which
+  # admits v* and client-v* tags only (the PyPI account can't add a trusted publisher today).
+  # .github/scripts/pypi-publishable.py decides whether a release goes, with the settings below; a skip is no failure.
   pypi:
     name: Publish ampup-memory-cli to PyPI
     needs: verify
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       # contents: to check the repo out (a job that lists its permissions gets only those).
       contents: read
-      id-token: write
     env:
       # 0.1.x on PyPI is the client alone, numbered by the client's releases: the server's start at 0.2.0.
       PYPI_FROM: "0.2.0"
@@ -466,4 +465,6 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@ed0c53931b1dc9bd32cbe73a98c7f6766f8a527e # v1.13.0
         if: steps.gate.outputs.publish == 'true'
         with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          attestations: false # PyPI takes attestations from trusted publishing only
           skip-existing: true

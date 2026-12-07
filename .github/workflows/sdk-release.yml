@@ -9,10 +9,11 @@ name: SDK release
 # - A pull request touching sdk/, or a dispatch on any other branch, builds and checks without publishing.
 # .github/scripts/sdk-version.sh decides which.
 #
-# Each package is built, installed into a clean environment and imported before anything is uploaded. Both registries
-# take the upload through trusted publishing, with no token: PyPI and npm each trust this workflow in the
-# `sdk-release` environment (the project's publisher settings on pypi.org and npmjs.com), and that environment admits
-# main and sdk-v* tags only. npm adds provenance. Neither registry takes a version twice (both jobs skip what is
+# Each package is built, installed into a clean environment and imported before anything is uploaded. npm takes the
+# upload through trusted publishing, with no token (its publisher settings trust this workflow in the `sdk-release`
+# environment) and adds provenance. PyPI takes it with the `PYPI_API_TOKEN` secret of that environment: the PyPI
+# account can't add a trusted publisher today. The environment admits main and sdk-v* tags only, so no pull request
+# sees the token. Neither registry takes a version twice (both jobs skip what is
 # already there), so a re-run of a failed publish job publishes the same version. A merge's release is not tagged:
 # release tags are admins' alone (the repository's tag ruleset), and the version script reads the registries instead.
 on:
@@ -94,7 +95,6 @@ jobs:
     environment: sdk-release
     permissions:
       contents: read
-      id-token: write # trusted publishing
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -103,6 +103,8 @@ jobs:
       # v1.14 or newer: its twine reads the Metadata-Version 2.5 that current hatchling writes.
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          attestations: false # PyPI takes attestations from trusted publishing only
           packages-dir: dist/python/
           skip-existing: true
 
