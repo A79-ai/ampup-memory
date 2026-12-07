@@ -1730,13 +1730,47 @@ fn session_of(rest: &str) -> &str {
     r.split(':').next().unwrap_or(r)
 }
 
+/// `text` past the lines the memstore client opens a condensed session with, if it opens with them (`<Harness> session <id> in <repo>.`
+/// and, when files changed, `Files changed: …`): they name every session alike, so its first request names it.
+fn without_session_head(text: &str) -> Option<&str> {
+    let (first, rest) = text.split_once('\n')?;
+    let head = first
+        .strip_suffix('.')
+        .and_then(|l| l.split_once(" session "))
+        .and_then(|(_, r)| r.split_once(" in "))
+        .is_some_and(|(id, _)| {
+            // A session id, as harnesses name them (a uuid, say): never a word like "notes".
+            id.len() >= 8
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
+    if !head {
+        return None;
+    }
+    Some(match rest.split_once('\n') {
+        Some((files, after)) if files.starts_with("Files changed:") => after,
+        _ => rest,
+    })
+}
+
 /// A note's or a session's title: its first line that says something, at most 90 characters.
 pub(crate) fn title(text: &str) -> String {
-    // A session's record opens with `Session <id>`, then its `Task:`: the task is what names it.
+    let (text, condensed) = match without_session_head(text) {
+        Some(rest) => (rest, true),
+        None => (text, false),
+    };
+    // A session's record opens with `Session <id>`, then its `Task:`: the task is what names it. A condensed
+    // session is named by its first request, though the agent may have written something before it.
     let task = text
         .lines()
         .take(8)
         .find_map(|l| l.trim().strip_prefix("Task:"))
+        .or_else(|| {
+            condensed
+                .then(|| text.lines().find_map(|l| l.trim().strip_prefix("User:")))
+                .flatten()
+        })
         .map(str::trim)
         .filter(|t| !t.is_empty());
     let line = task
@@ -1766,6 +1800,14 @@ fn day(us: i64) -> String {
         .map_or_else(|| "undated".into(), |t| t.format("%Y-%m-%d").to_string())
 }
 
+/// A time to the second, `YYYY-MM-DD-HHMMSS` (UTC): sorts as the times do.
+fn moment(us: i64) -> String {
+    chrono::DateTime::from_timestamp_micros(us).map_or_else(
+        || "undated".into(),
+        |t| t.format("%Y-%m-%d-%H%M%S").to_string(),
+    )
+}
+
 /// The children at `path` (its root first) of a derived tree's `leaves`: a folder per next segment with how
 /// many are under it, and each leaf filed right here, newest first by name (`<day>-<id8>`).
 fn folder(path: &[String], leaves: &[(Vec<String>, &Ep)]) -> Result<Vec<Value>> {
@@ -1793,12 +1835,13 @@ fn folder(path: &[String], leaves: &[(Vec<String>, &Ep)]) -> Result<Vec<Value>> 
             json!({"name": name, "kind": "folder", "path": p, "count": n, "latest": latest})
         })
         .collect();
-    // Newest first, by the name a page's `after` is read against ([`newest_first`]).
+    // Newest first, by the name a page's `after` is read against ([`newest_first`]): the name carries the time
+    // to the second, so names sort as the sessions happened, not by their ids within a day.
     let mut here: Vec<(String, &Ep)> = here
         .into_iter()
         .map(|e| {
             (
-                format!("{}-{}", day(e.occurred_at), &e.id[..e.id.len().min(8)]),
+                format!("{}-{}", moment(e.occurred_at), &e.id[..e.id.len().min(8)]),
                 e,
             )
         })
