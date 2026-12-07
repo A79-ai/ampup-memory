@@ -583,6 +583,9 @@ async fn keys_held(texts: Option<&Dataset>, keys: &[String]) -> Result<HashSet<S
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
     store.check_fence()?;
     crate::workspace::check_index(store, scope).await?;
+    // Named in a memory jump's line while it runs ([`crate::running`]).
+    let _running =
+        crate::running::running(format!("deduplicated passage index of {scope}: update"));
     UNFINISHED.lock().unwrap().remove(&scope.namespace());
     let started = std::time::Instant::now();
     let budget = std::time::Duration::from_secs(search::index_knob(
