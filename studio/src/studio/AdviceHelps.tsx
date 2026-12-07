@@ -9,10 +9,10 @@ import { lessonId } from "./Learned";
 import { EVERYONE, RANGES, useAdviceScope } from "./adviceScope";
 import type { Selection } from "../memory/types";
 
-// Studio's Advice page: one page answering "is this advice helping?". The list ranks every note the reader may read
-// by the sessions it helped in, as the session judge read each one (`helped`: it supplied what the agent wouldn't
-// have done on its own), with one line of proof; below it the notes given often that rarely help, and the rest
-// folded away. A note picked (`#/advice?note=<lesson id>`) opens on how it went in every session it was given in,
+// Studio's Advice page: one page answering "is this advice helping?". The list has every note the reader may read
+// that was given in the window, the most served first, with how often it was served and one line of proof (the
+// judge's sentence from the newest session it helped in); the notes never given are folded away. How often it helped
+// is on its own page. A note picked (`#/advice?note=<lesson id>`) opens on how it went in every session it was given in,
 // the steps that made the difference, and those sessions. Its history and edits stay on the lesson's own page
 // (`#/learned/<lesson id>`). Everything is read from `/lessons`, over the window and whose notes the link names
 // (adviceScope.tsx).
@@ -118,14 +118,10 @@ function items(text: string): Map<string, string> {
 
 const plural = (n: number, one: string, many = `${one}s`) =>
   `${n.toLocaleString()} ${n === 1 ? one : many}`;
-const pct = (n: number, of: number) => (of ? Math.round((n / of) * 100) : 0);
 const nameOf = (l: Lesson) => l.situation || l.title || l.key;
 
-/** A note given at least this often that helped in at most `RARELY` of its sessions is one to review. */
-const OFTEN = 10;
-const RARELY = 0.1;
-/** Helping notes shown before "Show more". */
-const SHOWN = 8;
+/** Notes shown before "Show more". */
+const SHOWN = 20;
 
 /** `c` null: only how many it helped is known (an engine before the verdict counts), the rest shown as one. */
 function Bar({ helped, c, total }: { helped: number; c: Record<Verdict, number> | null; total: number }) {
@@ -300,38 +296,13 @@ export function AdviceHelps({
 function AdviceList({ lessons, onPick }: { lessons: Lesson[]; onPick: (l: Lesson) => void }) {
   const [more, setMore] = useState(false);
   const [rest, setRest] = useState(false);
-  const served = lessons.filter((l) => l.served_in.sessions > 0);
-  const given = served.reduce((n, l) => n + l.served_in.sessions, 0);
-  const helped = served.reduce((n, l) => n + l.served_in.helped, 0);
-  const counted = served.every((l) => l.served_in.redundant !== undefined);
-  const c: Record<Verdict, number> | null = counted
-    ? served.reduce(
-        (a, l) => {
-          const s = split(l)!;
-          return {
-            helped: a.helped + s.helped,
-            redundant: a.redundant + s.redundant,
-            not_applied: a.not_applied + s.not_applied,
-            unjudged: a.unjudged + s.unjudged,
-          };
-        },
-        { helped: 0, redundant: 0, not_applied: 0, unjudged: 0 },
-      )
-    : null;
-  const rare = (l: Lesson) =>
-    l.served_in.sessions >= OFTEN && l.served_in.helped / l.served_in.sessions <= RARELY;
-  const helping = served
-    .filter((l) => l.served_in.helped > 0 && !rare(l))
+  // Most given first; of two given as often, the one that helped more.
+  const served = lessons
+    .filter((l) => l.served_in.sessions > 0)
     .sort(
       (a, b) =>
-        b.served_in.helped - a.served_in.helped ||
-        b.served_in.helped / b.served_in.sessions - a.served_in.helped / a.served_in.sessions,
+        b.served_in.sessions - a.served_in.sessions || b.served_in.helped - a.served_in.helped,
     );
-  const rarely = served
-    .filter(rare)
-    .sort((a, b) => b.served_in.sessions - a.served_in.sessions);
-  const listed = new Set([...helping, ...rarely]);
-  const waiting = served.filter((l) => !listed.has(l));
   const never = lessons.filter((l) => l.served_in.sessions === 0);
 
   if (!served.length) {
@@ -345,62 +316,36 @@ function AdviceList({ lessons, onPick }: { lessons: Lesson[]; onPick: (l: Lesson
   return (
     <>
       <section className="ah-card">
-        <p className="ah-lead">
-          Advice was given {plural(given, "time")}. It changed what the agent did{" "}
-          <b className="ah-good">{plural(helped, "time")}</b>
-          {given ? ` (${pct(helped, given)}%)` : ""}.
-        </p>
-        <Bar helped={helped} c={c} total={given} />
-      </section>
-
-      <section className="ah-card">
         <h2>
-          Helping <span className="ah-muted">· {plural(helping.length, "note")}</span>
+          Most served <span className="ah-muted">· {plural(served.length, "note")}</span>
         </h2>
-        {helping.length === 0 && (
-          <p className="ah-muted">No note has helped a session in this range yet.</p>
-        )}
         <ul className="ah-rows">
-          {(more ? helping : helping.slice(0, SHOWN)).map((l) => (
+          {(more ? served : served.slice(0, SHOWN)).map((l) => (
             <NoteRow key={lessonId(l)} l={l} onPick={onPick} />
           ))}
         </ul>
-        {helping.length > SHOWN && (
+        {served.length > SHOWN && (
           <button className="ah-link" onClick={() => setMore((m) => !m)}>
-            {more ? "Show fewer" : `Show ${helping.length - SHOWN} more`}
+            {more ? "Show fewer" : `Show ${served.length - SHOWN} more`}
           </button>
         )}
       </section>
 
-      {rarely.length > 0 && (
+      {never.length > 0 && (
         <section className="ah-card">
-          <h2>
-            Given often, rarely helps <span className="ah-muted">· review these</span>
-          </h2>
-          <ul className="ah-rows">
-            {rarely.map((l) => (
-              <NoteRow key={lessonId(l)} l={l} onPick={onPick} quiet />
-            ))}
-          </ul>
+          <button className="ah-fold" aria-expanded={rest} onClick={() => setRest((r) => !r)}>
+            <span>{plural(never.length, "note")} never given in this range</span>
+            <span aria-hidden="true">{rest ? "▴" : "▾"}</span>
+          </button>
+          {rest && (
+            <ul className="ah-rows">
+              {never.map((l) => (
+                <NoteRow key={lessonId(l)} l={l} onPick={onPick} quiet />
+              ))}
+            </ul>
+          )}
         </section>
       )}
-
-      <section className="ah-card">
-        <button className="ah-fold" aria-expanded={rest} onClick={() => setRest((r) => !r)}>
-          <span>
-            {plural(waiting.length, "more note")} given but not shown to help yet · {never.length.toLocaleString()}{" "}
-            never given
-          </span>
-          <span aria-hidden="true">{rest ? "▴" : "▾"}</span>
-        </button>
-        {rest && (
-          <ul className="ah-rows">
-            {[...waiting, ...never].map((l) => (
-              <NoteRow key={lessonId(l)} l={l} onPick={onPick} quiet />
-            ))}
-          </ul>
-        )}
-      </section>
     </>
   );
 }
@@ -423,8 +368,7 @@ function NoteRow({ l, onPick, quiet }: { l: Lesson; onPick: (l: Lesson) => void;
             <span className="ah-muted">never given</span>
           ) : (
             <>
-              <b className={s.helped ? "ah-good" : ""}>{s.helped}</b>
-              <span className="ah-muted"> of {s.sessions}</span>
+              <b>{s.sessions.toLocaleString()}</b> served
             </>
           )}
         </span>
