@@ -1789,8 +1789,10 @@ fn day(us: i64) -> String {
 
 /// A time to the second, `YYYY-MM-DD-HHMMSS` (UTC): sorts as the times do.
 fn moment(us: i64) -> String {
-    chrono::DateTime::from_timestamp_micros(us)
-        .map_or_else(|| "undated".into(), |t| t.format("%Y-%m-%d-%H%M%S").to_string())
+    chrono::DateTime::from_timestamp_micros(us).map_or_else(
+        || "undated".into(),
+        |t| t.format("%Y-%m-%d-%H%M%S").to_string(),
+    )
 }
 
 /// The children at `path` (its root first) of a derived tree's `leaves`: a folder per next segment with how
