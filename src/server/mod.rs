@@ -1743,7 +1743,12 @@ pub async fn serve_with(
                     };
                     let _org = LogOrg::of(&scope);
                     let tried = tried.entry(scope.clone()).or_default();
-                    match crate::advice_loop::round(&store, &scope, &cx, judge.as_ref(), tried)
+                    // The org's (or team's) models, where the operator chose them (`set_settings`).
+                    let scx = cx.scoped(dir.as_ref(), &scope, |s| s.advice_model.as_ref());
+                    let sjudge = judge
+                        .as_ref()
+                        .map(|j| j.scoped(dir.as_ref(), &scope, |s| s.judge_model.as_ref()));
+                    match crate::advice_loop::round(&store, &scope, &scx, sjudge.as_ref(), tried)
                         .await
                     {
                         Ok(r) => {
@@ -17822,6 +17827,10 @@ async fn advice(
     };
     crate::phases::mark("notes");
     let dir = crate::people::directory::Directory::load(store).await.ok();
+    // The org's (or team's) routing model, where the operator chose one (`set_settings {advice_route_model}`).
+    let router = router.scoped(dir.as_ref(), session.scope(), |s| {
+        s.advice_route_model.as_ref()
+    });
     let procedures = match procedures {
         Some(p) => p,
         None => dir
@@ -18582,6 +18591,9 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
                 }),
             "learn" => match crate::extract::Extractor::advice_from_env() {
                 Ok(Some(cx)) => {
+                    // The org's (or team's) learning model, where the operator chose one.
+                    let dir = crate::people::directory::Directory::load(store).await.ok();
+                    let cx = cx.scoped(dir.as_ref(), scope, |s| s.advice_model.as_ref());
                     let pass = crate::advice::Pass {
                         resort: r.resort,
                         rewrite: r.rewrite.clone(),

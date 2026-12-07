@@ -49,6 +49,7 @@ over the server's variables where both exist; a team's setting wins over its org
 | `AMPUP_MEMORY_EXTRACT_MODEL`, `AMPUP_MEMORY_EXTRACT_URL`, `AMPUP_MEMORY_EXTRACT_KEY` (or `_KEY_FILE`), `AMPUP_MEMORY_EXTRACT_REGION` | The extraction model, endpoint, key and region. |
 | `AMPUP_MEMORY_COMPILE`, `AMPUP_MEMORY_COMPILE_MODEL`, `AMPUP_MEMORY_AIP_MODEL` | Compiling skills and AIP graphs (falls back to extraction's backend). `AMPUP_MEMORY_COMPILE=off` stops compiling. |
 | `AMPUP_MEMORY_ADVICE`, `AMPUP_MEMORY_ADVICE_MODEL` | Learning advice. `AMPUP_MEMORY_ADVICE=off` stops learning. |
+| *Per org* | The operator can name a model for one org (or team) instead of the server's, on the same backend: `set_settings` with `extract_model`, `compile_model`, `aip_model`, `advice_model` (learning), `advice_route_model` (`get_advice`) or `judge_model`; `--advice-model` etc. on the settings CLI. Empty goes back to the server's, which is the default for every org that sets none (Claude Opus 5.5 for learning). Org admins can't set them: a model spends the platform's budget. |
 | `AMPUP_MEMORY_ADVICE_ROUTE`, `AMPUP_MEMORY_ADVICE_ROUTE_MODEL` | Routing `get_advice`. `AMPUP_MEMORY_ADVICE_ROUTE=off` turns `get_advice` off. |
 | `AMPUP_MEMORY_JUDGE`, `AMPUP_MEMORY_JUDGE_MODEL` | Judging sessions and runs. `AMPUP_MEMORY_JUDGE=off` judges nothing. |
 | `AMPUP_MEMORY_DREAM`, `AMPUP_MEMORY_AGGREGATE_MODEL`, `AMPUP_MEMORY_PROFILE_MODEL` | Dreaming, summaries, profiles. |

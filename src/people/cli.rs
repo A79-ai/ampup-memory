@@ -346,6 +346,15 @@ pub enum OrgCmd {
         /// The model each skill's AIP graph is compiled with (e.g. anthropic/claude-haiku-5.5)
         #[arg(long)]
         aip_model: Option<String>,
+        /// The model that learns advice from runs (e.g. anthropic/claude-opus-5.5; the server's default otherwise)
+        #[arg(long)]
+        advice_model: Option<String>,
+        /// The model that routes get_advice (e.g. anthropic/claude-haiku-5.5)
+        #[arg(long)]
+        advice_route_model: Option<String>,
+        /// The model that judges sessions and runs
+        #[arg(long)]
+        judge_model: Option<String>,
         /// Keep the scope's model calls whole in the server's training log (AMPUP_MEMORY_TRAIN_LOG), to train the org's
         /// own models from (the operator only; default false)
         #[arg(long)]
@@ -1292,6 +1301,9 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             extract_model,
             compile_model,
             aip_model,
+            advice_model,
+            advice_route_model,
+            judge_model,
             train_log,
             advice_traces,
             classic_ranking,
@@ -1354,6 +1366,9 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 extract_model: extract_model.clone(),
                 compile_model: compile_model.clone(),
                 aip_model: aip_model.clone(),
+                advice_model: advice_model.clone(),
+                advice_route_model: advice_route_model.clone(),
+                judge_model: judge_model.clone(),
                 train_log: *train_log,
                 advice_traces: *advice_traces,
                 classic_ranking: *classic_ranking,

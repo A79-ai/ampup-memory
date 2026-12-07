@@ -37,6 +37,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Record and launch one scheduled fact-dreaming pass, then exit (for a Kubernetes CronJob).
     DreamSchedule {
