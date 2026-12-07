@@ -28,6 +28,7 @@ import {
   type DreamList,
   type DreamPass,
   type DreamStatus,
+  type DreamView,
   type EvidenceRef,
   type Owner,
   type ProposalStatus,
@@ -193,8 +194,8 @@ function Inbox({
   const cs = useRead(() => review.conflictCount(sel), [key]);
   // The conflicts on what the reader owns: Needs you lists a page of them as rows and counts them all, as Home does.
   const own = useRead(() => review.conflictRows(sel, { mine: true, limit: CONFLICT_PAGE }), [key]);
-  // The dream's decisions are its builders' (an org admin's): counts and the last pass, for the tabs and banner, and
-  // the first page of those waiting (Needs you reads the rest a page at a time).
+  // The dream's decisions are its builders' (an org admin's), who review the whole org's: counts and the last pass,
+  // for the tabs and banner, and the first page of those waiting (Org review reads the rest a page at a time).
   const ds = useRead(
     () =>
       admin
@@ -202,9 +203,17 @@ function Inbox({
         : Promise.resolve(null),
     [key, admin],
   );
+  // The admin's own of them, for Your review: those resting only on what they read as a member.
+  const dsMine = useRead(
+    () =>
+      admin
+        ? review.dream(sel, { view: "mine", status: "waiting", limit: WAITING_PAGE })
+        : Promise.resolve(null),
+    [key, admin],
+  );
   const [view, setView] = useChoice(
     "tab",
-    ["needs", "done", "history", "proposals", "conflicts"] as const,
+    ["needs", "org", "done", "history", "proposals", "conflicts"] as const,
     "needs",
   );
   const [filter, setFilter] = useChoice(
@@ -232,9 +241,11 @@ function Inbox({
     if (ps.data && me && buckets.mine.length === 0 && filter === "mine") setFilter("all");
   }, [ps.data, me, buckets.mine.length, filter]);
 
-  // What needs the reader, as Home counts it: the proposals waiting on them, every dream decision waiting, and every
-  // conflict on what they own. Each in all, not the page read.
-  const needsN = buckets.mine.length + (ds.data?.counts.waiting ?? 0) + (own.data?.total ?? 0);
+  // What needs the reader: the proposals waiting on them, the dream's decisions waiting on what they read (an admin's
+  // own), and every conflict on what they own. Each in all, not the page read. The whole org's dream decisions are
+  // Org review's, as Home counts them.
+  const needsN = buckets.mine.length + (dsMine.data?.counts.waiting ?? 0) + (own.data?.total ?? 0);
+  const orgN = ds.data?.counts.waiting ?? 0;
   const tab = (id: typeof view, label: string, n?: number, nTitle?: string) => (
     <button
       role="tab"
@@ -255,12 +266,14 @@ function Inbox({
     cs.reload();
     own.reload();
     ds.reload();
+    dsMine.reload();
   };
   // Refresh also reads the dream's lists afresh (a card acted on otherwise stays put, showing its new state).
   const [fresh, setFresh] = useState(0);
   const views = (
     <div className="rv-views" role="tablist" aria-label="Review">
-      {tab("needs", "Needs you", needsN)}
+      {tab("needs", admin ? "Your review" : "Needs you", needsN)}
+      {admin && tab("org", "Org review", orgN)}
       {tab(
         "done",
         "Done automatically",
@@ -294,14 +307,16 @@ function Inbox({
   const banner = admin && (
     <DreamBanner sel={sel} list={ds.data ?? undefined} onChanged={reloadAll} />
   );
-  if (view === "needs" || view === "done" || view === "history")
+  if (view === "needs" || view === "org" || view === "done" || view === "history")
     return (
       <section className="rv">
         <Head
           title={
             view === "needs"
               ? "What needs you"
-              : view === "done"
+              : view === "org"
+                ? "What waits for the org's review"
+                : view === "done"
                 ? "What the memory did on its own"
                 : "What was decided"
           }
@@ -316,21 +331,25 @@ function Inbox({
         />
         <p className="lede">
           {view === "needs"
-            ? "Changes waiting for your approval, decisions the dream wasn't sure of, and facts that disagree. Everything else the memory did on its own is under Done automatically, each with Undo."
-            : view === "done"
+            ? `Changes waiting for your approval, decisions the dream wasn't sure of${admin ? " about what you read yourself" : ""}, and facts that disagree. Everything else the memory did on its own is under Done automatically, each with Undo.`
+            : view === "org"
+              ? "Every decision the dream wasn't sure of across the org, whoever's memory it rests on, private notes included. As an org admin you may apply or dismiss any of them."
+              : view === "done"
               ? "The dream tidies the memory as facts arrive: it ends facts a newer one replaced, links facts that say the same thing and learns the other names things go by. When several people say the same thing, it's shared with the team. Each change says why; Undo takes back that one, and the dream won't make it again."
               : "Decisions taken back or let go, and proposals decided. Apply brings one back."}
         </p>
         {views}
         {banner}
-        {view === "needs" ? (
+        {view === "needs" || (view === "org" && admin) ? (
           <NeedsYou
+            key={view}
             sel={sel}
             me={me}
             admin={admin}
-            mine={buckets.mine}
-            proposalsLoading={!ps.data}
-            dream={ds}
+            dreamView={view === "org" ? "org" : "mine"}
+            mine={view === "org" ? [] : buckets.mine}
+            proposalsLoading={view === "org" ? false : !ps.data}
+            dream={view === "org" || !admin ? ds : dsMine}
             conflicts={own}
             allConflicts={cs.data}
             schema={schema}
@@ -867,6 +886,7 @@ function NeedsYou({
   sel,
   me,
   admin,
+  dreamView,
   mine,
   proposalsLoading,
   dream,
@@ -880,6 +900,9 @@ function NeedsYou({
   sel: Selection;
   me?: string;
   admin: boolean;
+  /** Whose of the dream's decisions: the admin's own (Your review, beside their proposals and conflicts) or the
+   * whole org's (Org review, those alone). */
+  dreamView: DreamView;
   mine: ProposalSummary[];
   proposalsLoading: boolean;
   dream: Read<DreamList | null>;
@@ -912,17 +935,19 @@ function NeedsYou({
   const showMore = () => {
     if (!more.next) return;
     setMore((m) => ({ ...m, loading: true }));
-    review.dream(sel, { status: "waiting", limit: WAITING_PAGE, after: more.next }).then(
+    review.dream(sel, { view: dreamView, status: "waiting", limit: WAITING_PAGE, after: more.next }).then(
       (r) =>
         setMore((m) => ({ pages: [...m.pages, ...r.decisions], next: r.next_page, loading: false })),
       () => setMore((m) => ({ ...m, loading: false })),
     );
   };
-  const mineToSettle = conflicts.data?.rows ?? [];
-  const ownN = conflicts.data?.total ?? 0;
+  // Org review is the dream's decisions alone: proposals and conflicts are the reader's own, under Your review.
+  const org = dreamView === "org";
+  const mineToSettle = org ? [] : (conflicts.data?.rows ?? []);
+  const ownN = org ? 0 : (conflicts.data?.total ?? 0);
   // The conflicts on things others own (or no one does): not the reader's to do, though an admin may settle them.
-  const othersN = Math.max(0, (allConflicts ?? 0) - ownN);
-  const loading = proposalsLoading || (admin && !dream.data && !dream.error) || !conflicts.data;
+  const othersN = org ? 0 : Math.max(0, (allConflicts ?? 0) - ownN);
+  const loading = proposalsLoading || (admin && !dream.data && !dream.error) || (!org && !conflicts.data);
   const others =
     othersN > 0 ? (
       <p className="muted rv-small">
@@ -935,10 +960,12 @@ function NeedsYou({
     ) : null;
   if (!loading && mine.length + waiting.length + mineToSettle.length === 0)
     return (
-      <EmptyState icon="check" title="Nothing needs you">
-        {othersN > 0
-          ? others
-          : "When a change waits for your approval, the dream isn't sure of something, or two sources disagree about what you own, it shows here."}
+      <EmptyState icon="check" title={org ? "Nothing waits for the org's review" : "Nothing needs you"}>
+        {org
+          ? "When the dream isn't sure of something anywhere in the org, it waits here for an admin."
+          : othersN > 0
+            ? others
+            : "When a change waits for your approval, the dream isn't sure of something, or two sources disagree about what you own, it shows here."}
       </EmptyState>
     );
   // Everything waiting, by the thing it changes: what waits on the reader as an owner first, then what disagrees about

@@ -5,12 +5,14 @@
 //! - `dream_decisions`: the scope's decisions, newest first, in pages (`limit`, `after`), filtered by `kind` (`end`,
 //!   `link`, `name`, `share`, `prune`), `status` (`applied`, `waiting`, `undone`, `dismissed`, `released`), `entity` (those
 //!   resting on a fact about it) and `since` (decided then or later, µs): what each did in plain words, the facts it
-//!   rests on (only decisions whose facts the caller may read), the model's reason where one was kept, and who
+//!   rests on (`view` `mine`, the default: only decisions whose facts the admin reads as a member; `org`: the whole
+//!   org's, whoever's memory each rests on), the model's reason where one was kept, and who
 //!   reviewed it; `total` is how many the filters keep, `counts` the scope's in all (and those applied in the last
 //!   seven days). With it, the newest pass that decided something (`last_pass`), when a pass last ran at all
 //!   (`last_run`: its last commit in the ledger, a change or not, and the pass it was), and whether one is running.
-//! - `undo_dream_decision`: takes back one applied decision: an ended fact is current again, a link or a name is
-//!   gone, a team share is the people's own again, pruned versions are back (within [`crate::prune::undo_window`]).
+//! - `undo_dream_decision`: takes back one applied decision (any of the org's, as `view` `org` lists them): an ended
+//!   fact is current again, a link or a name is gone, a team share is the people's own again, pruned versions are
+//!   back (within [`crate::prune::undo_window`]).
 //!   `dismiss_dream_decision` does the same for one waiting.
 //!   `apply_dream_decision` applies one waiting (or one undone or dismissed before, or one the dream released once
 //!   what it rests on is readable by its audience again: no pass decides it again, its parts being weighed). A
@@ -72,7 +74,11 @@ pub(super) async fn handle(
         Some(org),
         req["team"].as_str().filter(|t| !t.is_empty()),
     )?;
-    let reader = as_member(who, org);
+    // A list reads the view asked for; a review acts as the org's, so an admin acts on any decision either view shows.
+    let reader = match req["op"] == "dream_decisions" {
+        true => reader_of(who, org, View::of(req)?),
+        false => reader_of(who, org, View::Org),
+    };
     let id = req["id"].as_str().unwrap_or_default();
     let result = match req["op"].as_str().unwrap_or_default() {
         "dream_decisions" => list(store, &scope, &reader, req).await,
@@ -87,6 +93,36 @@ pub(super) async fn handle(
         crate::kept_answers::changed(&scope.namespace(), "a dream decision reviewed");
     }
     Ok(json!({"org": org, "scope": scope.to_string(), "result": result?}))
+}
+
+/// Whose of the org's decisions a list reads (`view`): the admin's own (`mine`, the default), those resting only on
+/// facts they read as a member of the org, or the whole org's (`org`), whoever's memory each rests on.
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Mine,
+    Org,
+}
+
+impl View {
+    fn of(req: &Value) -> Result<Self> {
+        match req["view"].as_str().unwrap_or("mine") {
+            "mine" | "" => Ok(View::Mine),
+            "org" => Ok(View::Org),
+            _ => Err(crate::people::directory::Invalid("view is mine or org".into()).into()),
+        }
+    }
+}
+
+/// Who an admin reads the dream's decisions as, in `view`: a member of `org` (what it shares with everyone, and what
+/// is theirs), or everyone in it ([`Principal::reading_all`]). The dream decides over the whole org's memory, so its
+/// admins review all of it, whoever's memory a decision rests on: only an org's admin reaches here
+/// ([`handle`], [`prime`]).
+fn reader_of(who: &Principal, org: &str, view: View) -> Principal {
+    let reader = as_member(who, org);
+    match view {
+        View::Mine => reader,
+        View::Org => reader.reading_all(),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -229,7 +265,8 @@ pub(super) async fn prime(
     if !dir.is_admin(who.user(), via, org) {
         return Ok(false);
     }
-    let reader = as_member(who, org);
+    // The org's view: Home counts it, and its banner opens Review on it.
+    let reader = reader_of(who, org, View::Org);
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let vis = store.lagging_visibility(scope, MAIN).await?;
     LISTED

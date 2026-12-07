@@ -278,7 +278,7 @@ async fn admin_op(s: &str, bearer: &str, req: Value) -> Value {
 /// A real `memstore serve` on a local catalog, with org acme (alice its admin; bob, carol, dan and erin members): the
 /// store's directory, the store, the server's address and the identity provider. The server's own sweep only plans
 /// (`AMPUP_MEMORY_PRUNE=dry-run`): a test prunes when it means to. Call it alone in its process.
-async fn serve_acme() -> (tempfile::TempDir, Store, String, String) {
+pub(crate) async fn serve_acme() -> (tempfile::TempDir, Store, String, String) {
     // SAFETY: alone in its process.
     unsafe { std::env::set_var("AMPUP_MEMORY_PRUNE", "dry-run") };
     let issuer = start_idp().await;

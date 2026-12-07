@@ -201,6 +201,8 @@ export type DreamKind = "end" | "link" | "name" | "share" | "prune";
 /** `applied`: in force; `waiting`: the dream was unsure and waits for a builder; `undone` / `dismissed`: a builder
  * took it back (the dream won't make it again); `released`: the dream let it go (what it rested on is gone). */
 export type DreamStatus = "applied" | "waiting" | "undone" | "dismissed" | "released";
+/** Whose of the dream's decisions a list reads: the admin's own (`mine`) or the whole org's (`org`). */
+export type DreamView = "mine" | "org";
 
 /** A fact a decision rests on, with its part in it (`old`/`by` for an ending, `keep`/`dup` for a link,
  * `alias`/`name` for a name). */
@@ -373,11 +375,13 @@ export const review = {
     op<Resolution>(sel, { op: "resolve_conflict", facts, ...how }),
   /**
    * The dream's decisions (an org admin's), newest first: those resting on a fact about `entity`, and decided at
-   * `since` (µs) or later, where given.
+   * `since` (µs) or later, where given. The whole org's (`view` `org`, the default: an admin reviews all of it), or
+   * only those resting on what the admin reads as a member (`mine`).
    */
   dream: (
     sel: Selection,
     opts: {
+      view?: DreamView;
       status?: DreamStatus | DreamStatus[];
       kind?: DreamKind;
       entity?: string;
@@ -385,7 +389,7 @@ export const review = {
       limit?: number;
       after?: string;
     } = {},
-  ) => op<DreamList>(sel, { op: "dream_decisions", ...opts }),
+  ) => op<DreamList>(sel, { op: "dream_decisions", view: "org", ...opts }),
   undoDream: (sel: Selection, id: string) => op<DreamDecision>(sel, { op: "undo_dream_decision", id }),
   applyDream: (sel: Selection, id: string) =>
     op<DreamDecision>(sel, { op: "apply_dream_decision", id }),
