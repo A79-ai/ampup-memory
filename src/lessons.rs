@@ -1018,6 +1018,14 @@ fn lesson(
 
     // Served in: the sessions it was handed in (a person's own lesson, only theirs), newest first.
     let (mut sessions, mut helped, mut good, mut bad_, mut served_hidden) = (0, 0, 0, 0, 0);
+    // How the judge read the lesson in the sessions it didn't help: applied, but the agent would have done the same
+    // without it (`redundant`), or never applied, its situation not the session's (`not_applied`). The rest of
+    // `sessions` the judge hasn't read yet. `items_helped`: of the sessions it helped, how many credited each of its
+    // items (by the id the note's text marks it with, `<!--i:<id>-->`).
+    let (mut redundant, mut not_applied) = (0, 0);
+    let mut items_helped: BTreeMap<String, usize> = BTreeMap::new();
+    // The newest session it helped that the reader may read and the judge said why: the list's one line of proof.
+    let mut example: Option<(i64, Value)> = None;
     let mut servees: BTreeSet<String> = BTreeSet::new();
     let mut served: Vec<Value> = vec![];
     for x in trails
@@ -1041,8 +1049,20 @@ fn lesson(
             .and_then(|v| serde_json::from_str::<Value>(v).ok());
         let n = verdicts.as_ref().map(|v| &v["notes"][&l.key]);
         let did_help = n.and_then(|n| n["helped"].as_bool());
-        if did_help == Some(true) {
-            helped += 1;
+        let applied = n.and_then(|n| n["applied"].as_bool());
+        match (did_help, applied) {
+            (Some(true), _) => {
+                helped += 1;
+                let items = n.and_then(|n| n["items"].as_object());
+                for (id, said) in items.into_iter().flatten() {
+                    if said.as_str().or_else(|| said["verdict"].as_str()) == Some("helped") {
+                        *items_helped.entry(id.clone()).or_default() += 1;
+                    }
+                }
+            }
+            (_, Some(false)) => not_applied += 1,
+            (Some(false), Some(true)) => redundant += 1,
+            _ => {}
         }
         let (outcome, by) = session_outcome(x, verdicts.as_ref());
         match outcome {
@@ -1074,6 +1094,11 @@ fn lesson(
                        "state": p.events.last().map(|e| e.kind.as_str()).unwrap_or("open")})
             })
             .collect();
+        if let (Some(true), Some(why)) = (did_help, n.and_then(|n| n["why"].as_str()))
+            && example.as_ref().is_none_or(|(at, _)| x.asked_at > *at)
+        {
+            example = Some((x.asked_at, json!({"id": x.answer_id, "why": why})));
+        }
         served.push(json!({
             "id": x.answer_id,
             "user": x.asker,
@@ -1082,8 +1107,10 @@ fn lesson(
             "moment": first.map(|k| k.moment.as_str()),
             "recalled": first.is_some() && routed.is_none(),
             "harness": s.harness,
-            "applied": n.and_then(|n| n["applied"].as_bool()),
+            "applied": applied,
             "helped": did_help,
+            // What the judge said the lesson did or didn't do in this session, in a sentence.
+            "why": n.and_then(|n| n["why"].as_str()),
             "outcome": outcome,
             "by": by,
             "reward": x.reward,
@@ -1142,6 +1169,8 @@ fn lesson(
         },
         "served_in": {
             "sessions": sessions, "people": servees.len(), "helped": helped, "good": good, "bad": bad_,
+            "redundant": redundant, "not_applied": not_applied, "items_helped": items_helped,
+            "example": example.map(|(_, e)| e),
             "trail": served, "more": served_more, "hidden": served_hidden,
         },
     });
