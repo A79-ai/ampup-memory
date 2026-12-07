@@ -6,7 +6,7 @@ name: SDK release
 #   sdk/typescript/package.json for a minor or major release). The run writes the version into the packages it builds;
 #   the files in the repository keep the last version a PR set.
 # - A tag `sdk-vX.Y.Z` pushed by an admin publishes X.Y.Z, which both packages must already say.
-# - Dispatched on any other branch, it builds and checks without publishing.
+# - A pull request touching sdk/, or a dispatch on any other branch, builds and checks without publishing.
 # .github/scripts/sdk-version.sh decides which.
 #
 # Each package is built, installed into a clean environment and imported before anything is uploaded. Both registries
@@ -20,6 +20,10 @@ on:
     branches: [main]
     paths: ["sdk/**"]
     tags: ["sdk-v*"]
+  # A pull request that changes the SDKs, or how they are released, gets the build and checks: its ref is neither
+  # main nor a tag, so nothing publishes.
+  pull_request:
+    paths: ["sdk/**", ".github/workflows/sdk-release.yml", ".github/scripts/sdk-version.sh"]
   workflow_dispatch:
 
 permissions:
