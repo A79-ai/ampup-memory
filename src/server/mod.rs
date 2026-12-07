@@ -45,6 +45,7 @@ mod home_readers;
 mod index_notes;
 mod join;
 mod learn;
+mod lenses;
 mod lobby;
 pub mod maintenance;
 mod purpose;
@@ -1439,6 +1440,9 @@ pub async fn serve_with(
                 }
             });
         }
+        // Team lenses, on the same model: a loop of their own, so a lens's backlog never holds up the org's extraction.
+        let lens_state = state.clone();
+        lens_state.background("lenses", lenses::run_every(state.clone(), ex.clone()));
         let ext = state.clone();
         ext.background("extract", async move {
             // While the API is down (every call this round failed for want of it), wait twice as long

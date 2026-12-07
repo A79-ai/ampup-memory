@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,21 +23,7 @@ use crate::extract::Extractor;
 use crate::query::schema::{self, Schema};
 use crate::{Episode, Extraction, FAILED_TRY, Fact, MAIN, Scope, Store};
 
-/// A lens as the console keeps it (`POST /orgs/:org/teams/:team/lenses`). A lens never changes once saved: an edit
-/// is a new lens, so its id names what it asks.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Lens {
-    pub id: String,
-    pub name: String,
-    pub connector: String,
-    #[serde(default)]
-    pub goals: String,
-    #[serde(default)]
-    pub fact_types: Vec<String>,
-    #[serde(default)]
-    pub filter: String,
-}
+pub use crate::people::directory::Lens;
 
 /// The source prefixes a connector's episodes are filed under. A connector not named here selects nothing, and the
 /// dry run says so rather than guessing.
@@ -606,8 +592,10 @@ impl Judge {
             ready.lens.goals.trim(),
             ready.types.join(", ")
         );
-        futures::stream::iter(texts.iter().enumerate())
-            .map(|(i, text)| {
+        // Owned items: a closure over borrowed ones isn't general enough for the server's spawned lens loop.
+        let items: Vec<(usize, String)> = texts.iter().cloned().enumerate().collect();
+        futures::stream::iter(items)
+            .map(|(i, text): (usize, String)| {
                 let question = question.clone();
                 async move {
                     let mut t = text.as_str();
