@@ -159,24 +159,81 @@
     outline: none;
     box-shadow: var(--focus);
   }
-  /* What reuse saved (the admins'): one panel over the two, its figures side by side. */
+  /* What reuse saved (the admins'): one panel over the two, one figure. */
   .hm-saved {
     margin-bottom: var(--s5);
   }
-  .hm-saved-figs {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: var(--s4);
-    align-items: end;
-  }
-  .hm-saved-figs > div {
+  .hm-saved-fig {
     display: flex;
     flex-direction: column;
     gap: var(--s2);
-    min-width: 0;
   }
-  .hm-saved-figs .hm-fig {
-    font-size: 1.25rem;
+  .hm-label-tip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s2);
+  }
+  /* The info button and its card (placed by InfoTip, fixed to the viewport). */
+  .hm-info {
+    position: relative;
+    display: inline-flex;
+    text-transform: none;
+    letter-spacing: normal;
+  }
+  .hm-info-btn {
+    display: inline-grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    margin: -4px 0;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .hm-info-btn:hover,
+  .hm-info-btn[aria-expanded="true"] {
+    color: var(--ink);
+    background: var(--line);
+  }
+  .hm-info-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--focus);
+  }
+  .hm-pop {
+    position: fixed;
+    z-index: 50;
+    display: block;
+    width: 300px;
+    max-width: calc(100vw - 48px);
+    padding: var(--s4);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow-lg);
+    box-sizing: border-box;
+    font-family: var(--font);
+    font-size: var(--t-sm);
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .hm-pop p {
+    margin: var(--s3) 0 0;
+  }
+  .hm-pop-rows {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: var(--s1) var(--s4);
+    margin: 0;
+  }
+  .hm-pop-rows dd {
+    margin: 0;
+    color: var(--ink);
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
   }
   /* What agents paid connectors to read: one panel over the two, a row per connector. */
   .hm-paid {
@@ -490,8 +547,7 @@
     font-size: var(--t-sm);
   }
   @media (max-width: 600px) {
-    .hm-stats,
-    .hm-saved-figs {
+    .hm-stats {
       grid-template-columns: minmax(0, 1fr);
     }
     .hm-paid-row {
