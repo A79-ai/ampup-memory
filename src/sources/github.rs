@@ -175,7 +175,7 @@ pub(super) fn issue_episode(repo: &str, i: &Issue, acl: &[String]) -> Result<Val
             i.user.as_ref().map_or("unknown", |u| u.login.as_str()),
             i.html_url
         ),
-        i.body.clone().unwrap_or_default(),
+        super::as_people_wrote(i.body.as_deref().unwrap_or_default()),
     ]
     .join("\n\n");
     Ok(json!({

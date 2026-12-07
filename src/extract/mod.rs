@@ -3346,6 +3346,99 @@ async fn engine_facts(store: &Store, scope: &Scope) -> Result<HashSet<String>> {
     ))
 }
 
+/// Of `todo`, each newer version of a record an earlier version of which `id`'s prompt read and is still current
+/// ([`Store::read_earlier`]) is read only for the lines it adds: a session that ends every hour writes its whole
+/// transcript again each time, and read whole each time it gave the same facts again, at the price of the whole.
+/// One that adds nothing worth reading joins `own`: read, with no facts and no model asked. What the earlier
+/// version said stays, cited by it.
+pub(crate) async fn only_added(
+    store: &Store,
+    scope: &Scope,
+    branch: &str,
+    id: &str,
+    todo: Vec<Episode>,
+    mut own: Vec<Episode>,
+) -> Result<(Vec<Episode>, Vec<Episode>)> {
+    let earlier = store.read_earlier(scope, branch, id, &todo).await?;
+    if earlier.is_empty() {
+        return Ok((todo, own));
+    }
+    let bodies = store
+        .episode_bodies(scope, earlier.values().cloned().collect())
+        .await?;
+    let mut out = Vec::with_capacity(todo.len());
+    for mut ep in todo {
+        let Some(before) = earlier.get(&ep.episode_id).and_then(|e| bodies.get(e)) else {
+            out.push(ep);
+            continue;
+        };
+        match added(before, &ep.body) {
+            Some(body) => {
+                eprintln!(
+                    "extract {scope}: {} read for what it adds to {}'s version read before ({} of {} bytes)",
+                    ep.episode_id,
+                    ep.source,
+                    body.len(),
+                    ep.body.len()
+                );
+                ep.body = body.into_bytes();
+                out.push(ep);
+            }
+            None => {
+                eprintln!(
+                    "extract {scope}: {} adds nothing to {}'s version read before: read, no facts",
+                    ep.episode_id, ep.source
+                );
+                own.push(ep);
+            }
+        }
+    }
+    Ok((out, own))
+}
+
+/// The fewest words of new text a version must add to be read.
+const ADDED_WORDS: usize = 8;
+
+/// What `now` adds to `before`, a version of the same record read already: its opening lines, for what it is,
+/// then its lines `before` doesn't hold, in order. None when those hold fewer than [`ADDED_WORDS`] words. A line
+/// saying how much of a long text was left out (it differs each time) is not new.
+fn added(before: &[u8], now: &[u8]) -> Option<String> {
+    let (before, now) = (
+        String::from_utf8_lossy(before),
+        String::from_utf8_lossy(now),
+    );
+    let seen: HashSet<&str> = before.lines().map(str::trim).collect();
+    let cut = |l: &str| l.starts_with("[… ") && l.ends_with(" left out …]");
+    let lines: Vec<&str> = now.lines().filter(|l| !l.trim().is_empty()).collect();
+    let new: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !seen.contains(l.trim()) && !cut(l.trim()))
+        .collect();
+    let words = new
+        .iter()
+        .flat_map(|l| l.split_whitespace())
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .count();
+    if words < ADDED_WORDS {
+        return None;
+    }
+    let head: Vec<&str> = lines
+        .iter()
+        .take(HEAD_LINES)
+        .copied()
+        .filter(|l| seen.contains(l.trim()))
+        .collect();
+    Some(format!(
+        "{}\n\n[What follows is only what this version adds to the one read before.]\n{}",
+        head.join("\n"),
+        new.join("\n")
+    ))
+}
+
+/// How many of a version's opening lines say what record it is.
+const HEAD_LINES: usize = 4;
+
 #[allow(clippy::too_many_arguments)]
 async fn run_with(
     store: &Store,
@@ -3447,6 +3540,7 @@ async fn run_with(
                 .any(|p| d.starts_with(p))
             })
         });
+        let (todo, own) = only_added(store, scope, MAIN, &id, todo, own).await?;
         let schema = schema.as_deref();
         // In a strictly typed scope, one offer per episode type, and what they add to the schema (their
         // catalogs), which the commit lays over the schema as the reads did.
