@@ -25,8 +25,11 @@ addr2line 0.25.1 (Apache-2.0 OR MIT) https://github.com/gimli-rs/addr2line
 adler2 2.0.1 (0BSD OR MIT OR Apache-2.0) https://github.com/oyvindln/adler2
 adobe-cmap-parser 0.4.1 (MIT) https://github.com/jrmuizel/adobe-cmap-parser
 aead 0.5.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
+aead 0.6.1 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
 aes 0.8.4 (MIT OR Apache-2.0) https://github.com/RustCrypto/block-ciphers
+aes 0.9.4 (MIT OR Apache-2.0) https://github.com/RustCrypto/block-ciphers
 aes-gcm 0.10.3 (Apache-2.0 OR MIT) https://github.com/RustCrypto/AEADs
+aes-gcm 0.11.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/AEADs
 age 0.12.1 (MIT OR Apache-2.0) https://github.com/str4d/rage
 age-core 0.12.0 (MIT OR Apache-2.0) https://github.com/str4d/rage
 ahash 0.8.12 (MIT OR Apache-2.0) https://github.com/tkaitchuck/ahash
@@ -70,6 +73,7 @@ async-recursion 1.2.0 (MIT OR Apache-2.0) https://github.com/dcchut/async-recurs
 async-trait 0.1.92 (MIT OR Apache-2.0) https://github.com/dtolnay/async-trait
 async_cell 0.2.3 (MIT) https://gitlab.com/samsartor/async_cell
 asyncband 0.7.3 (Apache-2.0) https://github.com/apache/asyncband
+asyncband 0.8.1 (Apache-2.0) https://github.com/apache/asyncband
 atoi 2.0.0 (MIT) https://github.com/pacman82/atoi-rs
 atomic-waker 1.1.2 (Apache-2.0 OR MIT) https://github.com/smol-rs/atomic-waker
 aws-config 1.12.0 (Apache-2.0) https://github.com/smithy-lang/smithy-rs
@@ -99,6 +103,7 @@ axum-core 0.5.6 (MIT) https://github.com/tokio-rs/axum
 backon 1.6.0 (Apache-2.0) https://github.com/Xuanwo/backon
 backtrace 0.3.76 (MIT OR Apache-2.0) https://github.com/rust-lang/backtrace-rs
 base16ct 0.2.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats/tree/master/base16ct
+base16ct 1.0.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats
 base64 0.13.1 (MIT OR Apache-2.0) https://github.com/marshallpierce/rust-base64
 base64 0.22.1 (MIT OR Apache-2.0) https://github.com/marshallpierce/rust-base64
 base64 0.23.1 (MIT OR Apache-2.0) https://github.com/marshallpierce/rust-base64
@@ -115,6 +120,7 @@ blake3 1.8.7 (CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception) https://g
 block-buffer 0.10.4 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
 block-buffer 0.12.1 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
 block-padding 0.3.3 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
+block-padding 0.4.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
 bnum 0.12.1 (MIT OR Apache-2.0) https://github.com/isaacholt100/bnum
 bon 3.10.2 (MIT OR Apache-2.0) https://github.com/elastio/bon
 bon-macros 3.10.2 (MIT OR Apache-2.0) https://github.com/elastio/bon
@@ -128,6 +134,7 @@ bytes 1.12.1 (MIT) https://github.com/tokio-rs/bytes
 bytes-utils 0.1.4 (Apache-2.0 OR MIT) https://github.com/vorner/bytes-utils
 castaway 0.2.4 (MIT) https://github.com/sagebind/castaway
 cbc 0.1.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/block-modes
+cbc 0.2.1 (MIT OR Apache-2.0) https://github.com/RustCrypto/block-modes
 cff-parser 0.2.0 (MIT OR Apache-2.0) https://github.com/jrmuizel/cff-parser
 cfg-if 1.0.5 (MIT OR Apache-2.0) https://github.com/rust-lang/cfg-if
 chacha20 0.9.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/stream-ciphers
@@ -136,6 +143,7 @@ chacha20poly1305 0.10.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/AEADs/
 chrono 0.4.45 (Apache-2.0 OR MIT) https://github.com/chronotope/chrono
 chrono-tz 0.10.4 (MIT OR Apache-2.0) https://github.com/chronotope/chrono-tz
 cipher 0.4.4 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
+cipher 0.5.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
 clap 4.6.7 (MIT OR Apache-2.0) https://github.com/clap-rs/clap
 clap_builder 4.6.7 (MIT OR Apache-2.0) https://github.com/clap-rs/clap
 clap_derive 4.6.7 (MIT OR Apache-2.0) https://github.com/clap-rs/clap
@@ -158,6 +166,7 @@ cookie-factory 0.3.3 (MIT) https://github.com/rust-bakery/cookie-factory
 core-foundation 0.10.1 (MIT OR Apache-2.0) https://github.com/servo/core-foundation-rs
 core-foundation-sys 0.8.7 (MIT OR Apache-2.0) https://github.com/servo/core-foundation-rs
 core_detect 1.0.0 (MIT OR Apache-2.0) https://github.com/thomcc/core_detect
+cpubits 0.1.1 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
 cpufeatures 0.2.17 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
 cpufeatures 0.3.1 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
 crc-fast 1.10.0 (MIT OR Apache-2.0) https://github.com/awesomized/crc-fast-rust
@@ -171,13 +180,16 @@ crossbeam-skiplist 0.1.3 (MIT OR Apache-2.0) https://github.com/crossbeam-rs/cro
 crossbeam-utils 0.8.23 (MIT OR Apache-2.0) https://github.com/crossbeam-rs/crossbeam
 crunchy 0.2.4 (MIT) https://github.com/eira-fransham/crunchy
 crypto-bigint 0.5.5 (Apache-2.0 OR MIT) https://github.com/RustCrypto/crypto-bigint
+crypto-bigint 0.7.11 (Apache-2.0 OR MIT) https://github.com/RustCrypto/crypto-bigint
 crypto-common 0.1.7 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
 crypto-common 0.2.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
+crypto-primes 0.7.2 (Apache-2.0 OR MIT) https://github.com/entropyxyz/crypto-primes
 csv 1.4.0 (Unlicense OR MIT) https://github.com/BurntSushi/rust-csv
 csv-core 0.1.13 (Unlicense OR MIT) https://github.com/BurntSushi/rust-csv
 ctor 1.0.13 (Apache-2.0 OR MIT) https://github.com/mmastrac/linktime
 ctr 0.9.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/block-modes
-ctutils 0.4.3 (Apache-2.0 OR MIT) https://github.com/RustCrypto/utils
+ctr 0.10.1 (MIT OR Apache-2.0) https://github.com/RustCrypto/block-modes
+ctutils 0.4.9 (Apache-2.0 OR MIT) https://github.com/RustCrypto/utils
 curve25519-dalek 4.1.3 (BSD-3-Clause) https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek
 curve25519-dalek-derive 0.1.1 (MIT OR Apache-2.0) https://github.com/dalek-cryptography/curve25519-dalek
 daachorse 3.0.3 (MIT OR Apache-2.0) https://github.com/daac-tools/daachorse
@@ -222,6 +234,7 @@ datafusion-session 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
 datafusion-sql 54.1.0 (Apache-2.0) https://github.com/apache/datafusion
 debugid 0.8.0 (Apache-2.0) https://github.com/getsentry/rust-debugid
 der 0.7.10 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats/tree/master/der
+der 0.8.3 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats
 der-parser 10.0.0 (MIT OR Apache-2.0) https://github.com/rusticata/der-parser.git
 deranged 0.5.8 (MIT OR Apache-2.0) https://github.com/jhpratt/deranged
 derive_builder 0.20.2 (MIT OR Apache-2.0) https://github.com/colin-kiegel/rust-derive-builder
@@ -237,11 +250,13 @@ dlv-list 0.5.2 (MIT OR Apache-2.0) https://github.com/sgodwincs/dlv-list-rs
 dyn-clone 1.0.20 (MIT OR Apache-2.0) https://github.com/dtolnay/dyn-clone
 ecb 0.1.2 (MIT) https://github.com/magic-akari/ecb
 ecdsa 0.16.9 (Apache-2.0 OR MIT) https://github.com/RustCrypto/signatures/tree/master/ecdsa
+ecdsa 0.17.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/signatures
 ed25519 2.2.3 (Apache-2.0 OR MIT) https://github.com/RustCrypto/signatures/tree/master/ed25519
 ed25519-dalek 2.2.0 (BSD-3-Clause) https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek
 ego-tree 0.11.1 (ISC) https://github.com/rust-scraper/ego-tree
 either 1.19.0 (MIT OR Apache-2.0) https://github.com/rayon-rs/either
 elliptic-curve 0.13.8 (Apache-2.0 OR MIT) https://github.com/RustCrypto/traits/tree/master/elliptic-curve
+elliptic-curve 0.14.3 (Apache-2.0 OR MIT) https://github.com/RustCrypto/traits
 encoding_rs 0.8.42 ((Apache-2.0 OR MIT) AND BSD-3-Clause) https://github.com/hsivonen/encoding_rs
 equivalent 1.0.2 (Apache-2.0 OR MIT) https://github.com/indexmap-rs/equivalent
 erased-serde 0.4.10 (MIT OR Apache-2.0) https://github.com/dtolnay/erased-serde
@@ -257,6 +272,7 @@ fastembed 7.1.1 (Apache-2.0) https://github.com/Anush008/fastembed-rs
 fastnum 0.7.5 (MIT OR Apache-2.0) https://github.com/neogenie/fastnum
 fastrand 2.5.0 (Apache-2.0 OR MIT) https://github.com/smol-rs/fastrand
 ff 0.13.1 (MIT OR Apache-2.0) https://github.com/zkcrypto/ff
+ff 0.14.0 (MIT OR Apache-2.0) https://github.com/zkcrypto/ff
 filetime 0.2.30 (MIT OR Apache-2.0) https://github.com/alexcrichton/filetime
 find-crate 0.6.3 (Apache-2.0 OR MIT) https://github.com/taiki-e/find-crate
 fixedbitset 0.5.7 (MIT OR Apache-2.0) https://github.com/petgraph/fixedbitset
@@ -282,15 +298,18 @@ futures-io 0.3.34 (MIT OR Apache-2.0) https://github.com/rust-lang/futures-rs
 futures-macro 0.3.34 (MIT OR Apache-2.0) https://github.com/rust-lang/futures-rs
 futures-sink 0.3.34 (MIT OR Apache-2.0) https://github.com/rust-lang/futures-rs
 futures-task 0.3.34 (MIT OR Apache-2.0) https://github.com/rust-lang/futures-rs
+futures-timer 3.0.4 (MIT OR Apache-2.0) https://github.com/async-rs/futures-timer
 futures-util 0.3.34 (MIT OR Apache-2.0) https://github.com/rust-lang/futures-rs
 generic-array 0.14.7 (MIT) https://github.com/fizyk20/generic-array.git
 getrandom 0.2.17 (MIT OR Apache-2.0) https://github.com/rust-random/getrandom
 getrandom 0.3.4 (MIT OR Apache-2.0) https://github.com/rust-random/getrandom
 getrandom 0.4.3 (MIT OR Apache-2.0) https://github.com/rust-random/getrandom
 ghash 0.5.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/universal-hashes
+ghash 0.6.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/universal-hashes
 gimli 0.32.3 (MIT OR Apache-2.0) https://github.com/gimli-rs/gimli
 glob 0.3.4 (MIT OR Apache-2.0) https://github.com/rust-lang/glob
 group 0.13.0 (MIT OR Apache-2.0) https://github.com/zkcrypto/group
+group 0.14.0 (MIT OR Apache-2.0) https://github.com/zkcrypto/group
 h2 0.4.20 (MIT) https://github.com/hyperium/h2
 half 2.7.1 (MIT OR Apache-2.0) https://github.com/VoidStarKat/half-rs
 hashbrown 0.14.5 (MIT OR Apache-2.0) https://github.com/rust-lang/hashbrown
@@ -345,6 +364,7 @@ if-addrs 0.15.0 (MIT OR BSD-3-Clause) https://github.com/messense/if-addrs
 indexmap 2.14.2 (Apache-2.0 OR MIT) https://github.com/indexmap-rs/indexmap
 indicatif 0.18.6 (MIT) https://github.com/console-rs/indicatif
 inout 0.1.4 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
+inout 0.2.6 (MIT OR Apache-2.0) https://github.com/RustCrypto/utils
 instant-acme 0.8.5 (Apache-2.0) https://github.com/djc/instant-acme
 integer-encoding 3.0.4 (MIT) https://github.com/dermesser/integer-encoding-rs
 intl-memoizer 0.5.3 (Apache-2.0 OR MIT) https://github.com/projectfluent/fluent-rs
@@ -359,7 +379,9 @@ itertools 0.14.0 (MIT OR Apache-2.0) https://github.com/rust-itertools/itertools
 itertools 0.15.0 (MIT OR Apache-2.0) https://github.com/rust-itertools/itertools
 itoa 1.0.18 (MIT OR Apache-2.0) https://github.com/dtolnay/itoa
 jiff 0.2.38 (Unlicense OR MIT) https://github.com/BurntSushi/jiff
+jiff 1.1.0 (Unlicense OR MIT) https://github.com/BurntSushi/jiff
 jiff-core 0.1.1 (Unlicense OR MIT) https://github.com/BurntSushi/jiff
+jiff-core 1.1.0 (Unlicense OR MIT) https://github.com/BurntSushi/jiff
 jsonb 0.5.6 (Apache-2.0) https://github.com/databendlabs/jsonb
 jsonwebtoken 11.1.0 (MIT) https://github.com/Keats/jsonwebtoken
 keccak 0.1.6 (Apache-2.0 OR MIT) https://github.com/RustCrypto/sponges/tree/master/keccak
@@ -431,11 +453,9 @@ nix 0.31.3 (MIT) https://github.com/nix-rust/nix
 nom 7.1.3 (MIT) https://github.com/Geal/nom
 nom 8.0.0 (MIT) https://github.com/rust-bakery/nom
 num-bigint 0.4.8 (MIT OR Apache-2.0) https://github.com/rust-num/num-bigint
-num-bigint-dig 0.8.6 (MIT OR Apache-2.0) https://github.com/dignifiedquire/num-bigint
 num-complex 0.4.6 (MIT OR Apache-2.0) https://github.com/rust-num/num-complex
 num-conv 0.2.2 (MIT OR Apache-2.0) https://github.com/jhpratt/num-conv
 num-integer 0.1.47 (MIT OR Apache-2.0) https://github.com/rust-num/num-integer
-num-iter 0.1.46 (MIT OR Apache-2.0) https://github.com/rust-num/num-iter
 num-traits 0.2.19 (MIT OR Apache-2.0) https://github.com/rust-num/num-traits
 num_cpus 1.17.0 (MIT OR Apache-2.0) https://github.com/seanmonstar/num_cpus
 object 0.37.3 (Apache-2.0 OR MIT) https://github.com/gimli-rs/object
@@ -480,7 +500,7 @@ ort 2.0.0-rc.13 (MIT OR Apache-2.0) https://github.com/pykeio/ort
 ort-sys 2.0.0-rc.13 (MIT OR Apache-2.0) https://github.com/pykeio/ort
 outref 0.5.2 (MIT) https://github.com/Nugine/outref
 p256 0.13.2 (Apache-2.0 OR MIT) https://github.com/RustCrypto/elliptic-curves/tree/master/p256
-p384 0.13.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/elliptic-curves/tree/master/p384
+p256 0.14.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/elliptic-curves
 parking 2.2.1 (Apache-2.0 OR MIT) https://github.com/smol-rs/parking
 parking_lot 0.12.5 (MIT OR Apache-2.0) https://github.com/Amanieu/parking_lot
 parking_lot_core 0.9.12 (MIT OR Apache-2.0) https://github.com/Amanieu/parking_lot
@@ -489,10 +509,12 @@ paste 1.0.15 (MIT OR Apache-2.0) https://github.com/dtolnay/paste
 pastey 0.2.3 (MIT OR Apache-2.0) https://github.com/as1100k/pastey
 path_abs 0.5.1 (MIT OR Apache-2.0) https://github.com/vitiral/path_abs
 pbkdf2 0.12.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/password-hashes/tree/master/pbkdf2
+pbkdf2 0.13.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/password-hashes
 pdf-extract 0.12.1 (MIT) https://github.com/jrmuizel/pdf-extract
 pem 3.0.6 (MIT) https://github.com/jcreekmore/pem-rs.git
 pem 4.0.0 (MIT) https://github.com/jcreekmore/pem-rs.git
 pem-rfc7468 0.7.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats/tree/master/pem-rfc7468
+pem-rfc7468 1.0.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats
 percent-encoding 2.3.2 (MIT OR Apache-2.0) https://github.com/servo/rust-url/
 permutation 0.4.1 (Apache-2.0 OR MIT) https://github.com/jeremysalwen/rust-permutations
 petgraph 0.8.3 (MIT OR Apache-2.0) https://github.com/petgraph/petgraph
@@ -504,11 +526,13 @@ pin-project 1.1.13 (Apache-2.0 OR MIT) https://github.com/taiki-e/pin-project
 pin-project-internal 1.1.13 (Apache-2.0 OR MIT) https://github.com/taiki-e/pin-project
 pin-project-lite 0.2.17 (Apache-2.0 OR MIT) https://github.com/taiki-e/pin-project-lite
 pin-utils 0.1.1 (MIT OR Apache-2.0) https://github.com/rust-lang/pin-utils
-pkcs1 0.7.5 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats/tree/master/pkcs1
-pkcs5 0.7.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats/tree/master/pkcs5
+pkcs1 0.8.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats
+pkcs5 0.8.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats
 pkcs8 0.10.2 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats/tree/master/pkcs8
+pkcs8 0.11.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats
 poly1305 0.8.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/universal-hashes
 polyval 0.6.2 (Apache-2.0 OR MIT) https://github.com/RustCrypto/universal-hashes
+polyval 0.7.3 (Apache-2.0 OR MIT) https://github.com/RustCrypto/universal-hashes
 pom 1.1.0 (MIT) https://github.com/J-F-Liu/pom.git
 portable-atomic 1.15.0 (Apache-2.0 OR MIT) https://github.com/taiki-e/portable-atomic
 postscript 0.14.1 (Apache-2.0 OR MIT) https://github.com/bodoni/postscript
@@ -517,7 +541,9 @@ powerfmt 0.2.1 (MIT OR Apache-2.0) https://github.com/jhpratt/powerfmt
 ppv-lite86 0.2.21 (MIT OR Apache-2.0) https://github.com/cryptocorrosion/cryptocorrosion
 precomputed-hash 0.1.1 (MIT) https://github.com/emilio/precomputed-hash
 prettyplease 0.3.0 (MIT OR Apache-2.0) https://github.com/dtolnay/prettyplease
+primefield 0.14.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/elliptic-curves
 primeorder 0.13.6 (Apache-2.0 OR MIT) https://github.com/RustCrypto/elliptic-curves/tree/master/primeorder
+primeorder 0.14.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/elliptic-curves
 proc-macro-error-attr3 3.1.1 (MIT OR Apache-2.0) https://github.com/gamma0987/proc-macro-error3
 proc-macro-error3 3.1.1 (MIT OR Apache-2.0) https://github.com/gamma0987/proc-macro-error3
 proc-macro2 1.0.107 (MIT OR Apache-2.0) https://github.com/dtolnay/proc-macro2
@@ -552,18 +578,20 @@ regex 1.13.1 (MIT OR Apache-2.0) https://github.com/rust-lang/regex
 regex-automata 0.4.18 (MIT OR Apache-2.0) https://github.com/rust-lang/regex
 regex-lite 0.1.9 (MIT OR Apache-2.0) https://github.com/rust-lang/regex
 regex-syntax 0.8.11 ((MIT OR Apache-2.0) AND Unicode-DFS-2016) https://github.com/rust-lang/regex
-reqsign-aws-core 3.2.0 (Apache-2.0) https://github.com/apache/opendal-reqsign
-reqsign-aws-v4 3.3.1 (Apache-2.0) https://github.com/apache/opendal-reqsign
-reqsign-azure-storage 3.3.0 (Apache-2.0) https://github.com/apache/opendal-reqsign
-reqsign-core 3.3.2 (Apache-2.0) https://github.com/apache/opendal-reqsign
-reqsign-file-read-tokio 3.0.7 (Apache-2.0) https://github.com/apache/opendal-reqsign
-reqsign-google 3.2.0 (Apache-2.0) https://github.com/apache/opendal-reqsign
+reqsign-aws-core 3.4.0 (Apache-2.0) https://github.com/apache/reqsign
+reqsign-aws-v4 3.5.0 (Apache-2.0) https://github.com/apache/reqsign
+reqsign-azure-storage 3.3.2 (Apache-2.0) https://github.com/apache/reqsign
+reqsign-core 3.3.4 (Apache-2.0) https://github.com/apache/reqsign
+reqsign-crypto-rustcrypto 1.0.0 (Apache-2.0) https://github.com/apache/reqsign
+reqsign-file-read-tokio 3.0.9 (Apache-2.0) https://github.com/apache/reqsign
+reqsign-google 3.4.0 (Apache-2.0) https://github.com/apache/reqsign
 reqwest 0.12.28 (MIT OR Apache-2.0) https://github.com/seanmonstar/reqwest
 reqwest 0.13.5 (MIT OR Apache-2.0) https://github.com/seanmonstar/reqwest
 rfc6979 0.4.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/signatures/tree/master/rfc6979
+rfc6979 0.6.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/signatures
 ring 0.17.14 (Apache-2.0 AND ISC) https://github.com/briansmith/ring
 roaring 0.11.5 (MIT OR Apache-2.0) https://github.com/RoaringBitmap/roaring-rs
-rsa 0.9.10 (MIT OR Apache-2.0) https://github.com/RustCrypto/RSA
+rsa 0.10.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/RSA
 rust-embed 8.14.0 (MIT) https://pyrossh.dev/repos/rust-embed
 rust-embed-impl 8.14.0 (MIT) https://pyrossh.dev/repos/rust-embed
 rust-embed-utils 8.14.0 (MIT) https://pyrossh.dev/repos/rust-embed
@@ -581,12 +609,15 @@ rustversion 1.0.23 (MIT OR Apache-2.0) https://github.com/dtolnay/rustversion
 ryu 1.0.23 (Apache-2.0 OR BSL-1.0) https://github.com/dtolnay/ryu
 safetensors 0.8.0 (Apache-2.0) https://github.com/huggingface/safetensors
 salsa20 0.10.2 (MIT OR Apache-2.0) https://github.com/RustCrypto/stream-ciphers
+salsa20 0.11.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/stream-ciphers
 same-file 1.0.6 (Unlicense OR MIT) https://github.com/BurntSushi/same-file
 schemars 1.2.2 (MIT) https://github.com/GREsau/schemars
 schemars_derive 1.2.2 (MIT) https://github.com/GREsau/schemars
 scopeguard 1.2.0 (MIT OR Apache-2.0) https://github.com/bluss/scopeguard
 scrypt 0.11.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/password-hashes/tree/master/scrypt
+scrypt 0.12.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/password-hashes
 sec1 0.7.3 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats/tree/master/sec1
+sec1 0.8.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats
 secrecy 0.10.3 (Apache-2.0 OR MIT) https://github.com/iqlusioninc/crates/tree/main/secrecy
 security-framework 3.7.0 (MIT OR Apache-2.0) https://github.com/kornelski/rust-security-framework
 security-framework-sys 2.17.0 (MIT OR Apache-2.0) https://github.com/kornelski/rust-security-framework
@@ -621,6 +652,7 @@ sha3 0.10.9 (MIT OR Apache-2.0) https://github.com/RustCrypto/hashes
 shlex 2.0.1 (MIT OR Apache-2.0) https://github.com/comex/rust-shlex
 signal-hook-registry 1.4.8 (MIT OR Apache-2.0) https://github.com/vorner/signal-hook
 signature 2.2.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/traits/tree/master/signature
+signature 3.0.0 (Apache-2.0 OR MIT) https://github.com/RustCrypto/traits
 simd-adler32 0.3.10 (MIT) https://github.com/mcountryman/simd-adler32
 simdutf8 0.1.5 (MIT OR Apache-2.0) https://github.com/rusticstuff/simdutf8
 simple_asn1 0.6.4 (ISC) https://github.com/acw/simple_asn1
@@ -632,9 +664,9 @@ snafu-derive 0.9.2 (MIT OR Apache-2.0) https://github.com/shepmaster/snafu
 snap 1.1.2 (BSD-3-Clause) https://github.com/BurntSushi/rust-snappy
 socket2 0.6.5 (MIT OR Apache-2.0) https://github.com/rust-lang/socket2
 socks 0.3.4 (MIT OR Apache-2.0) https://github.com/sfackler/rust-socks
-spin 0.9.9 (MIT) https://github.com/mvdnes/spin-rs.git
 spin 0.10.1 (MIT) https://github.com/mvdnes/spin-rs.git
 spki 0.7.3 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats/tree/master/spki
+spki 0.8.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/formats
 spm_precompiled 0.1.4 (Apache-2.0) https://github.com/huggingface/spm_precompiled
 sqlparser 0.62.0 (Apache-2.0) https://github.com/apache/datafusion-sqlparser-rs
 sqlparser_derive 0.5.0 (Apache-2.0) https://github.com/sqlparser-rs/sqlparser-rs
@@ -718,6 +750,8 @@ unicode-width 0.2.2 (MIT OR Apache-2.0) https://github.com/unicode-rs/unicode-wi
 unicode_categories 0.1.1 (MIT OR Apache-2.0) https://github.com/swgillespie/unicode-categories
 unit-prefix 0.5.2 (MIT) https://codeberg.org/commons-rs/unit-prefix
 universal-hash 0.5.1 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
+universal-hash 0.6.1 (MIT OR Apache-2.0) https://github.com/RustCrypto/traits
+untrusted 0.7.1 (ISC) https://github.com/briansmith/untrusted
 untrusted 0.9.0 (ISC) https://github.com/briansmith/untrusted
 ureq 3.4.2 (MIT OR Apache-2.0) https://github.com/algesten/ureq
 ureq-proto 0.6.4 (MIT OR Apache-2.0) https://github.com/algesten/ureq-proto
@@ -735,6 +769,7 @@ web_atoms 0.3.0 (MIT OR Apache-2.0) https://github.com/servo/html5ever
 webpki-roots 1.0.9 (CDLA-Permissive-2.0) https://github.com/rustls/webpki-roots
 weezl 0.1.12 (MIT OR Apache-2.0) https://github.com/image-rs/weezl
 winnow 1.0.4 (MIT) https://github.com/winnow-rs/winnow
+wnaf 0.14.1 (Apache-2.0 OR MIT) https://github.com/RustCrypto/elliptic-curves
 writeable 0.6.4 (Unicode-3.0) https://github.com/unicode-org/icu4x
 wyz 0.5.1 (MIT) https://github.com/myrrlyn/wyz
 x25519-dalek 2.0.1 (BSD-3-Clause) https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek
@@ -1641,7 +1676,7 @@ Used by:
   arrow 58.4.0
   as-any 0.3.2
   cmov 0.5.4
-  ctutils 0.4.3
+  ctutils 0.4.9
   encoding_rs 0.8.42
   fastembed 7.1.1
   fastembed 7.1.1
@@ -5895,7 +5930,14 @@ Used by:
 --------------------------------------------------------------------------------
 Apache License 2.0 (Apache-2.0)
 Used by:
+  reqsign-aws-core 3.4.0
+  reqsign-aws-v4 3.5.0
+  reqsign-azure-storage 3.3.2
+  reqsign-core 3.3.4
+  reqsign-file-read-tokio 3.0.9
+  reqsign-google 3.4.0
   crc-fast 1.10.0
+  crypto-primes 0.7.2
   esaxx-rs 0.1.10
   iceberg-catalog-rest 0.10.1
   iceberg-storage-opendal 0.10.1
@@ -5904,12 +5946,6 @@ Used by:
   jsonb 0.5.6
   mea 0.6.7
   opendal 0.57.0
-  reqsign-aws-core 3.2.0
-  reqsign-aws-v4 3.3.1
-  reqsign-azure-storage 3.3.0
-  reqsign-core 3.3.2
-  reqsign-file-read-tokio 3.0.7
-  reqsign-google 3.2.0
   rustls-platform-verifier 0.7.1
   safetensors 0.8.0
   self_cell 1.3.0
@@ -9744,8 +9780,10 @@ limitations under the License.
 Apache License 2.0 (Apache-2.0)
 Used by:
   ecdsa 0.16.9
+  ecdsa 0.17.0
   ed25519 2.2.3
   rfc6979 0.4.0
+  rfc6979 0.6.0
 --------------------------------------------------------------------------------
 
                               Apache License
@@ -11840,7 +11878,7 @@ Apache License 2.0 (Apache-2.0)
 Used by:
   chrono 0.4.45
   core_detect 1.0.0
-  rsa 0.9.10
+  rsa 0.10.0
   weezl 0.1.12
 --------------------------------------------------------------------------------
 
@@ -12098,9 +12136,11 @@ Used by:
   flate2 1.1.10
   fnv 1.0.7
   form_urlencoded 1.2.2
+  futures-timer 3.0.4
   gimli 0.32.3
   glob 0.3.4
   group 0.13.0
+  group 0.14.0
   hashbrown 0.14.5
   hashbrown 0.15.5
   hashbrown 0.16.1
@@ -12124,11 +12164,9 @@ Used by:
   mime 0.3.17
   ndarray 0.16.1
   ndarray 0.17.2
-  num-bigint-dig 0.8.6
   num-bigint 0.4.8
   num-complex 0.4.6
   num-integer 0.1.47
-  num-iter 0.1.46
   num-traits 0.2.19
   num_cpus 1.17.0
   object 0.37.3
@@ -12405,6 +12443,7 @@ limitations under the License.
 Apache License 2.0 (Apache-2.0)
 Used by:
   ff 0.13.1
+  ff 0.14.0
 --------------------------------------------------------------------------------
 
                               Apache License
@@ -13038,63 +13077,89 @@ limitations under the License.
 Apache License 2.0 (Apache-2.0)
 Used by:
   aes-gcm 0.10.3
+  aes-gcm 0.11.1
   aes 0.8.4
+  aes 0.9.4
   base16ct 0.2.0
+  base16ct 1.0.0
   base64ct 1.8.3
   blake2 0.10.6
   block-buffer 0.10.4
   block-buffer 0.12.1
   block-padding 0.3.3
+  block-padding 0.4.2
   cbc 0.1.2
+  cbc 0.2.1
   chacha20 0.10.2
   chacha20 0.9.1
   chacha20poly1305 0.10.1
   cipher 0.4.4
+  cipher 0.5.2
   const-oid 0.10.2
   const-oid 0.9.6
+  cpubits 0.1.1
   cpufeatures 0.2.17
   cpufeatures 0.3.1
   crypto-bigint 0.5.5
+  crypto-bigint 0.7.11
   crypto-common 0.1.7
   crypto-common 0.2.2
+  ctr 0.10.1
   ctr 0.9.2
   der 0.7.10
+  der 0.8.3
   digest 0.10.7
   digest 0.11.3
   elliptic-curve 0.13.8
+  elliptic-curve 0.14.3
   ghash 0.5.1
+  ghash 0.6.0
   hmac 0.12.1
   hmac 0.13.0
   hybrid-array 0.2.3
   hybrid-array 0.4.15
   inout 0.1.4
+  inout 0.2.6
   keccak 0.1.6
   md-5 0.10.6
   md-5 0.11.0
   ml-kem 0.2.3
   opaque-debug 0.3.1
   p256 0.13.2
-  p384 0.13.1
+  p256 0.14.0
   pbkdf2 0.12.2
+  pbkdf2 0.13.0
   pem-rfc7468 0.7.0
-  pkcs1 0.7.5
-  pkcs5 0.7.1
+  pem-rfc7468 1.0.0
+  pkcs1 0.8.0
+  pkcs5 0.8.1
   pkcs8 0.10.2
+  pkcs8 0.11.0
   poly1305 0.8.0
   polyval 0.6.2
+  polyval 0.7.3
+  primefield 0.14.0
   primeorder 0.13.6
+  primeorder 0.14.0
   salsa20 0.10.2
+  salsa20 0.11.0
   scrypt 0.11.0
+  scrypt 0.12.0
   sec1 0.7.3
+  sec1 0.8.1
   sha1 0.10.7
   sha1 0.11.0
   sha2 0.10.9
   sha2 0.11.0
   sha3 0.10.9
   signature 2.2.0
+  signature 3.0.0
   spki 0.7.3
+  spki 0.8.1
   stop-words 0.10.1
   universal-hash 0.5.1
+  universal-hash 0.6.1
+  wnaf 0.14.1
 --------------------------------------------------------------------------------
 
                               Apache License
@@ -13304,6 +13369,7 @@ limitations under the License.
 Apache License 2.0 (Apache-2.0)
 Used by:
   aead 0.5.2
+  aead 0.6.1
 --------------------------------------------------------------------------------
 
                               Apache License
@@ -15269,6 +15335,7 @@ Used by:
   lance-select 13.0.0
   lance-table 13.0.0
   lance-tokenizer 13.0.0
+  reqsign-crypto-rustcrypto 1.0.0
   age-core 0.12.0
   age 0.12.1
   allocator-api2 0.2.21
@@ -15276,6 +15343,7 @@ Used by:
   asn1-rs-impl 0.2.0
   async-trait 0.1.92
   asyncband 0.7.3
+  asyncband 0.8.1
   aws-config 1.12.0
   aws-credential-types 1.3.0
   aws-lc-sys 0.45.0
@@ -16758,6 +16826,7 @@ pub fn eddsa_digest(signature_r: &[u8], public_key: &[u8], msg: &[u8]) -> digest
 --------------------------------------------------------------------------------
 ISC License (ISC)
 Used by:
+  untrusted 0.7.1
   untrusted 0.9.0
 --------------------------------------------------------------------------------
 
@@ -19818,7 +19887,6 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 MIT License (MIT)
 Used by:
   spin 0.10.1
-  spin 0.9.9
 --------------------------------------------------------------------------------
 
 The MIT License (MIT)
@@ -19930,7 +19998,9 @@ Used by:
   csv 1.4.0
   fst 0.4.7
   jiff-core 0.1.1
+  jiff-core 1.1.0
   jiff 0.2.38
+  jiff 1.1.0
   memchr 2.8.3
   utf8-ranges 1.0.5
   walkdir 2.5.0
@@ -21534,6 +21604,7 @@ This product includes software from the compact-thrift project (Apache 2.0)
 --------------------------------------------------------------------------------
 Used by:
   asyncband 0.7.3
+  asyncband 0.8.1
 --------------------------------------------------------------------------------
 
 Apache Asyncband (Incubating)
@@ -21661,15 +21732,15 @@ The Apache Software Foundation (http://www.apache.org/).
 
 --------------------------------------------------------------------------------
 Used by:
-  reqsign-aws-core 3.2.0
-  reqsign-aws-v4 3.3.1
-  reqsign-azure-storage 3.3.0
-  reqsign-core 3.3.2
-  reqsign-file-read-tokio 3.0.7
-  reqsign-google 3.2.0
+  reqsign-aws-core 3.4.0
+  reqsign-aws-v4 3.5.0
+  reqsign-azure-storage 3.3.2
+  reqsign-core 3.3.4
+  reqsign-file-read-tokio 3.0.9
+  reqsign-google 3.4.0
 --------------------------------------------------------------------------------
 
-Apache OpenDAL Reqsign
+Apache Reqsign
 Copyright 2025-2026 The Apache Software Foundation
 
 This product includes software developed at

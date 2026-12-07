@@ -1022,6 +1022,7 @@ fn operator(dir: &str, props: &HashMap<String, String>) -> Result<opendal::Opera
     };
     // Bounded: a request that hangs fails (the lease's own loop retries; a conditional create is never retried
     // blind, which could take an epoch twice over).
+    memstore_core::install_crypto();
     Ok(opendal::Operator::via_iter(service, config)
         .with_context(|| format!("the writer lease's object store {dir}"))?
         .layer(opendal::layers::TimeoutLayer::new().with_timeout(BEAT)))

@@ -52,6 +52,17 @@ pub mod shared;
 pub mod usage;
 pub mod workspace;
 
+/// Installs the crypto storage request signing uses (reqsign: GCS's service-account JWTs, S3's SigV4, Azure's
+/// shared keys) as the process default. The reqsign revision this build pins resolves crypto through a provider
+/// the process installs, and fails each signed request without one. Called before any storage is opened; a
+/// second call, or a provider installed already, leaves it as it is.
+pub fn install_crypto() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = reqsign_crypto_rustcrypto::RustCryptoProvider::install_default();
+    });
+}
+
 /// The tool every `remember_memory` episode's source starts with.
 pub const REMEMBER_SOURCE: &str = "mcp:remember_memory";
 /// Whether `source` is a `remember_memory` note by `user` (`mcp:remember_memory:<user>:…`), their id compared

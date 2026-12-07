@@ -56,6 +56,7 @@ fastembed.workspace = true
 lance-linalg.workspace = true
 roaring.workspace = true
 jsonwebtoken.workspace = true
+reqsign-crypto-rustcrypto.workspace = true
 rand.workspace = true
 parking_lot.workspace = true
 quick_cache.workspace = true

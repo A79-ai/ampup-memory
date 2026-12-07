@@ -34,6 +34,7 @@ pub use parking_lot;
 pub use prometheus;
 pub use quick_cache;
 pub use rand;
+pub use reqsign_crypto_rustcrypto;
 pub use reqwest;
 pub use roaring;
 pub use schemars;
