@@ -47,8 +47,11 @@ const BYTES_PER_TOKEN: f64 = 4.0;
 const MAX_EPISODES: usize = 5_000;
 /// Server sections a book keeps, the most recently counted first.
 const MAX_SECTIONS: usize = 64;
-/// How long an answer is kept for the next ask.
+/// How long an answer is kept for the next ask without being worked out again.
 const ANSWER_FOR: Duration = Duration::from_secs(600);
+/// How long an older answer still answers an ask, while one worked out again in the background takes its place: a
+/// month's figure moves little in hours, and working it out takes seconds an admin's Home shouldn't wait for.
+const STALE_FOR: Duration = Duration::from_secs(6 * 3600);
 /// What a hook serves unasked: counted, never in `saved`.
 const UNASKED: [&str; 2] = ["recall", "start_session"];
 const DAY_MICROS: i64 = 86_400_000_000;
@@ -129,6 +132,8 @@ static HELD: LazyLock<Mutex<HashMap<String, Held>>> = LazyLock::new(Default::def
 static ANSWERS: LazyLock<Mutex<HashMap<(String, u64), Answer>>> = LazyLock::new(Default::default);
 /// An answer kept: when it was worked out, and it.
 type Answer = (Instant, Value);
+/// The answers being worked out again in the background, by scope and days.
+static REFRESHING: LazyLock<Mutex<HashSet<(String, u64)>>> = LazyLock::new(Default::default);
 
 /// This process's section name: its host and when it started.
 static SECTION: LazyLock<String> = LazyLock::new(|| {
@@ -288,18 +293,39 @@ struct Sum {
     tokens: f64,
 }
 
-/// `/browse {op: "reuse"}` for `scope`'s last `days` days (UTC, today included).
+/// `/browse {op: "reuse"}` for `scope`'s last `days` days (UTC, today included). An answer older than [`ANSWER_FOR`]
+/// (and younger than [`STALE_FOR`]) answers at once while one worked out again in the background takes its place.
 pub async fn run(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
     let key = (scope.namespace(), days);
-    if let Some((at, v)) = ANSWERS.lock().unwrap().get(&key)
-        && at.elapsed() < ANSWER_FOR
-    {
-        return Ok(v.clone());
+    let kept = ANSWERS.lock().unwrap().get(&key).cloned();
+    match kept {
+        Some((at, v)) if at.elapsed() < ANSWER_FOR => return Ok(v),
+        Some((at, v)) if at.elapsed() < STALE_FOR => {
+            if REFRESHING.lock().unwrap().insert(key.clone()) {
+                let (store, scope) = (store.clone(), scope.clone());
+                tokio::spawn(crate::loads::by("fact_reuse", async move {
+                    if let Err(e) = refresh(&store, &scope, days).await {
+                        eprintln!("fact reuse of {scope}: not worked out again: {e:#}");
+                    }
+                    REFRESHING
+                        .lock()
+                        .unwrap()
+                        .remove(&(scope.namespace(), days));
+                }));
+            }
+            return Ok(v);
+        }
+        _ => {}
     }
+    refresh(store, scope, days).await
+}
+
+/// Works `scope`'s answer for `days` out and keeps it.
+async fn refresh(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
     let v = work_out(store, scope, days).await?;
     let mut kept = ANSWERS.lock().unwrap();
-    kept.retain(|_, (at, _)| at.elapsed() < ANSWER_FOR);
-    kept.insert(key, (Instant::now(), v.clone()));
+    kept.retain(|_, (at, _)| at.elapsed() < STALE_FOR);
+    kept.insert((scope.namespace(), days), (Instant::now(), v.clone()));
     Ok(v)
 }
 
