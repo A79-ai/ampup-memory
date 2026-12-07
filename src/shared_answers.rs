@@ -1693,7 +1693,7 @@ fn forget_puts(which: impl Fn(&str) -> bool) {
 }
 
 /// Who an answer is for, as a string the key hashes: the reader exactly, as a kept answer's key names them
-/// ([`crate::kept_answers::reader_key`]: who, and every token they read with), so no answer is shared between
+/// ([`crate::kept_answers::reader_key`]: who, every token they read with, and any team lens they read under), so no answer is shared between
 /// readers. Written as JSON: a reader's groups come from their IdP and aren't checked as an ACL's entries are, so no
 /// separator could tell a group `a,group:b` from groups `a` and `b`. A caller whose answer also turns on how the
 /// reader signed in or what the directory lets them read (Home's admin parts) appends that, as Home's own key does.
@@ -1701,7 +1701,11 @@ fn forget_puts(which: impl Fn(&str) -> bool) {
 pub fn reader_class(who: &Principal) -> String {
     let mut tokens = who.tokens().to_vec();
     tokens.sort();
-    json!([who.user(), tokens]).to_string()
+    let lenses: Vec<&str> = who.lenses().iter().map(|l| &**l).collect();
+    if lenses.is_empty() {
+        return json!([who.user(), tokens]).to_string();
+    }
+    json!([who.user(), tokens, lenses]).to_string()
 }
 
 /// The environment variable that lets readers share answers ([`class_for`]): `on`, or `off` (the default: every
