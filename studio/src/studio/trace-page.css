@@ -1,0 +1,238 @@
+/* Studio's session page (Trace.tsx): what memory did, how it went, then the conversation as turns. */
+.tr {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 920px;
+  min-width: 0;
+  padding: 20px 24px 40px;
+}
+.tr h2 {
+  margin: 0 0 6px;
+  font-size: 14px;
+}
+.tr h2 .tr-muted {
+  font-weight: 400;
+}
+.tr h3 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+}
+.tr-title {
+  margin: 0;
+  font-size: 20px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.tr-meta {
+  margin: 4px 0 0;
+  font-size: 13px;
+}
+.tr-muted {
+  color: var(--muted);
+}
+.tr-small {
+  font-size: 12px;
+}
+.tr-good {
+  color: var(--ok);
+  font-weight: 600;
+}
+.tr-bad {
+  color: var(--error);
+}
+.tr-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px 20px;
+}
+.tr-lead {
+  margin: 0 0 4px;
+  font-size: 15px;
+}
+.tr-text {
+  margin: 0 0 6px;
+}
+.tr-foot {
+  margin: 8px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.tr-notes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.tr-notes > li {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.tr-notes > li:first-child {
+  border-top: 0;
+}
+.tr-note {
+  flex: 1;
+  min-width: 0;
+}
+.tr-why {
+  font-family: Georgia, "Times New Roman", serif;
+  color: var(--muted);
+  font-size: 13px;
+  margin-top: 2px;
+}
+.tr-acts {
+  display: flex;
+  gap: 14px;
+  margin-top: 4px;
+}
+.tr-pill {
+  display: inline-block;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  vertical-align: 1px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 14%, transparent);
+}
+.tr-pill-helped,
+.tr-pill-ok {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+}
+.tr-pill-bad {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+}
+.tr-link {
+  all: unset;
+  cursor: pointer;
+  color: var(--ok);
+  font-size: 13px;
+}
+.tr-link.tr-quiet {
+  color: var(--muted);
+}
+.tr-link:focus-visible,
+.tr-who:focus-visible,
+.tr-steps-line:focus-visible,
+.tr-fold:focus-visible {
+  outline: 2px solid var(--focus, var(--accent));
+  outline-offset: 2px;
+}
+.tr-turns {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.tr-turn {
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+.tr-turn:first-child {
+  border-top: 0;
+  padding-top: 4px;
+}
+.tr-who {
+  all: unset;
+  display: block;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  margin: 10px 0 2px;
+}
+.tr-turn > .tr-who:first-child {
+  margin-top: 0;
+}
+.tr-who-claude {
+  cursor: default;
+}
+.tr-ask {
+  font-weight: 600;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 6;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.tr-marker {
+  font-size: 12px;
+  color: var(--ok);
+  margin-top: 6px;
+}
+.tr-reply {
+  overflow-wrap: anywhere;
+}
+.tr-reply > div > :first-child {
+  margin-top: 0;
+}
+.tr-clamp {
+  max-height: 9.5em;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 70%, transparent);
+  mask-image: linear-gradient(to bottom, #000 70%, transparent);
+}
+.tr-steps {
+  margin: 8px 0;
+}
+.tr-steps-line {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 9%, transparent);
+  border-radius: var(--radius, 8px);
+  padding: 6px 10px;
+}
+.tr-steps .st-steps {
+  margin-top: 8px;
+}
+.tr-part + .tr-part {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.tr-part-head {
+  display: flex;
+  gap: 10px;
+  align-items: baseline;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.tr-fold {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 13px;
+}
+.tr-details {
+  margin-top: 12px;
+}
+@media (max-width: 640px) {
+  .tr {
+    padding: 16px;
+  }
+  .tr-notes > li {
+    flex-direction: column;
+    gap: 6px;
+  }
+}

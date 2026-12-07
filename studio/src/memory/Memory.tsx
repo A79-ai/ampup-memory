@@ -1153,6 +1153,7 @@ export function MemoryStudio({
               onUser={toPerson}
               onEpisode={(id) => go({ kind: "episode", id })}
               onOpen={(id) => go({ kind: "conversation", id })}
+              onAdvice={(note) => inAdvice({ kind: "advice" }, { note })}
             />
           ) : section === "people" ? (
             <>

@@ -127,7 +127,27 @@ const RARELY = 0.1;
 /** Helping notes shown before "Show more". */
 const SHOWN = 8;
 
-function Bar({ c, total }: { c: Record<Verdict, number>; total: number }) {
+/** `c` null: only how many it helped is known (an engine before the verdict counts), the rest shown as one. */
+function Bar({ helped, c, total }: { helped: number; c: Record<Verdict, number> | null; total: number }) {
+  if (!c) {
+    return (
+      <>
+        <div className="ah-bar" role="img" aria-label={`Helped ${helped} of ${total}`}>
+          <span className="ah-helped" style={{ width: `${(helped / (total || 1)) * 100}%` }} />
+        </div>
+        <div className="ah-legend">
+          <span>
+            <i className="ah-helped" />
+            {LABEL.helped} {helped.toLocaleString()}
+          </span>
+          <span>
+            <i className="ah-unjudged" />
+            Didn&apos;t help, or not judged yet {(total - helped).toLocaleString()}
+          </span>
+        </div>
+      </>
+    );
+  }
   const order: Verdict[] = ["helped", "redundant", "not_applied", "unjudged"];
   return (
     <>
@@ -330,11 +350,7 @@ function AdviceList({ lessons, onPick }: { lessons: Lesson[]; onPick: (l: Lesson
           <b className="ah-good">{plural(helped, "time")}</b>
           {given ? ` (${pct(helped, given)}%)` : ""}.
         </p>
-        {c ? (
-          <Bar c={c} total={given} />
-        ) : (
-          <Bar c={{ helped, redundant: 0, not_applied: 0, unjudged: given - helped }} total={given} />
-        )}
+        <Bar helped={helped} c={c} total={given} />
       </section>
 
       <section className="ah-card">
@@ -520,14 +536,7 @@ function NotePage({
               </b>{" "}
               sessions it was given in, across {plural(s.people, "person", "people")}.
             </p>
-            {c ? (
-              <Bar c={c} total={s.sessions} />
-            ) : (
-              <Bar
-                c={{ helped: s.helped, redundant: 0, not_applied: 0, unjudged: s.sessions - s.helped }}
-                total={s.sessions}
-              />
-            )}
+            <Bar helped={s.helped} c={c} total={s.sessions} />
           </>
         )}
 

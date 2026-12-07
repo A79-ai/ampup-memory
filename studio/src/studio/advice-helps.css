@@ -135,7 +135,7 @@
 }
 button.ah-row:hover .ah-title,
 button.ah-row:hover .ah-q {
-  color: var(--link, var(--accent));
+  color: var(--ok);
 }
 .ah-row:focus-visible {
   outline: 2px solid var(--focus, var(--accent));
@@ -173,7 +173,7 @@ button.ah-row:hover .ah-q {
 .ah-link {
   all: unset;
   cursor: pointer;
-  color: var(--link, var(--accent));
+  color: var(--ok);
   font-size: 13px;
 }
 .ah-back {

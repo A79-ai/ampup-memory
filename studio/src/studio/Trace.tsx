@@ -1,16 +1,16 @@
 import "./studio.css";
+import "./trace-page.css";
 import { useEffect, useMemo, useState } from "react";
 import { call } from "../memory/api";
 import { errorText } from "../transport";
 import { when } from "../memory/format";
+import { Markdown } from "../memory/markdown";
 import type { Selection } from "../memory/types";
 import {
   HARNESS,
-  KINDS,
   mentions,
   readView,
   shortTool,
-  shown,
   steps,
   turns,
   writeView,
@@ -23,14 +23,14 @@ import { LookupList, type Lookup } from "./lookups";
 import { PrList, type SessionPr } from "./prs";
 import { isSearch, searchArgs, Why } from "../memory/why";
 
-// One conversation from the answer log, traced for a quick read (`admin {op:
-// "conversation"}`): who asked what, the advice it was served and the ops that fired, the judge's verdict and
-// reward, and its transcript split into steps (each person's turn, the assistant's, each tool call with its
-// result). The whole conversation is one tree: its sessions (a harness ends one at a compaction or when idle and
-// opens the next for the same conversation) as its parts, each person's message heading the turn it led to, and
-// the turn's replies and tool calls beneath it. Steps are filtered by kind (advice, memory read or written,
-// errors, …) with context kept around each match, a strip of lanes shows the whole run at once, and the filter
-// and the step linked to are kept in the link (`#/conversation/<entry>/<view>`).
+// One session from the answer log (`admin {op: "conversation"}`), read to answer one question first: what did
+// memory do here? It opens on the advice the session was given, each note with the judge's verdict (helped, the
+// agent already did it, didn't fit the task, not judged yet) and its sentence why; then how the session went, by
+// whose word; then the conversation as turns, each person's message with Claude's replies beneath it and every tool
+// call between them folded into one line that opens them. A harness that ends a session at a compaction or when idle
+// opens the next for the same conversation: those sessions are its parts, read so the conversation is whole. The
+// lookups, arm, reward and episodes are under Details. A step linked to (`#/conversation/<entry>/step=<n>`) opens
+// the fold holding it.
 
 interface Conversation {
   id: string;
@@ -91,10 +91,6 @@ const viewInHash = () => {
   const m = /^#\/(?:conversation|c)\/[^/]*\/(.*)$/.exec(location.hash);
   return decodeURIComponent(m?.[1] ?? "");
 };
-
-/** The first and last step of a turn. */
-const first = (t: Turn) => t.ask ?? t.steps[0]!;
-const lastOf = (t: Turn) => t.steps[t.steps.length - 1] ?? t.ask!;
 
 function StepView({
   s,
@@ -164,157 +160,6 @@ function StepView({
   );
 }
 
-/** The whole run as one strip: a lane per kind that happened, a mark per step; a mark jumps to its step. */
-function Lanes({
-  all,
-  visible,
-  onJump,
-}: {
-  all: Step[];
-  visible: boolean[];
-  onJump: (i: number) => void;
-}) {
-  const lanes = KINDS.filter(([k]) => all.some((s) => s.kind === k));
-  // The marks stretch with the page's width; the labels beside them don't.
-  const W = 1000;
-  const lh = 16;
-  const x = (i: number) => ((i + 0.5) * W) / all.length;
-  const w = Math.max(2, Math.min(8, W / all.length - 1));
-  return (
-    <div className="st-lanes" role="group" aria-label="Steps by kind">
-      <ul className="st-lanes-names" aria-hidden="true">
-        {lanes.map(([k, label]) => (
-          <li key={k}>{label}</li>
-        ))}
-      </ul>
-      <svg
-        viewBox={`0 0 ${W} ${lanes.length * lh}`}
-        preserveAspectRatio="none"
-        style={{ height: lanes.length * lh }}
-      >
-        {lanes.map(([k], r) => (
-          <line key={k} className="st-lane-rule" x1={0} x2={W} y1={r * lh + 8} y2={r * lh + 8} />
-        ))}
-        {all.map((s, i) => {
-          const r = lanes.findIndex(([k]) => k === s.kind);
-          if (r < 0) return null;
-          return (
-            <rect
-              key={i}
-              className={`st-lane-mark st-lane-${s.kind} ${visible[i] ? "" : "st-lane-off"}`}
-              x={x(i) - w / 2}
-              y={r * lh + 2}
-              width={w}
-              height={12}
-              onClick={() => onJump(i)}
-            >
-              <title>
-                Step {i + 1}: {s.tool ? shortTool(s.tool) : s.label || s.kind}
-              </title>
-            </rect>
-          );
-        })}
-      </svg>
-    </div>
-  );
-}
-
-/** A note the session was served: where the transcript names it, the judge's verdict and why, and the note's
- * text, read when opened: the version it was served (an episode), else the note as it reads now. */
-function ServedNote({
-  sel,
-  noteKey,
-  verdict,
-  version,
-  at,
-  onStep,
-  onEpisode,
-}: {
-  sel: Selection;
-  noteKey: string;
-  verdict?: { helped?: boolean | null; applied?: boolean | null; why?: string };
-  version?: string;
-  at: number[];
-  onStep: (i: number) => void;
-  onEpisode: (id: string) => void;
-}) {
-  const [now, setNow] = useState<{ text?: string | null; gone?: boolean; error?: unknown } | null>(
-    null,
-  );
-  const read = () => {
-    if (now) return;
-    setNow({});
-    call<{ notes: { key: string; note?: string | null }[] }>(
-      { org: sel.org, team: sel.team },
-      "admin",
-      // Light: the note's text and only the newest of its runs and sessions.
-      { op: "advice_trail", key: noteKey, light: true },
-    ).then(
-      (t) => {
-        const n = t.notes.find((x) => x.key === noteKey);
-        setNow(n ? { text: n.note ?? null } : { gone: true });
-      },
-      (error: unknown) => setNow({ error }),
-    );
-  };
-  return (
-    <li className="st-served">
-      <span className="mono st-small">{noteKey}</span>
-      {verdict && (verdict.helped != null || verdict.applied != null) && (
-        <span className="st-small">
-          {verdict.helped === true && <span className="st-within">helped</span>}
-          {verdict.helped === false && <span className="st-out">didn't help</span>}
-          {verdict.applied != null && (
-            <span className="st-quiet">
-              {verdict.helped != null ? " · " : ""}
-              {verdict.applied ? "applied" : "not applied"}
-            </span>
-          )}
-        </span>
-      )}
-      {verdict?.why && <span className="st-small st-quiet">{verdict.why}</span>}
-      {at.length > 0 && (
-        <span className="st-small st-quiet">
-          Named in step{at.length > 1 ? "s" : ""}{" "}
-          {at.map((i, j) => (
-            <span key={i}>
-              {j > 0 && ", "}
-              <button className="st-link" onClick={() => onStep(i)}>
-                {i + 1}
-              </button>
-            </span>
-          ))}
-        </span>
-      )}
-      {version ? (
-        <button className="st-link st-small" onClick={() => onEpisode(version)}>
-          Read the version it was served
-        </button>
-      ) : (
-        <details className="st-served-text" onToggle={(e) => e.currentTarget.open && read()}>
-          <summary className="st-small">Read the advice</summary>
-          {!now || (!now.error && !now.gone && now.text === undefined) ? (
-            <p className="st-quiet st-small">Reading…</p>
-          ) : now.error ? (
-            <p className="st-error st-small">{errorText(now.error)}</p>
-          ) : now.gone ? (
-            <p className="st-quiet st-small">
-              It is no longer in the team's advice: reworked or merged into other advice since.
-            </p>
-          ) : now.text ? (
-            <>
-              <p className="st-quiet st-small">As it reads now; it may have changed since.</p>
-              <div className="st-step-text mono">{now.text}</div>
-            </>
-          ) : (
-            <p className="st-quiet st-small">It has no written advice, or you can't read it.</p>
-          )}
-        </details>
-      )}
-    </li>
-  );
-}
-
 /** A session of the same conversation, as `/admin {op: "conversation"}` names its thread's sessions. */
 interface Part {
   id: string;
@@ -338,40 +183,93 @@ interface Segment {
 const conversationOf = (sel: Selection, id: string) =>
   call<Conversation>({ org: sel.org, team: sel.team }, "admin", { op: "conversation", id });
 
-/** What a collapsed turn or part held, in a few words. */
-function tally(all: Step[], from: number, to: number): string {
-  let tools = 0;
-  let errors = 0;
-  let replies = 0;
-  for (let i = from; i < to; i++) {
-    const s = all[i]!;
-    if (s.kind === "error") errors++;
-    else if (s.tool) tools++;
-    else if (s.kind === "assistant") replies++;
-  }
-  return [
-    `${to - from} step${to - from === 1 ? "" : "s"}`,
-    tools && `${tools} tool call${tools === 1 ? "" : "s"}`,
-    replies && `${replies} repl${replies === 1 ? "y" : "ies"}`,
-    errors && `${errors} error${errors === 1 ? "" : "s"}`,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+/** A note's key as people read it: `code-review/review-a-pull-request` as "Review a pull request". */
+function noteName(key: string): string {
+  const last = key.replace(/^mine:/, "").split("/").pop() ?? key;
+  const t = last.replace(/-s-/g, "'s ").replace(/-/g, " ").trim();
+  return t.charAt(0).toUpperCase() + t.slice(1);
 }
 
-function Fold({ open, onClick, label }: { open: boolean; onClick: () => void; label: string }) {
+type Verdict = "helped" | "redundant" | "not_applied" | "unjudged";
+const VERDICT: Record<Verdict, string> = {
+  helped: "Helped",
+  redundant: "Agent already did it",
+  not_applied: "Didn't fit the task",
+  unjudged: "Not judged yet",
+};
+const verdictOf = (v?: { helped?: boolean | null; applied?: boolean | null }): Verdict =>
+  v?.helped === true
+    ? "helped"
+    : v?.applied === false
+      ? "not_applied"
+      : v?.applied === true && v.helped === false
+        ? "redundant"
+        : "unjudged";
+
+/** How the session went, by whose word: the person's rating, else the judge's (a reward stands beside both). */
+function wentOf(c: Conversation): { label: string; tone: "ok" | "bad" | "quiet"; by: string } {
+  if (c.rating === "helpful") return { label: "Went well", tone: "ok", by: "rated by the person" };
+  if (c.rating === "not_helpful") return { label: "Went wrong", tone: "bad", by: "rated by the person" };
+  const o = c.session?.verdicts?.outcome;
+  if (o === "succeeded") return { label: "Went well", tone: "ok", by: "by the judge" };
+  if (o === "failed") return { label: "Went wrong", tone: "bad", by: "by the judge" };
+  return { label: "Not confirmed", tone: "quiet", by: o ? "the judge couldn't tell" : "not judged yet" };
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** A reply, cut to its first lines until opened. */
+function Reply({ text }: { text: string }) {
+  const long = text.length > LONG;
+  const [open, setOpen] = useState(!long);
   return (
-    <button className="st-fold-b" aria-expanded={open} aria-label={label} onClick={onClick}>
-      <svg
-        className={`st-chev ${open ? "open" : ""}`}
-        width="12"
-        height="12"
-        viewBox="0 0 12 12"
-        aria-hidden="true"
-      >
-        <path d="M4 2.5 7.5 6 4 9.5" />
-      </svg>
-    </button>
+    <div className="tr-reply">
+      <div className={open ? "" : "tr-clamp"}>
+        <Markdown text={text} />
+      </div>
+      {long && (
+        <button className="tr-link" onClick={() => setOpen(!open)}>
+          {open ? "Show less" : "Show all"}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** The tool calls between two replies as one line ("Ran 7 steps: Bash, Skill"), opened to the steps themselves. */
+function Steps({
+  idx,
+  all,
+  open,
+  onToggle,
+  render,
+}: {
+  idx: number[];
+  all: Step[];
+  open: boolean;
+  onToggle: () => void;
+  render: (i: number) => React.ReactNode;
+}) {
+  const names: string[] = [];
+  let errors = 0;
+  for (const i of idx) {
+    const s = all[i]!;
+    if (s.kind === "error") errors++;
+    const n = s.tool ? shortTool(s.tool) : s.label === HARNESS ? "harness" : s.label || s.kind;
+    if (!names.includes(n)) names.push(n);
+  }
+  return (
+    <div className="tr-steps">
+      <button className="tr-steps-line" aria-expanded={open} onClick={onToggle}>
+        <span>
+          Ran {plural(idx.length, "step")}: {names.slice(0, 4).join(", ")}
+          {names.length > 4 ? ` and ${names.length - 4} more` : ""}
+          {errors > 0 && <span className="tr-bad"> · {plural(errors, "error")}</span>}
+        </span>
+        <span aria-hidden="true">{open ? "Hide ▴" : "Show ▾"}</span>
+      </button>
+      {open && <ol className="st-steps">{idx.map(render)}</ol>}
+    </div>
   );
 }
 
@@ -381,6 +279,7 @@ export function Trace({
   onUser,
   onEpisode,
   onOpen,
+  onAdvice,
 }: {
   sel: Selection;
   id: string;
@@ -388,6 +287,8 @@ export function Trace({
   onEpisode: (id: string) => void;
   /** Opens another session of the same conversation as the one traced. */
   onOpen: (id: string) => void;
+  /** Opens a note on the Advice page, by its lesson id (`key`, or `key@owner` for a person's own). */
+  onAdvice?: (note: string) => void;
 }) {
   const [got, setGot] = useState<{ id: string; c?: Conversation; error?: unknown } | null>(null);
   useEffect(() => {
@@ -402,8 +303,7 @@ export function Trace({
   }, [sel.org, sel.team, id]);
   const c = got?.id === id ? got.c : undefined;
 
-  // The other sessions of its conversation (a harness ends one at a compaction or when idle, and opens the next
-  // for the same conversation), read so the whole conversation is one tree.
+  // The other sessions of its conversation, read so the whole conversation is one.
   const parts = useMemo<Part[]>(
     () =>
       c?.thread_sessions && c.thread_sessions.length > 1
@@ -445,17 +345,10 @@ export function Trace({
   }, [c, parts, others, id]);
   const loadingParts = segments.some((g) => !g.c && !g.error);
 
+  // The step linked to is kept in the link (`step=<n>`), as before.
   const [view, setView] = useState<View>(() => readView(viewInHash()));
-  const [opened, setOpened] = useState<Set<number>>(new Set());
-  // Turns and parts folded shut, by their first step.
-  const [folded, setFolded] = useState<Set<string>>(new Set());
-  const [jump, setJump] = useState<number | null>(null);
-  // Read again for another entry, and when the link changes under it (pasted, or back and forward).
   useEffect(() => {
-    const read = () => {
-      setView(readView(viewInHash()));
-      setOpened(new Set());
-    };
+    const read = () => setView(readView(viewInHash()));
     read();
     addEventListener("hashchange", read);
     addEventListener("popstate", read);
@@ -464,11 +357,8 @@ export function Trace({
       removeEventListener("popstate", read);
     };
   }, [id]);
-  // The view is kept in the link without a new history entry for each change, while the link is still this
-  // trace's: once it has moved on (back, or a link pasted), it is never written over.
   useEffect(() => {
     const here = `#/conversation/${encodeURIComponent(id)}`;
-    // A link from before the names (`#/c/…`) is still this trace's: it is written over in the new form.
     const ours = [here, `#/c/${encodeURIComponent(id)}`].some(
       (p) => location.hash === p || location.hash.startsWith(`${p}/`),
     );
@@ -477,47 +367,47 @@ export function Trace({
     const h = `${here}${v ? `/${encodeURIComponent(v)}` : ""}`;
     if (h !== location.hash) history.replaceState(history.state, "", h);
   }, [id, view]);
-  const change = (v: Partial<View>) => {
-    setView((old) => ({ ...old, ...v }));
-    setOpened(new Set());
-  };
-  const visible = useMemo(
-    () => shown(all, view.only, view.query, view.context, opened),
-    [all, view, opened],
-  );
-  const toggle = (k: Kind) => {
-    const only = new Set(view.only);
-    if (only.has(k)) only.delete(k);
-    else only.add(k);
-    change({ only });
-  };
-  const fold = (key: string) =>
-    setFolded((f) => {
-      const n = new Set(f);
-      if (n.has(key)) n.delete(key);
-      else n.add(key);
+  const linkStep = (n: number) => setView((old) => ({ ...old, step: n }));
+
+  // Folds of tool calls opened, by their first step.
+  const [opened, setOpened] = useState<Set<number>>(new Set());
+  const [details, setDetails] = useState(false);
+  const [jump, setJump] = useState<number | null>(null);
+  const toggle = (k: number) =>
+    setOpened((o) => {
+      const n = new Set(o);
+      if (n.has(k)) n.delete(k);
+      else n.add(k);
       return n;
     });
-  // A step is reached through its part and turn: both are unfolded, and the step shown if filtered out.
-  const goTo = (i: number) => {
-    if (!visible[i]) setOpened((o) => new Set(o).add(i));
-    const seg = segments.find((g) => i >= g.from && i < g.to);
-    const turn = seg && turns(all, seg.from, seg.to).find((t) => i >= first(t) && i <= lastOf(t));
-    setFolded((f) => {
-      const n = new Set(f);
-      if (seg) n.delete(`p${seg.from}`);
-      if (turn) n.delete(`t${first(turn)}`);
-      return n;
-    });
-    setJump(i);
+
+  /** A turn's steps after its ask: each reply on its own, each run of other steps as one fold (keyed by its first). */
+  const pieces = (t: Turn): ({ reply: number } | { run: number[] })[] => {
+    const out: ({ reply: number } | { run: number[] })[] = [];
+    for (const i of t.steps) {
+      const s = all[i]!;
+      if (s.kind === "assistant" && !s.tool) out.push({ reply: i });
+      else {
+        const last = out[out.length - 1];
+        if (last && "run" in last) last.run.push(i);
+        else out.push({ run: [i] });
+      }
+    }
+    return out;
   };
-  // A link to a step opens on it, once the steps it counts are read.
+
+  // A link to a step opens the fold holding it, once the steps it counts are read.
   const linked = view.step;
   const [landed, setLanded] = useState<string | null>(null);
   const landKey = `${id}:${linked}`;
   if (linked && !loadingParts && all.length >= linked && landed !== landKey) {
     setLanded(landKey);
-    goTo(linked - 1);
+    const i = linked - 1;
+    for (const g of segments)
+      for (const t of turns(all, g.from, g.to))
+        for (const p of pieces(t))
+          if ("run" in p && p.run.includes(i)) setOpened((o) => new Set(o).add(p.run[0]!));
+    setJump(i);
   }
   useEffect(() => {
     if (jump == null) return;
@@ -528,71 +418,59 @@ export function Trace({
     setJump(null);
     return () => clearTimeout(t);
   }, [jump]);
-  const linkStep = (n: number) => setView((old) => ({ ...old, step: n }));
-
-  const count = (k: Kind) => all.filter((s) => s.kind === k).length;
-  const verdicts = c?.session?.verdicts;
-  const filtered = view.only.size > 0 || view.query.trim() !== "";
-  const many = segments.length > 1;
-  const at = segments.findIndex((g) => g.part.id === id);
-  // The conversation's task: what its first part was asked.
-  const task = many ? (segments[0]?.c?.goal ?? segments[0]?.part.question) : undefined;
 
   /** When the part holding step `i` ran (µs). */
   const segmentAt = (i: number) =>
     segments.find((g) => i >= g.from && i < g.to)?.part.asked_at ?? c?.asked_at ?? 0;
+  const stepRow = (i: number) => (
+    <StepView
+      key={i}
+      s={all[i]!}
+      n={i + 1}
+      linked={linked === i + 1}
+      onLink={linkStep}
+      sel={sel}
+      at={segmentAt(i)}
+    />
+  );
 
-  /** The steps from..to: shown ones, and each run of hidden ones as one line that opens them. */
-  const rows = (from: number, to: number) => {
-    const out: React.ReactNode[] = [];
-    for (let i = from; i < to; ) {
-      if (visible[i]) {
-        out.push(
-          <StepView
-            key={i}
-            s={all[i]!}
-            n={i + 1}
-            linked={linked === i + 1}
-            onLink={linkStep}
-            sel={sel}
-            at={segmentAt(i)}
-          />,
-        );
-        i++;
-      } else {
-        const start = i;
-        while (i < to && !visible[i]) i++;
-        const end = i;
-        out.push(
-          <li key={`gap-${start}`} className="st-gap">
-            <span>
-              {end - start} {end - start === 1 ? "step" : "steps"} hidden
-            </span>
-            <button
-              className="st-link st-small"
-              onClick={() =>
-                setOpened((o) => {
-                  const n = new Set(o);
-                  for (let k = start; k < end; k++) n.add(k);
-                  return n;
-                })
-              }
-            >
-              Show
-            </button>
-          </li>,
-        );
-      }
-    }
-    return out;
-  };
+  if (got?.error)
+    return (
+      <div className="tr">
+        <p className="tr-bad" role="alert">
+          {errorText(got.error)}
+        </p>
+      </div>
+    );
+  if (!c)
+    return (
+      <div className="tr">
+        <p className="tr-muted">Reading the session…</p>
+      </div>
+    );
 
-  /** One part's turns: each person's message with what it led to beneath it. */
+  const many = segments.length > 1;
+  const served = c.session?.served ?? [];
+  const verdicts = c.session?.verdicts;
+  const said = served.map((k) => ({ k, v: verdictOf(verdicts?.notes?.[k]) }));
+  const helped = said.filter((x) => x.v === "helped").length;
+  const judged = said.filter((x) => x.v !== "unjudged").length;
+  const went = wentOf(c);
+  const minutes =
+    c.session?.ended_at && c.session.ended_at > c.asked_at
+      ? Math.max(1, Math.round((c.session.ended_at - c.asked_at) / 60_000_000))
+      : null;
+  // Where each served note shows in the transcript, so a turn can say advice came into it.
+  const named = new Map<number, string[]>();
+  for (const k of served)
+    for (const i of mentions(all, k)) named.set(i, [...(named.get(i) ?? []), k]);
+  const lessonOf = (k: string) => (k.startsWith("mine:") ? `${k}@${c.user}` : k);
+
   const turnsOf = (g: Segment) => {
     const ts = turns(all, g.from, g.to);
     if (!ts.length)
       return (
-        <p className="st-quiet st-small st-tree-empty">
+        <p className="tr-muted">
           {g.error
             ? errorText(g.error)
             : !g.c
@@ -603,49 +481,54 @@ export function Trace({
         </p>
       );
     return (
-      <ol className="st-turns">
+      <ol className="tr-turns">
         {ts.map((t) => {
-          const lo = first(t);
-          const hi = lastOf(t) + 1;
-          const any = visible.slice(lo, hi).some(Boolean);
-          if (!any)
-            return (
-              <li key={lo} className="st-gap st-turn-gap">
-                <span>A turn hidden ({tally(all, lo, hi)})</span>
-              </li>
-            );
-          const key = `t${lo}`;
-          const open = !folded.has(key);
+          const lo = t.ask ?? t.steps[0]!;
           const ask = t.ask != null ? all[t.ask]! : null;
+          const notes = [...new Set([lo, ...t.steps].flatMap((i) => named.get(i) ?? []))];
           return (
-            <li key={lo} className={`st-turn ${t.ask == null ? "st-turn-lead" : ""}`}>
-              <div className="st-turn-head">
-                <Fold
-                  open={open}
-                  onClick={() => fold(key)}
-                  label={open ? "Fold this turn" : "Unfold this turn"}
-                />
-                {ask ? (
+            <li key={lo} className="tr-turn">
+              {ask ? (
+                <>
                   <button
-                    className={`st-turn-ask ${visible[t.ask!] ? "" : "st-quiet"}`}
+                    className="tr-who"
                     id={`st-step-${t.ask! + 1}`}
                     onClick={() => linkStep(t.ask! + 1)}
                     title="Link to this message"
                   >
-                    <span className="st-turn-n st-fig">{t.ask! + 1}</span>
-                    <b>{ask.label || "User"}</b>{" "}
-                    {ask.text.length > 240 && !open ? `${ask.text.slice(0, 240)}…` : ask.text}
+                    {ask.label === "User" || !ask.label ? c.user.split("@")[0] : ask.label}
                   </button>
+                  <div className="tr-ask">{ask.text}</div>
+                </>
+              ) : (
+                <div className="tr-muted tr-small">
+                  {many && g.from > 0
+                    ? "Carried on from the part before, with no new message"
+                    : "Before the first message"}
+                </div>
+              )}
+              {notes.length > 0 && (
+                <div className="tr-marker">
+                  ● Advice given: {notes.map((k) => noteName(k)).join(", ")}
+                </div>
+              )}
+              {pieces(t).map((p) =>
+                "reply" in p ? (
+                  <div key={p.reply} id={`st-step-${p.reply + 1}`}>
+                    <div className="tr-who tr-who-claude">{all[p.reply]!.label || "Claude"}</div>
+                    <Reply text={all[p.reply]!.text} />
+                  </div>
                 ) : (
-                  <span className="st-turn-ask st-quiet">
-                    {many && g.from > 0
-                      ? "Carried on from the part before, with no new message"
-                      : "Before the first message in this session"}
-                  </span>
-                )}
-                {!open && <span className="st-quiet st-small">{tally(all, lo, hi)}</span>}
-              </div>
-              {open && t.steps.length > 0 && <ol className="st-steps">{rows(t.steps[0]!, hi)}</ol>}
+                  <Steps
+                    key={p.run[0]}
+                    idx={p.run}
+                    all={all}
+                    open={opened.has(p.run[0]!)}
+                    onToggle={() => toggle(p.run[0]!)}
+                    render={stepRow}
+                  />
+                ),
+              )}
             </li>
           );
         })}
@@ -654,354 +537,212 @@ export function Trace({
   };
 
   return (
-    <div className="studio st-admin">
-      <header className="st-banner">
-        <div className="st-banner-who">
-          <h1>
-            {c
-              ? c.kind === "run"
-                ? "Run"
-                : c.kind === "session"
-                  ? "Session"
-                  : "Answer"
-              : "Conversation"}
-          </h1>
-          {c && (
-            <button className="st-link" onClick={() => onUser(c.user)}>
-              {c.user}
-            </button>
-          )}
-        </div>
-        {c && (
-          <dl className="st-banner-facts">
-            <div>
-              <dt>Started</dt>
-              <dd>{when(c.asked_at)}</dd>
-            </div>
-            {c.session?.harness && (
-              <div>
-                <dt>In</dt>
-                <dd>{c.session.harness}</dd>
-              </div>
-            )}
-            {many && (
-              <div>
-                <dt>Part</dt>
-                <dd className="st-fig">
-                  {at + 1} of {segments.length}
-                </dd>
-              </div>
-            )}
-            <div>
-              <dt>Steps</dt>
-              <dd className="st-fig">{all.length}</dd>
-            </div>
-            {c.session?.arm && (
-              <div>
-                <dt>Arm</dt>
-                <dd>{c.session.arm}</dd>
-              </div>
-            )}
-            {c.reward != null && (
-              <div>
-                <dt>Reward</dt>
-                <dd className="st-fig">{c.reward}</dd>
-              </div>
-            )}
-          </dl>
-        )}
-      </header>
-      {got?.error ? (
-        <p className="st-error" role="alert">
-          {errorText(got.error)}
+    <article className="tr">
+      <header>
+        <h1 className="tr-title">
+          {c.goal ?? (c.question || (c.kind === "run" ? "Run" : "Session"))}
+        </h1>
+        <p className="tr-muted tr-meta">
+          <button className="tr-link" onClick={() => onUser(c.user)}>
+            {c.user}
+          </button>
+          {" · "}
+          {when(c.asked_at)}
+          {c.session?.harness ? ` · ${c.session.harness}` : ""}
+          {minutes ? ` · ${plural(minutes, "minute")}` : ""}
+          {many ? ` · part ${segments.findIndex((g) => g.part.id === id) + 1} of ${segments.length}` : ""}
         </p>
-      ) : !c ? (
-        <p className="st-quiet st-pad">Reading the conversation…</p>
-      ) : (
-        <div className="st-trace-layout">
-          <section className="st-trace-main" aria-label="Transcript">
-            {task && task !== (c.goal ?? c.question) && (
-              <p className="st-trace-q">
-                <b>Conversation</b> {task}
-              </p>
-            )}
-            <p className={task ? "st-trace-q st-trace-q-part" : "st-trace-q"}>
-              <b>{c.goal ? "Goal" : many ? "This part asked" : "Asked"}</b>{" "}
-              {c.goal ??
-                (c.question || <span className="st-quiet">nothing new: it carried on</span>)}
+      </header>
+
+      {c.kind !== "answer" && (
+        <section className="tr-card">
+          <h2>What memory did</h2>
+          {served.length === 0 ? (
+            <p className="tr-lead">
+              No advice was given in this session.
+              {c.session?.arm === "holdout" && (
+                <span className="tr-muted">
+                  {" "}
+                  It was held out to compare: advice was found for it, and withheld on purpose.
+                </span>
+              )}
             </p>
-            {all.length > 0 && (
-              <>
-                <Lanes all={all} visible={visible} onJump={goTo} />
-                <div className="st-trace-filters" role="group" aria-label="Show">
-                  {KINDS.filter(([k]) => count(k) > 0).map(([k, label]) => (
-                    <button
-                      key={k}
-                      className={`st-filter st-filter-${k}`}
-                      aria-pressed={view.only.has(k)}
-                      onClick={() => toggle(k)}
-                    >
-                      <span className="st-filter-dot" aria-hidden="true" />
-                      {label} <span className="st-fig st-quiet">{count(k)}</span>
-                    </button>
-                  ))}
-                  <label className="st-trace-ctx st-small st-quiet">
-                    Context{" "}
-                    <select
-                      value={view.context}
-                      onChange={(e) => change({ context: Number(e.target.value) })}
-                    >
-                      {[0, 1, 2, 3].map((n) => (
-                        <option key={n} value={n}>
-                          ±{n}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <input
-                    type="search"
-                    placeholder="Search the transcript"
-                    aria-label="Search the transcript"
-                    value={view.query}
-                    onChange={(e) => change({ query: e.target.value })}
-                  />
-                  {filtered && (
-                    <button
-                      className="st-link st-small"
-                      onClick={() => change({ only: new Set(), query: "" })}
-                    >
-                      Show all
-                    </button>
-                  )}
-                  <span className="st-tree-acts">
-                    <button className="st-link st-small" onClick={() => setFolded(new Set())}>
-                      Unfold all
-                    </button>
-                    <button
-                      className="st-link st-small"
-                      onClick={() =>
-                        setFolded(
-                          new Set(
-                            segments.flatMap((g) =>
-                              turns(all, g.from, g.to).map((t) => `t${first(t)}`),
-                            ),
-                          ),
-                        )
-                      }
-                    >
-                      Fold every turn
-                    </button>
-                  </span>
-                </div>
-              </>
-            )}
-            {c.transcript_cut && (
-              <p className="st-quiet st-small">
-                Its beginning is cut: the last 200,000 characters.
-              </p>
-            )}
-            {many ? (
-              <ol className="st-tree" aria-label="The conversation">
-                {segments.map((g, k) => {
-                  const key = `p${g.from}`;
-                  const open = !folded.has(key);
-                  const here = g.part.id === id;
-                  const outcome = g.c?.session?.verdicts?.outcome ?? g.part.outcome;
-                  const reward = g.c?.reward ?? g.part.reward;
-                  return (
-                    <li key={g.part.id} className={`st-part ${here ? "st-part-here" : ""}`}>
-                      <div className="st-part-head">
-                        <Fold
-                          open={open}
-                          onClick={() => fold(key)}
-                          label={open ? "Fold this part" : "Unfold this part"}
-                        />
-                        <b>
-                          Part {k + 1} of {segments.length}
-                        </b>
-                        <span className="st-quiet st-small">{when(g.part.asked_at)}</span>
-                        {outcome && (
-                          <span
-                            className={`st-small ${outcome === "failed" ? "st-out" : outcome === "succeeded" ? "st-within" : "st-quiet"}`}
-                          >
-                            {outcome}
-                          </span>
+          ) : (
+            <p className="tr-lead">
+              {served.length === 1
+                ? "1 piece of advice was given."
+                : `${served.length} pieces of advice were given.`}{" "}
+              {judged === 0 ? (
+                <span className="tr-muted">The judge hasn't read this session yet.</span>
+              ) : helped === 0 ? (
+                <span>None of it changed what the agent did.</span>
+              ) : (
+                <b className="tr-good">
+                  {helped === served.length
+                    ? served.length === 1
+                      ? "It changed what the agent did."
+                      : served.length === 2
+                        ? "Both changed what the agent did."
+                        : `All ${served.length} changed what the agent did.`
+                    : `${helped} of them changed what the agent did.`}
+                </b>
+              )}
+            </p>
+          )}
+          {said.length > 0 && (
+            <ul className="tr-notes">
+              {said.map(({ k, v }) => {
+                const why = verdicts?.notes?.[k]?.why;
+                const version = c.session?.served_versions?.[k];
+                return (
+                  <li key={k}>
+                    <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>
+                    <div className="tr-note">
+                      <div>
+                        <b>{noteName(k)}</b>
+                        <span className="tr-muted">
+                          {" · "}
+                          {k.startsWith("mine:") ? `${c.user.split("@")[0]}'s own` : "team advice"}
+                        </span>
+                      </div>
+                      {why && <div className="tr-why">{why}</div>}
+                      <div className="tr-acts">
+                        {onAdvice && (
+                          <button className="tr-link" onClick={() => onAdvice(lessonOf(k))}>
+                            Open advice →
+                          </button>
                         )}
-                        {reward != null && (
-                          <span className="st-small st-quiet st-fig">reward {reward}</span>
-                        )}
-                        <span className="st-quiet st-small">{tally(all, g.from, g.to)}</span>
-                        {here ? (
-                          <span className="st-part-tag st-small">this session</span>
-                        ) : (
-                          <button className="st-link st-small" onClick={() => onOpen(g.part.id)}>
-                            Open this session
+                        {version && (
+                          <button className="tr-link tr-quiet" onClick={() => onEpisode(version)}>
+                            The version it was given
                           </button>
                         )}
                       </div>
-                      {open && turnsOf(g)}
-                    </li>
-                  );
-                })}
-              </ol>
-            ) : (
-              segments[0] && turnsOf(segments[0])
-            )}
-            {loadingParts && many && (
-              <p className="st-quiet st-small">Reading the conversation's other parts…</p>
-            )}
-            {c.answer && (
-              <div className="st-outcome">
-                <h3>{c.kind === "answer" ? "Answer" : "Outcome"}</h3>
-                <p className="st-answer">{c.answer}</p>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          {(c.session?.withheld?.length ?? 0) > 0 && (
+            <p className="tr-muted tr-small">
+              Withheld to compare: {c.session!.withheld!.map(noteName).join(", ")}.
+            </p>
+          )}
+          <p className="tr-muted tr-small tr-foot">
+            {c.cited.length
+              ? `${plural(c.cited.length, "fact")} from memory cited.`
+              : "No facts from memory were cited."}
+          </p>
+        </section>
+      )}
+
+      {(verdicts?.outcome || c.rating || c.reward != null || (c.session?.prs?.length ?? 0) > 0) && (
+        <section className="tr-card">
+          <h2>
+            How it went <span className={`tr-pill tr-pill-${went.tone}`}>{went.label}</span>{" "}
+            <span className="tr-muted tr-small">{went.by}</span>
+          </h2>
+          {verdicts?.reason && <p className="tr-text">{verdicts.reason}</p>}
+          {c.reward_reason && <p className="tr-text tr-muted">{c.reward_reason}</p>}
+          {(c.session?.prs?.length ?? 0) > 0 && <PrList prs={c.session!.prs!} />}
+        </section>
+      )}
+
+      <section className="tr-card">
+        <h2>Conversation</h2>
+        {c.transcript_cut && (
+          <p className="tr-muted tr-small">Its beginning is cut: the last 200,000 characters.</p>
+        )}
+        {many
+          ? segments.map((g, k) => (
+              <div key={g.part.id} className="tr-part">
+                <div className="tr-part-head">
+                  <b>
+                    Part {k + 1} of {segments.length}
+                  </b>
+                  <span className="tr-muted tr-small">{when(g.part.asked_at)}</span>
+                  {g.part.id === id ? (
+                    <span className="tr-muted tr-small">this session</span>
+                  ) : (
+                    <button className="tr-link" onClick={() => onOpen(g.part.id)}>
+                      Open this session
+                    </button>
+                  )}
+                </div>
+                {turnsOf(g)}
               </div>
-            )}
-          </section>
-          <aside className="st-trace-side" aria-label="What it used">
-            <section>
-              <h3>
-                Advice served{" "}
-                <span className="st-quiet st-fig">{c.session?.served?.length ?? 0}</span>
-              </h3>
-              {c.session?.served?.length ? (
-                <ul className="st-uses">
-                  {c.session.served.map((k) => (
-                    <ServedNote
-                      key={k}
-                      sel={sel}
-                      noteKey={k}
-                      verdict={verdicts?.notes?.[k]}
-                      version={c.session?.served_versions?.[k]}
-                      at={mentions(all, k)}
-                      onStep={goTo}
-                      onEpisode={onEpisode}
-                    />
-                  ))}
-                </ul>
-              ) : (
-                <p className="st-quiet">None.</p>
-              )}
-              {(c.session?.withheld?.length ?? 0) > 0 && (
+            ))
+          : segments[0] && turnsOf(segments[0])}
+        {loadingParts && many && (
+          <p className="tr-muted tr-small">Reading the conversation's other parts…</p>
+        )}
+        {c.kind === "answer" && c.answer && <Reply text={c.answer} />}
+      </section>
+
+      <section className="tr-card">
+        <button className="tr-fold" aria-expanded={details} onClick={() => setDetails(!details)}>
+          <span>
+            Details: advice lookups ({c.session?.lookups?.length ?? 0}), arm, reward, episodes
+          </span>
+          <span aria-hidden="true">{details ? "▴" : "▾"}</span>
+        </button>
+        {details && (
+          <div className="tr-details">
+            <dl className="st-kv st-small">
+              <dt>Session</dt>
+              <dd className="mono">{c.id}</dd>
+              <dt>Steps</dt>
+              <dd>{all.length}</dd>
+              {c.session?.arm && (
                 <>
-                  <p className="st-quiet st-small">Withheld, to compare:</p>
-                  <ul className="st-uses">
-                    {c.session!.withheld!.map((k) => (
-                      <li key={k} className="mono st-small st-quiet">
-                        {k}
-                      </li>
-                    ))}
-                  </ul>
+                  <dt>Arm</dt>
+                  <dd>{c.session.arm}</dd>
                 </>
               )}
-              {c.session?.arm === "holdout" && (
-                <p className="st-quiet st-small">
-                  Held out: advice routed but not served, to compare.
-                </p>
+              {c.reward != null && (
+                <>
+                  <dt>Reward</dt>
+                  <dd>{c.reward} (−1 … 1)</dd>
+                </>
               )}
-            </section>
+              {c.session?.ended_by && (
+                <>
+                  <dt>Ended by</dt>
+                  <dd>
+                    {c.session.ended_by}
+                    {c.session.ended_at ? `, ${when(c.session.ended_at)}` : ""}
+                  </dd>
+                </>
+              )}
+              {(c.session?.fires?.length ?? 0) > 0 && (
+                <>
+                  <dt>Ops fired</dt>
+                  <dd className="mono">{c.session!.fires!.join(", ")}</dd>
+                </>
+              )}
+            </dl>
             {c.kind === "session" && (
-              <section>
-                <h3>
-                  Advice lookups{" "}
-                  <span className="st-quiet st-fig">{c.session?.lookups?.length ?? 0}</span>
-                </h3>
+              <>
+                <h3>Advice lookups</h3>
                 <LookupList lookups={c.session?.lookups ?? []} compact />
-              </section>
+              </>
             )}
-            {c.kind === "session" && (c.session?.prs?.length ?? 0) > 0 && (
-              <section>
-                <h3>
-                  Pull requests <span className="st-quiet st-fig">{c.session!.prs!.length}</span>
-                </h3>
-                <PrList prs={c.session!.prs!} />
-              </section>
+            <h3>Episodes</h3>
+            {c.episodes.length === 0 ? (
+              <p className="tr-muted">None.</p>
+            ) : (
+              <p className="st-chips">
+                {c.episodes.map((e) => (
+                  <button key={e} className="st-chip mono" onClick={() => onEpisode(e)}>
+                    {e.slice(0, 12)}
+                  </button>
+                ))}
+              </p>
             )}
-            {(c.reward != null || verdicts?.outcome || c.rating || c.session?.ended_by) && (
-              <section>
-                <h3>Result</h3>
-                {c.reward != null && (
-                  <p className="st-reward">
-                    <span className="st-fig">{c.reward}</span>
-                    {/* -1 to 1, drawn out from 0 in the middle. */}
-                    <span className="st-reward-bar" aria-hidden="true">
-                      <i
-                        className={c.reward < 0 ? "st-reward-neg" : undefined}
-                        style={{
-                          left: `${50 + Math.min(0, Math.max(-1, c.reward)) * 50}%`,
-                          width: `${Math.abs(Math.max(-1, Math.min(1, c.reward))) * 50}%`,
-                        }}
-                      />
-                    </span>
-                    <span className="st-small st-quiet">−1 … 1</span>
-                  </p>
-                )}
-                {c.reward_reason && <p className="st-small">{c.reward_reason}</p>}
-                <dl className="st-kv st-small">
-                  {verdicts?.outcome && (
-                    <>
-                      <dt>Judged</dt>
-                      <dd>
-                        {verdicts.outcome}
-                        {verdicts.reason && <span className="st-quiet">. {verdicts.reason}</span>}
-                      </dd>
-                    </>
-                  )}
-                  {c.rating && (
-                    <>
-                      <dt>Rated</dt>
-                      <dd className={c.rating === "not_helpful" ? "st-out" : undefined}>
-                        {c.rating.replace("_", " ")}
-                      </dd>
-                    </>
-                  )}
-                  {c.session?.ended_by && (
-                    <>
-                      <dt>Ended by</dt>
-                      <dd>
-                        {c.session.ended_by}
-                        {c.session.ended_at ? `, ${when(c.session.ended_at)}` : ""}
-                      </dd>
-                    </>
-                  )}
-                </dl>
-              </section>
-            )}
-            {(c.session?.fires?.length ?? 0) > 0 && (
-              <section>
-                <h3>
-                  Ops fired <span className="st-quiet st-fig">{c.session!.fires!.length}</span>
-                </h3>
-                <ul className="st-uses mono st-small">
-                  {c.session!.fires!.map((f, i) => (
-                    <li key={i}>{f}</li>
-                  ))}
-                </ul>
-              </section>
-            )}
-            <section>
-              <h3>
-                Facts cited <span className="st-quiet st-fig">{c.cited.length}</span>
-              </h3>
-            </section>
-            <section>
-              <h3>
-                Episodes <span className="st-quiet st-fig">{c.episodes.length}</span>
-              </h3>
-              {c.episodes.length === 0 ? (
-                <p className="st-quiet">None.</p>
-              ) : (
-                <p className="st-chips">
-                  {c.episodes.map((e) => (
-                    <button key={e} className="st-chip mono" onClick={() => onEpisode(e)}>
-                      {e.slice(0, 12)}
-                    </button>
-                  ))}
-                </p>
-              )}
-            </section>
-          </aside>
-        </div>
-      )}
-    </div>
+          </div>
+        )}
+      </section>
+    </article>
   );
 }
