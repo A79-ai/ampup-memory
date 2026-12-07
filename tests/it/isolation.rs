@@ -2347,8 +2347,10 @@ async fn cross_scope_reads(
     );
     // A lens's facts: a1's lens (`lens-a1`) writes into acme, beside acme's own. One restates acme's own fact of the
     // same episode (the pair a lens makes of what the org already read), one says something acme's doesn't, one
-    // cites bob's episode. a1's readers read them through a1; acme's own readers, a2's (reading acme too, under its
-    // own lens) and a reader of no lens never do, and no reader gets one whose episode they can't read.
+    // cites bob's episode. a1's readers read them through a1, and a1's members reading acme itself (a session not
+    // pinned to a team); acme's other readers, a2's (reading acme too, under its own lens), a person whose address
+    // only resembles a member's, and a reader of no lens never do, and no reader gets one whose episode they can't
+    // read.
     let org_ep = Episode::new("note:xorgalpha", b"xorgalpha owner note", &["*"]);
     let tagged = |entity: &str, value: &str, ep: &Episode| {
         let mut f = Fact::new(entity, "owner", value).from_episodes(&[ep]);
@@ -2428,6 +2430,26 @@ async fn cross_scope_reads(
         !failed && text.contains("owner: xlensalpha1"),
         "carol's search_memory in a1: {raw}"
     );
+    // carol, a member of a1, reading acme itself: a1's lens facts too, still none of an episode she can't read.
+    let (status, body) = search(carol.clone(), "?org=acme").await;
+    assert_eq!(status, 200, "carol reading acme: {body}");
+    assert!(
+        body.contains("xlensalpha1") && body.contains("lens-a1") && !body.contains("xlensbob"),
+        "carol reading acme under her team's lens: {body}"
+    );
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &carol,
+        "search_memory",
+        json!({"query": "xlensalpha1 owner"}),
+    )
+    .await;
+    let (text, failed) = tool_text(&raw);
+    assert!(
+        !failed && text.contains("owner: xlensalpha1"),
+        "carol's search_memory in acme: {raw}"
+    );
     for (who, sel, what) in [
         ("bob@acme.com", "?org=acme", "bob reading acme"),
         ("alice@acme.com", "?org=acme", "acme's admin reading acme"),
@@ -2436,7 +2458,16 @@ async fn cross_scope_reads(
             "?org=acme&team=a2",
             "dan reading acme through a2",
         ),
-        ("carol@acme.com", "?org=acme", "carol reading acme itself"),
+        (
+            "dan@acme.com",
+            "?org=acme",
+            "dan, of a2, reading acme itself",
+        ),
+        (
+            "carol+work@acme.com",
+            "?org=acme",
+            "carol+work, in no team, reading acme",
+        ),
     ] {
         let (status, body) = search(person(who), sel).await;
         assert_eq!(status, 200, "{what}: {body}");

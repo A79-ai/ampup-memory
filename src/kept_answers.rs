@@ -926,8 +926,8 @@ impl<T: Send + Sync + 'static> Kept<T> {
     }
 }
 
-/// A reader as a key: who they are, every group they read as and the team lens they read under
-/// ([`crate::Principal::lens`]), so two readers share an answer only when they read exactly the same.
+/// A reader as a key: who they are, every group they read as and the team lenses they read under
+/// ([`crate::Principal::lenses`]), so two readers share an answer only when they read exactly the same.
 pub fn reader_key(who: &crate::Principal) -> String {
     let mut tokens = who.tokens().to_vec();
     tokens.sort();
@@ -935,6 +935,6 @@ pub fn reader_key(who: &crate::Principal) -> String {
         "{}\n{}\n{}",
         who.user(),
         tokens.join(","),
-        who.lens().unwrap_or_default()
+        who.lenses().join(",")
     )
 }
