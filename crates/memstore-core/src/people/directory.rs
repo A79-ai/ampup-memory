@@ -1371,6 +1371,16 @@ pub struct Settings {
     /// The model each skill's AIP graph is compiled with, on the compile backend (`AMPUP_MEMORY_AIP_MODEL`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aip_model: Option<String>,
+    /// The model that learns advice from the scope's runs (`AMPUP_MEMORY_ADVICE_MODEL`), on the advice backend. The
+    /// operator's to set, as `extract_model` is. Empty: back to the server's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice_model: Option<String>,
+    /// The model that routes the scope's `get_advice` calls (`AMPUP_MEMORY_ADVICE_ROUTE_MODEL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice_route_model: Option<String>,
+    /// The model that judges the scope's sessions and runs (`AMPUP_MEMORY_JUDGE_MODEL`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_model: Option<String>,
     /// Whether the server's training log (`AMPUP_MEMORY_TRAIN_LOG`) keeps the scope's model calls whole, prompts and
     /// replies, to train the org's own models from. The text of the org's memory, so the operator's to set, and off
     /// unless set true.
@@ -1621,7 +1631,12 @@ impl Settings {
     }
     /// Whether it names a model (the operator's to set).
     pub fn sets_models(&self) -> bool {
-        self.extract_model.is_some() || self.compile_model.is_some() || self.aip_model.is_some()
+        self.extract_model.is_some()
+            || self.compile_model.is_some()
+            || self.aip_model.is_some()
+            || self.advice_model.is_some()
+            || self.advice_route_model.is_some()
+            || self.judge_model.is_some()
     }
     /// What `other` sets, over this.
     pub(crate) fn merge(&mut self, other: Settings) {
@@ -1761,6 +1776,9 @@ impl Settings {
             (&mut self.extract_model, other.extract_model),
             (&mut self.compile_model, other.compile_model),
             (&mut self.aip_model, other.aip_model),
+            (&mut self.advice_model, other.advice_model),
+            (&mut self.advice_route_model, other.advice_route_model),
+            (&mut self.judge_model, other.judge_model),
         ] {
             if theirs.is_some() {
                 *mine = theirs;
@@ -3225,7 +3243,8 @@ impl Directory {
         self.setting(scope, |s| s.share_facts, false)
     }
 
-    /// The model `scope` runs a job on (`pick`: [`Settings::extract_model`], `compile_model` or `aip_model`):
+    /// The model `scope` runs a job on (`pick`: [`Settings::extract_model`], `compile_model`, `aip_model`, `advice_model`,
+    /// `advice_route_model` or `judge_model`):
     /// its team's, else its org's; none (the server's own) where neither names one, or in a scope the
     /// directory doesn't hold.
     pub fn model(
@@ -5024,7 +5043,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\"}})"
                 );
             }
             check_values(settings)?;
@@ -5092,6 +5111,9 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
                 &settings.extract_model,
                 &settings.compile_model,
                 &settings.aip_model,
+                &settings.advice_model,
+                &settings.advice_route_model,
+                &settings.judge_model,
             ]
             .into_iter()
             .flatten()
@@ -5749,4 +5771,33 @@ pub fn profiles_from_env() -> bool {
 pub fn purpose_from_env() -> bool {
     std::env::var("AMPUP_MEMORY_INSTRUCTIONS")
         .is_ok_and(|v| v.trim().eq_ignore_ascii_case("purpose"))
+}
+
+#[cfg(test)]
+mod advice_model_settings {
+    use super::Settings;
+
+    #[test]
+    fn advice_judge_and_route_models_are_models_the_operator_sets() {
+        for json in [
+            r#"{"advice_model":"anthropic/claude-opus-5.5"}"#,
+            r#"{"advice_route_model":"anthropic/claude-haiku-5.5"}"#,
+            r#"{"judge_model":"anthropic/claude-haiku-5.5"}"#,
+        ] {
+            let s: Settings = serde_json::from_str(json).unwrap();
+            assert!(s.sets_models(), "{json}");
+            assert!(!s.is_empty(), "{json}");
+        }
+        assert!(!Settings::default().sets_models());
+    }
+
+    #[test]
+    fn merging_keeps_models_the_change_leaves_unset() {
+        let mut s: Settings =
+            serde_json::from_str(r#"{"advice_model":"a/old","judge_model":"a/judge"}"#).unwrap();
+        s.merge(serde_json::from_str(r#"{"advice_model":"a/new"}"#).unwrap());
+        assert_eq!(s.advice_model.as_deref(), Some("a/new"));
+        assert_eq!(s.judge_model.as_deref(), Some("a/judge"));
+        assert_eq!(s.advice_route_model, None);
+    }
 }

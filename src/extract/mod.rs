@@ -567,6 +567,20 @@ enum Tier {
     Strong,
 }
 
+    /// The same, on the model `scope`'s team or org names (`pick`: its `advice_model`, `advice_route_model` or
+    /// `judge_model` setting), else unchanged: the server's model where no org names one.
+    pub fn scoped(
+        &self,
+        dir: Option<&crate::people::directory::Directory>,
+        scope: &crate::Scope,
+        pick: impl Fn(&crate::people::directory::Settings) -> Option<&String>,
+    ) -> Self {
+        match dir.and_then(|d| d.model(scope, pick)) {
+            Some(m) => self.with_model(&m),
+            None => self.clone(),
+        }
+    }
+
 impl Extractor {
     /// The same API and credentials with another model (a stronger one to summarise, say).
     pub fn with_model(&self, model: &str) -> Self {
