@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Which of ci.yml's jobs a change needs, from the files it changes (one path per line on stdin).
+#   git diff --no-renames --name-only HEAD^1 HEAD | .github/scripts/ci-changes.sh   # rust=, notices=, studio=, iam=
+#
+# Each job runs unless its line says false, and only a pull request's own list can say false: ci.yml gives every
+# push to main, dispatch and schedule all of them, since main's run is the only place two merged pull requests meet.
+# - rust (Lint, Test): any path outside the documentation list and the areas with their own job below. A path not
+#   named anywhere here runs it, so a new directory is covered before anyone lists it.
+# - notices (Third-party notices): what THIRD-PARTY-NOTICES.txt is made from.
+# - studio (Studio build): studio/.
+# - iam (IAM templates): the terraform modules.
+# A change to CI itself (.github/workflows/ci.yml, this script, .github/actions/) runs every job, and so does an
+# empty list.
+set -euo pipefail
+
+files=$(grep -v '^$' || true)
+all() { printf 'rust=true\nnotices=true\nstudio=true\niam=true\n'; exit 0; }
+[ -n "$files" ] || all
+grep -qE '^\.github/(workflows/ci\.yml|scripts/ci-changes\.sh|actions/)' <<<"$files" && all
+
+docs='^(docs/|benchmarks/|\.github/ISSUE_TEMPLATE/|\.github/[^/]+\.md$|[^/]+\.md$|LICENSE$|NOTICE$)'
+own='^(studio/|deploy/iam/|deploy/gcp/terraform/|sdk/)'
+notices='(^|/)Cargo\.(toml|lock)$|^about\.(toml|hbs)$|^licenses/|^THIRD-PARTY-NOTICES\.txt$|^\.github/scripts/third-party-notices\.sh$'
+
+has() { grep -qE "$1" <<<"$files" && echo true || echo false; }
+echo "rust=$(grep -vE "$docs" <<<"$files" | grep -vE "$own" | grep -q . && echo true || echo false)"
+echo "notices=$(has "$notices")"
+echo "studio=$(has '^studio/')"
+echo "iam=$(has '^deploy/(iam|gcp/terraform)/')"

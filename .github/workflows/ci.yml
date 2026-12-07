@@ -25,9 +25,41 @@ env:
 # Hosted runners are free on a public repository but billed on a private one: while this repository is private (before
 # its launch) the jobs run only when started by hand (workflow_dispatch), not on every push and pull request.
 jobs:
+  # Which jobs a pull request needs, from the files it changes (.github/scripts/ci-changes.sh): documentation alone
+  # needs none of them, studio/ only the Studio build, and so on. A job is skipped only on an explicit false, so a
+  # failed or empty answer runs it. Pushes to main, dispatches and schedules run everything: main's run is the only
+  # place two merged pull requests are tested together. `CI ok` (last) is the one required check.
+  changes:
+    name: What changed
+    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    runs-on: ubuntu-24.04
+    outputs:
+      rust: ${{ steps.diff.outputs.rust }}
+      notices: ${{ steps.diff.outputs.notices }}
+      studio: ${{ steps.diff.outputs.studio }}
+      iam: ${{ steps.diff.outputs.iam }}
+    steps:
+      # A pull request's checkout is its merge commit: HEAD^1 is the base it merges into, so the diff is the pull
+      # request's whole change however many commits, force-pushes or rebases it went through.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 2
+      - id: diff
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --no-renames --name-only HEAD^1 HEAD | tee "$RUNNER_TEMP/files"
+            .github/scripts/ci-changes.sh < "$RUNNER_TEMP/files" | tee -a "$GITHUB_OUTPUT"
+          else
+            printf 'rust=true\nnotices=true\nstudio=true\niam=true\n' | tee -a "$GITHUB_OUTPUT"
+          fi
+
   lint:
     name: Lint (fmt + clippy)
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    needs: changes
+    # Skipped only when `changes` says rust=false (a pull request that doesn't touch what it checks).
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' || !github.event.repository.private)
+      && needs.changes.outputs.rust != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -66,13 +98,20 @@ jobs:
           }
           diff <(deps '["memstore", "memstore-core", "memstore-client", "memstore-front"]' | jq '.[]') <(deps '["memstore-deps"]' | jq '.[]') \
             || { echo "::error file=crates/memstore-deps/Cargo.toml::list every dependency of memstore, memstore-core, memstore-client and memstore-front here (name.workspace = true)"; exit 1; }
+      - name: Disk left
+        if: always()
+        run: df -h / | tail -1
 
   # THIRD-PARTY-NOTICES.txt (in every release archive) must be what .github/scripts/third-party-notices.sh makes of
   # this Cargo.lock: a dependency added, removed or bumped without regenerating it fails here, as does a dependency
   # under a license about.toml doesn't accept. No build: only cargo metadata and the crate sources.
   notices:
     name: Third-party notices
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    needs: changes
+    # Skipped only when `changes` says notices=false (a pull request that doesn't touch what it checks).
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' || !github.event.repository.private)
+      && needs.changes.outputs.notices != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -97,32 +136,23 @@ jobs:
           }
 
   # The Studio (studio/: the web page `serve --local` serves at /studio/, embedded in the binary by build.rs), built
-  # as a release builds it (app, library and types) whenever a change touches it.
+  # as a release builds it (app, library and types).
   studio:
     name: Studio (build)
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    needs: changes
+    # Skipped only when `changes` says studio=false (a pull request that doesn't touch what it checks).
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' || !github.event.repository.private)
+      && needs.changes.outputs.studio != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          fetch-depth: 2
-      - name: Whether it changed
-        id: changed
-        run: |
-          # A pull request's merge commit, or the commit pushed to main, against its first parent.
-          if git diff --name-only HEAD^1 HEAD | grep -qE '^(studio/|\.github/workflows/ci\.yml$)'; then
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "studio/ unchanged"
-          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        if: steps.changed.outputs.build == 'true'
         with:
           node-version: 24.22.2
           cache: npm
           cache-dependency-path: studio/package-lock.json
       - name: Build
-        if: steps.changed.outputs.build == 'true'
         run: |
           npm --prefix studio ci
           npm --prefix studio run build
@@ -132,7 +162,11 @@ jobs:
 
   test:
     name: Test
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    needs: changes
+    # Skipped only when `changes` says rust=false (a pull request that doesn't touch what it checks).
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' || !github.event.repository.private)
+      && needs.changes.outputs.rust != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -164,6 +198,9 @@ jobs:
         run: cargo nextest run --locked --profile ci
         env:
           AMPUP_MEMORY_CHECK_PLAN: "1"
+      - name: Disk left
+        if: always()
+        run: df -h / | tail -1
 
   # The BYOC / BYOVPC IAM templates (deploy/iam) and the GCP module (deploy/gcp/terraform): format, validate, the
   # offline plan tests that check what the vendor's role may and may not do, and every AWS action against AWS's
@@ -171,7 +208,11 @@ jobs:
   # modules isn't in the tree is left out, and with none of them the job passes with nothing to check.
   iam-templates:
     name: IAM templates (terraform)
-    if: github.event_name == 'workflow_dispatch' || !github.event.repository.private
+    needs: changes
+    # Skipped only when `changes` says iam=false (a pull request that doesn't touch what it checks).
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' || !github.event.repository.private)
+      && needs.changes.outputs.iam != 'false'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -276,3 +317,44 @@ jobs:
           name: ampup-memory-launcher
           path: target/release/ampup-memory-launcher.exe
           retention-days: 7
+
+  # The one required check. Every job above must pass, or be skipped for the reason it may be: `changes` said its
+  # area is untouched, the launcher is unchanged, or the repository is private and nobody started the run. A job
+  # skipped or cancelled any other way fails this, and a new job is covered once it is added to `needs`.
+  ok:
+    name: CI ok
+    if: always()
+    needs: [changes, lint, notices, studio, test, iam-templates, launcher-changed, windows-launcher]
+    runs-on: ubuntu-24.04
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys
+          needs, event = json.loads(os.environ["NEEDS"]), os.environ["EVENT"]
+          if os.environ["PRIVATE"] == "true" and event != "workflow_dispatch":
+              print("private repository: CI runs only when started by hand"); sys.exit(0)
+          out = needs["changes"]["outputs"]
+          gate = {"lint": "rust", "test": "rust", "notices": "notices", "studio": "studio", "iam-templates": "iam"}
+          bad = []
+          for job, n in needs.items():
+              r = n["result"]
+              if r == "success":
+                  ok = True
+              elif r != "skipped":
+                  ok = False
+              elif job in gate:
+                  ok = out.get(gate[job]) == "false"
+              elif job == "launcher-changed":
+                  ok = event != "pull_request"
+              elif job == "windows-launcher":
+                  ok = needs["launcher-changed"]["outputs"].get("changed") != "true"
+              else:
+                  ok = False
+              print(f"{job}: {r}" + ("" if ok else "  <- not allowed"))
+              ok or bad.append(job)
+          sys.exit(1 if bad else 0)
+          EOF
