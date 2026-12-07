@@ -444,8 +444,8 @@ doesn't ask)."
         since_minutes: u32,
     },
     /// Read the episodes the scope schema's `extract` section names that it hasn't read yet, and commit the
-    /// facts found; with AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1, the rest too. AMPUP_MEMORY_EXTRACT picks the backend
-    /// (default OpenRouter, Claude Haiku 5.5)
+    /// facts found; the rest too unless the scope's `extract` setting is false or AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0.
+    /// AMPUP_MEMORY_EXTRACT picks the backend (default OpenRouter, Claude Haiku 5.5)
     Extract {
         #[arg(default_value = "org")]
         scope: String,
@@ -2417,7 +2417,7 @@ async fn extract(
         eprintln!(
             "{scope}'s schema on {branch} has no `extract` section, so nothing but its starter documents is extracted{}",
             if on_main {
-                " (an org's admins' set_settings {extract: true}, or AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1, extracts without one)"
+                " (goal-blind extraction is off here: a person's own scope, set_settings {extract: false} or AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0; =1 turns it on everywhere)"
             } else {
                 " (goal-blind extraction reads main only)"
             }

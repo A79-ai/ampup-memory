@@ -51,8 +51,8 @@ What the trial is and isn't:
   episodes at $1/$5 per million tokens. `-var extract_thinking=off` writes 0.7k a note (about $5 for 1,000) and
   found 12% fewer facts (175 against 199).
   A trial's schema names no episodes to extract, so it extracts every episode goal-blind
-  (`MEMSTORE_EXTRACT_GOAL_BLIND=1`); memstore's default is to extract only what a scope schema's `extract` section
-  names.
+  (`MEMSTORE_EXTRACT_GOAL_BLIND=1`). That is memstore's default in every org's scopes too, unless an org sets
+  `set_settings {extract: false}`; the variable also turns it on in people's own scopes.
   `ask_memory` is off until the answer model can be Haiku too; `search_memory` works.
 - **Labelled `memstore-trial=true`** and `memstore-expires=<date>`: `gcloud run services list --filter
   labels.memstore-trial=true` finds trials. Nothing deletes one on its own yet. To end it:

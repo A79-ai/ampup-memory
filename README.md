@@ -66,7 +66,7 @@ Claude Code's environment names in `~/.ampup-memory/llm.json`, as `service insta
 ## Run it locally
 
 ```bash
-OPENROUTER_API_KEY=... AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 ampup-memory serve --local   # ~/.ampup-memory, http://127.0.0.1:8080
+OPENROUTER_API_KEY=... ampup-memory serve --local   # ~/.ampup-memory, http://127.0.0.1:8080
 claude mcp add --transport http ampup-memory http://localhost:8080/mcp
 ```
 

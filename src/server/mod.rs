@@ -1165,10 +1165,13 @@ pub async fn serve_with(
             } else {
                 ""
             },
-            if crate::extract::goal_blind() {
-                ", and goal-blind for the rest"
-            } else {
-                " (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1: the rest too)"
+            match crate::extract::goal_blind() {
+                Some(true) => ", and goal-blind for the rest, on every scope",
+                Some(false) => " (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0: not the rest, on any scope)",
+                None => {
+                    ", and goal-blind for the rest where a scope's `extract` setting isn't false \
+                     (AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0: nowhere)"
+                }
             }
         );
         let agg = summariser(&ex);

@@ -42,7 +42,7 @@ command; Continue, Zed and Goose get the MCP server and the skills, and Aider ru
    session's start says so: `OPENROUTER_API_KEY=... ampup-memory service save-model` saves one for the server's
    next start. `OPENROUTER_API_KEY=... ampup-memory service install` keeps the server always on, at login too
    (`ampup-memory service status` checks it, `ampup-memory service uninstall` stops it). To run it in a terminal
-   instead: `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 OPENROUTER_API_KEY=... ampup-memory serve --local`.
+   instead: `OPENROUTER_API_KEY=... ampup-memory serve --local`.
 
    For a team server, sign in once: `ampup-memory-client join https://memory.example.com --org acme`. With a team
    server or `AMPUP_MEMORY_URL` named, nothing is started.

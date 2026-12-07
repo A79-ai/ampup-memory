@@ -75,10 +75,11 @@ With no model key, the server stores and searches but extracts, compiles and lea
 on, start it with a key:
 
 ```bash
-OPENROUTER_API_KEY=... AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1 ampup-memory serve --local
+OPENROUTER_API_KEY=... ampup-memory serve --local
 ```
 
-`AMPUP_MEMORY_EXTRACT_GOAL_BLIND=1` reads every episode into facts. Other providers (Anthropic, Gemini, OpenAI-compatible,
+It reads every episode into facts (goal-blind extraction, on by default; `AMPUP_MEMORY_EXTRACT_GOAL_BLIND=0` turns it
+off). Other providers (Anthropic, Gemini, OpenAI-compatible,
 Bedrock, Vertex AI, a local Ollama, your own Claude Code or Codex sign-in) are in [models.md](models.md) and
 [configuration.md](configuration.md#models).
 
