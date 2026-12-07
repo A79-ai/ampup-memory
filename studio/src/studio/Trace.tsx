@@ -19,7 +19,7 @@ import {
   type Turn,
   type View,
 } from "./traceSteps";
-import { LookupList, type Lookup } from "./lookups";
+import { LookupList, OUTCOMES, type Lookup } from "./lookups";
 import { PrList, type SessionPr } from "./prs";
 import { isSearch, searchArgs, Why } from "../memory/why";
 
@@ -183,9 +183,13 @@ interface Segment {
 const conversationOf = (sel: Selection, id: string) =>
   call<Conversation>({ org: sel.org, team: sel.team }, "admin", { op: "conversation", id });
 
-/** A note's key as people read it: `code-review/review-a-pull-request` as "Review a pull request". */
+/** The lookup outcomes that gave the session advice. */
+const GIVEN = new Set(OUTCOMES.filter((o) => o.given).map((o) => o.id));
+
+/** A note's key as people read it: `code-review/review-a-pull-request` as "Review a pull request", a compiled
+ * skill's (`team:ampup/eng#skill:run-the-evals~847aa47c`) as "Run the evals". */
 function noteName(key: string): string {
-  const last = key.replace(/^mine:/, "").split("/").pop() ?? key;
+  const last = (key.split(/[/#:]/).pop() ?? key).replace(/~[0-9a-f]+$/, "");
   const t = last.replace(/-s-/g, "'s ").replace(/-/g, " ").trim();
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
@@ -371,6 +375,16 @@ export function Trace({
 
   // Folds of tool calls opened, by their first step.
   const [opened, setOpened] = useState<Set<number>>(new Set());
+  // Turns opened or shut by hand, by their first step, against what they open as; and every turn opened at once.
+  const [flipped, setFlipped] = useState<Set<number>>(new Set());
+  const [everyTurn, setEveryTurn] = useState(false);
+  const flip = (k: number) =>
+    setFlipped((o) => {
+      const n = new Set(o);
+      if (n.has(k)) n.delete(k);
+      else n.add(k);
+      return n;
+    });
   const [details, setDetails] = useState(false);
   const [jump, setJump] = useState<number | null>(null);
   const toggle = (k: number) =>
@@ -403,6 +417,7 @@ export function Trace({
   if (linked && !loadingParts && all.length >= linked && landed !== landKey) {
     setLanded(landKey);
     const i = linked - 1;
+    setEveryTurn(true);
     for (const g of segments)
       for (const t of turns(all, g.from, g.to))
         for (const p of pieces(t))
@@ -460,10 +475,54 @@ export function Trace({
     c.session?.ended_at && c.session.ended_at > c.asked_at
       ? Math.max(1, Math.round((c.session.ended_at - c.asked_at) / 60_000_000))
       : null;
-  // Where each served note shows in the transcript, so a turn can say advice came into it.
-  const named = new Map<number, string[]>();
-  for (const k of served)
-    for (const i of mentions(all, k)) named.set(i, [...(named.get(i) ?? []), k]);
+  // The advice each turn was given, by the turn's first step. The transcript keeps no times, but the lookups do,
+  // in order: each message's lookup (`prompt`) belongs to the next message, and a later one (a step, a fork, done)
+  // to the turn under way when it ran. A note served with no lookup to place it (an older session, or handed at
+  // the start) is the first turn's, and one the transcript names is the turn's that names it.
+  const givenIn = new Map<number, string[]>();
+  const give = (turn: number | undefined, k: string) => {
+    if (turn == null) return;
+    const had = givenIn.get(turn) ?? [];
+    if (!had.includes(k)) givenIn.set(turn, [...had, k]);
+  };
+  const own = segments.find((g) => g.part.id === id);
+  const ownTurns = own ? turns(all, own.from, own.to) : [];
+  const asks = ownTurns.filter((t) => t.ask != null).map((t) => t.ask!);
+  const firstOf = (t: Turn) => t.ask ?? t.steps[0]!;
+  const firstTurn = ownTurns[0] ? firstOf(ownTurns[0]) : undefined;
+  const placed = new Set<string>();
+  let at = -1;
+  for (const l of [...(c?.session?.lookups ?? [])].sort((a, b) => a.at - b.at)) {
+    if (l.moment === "prompt") at = Math.min(at + 1, asks.length - 1);
+    const turn = at >= 0 ? asks[at] : firstTurn;
+    if (l.key && GIVEN.has(l.outcome)) {
+      give(turn, l.key);
+      placed.add(l.key);
+    }
+  }
+  for (const k of served) {
+    const where = mentions(all, k);
+    for (const i of where) {
+      const t = ownTurns.find((t) => i >= firstOf(t) && i <= (t.steps[t.steps.length - 1] ?? firstOf(t)));
+      if (t) give(firstOf(t), k);
+    }
+    if (!placed.has(k) && !where.length) give(firstTurn, k);
+  }
+  const lastTurn = (() => {
+    const g = segments[segments.length - 1];
+    const ts = g ? turns(all, g.from, g.to) : [];
+    return ts.length ? firstOf(ts[ts.length - 1]!) : undefined;
+  })();
+  // A turn opens where advice was given; with none given anywhere, the last turn (how it ended) opens.
+  const opensAs = (lo: number) => (givenIn.size ? givenIn.has(lo) : lo === lastTurn);
+  const isOpen = (lo: number) => everyTurn || opensAs(lo) !== flipped.has(lo);
+  let turnCount = 0;
+  let openCount = 0;
+  for (const g of segments)
+    for (const t of turns(all, g.from, g.to)) {
+      turnCount++;
+      if (isOpen(firstOf(t))) openCount++;
+    }
   const lessonOf = (k: string) => (k.startsWith("mine:") ? `${k}@${c.user}` : k);
 
   const turnsOf = (g: Segment) => {
@@ -483,23 +542,52 @@ export function Trace({
     return (
       <ol className="tr-turns">
         {ts.map((t) => {
-          const lo = t.ask ?? t.steps[0]!;
+          const lo = firstOf(t);
           const ask = t.ask != null ? all[t.ask]! : null;
-          const notes = [...new Set([lo, ...t.steps].flatMap((i) => named.get(i) ?? []))];
+          const notes = givenIn.get(lo) ?? [];
+          const who = ask
+            ? ask.label === "User" || !ask.label
+              ? c.user.split("@")[0]
+              : ask.label
+            : null;
+          if (!isOpen(lo)) {
+            const replies = t.steps.filter((i) => all[i]!.kind === "assistant" && !all[i]!.tool).length;
+            const rest = t.steps.length - replies;
+            return (
+              <li key={lo} className="tr-turn tr-turn-shut">
+                <button className="tr-turn-line" aria-expanded={false} onClick={() => flip(lo)}>
+                  <span className="tr-turn-text">
+                    {who && <span className="tr-muted">{who}: </span>}
+                    {ask ? ask.text : <span className="tr-muted">Before the first message</span>}
+                  </span>
+                  <span className="tr-muted tr-small tr-nowrap">
+                    {[replies && plural(replies, "reply", "replies"), rest && plural(rest, "step")]
+                      .filter(Boolean)
+                      .join(" · ")}{" "}
+                    ▾
+                  </span>
+                </button>
+              </li>
+            );
+          }
           return (
-            <li key={lo} className="tr-turn">
+            <li key={lo} className={`tr-turn ${notes.length ? "tr-turn-advice" : ""}`}>
               {ask ? (
-                <>
+                <div className="tr-turn-head">
                   <button
                     className="tr-who"
                     id={`st-step-${t.ask! + 1}`}
                     onClick={() => linkStep(t.ask! + 1)}
                     title="Link to this message"
                   >
-                    {ask.label === "User" || !ask.label ? c.user.split("@")[0] : ask.label}
+                    {who}
                   </button>
-                  <div className="tr-ask">{ask.text}</div>
-                </>
+                  {!everyTurn && (
+                    <button className="tr-link tr-quiet tr-small" onClick={() => flip(lo)}>
+                      Collapse ▴
+                    </button>
+                  )}
+                </div>
               ) : (
                 <div className="tr-muted tr-small">
                   {many && g.from > 0
@@ -507,10 +595,26 @@ export function Trace({
                     : "Before the first message"}
                 </div>
               )}
+              {ask && <div className="tr-ask">{ask.text}</div>}
               {notes.length > 0 && (
-                <div className="tr-marker">
-                  ● Advice given: {notes.map((k) => noteName(k)).join(", ")}
-                </div>
+                <ul className="tr-given">
+                  {notes.map((k) => {
+                    const v = verdictOf(verdicts?.notes?.[k]);
+                    return (
+                      <li key={k}>
+                        <span className="tr-given-dot" aria-hidden="true" />
+                        Advice given here: <b>{noteName(k)}</b>
+                        <span className="tr-muted">
+                          {" "}
+                          · {k.startsWith("mine:") ? `${c.user.split("@")[0]}'s own` : "team advice"}
+                        </span>{" "}
+                        {served.includes(k) && (
+                          <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
               )}
               {pieces(t).map((p) =>
                 "reply" in p ? (
@@ -650,7 +754,28 @@ export function Trace({
       )}
 
       <section className="tr-card">
-        <h2>Conversation</h2>
+        <div className="tr-conv-head">
+          <h2>Conversation</h2>
+          {turnCount > 1 && (
+            <span className="tr-muted tr-small">
+              {everyTurn || openCount === turnCount
+                ? `All ${turnCount} turns`
+                : givenIn.size
+                  ? `${plural(openCount, "turn")} where advice was given, of ${turnCount}`
+                  : `No advice was given: the last of ${plural(turnCount, "turn")}`}
+              {" · "}
+              <button
+                className="tr-link tr-small"
+                onClick={() => {
+                  setEveryTurn(!everyTurn);
+                  setFlipped(new Set());
+                }}
+              >
+                {everyTurn ? "Collapse the rest" : "Show all"}
+              </button>
+            </span>
+          )}
+        </div>
         {c.transcript_cut && (
           <p className="tr-muted tr-small">Its beginning is cut: the last 200,000 characters.</p>
         )}

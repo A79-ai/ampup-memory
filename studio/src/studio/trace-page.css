@@ -236,3 +236,73 @@
     gap: 6px;
   }
 }
+.tr-conv-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+.tr-turn-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.tr-turn-shut {
+  padding: 4px 0;
+}
+.tr-turn-shut + .tr-turn-shut {
+  border-top: 0;
+}
+.tr-turn-line {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  cursor: pointer;
+  padding: 4px 0;
+  font-size: 13px;
+}
+.tr-turn-line:hover .tr-turn-text {
+  color: var(--ink);
+}
+.tr-turn-text {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.tr-nowrap {
+  white-space: nowrap;
+}
+.tr-turn-advice {
+  border-left: 3px solid var(--ok);
+  border-top-color: transparent;
+  margin: 8px 0;
+  padding: 10px 0 10px 14px;
+  border-radius: 0;
+}
+.tr-given {
+  list-style: none;
+  margin: 8px 0 4px;
+  padding: 8px 12px;
+  border-radius: var(--radius, 8px);
+  background: color-mix(in srgb, var(--ok) 8%, transparent);
+  font-size: 13px;
+}
+.tr-given li + li {
+  margin-top: 4px;
+}
+.tr-given-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  margin-right: 8px;
+  vertical-align: 1px;
+}
