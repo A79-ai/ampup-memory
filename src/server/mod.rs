@@ -4669,15 +4669,11 @@ async fn ingest_episodes(
                 "episodes[{i}].acl names its readers: at least one, and not *"
             )));
         }
-        // Personal identifiers go before the id is made and the text stored, extracted or indexed.
-        let text = if pii {
-            let (t, found) = crate::pii::redact(text);
-            found.count();
-            redacted.add(&found);
-            std::borrow::Cow::Owned(t)
-        } else {
-            std::borrow::Cow::Borrowed(text)
-        };
+        // Credentials, and personal identifiers where the org asks, go before the id is made and the text stored,
+        // extracted or indexed.
+        let (text, found) = crate::pii::ingested(text, pii);
+        found.count();
+        redacted.add(&found);
         // Ids cover the source: one source's record can never take over another's ACL.
         let mut ep = Episode::sourced(source, text.as_bytes(), &[]);
         ep.occurred_at = occurred_at;

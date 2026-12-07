@@ -1,8 +1,8 @@
 //! Sources a `serve --local` server reads by itself, with the credentials already on this machine: no account
 //! with anyone, no webhook, no public address. `ampup-memory sources add KIND TARGET` names one in
 //! `DIR/sources.json`; the server reads that file every minute and each source on it every [`EVERY`], writing
-//! what changed as episodes through the same path `/ingest` takes (redaction, the episode types' checks, and a
-//! record sent again as it was being taken without a write).
+//! what changed as episodes through the same path `/ingest` takes (credentials masked and, where the org asks,
+//! personal identifiers; the episode types' checks; and a record sent again as it was being taken without a write).
 //!
 //! Each kind is a module here ([`github`], [`github_prs`], [`git`], [`linear`], [`sentry`], [`skills`], [`slack`]): it makes
 //! its [`Source`] from the command line's target and reads it from its [`Progress`]. Adding one is that module,

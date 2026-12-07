@@ -9,21 +9,24 @@
 //! - international phone numbers: `+` and 8 to 15 digits, with spaces, dashes, dots and brackets → `[phone]`.
 //!
 //! Email addresses and names are not touched: a memory is mostly about who owns what, and an org's people are its
-//! users' ids. Credentials are redacted where the text is made ([`memstore_client::hook::redact`]). The episode
-//! is stored redacted, so what is extracted from it, searched in it and exported from it is too, and an id made
-//! from the redacted text is the same whenever the same text is sent again.
+//! users' ids. The episode is stored redacted, so what is extracted from it, searched in it and exported from it is
+//! too, and an id made from the redacted text is the same whenever the same text is sent again.
+//!
+//! Credentials are redacted in everything written as an episode, whatever the org's setting ([`ingested`]): the
+//! hooks mask a session's before it leaves the machine, and connectors' records (pull requests, issues, Slack,
+//! email) are masked here, with the same rules ([`memstore_client::hook::redact`]).
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use prometheus::IntCounterVec;
 
-/// Identifiers redacted, by kind. Served as `memstore_pii_redactions_total`.
+/// Identifiers and credentials redacted, by kind. Served as `memstore_pii_redactions_total`.
 pub static REDACTIONS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     IntCounterVec::new(
         prometheus::Opts::new(
             "memstore_pii_redactions_total",
-            "Personal identifiers replaced in text before it was stored, by kind",
+            "Personal identifiers and credentials replaced in text before it was stored, by kind",
         ),
         &["kind"],
     )
@@ -55,6 +58,116 @@ impl Found {
     fn one(&mut self, kind: &'static str) {
         *self.0.entry(kind).or_default() += 1;
     }
+}
+
+/// An episode's text as it is stored: credentials masked always, personal identifiers where `pii`. A body that is
+/// JSON (Slack threads, email, calls, CRM updates) has its strings masked and stays JSON. Counted as kind
+/// `credential` with the identifiers.
+pub fn ingested(text: &str, pii: bool) -> (String, Found) {
+    let mut found = Found::default();
+    let masked = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(mut v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+            let n = mask_strings(&mut v);
+            match n {
+                0 => None,
+                n => Some((v.to_string(), n)),
+            }
+        }
+        _ => {
+            let (t, n) = credentials(text);
+            (n > 0).then_some((t, n))
+        }
+    };
+    let text = match masked {
+        Some((t, n)) => {
+            *found.0.entry("credential").or_default() += n;
+            std::borrow::Cow::Owned(t)
+        }
+        None => std::borrow::Cow::Borrowed(text),
+    };
+    if !pii {
+        return (text.into_owned(), found);
+    }
+    let (t, more) = redact(&text);
+    found.add(&more);
+    (t, found)
+}
+
+/// The credentials masked in each string of `v`, by key (`"password": "…"`) as well as by what the string holds.
+fn mask_strings(v: &mut serde_json::Value) -> usize {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => {
+            let (t, n) = credentials(s);
+            if n > 0 {
+                *s = t;
+            }
+            n
+        }
+        Value::Array(a) => a.iter_mut().map(mask_strings).sum(),
+        Value::Object(o) => o
+            .iter_mut()
+            .map(|(k, v)| match v {
+                // One word named for a secret is one, as `password: …` in text is (a message's text is not).
+                Value::String(s)
+                    if s.len() >= 4
+                        && !s.contains(char::is_whitespace)
+                        && !never_secret(s)
+                        && credentials(&format!("{k}: Zq8xVb3kLm9P")).1 > 0 =>
+                {
+                    *s = "[redacted]".into();
+                    1
+                }
+                _ => mask_strings(v),
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// `text` with its credentials masked ([`memstore_client::hook::redact`]), and how many words were. A word the hook
+/// rules mask that can't be a credential is kept: a number (`max_tokens: 4096`), `true`, `false` or `null`, a path
+/// (`token: /mcp`), and one masked already (`[redacted]`, which a second pass would wrap again).
+fn credentials(text: &str) -> (String, usize) {
+    let out = crate::hook::redact(text);
+    if out == text {
+        return (out, 0);
+    }
+    let mut masked = out.split_whitespace();
+    let mut kept = String::with_capacity(text.len());
+    let mut n = 0;
+    let mut word = String::new();
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if !c.is_whitespace() {
+            word.push(c);
+            continue;
+        }
+        if !word.is_empty() {
+            let m = masked.next().unwrap_or(&word);
+            if m == word || m.replace("[[redacted]]", "[redacted]") == word || never_secret(&word) {
+                kept.push_str(&word);
+            } else {
+                kept.push_str(m);
+                n += 1;
+            }
+            word.clear();
+        }
+        kept.push(c);
+    }
+    kept.pop();
+    (kept, n)
+}
+
+/// A word that holds no credential, whatever names it.
+fn never_secret(w: &str) -> bool {
+    let w = w.replace("[redacted]", "");
+    let core = w.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/');
+    core.is_empty()
+        || core
+            .chars()
+            .all(|c| c.is_ascii_digit() || ".,_".contains(c))
+        || ["true", "false", "null"].contains(&core)
+        || (core.starts_with('/') && !core.contains("//") && core.len() < 40)
 }
 
 /// `text` with its personal identifiers replaced by `[card]`, `[ssn]`, `[iban]` and `[phone]`, and what was found.
