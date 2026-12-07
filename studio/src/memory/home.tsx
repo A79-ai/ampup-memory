@@ -800,15 +800,14 @@ function usd(n: number): string {
 }
 
 /**
- * What reuse saved in the window: the episodes agents didn't read again (their text at a reading model's input list
- * price), less what extracting the facts they were served cost. An estimate, said so beside it; a hook's recall apart.
+ * What reuse saved in the window: the episodes agents didn't read again because memory served them facts, at a
+ * reading model's input list price. An estimate, said so beside it; a hook's recall apart.
  */
 function Saved({ r }: { r: Reuse }) {
   const a = r.asked;
   const how =
     `An estimate: each episode a served fact came from, counted once per person and day, priced as ${r.read_as} ` +
-    `would read it at list price, less what extracting each fact served cost (averaged over the last ` +
-    `${r.extraction.since_days} days). Not a comparison with sessions without memory.`;
+    `would read it at list price. Not a comparison with sessions without memory.`;
   return (
     <section className="hm-panel hm-saved" aria-labelledby="hm-saved" title={how}>
       <h2 className="hm-panel-h" id="hm-saved">
@@ -819,36 +818,19 @@ function Saved({ r }: { r: Reuse }) {
         <p className="hm-quiet-line">No agent has been served facts yet: once they are, what that saved shows here</p>
       ) : (
         <>
-          <div className="hm-saved-figs">
-            <div>
-              <span className="hm-stat-label">Saved</span>
-              <span className="hm-n">{a.saved_usd == null ? "\u2014" : usd(a.saved_usd)}</span>
-            </div>
-            <div>
-              <span className="hm-stat-label">Re-reading avoided</span>
-              <span className="hm-fig">{a.reread_usd == null ? "\u2014" : usd(a.reread_usd)}</span>
-              <span className="hm-note">
-                {a.reread_tokens.toLocaleString()} tokens across {a.episode_uses.toLocaleString()} reads of{" "}
-                {a.episodes.toLocaleString()} {a.episodes === 1 ? "episode" : "episodes"}
-              </span>
-            </div>
-            <div>
-              <span className="hm-stat-label">Extraction</span>
-              <span className="hm-fig">
-                {a.extraction_usd == null || r.extraction.usd_per_fact == null
-                  ? "not measured yet"
-                  : usd(-a.extraction_usd)}
-              </span>
-              <span className="hm-note">
-                {a.facts_used.toLocaleString()} {a.facts_used === 1 ? "fact" : "facts"} used, from{" "}
-                {a.reads.toLocaleString()} {a.reads === 1 ? "search" : "searches"}
-              </span>
-            </div>
+          <div className="hm-saved-fig">
+            <span className="hm-stat-label">Re-reading avoided</span>
+            <span className="hm-n">{a.reread_usd == null ? "\u2014" : usd(a.reread_usd)}</span>
+            <span className="hm-note">
+              {a.reread_tokens.toLocaleString()} tokens across {a.episode_uses.toLocaleString()} reads of{" "}
+              {a.episodes.toLocaleString()} {a.episodes === 1 ? "episode" : "episodes"}, from {a.reads.toLocaleString()}{" "}
+              {a.reads === 1 ? "search" : "searches"}
+            </span>
           </div>
           {a.unsized_uses > 0 && (
             <p className="hm-foot">
               {a.unsized_uses.toLocaleString()} more {a.unsized_uses === 1 ? "read" : "reads"} of episodes this
-              estimate couldn&rsquo;t size: left out of both figures.
+              estimate couldn&rsquo;t size: left out.
             </p>
           )}
           {r.recall.reads > 0 && (
