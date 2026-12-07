@@ -1201,31 +1201,45 @@ a.lr-pr:hover {
   margin: 4px 0 0;
   font-size: 14px;
 }
-.ad-tl-actions {
-  display: flex;
-  gap: 14px;
-  margin: 4px 0 0;
-  font-size: 13px;
-}
-.ad-diff {
-  margin: 8px 0 0;
-  padding: 10px 12px;
-  overflow-x: auto;
+/* A version opens to what it changed (VersionModal). */
+.ad-tl-open {
+  all: unset;
+  box-sizing: border-box;
+  flex: 1;
+  min-width: 0;
+  margin: -6px -10px 0;
+  padding: 6px 10px;
   border-radius: 8px;
-  background: var(--code-bg);
-  font-size: 12px;
-  line-height: 1.5;
-  white-space: pre-wrap;
+  cursor: pointer;
 }
-.ad-diff .add {
-  display: block;
-  background: color-mix(in srgb, var(--ok) 16%, transparent);
+.ad-tl-open:hover,
+.ad-tl-open:focus-visible {
+  background: color-mix(in srgb, var(--code-bg) 70%, transparent);
 }
-.ad-diff .del {
-  display: block;
+.ad-modal-host {
+  display: contents;
+}
+.ad-ver-text {
+  font-size: 14px;
+}
+.ad-chip-bad {
+  border-color: transparent;
   background: color-mix(in srgb, var(--error) 14%, transparent);
-  text-decoration: line-through;
-  text-decoration-color: color-mix(in srgb, var(--error) 50%, transparent);
+  color: var(--error);
+}
+/* Wide, the list and the note each scroll in their own column, and the page holds still: the split fills the
+   window below what is above it (--ad-fill, measured by Learned). */
+@media (min-width: 861px) {
+  .ad-split.ad-fill {
+    height: var(--ad-fill);
+    min-height: 0;
+  }
+  .ad-split.ad-fill > .ad-list,
+  .ad-split.ad-fill > .ad-detail {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
 }
 @media (max-width: 860px) {
   .ad-mini {

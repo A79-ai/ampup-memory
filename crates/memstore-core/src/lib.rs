@@ -362,9 +362,10 @@ pub struct Principal {
     tokens: Arc<Vec<String>>,
     /// The episodes this closure may read, for the last visibility snapshot it was asked about.
     seen: Arc<Mutex<Option<SeenAt>>>,
-    /// The team lens whose facts this reader reads ([`lens_tag`]): None for every reader but a team's, reading its
-    /// org through the team ([`Principal::with_lens`]). A fact carrying a lens tag is read only under that lens.
-    lens: Option<Arc<str>>,
+    /// The team lenses whose facts this reader reads ([`lens_tag`]), sorted: none for every reader but a team's,
+    /// reading its org through the team, or a member of teams reading their org ([`Principal::with_lens`]). A fact
+    /// carrying a lens tag is read only under that lens.
+    lenses: Arc<[Arc<str>]>,
 }
 
 /// A visibility snapshot id and the episodes readable at it.
@@ -393,33 +394,37 @@ impl Principal {
             user,
             groups,
             seen: Default::default(),
-            lens: None,
+            lenses: Arc::new([]),
         }
     }
 
-    /// This reader, reading the facts of the team lens `tag` too ([`lens_tag`]), and no other lens's. Only for a
-    /// team's readers reading its org: the server makes one of a team's reader, never of what a request says.
+    /// This reader, reading the facts of the team lens `tag` too ([`lens_tag`]), besides those it read already.
+    /// Only for a team's readers reading its org, or a team's members reading their org: the server makes one of
+    /// the directory's memberships, never of what a request says.
     pub fn with_lens(mut self, tag: &str) -> Self {
-        self.lens = Some(tag.into());
+        if !self.lenses.iter().any(|l| &**l == tag) {
+            let mut l = self.lenses.to_vec();
+            l.push(tag.into());
+            l.sort_unstable();
+            self.lenses = l.into();
+        }
         self
     }
 
-    /// The team lens whose facts this reader reads ([`Principal::with_lens`]).
-    pub fn lens(&self) -> Option<&str> {
-        self.lens.as_deref()
+    /// The team lenses whose facts this reader reads ([`Principal::with_lens`]), sorted.
+    pub fn lenses(&self) -> &[Arc<str>] {
+        &self.lenses
     }
 
     /// What decides what this reader is answered, for a key of answers kept between readers: their ACL entries,
-    /// and their lens as an entry no ACL holds.
+    /// and each of their lenses as an entry no ACL holds.
     pub fn view_tokens(&self) -> Arc<Vec<String>> {
-        match &self.lens {
-            None => self.tokens.clone(),
-            Some(l) => {
-                let mut t = self.tokens.to_vec();
-                t.push(format!("\u{0}lens:{l}"));
-                Arc::new(t)
-            }
+        if self.lenses.is_empty() {
+            return self.tokens.clone();
         }
+        let mut t = self.tokens.to_vec();
+        t.extend(self.lenses.iter().map(|l| format!("\u{0}lens:{l}")));
+        Arc::new(t)
     }
 
     /// This reader, reading every episode some reader may read, whatever its ACL names, but none that no reader
@@ -451,13 +456,13 @@ impl Principal {
     pub fn add_groups(&mut self, more: impl IntoIterator<Item = String>) {
         self.groups.extend(more);
         let all = self.reads_all();
-        let lens = self.lens.take();
+        let lenses = std::mem::replace(&mut self.lenses, Arc::new([]));
         *self = Self::with_tokens(
             std::mem::take(&mut self.user),
             std::mem::take(&mut self.groups),
             all,
         );
-        self.lens = lens;
+        self.lenses = lenses;
     }
 
     /// ACL entries are `*`, `user:<id>`, `group:<id>` or `role:<name>` (a Snowflake role, held when the
@@ -900,12 +905,13 @@ impl Fact {
     }
 }
 
-/// Whether a reader under `lens` reads a fact tagged `tags` ([`LENS_TAG`]): one carrying no lens tag, or only theirs.
-fn lens_reads<S: AsRef<str>>(tags: &[S], lens: Option<&str>) -> bool {
+/// Whether a reader under `lenses` reads a fact tagged `tags` ([`LENS_TAG`]): one carrying no lens tag, or only
+/// theirs.
+fn lens_reads<S: AsRef<str>>(tags: &[S], lenses: &[Arc<str>]) -> bool {
     tags.iter()
         .map(|t| t.as_ref())
         .filter(|t| is_lens_tag(t))
-        .all(|t| Some(t) == lens)
+        .all(|t| lenses.iter().any(|l| &**l == t))
 }
 
 /// Tags as the `tags` column holds them: `,a,b,` (each wrapped in commas, so a tag matches whole), or none.
@@ -4099,7 +4105,7 @@ impl Vis {
                 Some(f.valid_from),
                 self.valid_to(f, who),
                 &f.source_episodes,
-                lens_reads(&f.tags, who.lens()),
+                lens_reads(&f.tags, who.lenses()),
                 who,
                 valid_at,
             )
@@ -4110,7 +4116,7 @@ impl Vis {
         Reading {
             vis: self,
             seen: self.seen(who),
-            lens: who.lens(),
+            lenses: who.lenses(),
             commit: std::cell::RefCell::new(None),
             cited: std::cell::RefCell::new(None),
             reused: std::cell::Cell::new(0),
@@ -4173,8 +4179,8 @@ type CitedSeen = (Vec<String>, bool, Vec<u32>);
 pub struct Reading<'a> {
     vis: &'a Vis,
     seen: Arc<roaring::RoaringBitmap>,
-    /// The reader's lens ([`Principal::lens`]).
-    lens: Option<&'a str>,
+    /// The reader's lenses ([`Principal::lenses`]).
+    lenses: &'a [Arc<str>],
     /// The last commit asked about and whether it is committed: a batch's rows mostly share one.
     commit: std::cell::RefCell<Option<(String, bool)>>,
     /// The last episodes a fact asked about cited, whether the reader sees every one, and their places: a batch's
@@ -4222,7 +4228,7 @@ impl Reading<'_> {
             &f.tags
                 .map(|t| t.split(',').filter(|t| !t.is_empty()).collect::<Vec<_>>())
                 .unwrap_or_default(),
-            self.lens,
+            self.lenses,
         );
         allows_with(
             self.committed(f.commit),
@@ -15028,6 +15034,9 @@ fn qa_log_schema() -> Result<Schema> {
         // What its model calls used (JSON: per model the tokens read, cached and written, and the calls; and the tool
         // calls), as its hook client read them from the harness's transcript: what the org's savings estimate compares.
         ("usage", false, PrimitiveType::String),
+        // The connectors' costly answers its agent read (JSON: per connector and tool, the answers and their
+        // tokens), counted from its trace as it ended: names and counts alone, never what came back.
+        ("answers", false, PrimitiveType::String),
     ])
 }
 

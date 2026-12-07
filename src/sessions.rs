@@ -4653,6 +4653,9 @@ pub async fn end(
                 .iter()
                 .map(|n| crate::skill_review::use_in_repo(n, repo.as_deref())),
         );
+        // The connectors' costly answers its agent read, by connector and tool: set, never added to, so an end
+        // that replaces an idle one counts its transcript once (`crate::extract::answers`).
+        s.answers = crate::extract::answers::tally(t, &connector_names(args));
     }
     // A session opened before anything was asked (a harness's start hook) takes the task its end names (the
     // first prompt), so its transcript says what it was for.
@@ -4869,6 +4872,28 @@ fn transcript_episode(
     }
     ep
 }
+
+/// The names the session's connectors gave themselves, by MCP server id (`end_session`'s `connectors`, which the
+/// hook client reads from the harness's transcript): labels for counts alone, each cut to a short name, at most
+/// [`MOST_CONNECTOR_NAMES`] of them; anything else names none.
+fn connector_names(args: &Value) -> BTreeMap<String, String> {
+    args["connectors"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, n)| {
+            let (id, n) = (
+                crate::extract::answers::label(id),
+                crate::extract::answers::label(n.as_str()?),
+            );
+            (!id.is_empty() && !n.is_empty()).then_some((id, n))
+        })
+        .take(MOST_CONNECTOR_NAMES)
+        .collect()
+}
+
+/// The most connector names one end keeps.
+const MOST_CONNECTOR_NAMES: usize = 50;
 
 /// The repository `end_session` names (`repo`, the hook's `owner/name` from the checkout's origin), if it reads as
 /// one: two parts of letters, digits, `.`, `_` and `-`. Anything else names none, and the session ends all the same.

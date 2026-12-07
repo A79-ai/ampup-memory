@@ -10,15 +10,20 @@ inputs:
 runs:
   using: composite
   steps:
-    # A cold build of Lance, DataFusion, Arrow, Iceberg and ONNX Runtime fills most of a standard runner's free
-    # disk. The preinstalled .NET, Android, Haskell and CodeQL toolchains free about 25 GB; nothing here uses them.
-    - name: Free disk space
+    # A cold build of Lance, DataFusion, Arrow, Iceberg and ONNX Runtime filled most of the 14 GB older runners had
+    # free. Today's start with about 88 GB free (145 GB disk), so the preinstalled .NET, Android, Haskell and CodeQL
+    # toolchains (about 22 GB; nothing here uses them) are deleted only on a runner with less than 50 GB free:
+    # deleting them took 1.5 to 2 minutes of every Rust job. The jobs print the disk left at their end.
+    - name: Free disk space if short
       if: runner.os == 'Linux'
       shell: bash
       run: |
         df -h / | tail -1
-        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-        df -h / | tail -1
+        free=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+        if [ "$free" -lt 50 ]; then
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h / | tail -1
+        fi
     - name: Install protoc
       uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
       with:

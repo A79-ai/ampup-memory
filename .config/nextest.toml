@@ -5,20 +5,3 @@ fail-fast = false
 failure-output = "immediate-final"
 # Flag a test still running after a minute; kill it after five.
 slow-timeout = { period = "60s", terminate-after = 5 }
-
-# A pull request's sanity set (ci.yml): the flows that must never break before a change merges, and the in-module unit
-# tests, which take seconds. Everything else runs on main, batched, in the run that gates staging and releases
-# (deploy-staging.yml, `--profile ci`):
-# - memory reaching someone who must not read it: isolation, access_flow, security_review, local_serve, rest_catalog
-#   (skips without its fixture: catalog-nightly.yml runs it);
-# - memory that was deleted surviving: offboarding, retention, org_retract;
-# - memory never stalling an agent: hooks_never_block, advice_never_blocks_agents.
-# A flow added to one of those paths goes in the test that covers it, so it is in this set already.
-[profile.pr]
-default-filter = """
-kind(lib) | (binary_id(memstore::it) & test(/^(isolation|access_flow|security_review|local_serve|rest_catalog\
-|offboarding|retention|org_retract|hooks_never_block|advice_never_blocks_agents)::/))
-"""
-fail-fast = false
-failure-output = "immediate-final"
-slow-timeout = { period = "60s", terminate-after = 5 }

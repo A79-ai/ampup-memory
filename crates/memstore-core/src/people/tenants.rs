@@ -418,6 +418,9 @@ pub fn plan_template(
                 extract_model: held.settings.extract_model,
                 compile_model: held.settings.compile_model,
                 aip_model: held.settings.aip_model,
+                advice_model: held.settings.advice_model,
+                advice_route_model: held.settings.advice_route_model,
+                judge_model: held.settings.judge_model,
                 train_log: held.settings.train_log,
                 advice_traces: held.settings.advice_traces,
                 ..Default::default()
@@ -441,9 +444,16 @@ pub fn plan_template(
             .into());
         }
         super::directory::check_values(s)?;
-        for m in [&s.extract_model, &s.compile_model, &s.aip_model]
-            .into_iter()
-            .flatten()
+        for m in [
+            &s.extract_model,
+            &s.compile_model,
+            &s.aip_model,
+            &s.advice_model,
+            &s.advice_route_model,
+            &s.judge_model,
+        ]
+        .into_iter()
+        .flatten()
         {
             if !super::directory::valid_model(m) {
                 return Err(Invalid(format!("invalid model {m:?}")).into());

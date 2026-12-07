@@ -45,6 +45,7 @@ const PATHS: Record<string, string> = {
   arrow: "M3 8h10 M9 4l4 4-4 4",
   up: "M8 13V3 M4 7l4-4 4 4",
   plus: "M8 3v10 M3 8h10",
+  edit: "M11 2.5 13.5 5 6 12.5 2.5 13.5 3.5 10z M9.5 4l2.5 2.5",
   filter: "M2.5 4h11 M4.5 8h7 M6.5 12h3",
   compare: "M2.5 2.5h4.5v11H2.5z M9 2.5h4.5v11H9z",
   panel: "M2.5 3h11v10h-11z M10 3v10",

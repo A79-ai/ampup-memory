@@ -235,6 +235,84 @@
     font-variant-numeric: tabular-nums;
     text-align: right;
   }
+  /* What agents paid connectors to read: one panel over the two, a row per connector. */
+  .hm-paid {
+    margin-bottom: var(--s5);
+  }
+  .hm-paid-lede {
+    margin: 0 0 var(--s4);
+    font-size: var(--t-sm);
+    color: var(--muted);
+    max-width: 72ch;
+  }
+  .hm-paid-lede strong {
+    color: var(--ink);
+    font-weight: 650;
+  }
+  .hm-paid-rows {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .hm-paid-row {
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr) auto 96px;
+    gap: var(--s3);
+    align-items: center;
+    padding: var(--s3) 0;
+    border-top: 1px solid var(--line);
+  }
+  .hm-paid-mark {
+    width: 32px;
+    height: 32px;
+    border-radius: var(--r-md, 8px);
+    display: grid;
+    place-items: center;
+    background: var(--sunken);
+    color: var(--ink);
+    font-weight: 650;
+  }
+  .hm-paid-who,
+  .hm-paid-cost {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+  .hm-paid-who .hm-note {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hm-paid-name {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px var(--s2);
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .hm-paid-tag {
+    font-size: var(--t-xs);
+    font-weight: 500;
+    color: var(--faint);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 0 var(--s2);
+    white-space: nowrap;
+  }
+  .hm-paid-tag.hm-paid-on {
+    color: var(--muted);
+  }
+  .hm-paid-cost {
+    align-items: flex-end;
+    text-align: right;
+  }
+  .hm-paid-act {
+    justify-self: end;
+  }
   /* Two panels under the figures: where this week's facts came from, and the sources by their newest. */
   .hm-panels {
     display: grid;
@@ -471,6 +549,13 @@
   @media (max-width: 600px) {
     .hm-stats {
       grid-template-columns: minmax(0, 1fr);
+    }
+    .hm-paid-row {
+      grid-template-columns: 32px minmax(0, 1fr) auto;
+    }
+    .hm-paid-act {
+      grid-column: 2 / -1;
+      justify-self: start;
     }
   }
   @media (max-width: 900px) {

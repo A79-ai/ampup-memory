@@ -105,7 +105,7 @@ pub struct Reader<'a> {
 
 /// The `/browse` ops, as the Studio's read latency names them (`memstore_studio_read_seconds`): one of these, else
 /// `other`, never the caller's own text. `home` and `scopes` the server answers itself; the rest [`run`] does.
-const OPS: [&str; 15] = [
+const OPS: [&str; 16] = [
     "home",
     "scopes",
     "facts",
@@ -121,6 +121,7 @@ const OPS: [&str; 15] = [
     "savings",
     "reuse",
     "landing",
+    "connector_answers",
 ];
 
 /// A `/browse` request's op as a metric's label ([`OPS`]); a request naming none is an `ls`, as [`run`] takes it.
@@ -213,6 +214,18 @@ pub async fn run(
                     .ok_or_else(|| bad("days is a whole number of days, 1 to 35"))?,
             };
             crate::fact_reuse::run(store, session.scope(), days).await
+        }
+        // What agents paid connectors to read (`crate::connector_answers`): every person's sessions for the memory's
+        // admins, the reader's own for anyone else; names and counts alone.
+        "connector_answers" => {
+            let days = match &req["days"] {
+                Value::Null => 30,
+                v => v
+                    .as_u64()
+                    .filter(|d| (1..=crate::connector_answers::MAX_DAYS).contains(d))
+                    .ok_or_else(|| bad("days is a whole number of days, 1 to 365"))?,
+            };
+            crate::connector_answers::run(store, session.scope(), reader, days).await
         }
         // What it learned, lesson by lesson, with where each came from and where it was served (`/lessons`).
         "lessons" => crate::lessons::run(store, session, reader, req).await,

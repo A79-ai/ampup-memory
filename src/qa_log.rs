@@ -162,6 +162,10 @@ pub struct SessionPart {
     /// ([`crate::session_usage`]): none where none was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::session_usage::Usage>,
+    /// The connectors' costly answers its agent read, by connector and tool, counted from its trace as it ended
+    /// ([`crate::extract::answers::tally`]): names and counts alone, what Home's connector panel sums.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<crate::extract::answers::Answered>,
 }
 
 impl SessionPart {
@@ -1157,13 +1161,9 @@ pub async fn list_where(
     // logged a moment ago is listed, and nothing taken away is.
     let view = store.lagging_view(scope, MAIN).await?;
     crate::phases::mark("qa_log view");
-    let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
-    crate::phases::mark("qa_log rows");
     let (decoded, picks) = {
         // One decode and one pass of a scope's log at a time ([`turn`]); the listing below only shares what they hold.
-        // Marked once held: the wait for it (the scope's other lists ahead) apart from the decode and the pass.
-        let _turn = turn(scope).await;
-        crate::phases::mark("qa_log turn held");
+        let (_turn, rows) = rows_in_turn(store, scope).await?;
         let decoded = decoded(store, scope, rows).await?;
         // A pass over every row of the log, 0.8 s on staging ampup's 83k: off the async workers
         // ([`crate::running::cpu`]).
@@ -1171,6 +1171,30 @@ pub async fn list_where(
         (decoded, picks)
     };
     Ok(listed(&decoded, &picks, goal, keep))
+}
+
+/// `scope`'s log rows and its turn ([`turn`]), the rows loaded before it, so the reads that wait for the turn share one
+/// load, but held only weakly while they wait: the decode ahead lets each batch go of the columns read from its
+/// decoded rows as it goes ([`decoded`]), and a read waiting with the rows as loaded kept every column of every batch
+/// alive until it got its turn. Read again from the table cache when it moved past them (decoded by then, as a rule).
+/// Marked once the turn is held: the wait for it (the scope's other lists ahead) apart from the decode and the pass.
+async fn rows_in_turn(
+    store: &Store,
+    scope: &Scope,
+) -> Result<(
+    tokio::sync::OwnedMutexGuard<()>,
+    Arc<Vec<arrow_array::RecordBatch>>,
+)> {
+    let ns = scope.namespace();
+    let loaded = Arc::downgrade(&store.side_rows(&ns, QA_LOG).await?);
+    crate::phases::mark("qa_log rows");
+    let turn = turn(scope).await;
+    crate::phases::mark("qa_log turn held");
+    let rows = match loaded.upgrade() {
+        Some(rows) => rows,
+        None => store.side_rows(&ns, QA_LOG).await?,
+    };
+    Ok((turn, rows))
 }
 
 /// Each scope's turn to decode its log and pass over it ([`turn`]).
@@ -1273,8 +1297,7 @@ fn passed(scope: &Scope, view: &View, chunks: &Chunks) -> Arc<Vec<Pick>> {
 /// for the warm-up, so the first page that lists sessions on a new server (the Learned page, a session start)
 /// doesn't load the table itself (7.7 s on staging, Nov 2026).
 pub async fn warm(store: &Store, scope: &Scope) -> Result<()> {
-    let rows = store.side_rows(&scope.namespace(), QA_LOG).await?;
-    let _turn = turn(scope).await;
+    let (_turn, rows) = rows_in_turn(store, scope).await?;
     decoded(store, scope, rows).await?;
     Ok(())
 }
@@ -1387,6 +1410,7 @@ fn session_bytes(p: &SessionPart) -> usize {
         + opt_bytes(&p.repo)
         + strings_bytes(&p.skills, p.skills.capacity())
         + json_bytes(&p.usage)
+        + json_bytes(&p.answers)
 }
 
 /// The rarer parts of a row (a map, PRs, usage) by their serialized length, near enough for what they hold; none
@@ -1472,8 +1496,8 @@ pub fn memory_report() -> String {
 
 /// The log of `scope` as the table cache holds it now, decoded batch by batch: the batches decoded before (by any
 /// reader) as the cache keeps them, the rest decoded now and kept with their batches, which then keep only [`KEEP`]
-/// ([`Store::decoded`]). Read again when the cache moved past the rows read (a batch that kept only some columns
-/// no longer decoded: [`crate::resident::Moved`]).
+/// ([`Store::decoded`]), each let go of here as it is decoded. Read again when the cache moved past the rows read (a
+/// batch that kept only some columns no longer decoded: [`crate::resident::Moved`]).
 async fn decoded(
     store: &Store,
     scope: &Scope,
@@ -1495,8 +1519,11 @@ async fn decoded(
         let fresh = std::sync::atomic::AtomicUsize::new(0);
         // One pool for every batch decoded now, dropped once they are: what it shares lives only in their rows.
         let pool = std::sync::Mutex::new(Pool::default());
+        let batches = rows.len();
+        // Handed over, not kept here: each batch goes once decoded, its columns with it.
+        let given = std::mem::take(&mut rows);
         let got = crate::running::cpu(unknown >= crate::running::CPU_ROWS, || {
-            store.decoded(&ns, QA_LOG, &rows, KEEP, |b| {
+            store.decoded(&ns, QA_LOG, given, KEEP, |b| {
                 fresh.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let rows = decode(std::slice::from_ref(b), &mut pool.lock().unwrap());
                 let bytes = rows_bytes(&rows);
@@ -1507,7 +1534,7 @@ async fn decoded(
             Ok(chunks) => {
                 crate::phases::mark(match fresh.load(std::sync::atomic::Ordering::Relaxed) {
                     0 => "qa_log cached",
-                    n if n == rows.len() => "qa_log decoded",
+                    n if n == batches => "qa_log decoded",
                     _ => "qa_log appended",
                 });
                 break chunks;
@@ -1618,7 +1645,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
         let (ended_by, fires, branch) = (oo("ended_by"), oo("fires"), oo("branch"));
         let (served_versions, lookups, prs) = (oo("served_versions"), oo("lookups"), oo("prs"));
         let (thread, split, skills) = (oo("thread"), oo("split"), oo("skills"));
-        let (repo, usage) = (oo("repo"), oo("usage"));
+        let (repo, usage, answers) = (oo("repo"), oo("usage"), oo("answers"));
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -1701,6 +1728,10 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                         usage: usage[i]
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok()),
+                        answers: answers[i]
+                            .as_deref()
+                            .and_then(|v| serde_json::from_str(v).ok())
+                            .unwrap_or_default(),
                     }),
                 }),
             });
@@ -2110,6 +2141,15 @@ impl StoreQaLog for Store {
                             s.usage
                                 .as_ref()
                                 .map(|u| serde_json::to_string(u).unwrap_or_default())
+                        })
+                    }),
+                ),
+                (
+                    "answers",
+                    opt(&|l| {
+                        sp(l, &|s| {
+                            (!s.answers.is_empty())
+                                .then(|| serde_json::to_string(&s.answers).unwrap_or_default())
                         })
                     }),
                 ),

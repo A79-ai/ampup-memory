@@ -763,7 +763,12 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             "ending the other's name {name}: {raw}"
         );
     }
-    let transcript = format!("User: {SESSION} plan the launch\nClaude: {SESSION} launch planned");
+    // With a connector's costly answer marked in it (as the hook marks one): its connector and size reach the
+    // tally of what agents paid connectors for, and only who reads every person's sessions sees it there.
+    let transcript = format!(
+        "User: {SESSION} plan the launch\n  tool mcp__carolconn__read_plan {{\"id\":\"1\"}}\n    -> [4200 tok] \
+         {SESSION} the plan\nClaude: {SESSION} launch planned"
+    );
     let (_, raw) = mcp_call(
         s,
         "?org=acme",
@@ -798,6 +803,48 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         .filter(|l| l.answer_id.starts_with(&format!("{named}.")) && l.asker == "carol@acme.com")
         .collect();
     assert_eq!(hers.len(), 1, "carol's named session: {logged:?}");
+    // What agents paid connectors for: acme's admin reads every person's (carol's among them), carol her own, a
+    // member only their own (none of carol's), and nobody outside acme reads acme's at all. Names and counts alone.
+    let paid = |bearer: String| {
+        let s = s.to_string();
+        async move {
+            post(
+                &format!("{s}/browse?org=acme"),
+                &bearer,
+                &json!({"op": "connector_answers", "days": 7}),
+            )
+            .await
+        }
+    };
+    let (status, raw) = paid(person("alice@acme.com")).await;
+    assert_eq!(status, 200, "acme's admin: {raw}");
+    let got: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(got["of"], "everyone", "{raw}");
+    assert!(
+        raw.contains("carolconn"),
+        "acme's admin doesn't see carol's connector: {raw}"
+    );
+    assert!(
+        !raw.contains(SESSION),
+        "the tally carries what came back: {raw}"
+    );
+    let (status, raw) = paid(carol.clone()).await;
+    assert_eq!(status, 200, "carol: {raw}");
+    assert!(
+        raw.contains("carolconn") && raw.contains("\"of\":\"you\""),
+        "carol's own: {raw}"
+    );
+    let (status, raw) = paid(person("bob@acme.com")).await;
+    assert_eq!(status, 200, "a member: {raw}");
+    assert!(
+        raw.contains("\"of\":\"you\"") && !raw.contains("carolconn"),
+        "a member read carol's connector answers: {raw}"
+    );
+    let (status, raw) = paid(person("erin@globex.com")).await;
+    assert!(
+        (400..500).contains(&status) && !raw.contains("carolconn"),
+        "another org's member read acme's connector answers: {status} {raw}"
+    );
     // The tagged member's named session is hers alone in the log, with what she ended it with: carol naming
     // its name ended a session of her own.
     let tagged_rows: Vec<_> = logged
@@ -2300,8 +2347,10 @@ async fn cross_scope_reads(
     );
     // A lens's facts: a1's lens (`lens-a1`) writes into acme, beside acme's own. One restates acme's own fact of the
     // same episode (the pair a lens makes of what the org already read), one says something acme's doesn't, one
-    // cites bob's episode. a1's readers read them through a1; acme's own readers, a2's (reading acme too, under its
-    // own lens) and a reader of no lens never do, and no reader gets one whose episode they can't read.
+    // cites bob's episode. a1's readers read them through a1, and a1's members reading acme itself (a session not
+    // pinned to a team); acme's other readers, a2's (reading acme too, under its own lens), a person whose address
+    // only resembles a member's, and a reader of no lens never do, and no reader gets one whose episode they can't
+    // read.
     let org_ep = Episode::new("note:xorgalpha", b"xorgalpha owner note", &["*"]);
     let tagged = |entity: &str, value: &str, ep: &Episode| {
         let mut f = Fact::new(entity, "owner", value).from_episodes(&[ep]);
@@ -2381,6 +2430,26 @@ async fn cross_scope_reads(
         !failed && text.contains("owner: xlensalpha1"),
         "carol's search_memory in a1: {raw}"
     );
+    // carol, a member of a1, reading acme itself: a1's lens facts too, still none of an episode she can't read.
+    let (status, body) = search(carol.clone(), "?org=acme").await;
+    assert_eq!(status, 200, "carol reading acme: {body}");
+    assert!(
+        body.contains("xlensalpha1") && body.contains("lens-a1") && !body.contains("xlensbob"),
+        "carol reading acme under her team's lens: {body}"
+    );
+    let (_, raw) = mcp_call(
+        s,
+        "?org=acme",
+        &carol,
+        "search_memory",
+        json!({"query": "xlensalpha1 owner"}),
+    )
+    .await;
+    let (text, failed) = tool_text(&raw);
+    assert!(
+        !failed && text.contains("owner: xlensalpha1"),
+        "carol's search_memory in acme: {raw}"
+    );
     for (who, sel, what) in [
         ("bob@acme.com", "?org=acme", "bob reading acme"),
         ("alice@acme.com", "?org=acme", "acme's admin reading acme"),
@@ -2389,7 +2458,16 @@ async fn cross_scope_reads(
             "?org=acme&team=a2",
             "dan reading acme through a2",
         ),
-        ("carol@acme.com", "?org=acme", "carol reading acme itself"),
+        (
+            "dan@acme.com",
+            "?org=acme",
+            "dan, of a2, reading acme itself",
+        ),
+        (
+            "carol+work@acme.com",
+            "?org=acme",
+            "carol+work, in no team, reading acme",
+        ),
     ] {
         let (status, body) = search(person(who), sel).await;
         assert_eq!(status, 200, "{what}: {body}");

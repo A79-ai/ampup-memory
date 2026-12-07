@@ -339,7 +339,7 @@ function diffLines(
 }
 
 /** How many lines a change adds and removes. */
-function counted(before: string, after: string) {
+export function counted(before: string, after: string) {
   const lines = diffLines(before, after);
   return {
     added: lines.filter((l) => l.kind === "+").length,
@@ -349,7 +349,13 @@ function counted(before: string, after: string) {
 }
 
 /** The diff, with long runs of unchanged lines folded to a few on each side of a change. */
-function Diff({ before, after }: { before: string; after: string }) {
+export function Diff({
+  before,
+  after,
+}: {
+  before: string;
+  after: string;
+}) {
   const lines = useMemo(() => diffLines(before, after), [before, after]);
   const CONTEXT = 3;
   const near = lines.map((_, i) =>

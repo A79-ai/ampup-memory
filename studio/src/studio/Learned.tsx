@@ -1,10 +1,12 @@
 import "./advice-page.css";
 import "./learned.css";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
 import { browse, call } from "../memory/api";
 import { ago, when } from "../memory/format";
 import { Icon } from "../memory/ui";
+import { Modal } from "../memory/modal";
+import { counted, Diff } from "../memory/repoSkills";
 import { useOption } from "../memory/hashOptions";
 import type { DocVersion, Selection } from "../memory/types";
 import { EVERYONE, RangeSeg, scopeText, useAdviceScope } from "./adviceScope";
@@ -976,6 +978,9 @@ const PERIODS: [Range, string][] = [
 const helpedShare = (l: Lesson) =>
   l.served_in.sessions ? l.served_in.helped / l.served_in.sessions : -1;
 
+/** Its readers' votes: 👍 less 👎. */
+const net = (l: Lesson) => (l.votes?.up ?? 0) - (l.votes?.down ?? 0);
+
 /** One row of choices, as a segmented control. */
 function Seg<T extends string | null>({
   label,
@@ -1110,7 +1115,7 @@ function SortFilter({
             <button
               className="ap-link ad-sf-clear"
               onClick={() => {
-                setSort("newest");
+                setSort("helpful");
                 setDesc(true);
                 setFilter("all");
                 setShow(null);
@@ -1550,47 +1555,153 @@ function editOf(edits: NoteEdit[], at: number): NoteEdit | undefined {
   return edits.find((e) => Math.abs(e.at - at) < 5_000_000);
 }
 
-function Diff({ sel, from, to }: { sel: Selection; from: string; to: string }) {
-  const [got, setGot] = useState<{
-    d?: ReturnType<typeof diffLines>;
+/** A version as History lists it: its episode, when it was written, and what wrote it. */
+type Version = {
+  id: string;
+  at: number;
+  n: number;
+  live: boolean;
+  what: string;
+  by?: string;
+  summary?: string;
+};
+
+/**
+ * One version, opened as the skills page opens one: what it changed from the one before it, or how it differs from
+ * the live one; one that isn't live may be put back.
+ */
+function VersionModal({
+  sel,
+  v,
+  before,
+  live,
+  canEdit,
+  onRestore,
+  onClose,
+}: {
+  sel: Selection;
+  v: Version;
+  before?: Version;
+  live: Version;
+  canEdit: boolean;
+  onRestore: (id: string, text: string, v: number) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [against, setAgainst] = useState<"previous" | "live">(
+    before ? "previous" : "live",
+  );
+  const [text, setText] = useState<{
+    v?: string;
+    before?: string;
+    live?: string;
     error?: unknown;
   } | null>(null);
+  const [busy, setBusy] = useState(false);
   useEffect(() => {
-    let live = true;
-    Promise.all([readVersion(sel, from), readVersion(sel, to)]).then(
-      ([a, b]) => live && setGot({ d: diffLines(a, b) }),
-      (error: unknown) => live && setGot({ error }),
+    let live_ = true;
+    Promise.all([
+      readVersion(sel, v.id),
+      before ? readVersion(sel, before.id) : Promise.resolve(""),
+      readVersion(sel, live.id),
+    ]).then(
+      ([a, b, c]) => live_ && setText({ v: a, before: b, live: c }),
+      (error: unknown) => live_ && setText({ error }),
     );
     return () => {
-      live = false;
+      live_ = false;
     };
-  }, [from, to]);
-  if (!got) return <p className="ap-muted ap-small">Reading both versions…</p>;
-  if (got.error)
-    return <p className="ap-error ap-small">{errorText(got.error)}</p>;
-  const changed = got.d!.filter((r) => r.op !== " ").length;
+  }, [v.id, before?.id, live.id]);
+  const n =
+    text?.v != null && before ? counted(text.before ?? "", text.v) : null;
+  // The dialog's styles are the skills page's, which hold inside `.memory`: the studio's pages sit outside it.
   return (
-    <pre className="ad-diff" aria-label="Changes from the version before">
-      {changed === 0
-        ? "The text didn't change."
-        : got.d!.map((r, i) => (
-            <span
-              key={i}
-              className={
-                r.op === "+" ? "add" : r.op === "-" ? "del" : undefined
-              }
-            >
-              {r.op} {r.line}
-              {"\n"}
+    <div className="memory ad-modal-host">
+      <Modal
+        title={`${v.what}${v.by ? ` by ${personLabel(v.by)}` : ""}`}
+        sub={
+          <>
+            <span>v{v.n}</span> · <span title={when(v.at)}>{ago(v.at)}</span>
+            {n && (
+              <>
+                {" "}
+                · <span className="rs-plus">+{n.added}</span>{" "}
+                <span className="rs-minus">−{n.removed}</span>
+              </>
+            )}
+            {v.live && <span className="ad-chip ad-chip-ok">Live</span>}
+          </>
+        }
+        onClose={onClose}
+        footer={
+          <>
+            <span className="muted rs-small rs-grow">
+              {v.summary ??
+                "Every version is kept: the live one is what agents are served."}
             </span>
-          ))}
-    </pre>
+            {canEdit && !v.live && (
+              <button
+                className="btn btn-primary"
+                disabled={busy || text?.v == null}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    await onRestore(v.id, text!.v!, v.n);
+                    onClose();
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                {busy ? "Restoring…" : `Restore v${v.n}`}
+              </button>
+            )}
+          </>
+        }
+      >
+        {!v.live && (
+          <div className="rs-tabs">
+            {before && (
+              <button
+                type="button"
+                className={`rs-tab ${against === "previous" ? "is-on" : ""}`}
+                onClick={() => setAgainst("previous")}
+              >
+                What it changed
+              </button>
+            )}
+            <button
+              type="button"
+              className={`rs-tab ${against === "live" ? "is-on" : ""}`}
+              onClick={() => setAgainst("live")}
+            >
+              Against the live version
+            </button>
+          </div>
+        )}
+        {!text ? (
+          <p className="ap-muted ap-small">Reading the versions…</p>
+        ) : text.error ? (
+          <p className="ap-error ap-small">{errorText(text.error)}</p>
+        ) : before || !v.live ? (
+          // Against the live version, read as "what restoring it would change": the live text, then this one.
+          <Diff
+            before={against === "previous" ? (text.before ?? "") : text.live!}
+            after={text.v!}
+          />
+        ) : (
+          <div className="ad-ver-text">
+            <NoteBody note={text.v!} />
+          </div>
+        )}
+      </Modal>
+    </div>
   );
 }
 
 /**
  * Every version of a note the reader may read, newest first: who made it (an edit by a person, or a rewrite from
- * runs), why, and what changed from the one before; one that can be changed may be put back.
+ * runs), why, and when; one opens to what it changed, and one that can be changed may be put back from there. A
+ * note always has its first version: where its history can't be read, the note itself is that one.
  */
 function History({
   sel,
@@ -1617,18 +1728,13 @@ function History({
     l.owner,
     l.note_id,
   ]);
-  const [got, setGot] = useState<{
-    key: string;
-    v?: DocVersion[];
-    error?: unknown;
-  } | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [got, setGot] = useState<{ key: string; v: DocVersion[] } | null>(null);
+  const [open, setOpen] = useState<number | null>(null);
   useEffect(() => {
     let live = true;
     browse<{ history?: DocVersion[] }>({ op: "ls", path }, sel).then(
       (r) => live && setGot({ key, v: r.history ?? [] }),
-      (error: unknown) => live && setGot({ key, error }),
+      () => live && setGot({ key, v: [] }),
     );
     return () => {
       live = false;
@@ -1636,127 +1742,96 @@ function History({
   }, [key]);
   const cur = got?.key === key ? got : null;
   if (!cur) return <p className="ap-muted ad-pad">Reading its versions…</p>;
-  const versions = cur.v ?? [];
-  if (cur.error || !versions.length)
-    return (
-      <p className="ap-muted ad-pad">
-        {l.written_by
-          ? `Written by an admin (${l.written_by.label})`
-          : `Learned from ${plural(l.learned_from.runs, "run")}`}
-        , {ago(l.learned_at)}. No earlier versions you may read.
-      </p>
-    );
+  const read = cur.v.length
+    ? cur.v
+    : [{ episode_id: l.note_id, occurred_at: l.learned_at, title: "" }];
   const edits = l.edits ?? [];
   const f = l.learned_from;
   const repo = seededRepo(l);
+  const versions: Version[] = read.map((v, i) => {
+    const n = read.length - i;
+    const e = editOf(edits, v.occurred_at);
+    // A version's text names it: one put back is the version it restores.
+    const restoredV =
+      e?.kind === "restored" && e.from && e.from !== v.episode_id
+        ? read.findIndex((x) => x.episode_id === e.from)
+        : -1;
+    const what = e
+      ? `${EDIT_VERB[e.kind] ?? "Edited"}${restoredV >= 0 ? ` v${read.length - restoredV}` : ""}${e.kind === "shared" && e.from ? ` from ${personLabel(e.from)}` : ""}`
+      : n === 1
+        ? repo
+          ? `Compiled from ${repo}'s docs`
+          : l.written_by && !f.runs
+            ? "Written by an admin"
+            : "Learned from runs"
+        : repo && !f.runs
+          ? `Recompiled from ${repo}'s docs`
+          : "Improved from runs";
+    return {
+      id: v.episode_id,
+      at: v.occurred_at,
+      n,
+      live: i === 0,
+      what,
+      by: e?.by,
+      summary:
+        e?.summary ||
+        (!e && n === 1 && f.runs
+          ? `From ${plural(f.runs, "run")}${f.right + f.wrong ? ` · ${f.right} went well, ${f.wrong} went wrong` : ""}`
+          : undefined),
+    };
+  });
+  const opened = open != null ? versions[open] : undefined;
   return (
-    <ol className="ad-timeline">
-      {versions.map((v, i) => {
-        const n = versions.length - i;
-        const e = editOf(edits, v.occurred_at);
-        const before = versions[i + 1];
-        const live = i === 0;
-        const what = e
-          ? `${EDIT_VERB[e.kind] ?? "Edited"}${e.kind === "shared" && e.from ? ` from ${personLabel(e.from)}` : ""}`
-          : n === 1
-            ? repo
-              ? "Compiled"
-              : l.written_by && !f.runs
-                ? "Written"
-                : "Learned"
-            : repo && !f.runs
-              ? "Recompiled"
-              : "Improved";
-        // A version's text names it: one put back is the version it restores, listed once, at the restore.
-        const restoredV =
-          e?.kind === "restored" && e.from && e.from !== v.episode_id
-            ? versions.findIndex((x) => x.episode_id === e.from)
-            : -1;
-        return (
-          <li key={v.episode_id} className={live ? "live" : undefined}>
+    <>
+      <ol className="ad-timeline">
+        {versions.map((v, i) => (
+          <li key={v.id} className={v.live ? "live" : undefined}>
             <span className="ad-tl-dot" aria-hidden />
-            <div className="ad-tl-body">
+            <button
+              className="ad-tl-body ad-tl-open"
+              onClick={() => setOpen(i)}
+              title="See what it changed"
+            >
               <div className="ad-tl-head">
                 <span className="ad-tl-what">
-                  {what}
-                  {restoredV >= 0 ? ` v${versions.length - restoredV}` : ""}
-                  {e ? (
+                  {v.what}
+                  {v.by ? (
                     <>
                       {" "}
-                      by <Person id={e.by} />
+                      by <Person id={v.by} />
                     </>
-                  ) : (
-                    <span className="ap-muted">
-                      {repo && !f.runs ? ` from ${repo}'s docs` : " from runs"}
-                    </span>
-                  )}
+                  ) : null}
                 </span>
-                <a
-                  className="ad-ver"
-                  href={`#/episode/${encodeURIComponent(v.episode_id)}`}
-                  title="Open this version"
-                >
-                  v{n}
-                </a>
-                {live && <span className="ad-chip ad-chip-ok">Live</span>}
-                <span
-                  className="ad-tl-when ap-muted"
-                  title={when(v.occurred_at)}
-                >
-                  {ago(v.occurred_at)}
+                <span className="ad-ver">v{v.n}</span>
+                {v.live && <span className="ad-chip ad-chip-ok">Live</span>}
+                <span className="ad-tl-when ap-muted" title={when(v.at)}>
+                  {ago(v.at)}
                 </span>
               </div>
-              {e?.summary ? (
-                <p className="ad-tl-sum">{e.summary}</p>
-              ) : !e && n === 1 && f.runs ? (
-                <p className="ad-tl-sum ap-muted">
-                  From {plural(f.runs, "run")}
-                  {f.right + f.wrong
-                    ? ` · ${f.right} went well, ${f.wrong} went wrong`
-                    : ""}
-                </p>
-              ) : null}
-              <div className="ad-tl-actions">
-                {before && (
-                  <button
-                    className="ap-link"
-                    aria-expanded={open === v.episode_id}
-                    onClick={() =>
-                      setOpen((o) => (o === v.episode_id ? null : v.episode_id))
-                    }
-                  >
-                    {open === v.episode_id ? "Hide changes" : "View changes"}
-                  </button>
-                )}
-                {canEdit && !live && (
-                  <button
-                    className="ap-link"
-                    disabled={busy !== null}
-                    onClick={async () => {
-                      setBusy(v.episode_id);
-                      try {
-                        await onRestore(
-                          v.episode_id,
-                          await readVersion(sel, v.episode_id),
-                          n,
-                        );
-                      } finally {
-                        setBusy(null);
-                      }
-                    }}
-                  >
-                    {busy === v.episode_id ? "Restoring…" : `Restore v${n}`}
-                  </button>
-                )}
-              </div>
-              {open === v.episode_id && before && (
-                <Diff sel={sel} from={before.episode_id} to={v.episode_id} />
-              )}
-            </div>
+              {v.summary && <p className="ad-tl-sum ap-muted">{v.summary}</p>}
+            </button>
           </li>
-        );
-      })}
-    </ol>
+        ))}
+      </ol>
+      {versions.length === 1 && (
+        <p className="ap-muted ap-small ad-pad">
+          Each time it is learned again or edited, the new version shows here
+          with what it changed.
+        </p>
+      )}
+      {opened && (
+        <VersionModal
+          sel={sel}
+          v={opened}
+          before={versions[open! + 1]}
+          live={versions[0]!}
+          canEdit={canEdit}
+          onRestore={onRestore}
+          onClose={() => setOpen(null)}
+        />
+      )}
+    </>
   );
 }
 
@@ -2114,6 +2189,112 @@ function Served({
   );
 }
 
+/** Who said how a run went, as the Learned from table's "Graded by" names it. */
+const GRADER: Record<SaidBy, string> = {
+  person: "Person",
+  pr: "Its PR",
+  reward: "Reward",
+  judge: "Model",
+  none: "—",
+  unknown: "—",
+};
+
+/** How a run went, as a chip: went well, went wrong, still open, or unclear. */
+function OutcomeChip({ outcome }: { outcome: Outcome }) {
+  const g = good(outcome);
+  return g === true ? (
+    <span className="ad-chip ad-chip-ok">Went well</span>
+  ) : g === false ? (
+    <span className="ad-chip ad-chip-bad">Went wrong</span>
+  ) : outcome === "open" ? (
+    <span className="ad-chip">Still open</span>
+  ) : (
+    <span className="ap-muted ap-small">Unclear</span>
+  );
+}
+
+/** The runs a note was learned from, as a table: the request, whose, how it went, who said so, and when. */
+function LearnedFrom({
+  l,
+  me,
+  days,
+  onTrace,
+}: {
+  l: Lesson;
+  me: string;
+  days: number | null;
+  onTrace: (id: string) => void;
+}) {
+  const f = l.learned_from;
+  const rows = f.trail;
+  const left = f.more + (f.cut ?? 0);
+  return (
+    <div className="ad-served">
+      {rows.length ? (
+        <table className="ad-table">
+          <thead>
+            <tr>
+              <th>Session</th>
+              <th>Person</th>
+              <th>Outcome</th>
+              <th>Graded by</th>
+              <th className="ad-num">When</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.id}>
+                <td>
+                  <button
+                    className="ap-link ad-q"
+                    onClick={() => onTrace(r.id)}
+                    title={r.question}
+                  >
+                    {r.question || r.id.slice(0, 12)}
+                  </button>
+                  {r.runs > 1 && (
+                    <span className="ap-muted ap-small">
+                      {" "}
+                      · {r.right} right, {r.wrong} wrong of {r.runs} requests
+                    </span>
+                  )}
+                </td>
+                <td>
+                  <Person id={r.user} you={same(r.user, me)} />
+                </td>
+                <td>
+                  <OutcomeChip outcome={r.outcome} />
+                </td>
+                <td className="ap-muted">{GRADER[r.by] ?? "—"}</td>
+                <td className="ad-num ap-muted" title={when(r.at)}>
+                  {ago(r.at)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="ap-muted ad-pad">
+          {days
+            ? `No runs in the last ${days} days.`
+            : "No runs left in the log."}
+        </p>
+      )}
+      {(left > 0 || f.hidden > 0) && (
+        <p className="ap-muted ap-small ad-pad">
+          {plural(f.runs, "run")} in total.
+          {left > 0
+            ? ` ${plural(left, "older run")} ${left === 1 ? "is" : "are"} counted but not listed.`
+            : ""}
+          {f.hidden > 0
+            ? ` ${plural(f.hidden, "run")} by other people ${f.hidden === 1 ? "is" : "are"} counted, not listed.`
+            : ""}
+        </p>
+      )}
+    </div>
+  );
+}
+
 type DetailTab = "overview" | "learned" | "served" | "history";
 
 function Detail({
@@ -2327,7 +2508,7 @@ function Detail({
             {(!mine || own) && <Helpful key={l.note_id} sel={sel} l={l} />}
             {canEdit && (
               <button className="ad-ghost" onClick={() => setEditing(true)}>
-                <span aria-hidden>✎</span> Edit
+                <Icon name="edit" size={14} /> Edit
               </button>
             )}
             {toRatify ? (
@@ -2416,38 +2597,7 @@ function Detail({
               <CompiledFrom key={id} sel={sel} l={l} repo={repo} me={me} />
             )}
             {tab === "learned" && (!repo || f.runs > 0) && (
-              <Trail
-                title={
-                  l.written_by ? "Runs of this kind of task" : "Learned from"
-                }
-                summary={
-                  <>
-                    {plural(f.runs, "run")}
-                    {f.people > 1 ? ` · ${f.people} people` : ""}
-                    {f.runs ? ` · ${f.right} right, ${f.wrong} wrong` : ""}
-                  </>
-                }
-                dots={{
-                  ok: f.right,
-                  bad: f.wrong,
-                  other: f.runs - f.right - f.wrong,
-                }}
-                rows={f.trail}
-                hidden={
-                  f.hidden
-                    ? `+ ${plural(f.hidden, "run")} by other people (counted, not listed)`
-                    : null
-                }
-                more={f.more + (f.cut ?? 0)}
-                empty={
-                  days
-                    ? `No runs in the last ${days} days.`
-                    : "No runs left in the log."
-                }
-                render={(e) => (
-                  <FromRow key={e.id} e={e} me={me} onTrace={onTrace} />
-                )}
-              />
+              <LearnedFrom l={l} me={me} days={days} onTrace={onTrace} />
             )}
             {tab === "served" && (
               <Served l={l} me={me} days={days} onTrace={onTrace} />
@@ -2466,6 +2616,55 @@ function Detail({
       )}
     </article>
   );
+}
+
+/**
+ * The space a page keeps under the split: the bottom padding, border and margin of it and of everything it sits in,
+ * and whatever follows it there.
+ */
+function below(el: HTMLElement): number {
+  let n = 0;
+  for (
+    let e: HTMLElement | null = el;
+    e && e !== document.body;
+    e = e.parentElement
+  ) {
+    const cs = getComputedStyle(e);
+    n += parseFloat(cs.marginBottom) || 0;
+    if (e !== el)
+      n +=
+        (parseFloat(cs.paddingBottom) || 0) +
+        (parseFloat(cs.borderBottomWidth) || 0);
+    for (let s = e.nextElementSibling; s; s = s.nextElementSibling)
+      if (
+        getComputedStyle(s).position !== "fixed" &&
+        getComputedStyle(s).position !== "absolute"
+      )
+        n += (s as HTMLElement).offsetHeight;
+  }
+  return n;
+}
+
+function useFill(ref: React.RefObject<HTMLDivElement | null>, on: boolean) {
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || !on) return;
+    const fit = () => {
+      const top = el.getBoundingClientRect().top + window.scrollY;
+      el.style.setProperty(
+        "--ad-fill",
+        `${Math.max(420, window.innerHeight - top - below(el))}px`,
+      );
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
+    if (el.parentElement) ro.observe(el.parentElement);
+    window.addEventListener("resize", fit);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", fit);
+    };
+  }, [on]);
 }
 
 /**
@@ -2495,7 +2694,7 @@ export function Learned({
   const [show, setShow] = useOption("show");
   const showAs = show === "mine" && person ? person : show;
   const [query, setQuery] = useState("");
-  const [sort, setSort] = useState<SortBy>("newest");
+  const [sort, setSort] = useState<SortBy>("helpful");
   const [desc, setDesc] = useState(true);
   const [filter, setFilter] = useState<Filter>("all");
   const [listOnly, setListOnly] = useState(!lesson);
@@ -2582,6 +2781,7 @@ export function Learned({
       served: (a, b) => b.served_in.sessions - a.served_in.sessions,
       helpful: (a, b) =>
         helpedShare(b) - helpedShare(a) ||
+        net(b) - net(a) ||
         b.served_in.sessions - a.served_in.sessions,
     };
     const way = desc ? 1 : -1;
@@ -2610,6 +2810,11 @@ export function Learned({
       { lessons: 0, runs: 0, sessions: 0, helped: 0 },
     );
   const review = all.filter(needsReview).length;
+  const split = useRef<HTMLDivElement>(null);
+  useFill(
+    split,
+    !!v && !cur?.error && (groups.some((g) => g.lessons > 0) || all.length > 0),
+  );
   const span = days ? `in ${days} days` : "in all";
 
   const tooOld =
@@ -2691,7 +2896,10 @@ export function Learned({
               </dd>
             </div>
           </dl>
-          <div className={`ad-split${picked && !listOnly ? " picked" : ""}`}>
+          <div
+            ref={split}
+            className={`ad-split ad-fill${picked && !listOnly ? " picked" : ""}`}
+          >
             <aside className="ad-list" aria-label="Advice">
               <div className="ad-tools">
                 <label className="ad-search">
