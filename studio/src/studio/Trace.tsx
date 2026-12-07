@@ -222,6 +222,42 @@ function wentOf(c: Conversation): { label: string; tone: "ok" | "bad" | "quiet";
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
+/** Whether a step is the agent asking memory for advice itself (`get_advice`). */
+const isAdviceCall = (s: Step) => !!s.tool && shortTool(s.tool) === "get_advice" && s.kind !== "error";
+
+/** A string field of a call's arguments, read even where the trace cut the JSON short. */
+function argOf(text: string, name: string): string | undefined {
+  try {
+    const v = (JSON.parse(text) as Record<string, unknown>)[name];
+    if (typeof v === "string") return v;
+  } catch {
+    // Cut short: read the field itself.
+  }
+  const m = new RegExp(`"${name}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`).exec(text);
+  return m?.[1]?.replace(/\\(["\\/])/g, "$1").replace(/\\n/g, " ");
+}
+
+/** What a `get_advice` call asked and came back with: the note its answer names (`Situation: \`<key>\``). */
+function adviceCall(s: Step): { question?: string; moment?: string; key?: string; empty: boolean } {
+  const r = s.result ?? "";
+  const key = /Situation:\s*`([^`]+)`/.exec(r)?.[1];
+  return {
+    question: argOf(s.text, "question") ?? argOf(s.text, "task"),
+    moment: argOf(s.text, "moment"),
+    key,
+    empty: !key && (!r.trim() || /no advice|nothing (?:fit|to serve)/i.test(r)),
+  };
+}
+
+/** When in its work the agent asked, as `get_advice`'s `moment` names it. */
+const MOMENT: Record<string, string> = {
+  start: "at the start of its task",
+  fork: "at a fork in its work",
+  stuck: "when it was stuck",
+  done: "before saying it was done",
+  next: "between steps",
+};
+
 /** A reply, cut to its first lines until opened. */
 function Reply({ text }: { text: string }) {
   const long = text.length > LONG;
@@ -273,6 +309,68 @@ function Steps({
         <span aria-hidden="true">{open ? "Hide ▴" : "Show ▾"}</span>
       </button>
       {open && <ol className="st-steps">{idx.map(render)}</ol>}
+    </div>
+  );
+}
+
+/** The agent asking memory for advice itself (`get_advice`): what it asked, when, and the advice it got back. */
+function AskedFor({
+  s,
+  n,
+  who,
+  verdicts,
+  served,
+  onAdvice,
+  lessonOf,
+  raw,
+}: {
+  s: Step;
+  n: number;
+  who: string;
+  verdicts?: Record<string, { helped?: boolean | null; applied?: boolean | null; why?: string }>;
+  served: string[];
+  onAdvice?: (note: string) => void;
+  lessonOf: (k: string) => string;
+  raw: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const a = adviceCall(s);
+  const v = a.key && served.includes(a.key) ? verdictOf(verdicts?.[a.key]) : null;
+  return (
+    <div className="tr-asked" id={`st-step-${n}`}>
+      <div className="tr-asked-head">
+        <span>
+          <span className="tr-given-dot" aria-hidden="true" />
+          <b>Asked memory for advice</b>
+          {a.moment && MOMENT[a.moment] && <span className="tr-muted"> {MOMENT[a.moment]}</span>}
+        </span>
+        <button className="tr-link tr-quiet tr-small" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? "Hide the call ▴" : "The call ▾"}
+        </button>
+      </div>
+      {a.question && <div className="tr-asked-q">&ldquo;{a.question}&rdquo;</div>}
+      <div className="tr-asked-got">
+        {a.key ? (
+          <>
+            Got: <b>{noteName(a.key)}</b>
+            <span className="tr-muted">
+              {" · "}
+              {a.key.startsWith("mine:") ? `${who.split("@")[0]}'s own` : "team advice"}
+            </span>{" "}
+            {v && <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>}{" "}
+            {onAdvice && (
+              <button className="tr-link" onClick={() => onAdvice(lessonOf(a.key!))}>
+                Open advice →
+              </button>
+            )}
+          </>
+        ) : a.empty ? (
+          <span className="tr-muted">Got nothing: no advice fit what it asked.</span>
+        ) : (
+          <span className="tr-muted">{(s.result ?? "").slice(0, 200)}</span>
+        )}
+      </div>
+      {open && <ol className="st-steps">{raw}</ol>}
     </div>
   );
 }
@@ -396,11 +494,12 @@ export function Trace({
     });
 
   /** A turn's steps after its ask: each reply on its own, each run of other steps as one fold (keyed by its first). */
-  const pieces = (t: Turn): ({ reply: number } | { run: number[] })[] => {
-    const out: ({ reply: number } | { run: number[] })[] = [];
+  const pieces = (t: Turn): ({ reply: number } | { asked: number } | { run: number[] })[] => {
+    const out: ({ reply: number } | { asked: number } | { run: number[] })[] = [];
     for (const i of t.steps) {
       const s = all[i]!;
       if (s.kind === "assistant" && !s.tool) out.push({ reply: i });
+      else if (isAdviceCall(s)) out.push({ asked: i });
       else {
         const last = out[out.length - 1];
         if (last && "run" in last) last.run.push(i);
@@ -475,10 +574,11 @@ export function Trace({
     c.session?.ended_at && c.session.ended_at > c.asked_at
       ? Math.max(1, Math.round((c.session.ended_at - c.asked_at) / 60_000_000))
       : null;
-  // The advice each turn was given, by the turn's first step. The transcript keeps no times, but the lookups do,
-  // in order: each message's lookup (`prompt`) belongs to the next message, and a later one (a step, a fork, done)
-  // to the turn under way when it ran. A note served with no lookup to place it (an older session, or handed at
-  // the start) is the first turn's, and one the transcript names is the turn's that names it.
+  // The advice each turn was given, by the turn's first step. A hook routes advice on a session's first message
+  // only, so its lookups (`prompt`, and `start` with no message yet) are the first turn's. The agent's own call
+  // (`get_advice` in the transcript) is the turn's that holds it, and a note the transcript names is that turn's. A
+  // hook's later steps (`next`, a tool's step) re-read the served note somewhere in the work: they keep no step to
+  // place them by, so they're counted, not placed. A note served with nothing to place it is the first turn's.
   const givenIn = new Map<number, string[]>();
   const give = (turn: number | undefined, k: string) => {
     if (turn == null) return;
@@ -487,23 +587,35 @@ export function Trace({
   };
   const own = segments.find((g) => g.part.id === id);
   const ownTurns = own ? turns(all, own.from, own.to) : [];
-  const asks = ownTurns.filter((t) => t.ask != null).map((t) => t.ask!);
   const firstOf = (t: Turn) => t.ask ?? t.steps[0]!;
-  const firstTurn = ownTurns[0] ? firstOf(ownTurns[0]) : undefined;
+  const turnOf = (i: number) =>
+    ownTurns.find((t) => i >= firstOf(t) && i <= (t.steps[t.steps.length - 1] ?? firstOf(t)));
+  const firstAsk = ownTurns.find((t) => t.ask != null) ?? ownTurns[0];
+  const firstTurn = firstAsk ? firstOf(firstAsk) : undefined;
   const placed = new Set<string>();
-  let at = -1;
-  for (const l of [...(c?.session?.lookups ?? [])].sort((a, b) => a.at - b.at)) {
-    if (l.moment === "prompt") at = Math.min(at + 1, asks.length - 1);
-    const turn = at >= 0 ? asks[at] : firstTurn;
-    if (l.key && GIVEN.has(l.outcome)) {
-      give(turn, l.key);
+  let laterSteps = 0;
+  for (const l of c?.session?.lookups ?? []) {
+    if (!l.key || !GIVEN.has(l.outcome)) continue;
+    if (l.moment === "prompt" || l.moment === "start") {
+      give(firstTurn, l.key);
       placed.add(l.key);
-    }
+    } else if (l.moment !== "agent") laterSteps++;
   }
+  for (const g of segments)
+    for (let i = g.from; i < g.to; i++) {
+      const s = all[i]!;
+      if (!isAdviceCall(s)) continue;
+      const t = turns(all, g.from, g.to).find(
+        (t) => i >= firstOf(t) && i <= (t.steps[t.steps.length - 1] ?? firstOf(t)),
+      );
+      const k = adviceCall(s).key ?? "get_advice";
+      if (t) give(firstOf(t), k);
+      placed.add(k);
+    }
   for (const k of served) {
     const where = mentions(all, k);
     for (const i of where) {
-      const t = ownTurns.find((t) => i >= firstOf(t) && i <= (t.steps[t.steps.length - 1] ?? firstOf(t)));
+      const t = turnOf(i);
       if (t) give(firstOf(t), k);
     }
     if (!placed.has(k) && !where.length) give(firstTurn, k);
@@ -545,6 +657,9 @@ export function Trace({
           const lo = firstOf(t);
           const ask = t.ask != null ? all[t.ask]! : null;
           const notes = givenIn.get(lo) ?? [];
+          // The notes the turn was given that its own `get_advice` blocks don't already show.
+          const askedKeys = pieces(t).flatMap((p) => ("asked" in p ? [adviceCall(all[p.asked]!).key] : []));
+          const marked = notes.filter((k) => k !== "get_advice" && !askedKeys.includes(k));
           const who = ask
             ? ask.label === "User" || !ask.label
               ? c.user.split("@")[0]
@@ -596,9 +711,9 @@ export function Trace({
                 </div>
               )}
               {ask && <div className="tr-ask">{ask.text}</div>}
-              {notes.length > 0 && (
+              {marked.length > 0 && (
                 <ul className="tr-given">
-                  {notes.map((k) => {
+                  {marked.map((k) => {
                     const v = verdictOf(verdicts?.notes?.[k]);
                     return (
                       <li key={k}>
@@ -617,7 +732,19 @@ export function Trace({
                 </ul>
               )}
               {pieces(t).map((p) =>
-                "reply" in p ? (
+                "asked" in p ? (
+                  <AskedFor
+                    key={p.asked}
+                    s={all[p.asked]!}
+                    n={p.asked + 1}
+                    who={c.user}
+                    verdicts={verdicts?.notes}
+                    served={served}
+                    onAdvice={onAdvice}
+                    lessonOf={lessonOf}
+                    raw={stepRow(p.asked)}
+                  />
+                ) : "reply" in p ? (
                   <div key={p.reply} id={`st-step-${p.reply + 1}`}>
                     <div className="tr-who tr-who-claude">{all[p.reply]!.label || "Claude"}</div>
                     <Reply text={all[p.reply]!.text} />
@@ -731,6 +858,12 @@ export function Trace({
           {(c.session?.withheld?.length ?? 0) > 0 && (
             <p className="tr-muted tr-small">
               Withheld to compare: {c.session!.withheld!.map(noteName).join(", ")}.
+            </p>
+          )}
+          {laterSteps > 0 && (
+            <p className="tr-muted tr-small">
+              Later in the work, hooks handed on lines of the advice{" "}
+              {laterSteps === 1 ? "once" : `${laterSteps} times`}.
             </p>
           )}
           <p className="tr-muted tr-small tr-foot">

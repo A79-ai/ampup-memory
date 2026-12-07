@@ -306,3 +306,28 @@
   margin-right: 8px;
   vertical-align: 1px;
 }
+.tr-asked {
+  margin: 10px 0;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--ok) 35%, var(--line));
+  border-radius: var(--radius, 8px);
+  background: color-mix(in srgb, var(--ok) 5%, transparent);
+  font-size: 13px;
+}
+.tr-asked-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.tr-asked-q {
+  margin-top: 4px;
+  font-family: Georgia, "Times New Roman", serif;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.tr-asked-got {
+  margin-top: 6px;
+}
+.tr-asked .st-steps {
+  margin-top: 8px;
+}
