@@ -168,6 +168,77 @@
     flex-direction: column;
     gap: var(--s2);
   }
+  /* Under $1 the figure is a muted placeholder, not a number. */
+  .hm-n-pending {
+    color: var(--faint);
+  }
+  .hm-label-tip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--s2);
+  }
+  /* The info button and its card (placed by InfoTip, fixed to the viewport). */
+  .hm-info {
+    position: relative;
+    display: inline-flex;
+    text-transform: none;
+    letter-spacing: normal;
+  }
+  .hm-info-btn {
+    display: inline-grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    margin: -4px 0;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .hm-info-btn:hover,
+  .hm-info-btn[aria-expanded="true"] {
+    color: var(--ink);
+    background: var(--line);
+  }
+  .hm-info-btn:focus-visible {
+    outline: none;
+    box-shadow: var(--focus);
+  }
+  .hm-pop {
+    position: fixed;
+    z-index: 50;
+    display: block;
+    width: 300px;
+    max-width: calc(100vw - 48px);
+    padding: var(--s4);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    background: var(--surface);
+    box-shadow: var(--shadow-lg);
+    box-sizing: border-box;
+    font-family: var(--font);
+    font-size: var(--t-sm);
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .hm-pop p {
+    margin: var(--s3) 0 0;
+  }
+  .hm-pop-rows {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: var(--s1) var(--s4);
+    margin: 0;
+  }
+  .hm-pop-rows dd {
+    margin: 0;
+    color: var(--ink);
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+  }
   /* Two panels under the figures: where this week's facts came from, and the sources by their newest. */
   .hm-panels {
     display: grid;

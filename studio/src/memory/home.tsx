@@ -1,5 +1,5 @@
 import "./home.css";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, browse, call } from "./api";
 import { ago, when } from "./format";
 import { appliedSaid, DreamSaid, dreamState } from "./review";
@@ -803,44 +803,139 @@ function usd(n: number): string {
  * What reuse saved in the window: the episodes agents didn't read again because memory served them facts, at a
  * reading model's input list price. An estimate, said so beside it; a hook's recall apart.
  */
+/** Below this, the figure is too small to mean much: the panel says it's still adding up instead. */
+const SHOWN_FROM_USD = 1;
+
 function Saved({ r }: { r: Reuse }) {
   const a = r.asked;
-  const how =
-    `An estimate: each episode a served fact came from, counted once per person and day, priced as ${r.read_as} ` +
-    `would read it at list price. Not a comparison with sessions without memory.`;
+  const usdOk = a.reread_usd != null && a.reread_usd >= SHOWN_FROM_USD;
   return (
-    <section className="hm-panel hm-saved" aria-labelledby="hm-saved" title={how}>
+    <section className="hm-panel hm-saved" aria-labelledby="hm-saved">
       <h2 className="hm-panel-h" id="hm-saved">
         Saved by reuse
-        <span className="hm-when">last {r.days} days · estimate</span>
+        <span className="hm-when">last {r.days} days</span>
       </h2>
       {a.reads === 0 ? (
         <p className="hm-quiet-line">No agent has been served facts yet: once they are, what that saved shows here</p>
       ) : (
-        <>
-          <div className="hm-saved-fig">
-            <span className="hm-stat-label">Re-reading avoided</span>
-            <span className="hm-n">{a.reread_usd == null ? "\u2014" : usd(a.reread_usd)}</span>
-            <span className="hm-note">
-              {a.reread_tokens.toLocaleString()} tokens across {a.episode_uses.toLocaleString()} reads of{" "}
-              {a.episodes.toLocaleString()} {a.episodes === 1 ? "episode" : "episodes"}, from {a.reads.toLocaleString()}{" "}
-              {a.reads === 1 ? "search" : "searches"}
-            </span>
-          </div>
-          {a.unsized_uses > 0 && (
-            <p className="hm-foot">
-              {a.unsized_uses.toLocaleString()} more {a.unsized_uses === 1 ? "read" : "reads"} of episodes this
-              estimate couldn&rsquo;t size: left out.
-            </p>
+        <div className="hm-saved-fig">
+          <span className="hm-stat-label hm-label-tip">
+            Re-reading avoided
+            <InfoTip label="How re-reading avoided is worked out">
+              <dl className="hm-pop-rows">
+                <dt>Tokens not re-read</dt>
+                <dd>{a.reread_tokens.toLocaleString()}</dd>
+                <dt>Episode reads</dt>
+                <dd>{a.episode_uses.toLocaleString()}</dd>
+                <dt>Episodes</dt>
+                <dd>{a.episodes.toLocaleString()}</dd>
+                <dt>Searches</dt>
+                <dd>{a.reads.toLocaleString()}</dd>
+              </dl>
+              <p>
+                Each episode a served fact came from, counted once per person a day, at {r.read_as}&rsquo;s list
+                price. An estimate, not a comparison with sessions without memory.
+              </p>
+              {a.unsized_uses > 0 && (
+                <p>
+                  {a.unsized_uses.toLocaleString()} unsized {a.unsized_uses === 1 ? "read" : "reads"} left out.
+                </p>
+              )}
+              {r.recall.reads > 0 && (
+                <p>Hooks also recalled {r.recall.facts_served.toLocaleString()} facts unasked; not counted.</p>
+              )}
+            </InfoTip>
+          </span>
+          {usdOk ? (
+            <span className="hm-n">{usd(a.reread_usd!)}</span>
+          ) : (
+            <>
+              <span className="hm-n hm-n-pending">Under ${SHOWN_FROM_USD}</span>
+              <span className="hm-note">Shows once reuse has saved ${SHOWN_FROM_USD}</span>
+            </>
           )}
-          {r.recall.reads > 0 && (
-            <p className="hm-foot">
-              Hooks also recalled {r.recall.facts_served.toLocaleString()} facts unasked; not counted as saved.
-            </p>
-          )}
-        </>
+        </div>
       )}
     </section>
+  );
+}
+
+/**
+ * An info button that opens a small card of detail (the toggletip pattern): hover or focus shows it, a click pins
+ * it, Escape or a click elsewhere closes it. Its content is announced when it opens.
+ */
+function InfoTip({ label, children }: { label: string; children: React.ReactNode }) {
+  const [hover, setHover] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const [at, setAt] = useState<React.CSSProperties>({});
+  const ref = useRef<HTMLSpanElement>(null);
+  const open = hover || pinned;
+  // Fixed to the viewport, so a scrolling panel never clips it: under the button, or above it when there's no room.
+  useLayoutEffect(() => {
+    if (!open || !ref.current) return;
+    const b = ref.current.getBoundingClientRect();
+    const left = Math.max(8, Math.min(b.left - 8, window.innerWidth - 308));
+    setAt(
+      window.innerHeight - b.bottom > 260
+        ? { position: "fixed", left, top: b.bottom + 8 }
+        : { position: "fixed", left, bottom: window.innerHeight - b.top + 8 },
+    );
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: Event) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) {
+        setPinned(false);
+        setHover(false);
+      }
+    };
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setPinned(false);
+        setHover(false);
+      }
+    };
+    const close = () => {
+      setPinned(false);
+      setHover(false);
+    };
+    document.addEventListener("pointerdown", away);
+    document.addEventListener("keydown", esc);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("pointerdown", away);
+      document.removeEventListener("keydown", esc);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+    };
+  }, [open]);
+  return (
+    <span
+      className="hm-info"
+      ref={ref}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+    >
+      <button
+        type="button"
+        className="hm-info-btn"
+        aria-label={label}
+        aria-expanded={open}
+        onClick={() => setPinned((p) => !p)}
+        onFocus={() => setHover(true)}
+        onBlur={() => setHover(false)}
+      >
+        <Icon name="info" size={14} />
+      </button>
+      <span role="status" className="hm-info-live">
+        {open && (
+          <span className="hm-pop" style={at}>
+            {children}
+          </span>
+        )}
+      </span>
+    </span>
   );
 }
 
