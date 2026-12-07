@@ -54,8 +54,10 @@ pub const FACT_CHOICES: [(&str, &str); 6] = [
     ),
     (
         "action",
-        "It says what the agent or person did, tried or plans to do next (a task, a step, a to-do), not something \
-         about the system, the work or the people in it. The steps of a job done again are a procedure: a fact.",
+        "It says what the agent or person did, tried or plans to do next (a task, a step, a to-do, what the work \
+         waits on before it goes on, what to check or verify next), not something about the system, the work or \
+         the people in it. A next step from a session is its own plan. The steps of a job done again are a \
+         procedure: a fact.",
     ),
     (
         "low_value",
@@ -105,6 +107,8 @@ to Nov 12\" (transient)\n\
 - \"PR 812 is titled Add search\", \"PR 812 merged on 2026-12-07\" (transient: a pull request's title and \
 date)\n\
 - \"The agent grepped for the markers\", \"next: add the URL box and open a PR\" (action)\n\
+- \"staging (next step): the memory limit change waits until a pod has run real deletes\", \"verify the new code \
+on the dev host\" (action: the session's own plan)\n\
 - \"Northwind's email asking for the questionnaire arrived this morning\" (transient: one event)\n\
 - \"GMAIL_FETCH_EMAILS fetches Gmail emails with a search query\" (low_value: a tool's name for its obvious job)\n\
 - \"The doc says Q3 targets are 40 accounts\" (low_value: content the agent was handed)\n\
@@ -235,15 +239,18 @@ fn judge(ex: &Extractor) -> Option<Judge> {
     }
 }
 
-/// A fact as one line: what it is about, then what it says.
+/// A fact as one line: what it is about and what it was written down as (`next step`), then what it says. The
+/// predicate is what tells a plan from a rule: "The 8Gi change waits for a pod to run real deletes" written as a
+/// next step is the session's own plan.
 fn line(f: &Fact) -> String {
     let about = f
         .entity
         .split_once(':')
         .map_or(f.entity.as_str(), |(_, n)| n);
     format!(
-        "{}: {}",
+        "{} ({}): {}",
         about.replace('_', " "),
+        f.predicate.replace('_', " "),
         f.value.replace('\n', " ")
     )
 }
