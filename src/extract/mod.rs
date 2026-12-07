@@ -980,7 +980,8 @@ impl Extractor {
         self.usage.calls()
     }
 
-    /// Who extracted: the model and a hash of the prompt. A new prompt or model reads every episode again.
+    /// Who extracted: the model and a hash of the prompt. A new prompt reads every episode again; a new model reads
+    /// only those no model read with this prompt ([`Store::to_extract_where`]).
     pub fn id(&self) -> String {
         let h: String = Sha256::digest(prompt().as_bytes())
             .iter()
