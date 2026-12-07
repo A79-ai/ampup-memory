@@ -2592,13 +2592,29 @@ const MANUAL_TOOLS: [&str; 3] = ["guide", "read_me", "help"];
 /// memory's own, nor one driving the agent's app or returning its manual), worked, returned text rather than an
 /// image, and returned much.
 fn asks_question(c: &Call) -> bool {
-    mcp_parts(&c.tool).is_some_and(|(server, tool)| {
+    reads_a_source(&c.tool) && c.kind != Some("err") && c.images == 0 && c.tok >= QUESTION_MIN_TOK
+}
+
+/// Whether the tool `name` is a connector's that reads a source of the team's: an MCP tool, not the memory's own, nor
+/// one driving the agent's app or returning its manual.
+fn reads_a_source(name: &str) -> bool {
+    mcp_parts(name).is_some_and(|(server, tool)| {
         !super::transcripts::memory_tool(tool)
             && !OWN_APP_SERVERS.iter().any(|p| server.starts_with(p))
             && !MANUAL_TOOLS.contains(&tool)
-    }) && c.kind != Some("err")
-        && c.images == 0
-        && c.tok >= QUESTION_MIN_TOK
+    })
+}
+
+/// What a session's trace says of a connector's costly answer, ahead of its start: `[<tokens> tok] `, where the tool
+/// `name` reads a source and its answer `text` came to [`QUESTION_MIN_TOK`] tokens or more. The server reads the
+/// answers so marked, and what the agent said after each, for what holds (`extract::connector_answers`). Empty for
+/// any other call.
+pub fn costly_mark(name: &str, text: &str) -> String {
+    let tok = (text.chars().count() / 4) as u64;
+    match reads_a_source(name) && tok >= QUESTION_MIN_TOK {
+        true => format!("[{tok} tok] "),
+        false => String::new(),
+    }
 }
 
 /// Where a labelled call came from, kept on this machine to sum the labels: its session, connector, tool and cost.

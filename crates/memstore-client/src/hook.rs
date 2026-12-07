@@ -5068,6 +5068,15 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                                             };
                                             if b["is_error"].as_bool() == Some(true) {
                                                 r = format!("error: {r}");
+                                            } else {
+                                                // A connector's answer the agent paid much for: marked with its
+                                                // size, so the server reads what the agent took from it.
+                                                let name =
+                                                    line.split(' ').next().unwrap_or_default();
+                                                r = format!(
+                                                    "{}{r}",
+                                                    index::costly_mark(name, &text)
+                                                );
                                             }
                                             *res = Some(r);
                                             break;

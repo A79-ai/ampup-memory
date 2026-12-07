@@ -151,7 +151,10 @@ impl Kind {
                 "A statement an AI coding agent wrote down from one of a person's past work sessions, considered for \
                  the team's long-term memory, to be recalled in later sessions instead of found again. Most of what \
                  a session says is about its own progress: what it found, counted, ran, opened, proposed or was \
-                 asked to do. That is transient or action, not fact."
+                 asked to do. That is transient or action, not fact. Some statements come from what a connector's \
+                 tool returned to the agent (a call's transcript, a CRM record, a document): what such a source \
+                 records that stays true until someone changes it (who attended a call and what came up on it, a \
+                 deal's buyer, a policy's limit) is fact about that record, not text that was only handed over."
             }
             Kind::Code => {
                 "A statement written down from a pull request, issue or commit in the team's own repositories, \
