@@ -367,6 +367,19 @@ impl Offer {
             reconcile: false,
         };
         let mut o = Self::schema_offer(base, kind, contract, String::new())?;
+        // A schema that names its sources (a sales memory's calls, emails and CRM) is filled from those alone. An
+        // episode they don't name, here because nothing claimed it (a pull request, a session's record), is read
+        // with its own type's catalog, its types and guidance, not the schema's: offered deals, objections and next
+        // steps, and told the memory is for knowing where deals stand, a pull request wrote its title and a
+        // session its plans as the schema's facts. What it writes is still checked against the whole schema.
+        // A catalog's `finding` is a compile step's, not extraction's: offered it, a pull request wrote every
+        // statement as a finding of its own, with its kind and area as two more facts.
+        if x.is_some_and(|x| !x.sources.prefixes.is_empty()) {
+            let own = |t: &str| t != "finding" && o.adds.types.contains_key(t);
+            o.offered.types.retain(|t, _| own(t));
+            o.offered.guidance = o.adds.guidance.clone();
+            o.discover.retain(|t| own(t));
+        }
         o.actor = format!(
             "extract:{}@{}/schema:{}/{}",
             ex.model,
