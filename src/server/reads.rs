@@ -17,6 +17,7 @@ use arrow_array::Array as _;
 use arrow_array::cast::AsArray;
 
 use super::{State, ToolError, cell, writer};
+use crate::people::directory::SignIn;
 use crate::query::schema::Schema;
 use crate::search::passages::{PassageFilter, PassageHit};
 use crate::{Episode, Fact, MAIN, PagePin, Principal, Scope, Session, Store, freshness, search};
@@ -31,6 +32,9 @@ pub(super) struct Reads {
     seen: std::sync::Arc<std::sync::Mutex<Seen>>,
     /// What checks of claims of absence counted ([`crate::absence`]), once per read. Shared by clones.
     absent: crate::absence::Checked,
+    /// The lenses of the teams the caller is a member of, when their own scope is an org ([`Reads::members_lenses`]):
+    /// what they read the org's facts under. None until asked for, so a read that doesn't ask gets no lens fact.
+    lenses: Vec<String>,
 }
 
 /// The team lens a team scope's readers read its org under ([`crate::lens_tag`]): None for any other scope.
@@ -221,6 +225,7 @@ impl Reads {
             also: vec![],
             seen: Default::default(),
             absent: Default::default(),
+            lenses: vec![],
         }
     }
 
@@ -272,7 +277,47 @@ impl Reads {
             also,
             seen: Default::default(),
             absent: Default::default(),
+            lenses: vec![],
         }
+    }
+
+    /// These reads, with the caller `user` (signed in as `via`) reading their own org under the lens of every team
+    /// of it the directory says they are in ([`Directory::access`]: their own memberships and what their provider's
+    /// groups give them), so a session not pinned to a team still gets their teams' lens facts. Nothing changes for
+    /// a caller whose own scope isn't an org, or on a branch or a snapshot; and where the directory can't be read,
+    /// they read without a lens (fail closed).
+    pub async fn members_lenses(mut self, store: &Store, user: &str, via: &SignIn) -> Self {
+        let own = self.own.scope();
+        if !self.own.on_main_now() || own.team_name().is_some() {
+            return self;
+        }
+        let Some(org) = own.org_name() else {
+            return self;
+        };
+        let dir = match store.directory_behind().await {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!(
+                    "lenses of {user} in {own}: directory unavailable: {}",
+                    writer::redacted(&e)
+                );
+                return self;
+            }
+        };
+        if let Some(a) = dir.dir.access(user, via).get(org) {
+            self.lenses = a
+                .teams
+                .iter()
+                .filter(|t| {
+                    dir.dir
+                        .orgs
+                        .get(org)
+                        .is_some_and(|o| o.teams.contains_key(*t))
+                })
+                .filter_map(|t| crate::lens_tag(t))
+                .collect();
+        }
+        self
     }
 
     /// Note what a read returned: `items` of them, from these episodes.
@@ -306,14 +351,22 @@ impl Reads {
     }
 
     /// The reader `who` reads session `s` as: under the caller's team's lens ([`crate::Principal::with_lens`]) where
-    /// `s` is that team's own org, read through the team; as `who` everywhere else. A read that doesn't ask reads the
-    /// org without the lens, so it never gets a lens fact (fail closed).
+    /// `s` is that team's own org, read through the team; under the lenses of their teams where `s` is their own org
+    /// ([`Reads::members_lenses`]); as `who` everywhere else. A read that doesn't ask reads the org without a lens,
+    /// so it never gets a lens fact (fail closed).
     pub fn reader(&self, s: &Session, who: &Principal) -> Principal {
         let own = self.own.scope();
         let org = own.org_name().and_then(|o| Scope::org(o).ok());
+        if Some(s.scope()) != org.as_ref() {
+            return who.clone();
+        }
         match lens_of(own) {
-            Some(tag) if Some(s.scope()) == org.as_ref() => who.clone().with_lens(&tag),
-            _ => who.clone(),
+            Some(tag) => who.clone().with_lens(&tag),
+            None if s.scope() == own => self
+                .lenses
+                .iter()
+                .fold(who.clone(), |w, tag| w.with_lens(tag)),
+            None => who.clone(),
         }
     }
 
@@ -376,6 +429,7 @@ impl Reads {
             also,
             seen: self.seen.clone(),
             absent: self.absent.clone(),
+            lenses: self.lenses.clone(),
         })
     }
 

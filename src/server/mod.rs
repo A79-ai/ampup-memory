@@ -8949,7 +8949,10 @@ async fn handle(
         // search_memory and get_episode also read the scopes this one's `reads` setting names.
         let reads = match tool_call(&body) {
             Some(("/mcp search_memory" | "/mcp get_episode", _)) => {
-                let r = Reads::of(&state, &store, session).await;
+                let r = Reads::of(&state, &store, session)
+                    .await
+                    .members_lenses(&store, who.user(), &via)
+                    .await;
                 crate::phases::mark("reads");
                 r
             }
@@ -9055,7 +9058,10 @@ async fn handle(
         }
         crate::usage::METER.op(crate::usage::Op::Ask { byok: state.byok }, who.user());
         // Its tools read the scopes this one's `reads` setting names, as search_memory and get_episode do.
-        let reads = Reads::of(&state, &store, session).await;
+        let reads = Reads::of(&state, &store, session)
+            .await
+            .members_lenses(&store, who.user(), &via)
+            .await;
         // Streamed: the reply starts now, and the run's events are its body (`agent_run::Streamed`).
         if ask.stream {
             let events = agent_run::start(state.clone(), reads, who.clone(), via.clone(), ask);
@@ -10202,7 +10208,13 @@ async fn handle(
     let t0 = std::time::Instant::now();
     // `/search` and `/episode` also read the scopes this one's `reads` setting names.
     let reads = match path.as_str() {
-        "/search" | "/episode" => Reads::of(&state, &store, session).await,
+        "/search" | "/episode" => {
+            let r = Reads::of(&state, &store, session).await;
+            match &who {
+                Some(w) => r.members_lenses(&store, w.user(), &via).await,
+                None => r,
+            }
+        }
         _ => Reads::alone(session),
     };
     let _turn = match (path.as_str(), &who) {
