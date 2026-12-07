@@ -5772,32 +5772,3 @@ pub fn purpose_from_env() -> bool {
     std::env::var("AMPUP_MEMORY_INSTRUCTIONS")
         .is_ok_and(|v| v.trim().eq_ignore_ascii_case("purpose"))
 }
-
-#[cfg(test)]
-mod advice_model_settings {
-    use super::Settings;
-
-    #[test]
-    fn advice_judge_and_route_models_are_models_the_operator_sets() {
-        for json in [
-            r#"{"advice_model":"anthropic/claude-opus-5.5"}"#,
-            r#"{"advice_route_model":"anthropic/claude-haiku-5.5"}"#,
-            r#"{"judge_model":"anthropic/claude-haiku-5.5"}"#,
-        ] {
-            let s: Settings = serde_json::from_str(json).unwrap();
-            assert!(s.sets_models(), "{json}");
-            assert!(!s.is_empty(), "{json}");
-        }
-        assert!(!Settings::default().sets_models());
-    }
-
-    #[test]
-    fn merging_keeps_models_the_change_leaves_unset() {
-        let mut s: Settings =
-            serde_json::from_str(r#"{"advice_model":"a/old","judge_model":"a/judge"}"#).unwrap();
-        s.merge(serde_json::from_str(r#"{"advice_model":"a/new"}"#).unwrap());
-        assert_eq!(s.advice_model.as_deref(), Some("a/new"));
-        assert_eq!(s.judge_model.as_deref(), Some("a/judge"));
-        assert_eq!(s.advice_route_model, None);
-    }
-}

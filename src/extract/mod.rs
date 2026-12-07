@@ -567,6 +567,7 @@ enum Tier {
     Strong,
 }
 
+impl Extractor {
     /// The same, on the model `scope`'s team or org names (`pick`: its `advice_model`, `advice_route_model` or
     /// `judge_model` setting), else unchanged: the server's model where no org names one.
     pub fn scoped(
@@ -581,7 +582,6 @@ enum Tier {
         }
     }
 
-impl Extractor {
     /// The same API and credentials with another model (a stronger one to summarise, say).
     pub fn with_model(&self, model: &str) -> Self {
         Extractor {
