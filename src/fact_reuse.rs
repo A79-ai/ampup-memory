@@ -312,10 +312,51 @@ async fn work_out(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         .iter()
         .flat_map(|(_, kinds)| kinds.values().flat_map(|k| k.episodes.keys().cloned()))
         .collect();
-    let sizes = store.episode_sizes(scope, &ids).await?;
-    let spend = store
-        .extraction_spend(scope, now - SPEND_DAYS * DAY_MICROS)
-        .await?;
+    // A search reads the scopes its scope's `reads` setting adds (its org's teams) too, so a fact served there may
+    // come from a team's episode: each episode is sized across the workspace's scopes, and extraction priced over
+    // the scopes this one reads (its own and its `reads`), never a team it doesn't read.
+    let scopes = match scope.org_name() {
+        Some(org) if org != crate::DEFAULT_ORG => crate::workspace::scopes(store, org).await?,
+        _ => vec![scope.clone()],
+    };
+    let mut read: Vec<Scope> = vec![scope.clone()];
+    if let Ok(d) = store.directory_behind().await {
+        read.extend(d.dir.reads(scope));
+    }
+    let mut sizes: HashMap<String, u64> = HashMap::new();
+    let mut spend = crate::reuse::ExtractionSpend::default();
+    for s in &scopes {
+        let own = s == scope;
+        let left: HashSet<String> = ids
+            .iter()
+            .filter(|e| !sizes.contains_key(*e))
+            .cloned()
+            .collect();
+        // A team's tables may not all exist yet: one that doesn't read adds nothing, never fails the answer.
+        if !left.is_empty() {
+            match store.episode_sizes(s, &left).await {
+                Ok(found) => sizes.extend(found),
+                Err(e) if own => return Err(e),
+                Err(_) => {}
+            }
+        }
+        if !read.contains(s) {
+            continue;
+        }
+        match store
+            .extraction_spend(s, now - SPEND_DAYS * DAY_MICROS)
+            .await
+        {
+            Ok(x) => {
+                spend.reads += x.reads;
+                spend.usd += x.usd;
+                spend.facts += x.facts;
+                spend.facts_unpriced += x.facts_unpriced;
+            }
+            Err(e) if own => return Err(e),
+            Err(_) => {}
+        }
+    }
     let read_price = crate::pricing::price(READ_AS).map(|p| p.input / 1e6);
     let per_fact = spend.per_fact();
 
@@ -351,9 +392,18 @@ async fn work_out(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
             add(if unasked_kind { &mut d.1 } else { &mut d.0 });
         }
     }
+    // Extraction is charged for the facts used in the same share as their episodes' uses were sized: what reuse
+    // couldn't price (an episode whose body didn't read, or past a day's bound) neither saves nor costs anything.
+    let charged = |s: &Sum| {
+        let all = s.uses + s.unsized_uses;
+        match all {
+            0 => s.used as f64,
+            _ => s.used as f64 * s.uses as f64 / all as f64,
+        }
+    };
     let priced = |s: &Sum| {
         let reread = read_price.map(|p| s.tokens * p);
-        let extraction = per_fact.map(|c| s.used as f64 * c);
+        let extraction = per_fact.map(|c| charged(s) * c);
         json!({
             "reads": s.reads,
             "facts_served": s.facts,
@@ -378,7 +428,7 @@ async fn work_out(store: &Store, scope: &Scope, days: u64) -> Result<Value> {
         "by_kind": by_kind.iter().map(|(k, s)| (k.clone(), priced(s))).collect::<serde_json::Map<_, _>>(),
         "by_day": by_day.iter().map(|(d, (a, u))| json!({
             "day": d,
-            "saved_usd": read_price.map(|p| a.tokens * p - per_fact.unwrap_or(0.0) * a.used as f64),
+            "saved_usd": read_price.map(|p| a.tokens * p - per_fact.unwrap_or(0.0) * charged(a)),
             "facts_served": a.facts,
             "recall_facts": u.facts,
         })).collect::<Vec<_>>(),
