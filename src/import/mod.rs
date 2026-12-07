@@ -905,12 +905,13 @@ fn as_engine(e: &Episode) -> crate::Episode {
     ep
 }
 
-/// `ep` with personal identifiers replaced (and its id made again from what is kept), where `pii`.
+/// `ep` with credentials masked and personal identifiers replaced where `pii`, as `/ingest` stores it (and its id
+/// made again from what is kept).
 fn redacted(ep: crate::Episode, pii: bool) -> crate::Episode {
-    if !pii {
+    let (text, found) = crate::pii::ingested(&String::from_utf8_lossy(&ep.body), pii);
+    if found.total() == 0 {
         return ep;
     }
-    let (text, found) = crate::pii::redact(&String::from_utf8_lossy(&ep.body));
     found.count();
     let mut out = crate::Episode::sourced(&ep.source, text.as_bytes(), &[]);
     out.occurred_at = ep.occurred_at;

@@ -4669,15 +4669,11 @@ async fn ingest_episodes(
                 "episodes[{i}].acl names its readers: at least one, and not *"
             )));
         }
-        // Personal identifiers go before the id is made and the text stored, extracted or indexed.
-        let text = if pii {
-            let (t, found) = crate::pii::redact(text);
-            found.count();
-            redacted.add(&found);
-            std::borrow::Cow::Owned(t)
-        } else {
-            std::borrow::Cow::Borrowed(text)
-        };
+        // Credentials, and personal identifiers where the org asks, go before the id is made and the text stored,
+        // extracted or indexed.
+        let (text, found) = crate::pii::ingested(text, pii);
+        found.count();
+        redacted.add(&found);
         // Ids cover the source: one source's record can never take over another's ACL.
         let mut ep = Episode::sourced(source, text.as_bytes(), &[]);
         ep.occurred_at = occurred_at;
@@ -21490,18 +21486,16 @@ fn said_redacted(mut args: Value) -> Value {
     args
 }
 
-/// `text` as `scope` stores it: with its personal identifiers replaced where the scope's team or org asks
-/// ([`crate::directory::Settings::pii`]), and what was replaced. A directory that can't be read refuses the write,
-/// since storing the text as it is would be the unsafe answer.
+/// `text` as `scope` stores it: its credentials masked, and its personal identifiers replaced where the scope's
+/// team or org asks ([`crate::directory::Settings::pii`]), and what was replaced. A directory that can't be read
+/// refuses the write, since storing the text as it is would be the unsafe answer.
 async fn redacted_for(
     store: &Store,
     scope: &Scope,
     text: &str,
 ) -> Result<(String, crate::pii::Found)> {
-    if !store.directory().await?.dir.redacts_pii(scope) {
-        return Ok((text.to_string(), Default::default()));
-    }
-    let (out, found) = crate::pii::redact(text);
+    let pii = store.directory().await?.dir.redacts_pii(scope);
+    let (out, found) = crate::pii::ingested(text, pii);
     found.count();
     Ok((out, found))
 }
