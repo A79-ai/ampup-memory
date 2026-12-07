@@ -2202,9 +2202,15 @@ pub(crate) async fn tidy_with(ds: &mut Dataset, how: Tidy, convert: bool) -> Res
             let excluded_fragment_ids = excluded.clone();
             async move {
                 let mut ds = at_newest(ds).await?;
+                // Read no further ahead than a few batches: Lance's default reads ahead 32 MB per I/O thread, 2 GiB
+                // against object storage (64 threads), and a part's rows with their vectors are some KB each, so a
+                // compaction held up to 2 GiB of read-ahead while it wrote (a production deployment's facts, 470k rows:
+                // 2.2 GB more in use for the nightly compaction). As the other scans of index rows with vectors do.
                 let options = lance::dataset::optimize::CompactionOptions {
                     num_threads: Some(1),
                     excluded_fragment_ids,
+                    batch_size: Some(1024),
+                    io_buffer_size: Some(64 << 20),
                     ..Default::default()
                 };
                 lance::dataset::optimize::compact_files(&mut ds, options, None).await?;
