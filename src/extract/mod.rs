@@ -80,6 +80,7 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod answers;
 mod batch;
 pub mod cache;
 pub mod command;
@@ -1909,12 +1910,17 @@ fn read_text(ep: &Episode) -> std::borrow::Cow<'_, str> {
     if !session_source(&ep.source) {
         return body;
     }
-    crate::sessions::requests(&body)
+    let mut text = crate::sessions::requests(&body)
         .into_iter()
         .map(|a| format!("User: {}", a.said))
         .collect::<Vec<_>>()
-        .join("\n\n")
-        .into()
+        .join("\n\n");
+    // What the agent paid a connector much to read, and what it took from it ([`answers`]): read for what holds.
+    if let Some(answers) = answers::section(&body) {
+        text.push_str("\n\n");
+        text.push_str(&answers);
+    }
+    text.into()
 }
 
 /// What extraction is told of a session's record ([`session_source`]), after the prompt and what memory holds, so
@@ -1925,7 +1931,13 @@ const SESSION_RECORD: &str = "The text is what a person typed to a coding agent 
 Don't record where its work stood: whether a pull request, branch, deploy or job was open, merged, pushed, pending, \
 queued, blocked, in review or a draft, a commit or merge hash, a test run's counts, or what was still to do. Don't \
 record that the user asked for something. Record what stays true after the session: how something works, a setting \
-and its value, a decision and why it was made, a preference or a convention the user stated.\n\n";
+and its value, a decision and why it was made, a preference or a convention the user stated.\n\
+Under \"Connector answers\" (if there are any) is not what the person typed: each is a tool call the agent made to a \
+connector (a CRM, a call recorder, a document store), the start of what came back, and what the agent said right \
+after. From those, record what the source holds until someone changes it, on the record it is about (the call, \
+deal, account or document the call names): who attended a call and which competitors or concerns came up on it, \
+what a customer agreed to, who holds a role, what a policy or setting says. Never a status, count, total or \
+measurement of the moment, and nothing about the call itself or its size.\n\n";
 
 /// What extraction is told of a person's conversation with an AI assistant ([`read_text`]), as [`SESSION_RECORD`] is
 /// told: after the prompt, so the prompt stays as every other text reads it.
