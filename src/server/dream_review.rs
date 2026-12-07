@@ -340,8 +340,8 @@ fn rows_wanted(
     ids: &HashSet<String>,
     records: &HashSet<&str>,
 ) -> Option<arrow_array::BooleanArray> {
-    use arrow_array::{Array, cast::AsArray};
-    let col = |n: &str| b.column_by_name(n).and_then(|c| c.as_string_opt::<i32>());
+    // As the table cache holds them, as stored or coded ([`crate::Text`]).
+    let col = |n: &str| crate::text(b, n);
     let (Some(fid), Some(src)) = (col("fact_id"), col("source_episodes")) else {
         // Stored some other way: every row is decoded, as before.
         return Some(arrow_array::BooleanArray::from(vec![true; b.num_rows()]));
@@ -349,8 +349,8 @@ fn rows_wanted(
     let mask: arrow_array::BooleanArray = (0..b.num_rows())
         .map(|i| {
             Some(
-                (fid.is_valid(i) && ids.contains(fid.value(i)))
-                    || (src.is_valid(i) && src.value(i).split(',').any(|e| records.contains(e))),
+                (!fid.is_null(i) && ids.contains(fid.value(i)))
+                    || (!src.is_null(i) && src.value(i).split(',').any(|e| records.contains(e))),
             )
         })
         .collect();

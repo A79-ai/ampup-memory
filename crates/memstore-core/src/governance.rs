@@ -860,21 +860,18 @@ impl Store {
             )),
         )?;
         crate::phases::mark("moved past tables");
-        let text = |b: &RecordBatch, name: &str| -> Option<StringArray> {
-            b.column_by_name(name)
-                .and_then(|c| c.as_string_opt::<i32>())
-                .cloned()
-        };
-        fn at(c: &StringArray, i: usize) -> Option<&str> {
+        // Read as the table cache holds them, as stored or coded ([`Text`]).
+        let text = text_column;
+        fn at<'a>(c: &Text<'a>, i: usize) -> Option<&'a str> {
             (!c.is_null(i)).then(|| c.value(i))
         }
         // The facts columns each check reads, per batch.
-        struct FactCols {
-            commit: StringArray,
-            entity: StringArray,
-            predicate: StringArray,
-            fact: StringArray,
-            sources: StringArray,
+        struct FactCols<'a> {
+            commit: Text<'a>,
+            entity: Text<'a>,
+            predicate: Text<'a>,
+            fact: Text<'a>,
+            sources: Text<'a>,
         }
         let fact_cols: Vec<FactCols> = facts
             .iter()
@@ -962,8 +959,8 @@ impl Store {
                 by_commit.entry(*c).or_default().push(n);
             }
         }
-        fn key_of(f: &FactCols, i: usize) -> Option<(&str, &str)> {
-            (f.entity.is_valid(i) && f.predicate.is_valid(i))
+        fn key_of<'a>(f: &FactCols<'a>, i: usize) -> Option<(&'a str, &'a str)> {
+            (!f.entity.is_null(i) && !f.predicate.is_null(i))
                 .then(|| (f.entity.value(i), f.predicate.value(i)))
         }
         if !by_key.is_empty() {
@@ -3963,7 +3960,8 @@ fn select_facts(
 ) -> Result<Vec<(String, Fact)>> {
     let mut out = vec![];
     for b in rows {
-        let col = |n: &str| b.column_by_name(n).map(|c| c.as_string::<i32>());
+        // Read as the table cache holds them, as stored or coded ([`Text`]).
+        let col = |n: &str| text_column(b, n);
         let (Some(commit), Some(id), Some(entity), Some(value), Some(sources)) = (
             col("commit_id"),
             col("fact_id"),
@@ -4331,15 +4329,12 @@ fn moved_past_each(
             .filter(|c| !c.is_null(i))
             .map(|c| c.value(i).to_string())
     };
-    let text = |b: &RecordBatch, name: &str| -> Option<StringArray> {
-        b.column_by_name(name)
-            .and_then(|c| c.as_string_opt::<i32>())
-            .cloned()
-    };
-    fn at(c: &StringArray, i: usize) -> Option<&str> {
+    // Read as the table cache holds them, as stored or coded ([`Text`]).
+    let text = text_column;
+    fn at<'a>(c: &Text<'a>, i: usize) -> Option<&'a str> {
         (!c.is_null(i)).then(|| c.value(i))
     }
-    let fact_cols: Vec<[StringArray; 5]> = facts
+    let fact_cols: Vec<[Text<'_>; 5]> = facts
         .iter()
         .map(|b| {
             Ok([
@@ -4370,8 +4365,8 @@ fn moved_past_each(
             .iter()
             .filter_map(|c| c["id"].as_str().or(c["fact_id"].as_str()))
             .collect();
-        let on_key = |f: &[StringArray; 5], i: usize| {
-            f[1].is_valid(i) && f[2].is_valid(i) && keys.contains(&(f[1].value(i), f[2].value(i)))
+        let on_key = |f: &[Text<'_>; 5], i: usize| {
+            !f[1].is_null(i) && !f[2].is_null(i) && keys.contains(&(f[1].value(i), f[2].value(i)))
         };
         let mut evidence: HashSet<&str> = p.evidence.iter().map(String::as_str).collect();
         for f in &fact_cols {
