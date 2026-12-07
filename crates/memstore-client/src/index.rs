@@ -1185,6 +1185,16 @@ fn keyed(name: &str, input: &Value, cwd: &str) -> (Option<&'static str>, String)
     }
 }
 
+/// The names `entries`' MCP servers gave themselves (a Claude Code transcript's instructions attachments), by server
+/// id ([`server_names`]).
+pub fn named_servers(entries: &[Value]) -> HashMap<String, String> {
+    let mut named = HashMap::new();
+    for v in entries.iter().filter(|v| v["type"] == "attachment") {
+        server_names(&v["attachment"], &mut named);
+    }
+    named
+}
+
 /// The names MCP servers gave themselves in their instructions (`## <server id> <Name>: …`), from an attachment that
 /// adds them: only a short capitalised phrase is taken as a name, never the first words of a sentence.
 fn server_names(attachment: &Value, into: &mut HashMap<String, String>) {

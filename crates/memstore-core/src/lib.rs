@@ -14997,6 +14997,9 @@ fn qa_log_schema() -> Result<Schema> {
         // What its model calls used (JSON: per model the tokens read, cached and written, and the calls; and the tool
         // calls), as its hook client read them from the harness's transcript: what the org's savings estimate compares.
         ("usage", false, PrimitiveType::String),
+        // The connectors' costly answers its agent read (JSON: per connector and tool, the answers and their
+        // tokens), counted from its trace as it ended: names and counts alone, never what came back.
+        ("answers", false, PrimitiveType::String),
     ])
 }
 

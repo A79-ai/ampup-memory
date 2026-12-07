@@ -4204,10 +4204,17 @@ fn transcript_entries(input: &Value, harness: Harness) -> Vec<Value> {
 /// where), as a run.
 fn trace_since(input: &Value, harness: Harness) -> Segment {
     let entries = transcript_entries(input, harness);
-    segment(
+    let mut seg = segment(
         entries.get(session_from(input)..).unwrap_or_default(),
         harness,
-    )
+    );
+    // The names come where the servers connect, at the transcript's start, before this session may have begun.
+    let marked = |id: &String| seg.trace.contains(&format!(" mcp__{id}__"));
+    seg.connectors = index::named_servers(&entries)
+        .into_iter()
+        .filter(|(id, _)| marked(id))
+        .collect();
+    seg
 }
 
 /// Where in the harness's transcript this harness session's memstore session starts (`open_session` keeps it).
@@ -4414,6 +4421,10 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
         }
         if let Some(o) = seg.outcome {
             args["outcome"] = json!(o);
+        }
+        // What its marked connectors call themselves, so the memory names them as the person knows them.
+        if !seg.connectors.is_empty() {
+            args["connectors"] = json!(seg.connectors);
         }
         // What its model calls used, counts alone: what the org's savings estimate compares (`crate::sessions`).
         if let Some(u) = seg.usage {
@@ -4877,6 +4888,9 @@ struct Segment {
     /// What its model calls used ([`usage_of`]): none where the transcript carries no usage (a harness other than
     /// Claude Code's).
     usage: Option<Value>,
+    /// The names its MCP servers gave themselves, by server id, for the servers whose answers its trace marks
+    /// ([`index::named_servers`]): what the memory calls those connectors.
+    connectors: std::collections::BTreeMap<String, String>,
 }
 
 /// The most models one session's usage names: past it, the rest are left out.
@@ -5163,6 +5177,7 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
         calls: 0,
         said: 0,
         usage: harness.claude_lines().then(|| usage_of(entries)).flatten(),
+        connectors: Default::default(),
     };
     // Each line, and whether a cut keeps it ([`fit`]): every request, the agent's last answer before each and at
     // the end, and every call that opened, pushed to or merged a PR.
