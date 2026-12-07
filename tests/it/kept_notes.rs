@@ -1068,7 +1068,14 @@ async fn preferences_are_kept_from_what_people_type() {
         ids.dedup();
         (paths, ids)
     }
-    let (_, sessions) = listed(&rig, &carol).await;
+    let (paths, sessions) = listed(&rig, &carol).await;
+    // One folder per agent, with no folder under it for the repo a session ran in.
+    assert!(
+        paths
+            .iter()
+            .all(|p| p[1] == "ended" || p.as_array().is_some_and(|p| p.len() == 2)),
+        "carol's sessions are filed below an agent's folder: {paths:?}"
+    );
     let gone = sessions
         .first()
         .unwrap_or_else(|| panic!("carol lists no session"))

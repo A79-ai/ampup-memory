@@ -821,7 +821,11 @@ async fn ls(
             let eps = pass.episodes(store, session, who).await?;
             let leaves = filed(&eps, who);
             let children = folder(path, &leaves)?;
-            titled(store, session.scope(), page(children)).await
+            let listed = match children.iter().all(|c| c["kind"] == "episode") {
+                true => newest_first(path, children, after, limit),
+                false => page(children),
+            };
+            titled(store, session.scope(), listed).await
         }
         Some("advice") => {
             let advice = advice(store, session, who).await?;
@@ -1672,7 +1676,7 @@ fn advice_status(a: &Value) -> &'static str {
 }
 
 /// The caller's own sessions among `eps`, each with the folders it is filed under (below `sessions/`): `ended/<day>`
-/// a session's record, `<harness>/<repo>` what a coding session's hooks kept as it went. One entry per session, its
+/// a session's record, `<harness>` what a coding session's hooks kept as it went. One entry per session, its
 /// latest save: a session's conversation is kept again at every step (each a new version of one document), and its
 /// record and transcript come beside it, so listing every episode showed one session dozens of times.
 fn filed<'a>(eps: &'a [Ep], who: &Principal) -> Vec<(Vec<String>, &'a Ep)> {
@@ -1705,8 +1709,8 @@ fn filed<'a>(eps: &'a [Ep], who: &Principal) -> Vec<(Vec<String>, &'a Ep)> {
             let at: Vec<String> = if ended {
                 vec!["ended".into(), day(e.occurred_at)]
             } else {
-                let parts: Vec<&str> = rest.split(':').collect();
-                vec![parts[0].into(), parts[1].into()]
+                // One folder per agent: the repo a session ran in says nothing about what it did.
+                vec![rest.split(':').next().unwrap_or(rest).into()]
             };
             (at, e)
         })
@@ -1789,12 +1793,38 @@ fn folder(path: &[String], leaves: &[(Vec<String>, &Ep)]) -> Result<Vec<Value>> 
             json!({"name": name, "kind": "folder", "path": p, "count": n, "latest": latest})
         })
         .collect();
-    here.sort_by_key(|e| std::cmp::Reverse(e.occurred_at));
-    children.extend(here.into_iter().map(|e| {
-        let name = format!("{}-{}", day(e.occurred_at), &e.id[..e.id.len().min(8)]);
+    // Newest first, by the name a page's `after` is read against ([`newest_first`]).
+    let mut here: Vec<(String, &Ep)> = here
+        .into_iter()
+        .map(|e| {
+            (
+                format!("{}-{}", day(e.occurred_at), &e.id[..e.id.len().min(8)]),
+                e,
+            )
+        })
+        .collect();
+    here.sort_by(|(a, x), (b, y)| (b, y.occurred_at).cmp(&(a, x.occurred_at)));
+    children.extend(here.into_iter().map(|(name, e)| {
         json!({"name": name, "kind": "episode", "path": path, "episode_id": e.id, "occurred_at": e.occurred_at})
     }));
     Ok(children)
+}
+
+/// A page of sessions listed newest first ([`folder`]): `after` is the last name a page showed, and the next one
+/// carries on from the older sessions past it.
+fn newest_first(
+    path: &[String],
+    mut children: Vec<Value>,
+    after: Option<&str>,
+    limit: usize,
+) -> Value {
+    children.retain(|c| after.is_none_or(|a| c["name"].as_str().unwrap_or_default() < a));
+    let more = children.len() > limit;
+    children.truncate(limit);
+    let next = more
+        .then(|| children.last().map(|c| c["name"].clone()))
+        .flatten();
+    json!({"path": path, "children": children, "next": next})
 }
 
 /// Page `listed`, with each session on it titled by its first request.
