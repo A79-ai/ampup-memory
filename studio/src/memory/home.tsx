@@ -95,6 +95,8 @@ interface ReuseSum {
   facts_used: number;
   episodes: number;
   episode_uses: number;
+  /** Uses of episodes whose size couldn't be read: neither saved nor charged. */
+  unsized_uses: number;
   reread_tokens: number;
   reread_usd: number | null;
   extraction_usd: number | null;
@@ -878,6 +880,12 @@ function Saved({ r }: { r: Reuse }) {
               </span>
             </div>
           </div>
+          {a.unsized_uses > 0 && (
+            <p className="hm-foot">
+              {a.unsized_uses.toLocaleString()} more {a.unsized_uses === 1 ? "read" : "reads"} of episodes this
+              estimate couldn&rsquo;t size: left out of both figures.
+            </p>
+          )}
           {r.recall.reads > 0 && (
             <p className="hm-foot">
               Hooks also recalled {r.recall.facts_served.toLocaleString()} facts unasked; not counted as saved.

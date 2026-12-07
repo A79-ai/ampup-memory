@@ -1530,6 +1530,41 @@ pub struct Settings {
     /// plane sets it with its own (`PUT /orgs/:org/sso-policy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_sso: Option<bool>,
+    /// A team's lenses: what its people want from the org's episodes, read by the server's `lenses` loop with a
+    /// builtin schema into facts in the org's scope tagged for the team, which only the team's readers see. A team's
+    /// setting only; no lenses (or an empty list) runs none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lenses: Option<TeamLenses>,
+}
+
+/// A team's lenses ([`Settings::lenses`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TeamLenses {
+    /// The builtin schema they read with (`sales`, `software_team`), laid over the org's.
+    pub schema: String,
+    /// The schema version they read at, pinned: each lens decides an episode once under `lens:<id>@v<version>`, so
+    /// a newer builtin is read only once this is raised, which reads the lenses' whole backlog again.
+    pub version: u32,
+    /// In order: an episode an earlier lens read isn't read again by a later one.
+    #[serde(default)]
+    pub lenses: Vec<Lens>,
+}
+
+/// One lens, as the console keeps it (`POST /orgs/:org/teams/:team/lenses`). A lens never changes once saved: an
+/// edit is a new lens, so its id names what it asks.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Lens {
+    pub id: String,
+    pub name: String,
+    /// Whose episodes it reads (`calls`, `email`, `slack`, `github`, …).
+    pub connector: String,
+    #[serde(default)]
+    pub goals: String,
+    #[serde(default)]
+    pub fact_types: Vec<String>,
+    #[serde(default)]
+    pub filter: String,
 }
 
 impl Settings {
@@ -1577,6 +1612,7 @@ impl Settings {
             && self.digest.is_none()
             && self.require_mfa.is_none()
             && self.require_sso.is_none()
+            && self.lenses.is_none()
             && !self.sets_models()
     }
     /// Whether the org takes only sign-ins into it ([`Self::require_mfa`], [`Self::require_sso`]).
@@ -1636,6 +1672,9 @@ impl Settings {
         }
         if other.require_sso.is_some() {
             self.require_sso = other.require_sso;
+        }
+        if other.lenses.is_some() {
+            self.lenses = other.lenses;
         }
         if other.advice_procedures.is_some() {
             self.advice_procedures = other.advice_procedures;
@@ -1928,7 +1967,7 @@ fn chain(prev: &str, e: &Event) -> String {
 
 /// What a snapshot's state means changes when the fold does: a snapshot of another format is never
 /// loaded (the log is replayed instead). Bump it with any change to what [`Directory::apply_events`] does.
-pub const SNAPSHOT_FORMAT: i64 = 16;
+pub const SNAPSHOT_FORMAT: i64 = 17;
 
 /// A folded snapshot of the directory log (`memory_system.directory_snapshot`): the state after the log's
 /// first `events` changes, the last of them at `at`.
@@ -4057,6 +4096,39 @@ macro_rules! invalid {
 /// A setting's values in range, as `set_settings` and a platform's tenant template take them: source lists,
 /// batch and run counts, and the named choices.
 pub(crate) fn check_values(settings: &Settings) -> Result<()> {
+    if let Some(l) = &settings.lenses {
+        let name_ok = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        };
+        if !name_ok(&l.schema) || l.version == 0 {
+            invalid!(
+                "lenses read with a builtin schema at a version: {{\"schema\": \"sales\", \"version\": 7, \"lenses\": [...]}}"
+            );
+        }
+        if l.lenses.len() > 20 {
+            invalid!("a team has at most 20 lenses");
+        }
+        let mut ids = BTreeSet::new();
+        for lens in &l.lenses {
+            if !name_ok(&lens.id) || !ids.insert(lens.id.as_str()) {
+                invalid!(
+                    "invalid lens id {:?}: each a different id of letters, digits, _ and -",
+                    lens.id
+                );
+            }
+            if !name_ok(&lens.connector)
+                || lens.name.len() > 200
+                || lens.goals.len() > 4000
+                || lens.filter.len() > 2000
+                || lens.fact_types.len() > 50
+            {
+                invalid!("lens {}: too long, or no connector", lens.id);
+            }
+        }
+    }
     if let Some(sources) = &settings.compile_sources {
         if sources.len() > 50 {
             invalid!("compile_sources names at most 50 source prefixes");
@@ -4932,6 +5004,9 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             if team.is_some() && settings.share_facts.is_some() {
                 invalid!("share_facts is the org's setting, not a team's: set it without a team");
             }
+            if team.is_none() && settings.lenses.is_some() {
+                invalid!("lenses are a team's setting: set them with a team");
+            }
             let sets_signin = settings.require_mfa.is_some() || settings.require_sso.is_some();
             if team.is_some() && sets_signin {
                 invalid!(
@@ -4949,7 +5024,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" |\"compile_model\" | \"aip_model\": \"<model>\"}})"
                 );
             }
             check_values(settings)?;

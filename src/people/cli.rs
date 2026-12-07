@@ -408,6 +408,10 @@ pub enum OrgCmd {
         /// the operator only)
         #[arg(long)]
         reads: Option<String>,
+        /// A team's lenses, from a JSON file: {"schema": "<built-in>", "version": <n>, "lenses": [{"id", "name",
+        /// "connector", "goals", "factTypes", "filter"}, ...]} (an empty list runs none; with --team only)
+        #[arg(long)]
+        lenses: Option<std::path::PathBuf>,
         /// Delete from storage in the nightly maintenance window what the org's sources deleted and what aged past
         /// its retention, once hidden for AMPUP_MEMORY_PURGE_GRACE (7 days) (default false)
         #[arg(long)]
@@ -1303,6 +1307,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             notes_decide,
             fact_checks,
             reads,
+            lenses,
             purge,
             activity,
             session_branches,
@@ -1381,6 +1386,16 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 // Which sign-ins the org takes: the control plane's to set, with its own (`/admin set_settings`).
                 require_mfa: None,
                 require_sso: None,
+                lenses: match lenses {
+                    Some(p) => Some(
+                        serde_json::from_str(
+                            &std::fs::read_to_string(p)
+                                .with_context(|| format!("reading lenses from {}", p.display()))?,
+                        )
+                        .with_context(|| format!("lenses in {}", p.display()))?,
+                    ),
+                    None => None,
+                },
             };
             if settings.is_empty() {
                 let view = to.view(Some(org)).await?;

@@ -16,6 +16,8 @@
 //! keeping the team's decisions and dropping more of what a session did. Told that customers' requirements, people's
 //! roles and the timing a team plans around are facts too (2026-12-06), it kept 97 of the 252, again the same on a
 //! second run, and 44 of the 48 reviewed calls: three settings the person had called vague were kept.
+//! Told that the steps of a job done again are a fact, and a value set once or a pull request's title, repository
+//! or merge date are not (2026-12-06), it kept 96 of the 252 and 44 of the 48, the same on a second run.
 //!
 //! The model only judges; nothing is rewritten. It is the decisions model on the route extraction takes
 //! ([`crate::decide::Decider::on_extraction_route`]), OpenAI's or OpenRouter's. Where that route has none (a Gemini
@@ -38,7 +40,7 @@ pub const FACT_CHOICES: [(&str, &str); 6] = [
         "fact",
         "A setting, limit, rule, mapping, routing, schema, default, how a system or tool behaves, why something \
          fails, a limitation the code admits (a TODO or FIXME), a decision or convention the team holds to and its \
-         reason, or how a feature is decided to work even before it is built. Beyond code too: what a customer or \
+         reason, how a feature is decided to work even before it is built, or the steps of a job done again (rotating a key, a deploy, a restore). Beyond code too: what a customer or \
          partner requires or was promised, who holds which role, terms or prices agreed, and the timing the team \
          plans around (a renewal month, a buying season). Stated plainly: it stays true until someone changes it \
          on purpose.",
@@ -47,12 +49,13 @@ pub const FACT_CHOICES: [(&str, &str); 6] = [
         "transient",
         "A measurement, a count, a current status (a pull request open or merged, a check passing, a branch \
          rebased), a one-off event, or what one run returned: it may differ next time with nothing changed on \
-         purpose. Also a change told only as what was done, saying nothing of how the system now behaves.",
+         purpose. Also a change told only as what was done, saying nothing of how the system now behaves (a value \
+         set or a secret added once), and a pull request's title, repository or merge date.",
     ),
     (
         "action",
         "It says what the agent or person did, tried or plans to do next (a task, a step, a to-do), not something \
-         about the system, the work or the people in it.",
+         about the system, the work or the people in it. The steps of a job done again are a procedure: a fact.",
     ),
     (
         "low_value",
@@ -90,13 +93,17 @@ holds to)\n\
 - \"Northwind requires a signed security questionnaire before its trial starts\" (a customer's requirement)\n\
 - \"Dana Ortiz runs procurement at Northwind\" (a role)\n\
 - \"Retail customers renew in January, so renewal outreach starts in October\" (timing the team plans around)\n\
-- \"The exporter will write one CSV per table, keeping column order\" (how a feature is decided to work)\n\n\
+- \"The exporter will write one CSV per table, keeping column order\" (how a feature is decided to work)\n\
+- \"To rotate the API key on the host: remove the env var, add the new one, then redeploy\" (a procedure)\n\n\
 Not facts:\n\
 - \"p95 latency was 420 ms\", \"3 pods are running\", \"the deploy finished at 14:02\", \"prod logs only reach back \
 to Nov 12\" (transient)\n\
 - \"PR 812 was merged after CI passed\", \"the branch was rebased onto main\", \"two lint errors were pre-existing\" \
 (transient: a status or one run)\n\
 - \"PR 640 moved the cache to Redis\" (transient: a change, told as what was done)\n\
+- \"A new API key was added to the production environment\" (transient: a value set once)\n\
+- \"PR 812 is titled Add search\", \"PR 812 merged on 2026-12-07\" (transient: a pull request's title and \
+date)\n\
 - \"The agent grepped for the markers\", \"next: add the URL box and open a PR\" (action)\n\
 - \"Northwind's email asking for the questionnaire arrived this morning\" (transient: one event)\n\
 - \"GMAIL_FETCH_EMAILS fetches Gmail emails with a search query\" (low_value: a tool's name for its obvious job)\n\
@@ -112,8 +119,8 @@ If a statement mixes a fact with an action or a status, judge the fact part.";
 
 /// It tells what is private.
 const PRIVATE: &str = "This statement reveals private money or ownership matters of a named person or company \
-    (salary or pay, equity or ownership shares, a cap table), or health. (Secrets are not judged here: a \
-    session's hooks redact them before it is sent.)";
+    (salary or pay, equity or ownership shares, a cap table), or health. (Secrets are not judged here: they \
+    are masked before text is stored.)";
 /// [`PRIVATE`] this likely or more drops a fact.
 const PRIVATE_AT: f64 = 0.85;
 

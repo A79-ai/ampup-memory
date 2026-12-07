@@ -7188,6 +7188,37 @@ impl Store {
         self.reads(scope, branch, extractor, false).await
     }
 
+    /// The episodes an extractor with `extractor`'s prompt has read on `branch`, whatever its model: an id
+    /// `<model>@<prompt hash>…` counts every read recorded under the same prompt hash and what follows it. So an
+    /// org that changes its extraction model has only new episodes read by it, not its whole history again (on
+    /// a large org that is thousands of dollars). An id without a prompt hash counts only its own reads.
+    async fn read_by_any_model(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        extractor: &str,
+    ) -> Result<HashSet<String>> {
+        let Some(own) = after_model(extractor) else {
+            return self.reads(scope, branch, extractor, false).await;
+        };
+        let ns = scope.namespace();
+        let rows = self.side_rows(&ns, EXTRACTIONS).await?;
+        let mut readers: HashSet<String> = HashSet::from([extractor.to_string()]);
+        for b in rows.iter() {
+            let by = strings(b, "extractor");
+            readers.extend(
+                (0..b.num_rows())
+                    .filter(|&i| after_model(&by[i]) == Some(own))
+                    .map(|i| by[i].clone()),
+            );
+        }
+        let mut done = HashSet::new();
+        for r in readers {
+            done.extend(self.reads(scope, branch, &r, false).await?);
+        }
+        Ok(done)
+    }
+
     /// The episodes `extractor` has read on `branch`, or given up on. With `since_revival`, an episode a newer
     /// version superseded and that was written again since counts only by what was read of it after it came
     /// back: a reader whose output the newer version overwrote (the compiler's library) reads it again.
@@ -7307,7 +7338,7 @@ impl Store {
         limit: usize,
         keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
     ) -> Result<(Vec<Episode>, Vec<String>)> {
-        let done = self.extracted_on(scope, branch, extractor).await?;
+        let done = self.read_by_any_model(scope, branch, extractor).await?;
         self.unread(scope, branch, &done, limit, keep, false).await
     }
 
@@ -7334,7 +7365,7 @@ impl Store {
         limit: usize,
         keep: &(dyn Fn(&Episode) -> bool + Send + Sync),
     ) -> Result<(Vec<Episode>, Vec<String>)> {
-        let done = self.extracted_on(scope, MAIN, extractor).await?;
+        let done = self.read_by_any_model(scope, MAIN, extractor).await?;
         self.unread(scope, MAIN, &done, limit, keep, true).await
     }
 
@@ -16817,6 +16848,23 @@ pub(crate) async fn read_tasks(
 
 pub fn ts(values: impl IntoIterator<Item = Option<i64>>) -> ArrayRef {
     Arc::new(TimestampMicrosecondArray::from_iter(values).with_timezone("+00:00"))
+}
+
+/// What follows the model in an extractor's id `<model>@<prompt hash>[+…]`: the last `@` followed by eight hex
+/// digits and then the end or a `+` (a model's name may hold an `@` of its own, as Vertex's do). None for an id
+/// without one.
+fn after_model(id: &str) -> Option<&str> {
+    id.char_indices()
+        .rev()
+        .filter(|&(_, c)| c == '@')
+        .find_map(|(i, _)| {
+            let rest = &id[i + 1..];
+            let hash = rest.get(..8)?;
+            (hash.chars().all(|c| c.is_ascii_hexdigit())
+                && rest[8..].chars().next().is_none_or(|c| c == '+')
+                && i > 0)
+                .then(|| &id[i..])
+        })
 }
 
 /// Every row of text column `col` of `b` (as stored, or coded in the table cache: [`coded`]).
