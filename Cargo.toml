@@ -83,7 +83,11 @@ fastembed = { version = "7.1.1", default-features = false, features = ["ort-down
 lance-linalg = "13"
 lance-core = "13"
 roaring = "0.11.5"
-jsonwebtoken = { version = "11.1.0", features = ["rust_crypto"] }
+jsonwebtoken = { version = "11.1.0", features = ["aws_lc_rs"] }
+# The crypto reqsign (storage request signing for GCS, S3 and Azure) uses, from the same revision as its
+# [patch.crates-io] entries below: that revision resolves crypto through a provider the process installs
+# (memstore_core::install_crypto).
+reqsign-crypto-rustcrypto = { git = "https://github.com/apache/reqsign", rev = "e47af66f13cd1e0575fecbb231a4b57f509f8306" }
 rand = "0.8"
 parking_lot = "0.12"
 # The index cache every index dataset shares (crates/memstore-core/src/search/cache.rs): the version Lance already builds.
@@ -100,7 +104,7 @@ schemars = { version = "1", features = ["chrono04"] }
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 # The deployment agent checks cosign image signatures (ECDSA P-256); the tests also use its JWKs.
 p256 = { version = "0.13", features = ["jwk", "pem"] }
-rsa = { version = "0.9", features = ["pem"] }
+rsa = { version = "0.10", features = ["encoding"] }
 tempfile = "3.27.0"
 # Text out of the PDFs and Word files added in Studio (src/doc_text.rs).
 pdf-extract = "0.12"
@@ -242,3 +246,10 @@ lance-select = { git = "https://github.com/A79-ai/lance", rev = "c2edb1d2d1c3cdc
 lance-table = { git = "https://github.com/A79-ai/lance", rev = "c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5" }
 lance-tokenizer = { git = "https://github.com/A79-ai/lance", rev = "c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5" }
 fsst = { git = "https://github.com/A79-ai/lance", rev = "c2edb1d2d1c3cdc25f2e75a1f629702d43d04cf5" }
+# reqsign 3.x on rsa 0.10 (alert 38): apache/reqsign main at the rsa 0.10.0 bump, before the 4.0 release.
+reqsign-core = { git = "https://github.com/apache/reqsign", rev = "e47af66f13cd1e0575fecbb231a4b57f509f8306" }
+reqsign-aws-core = { git = "https://github.com/apache/reqsign", rev = "e47af66f13cd1e0575fecbb231a4b57f509f8306" }
+reqsign-aws-v4 = { git = "https://github.com/apache/reqsign", rev = "e47af66f13cd1e0575fecbb231a4b57f509f8306" }
+reqsign-azure-storage = { git = "https://github.com/apache/reqsign", rev = "e47af66f13cd1e0575fecbb231a4b57f509f8306" }
+reqsign-file-read-tokio = { git = "https://github.com/apache/reqsign", rev = "e47af66f13cd1e0575fecbb231a4b57f509f8306" }
+reqsign-google = { git = "https://github.com/apache/reqsign", rev = "e47af66f13cd1e0575fecbb231a4b57f509f8306" }

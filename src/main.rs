@@ -1615,6 +1615,8 @@ fn main() -> Result<()> {
         // SAFETY: nothing else runs yet (the runtime and every thread start below), so no read races this write.
         unsafe { std::env::set_var("LANCE_IO_CORE_RESERVATION", "0") };
     }
+    // Storage request signing's crypto, before any command opens storage.
+    memstore_core::install_crypto();
     #[cfg(not(feature = "dylib"))]
     let _ = memstore::metrics::ALLOCATOR_STATS.set(jemalloc_stats);
     #[cfg(not(feature = "dylib"))]

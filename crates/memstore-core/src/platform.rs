@@ -37,6 +37,7 @@ fn secret(var: &str) -> Option<String> {
 }
 
 pub async fn catalog_from_env() -> Result<Arc<dyn Catalog>> {
+    crate::install_crypto();
     if env("AMPUP_MEMORY_PLATFORM")? == "local" {
         return Ok(open_from_env().await?.0);
     }

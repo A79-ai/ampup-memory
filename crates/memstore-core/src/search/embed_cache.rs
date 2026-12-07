@@ -247,6 +247,7 @@ pub fn operator(location: &str) -> Result<opendal::Operator> {
             vec![("root".into(), root), ("atomic_write_dir".into(), tmp)],
         )
     };
+    crate::install_crypto();
     Ok(opendal::Operator::via_iter(scheme, config)
         .with_context(|| format!("object store {location}"))?
         .layer(opendal::layers::RetryLayer::new()))

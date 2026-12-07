@@ -1089,10 +1089,11 @@ struct SigningKey {
 
 fn signing_key(kid: &str) -> SigningKey {
     use base64::Engine;
+    use rsa::Generate;
     use rsa::pkcs8::{EncodePrivateKey, LineEnding};
     use rsa::traits::PublicKeyParts;
-    let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap();
-    let b64 = |b: Vec<u8>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let key = rsa::PrivateKey::generate();
+    let b64 = |b: Box<[u8]>| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
     SigningKey {
         kid: kid.into(),
         private: jsonwebtoken::EncodingKey::from_rsa_pem(
@@ -1100,7 +1101,7 @@ fn signing_key(kid: &str) -> SigningKey {
         )
         .unwrap(),
         jwk: json!({"kty": "RSA", "use": "sig", "alg": "RS256", "kid": kid,
-                    "n": b64(key.n().to_bytes_be()), "e": b64(key.e().to_bytes_be())}),
+                    "n": b64(key.n_bytes()), "e": b64(key.e_bytes())}),
     }
 }
 
