@@ -585,10 +585,11 @@ export function Home({
     },
     dream !== undefined && {
       key: "dream",
-      href: href({ kind: "review" }, { tab: "needs" }),
+      // The whole org's, as Org review lists them.
+      href: href({ kind: "review" }, { tab: "org" }),
       n: dream.counts.waiting,
-      one: "dream decision waits for you",
-      many: "dream decisions wait for you",
+      one: "dream decision waits for the org's review",
+      many: "dream decisions wait for the org's review",
     },
     conflicts !== undefined && {
       key: "conflicts",

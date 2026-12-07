@@ -1515,7 +1515,7 @@ fn handle(l: &str, p: char) -> Option<String> {
 /// A model API (OpenAI-compatible) that keeps every prompt it is sent and misbehaves on purpose: asked to tidy facts,
 /// it ends every fact of a thing by every other and calls every pair the same; asked about names, it makes one thing
 /// of every cluster. Only the dream's own rules stand between that and the memory.
-async fn eager_model() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+pub(crate) async fn eager_model() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
     stand_in_model(|prompt| {
         if prompt.contains("Find two things") {
             let f: Vec<String> = prompt.lines().filter_map(|l| handle(l, 'F')).collect();
@@ -2262,4 +2262,172 @@ async fn a_conflict_reaches_only_readers_of_both_facts_and_goes_with_either() {
             .unwrap()
     );
     until(&alice, vec![("zzestimate 252", "-")]).await;
+}
+
+/// An org admin reviews the dream's decisions over the whole org's memory (`/admin dream_decisions`, `view` `org`),
+/// whoever's memory each rests on, and their own only (`view` `mine`, the default) as a member reads them. A dream
+/// pass over acme ends a team-wide value and, in Bob's own pass, his older private value. Alice, acme's admin, lists
+/// the team's ending in both views and Bob's only in the org's, and may undo it there; Bob, a member, lists neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_org_admin_reviews_the_whole_orgs_dream_and_a_member_none() {
+    if !crate::own_process(
+        "access_flow::an_org_admin_reviews_the_whole_orgs_dream_and_a_member_none",
+    ) {
+        return;
+    }
+    let (url, _asked) = eager_model().await;
+    // SAFETY: alone in its process.
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_MODEL_CACHE", "off");
+        std::env::set_var("AMPUP_MEMORY_DREAM", "openai");
+        std::env::set_var("AMPUP_MEMORY_DREAM_URL", &url);
+        std::env::set_var("AMPUP_MEMORY_DREAM_KEY", "stand-in");
+        std::env::set_var("AMPUP_MEMORY_DREAM_MODEL", "stand-in");
+    }
+    let (_dir, store, s, issuer) = crate::dream_prune::serve_acme().await;
+    let acme = Scope::org("acme").unwrap();
+    let everyone = format!("group:{}", auth::acl::org_wide("acme"));
+    let bob_acl = "user:bob@acme.com";
+    let note = |day: &'static str, text: &'static str, acl: String, value: &'static str| {
+        let (store, acme) = (store.clone(), acme.clone());
+        async move {
+            let at = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_micros();
+            let mut ep = Episode::new(&format!("note:{day}"), text.as_bytes(), &[&acl]);
+            ep.occurred_at = at;
+            let mut f = Fact::new("billing export", "deploy_target", value).from_episodes(&[&ep]);
+            f.valid_from = at;
+            store
+                .commit(&acme, "writer", std::slice::from_ref(&ep), &[f])
+                .await
+                .unwrap();
+        }
+    };
+    note(
+        "2026-03-02",
+        "billing export deploys to gke-a",
+        everyone.clone(),
+        "gke-a",
+    )
+    .await;
+    note(
+        "2026-06-10",
+        "billing export now deploys to gke-b",
+        everyone.clone(),
+        "gke-b",
+    )
+    .await;
+    note(
+        "2026-08-15",
+        "bobsecret: billing export to bobsecret-old",
+        bob_acl.into(),
+        "bobsecret-old",
+    )
+    .await;
+    note(
+        "2026-09-01",
+        "bobsecret: billing export to bobsecret-new",
+        bob_acl.into(),
+        "bobsecret-new",
+    )
+    .await;
+    let ex = memstore::extract::Extractor::dream_from_env()
+        .unwrap()
+        .unwrap();
+    let r = memstore::dream::pass(
+        &store,
+        &acme,
+        &ex,
+        &memstore::dream::Budget::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(r.ended >= 2, "{r:?}");
+
+    let alice = crate::isolation::id_token(&issuer, "alice@acme.com");
+    let bob = crate::isolation::id_token(&issuer, "bob@acme.com");
+    let list = |bearer: String, view: Option<&'static str>| {
+        let s = s.clone();
+        async move {
+            let mut req = json!({"op": "dream_decisions", "org": "acme"});
+            if let Some(v) = view {
+                req["view"] = json!(v);
+            }
+            let (status, body) = crate::isolation::post(&format!("{s}/admin"), &bearer, &req).await;
+            (
+                status,
+                serde_json::from_str::<Value>(&body).unwrap_or_default(),
+            )
+        }
+    };
+    let bobs = |l: &Value| -> Vec<Value> {
+        l["result"]["decisions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|d| d.to_string().contains("bobsecret"))
+            .cloned()
+            .collect()
+    };
+    // The org's view, once the server reads the pass: the team's ending and Bob's private one.
+    let up = Instant::now();
+    let org = loop {
+        let (status, l) = list(alice.clone(), Some("org")).await;
+        assert_eq!(status, 200, "{l}");
+        if !bobs(&l).is_empty() && l.to_string().contains("gke-a") {
+            break l;
+        }
+        assert!(
+            up.elapsed() < Duration::from_secs(30),
+            "alice's org view never showed the pass: {l}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    // Her own: the team's ending, never Bob's private one, by default as with `mine`.
+    for view in [None, Some("mine")] {
+        let (status, l) = list(alice.clone(), view).await;
+        assert_eq!(status, 200, "{l}");
+        assert!(l.to_string().contains("gke-a"), "{view:?}: {l}");
+        assert!(
+            bobs(&l).is_empty() && !l.to_string().contains("bobsecret"),
+            "{view:?}: {l}"
+        );
+        assert!(
+            l["result"]["counts"]["applied"].as_u64() < org["result"]["counts"]["applied"].as_u64(),
+            "{view:?}: {l} beside {org}"
+        );
+    }
+    // Bob, a member, reviews no one's: refused in either view, his own included.
+    for view in [None, Some("mine"), Some("org")] {
+        let (status, l) = list(bob.clone(), view).await;
+        assert_ne!(status, 200, "{view:?}: {l}");
+        assert!(
+            !l.to_string().contains("gke-") && !l.to_string().contains("bobsecret"),
+            "{l}"
+        );
+    }
+    let (status, l) = list(alice.clone(), Some("everyone")).await;
+    assert_ne!(status, 200, "an unknown view: {l}");
+    // Alice undoes Bob's ending from the org's view: his older value is current again, for him.
+    let id = bobs(&org)[0]["id"].clone();
+    let (status, body) = crate::isolation::post(
+        &format!("{s}/admin"),
+        &alice,
+        &json!({"op": "undo_dream_decision", "org": "acme", "id": id}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"undone\""), "{body}");
+    let (status, body) = crate::isolation::post(
+        &format!("{s}/admin"),
+        &bob,
+        &json!({"op": "apply_dream_decision", "org": "acme", "id": id}),
+    )
+    .await;
+    assert_ne!(status, 200, "bob, a member, applied a decision: {body}");
 }

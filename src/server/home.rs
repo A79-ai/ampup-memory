@@ -767,7 +767,7 @@ async fn answer(
     };
     let dream = async {
         let d = admin(
-            json!({"op": "dream_decisions", "status": "applied", "since": since, "limit": 1}),
+            json!({"op": "dream_decisions", "view": "org", "status": "applied", "since": since, "limit": 1}),
         )
         .await;
         crate::phases::mark("home dream");
