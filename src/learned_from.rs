@@ -310,9 +310,9 @@ fn checked(
     Ok(decoded)
 }
 
-/// A column of strings.
-fn text<'a>(b: &'a RecordBatch, col: &str) -> &'a arrow_array::StringArray {
-    b.column_by_name(col).expect(col).as_string::<i32>()
+/// A column of strings, as the table cache holds it: as stored or coded ([`crate::Text`]).
+fn text<'a>(b: &'a RecordBatch, col: &str) -> crate::Text<'a> {
+    crate::text(b, col).expect(col)
 }
 
 /// A column of times in microseconds: timestamps, or plain integers (as a search index holds them).

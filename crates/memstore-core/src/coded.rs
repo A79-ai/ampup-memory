@@ -8,6 +8,10 @@
 //! such a column of a batch read from storage as a dictionary (each distinct value once, and a 4-byte key a row)
 //! when that is smaller ([`code`]), and its readers read it through [`Text`], which reads either.
 //!
+//! A fact row names its commit and the episodes it was read from, and a commit's facts lie together, so a batch's
+//! rows repeat them; its subject, predicate and types repeat too. On a large org (783k facts) those six columns were
+//! 150 of the 306 MB of cached facts, and 32 MB held coded.
+//!
 //! The extraction records go further ([`HELD`]): each file is held as one batch, coded across the whole file, since
 //! an episode's records lie far apart in it; and the columns no reader of the cached records reads (when a record
 //! was written, what its read cost) are not held.
@@ -42,10 +46,25 @@ struct Held {
     whole: bool,
 }
 
-const HELD: [Held; 2] = [
+const HELD: [Held; 3] = [
     Held {
         table: crate::AGGREGATES,
         coded: &["episodes", "aggregator", "key"],
+        unheld: &[],
+        whole: false,
+    },
+    // A fact's quote and cite are never coded: once a file's rows are decoded the cache lets go of them
+    // ([`crate::fact_rows`]), which it does only to a batch that holds them as stored.
+    Held {
+        table: crate::FACTS,
+        coded: &[
+            "commit_id",
+            "source_episodes",
+            "entity",
+            "predicate",
+            "entity_type",
+            "value_type",
+        ],
         unheld: &[],
         whole: false,
     },

@@ -6830,7 +6830,8 @@ pub async fn key_lookup(store: &Store, scope: &Scope, key: Key<'_>) -> Result<Ve
     for (_, rows) in &tail {
         for b in rows.iter() {
             // Match on the raw columns first; decode only the matching rows.
-            let col = |n: &str| b.column_by_name(n).unwrap().as_string::<i32>();
+            // As the table cache holds them, as stored or coded ([`crate::Text`]).
+            let col = |n: &str| crate::text(b, n).expect(n);
             let (a, c, want_a, want_c) = match key {
                 Key::Entity(e, p) => (col("entity"), col("predicate"), e, p),
                 Key::Value(p, v) => (col("predicate"), col("value"), p, v),
