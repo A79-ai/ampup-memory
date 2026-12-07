@@ -15,6 +15,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// The characters of the last `end_session` outcome any fake memory was sent.
 static OUTCOME_CHARS: AtomicUsize = AtomicUsize::new(0);
 
+/// Every question any fake memory was asked for advice (`get_advice` with no hook event), in order.
+static ADVICE_ASKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// A memory at `127.0.0.1:<port>` that answers every MCP tool call after `delay`: a session, advice for a question,
 /// an inform for a tool event, and nothing for the rest.
 fn fake_memory(delay: Duration) -> u16 {
@@ -43,6 +46,12 @@ fn fake_memory(delay: Duration) -> u16 {
                 let gone = args["session_id"] == "gone";
                 if let Some(o) = args["outcome"].as_str() {
                     OUTCOME_CHARS.store(o.chars().count(), Ordering::SeqCst);
+                }
+                if call["params"]["name"] == "get_advice"
+                    && args["event"].is_null()
+                    && let Some(q) = args["question"].as_str()
+                {
+                    ADVICE_ASKED.lock().unwrap().push(q.to_string());
                 }
                 let text = match call["params"]["name"].as_str() {
                     _ if gone => "session gone has ended".into(),
@@ -409,6 +418,88 @@ fn a_first_prompt_hands_on_the_open_session_and_its_advice() {
 }
 
 #[test]
+fn every_later_prompt_asks_for_its_advice_without_holding_anyone_up() {
+    let home = temp_home();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let port = fake_memory(Duration::from_millis(10));
+    let (sid, cwd) = ("every-1", home.path());
+    hook(
+        port,
+        cwd,
+        "session-start",
+        input(sid, cwd, json!({"source": "startup"})),
+    );
+    until("the session opening", || {
+        markers(cwd).join(format!("session-{sid}")).exists()
+    });
+    let asked = |q: &str| {
+        ADVICE_ASKED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.as_str() == q)
+            .count()
+    };
+    hook(
+        port,
+        cwd,
+        "prompt",
+        input(
+            sid,
+            cwd,
+            json!({"prompt": "every-1: review the pull request"}),
+        ),
+    );
+    assert_eq!(asked("every-1: review the pull request"), 1);
+    // A later prompt that starts another task is asked about too, in a copy: the person doesn't wait on it.
+    let (_, took) = hook(
+        port,
+        cwd,
+        "prompt",
+        input(
+            sid,
+            cwd,
+            json!({"prompt": "every-1: now fix the finding and push"}),
+        ),
+    );
+    assert!(
+        took < Duration::from_secs(1),
+        "a later prompt took {took:?}"
+    );
+    until("the later prompt's ask", || {
+        asked("every-1: now fix the finding and push") == 1
+    });
+    // What it found reaches the agent with the next hook.
+    until("the later prompt's advice in the inbox", || {
+        inbox_has_mail(cwd, sid)
+    });
+    let (said, _) = hook(
+        port,
+        cwd,
+        "pre-tool",
+        input(
+            sid,
+            cwd,
+            json!({"tool_name": "Bash", "tool_input": {"command": "git push"}}),
+        ),
+    );
+    assert!(said.contains("Situation: deploy"), "not handed on: {said}");
+    // The same words again ask nothing new: the memory would answer them as it did.
+    hook(
+        port,
+        cwd,
+        "prompt",
+        input(
+            sid,
+            cwd,
+            json!({"prompt": "every-1: now fix the finding and push"}),
+        ),
+    );
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(asked("every-1: now fix the finding and push"), 1);
+}
+
+#[test]
 fn a_session_the_memory_ended_is_dropped_and_reopened() {
     let home = temp_home();
     std::fs::create_dir_all(home.path().join("tmp")).unwrap();
@@ -461,6 +552,156 @@ fn a_long_last_answer_ends_within_the_servers_outcome_cap() {
     });
     let n = OUTCOME_CHARS.load(Ordering::SeqCst);
     assert!((1_000..=2_000).contains(&n), "outcome of {n} characters");
+}
+
+#[test]
+fn a_clear_opens_a_new_session_and_asks_its_first_prompt_again() {
+    let home = temp_home();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let port = flaky_memory(
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        seen.clone(),
+    );
+    let cwd = home.path();
+    let calls = |name: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, c)| c["params"]["name"] == name)
+            .count()
+    };
+    let asked = |q: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, c)| {
+                c["params"]["name"] == "get_advice" && c["params"]["arguments"]["question"] == q
+            })
+            .count()
+    };
+    hook(
+        port,
+        cwd,
+        "session-start",
+        input("clear-1", cwd, json!({"source": "startup"})),
+    );
+    until("the first session opening", || calls("start_session") == 1);
+    // A compaction carries on the open session: no new one.
+    std::fs::write(markers(cwd).join("session-clear-1"), "s-1").unwrap();
+    hook(
+        port,
+        cwd,
+        "session-start",
+        input("clear-1", cwd, json!({"source": "compact"})),
+    );
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(calls("start_session"), 1, "a compaction opened a session");
+    // `/clear`: the harness starts a new conversation (a new session id, `source: clear`), and the memory a new
+    // session for it.
+    hook(
+        port,
+        cwd,
+        "session-start",
+        input("clear-2", cwd, json!({"source": "clear"})),
+    );
+    until("the cleared conversation's session opening", || {
+        calls("start_session") == 2
+    });
+    until("its session marker", || {
+        markers(cwd).join("session-clear-2").exists()
+    });
+    // Its first prompt is a first prompt again: asked for its advice.
+    hook(
+        port,
+        cwd,
+        "prompt",
+        input(
+            "clear-2",
+            cwd,
+            json!({"prompt": "clear-2: plan the release"}),
+        ),
+    );
+    until("the cleared conversation's first ask", || {
+        asked("clear-2: plan the release") == 1
+    });
+}
+
+#[test]
+fn a_session_ends_with_where_the_hooks_handed_it_advice() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let home = temp_home();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(vec![]));
+    let port = flaky_memory(Arc::new(AtomicBool::new(false)), seen.clone());
+    let (sid, cwd) = ("handed-1", home.path());
+    let tool = json!({"tool_name": "Bash", "tool_input": {}});
+    hook(port, cwd, "pre-tool", input(sid, cwd, tool));
+    std::fs::write(markers(cwd).join(format!("session-{sid}")), "s-1").unwrap();
+    let said = |t: &str, text: &str| {
+        json!({"type": t, "message": {"role": t, "content": [{"type": "text", "text": text}]}})
+            .to_string()
+    };
+    let lead =
+        "Advice from the team memory (AmpUp Memory), learned from past sessions like this one";
+    let handed = |event: &str, text: String| {
+        json!({"type": "attachment", "attachment": {"type": "hook_additional_context",
+               "hookEvent": event, "content": [text]}})
+        .to_string()
+    };
+    let transcript = [
+        said("user", "review the pull request"),
+        handed(
+            "UserPromptSubmit",
+            format!(
+                "{lead}:\nSituation: `code-review/review-a-pull-request`\nPost at most 3 findings."
+            ),
+        ),
+        said("assistant", "Three findings."),
+        said("user", "now fix the first and push"),
+        handed(
+            "PreToolUse",
+            format!("{lead}: Check the migration ran first."),
+        ),
+        // Another hook's context is not the memory's: no line for it.
+        handed("PreToolUse", "Lint passed.".into()),
+        said("assistant", "Pushed."),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(cwd.join("t.jsonl"), transcript).unwrap();
+    hook(port, cwd, "end", input(sid, cwd, json!({"reason": "exit"})));
+    let ended = || {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .find(|(_, _, c)| c["params"]["name"] == "end_session")
+            .cloned()
+    };
+    until("the session ended", || ended().is_some());
+    let (_, _, call) = ended().unwrap();
+    let trace = call["params"]["arguments"]["transcript"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let at = |l: &str| {
+        trace
+            .find(l)
+            .unwrap_or_else(|| panic!("no {l:?} in {trace}"))
+    };
+    // Each where it reached the agent: the first with the note it named, the step's with none to name.
+    assert!(
+        at("User: review the pull request")
+            < at("  advice handed UserPromptSubmit code-review/review-a-pull-request")
+    );
+    assert!(at("  advice handed UserPromptSubmit") < at("Three findings."));
+    assert!(at("User: now fix the first and push") < at("  advice handed PreToolUse\n"));
+    assert_eq!(trace.matches("advice handed").count(), 2, "{trace}");
+    assert!(
+        !trace.contains("Post at most 3 findings"),
+        "the advice's text: {trace}"
+    );
 }
 
 #[test]

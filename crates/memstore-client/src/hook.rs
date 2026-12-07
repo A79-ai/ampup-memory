@@ -11,7 +11,10 @@
 //! - `prompt` (UserPromptSubmit): on a session's first prompt, the facts that best match it (a long one's start
 //!   and end, the person's own words before what they pasted) are added, and the advice for it (`get_advice` in
 //!   the session) with the notes the user and their team asked to be remembered that bear on it. The start and
-//!   the first prompt add [`BUDGET`] characters at most, in all.
+//!   the first prompt add [`BUDGET`] characters at most, in all. Every later prompt asks `get_advice` too, once
+//!   each, in a copy (nobody waits on it): the server answers what is new for that message (a note for a task it
+//!   starts; nothing for a note the session was served already, or for a message that only steers the work under
+//!   way), and the next hook hands it on.
 //! - `pre-tool` (PreToolUse) and `post-tool` (PostToolUse, only when the result reads as an error): the event
 //!   goes to `get_advice` in the session, which answers from the note the session was served: an `inform` is
 //!   added to Claude's context, a `block` refuses the call with its reason (served only where the server has
@@ -3392,6 +3395,30 @@ fn prune_markers() {
 }
 
 /// Whether this is the first time the session does `kind` (recall, asking for advice): a marker file per session.
+/// Whether `prompt` is asked for advice for the first time in this session: the prompts asked are kept as their
+/// hashes, one a line, in the session's `prompts` marker. A prompt sent again word for word (a second "yes") isn't
+/// asked again: the server would answer it as it did.
+fn first_ask_of(session: &str, prompt: &str) -> bool {
+    use std::hash::{Hash, Hasher};
+    use std::io::Write;
+    let Some(m) = marker("prompts", session) else {
+        return false;
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    prompt.trim().hash(&mut h);
+    let line = format!("{:016x}", h.finish());
+    let had = std::fs::read_to_string(&m).unwrap_or_default();
+    if had.lines().any(|l| l == line) {
+        return false;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&m)
+        .and_then(|mut f| writeln!(f, "{line}"))
+        .is_ok()
+}
+
 fn first(kind: &str, session: &str) -> bool {
     let Some(marker) = marker(kind, session) else {
         return false;
@@ -4068,9 +4095,11 @@ fn opening_wait() -> Duration {
     }
 }
 
-/// The advice for `prompt` in this session's memstore session, as context: asked once, by the first prompt that
-/// finds the session open (one sent while it is still opening is held up to [`opening_wait`], then goes on
-/// without); none when there is none.
+/// The advice for `prompt` in this session's memstore session, as context: asked by the first prompt that finds the
+/// session open (one sent while it is still opening is held up to [`opening_wait`], then goes on without), and then
+/// by every later prompt, once each ([`first_ask_of`]); none when there is none. The server decides what a later
+/// prompt gets: nothing again for the note the session was served, nothing for a message that only steers the work
+/// under way, a note for one that starts a task of its own.
 async fn advise(
     client: &Client,
     input: &Value,
@@ -4114,7 +4143,10 @@ async fn advise(
         }
         return Ok(None);
     };
-    if !first("asked", session_of(input)) {
+    // The session's first ask, or this later prompt's own (each asked once: the prompt's hook and its copy don't
+    // both ask).
+    let opening_ask = first("asked", session_of(input));
+    if !opening_ask && !first_ask_of(session_of(input), prompt) {
         return Ok(None);
     }
     // What the session's opening kept for this prompt to hand on ([`open_session`]), once: a prompt that asks
@@ -4162,7 +4194,9 @@ async fn advise(
         // A call that never got its answer (the memory slow or down) asked nothing: the next prompt asks again.
         // A server's refusal stands.
         Err(e) => {
-            if let Some(m) = marker("asked", session_of(input)).filter(|_| worth_retrying(&e)) {
+            if let Some(m) =
+                marker("asked", session_of(input)).filter(|_| opening_ask && worth_retrying(&e))
+            {
                 let _ = std::fs::remove_file(m);
             }
             warn(format!("no advice: {e:#}"));
@@ -4514,8 +4548,8 @@ fn said_log(input: &Value) -> Option<String> {
 /// Drops this harness session's memstore session markers: the next hook opens a new one.
 fn forget_session(input: &Value) {
     for kind in [
-        "session", "advised", "asked", "from", "kept", "keptto", "opening", "handed", "lined",
-        "said",
+        "session", "advised", "asked", "prompts", "from", "kept", "keptto", "opening", "handed",
+        "lined", "said",
     ] {
         if let Some(m) = marker(kind, session_of(input)) {
             let _ = std::fs::remove_file(m);
@@ -4962,6 +4996,45 @@ enum Step {
         line: String,
         result: Option<String>,
     },
+    /// Advice AmpUp Memory's hooks handed the agent here ([`advice_handed`]): the hook's event and the note's key,
+    /// when what was handed names it.
+    Advised {
+        event: String,
+        key: Option<String>,
+    },
+}
+
+/// Advice AmpUp Memory's own hooks handed the agent, from Claude Code's transcript: a `hook_additional_context`
+/// attachment holding [`ADVICE_LEAD`], with the hook's event and the note's key where the advice names it
+/// (its `Situation:` line, or `(situation …)` from a session's opening). The trace keeps where and what,
+/// not the advice's text: that is the note's.
+fn advice_handed(v: &Value) -> Option<(String, Option<String>)> {
+    let a = &v["attachment"];
+    if v["type"] != "attachment" || a["type"] != "hook_additional_context" {
+        return None;
+    }
+    let text = match &a["content"] {
+        Value::Array(xs) => xs
+            .iter()
+            .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        c => c.as_str().map_or_else(|| c.to_string(), str::to_string),
+    };
+    let at = text.find(ADVICE_LEAD)?;
+    let rest = &text[at..];
+    let key = ["Situation: ", "(situation "]
+        .iter()
+        .filter_map(|m| rest.find(m).map(|i| &rest[i + m.len()..]))
+        .next()
+        .and_then(|k| {
+            let k = k.trim_start_matches('`');
+            let end = k.find(['`', '\n', ' ', ')']).unwrap_or(k.len());
+            let k = &k[..end];
+            (!k.is_empty()).then(|| k.to_string())
+        });
+    let event = a["hookEvent"].as_str().unwrap_or("hook").to_string();
+    Some((event, key))
 }
 
 /// A person's turn in a trace, unless it is the one just before it again: a message sent while the agent worked
@@ -5047,6 +5120,10 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
         }
         if let Some(said) = queued(v) {
             asked(&mut steps, said);
+            continue;
+        }
+        if let Some((event, key)) = advice_handed(v) {
+            steps.push(Step::Advised { event, key });
             continue;
         }
         let v = match harness.claude_lines() {
@@ -5203,6 +5280,15 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
                 seg.said += 1;
                 seg.outcome = Some(t);
             }
+            // Where the hooks handed advice: kept through a cut, so the judge and the session's page see where it
+            // reached the agent.
+            Step::Advised { event, key } => lines.push((
+                match key {
+                    Some(k) => format!("  advice handed {event} {k}"),
+                    None => format!("  advice handed {event}"),
+                },
+                true,
+            )),
             Step::Call { line, result, .. } => {
                 seg.calls += 1;
                 // A PR's call links the PR; a skill's says which skill the session used: both are kept whole.
