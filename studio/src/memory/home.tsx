@@ -663,7 +663,7 @@ export function Home({
             )}
           </div>
 
-          {admin && reuse && <Saved r={reuse} />}
+          {admin && reuse && (reuse.asked.reread_usd ?? 0) >= SHOWN_FROM_USD && <Saved r={reuse} />}
 
           <div className="hm-panels">
             <section className="hm-panel" aria-labelledby="hm-month">
@@ -799,63 +799,51 @@ function usd(n: number): string {
   return `${sign}$${a.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: digits })}`;
 }
 
+/** Below this the figure is too small to mean much, so the panel stays off the page until reuse has saved it. */
+const SHOWN_FROM_USD = 1;
+
 /**
  * What reuse saved in the window: the episodes agents didn't read again because memory served them facts, at a
  * reading model's input list price. An estimate, said so beside it; a hook's recall apart.
  */
-/** Below this, the figure is too small to mean much: the panel says it's still adding up instead. */
-const SHOWN_FROM_USD = 1;
-
 function Saved({ r }: { r: Reuse }) {
   const a = r.asked;
-  const usdOk = a.reread_usd != null && a.reread_usd >= SHOWN_FROM_USD;
   return (
     <section className="hm-panel hm-saved" aria-labelledby="hm-saved">
       <h2 className="hm-panel-h" id="hm-saved">
         Saved by reuse
         <span className="hm-when">last {r.days} days</span>
       </h2>
-      {a.reads === 0 ? (
-        <p className="hm-quiet-line">No agent has been served facts yet: once they are, what that saved shows here</p>
-      ) : (
-        <div className="hm-saved-fig">
-          <span className="hm-stat-label hm-label-tip">
-            Re-reading avoided
-            <InfoTip label="How re-reading avoided is worked out">
-              <dl className="hm-pop-rows">
-                <dt>Tokens not re-read</dt>
-                <dd>{a.reread_tokens.toLocaleString()}</dd>
-                <dt>Episode reads</dt>
-                <dd>{a.episode_uses.toLocaleString()}</dd>
-                <dt>Episodes</dt>
-                <dd>{a.episodes.toLocaleString()}</dd>
-                <dt>Searches</dt>
-                <dd>{a.reads.toLocaleString()}</dd>
-              </dl>
+      <div className="hm-saved-fig">
+        <span className="hm-stat-label hm-label-tip">
+          Re-reading avoided
+          <InfoTip label="How re-reading avoided is worked out">
+            <dl className="hm-pop-rows">
+              <dt>Tokens not re-read</dt>
+              <dd>{a.reread_tokens.toLocaleString()}</dd>
+              <dt>Episode reads</dt>
+              <dd>{a.episode_uses.toLocaleString()}</dd>
+              <dt>Episodes</dt>
+              <dd>{a.episodes.toLocaleString()}</dd>
+              <dt>Searches</dt>
+              <dd>{a.reads.toLocaleString()}</dd>
+            </dl>
+            <p>
+              Each episode a served fact came from, counted once per person a day, at {r.read_as}&rsquo;s list
+              price. An estimate, not a comparison with sessions without memory.
+            </p>
+            {a.unsized_uses > 0 && (
               <p>
-                Each episode a served fact came from, counted once per person a day, at {r.read_as}&rsquo;s list
-                price. An estimate, not a comparison with sessions without memory.
+                {a.unsized_uses.toLocaleString()} unsized {a.unsized_uses === 1 ? "read" : "reads"} left out.
               </p>
-              {a.unsized_uses > 0 && (
-                <p>
-                  {a.unsized_uses.toLocaleString()} unsized {a.unsized_uses === 1 ? "read" : "reads"} left out.
-                </p>
-              )}
-              {r.recall.reads > 0 && (
-                <p>Hooks also recalled {r.recall.facts_served.toLocaleString()} facts unasked; not counted.</p>
-              )}
-            </InfoTip>
-          </span>
-          {usdOk ? (
-            <span className="hm-n">{usd(a.reread_usd!)}</span>
-          ) : (
-            <>
-              <span className="hm-n hm-n-pending">Under ${SHOWN_FROM_USD}</span>
-              <span className="hm-note">Shows once reuse has saved ${SHOWN_FROM_USD}</span>
-            </>
-          )}
-        </div>
-      )}
+            )}
+            {r.recall.reads > 0 && (
+              <p>Hooks also recalled {r.recall.facts_served.toLocaleString()} facts unasked; not counted.</p>
+            )}
+          </InfoTip>
+        </span>
+        <span className="hm-n">{usd(a.reread_usd ?? 0)}</span>
+      </div>
     </section>
   );
 }

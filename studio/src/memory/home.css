@@ -168,10 +168,6 @@
     flex-direction: column;
     gap: var(--s2);
   }
-  /* Under $1 the figure is a muted placeholder, not a number. */
-  .hm-n-pending {
-    color: var(--faint);
-  }
   .hm-label-tip {
     display: inline-flex;
     align-items: center;
