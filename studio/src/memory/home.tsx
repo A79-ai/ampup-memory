@@ -693,7 +693,7 @@ export function Home({
           {paid && paid.connectors.length > 0 && (
             <ConnectorsPaid
               p={paid}
-              sources={sources?.children.map((c) => c.name) ?? []}
+              sources={recent.map((r) => r.c.name)}
               connectAt={connect?.sources}
             />
           )}
