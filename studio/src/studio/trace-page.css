@@ -3,7 +3,6 @@
   display: flex;
   flex-direction: column;
   gap: 16px;
-  max-width: 920px;
   min-width: 0;
   padding: 20px 24px 40px;
 }
@@ -330,4 +329,11 @@
 }
 .tr-asked .st-steps {
   margin-top: 8px;
+}
+.tr-handed {
+  margin: 8px 0;
+  padding: 6px 12px;
+  border-radius: var(--radius, 8px);
+  background: color-mix(in srgb, var(--ok) 8%, transparent);
+  font-size: 13px;
 }

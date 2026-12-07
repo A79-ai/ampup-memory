@@ -313,6 +313,63 @@ function Steps({
   );
 }
 
+/** When a hook handed advice on, as its event names it. */
+const HOOK_AT: Record<string, string> = {
+  SessionStart: "as the session started",
+  UserPromptSubmit: "with this message",
+  PreToolUse: "before a tool call",
+  PostToolUse: "after a tool call",
+  Stop: "as a turn ended",
+};
+
+/** Advice AmpUp Memory's hooks handed the agent at this point (a trace's `advice handed` line). */
+function Handed({
+  n,
+  h,
+  who,
+  verdicts,
+  served,
+  onAdvice,
+  lessonOf,
+}: {
+  n: number;
+  h: { event: string; key?: string };
+  who: string;
+  verdicts?: Record<string, { helped?: boolean | null; applied?: boolean | null; why?: string }>;
+  served: string[];
+  onAdvice?: (note: string) => void;
+  lessonOf: (k: string) => string;
+}) {
+  // A step's lines name no note: they are the session's served note's.
+  const k = h.key ?? (served.length === 1 ? served[0] : undefined);
+  const v = k && served.includes(k) ? verdictOf(verdicts?.[k]) : null;
+  return (
+    <div className="tr-handed" id={`st-step-${n}`}>
+      <span className="tr-given-dot" aria-hidden="true" />
+      Advice handed here
+      <span className="tr-muted"> {HOOK_AT[h.event] ?? `by the ${h.event} hook`}</span>
+      {k ? (
+        <>
+          {": "}
+          <b>{noteName(k)}</b>
+          <span className="tr-muted">
+            {" · "}
+            {k.startsWith("mine:") ? `${who.split("@")[0]}'s own` : "team advice"}
+          </span>{" "}
+          {v && <span className={`tr-pill tr-pill-${v}`}>{VERDICT[v]}</span>}{" "}
+          {onAdvice && (
+            <button className="tr-link" onClick={() => onAdvice(lessonOf(k))}>
+              Open advice →
+            </button>
+          )}
+        </>
+      ) : (
+        <span className="tr-muted">: lines of the advice the session was given</span>
+      )}
+    </div>
+  );
+}
+
 /** The agent asking memory for advice itself (`get_advice`): what it asked, when, and the advice it got back. */
 function AskedFor({
   s,
@@ -494,12 +551,14 @@ export function Trace({
     });
 
   /** A turn's steps after its ask: each reply on its own, each run of other steps as one fold (keyed by its first). */
-  const pieces = (t: Turn): ({ reply: number } | { asked: number } | { run: number[] })[] => {
-    const out: ({ reply: number } | { asked: number } | { run: number[] })[] = [];
+  type Piece = { reply: number } | { asked: number } | { handed: number } | { run: number[] };
+  const pieces = (t: Turn): Piece[] => {
+    const out: Piece[] = [];
     for (const i of t.steps) {
       const s = all[i]!;
       if (s.kind === "assistant" && !s.tool) out.push({ reply: i });
       else if (isAdviceCall(s)) out.push({ asked: i });
+      else if (s.handed) out.push({ handed: i });
       else {
         const last = out[out.length - 1];
         if (last && "run" in last) last.run.push(i);
@@ -594,7 +653,19 @@ export function Trace({
   const firstTurn = firstAsk ? firstOf(firstAsk) : undefined;
   const placed = new Set<string>();
   let laterSteps = 0;
-  for (const l of c?.session?.lookups ?? []) {
+  // A trace that says where the hooks handed advice (`advice handed` lines, from clients that keep them) places it
+  // exactly: the lookups' order isn't read then.
+  const exact = own ? all.slice(own.from, own.to).some((s) => s.handed) : false;
+  if (exact)
+    for (const t of ownTurns)
+      for (const i of t.steps) {
+        const h = all[i]!.handed;
+        if (!h) continue;
+        const k = h.key ?? served[0] ?? "advice";
+        give(firstOf(t), k);
+        placed.add(k);
+      }
+  for (const l of exact ? [] : (c?.session?.lookups ?? [])) {
     if (!l.key || !GIVEN.has(l.outcome)) continue;
     if (l.moment === "prompt" || l.moment === "start") {
       give(firstTurn, l.key);
@@ -658,8 +729,16 @@ export function Trace({
           const ask = t.ask != null ? all[t.ask]! : null;
           const notes = givenIn.get(lo) ?? [];
           // The notes the turn was given that its own `get_advice` blocks don't already show.
-          const askedKeys = pieces(t).flatMap((p) => ("asked" in p ? [adviceCall(all[p.asked]!).key] : []));
-          const marked = notes.filter((k) => k !== "get_advice" && !askedKeys.includes(k));
+          const askedKeys = pieces(t).flatMap((p) =>
+            "asked" in p
+              ? [adviceCall(all[p.asked]!).key]
+              : "handed" in p
+                ? [all[p.handed]!.handed!.key ?? served[0]]
+                : [],
+          );
+          const marked = notes.filter(
+            (k) => k !== "get_advice" && k !== "advice" && !askedKeys.includes(k),
+          );
           const who = ask
             ? ask.label === "User" || !ask.label
               ? c.user.split("@")[0]
@@ -732,7 +811,18 @@ export function Trace({
                 </ul>
               )}
               {pieces(t).map((p) =>
-                "asked" in p ? (
+                "handed" in p ? (
+                  <Handed
+                    key={p.handed}
+                    n={p.handed + 1}
+                    h={all[p.handed]!.handed!}
+                    who={c.user}
+                    verdicts={verdicts?.notes}
+                    served={served}
+                    onAdvice={onAdvice}
+                    lessonOf={lessonOf}
+                  />
+                ) : "asked" in p ? (
                   <AskedFor
                     key={p.asked}
                     s={all[p.asked]!}

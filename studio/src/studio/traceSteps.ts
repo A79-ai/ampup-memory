@@ -25,6 +25,9 @@ export interface Step {
   result?: string;
   /** For a file the agent wrote: its path, with what it wrote as `result`. */
   path?: string;
+  /** Advice AmpUp Memory's hooks handed the agent here (a trace's `advice handed <event> [<key>]` line): the hook's
+   * event, and the note's key where what was handed named it. */
+  handed?: { event: string; key?: string };
 }
 
 /** The filters, in the order they're offered, with what each is called on the page. */
@@ -235,6 +238,16 @@ export function steps(t: string): Step[] {
     }
     // A call is indented, but the trace's first line can lose its indent: there it is a call when its
     // arguments are JSON.
+    const handed = /^\s+advice handed (\S+)(?: (\S+))?\s*$/.exec(l);
+    if (handed) {
+      out.push({
+        kind: "advice",
+        label: "Advice handed",
+        text: handed[2] ?? "",
+        handed: { event: handed[1]!, ...(handed[2] ? { key: handed[2] } : {}) },
+      });
+      continue;
+    }
     const tool = /^\s+tool (\S+)(?: (.*))?$/.exec(l) ?? /^tool (\S+)(?: (\{.*))?$/.exec(l);
     if (tool) {
       out.push(call(tool[1]!, tool[2] ?? ""));
@@ -261,7 +274,7 @@ export function steps(t: string): Step[] {
       text: s.text.trim(),
       ...(s.path != null ? { result: (s.result ?? "").trim() } : {}),
     }))
-    .filter((s) => s.text || s.tool || s.result);
+    .filter((s) => s.text || s.tool || s.result || s.handed);
 }
 
 /** A turn of the conversation: a person's message (`ask`, the index of its step; none for the steps before the
