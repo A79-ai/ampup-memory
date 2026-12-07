@@ -4194,8 +4194,8 @@ async fn advise(
         // A call that never got its answer (the memory slow or down) asked nothing: the next prompt asks again.
         // A server's refusal stands.
         Err(e) => {
-            if let Some(m) = marker("asked", session_of(input))
-                .filter(|_| opening_ask && worth_retrying(&e))
+            if let Some(m) =
+                marker("asked", session_of(input)).filter(|_| opening_ask && worth_retrying(&e))
             {
                 let _ = std::fs::remove_file(m);
             }

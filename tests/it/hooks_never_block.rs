@@ -444,7 +444,11 @@ fn every_later_prompt_asks_for_its_advice_without_holding_anyone_up() {
         port,
         cwd,
         "prompt",
-        input(sid, cwd, json!({"prompt": "every-1: review the pull request"})),
+        input(
+            sid,
+            cwd,
+            json!({"prompt": "every-1: review the pull request"}),
+        ),
     );
     assert_eq!(asked("every-1: review the pull request"), 1);
     // A later prompt that starts another task is asked about too, in a copy: the person doesn't wait on it.
@@ -452,9 +456,16 @@ fn every_later_prompt_asks_for_its_advice_without_holding_anyone_up() {
         port,
         cwd,
         "prompt",
-        input(sid, cwd, json!({"prompt": "every-1: now fix the finding and push"})),
+        input(
+            sid,
+            cwd,
+            json!({"prompt": "every-1: now fix the finding and push"}),
+        ),
     );
-    assert!(took < Duration::from_secs(1), "a later prompt took {took:?}");
+    assert!(
+        took < Duration::from_secs(1),
+        "a later prompt took {took:?}"
+    );
     until("the later prompt's ask", || {
         asked("every-1: now fix the finding and push") == 1
     });
@@ -478,7 +489,11 @@ fn every_later_prompt_asks_for_its_advice_without_holding_anyone_up() {
         port,
         cwd,
         "prompt",
-        input(sid, cwd, json!({"prompt": "every-1: now fix the finding and push"})),
+        input(
+            sid,
+            cwd,
+            json!({"prompt": "every-1: now fix the finding and push"}),
+        ),
     );
     std::thread::sleep(Duration::from_millis(1_500));
     assert_eq!(asked("every-1: now fix the finding and push"), 1);
@@ -540,6 +555,79 @@ fn a_long_last_answer_ends_within_the_servers_outcome_cap() {
 }
 
 #[test]
+fn a_clear_opens_a_new_session_and_asks_its_first_prompt_again() {
+    let home = temp_home();
+    std::fs::create_dir_all(home.path().join("tmp")).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let port = flaky_memory(
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        seen.clone(),
+    );
+    let cwd = home.path();
+    let calls = |name: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, c)| c["params"]["name"] == name)
+            .count()
+    };
+    let asked = |q: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, c)| {
+                c["params"]["name"] == "get_advice" && c["params"]["arguments"]["question"] == q
+            })
+            .count()
+    };
+    hook(
+        port,
+        cwd,
+        "session-start",
+        input("clear-1", cwd, json!({"source": "startup"})),
+    );
+    until("the first session opening", || calls("start_session") == 1);
+    // A compaction carries on the open session: no new one.
+    std::fs::write(markers(cwd).join("session-clear-1"), "s-1").unwrap();
+    hook(
+        port,
+        cwd,
+        "session-start",
+        input("clear-1", cwd, json!({"source": "compact"})),
+    );
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert_eq!(calls("start_session"), 1, "a compaction opened a session");
+    // `/clear`: the harness starts a new conversation (a new session id, `source: clear`), and the memory a new
+    // session for it.
+    hook(
+        port,
+        cwd,
+        "session-start",
+        input("clear-2", cwd, json!({"source": "clear"})),
+    );
+    until("the cleared conversation's session opening", || {
+        calls("start_session") == 2
+    });
+    until("its session marker", || {
+        markers(cwd).join("session-clear-2").exists()
+    });
+    // Its first prompt is a first prompt again: asked for its advice.
+    hook(
+        port,
+        cwd,
+        "prompt",
+        input(
+            "clear-2",
+            cwd,
+            json!({"prompt": "clear-2: plan the release"}),
+        ),
+    );
+    until("the cleared conversation's first ask", || {
+        asked("clear-2: plan the release") == 1
+    });
+}
+
+#[test]
 fn a_session_ends_with_where_the_hooks_handed_it_advice() {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
@@ -555,7 +643,8 @@ fn a_session_ends_with_where_the_hooks_handed_it_advice() {
         json!({"type": t, "message": {"role": t, "content": [{"type": "text", "text": text}]}})
             .to_string()
     };
-    let lead = "Advice from the team memory (AmpUp Memory), learned from past sessions like this one";
+    let lead =
+        "Advice from the team memory (AmpUp Memory), learned from past sessions like this one";
     let handed = |event: &str, text: String| {
         json!({"type": "attachment", "attachment": {"type": "hook_additional_context",
                "hookEvent": event, "content": [text]}})
@@ -565,11 +654,16 @@ fn a_session_ends_with_where_the_hooks_handed_it_advice() {
         said("user", "review the pull request"),
         handed(
             "UserPromptSubmit",
-            format!("{lead}:\nSituation: `code-review/review-a-pull-request`\nPost at most 3 findings."),
+            format!(
+                "{lead}:\nSituation: `code-review/review-a-pull-request`\nPost at most 3 findings."
+            ),
         ),
         said("assistant", "Three findings."),
         said("user", "now fix the first and push"),
-        handed("PreToolUse", format!("{lead}: Check the migration ran first.")),
+        handed(
+            "PreToolUse",
+            format!("{lead}: Check the migration ran first."),
+        ),
         // Another hook's context is not the memory's: no line for it.
         handed("PreToolUse", "Lint passed.".into()),
         said("assistant", "Pushed."),
@@ -591,13 +685,23 @@ fn a_session_ends_with_where_the_hooks_handed_it_advice() {
         .as_str()
         .unwrap_or_default()
         .to_string();
-    let at = |l: &str| trace.find(l).unwrap_or_else(|| panic!("no {l:?} in {trace}"));
+    let at = |l: &str| {
+        trace
+            .find(l)
+            .unwrap_or_else(|| panic!("no {l:?} in {trace}"))
+    };
     // Each where it reached the agent: the first with the note it named, the step's with none to name.
-    assert!(at("User: review the pull request") < at("  advice handed UserPromptSubmit code-review/review-a-pull-request"));
+    assert!(
+        at("User: review the pull request")
+            < at("  advice handed UserPromptSubmit code-review/review-a-pull-request")
+    );
     assert!(at("  advice handed UserPromptSubmit") < at("Three findings."));
     assert!(at("User: now fix the first and push") < at("  advice handed PreToolUse\n"));
     assert_eq!(trace.matches("advice handed").count(), 2, "{trace}");
-    assert!(!trace.contains("Post at most 3 findings"), "the advice's text: {trace}");
+    assert!(
+        !trace.contains("Post at most 3 findings"),
+        "the advice's text: {trace}"
+    );
 }
 
 #[test]
