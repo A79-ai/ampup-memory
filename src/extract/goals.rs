@@ -1863,42 +1863,74 @@ fn fit(value: &str, max: usize, many: bool) -> Vec<String> {
     vec![format!("{}…", kept.trim_end_matches([',', ';', ':', '.']))]
 }
 
-/// The items a value lists: its lines (bullets dropped), its clauses between semicolons, its sentences.
+/// The items a value lists: its lines (bullets dropped), its clauses between semicolons, its sentences. Never inside
+/// a quote or parentheses (`e.g. "5 runs in total. 2 older runs …"` is one item), and a clause that leans on the one
+/// before it (it starts with a lowercase word such as `they`, `which` or `so`) stays with it: each item stands alone.
 fn items(value: &str) -> Vec<String> {
     let mut out = vec![];
     for line in value.lines() {
         let line = line.trim().trim_start_matches(['-', '*', '•']).trim();
-        for clause in line.split("; ") {
-            let words: Vec<&str> = clause.split_whitespace().collect();
-            let mut start = 0;
-            for j in 0..words.len() {
-                // A sentence ends at `.`, `!` or `?` before a capital or a digit, after a word or a number (`#3.`),
-                // not an initial or an abbreviation (`J.`, `Dr.`, `e.g.`).
-                let w = words[j]
-                    .trim_end_matches(['"', '”', '\'', ')'])
-                    .trim_end_matches(['.', '!', '?']);
-                let stop = words[j]
-                    .trim_end_matches(['"', '”', '\'', ')'])
-                    .ends_with(['.', '!', '?'])
-                    && (w.chars().filter(|c| c.is_alphanumeric()).count() > 3
-                        || w.chars().any(|c| c.is_ascii_digit()))
-                    && !w.contains('.')
-                    && words
-                        .get(j + 1)
-                        .and_then(|n| n.chars().next())
-                        .is_some_and(|c| c.is_uppercase() || c.is_ascii_digit());
-                if stop || j + 1 == words.len() {
-                    let item = words[start..=j].join(" ");
-                    let item = item.trim_end_matches(';').trim();
-                    if !item.is_empty() {
-                        out.push(item.to_string());
-                    }
-                    start = j + 1;
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let mut spans: Vec<(usize, usize)> = vec![];
+        let (mut start, mut quoted, mut parens) = (0, false, 0usize);
+        for j in 0..words.len() {
+            for c in words[j].chars() {
+                match c {
+                    '"' => quoted = !quoted,
+                    '“' => quoted = true,
+                    '”' => quoted = false,
+                    '(' => parens += 1,
+                    ')' => parens = parens.saturating_sub(1),
+                    _ => {}
                 }
+            }
+            // A sentence ends at `.`, `!` or `?` before a capital or a digit, after a word or a number (`#3.`), not
+            // an initial or an abbreviation (`J.`, `Dr.`, `e.g.`); a clause at `;`.
+            let w = words[j]
+                .trim_end_matches(['"', '”', '\'', ')'])
+                .trim_end_matches(['.', '!', '?']);
+            let sentence = words[j]
+                .trim_end_matches(['"', '”', '\'', ')'])
+                .ends_with(['.', '!', '?'])
+                && (w.chars().filter(|c| c.is_alphanumeric()).count() > 3
+                    || w.chars().any(|c| c.is_ascii_digit()))
+                && !w.contains('.')
+                && words
+                    .get(j + 1)
+                    .and_then(|n| n.chars().next())
+                    .is_some_and(|c| c.is_uppercase() || c.is_ascii_digit());
+            let stop = (sentence || words[j].ends_with(';')) && !quoted && parens == 0;
+            if stop || j + 1 == words.len() {
+                match spans.last_mut() {
+                    Some(last) if leans_back(words[start]) => last.1 = j,
+                    _ => spans.push((start, j)),
+                }
+                start = j + 1;
+            }
+        }
+        for (s, e) in spans {
+            let item = words[s..=e].join(" ");
+            let item = item.trim_end_matches(';').trim();
+            if !item.is_empty() {
+                out.push(item.to_string());
             }
         }
     }
     out
+}
+
+/// Whether a clause starting with `word` leans on the one before it, so is no item of its own: a lowercase pronoun,
+/// conjunction or connective (`they still use the server model` or `where versions can't be read`, after a
+/// semicolon).
+fn leans_back(word: &str) -> bool {
+    const BACK: &str = "they them their it its this these those that which who so but and or nor then thus hence \
+        there both each he she otherwise instead because since while whereas although though also where when \
+        whenever if unless until as after before";
+    let w = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+    w.starts_with(|c: char| c.is_lowercase())
+        && BACK
+            .split_whitespace()
+            .any(|b| b == w.trim_end_matches(|c: char| !c.is_alphanumeric()))
 }
 
 /// Why a quote is in no unit of the episode, in a word a log may carry (never the quote's text): too short to
