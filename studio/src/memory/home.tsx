@@ -112,6 +112,29 @@ interface Reuse {
   extraction: { usd_per_fact: number | null; facts_unpriced: number; since_days: number };
 }
 
+/** One connector in `/browse {op: "connector_answers"}`: what agents paid it to read, names and counts alone. */
+interface ConnectorPaid {
+  connector: string;
+  answers: number;
+  tokens: number;
+  usd: number | null;
+  sessions: number;
+  people: number;
+  tools: { tool: string; answers: number; tokens: number }[];
+}
+
+/** `/browse {op: "connector_answers"}`: every person's sessions for the memory's admins, the reader's own otherwise. */
+interface ConnectorAnswers {
+  days: number;
+  of: "everyone" | "you";
+  read_as: string;
+  sessions: number;
+  sessions_with_answers: number;
+  tokens: number;
+  usd: number | null;
+  connectors: ConnectorPaid[];
+}
+
 /** How many times Home asks again for a part still worked out (an ask that failed included), before it leaves it
  * out. */
 const ASK_AGAIN = 5;
@@ -449,6 +472,11 @@ export function Home({
   // What reuse saved (the admins'): its own read, not a Home part, so a server without it only leaves the panel out.
   const reuseGot = useGot(key, admin, () => browse<Reuse>({ op: "reuse", days: REUSE_DAYS }, sel));
   const reuse = reuseGot.data;
+  // What agents paid connectors to read: its own read, so a server without it only leaves the panel out.
+  const paidGot = useGot(key, true, () =>
+    browse<ConnectorAnswers>({ op: "connector_answers", days: REUSE_DAYS }, sel),
+  );
+  const paid = paidGot.data;
   const proposalsGot = useGot(key, each && can.review, () => review.proposals(sel));
   const proposals = proposalsGot.data;
   // Only the count: one conflict and the total.
@@ -664,6 +692,13 @@ export function Home({
           </div>
 
           {admin && reuse && <Saved r={reuse} />}
+          {paid && paid.connectors.length > 0 && (
+            <ConnectorsPaid
+              p={paid}
+              sources={recent.map((r) => r.c.name)}
+              connectAt={connect?.sources}
+            />
+          )}
 
           <div className="hm-panels">
             <section className="hm-panel" aria-labelledby="hm-month">
@@ -857,6 +892,108 @@ function Saved({ r }: { r: Reuse }) {
             </p>
           )}
         </>
+      )}
+    </section>
+  );
+}
+
+/** Tokens as Home shows a large count: 3.1M, 48k, 900. */
+function tokens(n: number): string {
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M`;
+  if (n >= 1e3) return `${Math.round(n / 1e3)}k`;
+  return n.toLocaleString();
+}
+
+/** A connector's name and a source's, as the two are matched: letters and digits only, lower case. */
+const plain = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+/**
+ * What the agents paid connectors to read (`connector_answers`), costliest first: each connector's answers, their
+ * tokens and what those cost to read at list price, and whether memory already reads it as a source. One it doesn't
+ * is offered to connect, where the host says where (`connect.sources`). Counts only, a floor: just the answers a
+ * hook marked.
+ */
+function ConnectorsPaid({
+  p,
+  sources,
+  connectAt,
+}: {
+  p: ConnectorAnswers;
+  sources: string[];
+  connectAt?: string;
+}) {
+  const answers = p.connectors.reduce((n, c) => n + c.answers, 0);
+  const connected = (c: ConnectorPaid) => {
+    const name = plain(c.connector);
+    return (
+      name.length > 0 &&
+      sources.some((s) => {
+        const src = plain(s);
+        return src.length > 0 && (src.startsWith(name) || name.startsWith(src));
+      })
+    );
+  };
+  const how =
+    `Counted from ${p.sessions_with_answers.toLocaleString()} of ${p.sessions.toLocaleString()} ` +
+    `${p.of === "you" ? "of your sessions" : "sessions"} in the last ${p.days} days: each connector answer of ` +
+    `about 1,000 tokens or more that a hook marked. Tokens are what the answer put into the agent's context, priced as ` +
+    `${p.read_as} reads them at list price. A floor: a long session keeps only its trace's end, and older plugins ` +
+    `and hosts without the hook mark nothing. Tool wait times aren't measured.`;
+  return (
+    <section className="hm-panel hm-paid" aria-labelledby="hm-paid" title={how}>
+      <h2 className="hm-panel-h" id="hm-paid">
+        Answers your agents paid connectors for
+        <span className="hm-when">
+          last {p.days} days{p.of === "you" ? " · your sessions" : ""}
+        </span>
+      </h2>
+      <p className="hm-paid-lede">
+        <strong>
+          {"\u2248"} {tokens(p.tokens)} tokens{p.usd != null && <> ({usd(p.usd)})</>}
+        </strong>{" "}
+        went to {answers.toLocaleString()} {answers === 1 ? "answer" : "answers"} your agents read from connectors.
+        Connect a source once and memory keeps what holds as facts, for every agent on the team.
+      </p>
+      <ul className="hm-paid-rows" aria-label="Connectors">
+        {p.connectors.map((c) => {
+          const on = connected(c);
+          return (
+            <li key={c.connector} className="hm-paid-row">
+              <span className="hm-paid-mark" aria-hidden="true">
+                {c.connector.charAt(0).toUpperCase()}
+              </span>
+              <span className="hm-paid-who">
+                <span className="hm-paid-name">
+                  {c.connector}
+                  <span className={`hm-paid-tag ${on ? "hm-paid-on" : ""}`}>
+                    {on ? "Connected" : "Not connected"}
+                  </span>
+                </span>
+                <span className="hm-note">
+                  {c.answers.toLocaleString()} {c.answers === 1 ? "answer" : "answers"} in{" "}
+                  {c.sessions.toLocaleString()} {c.sessions === 1 ? "session" : "sessions"}
+                  {p.of === "everyone" && <>, {c.people.toLocaleString()} {c.people === 1 ? "person" : "people"}</>}
+                  {c.tools.length > 0 && <> {"\u00b7"} </>}
+                  <span className="mono">{c.tools.map((t) => t.tool).join(", ")}</span>
+                </span>
+              </span>
+              <span className="hm-paid-cost">
+                <span className="hm-fig">{tokens(c.tokens)}</span>
+                <span className="hm-note">tokens{c.usd != null && <> {"\u00b7"} {usd(c.usd)}</>}</span>
+              </span>
+              {!on && connectAt ? (
+                <a className="btn btn-primary hm-paid-act" href={connectAt}>
+                  Connect
+                </a>
+              ) : (
+                <span className="hm-paid-act" />
+              )}
+            </li>
+          );
+        })}
+      </ul>
+      {!connectAt && p.connectors.some((c) => !connected(c)) && (
+        <p className="hm-foot">Connect these where your memory&apos;s sources are set up.</p>
       )}
     </section>
   );

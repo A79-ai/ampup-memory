@@ -80,7 +80,7 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-mod answers;
+pub mod answers;
 mod batch;
 pub mod cache;
 pub mod command;

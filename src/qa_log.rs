@@ -162,6 +162,10 @@ pub struct SessionPart {
     /// ([`crate::session_usage`]): none where none was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::session_usage::Usage>,
+    /// The connectors' costly answers its agent read, by connector and tool, counted from its trace as it ended
+    /// ([`crate::extract::answers::tally`]): names and counts alone, what Home's connector panel sums.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<crate::extract::answers::Answered>,
 }
 
 impl SessionPart {
@@ -1387,6 +1391,7 @@ fn session_bytes(p: &SessionPart) -> usize {
         + opt_bytes(&p.repo)
         + strings_bytes(&p.skills, p.skills.capacity())
         + json_bytes(&p.usage)
+        + json_bytes(&p.answers)
 }
 
 /// The rarer parts of a row (a map, PRs, usage) by their serialized length, near enough for what they hold; none
@@ -1618,7 +1623,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
         let (ended_by, fires, branch) = (oo("ended_by"), oo("fires"), oo("branch"));
         let (served_versions, lookups, prs) = (oo("served_versions"), oo("lookups"), oo("prs"));
         let (thread, split, skills) = (oo("thread"), oo("split"), oo("skills"));
-        let (repo, usage) = (oo("repo"), oo("usage"));
+        let (repo, usage, answers) = (oo("repo"), oo("usage"), oo("answers"));
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -1701,6 +1706,10 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                         usage: usage[i]
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok()),
+                        answers: answers[i]
+                            .as_deref()
+                            .and_then(|v| serde_json::from_str(v).ok())
+                            .unwrap_or_default(),
                     }),
                 }),
             });
@@ -2110,6 +2119,15 @@ impl StoreQaLog for Store {
                             s.usage
                                 .as_ref()
                                 .map(|u| serde_json::to_string(u).unwrap_or_default())
+                        })
+                    }),
+                ),
+                (
+                    "answers",
+                    opt(&|l| {
+                        sp(l, &|s| {
+                            (!s.answers.is_empty())
+                                .then(|| serde_json::to_string(&s.answers).unwrap_or_default())
                         })
                     }),
                 ),

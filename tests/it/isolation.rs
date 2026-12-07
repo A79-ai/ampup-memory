@@ -763,7 +763,12 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
             "ending the other's name {name}: {raw}"
         );
     }
-    let transcript = format!("User: {SESSION} plan the launch\nClaude: {SESSION} launch planned");
+    // With a connector's costly answer marked in it (as the hook marks one): its connector and size reach the
+    // tally of what agents paid connectors for, and only who reads every person's sessions sees it there.
+    let transcript = format!(
+        "User: {SESSION} plan the launch\n  tool mcp__carolconn__read_plan {{\"id\":\"1\"}}\n    -> [4200 tok] \
+         {SESSION} the plan\nClaude: {SESSION} launch planned"
+    );
     let (_, raw) = mcp_call(
         s,
         "?org=acme",
@@ -798,6 +803,48 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         .filter(|l| l.answer_id.starts_with(&format!("{named}.")) && l.asker == "carol@acme.com")
         .collect();
     assert_eq!(hers.len(), 1, "carol's named session: {logged:?}");
+    // What agents paid connectors for: acme's admin reads every person's (carol's among them), carol her own, a
+    // member only their own (none of carol's), and nobody outside acme reads acme's at all. Names and counts alone.
+    let paid = |bearer: String| {
+        let s = s.to_string();
+        async move {
+            post(
+                &format!("{s}/browse?org=acme"),
+                &bearer,
+                &json!({"op": "connector_answers", "days": 7}),
+            )
+            .await
+        }
+    };
+    let (status, raw) = paid(person("alice@acme.com")).await;
+    assert_eq!(status, 200, "acme's admin: {raw}");
+    let got: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(got["of"], "everyone", "{raw}");
+    assert!(
+        raw.contains("carolconn"),
+        "acme's admin doesn't see carol's connector: {raw}"
+    );
+    assert!(
+        !raw.contains(SESSION),
+        "the tally carries what came back: {raw}"
+    );
+    let (status, raw) = paid(carol.clone()).await;
+    assert_eq!(status, 200, "carol: {raw}");
+    assert!(
+        raw.contains("carolconn") && raw.contains("\"of\":\"you\""),
+        "carol's own: {raw}"
+    );
+    let (status, raw) = paid(person("bob@acme.com")).await;
+    assert_eq!(status, 200, "a member: {raw}");
+    assert!(
+        raw.contains("\"of\":\"you\"") && !raw.contains("carolconn"),
+        "a member read carol's connector answers: {raw}"
+    );
+    let (status, raw) = paid(person("erin@globex.com")).await;
+    assert!(
+        (400..500).contains(&status) && !raw.contains("carolconn"),
+        "another org's member read acme's connector answers: {status} {raw}"
+    );
     // The tagged member's named session is hers alone in the log, with what she ended it with: carol naming
     // its name ended a session of her own.
     let tagged_rows: Vec<_> = logged
