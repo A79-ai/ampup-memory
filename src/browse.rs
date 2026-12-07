@@ -1730,8 +1730,29 @@ fn session_of(rest: &str) -> &str {
     r.split(':').next().unwrap_or(r)
 }
 
+/// `text` past the lines the memstore client opens a condensed session with (`<Harness> session <id> in <repo>.`
+/// and, when files changed, `Files changed: …`): they name every session alike, so its first request names it.
+fn without_session_head(text: &str) -> &str {
+    let Some((first, rest)) = text.split_once('\n') else {
+        return text;
+    };
+    let head = first
+        .strip_suffix('.')
+        .and_then(|l| l.split_once(" session "))
+        .and_then(|(_, r)| r.split_once(" in "))
+        .is_some_and(|(id, _)| !id.is_empty() && !id.contains(char::is_whitespace));
+    if !head {
+        return text;
+    }
+    match rest.split_once('\n') {
+        Some((files, after)) if files.starts_with("Files changed:") => after,
+        _ => rest,
+    }
+}
+
 /// A note's or a session's title: its first line that says something, at most 90 characters.
 pub(crate) fn title(text: &str) -> String {
+    let text = without_session_head(text);
     // A session's record opens with `Session <id>`, then its `Task:`: the task is what names it.
     let task = text
         .lines()
@@ -1766,6 +1787,12 @@ fn day(us: i64) -> String {
         .map_or_else(|| "undated".into(), |t| t.format("%Y-%m-%d").to_string())
 }
 
+/// A time to the second, `YYYY-MM-DD-HHMMSS` (UTC): sorts as the times do.
+fn moment(us: i64) -> String {
+    chrono::DateTime::from_timestamp_micros(us)
+        .map_or_else(|| "undated".into(), |t| t.format("%Y-%m-%d-%H%M%S").to_string())
+}
+
 /// The children at `path` (its root first) of a derived tree's `leaves`: a folder per next segment with how
 /// many are under it, and each leaf filed right here, newest first by name (`<day>-<id8>`).
 fn folder(path: &[String], leaves: &[(Vec<String>, &Ep)]) -> Result<Vec<Value>> {
@@ -1793,12 +1820,13 @@ fn folder(path: &[String], leaves: &[(Vec<String>, &Ep)]) -> Result<Vec<Value>> 
             json!({"name": name, "kind": "folder", "path": p, "count": n, "latest": latest})
         })
         .collect();
-    // Newest first, by the name a page's `after` is read against ([`newest_first`]).
+    // Newest first, by the name a page's `after` is read against ([`newest_first`]): the name carries the time
+    // to the second, so names sort as the sessions happened, not by their ids within a day.
     let mut here: Vec<(String, &Ep)> = here
         .into_iter()
         .map(|e| {
             (
-                format!("{}-{}", day(e.occurred_at), &e.id[..e.id.len().min(8)]),
+                format!("{}-{}", moment(e.occurred_at), &e.id[..e.id.len().min(8)]),
                 e,
             )
         })
