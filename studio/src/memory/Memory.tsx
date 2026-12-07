@@ -26,13 +26,11 @@ import { AddToMemory, AddToMemoryDialog } from "./addToMemory";
 import { ImportActivity } from "./importActivity";
 import { RepoSkills, SkillReviewCard } from "./repoSkills";
 import {
-  Advice,
-  AdviceServing,
   NotAnswered,
   Owners,
   People,
 } from "../studio/Admin";
-import { AdvicePage } from "../studio/AdvicePage";
+import { AdviceHelps } from "../studio/AdviceHelps";
 import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
 import { FactsPage } from "../studio/FactsPage";
@@ -42,7 +40,6 @@ import {
   optionsOf,
   setOptions,
   subscribe,
-  useOption,
   viewOf,
 } from "./hashOptions";
 import {
@@ -513,12 +510,12 @@ const SECTIONS: { group: string; items: Item[] }[] = [
   {
     group: "Impact",
     items: [
-      // Advice opens on its first tab, the lessons (`#/learned`); `#/advice` is its Serving tab.
+      // Advice: every note by the sessions it helped (`#/advice`, studio/AdviceHelps.tsx).
       {
         id: "advice",
         label: "Advice",
         icon: "skill",
-        to: { kind: "learned" },
+        to: { kind: "advice" },
         reads: true,
       },
       // What it learned: every lesson the person may read (their own and the team's; an admin's, everyone's). The
@@ -1156,6 +1153,7 @@ export function MemoryStudio({
               onUser={toPerson}
               onEpisode={(id) => go({ kind: "episode", id })}
               onOpen={(id) => go({ kind: "conversation", id })}
+              onAdvice={(note) => inAdvice({ kind: "advice" }, { note })}
             />
           ) : section === "people" ? (
             <>
@@ -1173,47 +1171,31 @@ export function MemoryStudio({
                 onTrace={(id) => go({ kind: "conversation", id })}
               />
             </>
-          ) : section === "learned" ? (
-            <>
-              {/* Whose advice it lists is in its own Sort & filter (Whose). */}
-              <AdviceTabs on="learned" go={inAdvice} admin={admin} />
-              <Learned
-                key={memoryKey}
-                sel={sel}
-                admin={admin}
-                lesson={focus?.kind === "learned" ? focus.lesson : undefined}
-                onLesson={(lesson) => {
-                  // Picking a lesson keeps whose lessons are shown.
-                  const show = optionsOf(location.hash).get("show");
-                  inAdvice({ kind: "learned", lesson }, { show });
-                }}
-                onTrace={(id) => go({ kind: "conversation", id })}
-                onAdvice={(note) => inAdvice({ kind: "advice" }, { note })}
-              />
-            </>
-          ) : section === "advice" || section === "serving" ? (
-            // Advice's tabs: Serving (each team note), and for the org's admins Impact (`#/serving`): whether advice
-            // helps, and when it is given.
-            focus?.kind === "serving" && admin ? (
-              <>
-                <AdviceTabs on="impact" go={inAdvice} admin />
-                <ImpactScope />
-                <Advice sel={sel} onUser={toPerson} />
-                <AdviceServing sel={sel} onUser={toPerson} />
-              </>
-            ) : (
-              <>
-                <AdviceTabs on="served" go={inAdvice} admin={admin} />
-                <ShowTabs />
-                <AdvicePage
-                  sel={sel}
-                  admin={admin}
-                  everyone={can.everyone}
-                  onTrace={(id) => go({ kind: "conversation", id })}
-                  onLearned={(lesson) => inAdvice({ kind: "learned", lesson })}
-                />
-              </>
-            )
+          ) : (section === "learned" && focus?.kind === "learned" && focus.lesson) ? (
+            // A lesson's own page: the runs it was learned from, its history and edits (studio/Learned.tsx).
+            <Learned
+              key={memoryKey}
+              sel={sel}
+              admin={admin}
+              lesson={focus.lesson}
+              onLesson={(lesson) => {
+                // Picking a lesson keeps whose lessons are shown.
+                const show = optionsOf(location.hash).get("show");
+                inAdvice({ kind: "learned", lesson }, { show });
+              }}
+              onTrace={(id) => go({ kind: "conversation", id })}
+              onAdvice={(note) => inAdvice({ kind: "advice" }, { note })}
+            />
+          ) : section === "advice" || section === "serving" || section === "learned" ? (
+            // Advice, one page (studio/AdviceHelps.tsx): every note by the sessions it helped, and a note picked.
+            // `#/learned` and `#/serving` were its tabs and open it still.
+            <AdviceHelps
+              sel={sel}
+              admin={admin}
+              everyone={can.everyone}
+              onTrace={(id) => go({ kind: "conversation", id })}
+              onLearned={(lesson) => inAdvice({ kind: "learned", lesson })}
+            />
           ) : section === "gaps" ? (
             <NotAnswered
               sel={sel}
@@ -1803,37 +1785,6 @@ function ExplorerTabs({
   );
 }
 
-/** A section's views, as tabs above its page (Traces: yours and the team's; Advice: served and learned). */
-function PageTabs({
-  label,
-  on,
-  tabs,
-  go,
-}: {
-  label: string;
-  on: string;
-  tabs: { id: string; label: string; icon: string; to: Focus }[];
-  go: (f: Focus) => void;
-}) {
-  return (
-    // In Studio's styles wherever it is drawn: some of these pages are drawn outside them.
-    <div className="memory traces-bar">
-      <div className="explorer-tabs" role="tablist" aria-label={label}>
-        {tabs.map((t) => (
-          <button
-            key={t.id}
-            role="tab"
-            aria-selected={on === t.id}
-            className={`explorer-tab ${on === t.id ? "on" : ""}`}
-            onClick={() => on !== t.id && go(t.to)}
-          >
-            <Icon name={t.icon} size={14} /> {t.label}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
 
 /** Whose a page shows, as one pill: everyone's (the default), the reader's own, or the team's. */
 const WHOSE = [
@@ -1862,12 +1813,6 @@ function WhoseTabs({ on, pick }: { on: Whose; pick: (w: Whose) => void }) {
   );
 }
 
-/** Advice's and Learned's pill: `show` in the link (none: all), kept as the reader moves between the tabs. */
-function ShowTabs() {
-  const [show, setShow] = useOption("show");
-  const on: Whose = show === "mine" || show === "team" ? show : "all";
-  return <WhoseTabs on={on} pick={(w) => setShow(w === "all" ? null : w)} />;
-}
 
 /**
  * Traces' views: every session the answer log holds (the default), the reader's own sessions, and the team's,
@@ -1895,68 +1840,4 @@ function TracesTabs({
   );
 }
 
-/**
- * What Impact counts, which isn't what Advice and Serving count: whether advice helps reads every judged session of
- * the team's notes, and when advice is given reads every lookup in its own window (7, 30 or 90 days; 30 for a link
- * that names all of them).
- */
-function ImpactScope() {
-  const days = optionsOf(
-    useSyncExternalStore(subscribe, () => location.hash),
-  ).get("days");
-  const span = days === "7" || days === "90" ? days : "30";
-  return (
-    <p className="ap-scope ap-muted ap-small">
-      Counted apart from Advice and Serving: &ldquo;Does advice help&rdquo;
-      reads the team&apos;s advice and every judged session; &ldquo;When advice
-      is given&rdquo; reads every lookup in the last {span} days.
-    </p>
-  );
-}
 
-/**
- * Advice's views, in this order: Advice (every lesson with the runs it was learned from, `#/learned`), Serving (each
- * team note and how it was served, `#/advice`), and for the org's admins Impact (whether advice helps, and when it is
- * given, `#/serving`).
- */
-function AdviceTabs({
-  on,
-  go,
-  admin,
-}: {
-  on: "served" | "learned" | "impact";
-  go: (f: Focus) => void;
-  admin: boolean;
-}) {
-  return (
-    <PageTabs
-      label="Advice"
-      on={on}
-      go={go}
-      tabs={[
-        {
-          id: "learned",
-          label: "Advice",
-          icon: "history",
-          to: { kind: "learned" },
-        },
-        {
-          id: "served",
-          label: "Serving",
-          icon: "skill",
-          to: { kind: "advice" },
-        },
-        ...(admin
-          ? [
-              {
-                id: "impact",
-                label: "Impact",
-                icon: "goal",
-                to: { kind: "serving" } as Focus,
-              },
-            ]
-          : []),
-      ]}
-    />
-  );
-}

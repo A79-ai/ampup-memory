@@ -1,0 +1,244 @@
+/* Studio's Advice page (AdviceHelps.tsx): one list of notes by the sessions they helped, and a note's page. */
+.ah {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+  padding: 20px 24px 40px;
+}
+.ah h1 {
+  margin: 0;
+  font-size: 20px;
+}
+.ah h2 {
+  margin: 0 0 4px;
+  font-size: 14px;
+}
+.ah-muted {
+  color: var(--muted);
+  font-weight: 400;
+}
+.ah-small {
+  font-size: 12px;
+}
+.ah-error {
+  color: var(--error);
+}
+.ah-good {
+  color: var(--ok);
+}
+.ah-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.ah-top p {
+  margin: 4px 0 0;
+}
+.ah-controls {
+  display: flex;
+  gap: 8px;
+}
+.ah-controls select {
+  font: inherit;
+  font-size: 13px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 8px);
+  background: var(--surface);
+  color: inherit;
+}
+.ah-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ah-card h2:not(:first-child) {
+  margin-top: 16px;
+}
+.ah-lead {
+  margin: 0;
+  font-size: 15px;
+}
+.ah-lead b {
+  font-weight: 600;
+}
+.ah-rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.ah-rows > li + li,
+.ah-rows > li.ah-row + li.ah-row {
+  border-top: 1px solid var(--line);
+}
+.ah-row {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+  width: 100%;
+  padding: 10px 0;
+  cursor: pointer;
+}
+.ah-row.ah-static {
+  cursor: default;
+}
+button.ah-row:hover .ah-title,
+button.ah-row:hover .ah-q {
+  color: var(--ok);
+}
+.ah-row:focus-visible {
+  outline: 2px solid var(--focus, var(--accent));
+  outline-offset: 2px;
+}
+.ah-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.ah-title {
+  font-weight: 600;
+}
+.ah-whose {
+  font-weight: 400;
+  font-size: 13px;
+}
+.ah-why {
+  font-family: Georgia, "Times New Roman", serif;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ah-q {
+  overflow-wrap: anywhere;
+}
+.ah-count {
+  white-space: nowrap;
+  text-align: right;
+  font-size: 13px;
+}
+.ah-count b {
+  font-size: 14px;
+}
+.ah-link {
+  all: unset;
+  cursor: pointer;
+  color: var(--ok);
+  font-size: 13px;
+}
+.ah-back {
+  align-self: center;
+}
+.ah-fold {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 13px;
+}
+.ah-card .ah-fold:not(:first-child) {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.ah-fold b {
+  color: var(--ink);
+}
+.ah-note-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+.ah-badge {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  vertical-align: 3px;
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+}
+.ah-badge-quiet {
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 14%, transparent);
+}
+.ah-btn {
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 8px);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.ah-text {
+  font-size: 14px;
+}
+.ah-empty {
+  padding: 24px 0;
+}
+@media (max-width: 640px) {
+  .ah {
+    padding: 16px;
+  }
+}
+.ah-sub {
+  margin: 4px 0 0;
+  font-size: 13px;
+}
+.ah-tabs {
+  display: flex;
+  gap: 20px;
+  margin-top: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.ah-tabs button {
+  all: unset;
+  cursor: pointer;
+  padding: 8px 0;
+  margin-bottom: -1px;
+  font-size: 14px;
+  color: var(--muted);
+  border-bottom: 2px solid transparent;
+}
+.ah-tabs button[aria-selected="true"] {
+  color: var(--ink);
+  font-weight: 600;
+  border-bottom-color: var(--ink);
+}
+.ah-tabs button:focus-visible {
+  outline: 2px solid var(--focus, var(--accent));
+  outline-offset: 2px;
+}
+.ah-pill {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 8px;
+  border-radius: 999px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 14%, transparent);
+}
+.ah-pill-helped {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+}
+.ah-when {
+  display: block;
+  margin-top: 4px;
+}
