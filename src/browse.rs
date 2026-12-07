@@ -1730,34 +1730,47 @@ fn session_of(rest: &str) -> &str {
     r.split(':').next().unwrap_or(r)
 }
 
-/// `text` past the lines the memstore client opens a condensed session with (`<Harness> session <id> in <repo>.`
+/// `text` past the lines the memstore client opens a condensed session with, if it opens with them (`<Harness> session <id> in <repo>.`
 /// and, when files changed, `Files changed: …`): they name every session alike, so its first request names it.
-fn without_session_head(text: &str) -> &str {
-    let Some((first, rest)) = text.split_once('\n') else {
-        return text;
-    };
+fn without_session_head(text: &str) -> Option<&str> {
+    let (first, rest) = text.split_once('\n')?;
     let head = first
         .strip_suffix('.')
         .and_then(|l| l.split_once(" session "))
         .and_then(|(_, r)| r.split_once(" in "))
-        .is_some_and(|(id, _)| !id.is_empty() && !id.contains(char::is_whitespace));
+        .is_some_and(|(id, _)| {
+            // A session id, as harnesses name them (a uuid, say): never a word like "notes".
+            id.len() >= 8
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        });
     if !head {
-        return text;
+        return None;
     }
-    match rest.split_once('\n') {
+    Some(match rest.split_once('\n') {
         Some((files, after)) if files.starts_with("Files changed:") => after,
         _ => rest,
-    }
+    })
 }
 
 /// A note's or a session's title: its first line that says something, at most 90 characters.
 pub(crate) fn title(text: &str) -> String {
-    let text = without_session_head(text);
-    // A session's record opens with `Session <id>`, then its `Task:`: the task is what names it.
+    let (text, condensed) = match without_session_head(text) {
+        Some(rest) => (rest, true),
+        None => (text, false),
+    };
+    // A session's record opens with `Session <id>`, then its `Task:`: the task is what names it. A condensed
+    // session is named by its first request, though the agent may have written something before it.
     let task = text
         .lines()
         .take(8)
         .find_map(|l| l.trim().strip_prefix("Task:"))
+        .or_else(|| {
+            condensed
+                .then(|| text.lines().find_map(|l| l.trim().strip_prefix("User:")))
+                .flatten()
+        })
         .map(str::trim)
         .filter(|t| !t.is_empty());
     let line = task
