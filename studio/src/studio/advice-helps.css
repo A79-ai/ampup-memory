@@ -69,46 +69,6 @@
 .ah-lead b {
   font-weight: 600;
 }
-.ah-bar {
-  display: flex;
-  height: 10px;
-  border-radius: 5px;
-  overflow: hidden;
-  background: var(--line);
-}
-.ah-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 16px;
-  font-size: 12px;
-  color: var(--muted);
-}
-.ah-legend span {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.ah-legend i {
-  width: 9px;
-  height: 9px;
-  border-radius: 2px;
-  display: inline-block;
-}
-.ah-helped {
-  background: var(--ok);
-}
-.ah-redundant {
-  background: color-mix(in srgb, var(--muted) 55%, transparent);
-}
-.ah-not_applied {
-  background: color-mix(in srgb, var(--muted) 28%, transparent);
-}
-.ah-unjudged {
-  background: transparent;
-}
-.ah-legend i.ah-unjudged {
-  border: 1px solid var(--line);
-}
 .ah-rows {
   list-style: none;
   margin: 0;
@@ -226,30 +186,6 @@ button.ah-row:hover .ah-q {
   color: inherit;
   cursor: pointer;
 }
-.ah-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.ah-chips button {
-  font: inherit;
-  font-size: 12px;
-  padding: 2px 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-}
-.ah-chips button.on {
-  color: var(--ink);
-  border-color: var(--muted);
-}
-.ah-chips button.on.ah-chip-helped {
-  color: var(--ok);
-  border-color: var(--ok);
-  background: color-mix(in srgb, var(--ok) 10%, transparent);
-}
 .ah-text {
   font-size: 14px;
 }
@@ -260,4 +196,49 @@ button.ah-row:hover .ah-q {
   .ah {
     padding: 16px;
   }
+}
+.ah-sub {
+  margin: 4px 0 0;
+  font-size: 13px;
+}
+.ah-tabs {
+  display: flex;
+  gap: 20px;
+  margin-top: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.ah-tabs button {
+  all: unset;
+  cursor: pointer;
+  padding: 8px 0;
+  margin-bottom: -1px;
+  font-size: 14px;
+  color: var(--muted);
+  border-bottom: 2px solid transparent;
+}
+.ah-tabs button[aria-selected="true"] {
+  color: var(--ink);
+  font-weight: 600;
+  border-bottom-color: var(--ink);
+}
+.ah-tabs button:focus-visible {
+  outline: 2px solid var(--focus, var(--accent));
+  outline-offset: 2px;
+}
+.ah-pill {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 8px;
+  border-radius: 999px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--muted) 14%, transparent);
+}
+.ah-pill-helped {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+}
+.ah-when {
+  display: block;
+  margin-top: 4px;
 }

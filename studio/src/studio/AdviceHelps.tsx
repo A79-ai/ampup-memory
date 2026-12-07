@@ -81,88 +81,12 @@ const LABEL: Record<Verdict, string> = {
   unjudged: "Not judged yet",
 };
 
-/** A note's sessions split by verdict: the engine's counts, else counted from its trail when that lists them all. */
-function split(l: Lesson): Record<Verdict, number> | null {
-  const s = l.served_in;
-  if (s.redundant !== undefined && s.not_applied !== undefined) {
-    const known = s.helped + s.redundant + s.not_applied;
-    return {
-      helped: s.helped,
-      redundant: s.redundant,
-      not_applied: s.not_applied,
-      unjudged: Math.max(0, s.sessions - known),
-    };
-  }
-  if (s.more || s.hidden || s.trail.length !== s.sessions) return null;
-  const c: Record<Verdict, number> = { helped: 0, redundant: 0, not_applied: 0, unjudged: 0 };
-  for (const x of s.trail) c[verdictOf(x)]++;
-  return c;
-}
-
-/** The items a note's text marks (`<!--i:<id>-->`), by id, as plain text. */
-function items(text: string): Map<string, string> {
-  const out = new Map<string, string>();
-  for (const line of text.split("\n")) {
-    const m = /<!--i:([0-9a-f]+)-->/.exec(line);
-    if (!m?.[1]) continue;
-    const t = line
-      .replace(/<!--i:[0-9a-f]+-->/g, "")
-      .replace(/^\s*(?:\d+[.)]|[-*])\s+/, "")
-      .replace(/^\[[a-z-]+[^\]]*\]\s*/i, "")
-      .replace(/\s*\(runs:[^)]*\)\s*\.?$/i, "")
-      .trim();
-    if (t) out.set(m[1], t);
-  }
-  return out;
-}
-
 const plural = (n: number, one: string, many = `${one}s`) =>
   `${n.toLocaleString()} ${n === 1 ? one : many}`;
 const nameOf = (l: Lesson) => l.situation || l.title || l.key;
 
 /** Notes shown before "Show more". */
 const SHOWN = 20;
-
-/** `c` null: only how many it helped is known (an engine before the verdict counts), the rest shown as one. */
-function Bar({ helped, c, total }: { helped: number; c: Record<Verdict, number> | null; total: number }) {
-  if (!c) {
-    return (
-      <>
-        <div className="ah-bar" role="img" aria-label={`Helped ${helped} of ${total}`}>
-          <span className="ah-helped" style={{ width: `${(helped / (total || 1)) * 100}%` }} />
-        </div>
-        <div className="ah-legend">
-          <span>
-            <i className="ah-helped" />
-            {LABEL.helped} {helped.toLocaleString()}
-          </span>
-          <span>
-            <i className="ah-unjudged" />
-            Didn&apos;t help, or not judged yet {(total - helped).toLocaleString()}
-          </span>
-        </div>
-      </>
-    );
-  }
-  const order: Verdict[] = ["helped", "redundant", "not_applied", "unjudged"];
-  return (
-    <>
-      <div className="ah-bar" role="img" aria-label={order.map((v) => `${LABEL[v]} ${c[v]}`).join(", ")}>
-        {order.map((v) => (
-          <span key={v} className={`ah-${v}`} style={{ width: `${(c[v] / (total || 1)) * 100}%` }} />
-        ))}
-      </div>
-      <div className="ah-legend">
-        {order.map((v) => (
-          <span key={v}>
-            <i className={`ah-${v}`} />
-            {LABEL[v]} {c[v].toLocaleString()}
-          </span>
-        ))}
-      </div>
-    </>
-  );
-}
 
 function Controls({
   scope,
@@ -422,9 +346,8 @@ function NotePage({
     };
   }, [id, days, person]);
   const l = (whole?.id === id && whole.l) || listed;
-  const [show, setShow] = useState<Verdict>("helped");
-  const [text, setText] = useState(false);
-  const why = useWhys(sel, admin, l, show);
+  const [tab, setTab] = useState<"advice" | "sessions">("advice");
+  const why = useWhys(sel, admin, tab === "sessions" ? l : undefined);
 
   if (!l) {
     return (
@@ -443,12 +366,6 @@ function NotePage({
     );
   }
   const s = l.served_in;
-  const c = split(l);
-  const steps = items(l.lesson);
-  const credited = Object.entries(s.items_helped ?? {})
-    .filter(([i]) => steps.has(i))
-    .sort((a, b) => b[1] - a[1]);
-  const rows = s.trail.filter((x) => verdictOf(x) === show);
   return (
     <article className="ah">
       <header className="ah-top">
@@ -459,84 +376,61 @@ function NotePage({
       </header>
       <section className="ah-card">
         <div className="ah-note-head">
-          <h1>
-            {nameOf(l)}{" "}
-            {l.ratified && <span className="ah-badge">Ratified</span>}
-            {l.held && <span className="ah-badge ah-badge-quiet">Held back</span>}
-            {l.owner && <span className="ah-badge ah-badge-quiet">{l.owner}&apos;s own</span>}
-          </h1>
+          <div>
+            <h1>
+              {nameOf(l)}{" "}
+              {l.ratified && <span className="ah-badge">Ratified</span>}
+              {l.held && <span className="ah-badge ah-badge-quiet">Held back</span>}
+              {l.owner && <span className="ah-badge ah-badge-quiet">{l.owner}&apos;s own</span>}
+            </h1>
+            <p className="ah-muted ah-sub">
+              {s.sessions === 0
+                ? "Not served in this range."
+                : `Served ${plural(s.sessions, "time")}, to ${plural(s.people, "person", "people")}.`}
+            </p>
+          </div>
           <button className="ah-btn" onClick={() => onLearned(lessonId(l))}>
             History and edits
           </button>
         </div>
-        {s.sessions === 0 ? (
-          <p className="ah-lead ah-muted">Not given to any session in this range yet.</p>
+        <div className="ah-tabs" role="tablist">
+          <button role="tab" aria-selected={tab === "advice"} onClick={() => setTab("advice")}>
+            Advice
+          </button>
+          <button role="tab" aria-selected={tab === "sessions"} onClick={() => setTab("sessions")}>
+            Sessions <span className="ah-muted">{s.sessions.toLocaleString()}</span>
+          </button>
+        </div>
+        {tab === "advice" ? (
+          <div className="ah-text">
+            <Markdown text={l.lesson.replace(/ ?<!--i:[0-9a-f]+-->/g, "")} />
+          </div>
+        ) : s.trail.length === 0 ? (
+          <p className="ah-muted">No session it was served in that you can read.</p>
         ) : (
           <>
-            <p className="ah-lead">
-              Helped in{" "}
-              <b className="ah-good">
-                {s.helped} of {s.sessions}
-              </b>{" "}
-              sessions it was given in, across {plural(s.people, "person", "people")}.
-            </p>
-            <Bar helped={s.helped} c={c} total={s.sessions} />
-          </>
-        )}
-
-        {credited.length > 0 && (
-          <>
-            <h2>What made the difference</h2>
             <ul className="ah-rows">
-              {credited.map(([i, n]) => (
-                <li key={i} className="ah-row ah-static">
-                  <span className="ah-row-main">{steps.get(i)}</span>
-                  <span className="ah-count ah-muted">
-                    {n} of {s.helped}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
-
-        {s.sessions > 0 && (
-          <>
-            <h2>Sessions</h2>
-            <div className="ah-chips" role="group" aria-label="Show sessions">
-              {(["helped", "redundant", "not_applied", "unjudged"] as const).map((v) => (
-                <button
-                  key={v}
-                  aria-pressed={show === v}
-                  className={show === v ? `on ah-chip-${v}` : ""}
-                  onClick={() => setShow(v)}
-                >
-                  {LABEL[v]} {c ? c[v] : v === "helped" ? s.helped : ""}
-                </button>
-              ))}
-            </div>
-            {rows.length === 0 ? (
-              <p className="ah-muted">None you can read.</p>
-            ) : (
-              <ul className="ah-rows">
-                {rows.map((x) => {
-                  const w = x.why ?? why[x.id];
-                  return (
-                    <li key={x.id}>
-                      <button className="ah-row" onClick={() => onTrace(x.id)}>
-                        <span className="ah-row-main">
-                          <span className="ah-q">&ldquo;{x.question || "(no request recorded)"}&rdquo;</span>
-                          {w && <span className="ah-why">{w}</span>}
-                        </span>
-                        <span className="ah-count ah-muted">
+              {s.trail.map((x) => {
+                const w = x.why ?? why[x.id];
+                const v = verdictOf(x);
+                return (
+                  <li key={x.id}>
+                    <button className="ah-row" onClick={() => onTrace(x.id)}>
+                      <span className="ah-row-main">
+                        <span className="ah-q">&ldquo;{x.question || "(no request recorded)"}&rdquo;</span>
+                        {w && <span className="ah-why">{w}</span>}
+                      </span>
+                      <span className="ah-count ah-muted">
+                        <span className={`ah-pill ah-pill-${v}`}>{LABEL[v]}</span>
+                        <span className="ah-when">
                           {x.user.split("@")[0]} · {day(x.at)}
                         </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
             {s.more + s.hidden > 0 && (
               <p className="ah-muted ah-small">
                 {s.hidden ? `${plural(s.hidden, "session")} by others aren't listed. ` : ""}
@@ -544,19 +438,6 @@ function NotePage({
               </p>
             )}
           </>
-        )}
-
-        <button className="ah-fold" aria-expanded={text} onClick={() => setText((t) => !t)}>
-          <span>
-            <b>The advice</b>
-            {steps.size > 0 && <span className="ah-muted"> · {plural(steps.size, "item")}</span>}
-          </span>
-          <span aria-hidden="true">{text ? "▴" : "▾"}</span>
-        </button>
-        {text && (
-          <div className="ah-text">
-            <Markdown text={l.lesson.replace(/ ?<!--i:[0-9a-f]+-->/g, "")} />
-          </div>
         )}
       </section>
     </article>
@@ -568,12 +449,12 @@ function NotePage({
  * {op: "conversation"}`, the org's admins only): the rows shown, at most `WHYS` of them.
  */
 const WHYS = 20;
-function useWhys(sel: Selection, admin: boolean, l: Lesson | undefined, show: Verdict) {
+function useWhys(sel: Selection, admin: boolean, l: Lesson | undefined) {
   const [whys, setWhys] = useState<Record<string, string>>({});
   useEffect(() => {
     if (!admin || !l) return;
     const want = l.served_in.trail
-      .filter((x) => verdictOf(x) === show && x.why === undefined && !(x.id in whys))
+      .filter((x) => x.why === undefined && !(x.id in whys))
       .slice(0, WHYS);
     if (!want.length) return;
     let live = true;
@@ -591,6 +472,6 @@ function useWhys(sel: Selection, admin: boolean, l: Lesson | undefined, show: Ve
     return () => {
       live = false;
     };
-  }, [l, show, admin]);
+  }, [l, admin]);
   return whys;
 }
