@@ -20,6 +20,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
+use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
 use lance_index::scalar::{
     BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
@@ -906,6 +907,8 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
 async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
     store.check_fence()?;
     crate::workspace::check_index(store, scope).await?;
+    // Named in a memory jump's line while it runs ([`crate::running`]), each step as it starts.
+    let running = crate::running::running(format!("passage index of {scope}: update"));
     // The heads before the files are read: every commit reachable from them has its rows in those files.
     let heads = store.branch_heads(scope).await?;
     let (p_uri, f_uri) = (uri(store, scope, "passages"), uri(store, scope, "files"));
@@ -1020,6 +1023,10 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
     let fresh_keys: Vec<&String> = fresh.iter().map(|(k, _)| *k).collect();
     let mut carried = HashSet::new();
     if carrying && let Some(first) = &first {
+        running.step(format!(
+            "passage index of {scope}: carry from {} replaced files",
+            replaced.len()
+        ));
         let c = carry(
             first,
             &p_uri,
@@ -1147,7 +1154,8 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
             resumed + n_episodes
         );
     }
-    index_rows(&p_uri).await?;
+    running.step(format!("passage index of {scope}: indexes"));
+    index_rows(store, scope, &p_uri).await?;
     let marks = RecordBatch::try_new(
         search::files_schema(),
         vec![Arc::new(StringArray::from_iter_values(
@@ -1172,7 +1180,13 @@ async fn update_first(store: &Store, scope: &Scope) -> Result<(usize, usize, usi
 
 /// Index the rows a part's files hold that its indexes don't yet: keyword, vector (once there are enough rows) and
 /// the scalar indexes, each a delta beside the one before.
-async fn index_rows(p_uri: &str) -> Result<()> {
+///
+/// While the deduplicated layout serves the scope's reads, no search reads this layout's vectors (the deduplicated
+/// layout takes them by episode, with no vector index), so its vector index is only extended, never built: one
+/// that covers none of the rows left ([`covers_live`]) is dropped instead. After a table rewrite every row is
+/// cleared and carried ([`carry`]), and Lance can't extend an index none of whose rows are left: it trained a new
+/// one from scratch over every vector, about 4 GB above the steady state for 724k passages, for no search.
+async fn index_rows(store: &Store, scope: &Scope, p_uri: &str) -> Result<()> {
     if let Some(mut ds) = open(p_uri).await? {
         search::build_index(
             &mut ds,
@@ -1184,14 +1198,24 @@ async fn index_rows(p_uri: &str) -> Result<()> {
         .await?;
         let rows = ds.count_rows(None).await?;
         if rows >= search::VEC_INDEX_ROWS {
-            search::build_index(
-                &mut ds,
-                &["vec"],
-                IndexType::Vector,
-                "vec",
-                &search::vec_index(rows),
-            )
-            .await?;
+            let read = !v2::reads(store, scope).await.unwrap_or(false);
+            if read || covers_live(&ds, "vec").await? {
+                search::build_index(
+                    &mut ds,
+                    &["vec"],
+                    IndexType::Vector,
+                    "vec",
+                    &search::vec_index(rows),
+                )
+                .await?;
+            } else if ds.load_indices().await?.iter().any(|i| i.name == "vec") {
+                drop_index(&mut ds, "vec").await?;
+                eprintln!(
+                    "memstore: passage index of {}: its vector index covered none of the rows left and no search \
+                     reads it (the deduplicated layout serves the scope): dropped, not built again",
+                    scope.namespace()
+                );
+            }
         }
         for (col, kind, index_type) in [
             ("episode_id", BuiltinIndexType::BTree, IndexType::BTree),
@@ -1211,6 +1235,40 @@ async fn index_rows(p_uri: &str) -> Result<()> {
         search::tidy(&mut ds, search::Tidy::Update).await?;
     }
     Ok(())
+}
+
+/// Whether a segment of the index `name` of `ds` covers a file `ds` holds now. Lance extends an index only from such
+/// a segment: one whose files are all gone (or that holds only its definition) is built again over every row.
+async fn covers_live(ds: &Dataset, name: &str) -> Result<bool> {
+    let live: HashSet<u32> = ds.fragments().iter().map(|f| f.id as u32).collect();
+    Ok(ds
+        .load_indices()
+        .await?
+        .iter()
+        .filter(|i| i.name == name)
+        .any(|i| {
+            i.fragment_bitmap
+                .as_ref()
+                .is_some_and(|b| b.iter().any(|f| live.contains(&f)))
+        }))
+}
+
+/// Drop the index `name` of `ds`, trying again on a transient failure; nothing when it is gone already (an attempt
+/// whose reply was lost).
+async fn drop_index(ds: &mut Dataset, name: &str) -> Result<()> {
+    let uri = ds.uri().to_string();
+    search::retrying(&format!("drop index {name} of {uri}"), || {
+        let ds = ds.clone();
+        async move {
+            let mut ds = search::at_newest(ds).await?;
+            if ds.load_indices().await?.iter().any(|i| i.name == name) {
+                ds.drop_index(name).await?;
+            }
+            Ok(ds)
+        }
+    })
+    .await
+    .map(|d| *ds = d)
 }
 
 /// The nightly window's tidy of a scope's passage index, as [`search::tidy_night`] tidies its facts index.
@@ -3362,7 +3420,7 @@ pub async fn restore_rows(store: &Store, scope: &Scope, rows: &[(String, i32)]) 
         batches.push(to_batch(part, vecs)?);
     }
     append(&p_uri, batches, schema()).await?;
-    index_rows(&p_uri).await?;
+    index_rows(store, scope, &p_uri).await?;
     {
         let mut open = OPEN.lock().unwrap();
         DROPPED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
