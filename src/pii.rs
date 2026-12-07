@@ -126,8 +126,8 @@ fn mask_strings(v: &mut serde_json::Value) -> usize {
 }
 
 /// `text` with its credentials masked ([`memstore_client::hook::redact`]), and how many words were. A word the hook
-/// rules mask that can't be a credential is kept: a number (`max_tokens: 4096`), `true`, `false` or `null`, a path
-/// (`token: /mcp`), and one masked already (`[redacted]`, which a second pass would wrap again).
+/// rules mask that can't be a credential is kept: a number (`max_tokens: 4096`), `true`, `false` or `null`, a short
+/// lower-case route (`token: /mcp`), and one masked already (`[redacted]`, which a second pass would wrap again).
 fn credentials(text: &str) -> (String, usize) {
     let out = crate::hook::redact(text);
     if out == text {
@@ -167,7 +167,11 @@ fn never_secret(w: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_digit() || ".,_".contains(c))
         || ["true", "false", "null"].contains(&core)
-        || (core.starts_with('/') && !core.contains("//") && core.len() < 40)
+        || (core.starts_with('/')
+            && core.len() < 40
+            && core
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "/-_".contains(c)))
 }
 
 /// `text` with its personal identifiers replaced by `[card]`, `[ssn]`, `[iban]` and `[phone]`, and what was found.
