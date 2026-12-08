@@ -195,7 +195,10 @@ function useEveryone(sel: Selection, on: boolean, days: Days, user: string): Sou
     [pages.entries],
   );
   const people = pages.data?.people ?? [];
-  const sessions = people.reduce((s, p) => s + p.sessions + p.runs, 0);
+  // Everyone's, or the one picked: their sessions and runs over the window, not only the rows read so far.
+  const sessions = people
+    .filter((p) => !user || p.user === user)
+    .reduce((s, p) => s + p.sessions + p.runs, 0);
   return {
     rows,
     ready: !pages.loading,
@@ -206,7 +209,7 @@ function useEveryone(sel: Selection, on: boolean, days: Days, user: string): Sou
     retry: pages.reload,
     more: { next: !!pages.next, load: pages.loadMore, busy: pages.busy },
     tiles: [
-      ["Sessions", user ? rows.length : sessions, user ? "listed" : `in ${days} days`],
+      ["Sessions", sessions, `in ${days} days`],
       ["People", people.length, `active in ${days} days`],
       ["Advice served", rows.filter((r) => r.notes.length).length, `of ${plural(rows.length, "session")} listed`],
     ],
