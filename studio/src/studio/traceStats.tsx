@@ -33,6 +33,9 @@ export type AgentRow = {
   prs?: number;
   episode_id?: string | null;
   tool_calls?: number | null;
+  /** Of its tool calls, those that failed; none from a client before it counted them. */
+  tool_errors?: number | null;
+  tools?: Record<string, { calls: number; errors: number }> | null;
   turns?: number | null;
   tokens?: number | null;
   cost_usd?: number | null;
@@ -49,6 +52,9 @@ export type Totals = {
   tokens?: number;
   turns?: number;
   tool_calls?: number;
+  /** The tool calls of the sessions whose client counted failures, and how many failed. */
+  tool_calls_checked?: number;
+  tool_errors?: number;
   advice: Arm;
   holdout: Arm;
 };
@@ -61,6 +67,8 @@ export type Day = {
   priced: number;
   cost_usd: number | null;
   tool_calls: number;
+  tool_calls_checked?: number;
+  tool_errors?: number;
 };
 
 /** The fewest sessions with an outcome, in each arm, before the two are set beside each other. */
@@ -166,23 +174,36 @@ export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: nu
           value: "—",
           small: withUsage ? "no model with a list price" : "no usage sent yet",
         },
-    withUsage
+    t.tool_calls_checked
       ? {
-          label: "Tool calls / session",
-          value: perDay(t.tool_calls ?? 0, withUsage),
-          small: `${count(Math.round((t.tokens ?? 0) / withUsage))} tokens a session`,
+          label: "Tool calls failed",
+          value: `${((100 * (t.tool_errors ?? 0)) / t.tool_calls_checked).toFixed(1)}%`,
+          small: `${(t.tool_errors ?? 0).toLocaleString()} of ${t.tool_calls_checked.toLocaleString()} calls`,
           bars: (
             <Bars
-              values={shown.map((d) => (d.with_usage ? d.tool_calls / d.with_usage : null))}
-              label="Tool calls a session each day"
+              values={shown.map((d) => (d.tool_calls_checked ? (d.tool_errors ?? 0) / d.tool_calls_checked : null))}
+              label="Share of tool calls that failed each day"
             />
           ),
+          title: "Over the sessions whose hook client counted failed calls.",
         }
-      : {
-          label: "Tool calls / session",
-          value: "—",
-          small: "no usage sent yet",
-        },
+      : withUsage
+        ? {
+            label: "Tool calls / session",
+            value: perDay(t.tool_calls ?? 0, withUsage),
+            small: `${count(Math.round((t.tokens ?? 0) / withUsage))} tokens a session`,
+            bars: (
+              <Bars
+                values={shown.map((d) => (d.with_usage ? d.tool_calls / d.with_usage : null))}
+                label="Tool calls a session each day"
+              />
+            ),
+          }
+        : {
+            label: "Tool calls / session",
+            value: "—",
+            small: "no usage sent yet",
+          },
     compare(t.advice, t.holdout),
   ];
   return (
@@ -268,6 +289,30 @@ function Models({ models }: { models: Record<string, ModelUse> }) {
   );
 }
 
+/** A session's tools, most called first: calls, and how many failed. */
+function Tools({ tools }: { tools: Record<string, { calls: number; errors: number }> }) {
+  const list = Object.entries(tools).sort((a, b) => b[1].calls - a[1].calls);
+  const rest = list.slice(5).reduce((n, [, t]) => n + t.calls, 0);
+  return (
+    <div className="trs-detail-col">
+      <span className="trs-label">Tools</span>
+      {list.slice(0, 5).map(([name, t]) => (
+        <div key={name} className="trs-model">
+          <span title={name}>{toolName(name)}</span>
+          <span className="trs-mono">
+            {t.calls}
+            {t.errors > 0 && <span className="trs-err"> · {t.errors} failed</span>}
+          </span>
+        </div>
+      ))}
+      {rest > 0 && <span className="ap-muted ap-small">{`${rest} calls to ${list.length - 5} more`}</span>}
+    </div>
+  );
+}
+
+/** A tool as a person reads it: an MCP tool by its own name (`mcp__plugin_x_y__search_memory`: search_memory). */
+const toolName = (t: string) => (t.startsWith("mcp__") ? t.split("__").slice(-1)[0] || t : t);
+
 function Detail({ r, onTrace }: { r: AgentRow; onTrace: () => void }) {
   return (
     <div className="trs-detail">
@@ -279,6 +324,7 @@ function Detail({ r, onTrace }: { r: AgentRow; onTrace: () => void }) {
           <span className="ap-muted">No usage was sent for this session.</span>
         </div>
       )}
+      {r.tools && Object.keys(r.tools).length > 0 && <Tools tools={r.tools} />}
       <div className="trs-detail-col">
         <span className="trs-label">How it went</span>
         <span>
@@ -404,10 +450,11 @@ export type Insight =
       went_well: number;
       overall: { with_outcome: number; went_well: number };
     }
-  | { type: "no_advice"; kind: Named; sessions: number };
+  | { type: "no_advice"; kind: Named; sessions: number }
+  | { type: "tool"; tool: string; calls: number; errors: number; overall: { calls: number; errors: number } };
 
 function said(i: Insight): { tag: string; tone: string; title: string; line: string } {
-  const topic = topicName(i.kind);
+  const topic = "kind" in i ? topicName(i.kind) : "";
   switch (i.type) {
     case "cost": {
       const x = i.median_usd / i.overall_median_usd;
@@ -424,6 +471,13 @@ function said(i: Insight): { tag: string; tone: string; title: string; line: str
         tone: "bad",
         title: `${topic} goes wrong more often`,
         line: `${i.went_well} of ${i.with_outcome} went well, against ${pct(i.overall.went_well, i.overall.with_outcome)} of all your sessions with an outcome.`,
+      };
+    case "tool":
+      return {
+        tag: "Tools",
+        tone: "bad",
+        title: `${toolName(i.tool)} fails 1 call in ${Math.max(1, Math.round(i.calls / i.errors))}`,
+        line: `${i.errors} of its ${i.calls} calls failed, against ${pct(i.overall.errors, i.overall.calls)} of all tool calls.`,
       };
     case "no_advice":
       return {
@@ -444,11 +498,21 @@ export function Insights({ list, onTopic }: { list: Insight[]; onTopic: (key: st
       <div className="trs-ins-grid">
         {list.map((i) => {
           const s = said(i);
-          return (
-            <button key={i.type} className="trs-ins-card" onClick={() => onTopic(i.kind.key)}>
+          const body = (
+            <>
               <span className={`trs-ins-tag trs-ins-${s.tone}`}>{s.tag}</span>
               <span className="trs-ins-title">{s.title}</span>
               <span className="ap-muted trs-ins-line">{s.line}</span>
+            </>
+          );
+          // A tool is no topic: its card says so and opens nothing.
+          return i.type === "tool" ? (
+            <div key={i.type} className="trs-ins-card trs-ins-still">
+              {body}
+            </div>
+          ) : (
+            <button key={i.type} className="trs-ins-card" onClick={() => onTopic(i.kind.key)}>
+              {body}
               <span className="trs-ins-go">Show its sessions</span>
             </button>
           );

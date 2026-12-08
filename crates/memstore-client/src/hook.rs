@@ -4923,9 +4923,13 @@ struct Segment {
 
 /// The most models one session's usage names: past it, the rest are left out.
 const USAGE_MODELS_MAX: usize = 16;
+/// The most tools one session's usage names: past it, the rest count in the totals alone.
+const USAGE_TOOLS_MAX: usize = 64;
 
 /// What `entries`' model calls used, from Claude Code's transcript: per model, the tokens read (uncached, written to
-/// the cache, read from it), written, and how many calls; and how many tools were called. Counts alone, never text.
+/// the cache, read from it), written, and how many calls; and how many tools were called, how many of those calls
+/// came back an error, and each tool's calls and errors (by name, at most [`USAGE_TOOLS_MAX`]). Counts alone, never
+/// text.
 /// Claude Code writes one entry per content block of a reply, each with the reply's whole usage, so a reply is
 /// counted once, by its message id. A sub-agent's own calls (`isSidechain`, or its own transcript) and the
 /// harness's `<synthetic>` replies are left out. None where no entry carries usage.
@@ -4933,17 +4937,44 @@ fn usage_of(entries: &[Value]) -> Option<Value> {
     let mut seen = std::collections::HashSet::new();
     let mut models: std::collections::BTreeMap<String, [u64; 5]> = Default::default();
     let mut tools = 0u64;
+    let mut errors = 0u64;
+    // Each tool's calls and errors, and which tool each call was (its id), so its result finds it.
+    let mut by_tool: std::collections::BTreeMap<String, [u64; 2]> = Default::default();
+    let mut call_tool: std::collections::HashMap<String, String> = Default::default();
     for v in entries {
-        if v["type"] != "assistant" || v["isSidechain"].as_bool() == Some(true) {
+        if v["isSidechain"].as_bool() == Some(true) {
+            continue;
+        }
+        if v["type"] == "user" {
+            for b in v["message"]["content"].as_array().into_iter().flatten() {
+                if b["type"] == "tool_result" && b["is_error"].as_bool() == Some(true) {
+                    errors += 1;
+                    if let Some(t) = b["tool_use_id"].as_str().and_then(|id| call_tool.get(id))
+                        && let Some(e) = by_tool.get_mut(t)
+                    {
+                        e[1] += 1;
+                    }
+                }
+            }
+            continue;
+        }
+        if v["type"] != "assistant" {
             continue;
         }
         let m = &v["message"];
-        tools += m["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|b| b["type"] == "tool_use")
-            .count() as u64;
+        for b in m["content"].as_array().into_iter().flatten() {
+            if b["type"] != "tool_use" {
+                continue;
+            }
+            tools += 1;
+            let name = clip(b["name"].as_str().unwrap_or("unknown"), 100);
+            if by_tool.contains_key(&name) || by_tool.len() < USAGE_TOOLS_MAX {
+                by_tool.entry(name.clone()).or_default()[0] += 1;
+                if let Some(id) = b["id"].as_str() {
+                    call_tool.insert(id.to_string(), name);
+                }
+            }
+        }
         let u = &m["usage"];
         let model = m["model"].as_str().unwrap_or("unknown");
         if !u.is_object() || model == "<synthetic>" {
@@ -4979,7 +5010,13 @@ fn usage_of(entries: &[Value]) -> Option<Value> {
             )
         })
         .collect();
-    Some(json!({"models": models, "tool_calls": tools}))
+    let by_tool: serde_json::Map<String, Value> = by_tool
+        .into_iter()
+        .map(|(t, [calls, errors])| (t, json!({"calls": calls, "errors": errors.min(calls)})))
+        .collect();
+    Some(
+        json!({"models": models, "tool_calls": tools, "tool_errors": errors.min(tools), "tools": by_tool}),
+    )
 }
 
 enum Step {

@@ -1,5 +1,6 @@
 //! What a session's model calls used: per model, the tokens read (uncached, written to the cache, read from it) and
-//! written, and how many calls; and how many tools its agent called. Counts alone, sent by the hook client at the
+//! written, and how many calls; and how many tools its agent called, how many of those calls failed, and each tool's
+//! calls and failures (a client before it sent those last two leaves them out: none, not zero). Counts alone, sent by the hook client at the
 //! session's end (`end_session`'s `usage`, read from the harness's own transcript) and kept on its row
 //! ([`crate::qa_log::SessionPart::usage`]).
 //!
@@ -21,6 +22,17 @@ const MODELS_MAX: usize = 16;
 const MODEL_MAX: usize = 100;
 /// More tokens than any one session could use, in any one count: a count past it is refused, not kept.
 const TOKENS_MAX: u64 = 1 << 40;
+/// The most tools one session's usage may name.
+const TOOLS_MAX: usize = 64;
+/// The longest tool name kept.
+const TOOL_MAX: usize = 100;
+
+/// One tool's calls in a session, and how many of them failed (its result an error).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolUse {
+    pub calls: u64,
+    pub errors: u64,
+}
 
 /// One model's share of a session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +61,12 @@ pub struct Usage {
     /// By model id, as the harness names it.
     pub models: BTreeMap<String, ModelUsage>,
     pub tool_calls: u64,
+    /// Of `tool_calls`, those whose result was an error; none where the client didn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_errors: Option<u64>,
+    /// By tool, as the harness names it; empty where the client didn't say.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, ToolUse>,
 }
 
 impl Usage {
@@ -68,7 +86,8 @@ fn refuse(m: &str) -> anyhow::Error {
 }
 
 /// `end_session`'s `usage`: none when absent or null; refused when it isn't `{models: {<model>: {input, cache_write,
-/// cache_read, output, calls}}, tool_calls}` with whole numbers, at most [`MODELS_MAX`] models.
+/// cache_read, output, calls}}, tool_calls, tool_errors?, tools?: {<tool>: {calls, errors}}}` with whole numbers, at
+/// most [`MODELS_MAX`] models and [`TOOLS_MAX`] tools, and no more failures than calls.
 pub fn parse(v: &Value) -> Result<Option<Usage>> {
     if v.is_null() {
         return Ok(None);
@@ -90,8 +109,40 @@ pub fn parse(v: &Value) -> Result<Option<Usage>> {
     }
     let mut out = Usage {
         tool_calls: count(v, "tool_calls")?,
+        tool_errors: match &v["tool_errors"] {
+            Value::Null => None,
+            _ => Some(count(v, "tool_errors")?),
+        },
         ..Default::default()
     };
+    if out.tool_errors.is_some_and(|e| e > out.tool_calls) {
+        return Err(refuse("tool_errors is at most tool_calls"));
+    }
+    match &v["tools"] {
+        Value::Null => {}
+        Value::Object(tools) if tools.len() <= TOOLS_MAX => {
+            for (name, t) in tools {
+                let name = name.trim();
+                let (calls, errors) = (count(t, "calls")?, count(t, "errors")?);
+                if name.is_empty()
+                    || name.chars().count() > TOOL_MAX
+                    || !t.is_object()
+                    || errors > calls
+                {
+                    return Err(refuse(
+                        "each tool is a name and its calls and errors, no more errors than calls",
+                    ));
+                }
+                out.tools
+                    .insert(name.to_string(), ToolUse { calls, errors });
+            }
+        }
+        _ => {
+            return Err(refuse(&format!(
+                "tools is an object of tool → counts, at most {TOOLS_MAX}"
+            )));
+        }
+    }
     for (name, m) in models {
         let name = name.trim();
         if name.is_empty() || name.chars().count() > MODEL_MAX || !m.is_object() {

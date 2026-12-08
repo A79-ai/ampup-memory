@@ -21,7 +21,8 @@
 //! - **Worth a look** (`insights`) are the window's kinds of task that stand out, over every row it holds (not the
 //!   narrowed ones, as `kinds`): the costliest at the median, the one that goes wrong most, and one whose sessions
 //!   were handed no advice. A situation first, else its kind; none for a kind with fewer than [`INSIGHT_MIN`]
-//!   sessions saying so, or that stands out by less than [`COSTLIER`] or [`WORSE`]. Counts alone: the page words them.
+//!   sessions saying so, or that stands out by less than [`COSTLIER`] or [`WORSE`]. And the tool that fails most
+//!   often, where the hook client counted failures ([`FAILS_MORE`]). Counts alone: the page words them.
 
 use std::collections::BTreeMap;
 
@@ -50,6 +51,12 @@ const INSIGHT_MIN: usize = 3;
 const COSTLIER: f64 = 1.5;
 /// How far under the window's share that went well a kind's share must fall to be named.
 const WORSE: f64 = 0.15;
+/// The fewest calls, and failed calls, before a tool is named as failing often.
+const TOOL_CALLS_MIN: u64 = 20;
+const TOOL_ERRORS_MIN: u64 = 3;
+/// How many times the window's share of failed tool calls a tool's share must be, and the least it may be.
+const FAILS_MORE: f64 = 2.0;
+const FAILS_AT_LEAST: f64 = 0.05;
 
 /// One conversation: its parts, oldest first.
 struct Row<'a> {
@@ -108,6 +115,18 @@ impl<'a> Row<'a> {
         let mut all = Usage::default();
         for u in sent {
             all.tool_calls = all.tool_calls.saturating_add(u.tool_calls);
+            // Failures are counted only where every part said: a part from an older client would read as none.
+            all.tool_errors = match (all.tool_errors, u.tool_errors) {
+                (_, None) => None,
+                (None, Some(e)) if all.tool_calls == u.tool_calls => Some(e),
+                (None, Some(_)) => None,
+                (Some(a), Some(e)) => Some(a.saturating_add(e)),
+            };
+            for (t, x) in &u.tools {
+                let e = all.tools.entry(t.clone()).or_default();
+                e.calls = e.calls.saturating_add(x.calls);
+                e.errors = e.errors.saturating_add(x.errors);
+            }
             for (m, x) in &u.models {
                 let e = all.models.entry(m.clone()).or_default();
                 e.input = e.input.saturating_add(x.input);
@@ -259,7 +278,7 @@ fn priced(usage: &Usage) -> (f64, bool) {
 fn model_cost(model: &str, m: &ModelUsage) -> Option<f64> {
     let one = Usage {
         models: BTreeMap::from([(model.to_string(), *m)]),
-        tool_calls: 0,
+        ..Default::default()
     };
     let (c, all) = priced(&one);
     all.then_some(c)
@@ -302,9 +321,15 @@ fn insights(
     let mut categories: BTreeMap<&str, Kind> = BTreeMap::new();
     let mut costs = vec![];
     let (mut with_outcome, mut went_well) = (0usize, 0usize);
+    let mut tools: BTreeMap<String, crate::session_usage::ToolUse> = BTreeMap::new();
     for r in rows {
-        let cost = r
-            .usage()
+        let usage = r.usage();
+        for (t, x) in usage.iter().flat_map(|u| &u.tools) {
+            let e = tools.entry(t.clone()).or_default();
+            e.calls = e.calls.saturating_add(x.calls);
+            e.errors = e.errors.saturating_add(x.errors);
+        }
+        let cost = usage
             .as_ref()
             .map(priced)
             .and_then(|(c, all)| all.then_some(c));
@@ -377,6 +402,23 @@ fn insights(
                 .max_by_key(|(_, e)| e.offered)
         {
             out.push(json!({"type": "no_advice", "kind": named(k), "sessions": e.offered}));
+        }
+    }
+    let calls: u64 = tools.values().map(|t| t.calls).sum();
+    let errors: u64 = tools.values().map(|t| t.errors).sum();
+    if calls > 0 {
+        let share = errors as f64 / calls as f64;
+        let rate = |t: &crate::session_usage::ToolUse| t.errors as f64 / t.calls as f64;
+        if let Some((name, t)) = tools
+            .iter()
+            .filter(|(_, t)| t.calls >= TOOL_CALLS_MIN && t.errors >= TOOL_ERRORS_MIN)
+            .filter(|(_, t)| rate(t) >= FAILS_AT_LEAST && rate(t) >= FAILS_MORE * share)
+            .max_by(|a, b| rate(a.1).total_cmp(&rate(b.1)))
+        {
+            out.push(
+                json!({"type": "tool", "tool": name, "calls": t.calls, "errors": t.errors,
+                            "overall": {"calls": calls, "errors": errors}}),
+            );
         }
     }
     out
@@ -494,6 +536,9 @@ pub async fn run(
         priced: u64,
         cost: f64,
         tool_calls: u64,
+        /// The tool calls of the sessions whose client said how many failed, and how many did.
+        checked: u64,
+        tool_errors: u64,
     }
     let n_days = days as usize;
     let mut each = vec![Day::default(); n_days];
@@ -516,6 +561,10 @@ pub async fn run(
             if let (Some(u), Some((c, all))) = (&usage, cost) {
                 d.with_usage += 1;
                 d.tool_calls += u.tool_calls;
+                if let Some(e) = u.tool_errors {
+                    d.checked += u.tool_calls;
+                    d.tool_errors += e;
+                }
                 if all {
                     d.priced += 1;
                     d.cost += c;
@@ -547,7 +596,8 @@ pub async fn run(
                 .map(|t| t.format("%Y-%m-%d").to_string());
             json!({"day": day, "sessions": d.sessions, "with_outcome": d.with_outcome,
                    "went_well": d.went_well, "with_usage": d.with_usage, "priced": d.priced,
-                   "cost_usd": (d.priced > 0).then_some(d.cost), "tool_calls": d.tool_calls})
+                   "cost_usd": (d.priced > 0).then_some(d.cost), "tool_calls": d.tool_calls,
+                   "tool_calls_checked": d.checked, "tool_errors": d.tool_errors})
         })
         .collect();
     let arm = |a: [u64; 3]| json!({"sessions": a[0], "with_outcome": a[1], "went_well": a[2]});
@@ -611,6 +661,8 @@ pub async fn run(
                 "outcome_by": by,
                 "prs": r.parts.iter().filter_map(|p| p.session.as_ref()).map(|s| s.prs.len()).sum::<usize>(),
                 "tool_calls": usage.as_ref().map(|u| u.tool_calls),
+                "tool_errors": usage.as_ref().and_then(|u| u.tool_errors),
+                "tools": usage.as_ref().filter(|u| !u.tools.is_empty()).map(|u| &u.tools),
                 "turns": usage.as_ref().map(|u| u.calls()),
                 "tokens": usage.as_ref().map(|u| u.tokens()),
                 "cost_usd": cost,
@@ -634,6 +686,8 @@ pub async fn run(
             "tokens": tokens,
             "turns": turns,
             "tool_calls": total.tool_calls,
+            "tool_calls_checked": total.checked,
+            "tool_errors": total.tool_errors,
             "advice": arm(arms[0]),
             "holdout": arm(arms[1]),
         },
