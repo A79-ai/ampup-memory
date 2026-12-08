@@ -691,6 +691,18 @@ a.lr-pr:hover {
   font-size: 12px;
   white-space: nowrap;
 }
+/* What the item is for, under its title: two lines at most. */
+.lv-item-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: normal;
+}
 .lv-item-meta {
   display: flex;
   align-items: center;

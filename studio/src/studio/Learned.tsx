@@ -8,6 +8,7 @@ import { Icon } from "../memory/ui";
 import { Modal } from "../memory/modal";
 import { counted, Diff } from "../memory/repoSkills";
 import { useOption } from "../memory/hashOptions";
+import { useOrgLabel } from "../memory/orgLabel";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
 import { CloseButton, FilterSection, ListBar, SearchBox, Seg, SortFilter, splitClass, TileFilter, useFill } from "./listKit";
@@ -1018,19 +1019,40 @@ function AdviceFilter({
   );
 }
 
+/**
+ * Who a row's note was learned from, by email: the person, or the newest of them and how many more (the list reads
+ * one entry of each note's trail). A note written by an admin or compiled from a repository's docs says so instead.
+ */
+function learnedFrom(l: Lesson, me: string): string | null {
+  if (l.written_by) return "written by an admin";
+  const repo = seededRepo(l);
+  if (repo) return `compiled from ${repo}'s docs`;
+  const f = l.learned_from;
+  const first = f.trail[0]?.user || (l.space === "mine" ? l.owner : null);
+  if (!first) return f.people > 0 ? `learned from ${plural(f.people, "person", "people")}` : null;
+  const more = f.people - 1;
+  return `learned from ${same(first, me) ? "you" : first}${more > 0 ? ` and ${plural(more, "other")}` : ""}`;
+}
+
 function ListItem({
   l,
   me,
+  team,
   on,
   pick,
 }: {
   l: Lesson;
   me: string;
+  /** Whose a team note is: the team picked, or the org. */
+  team: string;
   on: boolean;
   pick: () => void;
 }) {
   const served = l.served_in.sessions;
   const ratified = l.ratified ?? l.evidence?.ratified;
+  const from = learnedFrom(l, me);
+  // A person's own note is theirs (the reader's, "you"); a team note, the team's.
+  const owner = l.space === "mine" ? (l.owner && !same(l.owner, me) ? l.owner : "you") : null;
   return (
     <li>
       <button
@@ -1045,17 +1067,19 @@ function ListItem({
           </span>
         </span>
         <span className="lv-item-meta">
-          {l.space === "mine" ? (
-            l.owner && !same(l.owner, me) ? (
-              <Avatar id={l.owner} />
+          <span className="ap-muted lv-belongs">
+            belongs to{" "}
+            {owner ? (
+              <span className="lv-tag" title={l.owner ?? undefined}>
+                {owner}
+              </span>
             ) : (
-              <span className="lv-tag">Yours</span>
-            )
-          ) : (
-            <span className="lv-tag lv-tag-team">Team</span>
-          )}
+              <span className="lv-tag lv-tag-team">{team}</span>
+            )}
+          </span>
+          {from && <span className="ap-muted">· {from}</span>}
           <span className="ap-muted">
-            {served ? `served ${plural(served, "time")}` : "not served yet"}
+            · {served ? `served ${plural(served, "time")}` : "not served yet"}
           </span>
           {l.status === "held" ? (
             <span className="lv-chip lv-chip-held">Held</span>
@@ -2553,6 +2577,9 @@ export function Learned({
       { lessons: 0, runs: 0, sessions: 0, helped: 0 },
     );
   const review = all.filter(needsReview).length;
+  // Whose a team note is, as its row says it: the team picked, or the org.
+  const orgName = useOrgLabel(sel.org);
+  const teamName = sel.team || orgName;
   const split = useRef<HTMLDivElement>(null);
   useFill(
     split,
@@ -2645,6 +2672,7 @@ export function Learned({
                       key={lessonId(l)}
                       l={l}
                       me={me}
+                      team={teamName}
                       on={picked === l}
                       pick={() => {
                         setListOnly(false);

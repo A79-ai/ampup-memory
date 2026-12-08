@@ -1945,7 +1945,19 @@ export function RepoSkills({
   );
 }
 
-/** A skill in the list: its name, where it's from, how much it's used and how that went, and when last. */
+/**
+ * A row's description. The engine sends at most 200 characters of it, cut where they end (mid-word, often): a cut
+ * one is shown to its last whole word, with "…".
+ */
+function rowDescription(d: string): string {
+  const chars = [...d];
+  if (chars.length < 200) return d;
+  const kept = chars.join("");
+  const end = kept.lastIndexOf(" ");
+  return `${(end > 0 ? kept.slice(0, end) : kept).replace(/[\s,;:.\u2014\u2013-]+$/, "")}…`;
+}
+
+/** A skill in the list: its name, what it is for, where it's from, how much it's used and how that went, and when last. */
 function SkillItem({
   s,
   on,
@@ -1974,6 +1986,9 @@ function SkillItem({
             {g.last_used ? ago(g.last_used) : "never used"}
           </span>
         </span>
+        {s.description && (
+          <span className="lv-item-desc">{rowDescription(s.description)}</span>
+        )}
         <span className="lv-item-meta">
           <span className="lv-tag rs-item-src" title={s.path ?? undefined}>
             <SourceMark origin={s.origin} size={12} />
