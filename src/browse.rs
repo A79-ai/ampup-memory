@@ -26,7 +26,9 @@
 //! Requests: `{"op": "ls", "path": [...], "limit"?, "after"?}` lists a folder (children sorted by name,
 //! `after` the last name of the previous page) or, at `entities/<type>/<key>`, the entity's facts; at `entities`
 //! and `entities/<type>`, `"from"` (source prefixes) and `"by"` (a person, for the org's admins) narrow the
-//! entities and their counts to what was learned from those sources or that person ([`Narrow`]), and `"sources":
+//! entities and their counts to what was learned from those sources or that person ([`Narrow`]); at `entities`,
+//! each type also says how many facts its entities hold, when the newest was first recorded and how many were in the
+//! last week ([`TypeSum`]), a page's summary in the one read; and `"sources":
 //! true` at `entities` counts each type's records by source, `"facts": true` at `entities/<type>` lists each record's
 //! current facts with it ([`With`]);
 //! `{"op": "sources", "prefixes"?, "top"?}` says what each source taught the memory (`crate::learned_from`);
@@ -1012,9 +1014,20 @@ async fn ls(
             let entities = by_entity(&facts);
             match &path[1..] {
                 [] => {
-                    let mut types: BTreeMap<&str, usize> = BTreeMap::new();
-                    for (t, _) in entities.keys() {
-                        *types.entry(t).or_default() += 1;
+                    // Each type's entities and, for a page's summary at once (Studio's Facts tiles and type rows),
+                    // what they hold: added up here from the facts this listing reads anyway, so a page doesn't read
+                    // every type's entities to add them up itself.
+                    let week = crate::now_micros() - WEEK_MICROS;
+                    let mut types: BTreeMap<&str, TypeSum> = BTreeMap::new();
+                    for ((t, _), fs) in &entities {
+                        // When the entity was first recorded: its facts' earliest `valid_from`, as its row's
+                        // `since` says it (`display_names`).
+                        let since = fs.iter().map(|f| f.valid_from).min().unwrap_or_default();
+                        let sum = types.entry(t).or_default();
+                        sum.entities += 1;
+                        sum.facts += fs.len();
+                        sum.newest = sum.newest.max(since);
+                        sum.named_week += usize::from(since > week);
                     }
                     let by_source = match with.sources {
                         true => Some(by_source(
@@ -1026,8 +1039,10 @@ async fn ls(
                     Ok(page(
                         types
                             .into_iter()
-                            .map(|(t, n)| {
-                                let mut c = json!({"name": t, "kind": "folder", "path": ["entities", t], "count": n});
+                            .map(|(t, sum)| {
+                                let mut c = json!({"name": t, "kind": "folder", "path": ["entities", t],
+                                    "count": sum.entities, "facts": sum.facts, "newest": sum.newest,
+                                    "named_week": sum.named_week});
                                 if let Some(by) = &by_source {
                                     c["sources"] = json!(by.get(t).cloned().unwrap_or_default());
                                 }
@@ -1353,6 +1368,21 @@ fn split_entity(e: &str) -> (&str, &str) {
 }
 
 /// Visible facts by entity (type, key).
+/// A week in µs: an entity type's `named_week` counts those first recorded within one ([`TypeSum`]).
+const WEEK_MICROS: i64 = 7 * 86_400 * 1_000_000;
+
+/// What `ls entities` says of each type beside its name: how many entities it holds (`count`), how many facts they
+/// hold (`facts`, each entity's `count` added up), when the newest of them was first recorded (`newest`, µs) and how
+/// many were first recorded in the week before the listing was worked out (`named_week`; a kept listing answers as
+/// of when it was worked out, until the memory changes).
+#[derive(Default)]
+struct TypeSum {
+    entities: usize,
+    facts: usize,
+    newest: i64,
+    named_week: usize,
+}
+
 fn by_entity(facts: &[Arc<Fact>]) -> BTreeMap<(&str, &str), Vec<&Fact>> {
     let mut out: BTreeMap<(&str, &str), Vec<&Fact>> = BTreeMap::new();
     for f in facts {
