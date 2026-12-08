@@ -18326,6 +18326,8 @@ fn session_tools() -> Vec<Value> {
                 "harness": {"type": "string", "description": "The client: claude-ai, chatgpt, copilot, ..."},
                 "thread": {"type": "string", "description": "The client's own id for this conversation, if it has one: the sessions one conversation is split into share it, so they read as one"},
                 "split": {"type": "string", "enum": ["train", "test"], "description": "Only for an eval harness: train (teaches advice by end_session's reward) or test (reads advice, teaches nothing)"},
+                "after": {"type": "string", "description": "When the user moved on to a different task in the same conversation: the session_id of the task before, which you ended with cut: true. Needs the same thread"},
+                "from": {"type": "integer", "minimum": 0, "description": "Only for a harness's hooks: the transcript entry this task starts at"},
                 "keep": KEEP_ARG.clone(),
             }},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
@@ -18343,6 +18345,8 @@ fn session_tools() -> Vec<Value> {
                 "reward": {"type": "number", "minimum": -1, "maximum": 1, "description": "If known: -1 it went wrong, 1 it worked"},
                 "reason": {"type": "string", "description": "Why the reward"},
                 "repo": {"type": "string", "description": "The code repository the work was in, as owner/name (acme/api), if any"},
+                "cut": {"type": "boolean", "description": "true when the conversation goes on with a different task: this session ends with the task it was for, and the next one starts with after"},
+                "to": {"type": "integer", "minimum": 0, "description": "Only for a harness's hooks, with cut: the transcript entry the next task starts at"},
                 "keep": KEEP_ARG.clone(),
             }, "required": ["session_id"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
@@ -19542,7 +19546,9 @@ async fn advise_tool(
                             if text.is_ok() { "" } else { " (and failed)" }
                         ),
                     }
-                    if let (Ok(text), Some(id)) = (text, id) {
+                    if let (Ok(text), Some(id)) = (text, id)
+                        && !crate::task_turns::late(&text)
+                    {
                         hand_late(
                             &store,
                             session.scope(),
@@ -19705,6 +19711,29 @@ async fn get_advice_step(
     resolved_out.clone_from(&resolved);
     crate::phases::mark("session resolved");
     let id = resolved.as_deref().or(id);
+    // A hook's ask for a later message, with `turn`: a message that starts a new task is answered so, and nothing is
+    // served or kept in this session; the hook ends it there and opens the next task's ([`crate::task_turns`]).
+    if let (Some(id), Some(turn)) = (id, args.get(crate::task_turns::TURN))
+        && turn.is_object()
+        && writes == Writes::Scope
+        && !decide
+        && !question.is_empty()
+        && matches!(event, Ok(None))
+        && matches!(moment, Ok(crate::sessions::Moment::Start))
+    {
+        let new_task =
+            crate::task_turns::starts_new_task(store, session.scope(), who, id, question, turn)
+                .await;
+        match new_task {
+            Ok(Some(p)) => return Ok(json!({"new_task": true, "likelihood": p}).to_string()),
+            Ok(None) => {}
+            // A refusal (not the caller's session) stands; a model that failed leaves the session whole.
+            Err(e) if e.downcast_ref::<crate::runs::Refused>().is_some() => {
+                return Err(runs_error(e));
+            }
+            Err(e) => eprintln!("sessions {scope}: no task check for session {id}: {e:#}"),
+        }
+    }
     if let Err(e) = event {
         Err(e)
     } else if let Err(e) = moment {

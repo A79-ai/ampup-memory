@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use arrow_array::{ArrayRef, Float64Array, StringArray};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
@@ -174,6 +174,27 @@ pub struct SessionPart {
     /// (`category/situation`) or a category's slug alone; empty where none fitted. None until asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<SharedStr>,
+    /// Where in its conversation it ran, where the conversation was cut into one session per task
+    /// ([`crate::task_turns`]): the task it follows and its stretch of the harness's transcript. None for a session
+    /// that is its conversation whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<Span>,
+}
+
+/// A session's place in its conversation, as one task of several ([`crate::task_turns`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+    /// The session of the task before it in the same conversation (`start_session`'s `after`): its owner's, in the
+    /// same thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// The harness transcript's entries it covers, from `from` up to `to` (not included): where its code traces are
+    /// (`crate::transcripts`' parts and the advice traces, kept per conversation by entry). `to` is set when the
+    /// next task cut it off; a session that ran to its conversation's end has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<u64>,
 }
 
 fn no_versions(v: &Arc<BTreeMap<String, String>>) -> bool {
@@ -204,6 +225,9 @@ pub enum Ended {
     Discarded,
     /// Nothing was asked in it and nothing kept, whoever ended it.
     Empty,
+    /// Its hook ended it where the person's next message started a new task in the same conversation
+    /// ([`crate::task_turns`]): the next task's session follows it.
+    Cut,
 }
 
 impl Ended {
@@ -213,6 +237,7 @@ impl Ended {
             Ended::Idle => "idle",
             Ended::Discarded => "discarded",
             Ended::Empty => "empty",
+            Ended::Cut => "cut",
         }
     }
 
@@ -222,6 +247,7 @@ impl Ended {
             "idle" => Some(Ended::Idle),
             "discarded" => Some(Ended::Discarded),
             "empty" => Some(Ended::Empty),
+            "cut" => Some(Ended::Cut),
             _ => None,
         }
     }
@@ -231,7 +257,7 @@ impl Ended {
     pub fn is_final(self) -> bool {
         match self {
             Ended::Idle => false,
-            Ended::Agent | Ended::Discarded | Ended::Empty => true,
+            Ended::Agent | Ended::Discarded | Ended::Empty | Ended::Cut => true,
         }
     }
 
@@ -239,7 +265,7 @@ impl Ended {
     /// (discarded) or had nothing asked in it (empty).
     pub fn counts(self) -> bool {
         match self {
-            Ended::Agent | Ended::Idle => true,
+            Ended::Agent | Ended::Idle | Ended::Cut => true,
             Ended::Discarded | Ended::Empty => false,
         }
     }
@@ -1429,6 +1455,7 @@ fn session_bytes(p: &SessionPart) -> usize {
         + json_bytes(&p.usage)
         + json_bytes(&p.answers)
         + shared_bytes(&p.topic)
+        + json_bytes(&p.span)
 }
 
 /// A served-versions map's share of its bytes (one tree node of about 544 bytes per 11 entries, and its text) over the
@@ -1695,7 +1722,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
         let (served_versions, lookups, prs) = (oo("served_versions"), oo("lookups"), oo("prs"));
         let (thread, split, skills) = (oo("thread"), oo("split"), oo("skills"));
         let (repo, usage, answers) = (oo("repo"), oo("usage"), oo("answers"));
-        let topic = oo("topic");
+        let (topic, span) = (oo("topic"), oo("span"));
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -1781,6 +1808,9 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                             .and_then(|v| serde_json::from_str(v).ok())
                             .unwrap_or_default(),
                         topic: pool.opt(&topic[i]),
+                        span: span[i]
+                            .as_deref()
+                            .and_then(|v| serde_json::from_str(v).ok()),
                     }),
                 }),
             });
@@ -2204,6 +2234,16 @@ impl StoreQaLog for Store {
                     }),
                 ),
                 ("topic", opt(&|l| sp(l, &|s| own(&s.topic)))),
+                (
+                    "span",
+                    opt(&|l| {
+                        sp(l, &|s| {
+                            s.span
+                                .as_ref()
+                                .map(|p| serde_json::to_string(p).unwrap_or_default())
+                        })
+                    }),
+                ),
             ],
             OnConflict::Recommit,
         );

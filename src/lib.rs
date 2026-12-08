@@ -118,6 +118,7 @@ pub mod shared_answers;
 pub mod skill_review;
 pub mod sources;
 pub mod support_bundle;
+pub mod task_turns;
 pub mod telemetry;
 pub mod train_data;
 pub mod transcribe;

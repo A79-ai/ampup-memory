@@ -157,13 +157,15 @@ pub async fn bridge() -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let msg: Value = match serde_json::from_str(&line) {
+        let mut msg: Value = match serde_json::from_str(&line) {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("ampup-memory-client mcp: not JSON: {e}");
                 continue;
             }
         };
+        // A session cut where the conversation moved on to another task: the call goes to the task under way.
+        to_successor(&mut msg);
         // A notification (no id) is answered by nothing, whatever the server sends back for it; a batch is
         // answered when any of it is a request.
         let has_id = |m: &Value| m.get("id").is_some_and(|id| !id.is_null());
@@ -3884,13 +3886,15 @@ fn session_id(input: &Value) -> Option<String> {
     Some(id)
 }
 
-/// Opens a memstore session for this harness session (`start_session`) with `context`, and keeps its id.
+/// Opens a memstore session for this harness session (`start_session`) with `context`, and keeps its id: the next
+/// task's, after session `after`, where the conversation was cut ([`cut_task`]).
 /// Returns, as context, the session id (for the agent to ask for advice in) and the advice it served.
 async fn open_session(
     client: &Client,
     input: &Value,
     harness: Harness,
     context: &str,
+    after: Option<&str>,
 ) -> Result<Option<String>> {
     let Some(m) = marker("session", session_of(input)) else {
         bail!("no session id in the hook input");
@@ -3917,6 +3921,12 @@ async fn open_session(
         if split == "train" || split == "test" {
             args["split"] = json!(split);
         }
+    }
+    // The next task of a conversation cut into one session per task ([`cut_task`]): the session it follows, and the
+    // transcript entry it starts at.
+    if let Some(a) = after {
+        args["after"] = json!(a);
+        args["from"] = json!(session_from(input));
     }
     with_repo(&mut args, input);
     let text = client.tool("start_session", kept_unless_off(args)).await?;
@@ -4126,7 +4136,7 @@ async fn advise(
             // Where the first prompt waits, it opens the session itself, with the prompt as its context: the start
             // advice is this prompt's.
             if harness.first_prompt_waits() && std::env::var_os(DETACHED).is_none() {
-                let opened = open_session(client, input, harness, prompt).await?;
+                let opened = open_session(client, input, harness, prompt, None).await?;
                 first("asked", session_of(input));
                 first("lined", session_of(input));
                 return Ok(opened);
@@ -4148,12 +4158,21 @@ async fn advise(
     // With the notes the user and their team asked to be remembered that bear on this task (`remembered`): a
     // server that answers so says which; an older one answers the advice alone, and the notes the session's
     // opening kept go instead.
-    let asked = in_session(
-        client,
-        input,
-        json!({"session_id": id, "harness": harness.session_name(), "question": prompt, "max_chars": MAX_ADVICE, "remembered": true}),
-    )
-    .await;
+    // A later message is asked too whether it starts a new task: one that does is answered so, with no advice, and
+    // the session is cut where it starts, the next task's opened with it ([`cut_task`]).
+    let turn = (!opening_ask)
+        .then(|| task_turn(input, harness, prompt))
+        .flatten();
+    let mut ask = json!({"session_id": id, "harness": harness.session_name(), "question": prompt, "max_chars": MAX_ADVICE, "remembered": true});
+    if let Some((t, _)) = &turn {
+        ask["turn"] = t.clone();
+    }
+    let asked = in_session(client, input, ask).await;
+    if let (Ok(t), Some((_, cut))) = (&asked, &turn)
+        && says_new_task(t)
+    {
+        return cut_task(client, input, harness, &id, *cut, prompt).await;
+    }
     let (asked, bearing) = match asked {
         Ok(t) => match serde_json::from_str::<Value>(&t) {
             Ok(v) if v["text"].is_string() => (
@@ -4232,13 +4251,17 @@ fn transcript_entries(input: &Value, harness: Harness) -> Vec<Value> {
 /// where), as a run.
 fn trace_since(input: &Value, harness: Harness) -> Segment {
     let entries = transcript_entries(input, harness);
-    let mut seg = segment(
-        entries.get(session_from(input)..).unwrap_or_default(),
-        harness,
-    );
+    trace_within(&entries, session_from(input), entries.len(), harness)
+}
+
+/// The stretch of the transcript `entries` from `from` up to `to` (not included), as a run: one task's, where a
+/// conversation was cut into one session per task ([`cut_task`]).
+fn trace_within(entries: &[Value], from: usize, to: usize, harness: Harness) -> Segment {
+    let to = to.min(entries.len());
+    let mut seg = segment(entries.get(from.min(to)..to).unwrap_or_default(), harness);
     // The names come where the servers connect, at the transcript's start, before this session may have begun.
     let marked = |id: &String| seg.trace.contains(&format!(" mcp__{id}__"));
-    seg.connectors = index::named_servers(&entries)
+    seg.connectors = index::named_servers(entries)
         .into_iter()
         .filter(|(id, _)| marked(id))
         .collect();
@@ -4262,7 +4285,7 @@ async fn continue_or_open(
 ) -> Result<Option<String>> {
     match continued(input) {
         Some(line) => Ok(Some(line)),
-        None => open_session(client, input, harness, "").await,
+        None => open_session(client, input, harness, "", None).await,
     }
 }
 
@@ -4393,9 +4416,13 @@ const HOOK_MCP: &str = "/mcp/hook";
 /// this caller's, is dropped: its markers go, so the next hook opens a new one instead of asking a dead id.
 async fn in_session(client: &Client, input: &Value, mut args: Value) -> Result<String> {
     with_repo(&mut args, input);
+    let asked = args["session_id"].as_str().map(String::from);
     let answered = client.hook_advice(kept_unless_off(args)).await;
+    // Only while the session refused is still this harness session's: a hook that read its id before a cut
+    // ([`cut_task`]) and is refused after it leaves the next task's session alone.
     if let Err(e) = &answered
         && session_gone(e)
+        && (asked.is_none() || asked == session_id(input))
     {
         forget_session(input);
     }
@@ -4432,6 +4459,193 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
     };
     let capture = std::env::var("AMPUP_MEMORY_CAPTURE").unwrap_or_default() != "off";
     let seg = capture.then(|| trace_since(input, harness));
+    let args = end_args(input, harness, &id, seg);
+    let call = tool_call("end_session", &args);
+    let ended = match client.tool("end_session", args).await {
+        // Signed out: the end waits in the outbox for the person to sign in again, and goes with the drain after.
+        Err(e) if signed_out(&e) => {
+            client.queue(
+                "end",
+                session_of(input),
+                "/mcp",
+                call,
+                Some("end_session"),
+                None,
+            );
+            Err(e.context("kept in the outbox until you sign in again"))
+        }
+        ended => queue_if_unreached(
+            client,
+            "end",
+            input,
+            "/mcp",
+            call,
+            Some("end_session"),
+            ended,
+        ),
+    };
+    // Gone whether or not the end landed: a session the server refuses to end (ended already) is no longer this
+    // harness session's, and a stale marker would hold up the next one's. Its id stays, for a rating typed after the
+    // conversation resumes ([`rated_session`]).
+    forget_session(input);
+    if let Some(m) = marker("ended", session_of(input)) {
+        let _ = write_whole(&m, &id);
+    }
+    ended.map(|_| ())
+}
+
+/// Ends session `id` where the person's message `prompt` starts a new task, at entry `cut` of the harness's
+/// transcript, with its stretch of the transcript as its trace (`cut: true`, `to`), and opens the next task's
+/// session in the same conversation (`after`, `from`) with `prompt` as its first request: that session's line and
+/// the advice for its task, which the agent is handed. The cut session's id is kept leading to the new one, so an
+/// agent still holding it asks in the task under way ([`successor_of`]). A session that can't be ended stays the
+/// conversation's; where the next can't be opened, the next prompt opens it, from the cut, as after a failed start.
+async fn cut_task(
+    client: &Client,
+    input: &Value,
+    harness: Harness,
+    id: &str,
+    cut: usize,
+    prompt: &str,
+) -> Result<Option<String>> {
+    let entries = transcript_entries(input, harness);
+    let cut = cut.min(entries.len());
+    let seg = trace_within(&entries, session_from(input), cut, harness);
+    let mut args = end_args(input, harness, id, Some(seg));
+    args["cut"] = json!(true);
+    args["to"] = json!(cut);
+    client
+        .tool("end_session", args)
+        .await
+        .context("the task before wasn't ended")?;
+    // This harness session's markers for that session, but where the next starts (the cut) and the prompts asked.
+    let session = session_of(input);
+    for kind in [
+        "session", "advised", "asked", "kept", "keptto", "opening", "handed", "lined", "decided",
+    ] {
+        if let Some(m) = marker(kind, session) {
+            let _ = std::fs::remove_file(m);
+        }
+    }
+    if let Some(m) = marker("from", session) {
+        write_whole(&m, &cut.to_string())?;
+    }
+    if let Some(m) = marker("ended", session) {
+        let _ = write_whole(&m, id);
+    }
+    let opened = open_session(client, input, harness, prompt, Some(id)).await?;
+    if let (Some(next), Some(m)) = (session_id(input), marker("successor", id)) {
+        let _ = write_whole(&m, &next);
+    }
+    // Its first ask is this prompt, answered with its opening: not asked again, its line handed on once, with the
+    // notes its opening kept for the agent (opened in a copy, it hands them to no one itself).
+    first("asked", session);
+    first("lined", session);
+    let kept = claim_or_read("handed", session, true).unwrap_or_default();
+    Ok(match (opened, kept.trim().is_empty()) {
+        (o, true) => o,
+        (Some(o), false) => Some(format!("{o}{kept}")),
+        (None, false) => Some(kept.trim_start().to_string()),
+    })
+}
+
+/// The most of each earlier message, and of the agent's last answer, a later message's ask sends ([`task_turn`]).
+const TURN_SAID: usize = 600;
+const TURN_ANSWER: usize = 1_500;
+
+/// What a later message's ask sends so the memory can say whether `prompt` starts a new task (`turn`: the session's
+/// earlier messages and the agent's last answer, read from the harness's transcript, redacted), with the transcript
+/// entry the message starts at, where the session would be cut. None where nothing came before it in the session
+/// (no transcript to read), with capture off, or with `AMPUP_MEMORY_TASK_CUTS=off`.
+fn task_turn(input: &Value, harness: Harness, prompt: &str) -> Option<(Value, usize)> {
+    let off = |k: &str| std::env::var(k).is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
+    if off("AMPUP_MEMORY_CAPTURE") || off("AMPUP_MEMORY_TASK_CUTS") {
+        return None;
+    }
+    let entries = transcript_entries(input, harness);
+    let from = session_from(input).min(entries.len());
+    let cut = prompt_entry(&entries[from..], harness, prompt).map_or(entries.len(), |i| from + i);
+    let seg = segment(&entries[from..cut], harness);
+    let short = |t: &str, n: usize| redact(&t.chars().take(n).collect::<String>());
+    let earlier: Vec<String> = seg
+        .prompts
+        .iter()
+        .filter(|p| !said_for_user(p))
+        .map(|p| short(p, TURN_SAID))
+        .collect();
+    if earlier.is_empty() {
+        return None;
+    }
+    let mut turn = json!({ "earlier": earlier });
+    if let Some(o) = &seg.outcome {
+        turn["last_answer"] = json!(short(o, TURN_ANSWER));
+    }
+    Some((turn, cut))
+}
+
+/// Whether `get_advice`'s answer `text` says its question starts a new task (`{"new_task": true}`), alone or as the
+/// `text` of an answer that carries the notes remembered for the user too.
+fn says_new_task(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    v["new_task"] == true
+        || v["text"]
+            .as_str()
+            .and_then(|t| serde_json::from_str::<Value>(t).ok())
+            .is_some_and(|t| t["new_task"] == true)
+}
+
+/// Where in `entries` the person's message `prompt` (as the hook was given it, redacted) is: its last entry, if
+/// the harness wrote it there yet.
+fn prompt_entry(entries: &[Value], harness: Harness, prompt: &str) -> Option<usize> {
+    let prompt = prompt.trim();
+    entries.iter().rposition(|v| {
+        let v = match harness.claude_lines() {
+            true => v.clone(),
+            false => normalized(v.clone()),
+        };
+        v["isMeta"].as_bool() != Some(true)
+            && message_of(&v).is_some_and(|(role, text)| {
+                role == "user" && (text.trim() == prompt || redact(&text).trim() == prompt)
+            })
+    })
+}
+
+/// The session calls naming cut session `id` go to: the one its conversation went on in, and the one after that,
+/// as far as they lead ([`cut_task`] keeps each). None for a session never cut.
+fn successor_of(id: &str) -> Option<String> {
+    let mut at = id.to_string();
+    for _ in 0..64 {
+        let next = marker("successor", &at)
+            .and_then(|m| std::fs::read_to_string(m).ok())
+            .map(|n| n.trim().to_string())
+            .filter(|n| !n.is_empty() && *n != at);
+        match next {
+            Some(n) => at = n,
+            None => break,
+        }
+    }
+    (at != id).then_some(at)
+}
+
+/// What a harness's tool call to `msg` names as its session, moved on to the session its conversation went on in
+/// when that one was cut ([`successor_of`]): an agent keeps the id it was handed before the cut.
+fn to_successor(msg: &mut Value) {
+    if msg["method"] != "tools/call" {
+        return;
+    }
+    let Some(id) = msg["params"]["arguments"]["session_id"].as_str() else {
+        return;
+    };
+    if let Some(next) = successor_of(id.trim()) {
+        msg["params"]["arguments"]["session_id"] = json!(next);
+    }
+}
+
+/// `end_session`'s arguments for session `id`: its trace `seg` (none with capture off), outcome, task, usage and
+/// repository.
+fn end_args(input: &Value, harness: Harness, id: &str, seg: Option<Segment>) -> Value {
     let mut args = json!({"session_id": id, "harness": harness.session_name()});
     // The repository it ran in, so what is learned from it lands on that repository's entity.
     if let Some(repo) = github_slug(input) {
@@ -4467,39 +4681,7 @@ async fn end_session(client: &Client, input: &Value, harness: Harness) -> Result
     if transcript_of(input).is_some_and(|p| !Path::new(p).exists()) {
         args["discard"] = json!(true);
     }
-    let args = kept_unless_off(args);
-    let call = tool_call("end_session", &args);
-    let ended = match client.tool("end_session", args).await {
-        // Signed out: the end waits in the outbox for the person to sign in again, and goes with the drain after.
-        Err(e) if signed_out(&e) => {
-            client.queue(
-                "end",
-                session_of(input),
-                "/mcp",
-                call,
-                Some("end_session"),
-                None,
-            );
-            Err(e.context("kept in the outbox until you sign in again"))
-        }
-        ended => queue_if_unreached(
-            client,
-            "end",
-            input,
-            "/mcp",
-            call,
-            Some("end_session"),
-            ended,
-        ),
-    };
-    // Gone whether or not the end landed: a session the server refuses to end (ended already) is no longer this
-    // harness session's, and a stale marker would hold up the next one's. Its id stays, for a rating typed after the
-    // conversation resumes ([`rated_session`]).
-    forget_session(input);
-    if let Some(m) = marker("ended", session_of(input)) {
-        let _ = write_whole(&m, &id);
-    }
-    ended.map(|_| ())
+    kept_unless_off(args)
 }
 
 /// The most of what the person typed that a session of a harness without a transcript keeps ([`note_said`]): its end.

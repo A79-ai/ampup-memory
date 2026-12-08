@@ -65,9 +65,20 @@ none is installed, and checks once a day for a newer one. With a client built fr
 
 ### What the hooks do
 
-- **A session per Claude Code session.** SessionStart opens an AmpUp Memory session and puts its id in context.
+- **A session per task.** SessionStart opens an AmpUp Memory session and puts its id in context.
   Compaction and resume continue it. Stop sends the conversation so far, at most every five minutes, without
   holding up the turn.
+- **A long conversation is cut into tasks.** Each later message is checked by a decisions model, with the
+  session's earlier messages and Claude's last answer: does it start a new task, or go on with the one under way?
+  When it is a new task (likelihood `AMPUP_MEMORY_TASK_CUT_MIN`, 0.7, or more), the session ends there with its
+  part of the transcript as its trace, and the next opens in the same conversation (same `thread`, `after` the one
+  before) with that message as its task and its own advice. Each task is judged, named, rated (`+`/`-`) and graded
+  by its PRs on its own. The kept transcript and advice traces stay one per conversation; each task records the
+  stretch of entries it covers. An id Claude still holds from before the cut is sent on to the new session.
+  On by default wherever the server has a decisions model (`AMPUP_MEMORY_DECIDE`, or the OpenAI or OpenRouter key
+  or model choice it falls back on); with none, nothing is cut. The check takes about half a second, in the prompt
+  hook's background copy, and one that takes longer than 1.5 s cuts nothing. `AMPUP_MEMORY_TASK_CUTS=off` (on the
+  machine) keeps a conversation as one session.
 - **Advice at the first prompt.** The prompt hook asks `get_advice` for the task, fitted to its share of the
   context (`max_chars`), and adds the answer ahead of the recalled facts with an instruction to follow it unless
   the evidence contradicts it. The call runs in the background; the advice reaches Claude with the next hook.
