@@ -10,6 +10,10 @@
 //!   reviewed it; `total` is how many the filters keep, `counts` the scope's in all (and those applied in the last
 //!   seven days). With it, the newest pass that decided something (`last_pass`), when a pass last ran at all
 //!   (`last_run`: its last commit in the ledger, a change or not, and the pass it was), and whether one is running.
+//!   With `passes` (1 to 100), also what became of the newest that many passes' decisions (`passes`, over the whole
+//!   org's whatever the view, by `kind`, `entity` and `since` but every status): applied at once or left waiting,
+//!   then undone, dismissed or applied by a person, still waiting, or released, and the rate undone and dismissed,
+//!   per kind. The standing precision signal of each pass; `ampup-memory dream <scope> --report` prints the same.
 //! - `undo_dream_decision`: takes back one applied decision (any of the org's, as `view` `org` lists them): an ended
 //!   fact is current again, a link or a name is gone, a team share is the people's own again, pruned versions are
 //!   back (within [`crate::prune::undo_window`]).
@@ -33,6 +37,8 @@ use crate::{AclTarget, DREAM_SAME, EPISODES, Episode, FACTS, FORGOTTEN, Fact};
 
 /// Decision records one list reads at most, the newest first.
 const MAX_READ: usize = 2_000;
+/// What the CLI's report reads at most: a one-off read, not held by a server.
+const MAX_REPORT_READ: usize = 200_000;
 /// What a decision's facts show of a value.
 const VALUE_CHARS: usize = 300;
 /// How far back from the newest decision of a record that names no pass the rest of its pass reach (µs).
@@ -205,6 +211,8 @@ struct Decision {
     at: i64,
     pass: Option<i64>,
     by: String,
+    /// Recorded waiting for a person (its body's `waiting`: the model was unsure), not applied at once.
+    held: bool,
     /// The facts it rests on, each with its part in it, and whether the caller may read them all.
     facts: Vec<(&'static str, Fact, bool)>,
     readable: bool,
@@ -241,6 +249,8 @@ struct Listed {
     last_run: Option<(i64, Option<i64>)>,
     /// The model's reason for each of them where one was kept, by decision.
     reasons: HashMap<String, String>,
+    /// Whether older records were left out ([`MAX_READ`]).
+    capped: bool,
 }
 
 /// Each reader's decisions, by memory state ([`crate::kept_answers`]): reading them reads every episode and fact
@@ -286,10 +296,11 @@ pub(super) async fn prime(
 
 async fn listed(store: &Store, scope: &Scope, reader: &Principal) -> Result<Listed> {
     let started = std::time::Instant::now();
-    let read = decisions(store, scope, reader, false).await?;
+    let read = decisions(store, scope, reader, false, MAX_READ).await?;
     let decided = started.elapsed();
     let last_run = dream::last_run(store, scope, &read.vis, &read.eps).await?;
     let ran = started.elapsed();
+    let capped = read.capped;
     let decisions: Vec<Decision> = read.decisions.into_iter().filter(|d| d.readable).collect();
     let ids: HashSet<&str> = decisions.iter().map(|d| d.id.as_str()).collect();
     // Through the last visibility state, as the decisions were read: a reason goes with what it cites. Only the
@@ -319,6 +330,7 @@ async fn listed(store: &Store, scope: &Scope, reader: &Principal) -> Result<List
         decisions,
         last_run,
         reasons,
+        capped,
     })
 }
 
@@ -414,19 +426,27 @@ fn decided(e: &Episode) -> bool {
         && e.source != REVIEW_SOURCE
 }
 
-/// Of a scope's current episodes, the decisions' records (the newest [`MAX_READ`], each document's newest
+/// Of a scope's current episodes, the decisions' records (the newest `cap`, each document's newest
 /// version), the newest review of each decision (by what it reviewed: when, and its episode), and the episodes
-/// whose bodies a list reads ([`record_bodies`]: every record's but a share's, and every review's). Whoever reads.
+/// whose bodies a list reads ([`record_bodies`]: every record's but a share's, and every review's), and whether
+/// older records were left out by the cap. Whoever reads.
 #[allow(clippy::type_complexity)]
 fn records_of(
     eps: &HashMap<String, Episode>,
-) -> (Vec<&Episode>, HashMap<String, (i64, String)>, Vec<String>) {
+    cap: usize,
+) -> (
+    Vec<&Episode>,
+    HashMap<String, (i64, String)>,
+    Vec<String>,
+    bool,
+) {
     let mut records: Vec<&Episode> = eps
         .values()
         .filter(|e| decided(e) || is_share(&e.source))
         .collect();
     records.sort_by_key(|e| std::cmp::Reverse(e.recorded_at.unwrap_or_default()));
-    records.truncate(MAX_READ);
+    let capped = records.len() > cap;
+    records.truncate(cap);
     // Each document's newest version: an older one was released (what it rested on went) before this was decided.
     let mut seen: HashSet<&str> = HashSet::new();
     records.retain(|e| e.document.as_deref().is_none_or(|d| seen.insert(d)));
@@ -448,7 +468,7 @@ fn records_of(
         .map(|e| e.episode_id.clone())
         .collect();
     want.extend(reviews.values().map(|(_, id)| id.clone()));
-    (records, reviews, want)
+    (records, reviews, want, capped)
 }
 
 /// Read what the first list of `scope`'s decisions would read from storage whoever asks (Studio's Home asks for one
@@ -458,7 +478,7 @@ pub(super) async fn warm(store: &Store, scope: &Scope) -> Result<usize> {
     let eps = store
         .current_episodes_seen_where(scope, &vis, dream_episode)
         .await?;
-    let (_, _, want) = records_of(&eps);
+    let (_, _, want, _) = records_of(&eps, MAX_READ);
     Ok(record_bodies(store, scope, &want).await?.len())
 }
 
@@ -469,6 +489,8 @@ struct Read {
     vis: Arc<crate::Vis>,
     /// The dream's own episodes ([`dream_episode`]): its records, the reviews of them and its weighed records.
     eps: HashMap<String, Episode>,
+    /// Whether older records were left out ([`MAX_READ`]).
+    capped: bool,
     took: [std::time::Duration; 3],
 }
 
@@ -492,8 +514,14 @@ fn dream_episode(source: &str, document: Option<&str>) -> bool {
 /// page's list, main's last visibility state while the next is built ([`Store::lagging_visibility`]: never one
 /// holding what was taken away since) and the tables as this server holds them: the list never waits for another
 /// server's write, nor makes every reader here read the tables again. A share's words aren't read here
-/// ([`share_texts`]).
-async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool) -> Result<Read> {
+/// ([`share_texts`]). At most the newest `cap` records ([`MAX_READ`] for the page and its reviews).
+async fn decisions(
+    store: &Store,
+    scope: &Scope,
+    reader: &Principal,
+    fresh: bool,
+    cap: usize,
+) -> Result<Read> {
     let ns = scope.namespace();
     let started = std::time::Instant::now();
     let (vis, eps) = match fresh {
@@ -515,7 +543,7 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
     };
     crate::phases::mark("dream episodes");
     let episodes_took = started.elapsed();
-    let (records, reviews, want) = records_of(&eps);
+    let (records, reviews, want, capped) = records_of(&eps, cap);
     let bodies = record_bodies(store, scope, &want).await?;
     crate::phases::mark("dream bodies");
     let bodies_took = started.elapsed() - episodes_took;
@@ -661,6 +689,7 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
                 .unwrap_or_else(|| e.recorded_at.unwrap_or_default()),
             pass: b["pass"].as_i64(),
             by: e.source.clone(),
+            held: b["waiting"] == true,
             facts: fs,
             readable: all_read,
             text: None,
@@ -683,6 +712,7 @@ async fn decisions(store: &Store, scope: &Scope, reader: &Principal, fresh: bool
         decisions: out,
         vis,
         eps,
+        capped,
         took: [episodes_took, bodies_took, facts_took],
     })
 }
@@ -871,21 +901,21 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         ),
     };
     let limit = req["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+    let passes = match &req["passes"] {
+        Value::Null => None,
+        v => Some(
+            v.as_u64()
+                .filter(|n| (1..=MAX_PASSES as u64).contains(n))
+                .ok_or_else(|| {
+                    Invalid(format!("passes is a number of passes, 1 to {MAX_PASSES}"))
+                })? as usize,
+        ),
+    };
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let vis = store.lagging_visibility(scope, MAIN).await?;
     crate::phases::mark("dream state");
-    let kept = LISTED
-        .get(
-            &scope.namespace(),
-            &crate::kept_answers::reader_key(reader),
-            crate::kept_answers::At::of(mark, &vis),
-            true,
-            || {
-                let (store, scope, reader) = (store.clone(), scope.clone(), reader.clone());
-                async move { listed(&store, &scope, &reader).await }
-            },
-        )
-        .await?;
+    let at = crate::kept_answers::At::of(mark, &vis);
+    let kept = kept_list(store, scope, reader, at.clone()).await?;
     crate::phases::mark("dream decisions kept");
     let all = &kept.decisions;
     // The newest pass that decided something, for the banner: the decisions that name it. Records from before
@@ -940,13 +970,29 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         "applied_week": all.iter().filter(|d| d.status == Status::Applied && d.at >= week).count(),
         "history": all.iter().filter(|d| !matches!(d.status, Status::Waiting | Status::Applied)).count(),
     });
+    let filtered = |d: &&Decision| {
+        kind.is_none_or(|k| d.kind == k)
+            && entity.is_none_or(|e| d.facts.iter().any(|(_, f, _)| f.entity == e))
+            && since.is_none_or(|t| d.at >= t)
+    };
     let shown: Vec<&Decision> = all
         .iter()
-        .filter(|d| kind.is_none_or(|k| d.kind == k))
+        .filter(filtered)
         .filter(|d| statuses.is_empty() || statuses.contains(&d.status.as_str()))
-        .filter(|d| entity.is_none_or(|e| d.facts.iter().any(|(_, f, _)| f.entity == e)))
-        .filter(|d| since.is_none_or(|t| d.at >= t))
         .collect();
+    // Each pass's outcomes, over the whole org's decisions whatever the view (the admin's own are a biased sample),
+    // and every status: the outcomes are what a status filter would cut.
+    let outcomes = match passes {
+        None => None,
+        Some(n) => {
+            let org = match reader.reads_all() {
+                true => kept.clone(),
+                false => kept_list(store, scope, &reader.clone().reading_all(), at).await?,
+            };
+            let of: Vec<&Decision> = org.decisions.iter().filter(filtered).collect();
+            Some(pass_outcomes(&of, n, org.capped))
+        }
+    };
     let start = match req["after"].as_str().filter(|a| !a.is_empty()) {
         None => 0,
         Some(a) => {
@@ -972,7 +1018,7 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
     let reasons = &kept.reasons;
     let shared_at = crate::keep::people_in(store, scope).await;
     crate::phases::mark("dream people");
-    Ok(json!({
+    let mut out = json!({
         "decisions": page.iter().map(|d| view(d, reasons.get(&d.id), shared_at)).collect::<Vec<_>>(),
         "next_page": next.flatten(),
         "total": total,
@@ -981,7 +1027,145 @@ async fn list(store: &Store, scope: &Scope, reader: &Principal, req: &Value) -> 
         "last_run": ran,
         "scope": scope.to_string(),
         "dreaming": dreaming(scope, here),
-    }))
+    });
+    if let Some(p) = outcomes {
+        out["passes"] = p;
+    }
+    Ok(out)
+}
+
+/// `reader`'s decisions as kept at `at` ([`LISTED`]), or worked out now.
+async fn kept_list(
+    store: &Store,
+    scope: &Scope,
+    reader: &Principal,
+    at: crate::kept_answers::At,
+) -> Result<Arc<Listed>> {
+    LISTED
+        .get(
+            &scope.namespace(),
+            &crate::kept_answers::reader_key(reader),
+            at,
+            true,
+            || {
+                let (store, scope, reader) = (store.clone(), scope.clone(), reader.clone());
+                async move { listed(&store, &scope, &reader).await }
+            },
+        )
+        .await
+}
+
+/// The most passes one outcomes report covers.
+const MAX_PASSES: usize = 100;
+
+/// What became of each of the newest `n` passes' decisions (endings, links, names), newest first: how many the pass
+/// applied at once and how many it left waiting, and of those how many a person undid, dismissed or applied, how
+/// many still wait, and how many the dream released itself (what they rested on went: not a person's verdict). The
+/// rejected rate is undone and dismissed over all the pass decided, beside how many were reviewed at all: one no
+/// one reviewed isn't known to be right. Decisions recorded before passes were named go together in a last row
+/// (`pass` null). `capped`: the read left older records out ([`MAX_READ`]), so the oldest pass read may be partial.
+fn pass_outcomes(all: &[&Decision], n: usize, capped: bool) -> Value {
+    const KINDS: [&str; 3] = ["end", "link", "name"];
+    let dreamt: Vec<&Decision> = all
+        .iter()
+        .copied()
+        .filter(|d| KINDS.contains(&d.kind))
+        .collect();
+    let mut by_pass: BTreeMap<Option<i64>, Vec<&Decision>> = BTreeMap::new();
+    for d in &dreamt {
+        by_pass.entry(d.pass).or_default().push(d);
+    }
+    let oldest = by_pass.keys().flatten().min().copied();
+    let mut rows: Vec<(Option<i64>, &Vec<&Decision>)> = by_pass
+        .iter()
+        .filter(|(p, _)| p.is_some())
+        .rev()
+        .take(n)
+        .map(|(p, ds)| (*p, ds))
+        .collect();
+    if rows.len() < n
+        && let Some(ds) = by_pass.get(&None)
+    {
+        rows.push((None, ds));
+    }
+    let row = |pass: Option<i64>, ds: &[&Decision]| {
+        let mut kinds = serde_json::Map::new();
+        for k in KINDS {
+            let of: Vec<&Decision> = ds.iter().copied().filter(|d| d.kind == k).collect();
+            kinds.insert(k.into(), outcome(&of));
+        }
+        json!({
+            "pass": pass,
+            "at": pass.unwrap_or_else(|| ds.iter().map(|d| d.at).min().unwrap_or_default()),
+            "partial": capped && (pass.is_none() || pass == oldest),
+            "kinds": kinds,
+            "all": outcome(ds),
+        })
+    };
+    let shown: Vec<&Decision> = rows.iter().flat_map(|(_, ds)| ds.iter().copied()).collect();
+    let mut kinds = serde_json::Map::new();
+    for k in KINDS {
+        let of: Vec<&Decision> = shown.iter().copied().filter(|d| d.kind == k).collect();
+        kinds.insert(k.into(), outcome(&of));
+    }
+    json!({
+        "passes": rows.iter().map(|(p, ds)| row(*p, ds)).collect::<Vec<_>>(),
+        "total": {"kinds": kinds, "all": outcome(&shown)},
+        "capped": capped,
+    })
+}
+
+/// The outcomes of some decisions ([`pass_outcomes`]).
+fn outcome(ds: &[&Decision]) -> Value {
+    let count = |f: &dyn Fn(&Decision) -> bool| ds.iter().filter(|d| f(d)).count();
+    let reviewed_as = |d: &Decision, a: &str| d.review.as_ref().is_some_and(|r| r["action"] == a);
+    let decided = ds.len();
+    let undone = count(&|d| d.status == Status::Undone);
+    let dismissed = count(&|d| d.status == Status::Dismissed);
+    let applied = count(&|d| d.status == Status::Applied && reviewed_as(d, "apply"));
+    let rejected = undone + dismissed;
+    // From decided to its newest review, of those a person reviewed (µs).
+    let mut waits: Vec<i64> = ds
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.status,
+                Status::Undone | Status::Dismissed | Status::Applied
+            )
+        })
+        .filter_map(|d| d.review.as_ref()?["at"].as_i64().map(|t| t - d.at))
+        .filter(|w| *w >= 0)
+        .collect();
+    waits.sort_unstable();
+    json!({
+        "decided": decided,
+        "at_once": count(&|d| !d.held),
+        "held": count(&|d| d.held),
+        "undone": undone,
+        "dismissed": dismissed,
+        "applied": applied,
+        "waiting": count(&|d| d.status == Status::Waiting),
+        "released": count(&|d| d.status == Status::Released),
+        "standing": count(&|d| d.status == Status::Applied && d.review.is_none()),
+        "reviewed": rejected + applied,
+        "rejected": rejected,
+        "rejected_rate": (decided > 0).then(|| rejected as f64 / decided as f64),
+        "review_median": waits.get(waits.len() / 2),
+    })
+}
+
+/// The CLI's report (`ampup-memory dream <scope> --report`): what became of the newest `passes` passes' decisions
+/// ([`pass_outcomes`]), over the whole scope's, read from storage as it is. Reads only, and past the page's
+/// [`MAX_READ`] (to [`MAX_REPORT_READ`]): a large pass fills the page's read alone, leaving out the passes before it.
+pub async fn pass_report(store: &Store, scope: &Scope, passes: usize) -> Result<Value> {
+    let reader = Principal::new("operator", &["*"]).reading_all();
+    let read = decisions(store, scope, &reader, false, MAX_REPORT_READ).await?;
+    let all: Vec<&Decision> = read.decisions.iter().filter(|d| d.readable).collect();
+    Ok(pass_outcomes(
+        &all,
+        passes.clamp(1, MAX_PASSES),
+        read.capped,
+    ))
 }
 
 /// What this process knows of `scope`'s dream, not its memory: whether it can dream, whether a pass runs here, the
@@ -1030,7 +1214,7 @@ async fn review(
     if id.is_empty() {
         return Err(Invalid("id names the decision".into()).into());
     }
-    let read = decisions(store, scope, reader, true).await?;
+    let read = decisions(store, scope, reader, true, MAX_READ).await?;
     let all = read.decisions;
     let Some(d) = all.iter().find(|d| d.id == id && d.readable) else {
         return Err(Refused(format!(
@@ -1160,7 +1344,9 @@ async fn review(
         },
         d.kind
     );
-    let after = decisions(store, scope, reader, true).await?.decisions;
+    let after = decisions(store, scope, reader, true, MAX_READ)
+        .await?
+        .decisions;
     let reasons: HashMap<String, String> = crate::qa_log::list_where(store, scope, None, |l| {
         l.kind.as_deref() == Some(dream::REASON_KIND) && l.answer_id == id
     })

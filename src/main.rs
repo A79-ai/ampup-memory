@@ -482,6 +482,14 @@ doesn't ask)."
         /// as JSON, with sizes and ids and no text. Needs --dry-run
         #[arg(long, requires = "dry_run")]
         prune: bool,
+        /// Run no pass: print what became of the newest passes' decisions (applied at once or left waiting, then
+        /// undone, dismissed or applied by a person, still waiting or released) and the rate undone and
+        /// dismissed, per kind. Reads only
+        #[arg(long, conflicts_with_all = ["dry_run", "prune", "calls"])]
+        report: bool,
+        /// How many passes --report covers, newest first (1 to 100)
+        #[arg(long, default_value_t = 10, requires = "report")]
+        passes: usize,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -2454,6 +2462,105 @@ async fn extract(
 }
 
 /// `dream --prune --dry-run`: what a prune would take out, each candidate a JSON line, then the plan's counts.
+/// What became of the newest `passes` passes' decisions, one line per pass and kind, then the totals: the dream's
+/// precision as people's reviews show it.
+async fn dream_report(store: &Store, scope: &str, passes: usize) -> Result<()> {
+    anyhow::ensure!(
+        (1..=100).contains(&passes),
+        "--passes is a whole number from 1 to 100"
+    );
+    let r =
+        memstore::server::dream_review::pass_report(store, &Scope::parse(scope)?, passes).await?;
+    let when = |at: i64| {
+        chrono::DateTime::from_timestamp_micros(at)
+            .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_default()
+    };
+    let n = |o: &serde_json::Value, k: &str| o[k].as_u64().unwrap_or(0);
+    let line = |label: &str, kind: &str, o: &serde_json::Value| {
+        let rate = o["rejected_rate"]
+            .as_f64()
+            .map_or("-".to_string(), |r| format!("{:.1}%", r * 100.0));
+        let median = o["review_median"].as_i64().map_or("-".to_string(), |us| {
+            let s = us / 1_000_000;
+            match s {
+                s if s < 60 => format!("{s}s"),
+                s if s < 3_600 => format!("{}m", s / 60),
+                s if s < 172_800 => format!("{}h", s / 3_600),
+                s => format!("{}d", s / 86_400),
+            }
+        });
+        println!(
+            "{label:<18} {kind:<5} {:>7} {:>7} {:>6} | {:>6} {:>9} {:>7} {:>7} {:>8} {:>8} | {:>8} {:>7} {:>7}",
+            n(o, "decided"),
+            n(o, "at_once"),
+            n(o, "held"),
+            n(o, "undone"),
+            n(o, "dismissed"),
+            n(o, "applied"),
+            n(o, "waiting"),
+            n(o, "released"),
+            n(o, "standing"),
+            n(o, "reviewed"),
+            rate,
+            median
+        );
+    };
+    println!(
+        "{:<18} {:<5} {:>7} {:>7} {:>6} | {:>6} {:>9} {:>7} {:>7} {:>8} {:>8} | {:>8} {:>7} {:>7}",
+        "pass",
+        "kind",
+        "decided",
+        "at once",
+        "held",
+        "undone",
+        "dismissed",
+        "applied",
+        "waiting",
+        "released",
+        "standing",
+        "reviewed",
+        "rejected",
+        "median"
+    );
+    let rows = r["passes"].as_array().cloned().unwrap_or_default();
+    for p in &rows {
+        let mut label = match p["pass"].as_i64() {
+            Some(at) => when(at),
+            None => format!("unnamed ≤{}", when(p["at"].as_i64().unwrap_or_default())),
+        };
+        if p["partial"] == true {
+            label.push('*');
+        }
+        for k in ["end", "link", "name"] {
+            if n(&p["kinds"][k], "decided") > 0 {
+                line(&label, k, &p["kinds"][k]);
+                label.clear();
+            }
+        }
+    }
+    for k in ["end", "link", "name"] {
+        line(
+            if k == "end" { "all shown" } else { "" },
+            k,
+            &r["total"]["kinds"][k],
+        );
+    }
+    line("", "all", &r["total"]["all"]);
+    eprintln!(
+        "{} passes. at once / held: applied at once / left waiting for a person. undone, dismissed, applied: by a \
+         person. released: by the dream, when what a decision rests on went. standing: applied at once, never \
+         reviewed. rejected: (undone + dismissed) / decided. median: decided to its newest review.{}",
+        rows.len(),
+        if r["capped"] == true {
+            " * older records were left out of the read: that pass may be partial."
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
 async fn prune_plan(store: &Store, scope: &str) -> Result<()> {
     let p = memstore::prune::plan(store, &Scope::parse(scope)?).await?;
     for c in &p.candidates {
@@ -2689,9 +2796,14 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             dry_run,
             calls,
             prune,
+            report,
+            passes,
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
+            if *report {
+                return dream_report(&store, scope, *passes).await;
+            }
             if *prune {
                 return prune_plan(&store, scope).await;
             }
@@ -3738,6 +3850,12 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             branch,
             ..
         } => extract(&store, &scope, &branch, limit, dry_run).await?,
+        Cmd::Dream {
+            scope,
+            report: true,
+            passes,
+            ..
+        } => dream_report(&store, &scope, passes).await?,
         Cmd::Dream {
             scope, prune: true, ..
         } => prune_plan(&store, &scope).await?,

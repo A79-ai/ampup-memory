@@ -33,7 +33,7 @@ pub mod compaction;
 mod conflict_ops;
 mod decision_ops;
 mod dream_jobs;
-mod dream_review;
+pub mod dream_review;
 mod episode_page;
 mod fact_retract;
 mod file_keys;
