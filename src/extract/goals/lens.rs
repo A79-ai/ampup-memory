@@ -148,6 +148,16 @@ impl Ready {
                 schema.name
             );
         };
+        // A notes lens reads the notes its connector names whatever sources the team schema lists: a team's schema
+        // is written for its connectors' records, and a note pinned to no team reaches the lens only through the
+        // note router ([`Router`]). The lens's key is unchanged, so no backlog it decided is read again.
+        let notes = &mut contract.sources.prefixes;
+        if lens.connector == "mcp"
+            && !notes.is_empty()
+            && !notes.iter().any(|p| "mcp:".starts_with(p.as_str()))
+        {
+            notes.push("mcp:".to_string());
+        }
         let goals = lens.goals.trim();
         if !goals.is_empty() {
             contract.statement = format!("{}. For this team: {}", contract.statement, goals);
@@ -511,6 +521,13 @@ pub struct LensRun {
     pub unjudged: usize,
     pub kept_by_filter: usize,
     pub judge_usd: f64,
+    /// The note router ([`Router`]): its version, notes it routed to this team (or several), those it routed
+    /// elsewhere or was unsure of (recorded under [`Router::skip_key`]), and those it gave no answer for (left
+    /// undecided).
+    pub router: Option<String>,
+    pub routed_here: usize,
+    pub routed_away: usize,
+    pub unrouted: usize,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub usd: Option<f64>,
@@ -627,6 +644,176 @@ impl Judge {
     }
 }
 
+/// What the router asks of a note: which of the org's teams keeps it. Followed by the teams' names.
+const ROUTE: &str = "The input is a note someone in an organization saved while working with an AI agent. \
+    Which team's shared memory does the note belong in?";
+/// The router's two answers that name no single team.
+const SEVERAL: &str = "several";
+const NONE: &str = "none";
+const SEVERAL_WHEN: &str = "Genuinely needed by more than one of the teams.";
+const NONE_WHEN: &str = "A personal preference, a writing or working style for an AI assistant, or something no \
+    team keeps track of.";
+
+/// How sure the router must be of a team for that team's lenses to read a note. Set on 200 staging notes extraction
+/// reads, labelled by two models and checked by hand: asked as [`Router::route`] asks, Jev decided 78% of them at
+/// this bar, 88% rightly, and sent none to the other team; at 0.9 it decided 69%, 91% rightly.
+pub const ROUTED_AT: f64 = 0.8;
+
+/// Between a lens's key and the router's version in the key a note routed away is recorded under
+/// ([`Router::skip_key`]).
+pub const ROUTED_AWAY: &str = "~route:";
+
+/// Whether `ep` is a note someone saved through the MCP tools (`mcp:`): what the router routes. A note saved through
+/// a team's own MCP URL is in that team's scope, so every one an org lens sees was pinned to no team.
+pub fn routed(ep: &Episode) -> bool {
+    ep.source.starts_with("mcp:")
+}
+
+/// What a team keeps, for the router: its lenses' goals (each once) and its schema's description.
+pub fn describe(lenses: &[Lens], schema: &Schema) -> String {
+    let mut seen = HashSet::new();
+    let mut parts: Vec<&str> = lenses
+        .iter()
+        .map(|l| l.goals.trim())
+        .filter(|g| !g.is_empty() && seen.insert(*g))
+        .collect();
+    parts.push(schema.description.trim());
+    parts.retain(|p| !p.is_empty());
+    parts.join(" ")
+}
+
+/// The note router: a decisions model asked, per note no team was pinned to, which of the org's teams keeps it, so
+/// a team's lenses read only the notes routed to it (or to several teams). Its version names the question, the
+/// teams as described, the bar and the model, so a note routed away is asked again once any of them changes.
+pub struct Router {
+    decider: crate::decide::Decider,
+    /// Each team with lenses, in name order, and what it keeps ([`describe`]).
+    teams: Vec<(String, String)>,
+    version: String,
+}
+
+impl Router {
+    /// None where no team has lenses, or a team is named like an answer that names none.
+    pub fn new(decider: crate::decide::Decider, teams: Vec<(String, String)>) -> Option<Self> {
+        use std::hash::{Hash, Hasher};
+        if teams.is_empty() || teams.iter().any(|(t, _)| t == SEVERAL || t == NONE) {
+            return None;
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            ROUTE,
+            SEVERAL_WHEN,
+            NONE_WHEN,
+            &teams,
+            ROUTED_AT.to_bits(),
+            JUDGE_CHARS,
+            decider.model(),
+        )
+            .hash(&mut h);
+        let version = format!("r1-{:08x}", h.finish() as u32);
+        Some(Router {
+            decider,
+            teams,
+            version,
+        })
+    }
+
+    /// The router for `org`'s teams with lenses, on the route extraction takes (a person's notes go nowhere
+    /// extraction doesn't send them); None where there is no decisions model there or no team has lenses.
+    pub fn for_org(dir: &crate::people::directory::Directory, org: &str) -> Result<Option<Self>> {
+        let Some(o) = dir.orgs.get(org) else {
+            return Ok(None);
+        };
+        let mut teams = vec![];
+        for (t, s) in &o.team_settings {
+            let Some(set) = s.lenses.as_ref().filter(|l| !l.lenses.is_empty()) else {
+                continue;
+            };
+            if !o.teams.contains_key(t) {
+                continue;
+            }
+            let schema = pinned(&set.schema, set.version)?;
+            teams.push((t.clone(), describe(&set.lenses, &schema)));
+        }
+        if teams.is_empty() {
+            return Ok(None);
+        }
+        Ok(crate::decide::Decider::on_extraction_route()?.and_then(|d| Self::new(d, teams)))
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// The key this router records the notes it routed away from `key`'s lens under.
+    pub fn skip_key(&self, key: &str) -> String {
+        format!("{key}{ROUTED_AWAY}{}", self.version)
+    }
+
+    /// Whether `team`'s lenses read a note the router answered `a` for: routed to it, or to several teams.
+    pub fn reads(team: &str, a: &crate::decide::Answer) -> bool {
+        a.chose(team, ROUTED_AT) || a.chose(SEVERAL, ROUTED_AT)
+    }
+
+    /// The router's answer for each of `notes` (a note's text); `None` where the model gave none or its request
+    /// failed: such a note stays undecided, never routed away.
+    pub async fn route(&self, lens: &str, notes: &[String]) -> Vec<Option<crate::decide::Answer>> {
+        let names: Vec<&str> = self.teams.iter().map(|(t, _)| t.as_str()).collect();
+        let question = format!("{ROUTE} The organization's teams: {}.", names.join(", "));
+        let mut options: Vec<(String, String)> = self.teams.clone();
+        if self.teams.len() > 1 {
+            options.push((SEVERAL.into(), SEVERAL_WHEN.into()));
+        }
+        options.push((NONE.into(), NONE_WHEN.into()));
+        let items: Vec<(usize, String)> = notes.iter().cloned().enumerate().collect();
+        futures::stream::iter(items)
+            .map(|(i, text): (usize, String)| {
+                let (question, options) = (question.clone(), options.clone());
+                async move {
+                    let mut t = text.as_str();
+                    if let Some((at, _)) = t.char_indices().nth(JUDGE_CHARS) {
+                        t = &t[..at];
+                    }
+                    let asked = vec![(
+                        "team".to_string(),
+                        crate::decide::Question::Choice(question, options),
+                    )];
+                    let a = match self.decider.decide(&serde_json::json!(t), asked).await {
+                        Ok(mut a) => a.remove("team"),
+                        Err(e) => {
+                            eprintln!("lens {lens}: the note router failed: {e:#}");
+                            None
+                        }
+                    };
+                    (i, a)
+                }
+            })
+            .buffer_unordered(*PARALLEL)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .fold(vec![None; notes.len()], |mut out, (i, a)| {
+                out[i] = a;
+                out
+            })
+    }
+}
+
+/// Built-in schema `name` at `version`: the current one, or one shipped before (`schemas/past/`). A team's lenses
+/// stay at the version they were set at, so a newer built-in doesn't re-read their backlog on its own.
+pub fn pinned(name: &str, version: u32) -> Result<Schema> {
+    let Some(now) = schema::builtin(name) else {
+        bail!("no built-in schema {name:?}");
+    };
+    for text in std::iter::once(now).chain(schema::builtin_past(name).iter().copied()) {
+        let s = Schema::parse(text)?;
+        if s.version == version {
+            return Ok(s);
+        }
+    }
+    bail!("built-in schema {name} has no version {version}")
+}
+
 /// An episode's text as extraction reads it under `offer`, for the judge; `None` where its type can't read it (the
 /// extraction records that failure).
 fn judged_text(offer: &Offer, ep: &Episode) -> Option<String> {
@@ -642,7 +829,9 @@ fn judged_text(offer: &Offer, ep: &Episode) -> Option<String> {
 /// org's definition stands in both. An episode the filter doesn't keep is read only if `judge` finds it relevant;
 /// one it skips is recorded under its skip key, one it gives no answer for stays undecided. With no judge, every
 /// selected episode is read. An earlier lens's skips don't take an episode from this one: each lens judges by its
-/// own goals.
+/// own goals. With `router`, a note ([`routed`]) is read only where the router routes it to `team` or to several
+/// teams; one it routes elsewhere, or isn't sure enough of, is recorded under its skip key, one it gives no answer
+/// for stays undecided.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     store: &Store,
@@ -652,6 +841,7 @@ pub async fn run(
     earlier: &[String],
     ex: &Extractor,
     judge: Option<&Judge>,
+    router: Option<&Router>,
     opts: &RunOpts,
 ) -> Result<LensRun> {
     let tag = crate::lens_tag(team)
@@ -671,11 +861,16 @@ pub async fn run(
         key: ready.key.clone(),
         tag: tag.clone(),
         judge: judge.map(|j| j.version().to_string()),
+        router: router.map(|r| r.version().to_string()),
         ..Default::default()
     };
     let mut decided: HashSet<String> = store.extracted(org, &ready.key).await?;
     let skip_key = judge.map(|j| j.skip_key(&ready.key));
     if let Some(k) = &skip_key {
+        decided.extend(store.extracted(org, k).await?);
+    }
+    let route_key = router.map(|r| r.skip_key(&ready.key));
+    if let Some(k) = &route_key {
         decided.extend(store.extracted(org, k).await?);
     }
     let usd0 = judge.map(Judge::usd).unwrap_or_default();
@@ -759,6 +954,40 @@ pub async fn run(
                 continue;
             }
             jobs.push((ep, offer));
+        }
+        // The note router, for notes no team was pinned to: this team's lenses read only those routed here.
+        let mut routed_away: Vec<Extraction> = vec![];
+        if let Some(r) = router {
+            let (notes, rest): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|(ep, _)| routed(ep));
+            jobs = rest;
+            let texts: Vec<String> = notes
+                .iter()
+                .map(|(ep, _)| String::from_utf8_lossy(&ep.body).into_owned())
+                .collect();
+            let answers = r.route(&ready.lens.id, &texts).await;
+            let none = !answers.is_empty() && answers.iter().all(Option::is_none);
+            for ((ep, o), a) in notes.into_iter().zip(answers) {
+                match a {
+                    Some(a) if Router::reads(team, &a) => {
+                        out.routed_here += 1;
+                        jobs.push((ep, o));
+                    }
+                    Some(_) => {
+                        out.routed_away += 1;
+                        routed_away.push(Extraction {
+                            extractor: route_key.clone().unwrap(),
+                            ..decide(&ep.episode_id, 0)
+                        });
+                    }
+                    None => out.unrouted += 1,
+                }
+            }
+            if none {
+                down = Some(
+                    "the note router (a decisions model) gave no answer for a whole batch"
+                        .to_string(),
+                );
+            }
         }
         // The relevance judgement, for what the filter didn't keep.
         let mut skips: Vec<Extraction> = vec![];
@@ -868,6 +1097,11 @@ pub async fn run(
         if !skips.is_empty() {
             store
                 .commit_lens_extracted(org, lens, "skipped", &[], &skips, None)
+                .await?;
+        }
+        if !routed_away.is_empty() {
+            store
+                .commit_lens_extracted(org, lens, "routed", &[], &routed_away, None)
                 .await?;
         }
         out.judge_usd = judge.map(Judge::usd).unwrap_or_default() - usd0;

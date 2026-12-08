@@ -6,14 +6,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
-
 use super::{State, cell};
 use crate::Scope;
 use crate::extract::Extractor;
 use crate::extract::goals::lens;
 use crate::people::directory::{Directory, TeamLenses};
-use crate::query::schema::{self, Schema};
 
 /// How often the lenses look for undecided episodes (`AMPUP_MEMORY_LENS_SECS`, 120 s by default). A round that
 /// finds nothing still loads the org's episode heads and each lens's decisions, so it isn't run every few seconds.
@@ -34,21 +31,6 @@ fn per_round() -> usize {
         .unwrap_or(50)
 }
 
-/// Built-in schema `name` at `version`: the current one, or one shipped before (`schemas/past/`). A team's lenses
-/// stay at the version they were set at, so a newer built-in doesn't re-read their backlog on its own.
-fn pinned(name: &str, version: u32) -> Result<Schema> {
-    let Some(now) = schema::builtin(name) else {
-        bail!("no built-in schema {name:?}");
-    };
-    for text in std::iter::once(now).chain(schema::builtin_past(name).iter().copied()) {
-        let s = Schema::parse(text)?;
-        if s.version == version {
-            return Ok(s);
-        }
-    }
-    bail!("built-in schema {name} has no version {version}")
-}
-
 /// The teams of `org` with lenses to run, in name order.
 fn teams_with_lenses(dir: &Directory, org: &str) -> Vec<(String, TeamLenses)> {
     let Some(o) = dir.orgs.get(org) else {
@@ -61,6 +43,9 @@ fn teams_with_lenses(dir: &Directory, org: &str) -> Vec<(String, TeamLenses)> {
         .filter(|(_, l)| !l.lenses.is_empty())
         .collect()
 }
+
+/// Whether the server said once that an org has no note router.
+static NO_ROUTER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
     let (every, per_round) = (every(), per_round());
@@ -98,8 +83,23 @@ pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
             if !cell::mine(&org) {
                 continue;
             }
+            // Notes pinned to no team go to the lenses of the team the router names ([`lens::Router`]); with no
+            // router (no decisions model on extraction's route), every notes lens reads every note, as before.
+            let router = match lens::Router::for_org(&dir, &org_name) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("ERROR lenses of org:{org_name}: the note router: {e:#}");
+                    None
+                }
+            };
+            if router.is_none() && !NO_ROUTER.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "lenses: no note router for org:{org_name} (no decisions model on extraction's route): every \
+                     notes lens reads every note"
+                );
+            }
             for (team, set) in teams {
-                let schema = match pinned(&set.schema, set.version) {
+                let schema = match lens::pinned(&set.schema, set.version) {
                     Ok(s) => s,
                     Err(e) => {
                         eprintln!("ERROR lenses of team:{org_name}/{team} don't run: {e:#}");
@@ -145,18 +145,37 @@ pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
                     };
                     let t0 = Instant::now();
                     // No relevance judge: every episode a lens selects is read (its bar wasn't met, so none is judged).
-                    let run = lens::run(&store, &org, &team, &ready, &earlier, &ex, None, &opts);
+                    let run = lens::run(
+                        &store,
+                        &org,
+                        &team,
+                        &ready,
+                        &earlier,
+                        &ex,
+                        None,
+                        router.as_ref(),
+                        &opts,
+                    );
                     match crate::log_org::with(Some(&org_name), run).await {
                         Ok(r) => {
-                            if r.read + r.failed + r.read_by_earlier_lens > 0 || r.stopped.is_some()
+                            if r.read
+                                + r.failed
+                                + r.read_by_earlier_lens
+                                + r.routed_away
+                                + r.unrouted
+                                > 0
+                                || r.stopped.is_some()
                             {
                                 eprintln!(
-                                    "lens {} of team:{org_name}/{team}: {} read, {} facts, {} failed, {} read by an earlier lens{}, in {:.1} s",
+                                    "lens {} of team:{org_name}/{team}: {} read, {} facts, {} failed, {} read by an earlier lens, notes {} routed here, {} away, {} unanswered{}, in {:.1} s",
                                     ready.key,
                                     r.read,
                                     r.facts,
                                     r.failed,
                                     r.read_by_earlier_lens,
+                                    r.routed_here,
+                                    r.routed_away,
+                                    r.unrouted,
                                     r.stopped
                                         .as_deref()
                                         .map(|s| format!(", stopped: {s}"))
