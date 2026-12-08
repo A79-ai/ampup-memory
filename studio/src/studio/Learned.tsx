@@ -9,7 +9,7 @@ import { Modal } from "../memory/modal";
 import { counted, Diff } from "../memory/repoSkills";
 import { useOption } from "../memory/hashOptions";
 import type { DocVersion, Selection } from "../memory/types";
-import { EVERYONE, RangeSeg, scopeText, useAdviceScope } from "./adviceScope";
+import { RangeSeg, useAdviceScope } from "./adviceScope";
 
 // Studio's Learned page: each lesson AmpUp Memory learned from how runs went (memstore's `/lessons`, through
 // `Transport.call(sel, "lessons")`), its text first, then the runs it was learned from and the sessions it was
@@ -2306,6 +2306,7 @@ function Detail({
   person,
   onTrace,
   onBack,
+  onClose,
   onChanged,
 }: {
   sel: Selection;
@@ -2316,6 +2317,8 @@ function Detail({
   person: string;
   onTrace: (id: string) => void;
   onBack: () => void;
+  /** Closes the note, back to the list alone. */
+  onClose: () => void;
   onChanged: () => void;
 }) {
   const id = lessonId(listed);
@@ -2522,6 +2525,9 @@ function Detail({
             ) : null}
           </>
         )}
+        <button className="ad-close" aria-label="Close" title="Close" onClick={onClose}>
+          <Icon name="close" size={16} />
+        </button>
       </div>
       {l.title && l.title !== l.situation && (
         <p className="ad-sub">{inline(l.title)}</p>
@@ -2630,9 +2636,10 @@ function below(el: HTMLElement): number {
     e = e.parentElement
   ) {
     const cs = getComputedStyle(e);
-    n += parseFloat(cs.marginBottom) || 0;
+    // Not the split's own margin: that is what pulls this space in (useFill).
     if (e !== el)
       n +=
+        (parseFloat(cs.marginBottom) || 0) +
         (parseFloat(cs.paddingBottom) || 0) +
         (parseFloat(cs.borderBottomWidth) || 0);
     for (let s = e.nextElementSibling; s; s = s.nextElementSibling)
@@ -2649,12 +2656,13 @@ function useFill(ref: React.RefObject<HTMLDivElement | null>, on: boolean) {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || !on) return;
+    // To the window's foot: the padding under it (the page's, its host's) is pulled in under it rather than left
+    // as a band below the columns, so their borders run to the bottom and the page still doesn't scroll.
     const fit = () => {
       const top = el.getBoundingClientRect().top + window.scrollY;
-      el.style.setProperty(
-        "--ad-fill",
-        `${Math.max(420, window.innerHeight - top - below(el))}px`,
-      );
+      const under = below(el);
+      el.style.setProperty("--ad-fill", `${Math.max(420, window.innerHeight - top)}px`);
+      el.style.setProperty("--ad-under", `${under}px`);
     };
     fit();
     const ro = new ResizeObserver(fit);
@@ -2677,6 +2685,7 @@ export function Learned({
   admin,
   lesson,
   onLesson,
+  onClose,
   onTrace,
 }: {
   sel: Selection;
@@ -2685,6 +2694,8 @@ export function Learned({
   /** The lesson the link names. */
   lesson?: string;
   onLesson: (id: string) => void;
+  /** Closes the lesson open, back to the list alone (`#/advice`). */
+  onClose: () => void;
   /** Opens a run's or session's transcript. */
   onTrace: (id: string) => void;
 }) {
@@ -2834,17 +2845,7 @@ export function Learned({
             agents when a similar request comes up.
           </p>
         </div>
-        <RangeSeg range={range} setRange={setRange} />
       </header>
-      {v && (
-        <p className="ap-scope ap-muted ap-small ad-scope">
-          {scopeText(
-            person || (v.reader.everyone ? EVERYONE : ""),
-            v.days ?? null,
-            "runs and sessions",
-          )}
-        </p>
-      )}
       {cur?.error ? (
         <p className="ap-pad ap-error" role="alert">
           {tooOld ?? errorText(cur.error)}{" "}
@@ -2968,6 +2969,7 @@ export function Learned({
                 person={person}
                 onTrace={onTrace}
                 onBack={() => setListOnly(true)}
+                onClose={onClose}
                 onChanged={() => setN((x) => x + 1)}
               />
             )}

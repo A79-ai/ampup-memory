@@ -715,6 +715,25 @@ a.lr-pr:hover {
   display: none;
   margin-bottom: 10px;
 }
+/* Wide, a note closes from its corner; narrow, "All advice" above it does. */
+.ad-close {
+  all: unset;
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  margin: -2px -6px 0 0;
+  border-radius: 8px;
+  color: var(--muted);
+}
+.ad-close:hover {
+  background: var(--surface);
+  color: var(--ink, inherit);
+}
+.ad-close:focus-visible {
+  outline: 2px solid var(--focus, var(--accent));
+}
 .ad-head {
   display: flex;
   align-items: flex-start;
@@ -934,6 +953,9 @@ a.lr-pr:hover {
   }
   .ad-back {
     display: inline-block;
+  }
+  .ad-close {
+    display: none;
   }
   .ad-detail {
     padding: 16px;
@@ -1240,6 +1262,7 @@ a.lr-pr:hover {
   .ad-split.ad-fill {
     height: var(--ad-fill);
     min-height: 0;
+    margin-bottom: calc(-1 * var(--ad-under, 0px));
   }
   .ad-split.ad-fill > .ad-list,
   .ad-split.ad-fill > .ad-detail {

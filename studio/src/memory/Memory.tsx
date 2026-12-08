@@ -1184,6 +1184,10 @@ export function MemoryStudio({
                 const show = optionsOf(location.hash).get("show");
                 inAdvice({ kind: "learned", lesson }, { show });
               }}
+              onClose={() => {
+                const show = optionsOf(location.hash).get("show");
+                inAdvice({ kind: "advice" }, { show });
+              }}
               onTrace={(id) => go({ kind: "conversation", id })}
             />
           ) : section === "gaps" ? (
