@@ -118,7 +118,6 @@ values of `password=`, `token:` and similar).
 | `/ampup-memory:outcome good\|bad [why]` | The same, as one command. |
 | `/ampup-memory:remember <text>` | Remembers a note. |
 | `/ampup-memory:search <words>` | Searches the memory. |
-| `/ampup-memory:brief <name> [refresh]` | Where a subject stands, where the schema summarises it. |
 | `/ampup-memory:forget <episode id or words>` | Forgets something you remembered. |
 | `/ampup-memory:status` | Whether it all works: server, sign-in, org, what runs there, how the last hook went. |
 

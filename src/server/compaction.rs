@@ -8,7 +8,7 @@
 //!
 //! Every commit appends a data file and a manifest to each table it writes, and a cold read reads them all: the
 //! ledger at each server's start (thousands of files made a start take minutes), a scope's summaries at every brief
-//! read (one org's grew to 4,800 files, and a cold `list_briefs` took 90 s), a scope's facts and episodes at every
+//! read (one org's grew to 4,800 files, and a cold brief read took 90 s), a scope's facts and episodes at every
 //! first read of the scope. A compaction ([`crate::Store::compact_in`], as `memstore compact-ledger` does the
 //! ledger) rewrites a table into as few files as it takes (512 MB each) in one compare-and-set swap, writers'
 //! commits landing meanwhile carried over, the rows counted and checksummed as read, carried over and written,

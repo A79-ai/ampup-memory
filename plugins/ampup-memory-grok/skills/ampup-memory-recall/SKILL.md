@@ -10,21 +10,6 @@ agent sessions. Each fact cites the episode (a Slack thread, a call, an email, a
 Read it before you guess or ask the user something the team already settled, and show where each answer comes
 from, so the user can check it.
 
-## Where something stands: its summary first
-
-Where the memory summarises a kind of subject (a customer, a project, an account, an incident; the team's schema
-decides which), `get_brief` returns where one stands in one read: how it scores on what the team tracks, with the
-evidence, the gaps, the open and closed items, and its current facts. If `get_brief` is offered and the question
-is where something stands, read its brief first:
-
-- The subject's id is `type:name`, such as `project:checkout_v2` or `customer:acme`. `list_briefs` finds it:
-  pass the name as `query` (it matches on letters and digits, so "acme corp" finds `customer:acme_corp`), or
-  nothing for the subjects summarised most recently.
-- The brief's `summarised_at` says when the summary was made. Say it when it's more than a day old or the
-  question is about something recent. `refresh: true` makes it again from what came in since (a model call,
-  at most once every 5 minutes, nothing when nothing is new): pass it only when the user wants it current.
-- If it says `summarised: false` or `partial`, say so and search for the rest.
-
 ## Search
 
 1. Call `search_memory` with the words the answer would use: names, products, the thing decided. Not the

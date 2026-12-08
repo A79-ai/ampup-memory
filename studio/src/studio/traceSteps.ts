@@ -50,8 +50,6 @@ const MEMSTORE: Record<string, Kind> = {
   search_memory: "read",
   query_memory: "read",
   get_episode: "read",
-  get_brief: "read",
-  list_briefs: "read",
   list_facts: "read",
   remember_memory: "write",
   forget_memory: "write",

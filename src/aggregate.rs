@@ -400,17 +400,6 @@ impl StoreAggregates for Store {
     }
 }
 
-/// What `who` may read of `subject`'s current aggregates as `session` sees them (its branch, or the snapshot it is
-/// pinned to): each goal's newest run there, the rows whose every episode they may read.
-pub async fn current(
-    session: &Session,
-    store: &Store,
-    who: &Principal,
-    subject: &str,
-) -> Result<Vec<Row>> {
-    Ok(current_covering(session, store, who, subject).await?.0)
-}
-
 /// How much of what a reader may read a goal's summary for them covers: its episodes, of those about the subject
 /// (as of its last summary over all of them) the reader may read.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -420,7 +409,8 @@ pub struct Coverage {
     pub of: usize,
 }
 
-/// [`current`], and per goal how much of what `who` may read the summary they get covers.
+/// What `who` may read of `subject`'s current aggregates as `session` sees them (its branch, or the snapshot it is
+/// pinned to): each goal's newest run there, the rows whose every episode they may read; and per goal how much of what `who` may read the summary they get covers.
 pub async fn current_covering(
     session: &Session,
     store: &Store,
@@ -469,57 +459,6 @@ pub async fn current_covering(
     let mut out: Vec<Row> = best.into_values().flat_map(|(_, _, rows)| rows).collect();
     out.sort_by(|a, b| (&a.goal, &a.kind, &a.key).cmp(&(&b.goal, &b.kind, &b.key)));
     Ok((out, coverage))
-}
-
-/// A subject with a summary its reader may read, for a listing: when it was summarised, over how many episodes,
-/// and how many methodology elements and items it scores.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Listed {
-    pub subject: String,
-    pub as_of: i64,
-    pub episodes: usize,
-    pub elements: usize,
-    pub items: usize,
-}
-
-/// Every subject with a summary `who` may read as `session` sees it, newest summary first: per goal the run
-/// [`current_covering`] would serve them (the widest one all of whose episodes they may read).
-pub async fn readable(session: &Session, store: &Store, who: &Principal) -> Result<Vec<Listed>> {
-    let vis = session.vis();
-    let runs = store.aggregate_runs(session.scope(), vis).await?;
-    let mut best: BTreeMap<(String, String), (usize, i64, Vec<Row>)> = BTreeMap::new();
-    for ((goal, subject, _), (at, rows)) in runs {
-        let Some(first) = rows.first() else { continue };
-        if !first.episodes.iter().all(|e| vis.can_see_episode(e, who)) {
-            continue;
-        }
-        let n = first.episodes.len();
-        let key = (subject, goal);
-        if best.get(&key).is_none_or(|(m, t, _)| (n, at) > (*m, *t)) {
-            best.insert(key, (n, at, rows));
-        }
-    }
-    let mut out: BTreeMap<String, Listed> = BTreeMap::new();
-    for ((subject, _), (n, _, rows)) in best {
-        let l = out.entry(subject.clone()).or_insert(Listed {
-            subject,
-            as_of: 0,
-            episodes: 0,
-            elements: 0,
-            items: 0,
-        });
-        l.as_of = l.as_of.max(rows.iter().map(|r| r.as_of).max().unwrap_or(0));
-        l.episodes = l.episodes.max(n);
-        l.elements += rows.iter().filter(|r| r.kind == "element").count();
-        l.items += rows.iter().filter(|r| r.kind == "item_status").count();
-    }
-    let mut out: Vec<Listed> = out.into_values().collect();
-    out.sort_by(|a, b| {
-        b.as_of
-            .cmp(&a.as_of)
-            .then_with(|| a.subject.cmp(&b.subject))
-    });
-    Ok(out)
 }
 
 /// A reader's audience, as a request names it: `for:` and their ACL tokens but `*`, as a JSON array (an id may
@@ -1138,8 +1077,8 @@ async fn summarise_scope(
 }
 
 /// Runs a pass writes in one commit, at most: each commit is a data file and a manifest of the aggregates
-/// table, which every read of it plans and loads (a commit per run had grown one org's to 4,800 files, and a cold
-/// `list_briefs` to 90 s). A pass that fails partway loses its unwritten runs, which the next pass does again.
+/// table, which every read of it plans and loads (a commit per run had grown one org's to 4,800 files, and a cold brief read
+/// took 90 s). A pass that fails partway loses its unwritten runs, which the next pass does again.
 const RUNS_PER_COMMIT: usize = 50;
 
 /// Writes the runs `pending` holds, a commit per aggregator (each commit is signed by one), and empties it. A

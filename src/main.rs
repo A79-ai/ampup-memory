@@ -335,9 +335,6 @@ doesn't ask)."
         /// Report the ledger's files now and what a compaction would leave, writing nothing
         #[arg(long)]
         dry_run: bool,
-        /// Compact this scope's summaries (its `aggregates` table: a commit per summariser pass) instead
-        #[arg(long, value_name = "SCOPE")]
-        aggregates: Option<String>,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -495,16 +492,6 @@ doesn't ask)."
         /// How many passes --report covers, newest first (1 to 100)
         #[arg(long, default_value_t = 10, requires = "report")]
         passes: usize,
-        /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
-        #[arg(long)]
-        local: Option<PathBuf>,
-    },
-    /// Where a subject stands, as a caller reads it: scores, gaps, items, current facts, each cited
-    Brief {
-        scope: String,
-        /// Who reads it, as `query` takes it
-        user: String,
-        subject: String,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -730,9 +717,6 @@ doesn't ask)."
         /// Print what the run would write, one JSON line per subject, and commit nothing
         #[arg(long)]
         dry_run: bool,
-        /// Print the subject's current aggregates instead (needs --subject)
-        #[arg(long)]
-        show: bool,
         /// A `serve --local` directory, instead of the catalog the environment names (stop the server first)
         #[arg(long)]
         local: Option<PathBuf>,
@@ -2252,24 +2236,11 @@ fn extract_price() -> Result<Option<(f64, f64)>> {
 
 /// `memstore compact-ledger`: each step on stderr as it goes; the rows and their checksum before and after, and the
 /// summary `serve`'s timer logs (counts only), on stdout. `--dry-run`: the ledger's files now and what a compaction
-/// would leave, nothing written. `--aggregates <scope>`: the same for that scope's summaries.
-async fn compact_ledger(store: &Store, dry_run: bool, aggregates: Option<&str>) -> Result<()> {
+/// would leave, nothing written.
+async fn compact_ledger(store: &Store, dry_run: bool) -> Result<()> {
     let started = std::time::Instant::now();
-    let scope = aggregates.map(Scope::parse).transpose()?;
-    let (table, nothing) = match &scope {
-        Some(s) => (
-            format!("{}.{}", s.namespace(), memstore::AGGREGATES),
-            format!("no summaries in {s} to compact"),
-        ),
-        None => (
-            "memory_system.ledger".to_string(),
-            "no ledger to compact".to_string(),
-        ),
-    };
-    let status = async || match &scope {
-        Some(s) => store.aggregates_status(s).await,
-        None => store.ledger_status().await,
-    };
+    let (table, nothing) = ("memory_system.ledger", "no ledger to compact");
+    let status = async || store.ledger_status().await;
     let Some(before) = status().await? else {
         println!("{nothing}");
         return Ok(());
@@ -2314,10 +2285,7 @@ async fn compact_ledger(store: &Store, dry_run: bool, aggregates: Option<&str>) 
         eprintln!("interrupted run: {interrupted}");
     }
     let progress = |step: &str| eprintln!("{step}");
-    let compacted = match &scope {
-        Some(s) => store.compact_aggregates(s, &progress).await?,
-        None => store.compact_ledger(&progress).await?,
-    };
+    let compacted = store.compact_ledger(&progress).await?;
     let Some(c) = compacted else {
         println!("{nothing}");
         return Ok(());
@@ -2399,26 +2367,15 @@ async fn merge_subjects(
     Ok(())
 }
 
-/// `memstore aggregate`: summarise due subjects (all with `now`), or with `dry_run` what a run would write, or
-/// with `show` a subject's current aggregates as the operator reads them.
+/// `memstore aggregate`: summarise due subjects (all with `now`), or with `dry_run` what a run would write.
 async fn aggregate(
     store: &Store,
     scope: &str,
     now: bool,
     subject: Option<&str>,
     dry_run: bool,
-    show: bool,
 ) -> Result<()> {
     let scope = Scope::parse(scope)?;
-    if show {
-        let s = subject.ok_or_else(|| anyhow::anyhow!("--show needs --subject"))?;
-        let operator = memstore::Principal::new("operator", &["*"]);
-        let session = store.pin(&scope, memstore::MAIN).await?;
-        for r in memstore::aggregate::current(&session, store, &operator, s).await? {
-            println!("{}", serde_json::to_string(&r)?);
-        }
-        return Ok(());
-    }
     let ex = memstore::extract::Extractor::from_env()?.ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
     let ex = match std::env::var("AMPUP_MEMORY_AGGREGATE_MODEL")
         .ok()
@@ -3077,28 +3034,15 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             let store = local_store(dir).await?;
             return maintain(&store, scope, *keep).await;
         }
-        Cmd::Brief {
-            scope,
-            user,
-            subject,
-            local: Some(dir),
-        } => {
-            let store = local_store(dir).await?;
-            let session = store.pin(&Scope::parse(scope)?, memstore::MAIN).await?;
-            let v = memstore::brief::brief(&session, &store, &principal(user), subject).await?;
-            println!("{}", serde_json::to_string_pretty(&v)?);
-            return Ok(());
-        }
         Cmd::Aggregate {
             scope,
             now,
             subject,
             dry_run,
-            show,
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
-            return aggregate(&store, scope, *now, subject.as_deref(), *dry_run, *show).await;
+            return aggregate(&store, scope, *now, subject.as_deref(), *dry_run).await;
         }
         Cmd::Skills {
             action,
@@ -3529,12 +3473,11 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         }
         Cmd::CompactLedger {
             dry_run,
-            aggregates,
             local: Some(dir),
         } => {
             let store = local_store(dir).await?;
             memstore::shared_answers::install_object_for(&store);
-            return compact_ledger(&store, *dry_run, aggregates.as_deref()).await;
+            return compact_ledger(&store, *dry_run).await;
         }
         Cmd::MergeSubjects {
             scope,
@@ -3694,11 +3637,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             gap_ms,
         } => bench(&store, &Scope::parse(&scope)?, reads, gap_ms).await?,
         Cmd::Maintain { scope, keep, .. } => maintain(&store, &scope, keep).await?,
-        Cmd::CompactLedger {
-            dry_run,
-            aggregates,
-            ..
-        } => compact_ledger(&store, dry_run, aggregates.as_deref()).await?,
+        Cmd::CompactLedger { dry_run, .. } => compact_ledger(&store, dry_run).await?,
         Cmd::Schema(SchemaCmd::Get { scope, branch, .. }) => {
             schema_get(&store, &scope, &branch).await?
         }
@@ -3718,16 +3657,6 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 local: None,
             };
             schema_set(&store, &scope, &schema, &branch, how).await?
-        }
-        Cmd::Brief {
-            scope,
-            user,
-            subject,
-            ..
-        } => {
-            let session = store.pin(&Scope::parse(&scope)?, memstore::MAIN).await?;
-            let v = memstore::brief::brief(&session, &store, &principal(&user), &subject).await?;
-            println!("{}", serde_json::to_string_pretty(&v)?);
         }
         Cmd::QaLog { scope, .. } => qa_log(&store, &scope).await?,
         Cmd::Digest(c) => digest(&store, &c).await?,
@@ -3954,9 +3883,8 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             now,
             subject,
             dry_run,
-            show,
             ..
-        } => aggregate(&store, &scope, now, subject.as_deref(), dry_run, show).await?,
+        } => aggregate(&store, &scope, now, subject.as_deref(), dry_run).await?,
         Cmd::BackfillQuotes { scope, redo } => {
             println!(
                 "{}",
