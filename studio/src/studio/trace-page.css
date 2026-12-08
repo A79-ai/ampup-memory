@@ -429,7 +429,6 @@ a.tr-repo:hover {
   min-width: 0;
 }
 .tr-why {
-  font-family: Georgia, "Times New Roman", serif;
   color: var(--ink-2);
   font-size: 13px;
   margin-top: 2px;
@@ -752,7 +751,6 @@ a.tr-repo:hover {
 }
 .tr-asked-q {
   margin-top: 4px;
-  font-family: Georgia, "Times New Roman", serif;
   color: var(--ink);
   overflow-wrap: anywhere;
 }
