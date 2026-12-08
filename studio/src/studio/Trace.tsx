@@ -155,7 +155,7 @@ interface Usage {
   models?: Record<string, ModelUsage> | null;
   tool_calls?: number | null;
   tool_errors?: number | null;
-  /** The model's calls (each assistant message), not the conversation's turns: never shown as turns. */
+  /** Its models' calls summed (memstore's `pricing::summary`), not the conversation's turns: never shown as turns. */
   turns?: number | null;
 }
 
@@ -1272,6 +1272,8 @@ export function Trace({
   };
   const changedRanIn = !!ranIn && prRepos.some((r) => sameRepo(r, ranIn));
   const changedElse = ranIn ? prRepos.filter((r) => !sameRepo(r, ranIn)) : prRepos;
+  // A bare name it ran in is shown as the `owner/name` of the PRs it changed there, which links.
+  const ranShown = ranIn && !ranIn.includes("/") ? (prRepos.find((r) => sameRepo(r, ranIn)) ?? ranIn) : ranIn;
   const merged = prs.filter((p) => prState(p) === "merged").length;
   const showWent = !!(verdicts?.outcome || c.rating || c.reward != null);
 
@@ -1758,7 +1760,7 @@ export function Trace({
               {ranIn && (
                 <>
                   <span>{changedRanIn ? "Ran in and changed" : "Ran in"}</span>
-                  <RepoChip repo={ranIn} />
+                  <RepoChip repo={ranShown ?? ranIn} />
                 </>
               )}
               {changedElse.length > 0 && (
