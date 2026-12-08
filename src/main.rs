@@ -4144,15 +4144,33 @@ async fn lens_run(
         })?),
     };
     let (schema, version) = team_schema(store, &org, team, schema).await?;
+    // Notes pinned to no team, routed among the org's teams with lenses as the server routes them.
+    let dir = memstore::people::directory::Directory::load(store).await?;
+    let router = lens::Router::for_org(&dir, org.org_name().unwrap_or_default())?;
+    match &router {
+        Some(r) => eprintln!("note router {}", r.version()),
+        None => eprintln!("no note router: every notes lens reads every note"),
+    }
     let mut earlier: Vec<String> = vec![];
     let mut runs = vec![];
     for l in all {
         let judged = judge.as_ref().filter(|_| judge_lens.contains(&l.id));
         let ready = lens::Ready::new(l, schema.clone(), version)?;
-        let r = lens::run(store, &org, team, &ready, &earlier, &ex, judged, &opts).await?;
+        let r = lens::run(
+            store,
+            &org,
+            team,
+            &ready,
+            &earlier,
+            &ex,
+            judged,
+            router.as_ref(),
+            &opts,
+        )
+        .await?;
         eprintln!(
             "lens {}: {} read, {} facts, {} skipped by the judge, {} unjudged, {} engine-read, {} read by an \
-             earlier lens, {} failed{}",
+             earlier lens, {} failed, notes {} routed here, {} away, {} unanswered{}",
             r.lens,
             r.read,
             r.facts,
@@ -4161,6 +4179,9 @@ async fn lens_run(
             r.engine_read,
             r.read_by_earlier_lens,
             r.failed,
+            r.routed_here,
+            r.routed_away,
+            r.unrouted,
             r.stopped
                 .as_deref()
                 .map(|w| format!("; stopped: {w}"))
