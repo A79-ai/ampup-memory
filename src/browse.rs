@@ -540,22 +540,32 @@ async fn usage_kept(
 }
 
 /// Each reader's listing of the entity types, of one type's entities, of their sessions, of the sources, of the notes
-/// or of the skills, by memory state (none: no such type or folder).
-static ENTITIES: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
+/// or of the skills, by memory state (none: no such type or folder), kept as its JSON text ([`Listing`]).
+static ENTITIES: std::sync::LazyLock<crate::kept_answers::Kept<Option<Listing>>> =
     std::sync::LazyLock::new(|| {
         crate::kept_answers::Kept::new(500)
             .however_old()
-            .sized("listings", crate::kept_answers::option_value_bytes)
+            .sized("listings", listing_bytes)
     });
 
 /// [`ENTITIES`] for the skills (`ls skills`): the Skills page's list, a page's summary answered at once on a return visit
 /// however long after while the next is worked out ([`crate::kept_answers::Kept::however_old`]).
-static SKILLS: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
+static SKILLS: std::sync::LazyLock<crate::kept_answers::Kept<Option<Listing>>> =
     std::sync::LazyLock::new(|| {
         crate::kept_answers::Kept::summary(500)
             .however_old()
-            .sized("skills listings", crate::kept_answers::option_value_bytes)
+            .sized("skills listings", listing_bytes)
     });
+
+/// A kept listing as its JSON text: a page of a thousand entities is about 1 MB as a tree of values (each child an
+/// object, its own B-tree node of 640 bytes, with its keys and strings allocated one by one) and a fifth of that as
+/// text, and every reader keeps their own pages. A read parses it again: the same value, as a kept one was cloned.
+type Listing = Box<str>;
+
+/// The bytes a kept listing holds ([`Listing`]).
+fn listing_bytes(l: &Option<Listing>) -> usize {
+    l.as_ref().map_or(0, |t| t.len())
+}
 
 /// `ls` of `entities` or `entities/<type>`, of `sessions` or `sources` (and their folders), of `notes` or of `skills`,
 /// unnarrowed, kept by memory state ([`crate::kept_answers`]) for main as it is now: listing them reads every fact,
@@ -609,7 +619,7 @@ async fn entities_kept(
         reader.who.clone(),
         reader.every_session,
     );
-    let kept: &'static crate::kept_answers::Kept<Option<Value>> =
+    let kept: &'static crate::kept_answers::Kept<Option<Listing>> =
         match path.first().map(String::as_str) {
             Some("skills") => &SKILLS,
             _ => &ENTITIES,
@@ -640,13 +650,13 @@ async fn entities_kept(
                 .await
                 {
                     Err(e) if e.is::<NotFound>() => Ok(None),
-                    got => got.map(Some),
+                    got => Ok(Some(serde_json::to_string(&got?)?.into_boxed_str())),
                 }
             },
         )
         .await?;
     match &*listed {
-        Some(v) => Ok(v.clone()),
+        Some(text) => Ok(serde_json::from_str(text)?),
         None => Err(NotFound.into()),
     }
 }
