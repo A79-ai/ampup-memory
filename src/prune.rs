@@ -47,8 +47,9 @@
 //!
 //! - Each pruned version is retired as a newer version retires an older one ([`Store::supersede`]): hidden from every
 //!   reader (search, `get_episode`, Home), its facts none (nothing cites it), and its passages taken out of the index
-//!   at once ([`crate::search::passages::drop_episodes`]). Its body stays where nothing serves it from, for
-//!   [`undo_window`]: written again it is current as before ([`undo`]).
+//!   at once ([`crate::search::passages::drop_episodes`]). Its body stays where nothing serves it from, and is
+//!   never deleted by a prune: a replay of an earlier time reads the version that was current then. Within
+//!   [`undo_window`] it can be written again, current as before ([`undo`]).
 //! - Each pass records what it pruned for one set of readers as a dream decision (`dream/prune/…`, its body ids and
 //!   sizes only, read by no reader: [`crate::dream::WEIGHED_ACL`]), listed with the dream's other decisions for the
 //!   org's admins, who can undo it within the window. A version an undone decision named is never pruned again.
@@ -127,8 +128,8 @@ impl Mode {
     }
 }
 
-/// How long a pruned version can be brought back (`AMPUP_MEMORY_PRUNE_UNDO_SECS`, 30 days): its body is kept, read
-/// by nothing, until then.
+/// How long a prune can be undone (`AMPUP_MEMORY_PRUNE_UNDO_SECS`, 30 days). A pruned version's body is kept, read by
+/// no reader, after it too: only a forget or a deletion erases it.
 pub fn undo_window() -> Duration {
     let secs = std::env::var("AMPUP_MEMORY_PRUNE_UNDO_SECS")
         .ok()
@@ -1244,8 +1245,8 @@ async fn undone(
 }
 
 /// Bring back the versions `ids` a prune retired, each exactly as it was (its row and body written again, as `actor`):
-/// those still only retired; one deleted or forgotten since stays gone. Fails when the text of one is gone (past
-/// [`undo_window`]). Returns how many came back. The next index update indexes them again.
+/// those still only retired; one deleted or forgotten since stays gone. Fails when the text of one is gone (a prune
+/// before pruned text was kept deleted it past [`undo_window`]). Returns how many came back. The next index update indexes them again.
 pub async fn restore(store: &Store, scope: &Scope, actor: &str, ids: &[String]) -> Result<usize> {
     let wanted: HashSet<String> = ids.iter().cloned().collect();
     let rows = store.superseded_episodes(scope, &wanted).await?;
@@ -1269,9 +1270,9 @@ pub async fn restore(store: &Store, scope: &Scope, actor: &str, ids: &[String]) 
     Ok(back.len())
 }
 
-/// Delete the text a prune kept for its undo once [`undo_window`] is over: of each applied record past its window, the
-/// bodies of the versions still retired (one an undo brought back, or a forget took, is left as it is). The record is
-/// written again saying so (`expired`), and stays listed, no longer undoable. Returns the bodies deleted.
+/// Close the undo of each applied record past [`undo_window`]: the record is written again saying so (`expired`), and
+/// stays listed, no longer undoable. The versions it retired stay retired with their bodies, as a newer version's
+/// older ones do. Returns the records closed.
 pub async fn expire(store: &Store, scope: &Scope) -> Result<usize> {
     let vis = store.fresh_visibility(scope, MAIN).await?;
     let records = store
@@ -1293,7 +1294,7 @@ pub async fn expire(store: &Store, scope: &Scope) -> Result<usize> {
         .collect();
     let (undone, _) = undone(store, scope, &vis).await?;
     let now = crate::now_micros();
-    let mut deleted = 0;
+    let mut closed = 0;
     for e in applied {
         let bodies = store
             .episode_bodies(scope, vec![e.episode_id.clone()])
@@ -1322,7 +1323,6 @@ pub async fn expire(store: &Store, scope: &Scope) -> Result<usize> {
             .await?
             .into_keys()
             .collect();
-        deleted += store.drop_superseded_bodies(scope, &ids).await?;
         if !retired.is_empty() {
             let turn = crate::server::writer::Turn::acquire(
                 store,
@@ -1349,12 +1349,9 @@ pub async fn expire(store: &Store, scope: &Scope) -> Result<usize> {
         store
             .commit_derived(scope, RECORD_SOURCE, &[again], &[], &[], &[])
             .await?;
+        closed += 1;
     }
-    if deleted > 0 {
-        crate::count_lost(&scope.namespace());
-        crate::kept_answers::changed(&scope.namespace(), "a prune's undo window closed");
-    }
-    Ok(deleted)
+    Ok(closed)
 }
 
 static LOOKED: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> = LazyLock::new(Default::default);
@@ -1365,7 +1362,7 @@ static WAITED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default
 /// plan in the background, logged as counts and ids, and applied where pruning is on ([`Mode`], the scope's
 /// `prune` setting). Never fails the sweep.
 pub fn sweep(store: &Store, scope: &Scope) {
-    // Off plans nothing, but what an earlier prune kept for its undo is still deleted when its window closes.
+    // Off plans nothing, but an earlier prune's undo still closes when its window does.
     let mode = Mode::from_env().unwrap_or_else(|e| {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| eprintln!("prune is off: {e:#}"));
@@ -1388,7 +1385,7 @@ pub fn sweep(store: &Store, scope: &Scope) {
             let expired = expire(&store, &scope).await?;
             if expired > 0 {
                 eprintln!(
-                    "prune {scope}: the undo window closed on {expired} versions: their text is deleted"
+                    "prune {scope}: the undo window closed on {expired} records: their versions stay retired"
                 );
             }
             if mode == Mode::Off {

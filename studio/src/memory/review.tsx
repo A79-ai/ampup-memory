@@ -1453,9 +1453,7 @@ export function DreamCard({
               By the dream ·{" "}
               {d.can_undo
                 ? `can be undone until ${when(d.undo_until)}`
-                : d.prune_class && d.prune_class !== "superseded_version"
-                  ? "it can no longer be undone"
-                  : "its text is gone for good"}
+                : "it can no longer be undone"}
             </span>
           ) : (
             <span title={d.by}>{d.kind === "share" ? "By the memory" : "By the dream"}</span>
