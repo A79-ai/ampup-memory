@@ -4,7 +4,7 @@ import "./facts-page.css";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { errorText } from "../transport";
 import { browse } from "../memory/api";
-import { ago, displayName, humanize, when } from "../memory/format";
+import { displayName, humanize } from "../memory/format";
 import { Inspector } from "../memory/inspector";
 import { Icon } from "../memory/ui";
 import { CloseButton, FilterSection, ListBar, Pick, SearchBox, SortFilter, splitClass, useFill } from "./listKit";
@@ -375,7 +375,6 @@ export function FactsPage({
                 <div className="lv-thead" aria-hidden>
                   <span>Entity</span>
                   <span className="lv-c-num">Facts</span>
-                  <span>First named</span>
                 </div>
               ) : null}
               {groups.length ? (
@@ -416,7 +415,6 @@ export function FactsPage({
                                 "…"
                               )}
                             </span>
-                            <span className="lv-c" />
                           </span>
                         </button>
                         {open && (
@@ -445,11 +443,6 @@ export function FactsPage({
                                     >
                                       <span className="lv-item-top">
                                         <span className="lv-item-title">{r.title}</span>
-                                        {r.since ? (
-                                          <span className="lv-item-ago" title={when(r.since)}>
-                                            {ago(r.since)}
-                                          </span>
-                                        ) : null}
                                       </span>
                                       <span className="lv-item-meta">
                                         <span className="lv-c lv-c-num ap-muted">
