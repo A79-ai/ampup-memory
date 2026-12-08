@@ -52,6 +52,7 @@ over the server's variables where both exist; a team's setting wins over its org
 | *Per org* | The operator can name a model for one org (or team) instead of the server's, on the same backend: `set_settings` with `extract_model`, `compile_model`, `aip_model`, `advice_model` (learning), `advice_route_model` (`get_advice`) or `judge_model`; `--advice-model` etc. on the settings CLI. Empty goes back to the server's, which is the default for every org that sets none (Claude Opus 5.5 for learning). Org admins can't set them: a model spends the platform's budget. |
 | `AMPUP_MEMORY_ADVICE_ROUTE`, `AMPUP_MEMORY_ADVICE_ROUTE_MODEL` | Routing `get_advice`. `AMPUP_MEMORY_ADVICE_ROUTE=off` turns `get_advice` off. |
 | `AMPUP_MEMORY_JUDGE`, `AMPUP_MEMORY_JUDGE_MODEL` | Judging sessions and runs. `AMPUP_MEMORY_JUDGE=off` judges nothing. |
+| `AMPUP_MEMORY_GRADE`, `AMPUP_MEMORY_GRADE_MODEL` | Grading each request of a session by the person's next message (falls back to the judge's backend). `AMPUP_MEMORY_GRADE=off` grades with the decisions model instead. |
 | `AMPUP_MEMORY_DREAM`, `AMPUP_MEMORY_AGGREGATE_MODEL`, `AMPUP_MEMORY_PROFILE_MODEL` | Dreaming, summaries, profiles. |
 | `AMPUP_MEMORY_DECIDE` | A decisions model (used for step advice relevance and public-capability suggestions). |
 | `AMPUP_MEMORY_DREAM_CHECK` | How likely the decisions model (on the extraction's route) must find an ending the dream proposed for it to apply; below it, the ending waits for a person. Default `0.6`; `off` applies what the dream decides unchecked. |

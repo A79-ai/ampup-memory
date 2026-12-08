@@ -709,6 +709,40 @@ impl Extractor {
         )
     }
 
+    /// The model that grades each request of an ended session by the person's next message
+    /// (`crate::sessions::grade_tasks`): `AMPUP_MEMORY_GRADE` and its `_URL`, `_REGION`, `_KEY` and `_KEY_FILE`, each
+    /// falling back to the judge's, then advice's, compile's and extraction's. Its model is `AMPUP_MEMORY_GRADE_MODEL`
+    /// alone, else the backend's small default (Claude Haiku 5.5 on OpenRouter and Anthropic): one short call per
+    /// session. `AMPUP_MEMORY_GRADE=off` grades with the decisions model instead, where there is one.
+    pub fn grade_from_env() -> Result<Option<Self>> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        Self::from_vars(
+            "AMPUP_MEMORY_GRADE",
+            |k| {
+                var(k).or_else(|| {
+                    (k != "AMPUP_MEMORY_GRADE_MODEL")
+                        .then(|| {
+                            [
+                                "AMPUP_MEMORY_JUDGE",
+                                "AMPUP_MEMORY_ADVICE",
+                                "AMPUP_MEMORY_COMPILE",
+                                "AMPUP_MEMORY_EXTRACT",
+                            ]
+                            .iter()
+                            .find_map(|p| {
+                                // Another role turned off leaves grading on: only `AMPUP_MEMORY_GRADE=off` stops it.
+                                var(&k.replacen("AMPUP_MEMORY_GRADE", p, 1)).filter(|v| {
+                                    !(k == "AMPUP_MEMORY_GRADE" && v.eq_ignore_ascii_case("off"))
+                                })
+                            })
+                        })
+                        .flatten()
+                })
+            },
+            Tier::Small,
+        )
+    }
+
     /// The model that routes a task to its advice (`crate::advice::get`): `AMPUP_MEMORY_ADVICE_ROUTE` and its `_URL`,
     /// `_REGION`, `_KEY` and `_KEY_FILE`, each falling back to the extractor's. Its model is
     /// `AMPUP_MEMORY_ADVICE_ROUTE_MODEL` alone, else the backend's small default (Claude Haiku 5.5 on OpenRouter and
