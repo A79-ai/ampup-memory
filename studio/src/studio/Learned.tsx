@@ -9,7 +9,7 @@ import { Modal } from "../memory/modal";
 import { counted, Diff } from "../memory/repoSkills";
 import { useOption } from "../memory/hashOptions";
 import type { DocVersion, Selection } from "../memory/types";
-import { EVERYONE, RangeSeg, scopeText, useAdviceScope } from "./adviceScope";
+import { RangeSeg, useAdviceScope } from "./adviceScope";
 
 // Studio's Learned page: each lesson AmpUp Memory learned from how runs went (memstore's `/lessons`, through
 // `Transport.call(sel, "lessons")`), its text first, then the runs it was learned from and the sessions it was
@@ -910,7 +910,7 @@ function Empty({ filtered }: { filtered: boolean }) {
   );
 }
 
-/** Lessons the list reads at a time: the first page shows at once, the rest are read behind it. */
+/** Lessons the list reads at a time; the list is drawn once every page is in. */
 const LIST_PAGE = 100;
 
 /** Waiting for an admin, as Serving's queue counts it: a team note served in the window, neither ratified nor held. */
@@ -2066,7 +2066,9 @@ function Served({
   onTrace: (id: string) => void;
 }) {
   const s = l.served_in;
-  const e = l.evidence;
+  // The team's tallies come only to a reader of everyone's; anyone else's evidence is whether it's ratified, and
+  // the counts are their own sessions (`served_in`).
+  const e = l.evidence && typeof l.evidence.served === "number" ? l.evidence : undefined;
   const served = e?.served ?? s.sessions;
   const applied = e?.applied ?? s.trail.filter((r) => r.applied).length;
   const helped = e?.helped ?? s.helped;
@@ -2295,7 +2297,7 @@ function LearnedFrom({
   );
 }
 
-type DetailTab = "overview" | "learned" | "served" | "history";
+type DetailTab = "overview" | "served" | "learned" | "history";
 
 function Detail({
   sel,
@@ -2306,6 +2308,7 @@ function Detail({
   person,
   onTrace,
   onBack,
+  onClose,
   onChanged,
 }: {
   sel: Selection;
@@ -2316,6 +2319,8 @@ function Detail({
   person: string;
   onTrace: (id: string) => void;
   onBack: () => void;
+  /** Closes the note, back to the list alone. */
+  onClose: () => void;
   onChanged: () => void;
 }) {
   const id = lessonId(listed);
@@ -2490,8 +2495,8 @@ function Detail({
         : "Learned from the team";
   const tabs: [DetailTab, string, number | null][] = [
     ["overview", "Overview", null],
-    ["learned", "Learned from", repo && !f.runs ? null : f.runs],
     ["served", "Served", s.sessions],
+    ["learned", "Learned from", repo && !f.runs ? null : f.runs],
     ["history", "History", null],
   ];
   return (
@@ -2522,6 +2527,9 @@ function Detail({
             ) : null}
           </>
         )}
+        <button className="ad-close" aria-label="Close" title="Close" onClick={onClose}>
+          <Icon name="close" size={16} />
+        </button>
       </div>
       {l.title && l.title !== l.situation && (
         <p className="ad-sub">{inline(l.title)}</p>
@@ -2630,9 +2638,10 @@ function below(el: HTMLElement): number {
     e = e.parentElement
   ) {
     const cs = getComputedStyle(e);
-    n += parseFloat(cs.marginBottom) || 0;
+    // Not the split's own margin: that is what pulls this space in (useFill).
     if (e !== el)
       n +=
+        (parseFloat(cs.marginBottom) || 0) +
         (parseFloat(cs.paddingBottom) || 0) +
         (parseFloat(cs.borderBottomWidth) || 0);
     for (let s = e.nextElementSibling; s; s = s.nextElementSibling)
@@ -2649,12 +2658,13 @@ function useFill(ref: React.RefObject<HTMLDivElement | null>, on: boolean) {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || !on) return;
+    // To the window's foot: the padding under it (the page's, its host's) is pulled in under it rather than left
+    // as a band below the columns, so their borders run to the bottom and the page still doesn't scroll.
     const fit = () => {
       const top = el.getBoundingClientRect().top + window.scrollY;
-      el.style.setProperty(
-        "--ad-fill",
-        `${Math.max(420, window.innerHeight - top - below(el))}px`,
-      );
+      const under = below(el);
+      el.style.setProperty("--ad-fill", `${Math.max(420, window.innerHeight - top)}px`);
+      el.style.setProperty("--ad-under", `${under}px`);
     };
     fit();
     const ro = new ResizeObserver(fit);
@@ -2669,13 +2679,15 @@ function useFill(ref: React.RefObject<HTMLDivElement | null>, on: boolean) {
 
 /**
  * Advice: every lesson the reader may read, filtered by whose (`?show=`: `team`, `mine`, or for an admin a person),
- * as a list to search, sort and filter beside the one picked (`#/learned/<lessonId>`; none: the first).
+ * as a list to search, sort and filter; the one picked (`#/learned/<lessonId>`) opens beside it, and with none
+ * picked the list is the page.
  */
 export function Learned({
   sel,
   admin,
   lesson,
   onLesson,
+  onClose,
   onTrace,
 }: {
   sel: Selection;
@@ -2684,10 +2696,10 @@ export function Learned({
   /** The lesson the link names. */
   lesson?: string;
   onLesson: (id: string) => void;
+  /** Closes the lesson open, back to the list alone (`#/advice`). */
+  onClose: () => void;
   /** Opens a run's or session's transcript. */
   onTrace: (id: string) => void;
-  /** Opens a team lesson on the Serving tab. */
-  onAdvice?: (key: string) => void;
 }) {
   const [n, setN] = useState(0);
   const { range, setRange, days, person } = useAdviceScope(admin);
@@ -2697,7 +2709,9 @@ export function Learned({
   const [sort, setSort] = useState<SortBy>("helpful");
   const [desc, setDesc] = useState(true);
   const [filter, setFilter] = useState<Filter>("all");
-  const [listOnly, setListOnly] = useState(!lesson);
+  // Narrow, a picked lesson takes the page; its back button returns to the list until another is picked.
+  const [listOnly, setListOnly] = useState(false);
+  useEffect(() => setListOnly(false), [lesson]);
   // The view; `n` reads it again (after a change), the last read kept on screen until the new one comes.
   const view = JSON.stringify([
     sel.org,
@@ -2708,7 +2722,7 @@ export function Learned({
     person,
   ]);
   const key = `${view}#${n}`;
-  // Every page of the view, read one after another: the first shows at once, the rest fill in behind it.
+  // Every page of the view, read one after another and drawn together; the last read stays on screen meanwhile.
   const [got, setGot] = useState<{
     key: string;
     data?: Lessons;
@@ -2727,9 +2741,8 @@ export function Learned({
       });
     (async () => {
       try {
+        // Every page is read before any is drawn, so the list shows once, in order, with its final count.
         let data = await ask();
-        if (!live) return;
-        setGot({ key, data, done: !data.next });
         while (live && data.next) {
           const page = await ask(data.next);
           data = {
@@ -2737,8 +2750,8 @@ export function Learned({
             lessons: [...data.lessons, ...page.lessons],
             next: page.next,
           };
-          if (live) setGot({ key, data, done: !data.next });
         }
+        if (live) setGot({ key, data, done: true });
       } catch (error) {
         if (live)
           setGot((g) =>
@@ -2790,7 +2803,8 @@ export function Learned({
     );
   }, [all, query, filter, sort, desc]);
 
-  const picked = (lesson && all.find((l) => lessonId(l) === lesson)) || list[0];
+  const picked = lesson ? all.find((l) => lessonId(l) === lesson) : undefined;
+  const open = !!picked && !listOnly;
 
   const groups = v?.groups ?? [];
   const whose = (owner: string | null) =>
@@ -2833,17 +2847,7 @@ export function Learned({
             agents when a similar request comes up.
           </p>
         </div>
-        <RangeSeg range={range} setRange={setRange} />
       </header>
-      {v && (
-        <p className="ap-scope ap-muted ap-small ad-scope">
-          {scopeText(
-            person || (v.reader.everyone ? EVERYONE : ""),
-            v.days ?? null,
-            "runs and sessions",
-          )}
-        </p>
-      )}
       {cur?.error ? (
         <p className="ap-pad ap-error" role="alert">
           {tooOld ?? errorText(cur.error)}{" "}
@@ -2870,18 +2874,6 @@ export function Learned({
               </dd>
             </div>
             <div>
-              <dt>Sessions it helped</dt>
-              <dd>
-                {totals.sessions
-                  ? `${Math.round((100 * totals.helped) / totals.sessions)}%`
-                  : "—"}{" "}
-                <small>
-                  {totals.helped.toLocaleString()} of{" "}
-                  {totals.sessions.toLocaleString()}
-                </small>
-              </dd>
-            </div>
-            <div>
               <dt>Advice learned</dt>
               <dd>
                 {totals.lessons.toLocaleString()}{" "}
@@ -2898,7 +2890,7 @@ export function Learned({
           </dl>
           <div
             ref={split}
-            className={`ad-split ad-fill${picked && !listOnly ? " picked" : ""}`}
+            className={`ad-split ad-fill${open ? " picked" : ""}${picked ? "" : " ad-list-only"}`}
           >
             <aside className="ad-list" aria-label="Advice">
               <div className="ad-tools">
@@ -2967,13 +2959,8 @@ export function Learned({
                   )}
                 </p>
               )}
-              {!cur?.done && (
-                <p className="ap-muted ap-small ad-pad">
-                  Reading {all.length} of {v.count}…
-                </p>
-              )}
             </aside>
-            {picked ? (
+            {picked && (
               <Detail
                 key={lessonId(picked)}
                 sel={sel}
@@ -2984,10 +2971,9 @@ export function Learned({
                 person={person}
                 onTrace={onTrace}
                 onBack={() => setListOnly(true)}
+                onClose={onClose}
                 onChanged={() => setN((x) => x + 1)}
               />
-            ) : (
-              <p className="ap-muted ad-pad">Pick advice to read it.</p>
             )}
           </div>
         </>
