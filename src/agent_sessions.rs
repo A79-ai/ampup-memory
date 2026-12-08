@@ -121,7 +121,7 @@ impl<'a> Row<'a> {
     fn kind<'s>(&'s self, t: &'s crate::advice::Topics) -> Option<&'s str> {
         self.parts.iter().find_map(|p| {
             let s = p.session.as_ref()?;
-            crate::savings::kind_of(s)
+            crate::session_topics::routed(s)
                 .map(String::as_str)
                 .or_else(|| t.sorted.get(&p.answer_id).map(String::as_str))
                 .or_else(|| s.topic.as_deref().filter(|k| !k.is_empty()))

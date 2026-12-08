@@ -3,7 +3,7 @@
 //! for (`crate::agent_sessions`).
 //!
 //! A session's topic is, first that found:
-//! - the first team situation advice was routed to in it ([`crate::savings::kind_of`]);
+//! - the first team situation advice was routed to in it ([`routed`]), a skill it was served aside;
 //! - the situation the learn sorted its first request under ([`crate::advice::Topics::sorted`]);
 //! - else what the decisions model picked from its first request, once it ended ([`label`], kept on its row as
 //!   [`crate::qa_log::SessionPart::topic`]). One request a session, a fraction of a thousandth of a dollar: one
@@ -55,12 +55,24 @@ fn waits(l: &Logged, sorted: Option<&HashSet<String>>) -> bool {
     };
     s.ended_at.is_some()
         && s.topic.is_none()
-        && crate::savings::kind_of(s).is_none()
+        && routed(s).is_none()
         && !crate::sessions::discarded(l)
         && !crate::sessions::automated(l)
         && crate::sessions::split(l).is_none()
         && crate::sessions::an_ask(&l.question)
         && sorted.is_none_or(|sorted| !sorted.contains(&l.answer_id))
+}
+
+/// The first team situation advice was routed to in session part `s` (withheld from it, held out): its key,
+/// `category/situation`. A skill served (`skill:<slug>`, a team's `team:<team>#skill:<slug>`) and a person's own
+/// note (`mine:`) are no topic.
+pub fn routed(s: &crate::qa_log::SessionPart) -> Option<&String> {
+    // A situation's key is two slugs, which hold no `:`; every other key served names its kind before one.
+    let situation = |k: &&String| !k.contains(':');
+    match s.arm.as_str() {
+        crate::sessions::HOLDOUT => s.withheld.iter().find(situation),
+        _ => s.served.iter().find(situation),
+    }
 }
 
 /// The kinds a session may be given: all but those named after a repository in `repos` (a kind the learn made of
