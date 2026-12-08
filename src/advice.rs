@@ -767,6 +767,10 @@ struct Map {
     /// The hash of the situations last looked over for duplicates: looked over again only when they change.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     deduped: String,
+    /// Pairs of situations an aggressive merge keeps apart ([`crate::advice_merge`]), by [`apart_key`]: ones the
+    /// confirming model declined (asked again once either changes) and ones an admin unmerged (never again).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    apart: BTreeMap<String, Apart>,
     /// Notes a repository's docs once seeded, before repository seeding was removed: a note's key → the repository.
     /// Read only so learning takes them out ([`drop_seeded`]) and serving offers none of them; nothing writes here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -815,7 +819,9 @@ pub struct NoteEdit {
 pub(crate) struct LastWrite {
     /// `compiled` (a repository's documents, [`seed`]), `learned` (written whole from runs), `edited` (updated from
     /// runs), `trial` (a rewrite from runs that did better on its trial), `tidied` (items agents kept doing anyway or
-    /// past the budget dropped, or ids given, with no model call) or `admin` ([`write_admin`]).
+    /// past the budget dropped, or ids given, with no model call), `merged` (the union of its notes and another
+    /// situation's, [`crate::advice_merge`]), `unmerged` (what a merge added taken out again) or `admin`
+    /// ([`write_admin`]).
     pub by: String,
     /// When (µs).
     pub at: i64,
@@ -1128,7 +1134,40 @@ struct Situation {
     conversation: Option<bool>,
 }
 
+/// A pair of situations kept apart ([`Map::apart`]).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Apart {
+    /// `declined` (the confirming model found one note wouldn't serve both) or `unmerged` (an admin split them).
+    why: String,
+    /// When (µs).
+    at: i64,
+    /// How likely the confirming model found it, for `declined`.
+    #[serde(default)]
+    likely: f64,
+    /// A hash of what both said when it was decided: a declined pair is asked again once it differs.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    said: String,
+}
+
+/// The key of a pair of situations in [`Map::apart`]: both keys, in order.
+fn apart_key(a: &str, b: &str) -> String {
+    let (x, y) = if a <= b { (a, b) } else { (b, a) };
+    format!("{x} + {y}")
+}
+
 impl Map {
+    /// The characters note `k` may be served in ([`curb`]): the budget, once more for each situation an aggressive
+    /// merge put in it, at most [`crate::advice_merge::BUDGET_MAX`] times, so an edit's cut doesn't drop what it
+    /// carried over.
+    fn budget(&self, k: &str) -> usize {
+        let merged = self
+            .merged
+            .values()
+            .filter(|m| m.into == k && m.undo.is_some())
+            .count();
+        note_budget() * (1 + merged).min(crate::advice_merge::BUDGET_MAX)
+    }
+
     /// The keys of the team's situations whose task is the conversation itself ([`Situation::conversation`]).
     fn conversation(&self) -> BTreeSet<String> {
         self.categories
@@ -4687,7 +4726,7 @@ struct Curbed {
 
 /// `note` (whose items the judge's verdicts name under `served`, its key as sessions name it) without the items the
 /// judge found redundant in at least [`REDUNDANT_DROP`] sessions and helped in none ([`item_tallies`], counterfactual
-/// verdicts only), then, `to_budget`, while what an agent is served of it runs past [`NOTE_BUDGET`], without its
+/// verdicts only), then, given a `budget`, while what an agent is served of it runs past it, without its
 /// lowest-value item ([`item_value`]; of equal value, the later). Whole items only, never its last step, so a curbed
 /// note is never [`malformed`] for it; When is kept whole even past the budget. What it dropped.
 ///
@@ -4701,7 +4740,7 @@ fn curb(
     served: &str,
     tally: &BTreeMap<(String, String), ItemTally>,
     today: chrono::NaiveDate,
-    to_budget: bool,
+    budget: Option<usize>,
 ) -> (String, Curbed) {
     let mut items: Vec<(String, String)> = vec![];
     {
@@ -4752,8 +4791,9 @@ fn curb(
         }
     }
     let mut text = without(&drop);
-    let budget = note_budget();
-    while to_budget && size(&text) > budget {
+    while let Some(budget) = budget
+        && size(&text) > budget
+    {
         let last_step = steps_left(&drop) <= 1;
         let Some(i) = items
             .iter()
@@ -5734,8 +5774,26 @@ async fn learn_space(
     let deciding = Deciding::new(store, scope).await;
     (done.sorted, done.unsorted) = sort(cx, deciding.as_ref(), scope, &mut map, &todo).await?;
     let by_id: HashMap<&str, &Run> = runs.iter().map(|r| (r.id.as_str(), r)).collect();
+    // Notes an aggressive merge made this learn ([`merge_aggressive`]): written as they are, not edited until the next.
+    let mut merged_now: BTreeMap<String, String> = BTreeMap::new();
     if let Some(cur) = done.curation.as_mut() {
-        cur.merged = dedupe(cx, deciding.as_ref(), scope, &mut map, &by_id).await?;
+        cur.merged = match crate::advice_merge::mode(store, scope).await {
+            crate::advice_merge::Mode::Aggressive => {
+                merge_aggressive(
+                    cx,
+                    deciding.as_ref(),
+                    scope,
+                    &mut map,
+                    &by_id,
+                    (store, scope, &who, space),
+                    &mut merged_now,
+                )
+                .await?
+            }
+            crate::advice_merge::Mode::Conservative => {
+                dedupe(cx, deciding.as_ref(), scope, &mut map, &by_id).await?
+            }
+        };
     }
     link(cx, scope, &mut map, &catalog).await?;
     // The team's situations whose task is the conversation itself, asked once each ([`converse`]): a person's own
@@ -5863,6 +5921,11 @@ async fn learn_space(
         }
         done.eligible += 1;
         eligible.insert(k.clone());
+        // A note an aggressive merge made this learn is the union of its notes as they were: edited from its runs
+        // at the next learn, which reads it back.
+        if merged_now.contains_key(&k) {
+            continue;
+        }
         // A held note is served to no one: no model call is spent on it until an admin releases it. Nor is one for
         // the conversation itself: the note it has stays, served to no one.
         if map.held.contains(&k) || conversation.contains(&k) {
@@ -6083,7 +6146,7 @@ async fn learn_space(
                     // Curbed before it is edited, so the editor reads, and the shrink guard measures from, the note as
                     // learning keeps it.
                     (
-                        curb(&text, &format!("{}{k}", space.tag()), &tally, today, false).0,
+                        curb(&text, &format!("{}{k}", space.tag()), &tally, today, None).0,
                         seen,
                     )
                 }),
@@ -6286,7 +6349,13 @@ async fn learn_space(
                     && !pass.written_now.contains(&k) =>
             {
                 let text = tag_repos(&stamp_ids(&text, &k), &by_id);
-                let (text, _) = curb(&text, &format!("{}{k}", space.tag()), &tally, today, true);
+                let (text, _) = curb(
+                    &text,
+                    &format!("{}{k}", space.tag()),
+                    &tally,
+                    today,
+                    Some(map.budget(&k)),
+                );
                 docs.push(
                     Episode::sourced(&space.source, text.as_bytes(), &entries)
                         .version_of(&space.trial_note(&k)),
@@ -6311,7 +6380,13 @@ async fn learn_space(
                 // Each item keeps its id, and a new one gets its own.
                 let text = tag_repos(&stamp_ids(&text, &k), &by_id);
                 // Within its budget, without the items agents kept doing anyway ([`curb`]).
-                let (text, cut) = curb(&text, &format!("{}{k}", space.tag()), &tally, today, true);
+                let (text, cut) = curb(
+                    &text,
+                    &format!("{}{k}", space.tag()),
+                    &tally,
+                    today,
+                    Some(map.budget(&k)),
+                );
                 if cut.redundant + cut.over_budget > 0 {
                     eprintln!(
                         "advice {}{k}: written, curbed: {} redundant items and {} past the budget dropped ({} → {} characters served)",
@@ -6397,18 +6472,25 @@ async fn learn_space(
     let mut tidied = vec![];
     let session = store.pin(scope, crate::MAIN).await?;
     for k in map.notes.keys().filter(|k| !stamped.contains(*k)) {
-        let Some((_, _, b)) = session.document(store, &who, &space.note(k), None).await? else {
-            continue;
+        let (was, mut text) = match merged_now.get(k) {
+            // Written whatever the stored note says: it is the merge.
+            Some(m) => (String::new(), m.clone()),
+            None => {
+                let Some((_, _, b)) = session.document(store, &who, &space.note(k), None).await?
+                else {
+                    continue;
+                };
+                let was = String::from_utf8_lossy(&b).into_owned();
+                (was.clone(), was)
+            }
         };
-        let was = String::from_utf8_lossy(&b);
-        let mut text = was.to_string();
         if unstamped(&text) {
             text = stamp_ids(&text, k);
             done.stamped += 1;
         }
         text = tag_repos(&text, &by_id);
         if !map.held.contains(k) && !map.admin.contains_key(k) {
-            let (curbed, cut) = curb(&text, &format!("{}{k}", space.tag()), &tally, today, false);
+            let (curbed, cut) = curb(&text, &format!("{}{k}", space.tag()), &tally, today, None);
             if cut.redundant + cut.over_budget > 0 {
                 eprintln!(
                     "advice {}{k}: curbed: {} redundant items and {} past the budget dropped ({} → {} characters served)",
@@ -6434,7 +6516,12 @@ async fn learn_space(
     for k in tidied {
         // Tidied, not written: how many runs it rests on stays as its last write said.
         let runs = map.wrote.get(&k).map_or(0, |w| w.runs);
-        map.wrote.insert(k, LastWrite::now("tidied", runs));
+        let by = if merged_now.contains_key(&k) {
+            "merged"
+        } else {
+            "tidied"
+        };
+        map.wrote.insert(k, LastWrite::now(by, runs));
     }
     // Notes of situations the map no longer has, withheld or held ones and the conversation's, are left out of the
     // index (their documents stay, unread).
@@ -6718,6 +6805,7 @@ async fn dedupe(
                     situation: fs,
                     when,
                     at: crate::now_micros(),
+                    undo: None,
                 },
             );
             merged.push([from, into.clone()]);
@@ -6866,6 +6954,544 @@ async fn same_task(
         .into_iter()
         .filter_map(|b| Some((a, b, answers.get(&format!("s{b}"))?.likely())))
         .collect())
+}
+
+/// The situations of `map` as [`crate::advice_merge`] sees them, with their notes as `who` reads them in `space` (main
+/// pinned for this read alone, never across the model call that follows).
+async fn merge_sits(
+    map: &Map,
+    by_id: &HashMap<&str, &Run>,
+    (store, scope, who, space): (&Store, &Scope, &Principal, &Space),
+    merged_now: &BTreeMap<String, String>,
+) -> Result<Vec<crate::advice_merge::Sit>> {
+    let session = store.pin(scope, crate::MAIN).await?;
+    let mut runs: HashMap<String, Vec<&Run>> = HashMap::new();
+    for (id, cs) in &map.assign {
+        if let Some(r) = by_id.get(id.as_str()) {
+            runs.entry(key(&cs.0, &cs.1)).or_default().push(r);
+        }
+    }
+    let mut out = vec![];
+    for (c, cat) in &map.categories {
+        for (s, sit) in &cat.situations {
+            let k = key(c, s);
+            // A note a repository once seeded is neither served nor kept ([`drop_seeded`]).
+            if map.seeded.contains_key(&k) {
+                continue;
+            }
+            let note = match (merged_now.get(&k), map.notes.contains_key(&k)) {
+                (Some(t), _) => Some(t.clone()),
+                (None, true) => session
+                    .document(store, who, &space.note(&k), None)
+                    .await?
+                    .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned()),
+                (None, false) => None,
+            };
+            out.push(crate::advice_merge::Sit {
+                key: k.clone(),
+                when: sit.when.clone(),
+                note,
+                pinned: map.admin.contains_key(&k) || map.trials.contains_key(&k),
+                conversation: sit.conversation == Some(true),
+                runs: runs.get(&k).map_or(0, Vec::len),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// What two situations said when a pair of them was decided ([`Apart::said`]).
+fn said(a: &crate::advice_merge::Sit, b: &crate::advice_merge::Sit) -> String {
+    let (x, y) = if a.key <= b.key { (a, b) } else { (b, a) };
+    let gist = |s: &crate::advice_merge::Sit| {
+        s.note
+            .as_deref()
+            .map(|n| crate::advice_merge::gist(n, 2_000))
+            .unwrap_or_default()
+    };
+    short_hash(&[&x.when, &gist(x), &y.when, &gist(y)])
+}
+
+/// Whether `map` keeps situations `a` and `b` apart: an admin unmerged them, or the confirming model declined them
+/// and neither has changed since.
+fn kept_apart(map: &Map, a: &crate::advice_merge::Sit, b: &crate::advice_merge::Sit) -> bool {
+    map.apart
+        .get(&apart_key(&a.key, &b.key))
+        .is_some_and(|x| x.why == "unmerged" || x.said == said(a, b))
+}
+
+/// Merges `map`'s situations whose advice duplicates each other, aggressively ([`crate::advice_merge`]): candidates
+/// by embedding and keyword, confirmed by the decisions model (else the learning model), each group into one
+/// situation, its note the union of theirs (`merged_now`, written by the caller), each merge recorded so
+/// [`unmerge`] can restore it. Pairs declined are remembered in [`Map::apart`]. Returns `[from, into]` per merge. A
+/// confirming model that fails merges nothing this learn.
+async fn merge_aggressive(
+    cx: &Extractor,
+    d: Option<&Deciding>,
+    scope: &Scope,
+    map: &mut Map,
+    by_id: &HashMap<&str, &Run>,
+    reading: (&Store, &Scope, &Principal, &Space),
+    merged_now: &mut BTreeMap<String, String>,
+) -> Result<Vec<[String; 2]>> {
+    use crate::advice_merge as merge;
+    let sits = merge_sits(map, by_id, reading, merged_now).await?;
+    if sits.len() < 2 {
+        return Ok(vec![]);
+    }
+    let (cands, total, _, near) = merge::candidates(&sits, |a, b| kept_apart(map, a, b)).await;
+    if cands.is_empty() {
+        return Ok(vec![]);
+    }
+    let decider = d.map(|d| (&d.d, d.goal.as_deref()));
+    let likely = match merge::confirm(&sits, &cands, decider, Some(cx), scope).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("advice: no situations merged: the confirming model failed ({e:#})");
+            return Ok(vec![]);
+        }
+    };
+    eprintln!(
+        "advice {}: {} of {total} candidate pairs asked whether one note serves both, {} likely enough",
+        reading.3.tag(),
+        cands.len(),
+        likely.iter().filter(|l| l.2 >= merge::MERGE_LIKELY).count()
+    );
+    let now = crate::now_micros();
+    for &(a, b, p) in &likely {
+        if p < merge::MERGE_LIKELY {
+            map.apart.insert(
+                apart_key(&sits[a].key, &sits[b].key),
+                Apart {
+                    why: "declined".into(),
+                    at: now,
+                    likely: p,
+                    said: said(&sits[a], &sits[b]),
+                },
+            );
+        }
+    }
+    let mut merged = vec![];
+    for (members, least) in merge::groups(sits.len(), &likely) {
+        let into = merge::into_of(&sits, &members);
+        let ik = sits[into].key.clone();
+        // A situation that holds as many as a group may already takes no more.
+        let had = map
+            .merged
+            .values()
+            .filter(|m| m.into == ik && m.undo.is_some())
+            .count();
+        for &m in members.iter().filter(|&&m| m != into) {
+            if had + merged.iter().filter(|p: &&[String; 2]| p[1] == ik).count() + 1
+                >= merge::GROUP_MAX
+            {
+                eprintln!(
+                    "advice: {} not merged into {ik}: it holds {} situations already",
+                    sits[m].key,
+                    merge::GROUP_MAX
+                );
+                break;
+            }
+            let pair_likely = likely
+                .iter()
+                .find(|l| (l.0 == m && l.1 == into) || (l.0 == into && l.1 == m))
+                .map_or(least, |l| l.2);
+            match merge_into(map, &sits, into, m, pair_likely, near.sit, merged_now).await {
+                Ok(()) => merged.push([sits[m].key.clone(), ik.clone()]),
+                Err(e) => eprintln!("advice: {} not merged into {ik}: {e:#}", sits[m].key),
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// Merges situation `sits[from]` into `sits[into]` in `map`: its runs move, its note's distinct items join the
+/// other's note (`merged_now`), its name stays an alias, and what changed is recorded ([`crate::advice_merge::Undo`]).
+/// Refused, changing nothing, when the union would lose a distinct item.
+async fn merge_into(
+    map: &mut Map,
+    sits: &[crate::advice_merge::Sit],
+    into: usize,
+    from: usize,
+    likely: f64,
+    partner: f32,
+    merged_now: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    use crate::advice_merge as merge;
+    let (ik, fk) = (sits[into].key.clone(), sits[from].key.clone());
+    let names: HashMap<String, (String, String)> = map
+        .categories
+        .iter()
+        .flat_map(|(c, cat)| {
+            cat.situations
+                .keys()
+                .map(move |s| (key(c, s), (c.clone(), s.clone())))
+        })
+        .collect();
+    let (Some((ic, is)), Some((fc, fs))) = (names.get(&ik).cloned(), names.get(&fk).cloned())
+    else {
+        anyhow::bail!("one of them is no longer in the map");
+    };
+    // The note it goes into as it is now (an earlier merge this learn may have made it), and the union.
+    let mine = merged_now
+        .get(&ik)
+        .cloned()
+        .or_else(|| sits[into].note.clone());
+    let theirs = sits[from].note.clone();
+    let mut undo = merge::Undo {
+        likely,
+        into_note: mine.is_some(),
+        ..Default::default()
+    };
+    let text = match (&mine, &theirs) {
+        (Some(a), Some(b)) => {
+            let (il, fl) = (sits[into].line(), sits[from].line());
+            let v = merge::vectors(merge::union_texts(a, b, &il, &fl)).await;
+            let u = merge::union(a, b, &il, &fl, &v, partner);
+            if u.lost > 0 {
+                anyhow::bail!(
+                    "the merged note would lose {} distinct items of theirs",
+                    u.lost
+                );
+            }
+            undo.cited = u.cited;
+            undo.dropped = u.dropped;
+            undo.paragraphs = u.paragraphs;
+            eprintln!(
+                "advice: merging {fk} into {ik}: {} items carried over, {} the same as one there, {} withhold lines naming the other left out",
+                u.carried.len(),
+                u.deduped.len(),
+                undo.dropped.len() + u.withhold_skipped.len()
+            );
+            Some(stamp_ids(&u.text, &ik))
+        }
+        (None, Some(b)) => Some(stamp_ids(b, &ik)),
+        (_, None) => None,
+    };
+    if let Some(t) = &text {
+        let before: BTreeSet<String> = mine
+            .as_deref()
+            .map(note_ids)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        undo.carried = note_ids(t)
+            .into_iter()
+            .filter(|id| !before.contains(id))
+            .collect();
+    }
+    // Its situation, runs and per-note entries, kept for an unmerge.
+    let Some(sit) = map
+        .categories
+        .get_mut(&fc)
+        .and_then(|c| c.situations.remove(&fs))
+    else {
+        anyhow::bail!("{fk} is no longer in the map");
+    };
+    undo.situation = serde_json::to_value(&sit)?;
+    if map
+        .categories
+        .get(&fc)
+        .is_some_and(|c| c.situations.is_empty())
+    {
+        undo.description = map
+            .categories
+            .remove(&fc)
+            .map(|c| c.description)
+            .unwrap_or_default();
+    }
+    for (id, cs) in map.assign.iter_mut() {
+        if cs.0 == fc && cs.1 == fs {
+            undo.runs.push(id.clone());
+            *cs = (ic.clone(), is.clone());
+        }
+    }
+    macro_rules! keep {
+        ($field:ident) => {
+            if let Some(v) = map.$field.remove(&fk) {
+                undo.entries
+                    .insert(stringify!($field).into(), serde_json::to_value(v)?);
+            }
+        };
+    }
+    let their_written = map.written.get(&fk).cloned();
+    let their_hash = map.notes.get(&fk).cloned();
+    keep!(notes);
+    keep!(written);
+    keep!(withheld);
+    keep!(needs_backing);
+    keep!(ratified);
+    keep!(wrote);
+    if map.held.remove(&fk) {
+        undo.entries.insert("held".into(), json!(true));
+    }
+    // What the note it goes into was written from: theirs added, so their runs don't call for a rewrite of it.
+    undo.into_written = map.written.get(&ik).map(serde_json::to_value).transpose()?;
+    match (map.written.get_mut(&ik), their_written) {
+        (Some(w), Some(t)) => {
+            w.runs += t.runs;
+            w.wrong += t.wrong;
+            w.backed += t.backed;
+            w.backed_wrong += t.backed_wrong;
+            for s in t.shown {
+                if !w.shown.contains(&s) {
+                    w.shown.push(s);
+                }
+            }
+            if t.first > 0 && (w.first == 0 || t.first < w.first) {
+                w.first = t.first;
+            }
+        }
+        (None, Some(t)) if mine.is_none() => {
+            map.written.insert(ik.clone(), t);
+        }
+        _ => {}
+    }
+    if mine.is_none()
+        && let Some(h) = their_hash
+    {
+        map.notes.insert(ik.clone(), h);
+    }
+    // Its When joins the other's: routing finds the merged situation for either task.
+    if let Some(s) = map
+        .categories
+        .get_mut(&ic)
+        .and_then(|c| c.situations.get_mut(&is))
+    {
+        undo.into_when = s.when.clone();
+        if !sit.when.trim().is_empty() && !s.when.contains(sit.when.trim()) {
+            s.when = format!("{} Or: {}", s.when.trim(), sit.when.trim());
+        }
+    }
+    for (k, m) in map.merged.iter_mut() {
+        if m.into == fk {
+            m.into = ik.clone();
+            undo.repointed.push(k.clone());
+        }
+    }
+    if let Some(t) = text {
+        merged_now.insert(ik.clone(), t);
+    }
+    merged_now.remove(&fk);
+    map.merged.insert(
+        fk,
+        curate::Merged {
+            into: ik,
+            category: fc,
+            situation: fs,
+            when: sit.when,
+            at: crate::now_micros(),
+            undo: Some(Box::new(undo)),
+        },
+    );
+    Ok(())
+}
+
+/// The item ids `note` holds, in order.
+fn note_ids(note: &str) -> Vec<String> {
+    let mut out = vec![];
+    for line in note.lines() {
+        if let Some(id) = curate::item_id(line) {
+            out.push(id.to_string());
+        }
+    }
+    out
+}
+
+/// What an aggressive merge of `scope`'s advice in `space` would do now, as its audience `acl` reads it (a person's
+/// own, as they do), written nowhere: candidates, the confirming model's verdicts (`ask`; else the candidates alone),
+/// the groups, each merged note's items carried over and found the same ([`crate::advice_merge::plan`]).
+pub async fn merge_plan(
+    store: &Store,
+    scope: &Scope,
+    cx: Option<&Extractor>,
+    acl: &[String],
+    space: &Space,
+    ask: bool,
+) -> Result<crate::advice_merge::Plan> {
+    let own: Vec<String> = space.audience().into_iter().collect();
+    let acl = if own.is_empty() { acl } else { &own };
+    let who = reader(acl);
+    let Some(map) = read_map(&store.pin(scope, crate::MAIN).await?, store, &who, space).await?
+    else {
+        return Ok(Default::default());
+    };
+    let runs = runs(store, scope, space.owner.as_deref()).await?;
+    let by_id: HashMap<&str, &Run> = runs.iter().map(|r| (r.id.as_str(), r)).collect();
+    let sits = merge_sits(&map, &by_id, (store, scope, &who, space), &BTreeMap::new()).await?;
+    let deciding = Deciding::new(store, scope).await;
+    let decider = deciding.as_ref().map(|d| (&d.d, d.goal.as_deref()));
+    crate::advice_merge::plan(
+        &sits,
+        |a, b| kept_apart(&map, a, b),
+        decider,
+        cx,
+        scope,
+        ask,
+    )
+    .await
+}
+
+/// Undoes the aggressive merges of situations `keys` (their old keys, as [`Map::merged`] names them) in `scope`'s
+/// advice in `space`, as its audience `acl` reads it: each situation is back in its category with its When, the runs
+/// the merge moved go back to it (those sorted since stay where they are), its note is served again (its document was
+/// never changed), the note it went into loses what the merge carried over and the citations it added, and the
+/// pair is kept apart from then on. Written with the map, readable by the map's audience as before: no reader
+/// changes. A key no merge recorded is refused. The keys restored.
+pub async fn unmerge(
+    store: &Store,
+    scope: &Scope,
+    acl: &[String],
+    space: &Space,
+    keys: &BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let own: Vec<String> = space.audience().into_iter().collect();
+    let acl = if own.is_empty() { acl } else { &own };
+    let session = store.pin(scope, crate::MAIN).await?;
+    let who = reader(acl);
+    let Some(mut map) = read_map(&session, store, &who, space).await? else {
+        return Err(Refused("there is no advice here to unmerge".into()).into());
+    };
+    for k in keys {
+        match map.merged.get(k) {
+            Some(m) if m.undo.is_some() => {}
+            Some(_) => {
+                return Err(Refused(format!(
+                    "{k} was merged by the conservative merge, which keeps no record to undo it"
+                ))
+                .into());
+            }
+            None => return Err(Refused(format!("{k} is not a merged situation")).into()),
+        }
+    }
+    let entries: Vec<String> = map.acl.clone();
+    let mut notes: BTreeMap<String, String> = BTreeMap::new();
+    let mut done = vec![];
+    for k in keys {
+        let m = map.merged.remove(k).expect("checked");
+        let u = *m.undo.expect("checked");
+        let into = m.into.clone();
+        let names: HashMap<String, (String, String)> = map
+            .categories
+            .iter()
+            .flat_map(|(c, cat)| {
+                cat.situations
+                    .keys()
+                    .map(move |s| (key(c, s), (c.clone(), s.clone())))
+            })
+            .collect();
+        // The situation, in its category.
+        let sit: Situation = serde_json::from_value(u.situation.clone()).unwrap_or(Situation {
+            when: m.when.clone(),
+            ..Default::default()
+        });
+        let cat = map.categories.entry(m.category.clone()).or_default();
+        if cat.description.trim().is_empty() {
+            cat.description = u.description.clone();
+        }
+        cat.situations.insert(m.situation.clone(), sit);
+        // Its runs, where they still are in the one it went into.
+        if let Some(target) = names.get(&into) {
+            for id in &u.runs {
+                if let Some(cs) = map.assign.get_mut(id)
+                    && cs == target
+                {
+                    *cs = (m.category.clone(), m.situation.clone());
+                }
+            }
+        }
+        macro_rules! back {
+            ($field:ident) => {
+                if let Some(v) = u.entries.get(stringify!($field))
+                    && let Ok(v) = serde_json::from_value(v.clone())
+                {
+                    map.$field.insert(k.clone(), v);
+                }
+            };
+        }
+        back!(notes);
+        back!(written);
+        back!(withheld);
+        back!(needs_backing);
+        back!(ratified);
+        back!(wrote);
+        if u.entries.get("held") == Some(&json!(true)) {
+            map.held.insert(k.clone());
+        }
+        // The one it went into: its When and what it was written from as before, without what the merge added.
+        if let Some((ic, is)) = names.get(&into)
+            && let Some(s) = map
+                .categories
+                .get_mut(ic)
+                .and_then(|c| c.situations.get_mut(is))
+            && !u.into_when.is_empty()
+            && s.when.starts_with(u.into_when.trim())
+        {
+            s.when = u.into_when.clone();
+        }
+        for a in &u.repointed {
+            if let Some(x) = map.merged.get_mut(a)
+                && x.into == into
+            {
+                x.into = k.clone();
+            }
+        }
+        let current = match notes.get(&into) {
+            Some(t) => Some(t.clone()),
+            None => session
+                .document(store, &who, &space.note(&into), None)
+                .await?
+                .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned()),
+        };
+        if !u.into_note {
+            // The one it went into had no note: the note there was theirs, and leaves with them.
+            if u.entries.contains_key("notes") {
+                map.notes.remove(&into);
+                map.written.remove(&into);
+                notes.remove(&into);
+            }
+        } else {
+            if let Some(w) = u
+                .into_written
+                .clone()
+                .and_then(|w| serde_json::from_value::<Written>(w).ok())
+            {
+                map.written.insert(into.clone(), w);
+            }
+            if let Some(t) = current {
+                notes.insert(into.clone(), crate::advice_merge::unmerge_note(&t, &u));
+            }
+        }
+        map.apart.insert(
+            apart_key(k, &into),
+            Apart {
+                why: "unmerged".into(),
+                at: crate::now_micros(),
+                likely: u.likely,
+                said: String::new(),
+            },
+        );
+        eprintln!(
+            "advice {}{k}: unmerged from {into}: its situation, {} runs and note restored",
+            space.tag(),
+            u.runs.len()
+        );
+        done.push(k.clone());
+    }
+    let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+    let mut docs = vec![];
+    for (k, text) in notes {
+        if map.notes.contains_key(&k) {
+            map.wrote.insert(k.clone(), LastWrite::now("unmerged", 0));
+            docs.push(
+                Episode::sourced(&space.source, text.as_bytes(), &entries)
+                    .version_of(&space.note(&k)),
+            );
+        }
+    }
+    write_map_in(store, scope, &mut map, "advice:unmerge", docs, space).await?;
+    crate::kept_answers::changed(&scope.namespace(), "advice situations unmerged");
+    Ok(done)
 }
 
 /// One kind of task [`get`] may route a question to.

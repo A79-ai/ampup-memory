@@ -191,6 +191,24 @@ team (or `AMPUP_MEMORY_ADVICE_CURATION=off` on the server) turns it off. It adds
   a quarter of the note's words is refused.
 - **Merge.** Situations that are the same task under two names are merged; the old names stay as aliases.
 
+`advice_merge: "aggressive"` (team over org; else `AMPUP_MEMORY_ADVICE_MERGE`; default `conservative`) merges
+duplicated advice harder, with an undo:
+
+- **Candidates** come from every pair of situations in the map, by embedding (kind of task or note) and by shared
+  words. The bars drop to the embedder's own scale (mean + 3 standard deviations of all pairs). Each situation keeps
+  its 4 best candidates, and one learn asks about at most 40 pairs.
+- **A confirming model** (the decisions model, else the learning model in one call) says how likely one note would
+  serve both. A merge needs 0.5, and a group holds at most 3 situations. A declined pair is asked again only after
+  either side changes.
+- **The merged note is a union, not a rewrite.** Every distinct item of both notes is kept, with its id and the runs
+  it cites. An item that says what one already there says becomes one item citing both items' runs. A merge that
+  would lose a distinct item is not made. The merged situation's When names both tasks, so routing finds it for
+  either, and the old name stays an alias.
+- **Undo.** `/admin {"op": "unmerge_advice", "org", "keys": [...]}` restores the situation, its runs and both notes,
+  and keeps the pair apart from then on. `{"op": "merge_advice", "org"}` is a dry run: what a merge would do now,
+  written nowhere. Both are for the org's admins; with `own: true`, for your own advice. Merges stay inside one
+  map, the team's or one person's, so neither changes who reads anything.
+
 ## What `get_advice` serves
 
 The routing model reads one line per kind of task the caller may be advised on and names one, or none.

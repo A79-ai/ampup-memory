@@ -642,6 +642,16 @@ doesn't ask)."
         #[arg(long)]
         local: Option<PathBuf>,
     },
+    /// A dry run of aggressive advice merging over an export of a map's situations (a JSON list of
+    /// `{key, when, note?, seeded?, pinned?, conversation?, runs?, repo?}`): the candidate pairs, the confirming
+    /// model's verdicts, the groups and each merged note's items, printed as JSON; nothing is written anywhere. For a
+    /// deployment that doesn't run this engine yet; one that does answers `/admin {op: "merge_advice"}`
+    AdviceMergePlan {
+        input: PathBuf,
+        /// Ask no model: the candidate pairs alone
+        #[arg(long)]
+        no_ask: bool,
+    },
     /// Runs for advice to learn from: `runs load` records a file of them, scored or not, in one batch
     #[command(subcommand)]
     Runs(RunsCmd),
@@ -2657,6 +2667,27 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
     }
     // Commands that need no catalog.
     match &cmd {
+        Cmd::AdviceMergePlan { input, no_ask } => {
+            let sits: Vec<memstore::advice_merge::Sit> =
+                serde_json::from_slice(&std::fs::read(input)?)?;
+            let d = memstore::decide::Decider::from_env()?;
+            let cx = match no_ask {
+                true => None,
+                false => memstore::extract::Extractor::advice_from_env()?,
+            };
+            let scope = Scope::org("export")?;
+            let plan = memstore::advice_merge::plan(
+                &sits,
+                |_, _| false,
+                d.as_ref().filter(|_| !no_ask).map(|d| (d, None)),
+                cx.as_ref(),
+                &scope,
+                !no_ask,
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            return Ok(());
+        }
         // Brings its own: everything under one directory.
         Cmd::Serve {
             scope,
@@ -3948,6 +3979,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
         | Cmd::EpisodeType(_)
         | Cmd::Telemetry(_)
         | Cmd::Deployment(_)
+        | Cmd::AdviceMergePlan { .. }
         | Cmd::Agent(_) => {
             unreachable!("handled before the catalog")
         }

@@ -241,7 +241,7 @@ pub fn dropped(old: &str, new: &str) -> f64 {
 
 /// How an item of a note's section is written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mark {
+pub(crate) enum Mark {
     /// `1. ...`, numbered in order.
     Numbered,
     /// `- ...`
@@ -251,23 +251,23 @@ enum Mark {
 }
 
 #[derive(Clone, Debug)]
-struct Item {
-    mark: Mark,
-    text: String,
+pub(crate) struct Item {
+    pub(crate) mark: Mark,
+    pub(crate) text: String,
 }
 
 #[derive(Clone, Debug)]
-struct Section {
-    heading: String,
-    items: Vec<Item>,
+pub(crate) struct Section {
+    pub(crate) heading: String,
+    pub(crate) items: Vec<Item>,
 }
 
 /// A note as items to edit: what comes before its first section (its title), then each `## ` section's items: its
 /// numbered steps, its bullets, or its paragraphs.
 #[derive(Clone, Debug)]
 pub struct Note {
-    head: Vec<String>,
-    sections: Vec<Section>,
+    pub(crate) head: Vec<String>,
+    pub(crate) sections: Vec<Section>,
 }
 
 /// A line's marker, if it starts an item: numbered (`3.` or `3)`) or a bullet (`-`, `*`), and the rest of it.
@@ -456,7 +456,7 @@ fn slug(heading: &str) -> String {
 }
 
 /// Text as the same item, whatever its case and spacing.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     let norm = |t: &str| {
         without_ids(t)
             .split_whitespace()
@@ -991,6 +991,10 @@ pub struct Merged {
     /// When it was merged (µs).
     #[serde(default)]
     pub at: i64,
+    /// What an aggressive merge changed, so `unmerge_advice` can put it back ([`crate::advice_merge`]); none for a
+    /// conservative merge, which only its situation's names and When restore.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<Box<crate::advice_merge::Undo>>,
 }
 
 /// The merged keys, by the key they went into.

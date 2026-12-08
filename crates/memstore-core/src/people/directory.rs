@@ -139,6 +139,8 @@ impl std::str::FromStr for PersonalRuns {
 pub const COMPILE_KINDS: &[&str] = &["", "errors", "changes", "conversations"];
 /// How advice routes over a scope's compiled skills (`Settings::advice_skills`); `""` unsets it.
 pub const ADVICE_SKILLS: &[&str] = &["", "fallback", "together", "off"];
+/// How hard advice curation merges duplicated situations (`Settings::advice_merge`); `""` unsets it.
+pub const ADVICE_MERGE: &[&str] = &["", "conservative", "aggressive"];
 /// How the MCP instructions and the session tools' descriptions read (`Settings::instructions`); `""` unsets it.
 pub const INSTRUCTIONS: &[&str] = &["", "default", "purpose"];
 
@@ -1421,6 +1423,14 @@ pub struct Settings {
     /// (on by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advice_curation: Option<bool>,
+    /// How hard curation merges situations whose advice duplicates each other (`crate::advice_merge`):
+    /// `conservative` (the default) merges only situations a decisions model is sure are one task, with the same
+    /// steps, and never undoes it; `aggressive` merges situations of the same intent or with an overlapping lesson,
+    /// found by embedding and keyword over their kinds of task and their notes, confirmed by a cheaper bar, the
+    /// merged note keeping every distinct item of both, and each merge recorded so `unmerge_advice` restores it.
+    /// Only where curation is on. Unset, the server's `AMPUP_MEMORY_ADVICE_MERGE` decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice_merge: Option<String>,
     /// Whether advice is routed for sessions a program runs (a harness named `:sdk`: `claude -p`, an SDK run, a
     /// review bot, an eval's generator). On unless set false: a program's sessions teach as people's do, so a
     /// scheduled agent's kind of task has notes of its own. An org whose programs only cost lookups (on a production
@@ -1604,6 +1614,7 @@ impl Settings {
             && self.freshness.is_none()
             && self.conflicts.is_none()
             && self.advice_curation.is_none()
+            && self.advice_merge.is_none()
             && self.advice_automated.is_none()
             && self.advice_eval.is_none()
             && self.profile.is_none()
@@ -1742,6 +1753,9 @@ impl Settings {
         }
         if other.advice_curation.is_some() {
             self.advice_curation = other.advice_curation;
+        }
+        if other.advice_merge.is_some() {
+            self.advice_merge = other.advice_merge.clone();
         }
         if other.advice_automated.is_some() {
             self.advice_automated = other.advice_automated;
@@ -3324,6 +3338,13 @@ impl Directory {
         self.setting(scope, |s| s.advice_curation, default)
     }
 
+    /// How hard curation merges duplicated situations in `scope` (`Settings::advice_merge`): its team's setting, else
+    /// its org's (`""` is unset), else `default` (the server's `AMPUP_MEMORY_ADVICE_MERGE`).
+    pub fn advice_merge(&self, scope: &crate::Scope, default: &str) -> String {
+        self.team_or_org(scope, |s| s.advice_merge.clone().filter(|k| !k.is_empty()))
+            .unwrap_or_else(|| default.to_string())
+    }
+
     /// Whether advice in `scope` is routed for sessions a program runs (`Settings::advice_automated`): its team's
     /// setting, else its org's; on where neither sets it, and in a scope the directory doesn't hold.
     pub fn advises_automated(&self, scope: &crate::Scope) -> bool {
@@ -4238,6 +4259,13 @@ pub(crate) fn check_values(settings: &Settings) -> Result<()> {
             "invalid advice_skills {k:?}: \"fallback\" (compiled skills only where no kind of task learned from runs fits), \"together\" (both on one list), \"off\" (never a compiled skill), or \"\" to unset it"
         );
     }
+    if let Some(k) = &settings.advice_merge
+        && !ADVICE_MERGE.contains(&k.as_str())
+    {
+        invalid!(
+            "invalid advice_merge {k:?}: \"conservative\" (only situations sure to be one task, never undone), \"aggressive\" (same intent or an overlapping lesson, each merge undoable with unmerge_advice), or \"\" to unset it"
+        );
+    }
     if let Some(k) = &settings.instructions
         && !INSTRUCTIONS.contains(&k.as_str())
     {
@@ -5046,7 +5074,7 @@ fn plan_change(dir: &Directory, actor: &Actor, change: &Change) -> Result<Vec<Ev
             }
             if settings.is_empty() {
                 invalid!(
-                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\"}})"
+                    "settings names nothing to set (settings: {{\"compile\": true|false, \"compile_sources\": [\"<source prefix>\" | \"*\"], \"compile_batch\": <sources>, \"compile_kind\": \"errors\"|\"changes\"|\"conversations\", \"compile_kind_sources\": [\"<source prefix>\"], \"compile_kinds\": {{\"<kind>\": [\"<source prefix>\"]}}, \"advice\": true|false, \"advice_procedures\": true|false, \"advice_scripts\": true|false, \"advice_evidence\": <people>, \"advice_learn_people\": <people>, \"advice_personal_runs\": <runs>|\"off\", \"advice_learn_exclude\": [\"<user id>\"], \"share_people\": <people>, \"share_facts\": true|false, \"advice_skills\": \"fallback\"|\"together\"|\"off\", \"error_leads\": true|false, \"extract\": true|false, \"train_log\": true|false, \"advice_traces\": true|false, \"classic_ranking\": true|false, \"purge\": true|false, \"activity\": true|false, \"session_branches\": true|false, \"auto_review\": true|false, \"skill_review\": true|false, \"schema_growth\": true|false, \"pii\": true|false, \"digest\": true|false, \"require_mfa\": true|false, \"require_sso\": true|false, \"freshness\": true|false, \"conflicts\": true|false, \"advice_curation\": true|false, \"advice_merge\": \"conservative\"|\"aggressive\", \"advice_automated\": true|false, \"advice_eval\": true|false, \"profile\": true|false, \"instructions\": \"default\"|\"purpose\", \"transcripts\": true|false, \"prune\": true|false, \"fact_checks\": true|false, \"notes_decide\": true|false, \"reads\": [\"team:<org>/<team>\"], \"lenses\": {{\"schema\": \"<built-in>\", \"version\": <n>, \"lenses\": [{{\"id\", \"name\", \"connector\", \"goals\", \"factTypes\", \"filter\"}}]}}, \"extract_model\" | \"compile_model\" | \"aip_model\" | \"advice_model\" | \"advice_route_model\" | \"judge_model\": \"<model>\"}})"
                 );
             }
             check_values(settings)?;
