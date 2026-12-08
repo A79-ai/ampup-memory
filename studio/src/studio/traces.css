@@ -21,3 +21,13 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* What a session was about, beside its advice, a dot between them. */
+.trc-topic::after {
+  content: " ·";
+}
+.trc-topic {
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
