@@ -1066,9 +1066,12 @@ async fn episode(store: &Store, session: &Session, who: &Principal, id: &str) ->
     // The facts citing it: those whose sources name it (a scan of that one column), then exactly.
     let cites_it = Filter::Contains(Col::Sources, id.to_string());
     let citing = session.read_where(store, who, &cites_it, None);
-    let (eps, facts) = tokio::try_join!(episodes(store, session, who), citing)?;
+    // This episode alone, not a list of every one the caller may read: that list (252k on one org) was each
+    // request's own copy, held to the end, and a burst of 57 of these held 57 of them.
+    let this = episodes_kept(store, session, who, |e, _| e == id);
+    let (eps, facts) = tokio::try_join!(this, citing)?;
     let facts = once_each(facts);
-    let Some(e) = eps.iter().find(|e| e.id == id) else {
+    let Some(e) = eps.first() else {
         return Err(NotFound.into());
     };
     // Read with the caller's own access, again: an ACL change since the listing hides it.
@@ -1107,7 +1110,20 @@ async fn episode(store: &Store, session: &Session, who: &Principal, id: &str) ->
     let title = titled.get(&e.id).and_then(|t| t.shown());
     let v = json!({"episode_id": e.id, "source": e.source, "path": path, "occurred_at": e.occurred_at,
                    "title": title, "about": e.about, "body": text, "truncated": truncated, "facts": cites});
-    crate::names::attach(store, session, who, v, &eps).await
+    // Naming reads only the episodes about an id the page shows ([`crate::names::of`]), so those alone are listed.
+    let mut ids = vec![];
+    crate::names::ids_in(&v, &mut ids);
+    let ids: HashSet<String> = ids.into_iter().collect();
+    let about = match ids.is_empty() {
+        true => vec![],
+        false => {
+            episodes_kept(store, session, who, |_, about| {
+                about.split(',').any(|a| ids.contains(a))
+            })
+            .await?
+        }
+    };
+    crate::names::attach(store, session, who, v, &about).await
 }
 
 /// A source's page of children with each episode on it titled by what its type says it is (a call by its
@@ -1962,6 +1978,98 @@ pub(crate) fn episodes_in(
         }
     }
     out.into_values().collect()
+}
+
+/// The episodes of [`episodes`] that `keep` takes, by id and `about` (as the table holds it, comma-separated).
+pub(crate) async fn episodes_kept(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+    keep: impl Fn(&str, &str) -> bool,
+) -> Result<Vec<Ep>> {
+    let files = store.episode_files(session.scope()).await?;
+    crate::phases::mark("episode files read");
+    let eps = crate::running::cpu(many_rows(&files), || {
+        episodes_in_where(&files, session, who, keep)
+    });
+    crate::phases::mark("episodes listed");
+    Ok(eps)
+}
+
+/// The episodes of [`episodes_in`] that `keep` takes, each as [`episodes_in`] gives it (its first row the caller may
+/// read): `keep` is asked of that row. Rows are tested as they lie in the table and only those kept are copied out,
+/// so a reader that wants one episode, or the few about some ids, holds those and not a copy of every episode.
+pub(crate) fn episodes_in_where(
+    files: &std::collections::HashMap<String, Arc<Vec<arrow_array::RecordBatch>>>,
+    session: &Session,
+    who: &Principal,
+    keep: impl Fn(&str, &str) -> bool,
+) -> Vec<Ep> {
+    use arrow_array::Array;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::TimestampMicrosecondType;
+    let vis = session.vis();
+    let batches = || files.values().flat_map(|bs| bs.iter());
+    fn text<'a>(b: &'a arrow_array::RecordBatch, c: &str) -> crate::Text<'a> {
+        crate::text(b, c).expect(c)
+    }
+    // A row's `about` as [`episodes_in`] reads it: none (null, or no such column) is empty.
+    fn about<'a>(a: Option<crate::Text<'a>>, i: usize) -> &'a str {
+        a.filter(|a| !a.is_null(i)).map_or("", |a| a.value(i))
+    }
+    let visible =
+        |commit: &str, id: &str| vis.committed.contains(commit) && vis.can_see_episode(id, who);
+    // The ids `keep` takes a readable row of: only these can be kept.
+    let mut wanted: HashSet<&str> = HashSet::new();
+    for b in batches() {
+        let (commit, id) = (text(b, "commit_id"), text(b, "episode_id"));
+        let on = crate::text(b, "about");
+        for i in 0..b.num_rows() {
+            let e = id.value(i);
+            if keep(e, about(on, i)) && visible(commit.value(i), e) {
+                wanted.insert(e);
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return vec![];
+    }
+    // Each wanted id's first readable row, in the order [`episodes_in`] reads them, kept if `keep` takes that row.
+    let mut out: BTreeMap<&str, Option<Ep>> = BTreeMap::new();
+    for b in batches() {
+        let (commit, id, source) = (
+            text(b, "commit_id"),
+            text(b, "episode_id"),
+            text(b, "source"),
+        );
+        let on = crate::text(b, "about");
+        let time = |c: &str| {
+            b.column_by_name(c)
+                .expect(c)
+                .as_primitive::<TimestampMicrosecondType>()
+        };
+        let (at, recorded) = (time("occurred_at"), time("recorded_at"));
+        let when = |a: &arrow_array::TimestampMicrosecondArray, i| match a.is_null(i) {
+            true => 0,
+            false => a.value(i),
+        };
+        for i in 0..b.num_rows() {
+            let e = id.value(i);
+            if !wanted.contains(e) || out.contains_key(e) || !visible(commit.value(i), e) {
+                continue;
+            }
+            let a = about(on, i);
+            let ep = keep(e, a).then(|| Ep {
+                id: e.to_string(),
+                source: source.value(i).to_string(),
+                occurred_at: when(at, i),
+                recorded_at: when(recorded, i),
+                about: crate::split_list(a),
+            });
+            out.insert(e, ep);
+        }
+    }
+    out.into_values().flatten().collect()
 }
 
 /// Whether the episodes table as read holds enough rows that a pass over it should leave the async workers
