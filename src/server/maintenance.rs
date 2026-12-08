@@ -167,6 +167,22 @@ impl Window {
         }
     }
 
+    /// The most recent opening of a daily window at or before `at` (open now or closed since); None for `always`
+    /// and `off`. What the dream keeps its nightly pass to (`crate::dream::Gate`): a clock time, so a pass that ran
+    /// late one night never moves the next.
+    pub fn last_opening(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let Window::Daily { zone, .. } = self else {
+            return None;
+        };
+        let today = at.with_timezone(zone).date_naive();
+        [Some(today), today.pred_opt()]
+            .into_iter()
+            .flatten()
+            .filter_map(|d| self.opening(d))
+            .map(|n| n.opened)
+            .find(|o| *o <= at)
+    }
+
     /// When the window next opens after `now`, for the announcement.
     pub fn next_open(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         let Window::Daily { zone, .. } = self else {
@@ -308,8 +324,8 @@ impl Config {
 }
 
 /// The pre-rewrite dream step: a pass over a scope's memory before the night's rewrite of it, within `budget`
-/// ([`run_dream`] bounds it). It is the dream's own gated step (`crate::dream::tick`: releases, and a pass once a
-/// day when enough new facts wait), only on the scopes `AMPUP_MEMORY_DREAM_ON` names, so off by default; it answers
+/// ([`run_dream`] bounds it). It is the dream's own gated step (`crate::dream::tick`: releases when something was
+/// taken away, and a pass when none has run since tonight's opening and enough new facts wait), only on the scopes `AMPUP_MEMORY_DREAM_ON` names, so off by default; it answers
 /// what it did as counts for the night's line. Whatever it returns, or however long it takes, the rewrite and the
 /// sweep run after it ([`run_dream`] catches its failure).
 pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Result<Value> {
@@ -329,6 +345,8 @@ pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Resul
             // (`AMPUP_MEMORY_DREAM_COMMIT_EVERY`, `AMPUP_MEMORY_DREAM_COMMIT_SECS`), and the next goes on after them.
             let mut gate = crate::dream::Gate::from_env()?;
             gate.budget.until = Some(Instant::now() + budget.mul_f64(0.85));
+            // A pass a night: due once none has run since tonight's opening, however late the last one ran.
+            gate.window = running();
             Ok(crate::dream::tick(store, scope, &ex, &gate).await?.counts())
         }
         _ => Ok(json!({"result": "none"})),
@@ -659,6 +677,15 @@ async fn reindex(
     (reindexed, tidied)
 }
 
+/// The window this process runs ([`start`]), once it does: the dream's hourly look and its night step keep passes
+/// to it (`crate::dream::Gate::window`).
+static RUNNING: std::sync::OnceLock<Window> = std::sync::OnceLock::new();
+
+/// The window this process runs nights in, if it runs one.
+pub fn running() -> Option<Window> {
+    RUNNING.get().cloned()
+}
+
 /// Start the window's loop: every `tick` (the maintenance round), on the writer lease's holder, a night's pass
 /// once the window is open and tonight's isn't finished. As background writing, stopped at shutdown before the
 /// lease is released.
@@ -667,6 +694,7 @@ pub(super) fn start(st: &Arc<State>, c: Config, tick: Duration) {
     if c.window == Window::Off {
         return;
     }
+    let _ = RUNNING.set(c.window.clone());
     let st2 = st.clone();
     st.background("maintenance_window", async move {
         let st = st2;
