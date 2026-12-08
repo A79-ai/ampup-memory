@@ -271,45 +271,6 @@ calls it makes (the same functions in the same order), so a task with another go
 confident. Send `available_capabilities` to suppress what the agent already has. `public_capabilities: false` per
 call, or `AMPUP_MEMORY_PUBLIC_CAPABILITIES=off`, turns them off. They are suggestions, not installs.
 
-## Skills from a repository, from the first session
-
-A new person's memory has no notes: they are learned from rewarded sessions. So that a coding agent knows how work
-is done in a repository from its first session there, the hooks send what the repository already says about it, and
-the server writes it into skills of the person's own, one per kind of coding task. They are skills, not advice:
-advice is what graded sessions taught, and these are what a repository's documents say.
-
-- **When.** In the background copy of a session's start (never in the hook the session waits on), at most once a
-  day per repository and memory, with a lock so sessions starting together send it once. The first time, the
-  session is told what was read; later days send it again quietly, and the server keeps only what changed. The
-  skills are written again only when a doc changed or five pull requests are new: each write is one call of the
-  learning model over the whole material.
-- **What is read.** Only files git tracks (so `.gitignore` holds), never code: the agent instructions (`CLAUDE.md`,
-  `AGENTS.md`, `GEMINI.md`, `.claude/rules`, `.cursor/rules`), the guides at the top or under `.github/`
-  (`CONTRIBUTING`, `README`, `DEVELOPMENT`, `ARCHITECTURE`, `TESTING`, style and release guides, the pull request
-  template), up to 15 Markdown files under `docs/`, your own Claude Code memory files for the repository, and the
-  last 25 merged pull requests (title, description, changed files, reviews and review comments, bots left out)
-  through `gh` where it is signed in, else the default branch's last 60 commit messages and the files they changed.
-  At most 30 KB a file and 500 KB in all; links out of the repository aren't followed; secret-looking words are
-  redacted.
-- **What it becomes.** One call of the learning model writes a skill for each of seven kinds of task the material
-  says something specific about: implement a change, investigate a failure, review a pull request, open a pull
-  request, plan a change, explain the code, run locally. Each is named `<repo>-<task>`
-  (`acme-api-open-a-pull-request`, at most 64 characters) and its description says it is for that
-  repository only, so an agent loads it there and never in another. Its body has the sections a note has, every item
-  tagged with its kind and resting on the sources it cites (an item citing none is dropped). A repository's own
-  `SKILL.md` of the same name wins: the seeded one isn't written.
-- **Whose.** The material is your own episodes (`mcp:remember_memory:<you>:memstore:repo:<repo>/<name>`), and the
-  skills your own imported skills (`imported-skills/own/<you>/`), readable by you alone; nothing reaches a teammate.
-  The team skills sync writes them to `~/.claude/skills`, and Skills grades each by the sessions that loaded it. On
-  `serve --local`, whose one caller is everyone, they are the scope's. `get_advice` doesn't serve them: advice for
-  these kinds of task comes from learned notes. A repository's advice notes seeded before skills are taken out the
-  next time its skills are written.
-- **Without a model** (none configured, or `AMPUP_MEMORY_ADVICE=off`), nothing is read or kept: the session is told
-  why once, and the next day's start asks again.
-- `AMPUP_MEMORY_REPO_ADVICE=off` (or `AMPUP_MEMORY_CAPTURE=off`) on the client sends nothing. The route is
-  `POST /advice/seed` ([http-api.md](http-api.md#the-learning-loop)): at most 80 sources and 600 KB a call, and 20
-  calls that keep something new per person a day on one server.
-
 ## Notes an admin writes
 
 A team may already have the note it wants served for a kind of task: its runbook or playbook, or a note learned

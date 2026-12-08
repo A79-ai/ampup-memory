@@ -19,7 +19,7 @@ Examples below run against `ampup-memory serve --local` on `localhost:8080`.
 | `POST /runs` | `{task, trace, used?, outcome?, advice?}` or `{runs: [...]}`; an org admin's `{import: <label>, runs: [...], acl?}` | `{run_id}` or `{run_ids}` (an import: `{run_ids, recorded, already, import}`) |
 | `POST /runs/reward` | `{run_id, reward, reason?}` or `{rewards: [...]}` | `{run_id}` or `{run_ids}` |
 | `POST /sessions/prs` | `{repo, number, branch?, event, at?, by?}` | how many sessions it reached |
-| `POST /advice/seed` | `{repo, sources: [{name, text}]}` or `{check: true}` | `{advises, sent, written, retired, writing_notes}`, or `{advises: false, why}` with no model |
+| `POST /advice/seed` | any | `{advises: false, why}`: removed; kept so older clients stop sending a repository's material |
 
 ```bash
 curl -s localhost:8080/remember -d '{"source": "note:deploy", "body": "Deploy billing with ./deploy.sh billing. Never from a laptop on Fridays."}'
@@ -36,8 +36,6 @@ curl -s localhost:8080/sessions/end -d '{"session_id": "6512edd0-…", "transcri
   scope; `"mine": true` makes it the caller's alone (refused for a caller with no `user:` entry). The episode's
   source records its author as `mcp:remember_memory:<caller>:<source>`. `document` (a key under `starter/`)
   writes a new version of that document.
-- `/advice/seed`: a repository's docs and pull requests, kept as the caller's own episodes; the server writes
-  skills of the caller's own for coding tasks from them in the background ([advice.md](advice.md#skills-from-a-repository-from-the-first-session)).
 - `/sessions/end` and `/advice` in a session: only the person who started the session may use it; anyone else
   gets 404.
 - `/sessions/prs` reports what became of a pull request a session opened or pushed to (`merged`, `closed`,
