@@ -2189,7 +2189,7 @@ pub async fn serve_with(
                 // A walk of every buffer held: seconds on a large org, on a thread of its own, never an async worker's.
                 let line = tokio::task::spawn_blocking(move || {
                     let line = format!(
-                        "memory: {} | store: {} | search: {} | {} | {} | {} | {} | {}, {}",
+                        "memory: {} | store: {} | search: {} | {} | {} | {} | {} | {}, {} | {}",
                         crate::metrics::process_memory(),
                         store.memory_report(),
                         search::memory_report(),
@@ -2198,7 +2198,8 @@ pub async fn serve_with(
                         crate::advice_route::memory_report(),
                         write_budget::memory_report(),
                         reads::memory_report(),
-                        dream_review::memory_report()
+                        dream_review::memory_report(),
+                        crate::kept_answers::memory_report()
                     );
                     // What the holders above add up to, against what is in use: the rest is what no holder names.
                     let sized = crate::metrics::sized_total();
@@ -14317,7 +14318,11 @@ fn renew_store(state: &State) {
 /// Each admin's activity page (`/admin {op: "activity"}`), by memory state and answer log: Home's week and the
 /// Advice page's serving, whose numbers lag what was added since by an hour at most.
 static ACTIVITY: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200).leaves_out_uncounted());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(200)
+            .leaves_out_uncounted()
+            .sized("activity", crate::kept_answers::value_bytes)
+    });
 
 /// [`ACTIVITY`] as Studio's Traces and Not answered list it (`light: true`, a page at a time): answered from its kept
 /// answer however old while memory lost nothing since, the next worked out in the background
@@ -14327,6 +14332,7 @@ static ACTIVITY_LISTED: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
         crate::kept_answers::Kept::summary(200)
             .however_old()
             .leaves_out_uncounted()
+            .sized("activity listed", crate::kept_answers::value_bytes)
     });
 
 /// `/admin {op: "activity"}` in `scope` for `who`, already let read it: every person's sessions and asks in the

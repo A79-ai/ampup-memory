@@ -115,7 +115,11 @@ const SOURCES_SHOWN: usize = 8;
 /// hour ([`week_kept`]). Kept by the reader alone, not the hour: a new hour, as a newer state, is answered the last
 /// hour's while its own is worked out. However old, as the other parts' kept answers are: never past a loss.
 static WEEK: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).however_old());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(500)
+            .however_old()
+            .sized("home week", crate::kept_answers::value_bytes)
+    });
 
 /// The parts of the answer, by name (`week` also answers `sources` and `advice`).
 const PARTS: [&str; 9] = [
@@ -217,7 +221,11 @@ const SHARED_AFTER: Duration = Duration::from_millis(100);
 /// Home shows the activity, which leaves out the sessions that don't count: an end that doesn't count of a session it
 /// may have shown drops these too ([`crate::kept_answers::ended_not_counting`]).
 static AHEAD: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).leaves_out_uncounted());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(500)
+            .leaves_out_uncounted()
+            .sized("home ahead", crate::kept_answers::value_bytes)
+    });
 
 /// The readers whose answers are worked out ahead: by scope namespace, then by [`ahead_key`].
 static WATCHED: std::sync::LazyLock<std::sync::Mutex<HashMap<String, HashMap<String, Watched>>>> =

@@ -507,7 +507,14 @@ async fn list(
 /// drops them ([`crate::kept_answers::changed`]); one listed after it was settled elsewhere is refused on
 /// `resolve_conflict`, which reads both facts again.
 static CONFLICTED: std::sync::LazyLock<crate::kept_answers::Kept<Vec<Fact>>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500));
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(500).sized("conflicts", |l| {
+            l.capacity() * std::mem::size_of::<Fact>()
+                + l.iter()
+                    .map(crate::fact_rows::fact_heap_bytes)
+                    .sum::<usize>()
+        })
+    });
 
 /// Main's last visibility state while the next is built (a list never waits for a build of what another
 /// conversation just wrote, and never holds what was taken away, a resolution's ending of a fact included), and the

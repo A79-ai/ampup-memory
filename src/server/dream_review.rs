@@ -256,8 +256,33 @@ struct Listed {
 /// Each reader's decisions, by memory state ([`crate::kept_answers`]): reading them reads every episode and fact
 /// of the scope. Only what the memory holds: whether a pass runs here now, and the counts that depend on the time,
 /// are worked out on each list.
-static LISTED: LazyLock<crate::kept_answers::Kept<Listed>> =
-    LazyLock::new(|| crate::kept_answers::Kept::new(200).however_old());
+static LISTED: LazyLock<crate::kept_answers::Kept<Listed>> = LazyLock::new(|| {
+    crate::kept_answers::Kept::new(200)
+        .however_old()
+        .sized("dream decisions", |l| {
+            let opt = |o: &Option<String>| o.as_ref().map_or(0, String::capacity);
+            let decision = |d: &Decision| {
+                d.id.capacity()
+                    + d.key.capacity()
+                    + d.audience.capacity()
+                    + d.by.capacity()
+                    + opt(&d.text)
+                    + opt(&d.block)
+                    + d.facts
+                        .iter()
+                        .map(|(_, f, _)| crate::fact_rows::fact_heap_bytes(f))
+                        .sum::<usize>()
+                    + crate::kept_answers::value_bytes(&d.pruned)
+                    + crate::kept_answers::option_value_bytes(&d.review)
+            };
+            l.decisions.capacity() * std::mem::size_of::<Decision>()
+                + l.decisions.iter().map(decision).sum::<usize>()
+                + l.reasons
+                    .iter()
+                    .map(|(k, v)| k.capacity() + v.capacity() + 56)
+                    .sum::<usize>()
+        })
+});
 
 /// Warm-up's: the decisions list of `who` (signed in by `via`) on `scope` of org `org`, as `dream_decisions` works it out
 /// for them, kept on this server for their first Review page. Only for one of the org's admins as the directory says

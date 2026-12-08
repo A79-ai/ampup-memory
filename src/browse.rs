@@ -479,7 +479,11 @@ impl Narrow {
 
 /// Each reader's advice page (`advice_usage`), by memory state and answer log.
 static USAGE: std::sync::LazyLock<crate::kept_answers::Kept<Value>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).however_old());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(500)
+            .however_old()
+            .sized("advice usage", crate::kept_answers::value_bytes)
+    });
 
 /// `advice_usage` over the last `days` (none: all), of every note or only `note`, kept by memory state and the scope's
 /// answer log ([`crate::kept_answers`]): it reads every note the reader may read and every session logged. Kept by
@@ -538,12 +542,20 @@ async fn usage_kept(
 /// Each reader's listing of the entity types, of one type's entities, of their sessions, of the sources, of the notes
 /// or of the skills, by memory state (none: no such type or folder).
 static ENTITIES: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::new(500).however_old());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::new(500)
+            .however_old()
+            .sized("listings", crate::kept_answers::option_value_bytes)
+    });
 
 /// [`ENTITIES`] for the skills (`ls skills`): the Skills page's list, a page's summary answered at once on a return visit
 /// however long after while the next is worked out ([`crate::kept_answers::Kept::however_old`]).
 static SKILLS: std::sync::LazyLock<crate::kept_answers::Kept<Option<Value>>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).however_old());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(500)
+            .however_old()
+            .sized("skills listings", crate::kept_answers::option_value_bytes)
+    });
 
 /// `ls` of `entities` or `entities/<type>`, of `sessions` or `sources` (and their folders), of `notes` or of `skills`,
 /// unnarrowed, kept by memory state ([`crate::kept_answers`]) for main as it is now: listing them reads every fact,

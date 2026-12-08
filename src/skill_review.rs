@@ -1042,7 +1042,11 @@ pub fn summary(s: &Skill, g: &Graded, p: &Option<Value>) -> Value {
 /// answer however old while memory lost nothing since ([`crate::kept_answers::Kept::however_old`]), as the
 /// Explorer's skills listing is.
 static LISTS: std::sync::LazyLock<crate::kept_answers::Kept<Vec<Value>>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200).however_old());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(200)
+            .however_old()
+            .sized("skills lists", crate::kept_answers::values_bytes)
+    });
 
 /// The skills `who` reads of `origin` (none: both; `proposed_only`: only those with a proposal), each as [`row`]
 /// has it, kept by memory state ([`crate::kept_answers`]) for main as it is now: working one out reads every session

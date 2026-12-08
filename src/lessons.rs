@@ -329,7 +329,14 @@ struct Full {
 }
 
 static FULL: std::sync::LazyLock<crate::kept_answers::Kept<Full>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(200).however_old());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(200)
+            .however_old()
+            .sized("lessons", |f| {
+                crate::kept_answers::values_bytes(&f.lessons)
+                    + f.owners.iter().map(|o| o.capacity() + 64).sum::<usize>()
+            })
+    });
 
 /// [`full`], kept by memory state ([`crate::kept_answers`]) for main as it is now: it reads every person's advice
 /// map and notes, and the sessions log. Kept by the reader, what they read (`space`, `person`, `limit`) and the
@@ -825,7 +832,16 @@ fn people_of(log: &[Arc<Logged>], me: &str, every_session: bool, want: &Want) ->
 type Noted = Vec<(Option<String>, String, i64)>;
 
 static NOTED: std::sync::LazyLock<crate::kept_answers::Kept<Noted>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).however_old());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(500)
+            .however_old()
+            .sized("lessons counted", |n| {
+                n.capacity() * std::mem::size_of::<(Option<String>, String, i64)>()
+                    + n.iter()
+                        .map(|(a, b, _)| a.as_ref().map_or(0, String::capacity) + b.capacity())
+                        .sum::<usize>()
+            })
+    });
 
 /// `"count": true`: how many lessons there are, of `only` and learned at `since` or later, and whose.
 async fn count(

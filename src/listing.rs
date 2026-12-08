@@ -531,7 +531,38 @@ struct Read {
 /// answered at once on a return visit however long after while the next is worked out, never past a loss
 /// ([`crate::kept_answers::Kept::however_old`]), as the Advice page's.
 static KEPT: std::sync::LazyLock<crate::kept_answers::Kept<Read>> =
-    std::sync::LazyLock::new(|| crate::kept_answers::Kept::summary(500).however_old());
+    std::sync::LazyLock::new(|| {
+        crate::kept_answers::Kept::summary(500)
+            .however_old()
+            .sized("advice listings", |r| {
+                r.mine.capacity() * std::mem::size_of::<crate::advice::Listed>()
+                    + r.team.capacity()
+                        * std::mem::size_of::<(crate::advice::Listed, crate::sessions::Tally)>()
+                    + r.mine.iter().map(listed_bytes).sum::<usize>()
+                    + r.team.iter().map(|(l, _)| listed_bytes(l)).sum::<usize>()
+            })
+    });
+
+/// Roughly the heap bytes a listed situation holds, for the memory log.
+fn listed_bytes(l: &crate::advice::Listed) -> usize {
+    let opt = |o: &Option<String>| o.as_ref().map_or(0, String::capacity);
+    l.key.capacity()
+        + l.category.capacity()
+        + l.situation.capacity()
+        + l.when.capacity()
+        + l.skills.iter().map(|s| s.capacity() + 24).sum::<usize>()
+        + l.note
+            .as_ref()
+            .map_or(0, |(id, _, text)| id.capacity() + text.capacity())
+        + opt(&l.needs_backing)
+        + opt(&l.merged_into)
+        + opt(&l.seeded)
+        + l.admin.as_ref().map_or(0, |(by, _)| by.capacity())
+        + l.wrote
+            .as_ref()
+            .map_or(0, crate::kept_answers::serialized_bytes)
+        + crate::kept_answers::serialized_bytes(&l.edits)
+}
 
 /// [`read`], kept by memory state for main as it is now: it reads every note the reader may read of the advice maps,
 /// and every session logged (the team's tallies). Kept by the reader (who, and every group they read as: an operator
