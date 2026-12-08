@@ -212,7 +212,10 @@ impl Narrow {
             let kind = r.kind(t).and_then(|k| t.names.get(k));
             let hay = [
                 Some(r.title()),
-                r.first().session.as_ref().and_then(|s| s.repo.clone()),
+                r.first()
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.repo.as_deref().map(String::from)),
                 kind.map(|(c, s)| format!("{c} {s}")),
             ];
             if !hay
@@ -481,7 +484,7 @@ pub async fn run(
         let key = l
             .session
             .as_ref()
-            .and_then(|s| s.thread.clone())
+            .and_then(|s| s.thread.as_deref().map(String::from))
             .unwrap_or_else(|| l.answer_id.clone());
         by.entry(key).or_default().push(l);
     }
@@ -628,7 +631,7 @@ pub async fn run(
             // A cost only where every model in it has a list price: a part-priced sum would read low.
             let (cost, all) = usage.as_ref().map(priced).unzip();
             let cost = cost.zip(all).and_then(|(c, all)| all.then_some(c));
-            let thread = s.and_then(|s| s.thread.clone());
+            let thread = s.and_then(|s| s.thread.as_deref().map(String::from));
             let models: serde_json::Map<String, Value> = usage
                 .iter()
                 .flat_map(|u| &u.models)

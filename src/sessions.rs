@@ -620,12 +620,14 @@ pub async fn start(
         asked_at: now_micros(),
         kind: Some(KIND.into()),
         session: Some(SessionPart {
-            harness,
+            harness: harness.map(crate::SharedStr::from),
             arm: arm.into(),
             acl: acl.to_vec(),
-            thread,
-            split: split.map(String::from),
-            repo: crate::advice_route::repo_arg(args).and_then(|r| crate::advice::repo_key(&r)),
+            thread: thread.map(crate::SharedStr::from),
+            split: split.map(crate::SharedStr::from),
+            repo: crate::advice_route::repo_arg(args)
+                .and_then(|r| crate::advice::repo_key(&r))
+                .map(crate::SharedStr::from),
             ..Default::default()
         }),
         ..Default::default()
@@ -1062,7 +1064,7 @@ pub(crate) async fn set_topic(
     let who = Principal::from_parts(l.asker.clone(), vec![]);
     let mut f = Box::pin(find(store, scope, &who, &l.answer_id)).await?;
     match f.session.as_mut() {
-        Some(s) if s.topic.is_none() => s.topic = Some(topic),
+        Some(s) if s.topic.is_none() => s.topic = Some(topic.into()),
         _ => return Ok(false),
     }
     put(store, scope, &f.asker.clone(), f);
@@ -1262,7 +1264,11 @@ pub async fn tag_repos(
     let mut counts = BTreeMap::new();
     let mut buffer = BUFFER.lock().unwrap();
     for l in &logged {
-        let Some(thread) = l.session.as_ref().and_then(|s| s.thread.clone()) else {
+        let Some(thread) = l
+            .session
+            .as_ref()
+            .and_then(|s| s.thread.as_deref().map(String::from))
+        else {
             continue;
         };
         let Some(repo) = repos.get(&(l.asker.as_str(), thread)) else {
@@ -1278,7 +1284,7 @@ pub async fn tag_repos(
         *counts.entry(l.asker.clone()).or_insert(0) += 1;
         if !dry_run {
             if let Some(s) = l.session.as_mut() {
-                s.repo = Some(repo.clone());
+                s.repo = Some(repo.as_str().into());
             }
             hold(&mut buffer, store, scope, actor, l);
         }
@@ -2269,7 +2275,7 @@ pub async fn branch_of(
     if let Some(s) = l.session.as_mut()
         && s.branch.is_none()
     {
-        s.branch = Some(name.clone());
+        s.branch = Some(name.as_str().into());
         put(store, scope, who.user(), l);
     }
     Ok(Some(name))
@@ -2507,8 +2513,8 @@ pub async fn advise(
             fs.served.push(k.clone());
         }
     }
-    for (k, v) in &s.served_versions {
-        fs.served_versions
+    for (k, v) in s.served_versions.iter() {
+        Arc::make_mut(&mut fs.served_versions)
             .entry(k.clone())
             .or_insert_with(|| v.clone());
     }
@@ -2591,7 +2597,7 @@ async fn serve(
         Some(o) if !s.served.contains(&o.key) => {
             s.served.push(o.key.clone());
             if let Some(v) = o.version {
-                s.served_versions.insert(o.key.clone(), v);
+                Arc::make_mut(&mut s.served_versions).insert(o.key.clone(), v);
             }
             changed = true;
             Some(Own {
@@ -2684,7 +2690,7 @@ async fn serve_team(
         }) => {
             s.served.push(k.clone());
             if let Some(v) = version {
-                s.served_versions.insert(k.clone(), v);
+                Arc::make_mut(&mut s.served_versions).insert(k.clone(), v);
             }
             changed = true;
             // A person's own note shows no tally: `evidence` pools `mine:` keys across people, and theirs is theirs.
@@ -2764,7 +2770,7 @@ async fn keep_conversation(
     // write of it again would only make the next read look at what main holds.
     if s.conversation.as_deref() != Some(ep.episode_id.as_str()) {
         commit_unless_held(store, scope, who.user(), &ep).await?;
-        s.conversation = Some(ep.episode_id);
+        s.conversation = Some(ep.episode_id.into());
     }
     // The PRs it opened or pushed to so far, so what becomes of one finds the session while it is still open.
     crate::session_prs::merge(&mut s.prs, crate::session_prs::links_in(&body));
@@ -3224,7 +3230,7 @@ async fn write_conversation(
     if fs.ended_at.is_some() {
         return Err(refuse(format!("session {id} has ended")));
     }
-    fs.conversation = kept;
+    fs.conversation = kept.map(crate::SharedStr::from);
     put(store, scope, who.user(), fresh);
     Ok(())
 }
@@ -3280,7 +3286,7 @@ pub async fn keep(
     ))
     .await?
     {
-        let kept = s.conversation.clone();
+        let kept = s.conversation.as_deref().map(String::from);
         Box::pin(write_conversation(store, scope, who, id, kept, true)).await?;
     }
     Ok(())
@@ -3873,7 +3879,7 @@ pub async fn revisit(
     ))
     .await?
     {
-        let kept = s.conversation.clone();
+        let kept = s.conversation.as_deref().map(String::from);
         Box::pin(write_conversation(store, scope, who, &id, kept, false)).await?;
     }
     let Some(k) = last else {
@@ -4526,7 +4532,7 @@ pub async fn mark_automated(
         if !dry_run {
             let s = l.session.as_mut().expect("a session");
             let h = s.harness.clone().unwrap_or_default();
-            s.harness = Some(format!("{h}{AUTOMATED}"));
+            s.harness = Some(format!("{h}{AUTOMATED}").into());
             hold(&mut buffer, store, scope, actor, l);
         }
     }
@@ -4618,7 +4624,7 @@ pub async fn end(
     };
     // The transcript given, else the last conversation the session was sent (its episode).
     crate::phases::mark("end: transcript");
-    let pointed = s.conversation.take();
+    let pointed = s.conversation.take().map(String::from);
     // A hook's parts, where it sent them, stitched: the row points at the last alone.
     let parted = match discard || text(args, "transcript").is_some() {
         true => None,
@@ -4655,7 +4661,7 @@ pub async fn end(
     // What its model calls used, from its hook client (the server drops it from anyone else's end).
     // One it can't read costs the session nothing but its usage.
     match crate::session_usage::parse(&args["usage"]) {
-        Ok(Some(u)) => s.usage = Some(u),
+        Ok(Some(u)) => s.usage = Some(Box::new(u)),
         Ok(None) => {}
         Err(e) => eprintln!("sessions {scope}: session {id} ended with usage left out: {e}"),
     }
@@ -4732,18 +4738,21 @@ pub async fn end(
         hold_transcript(store, scope, asker, &l, ep).await?;
         l.episodes.push(kept);
     }
-    l.answer = outcome.map(|o| head(o, MAX_OUTCOME));
+    l.answer = outcome.map(|o| head(o, MAX_OUTCOME).into());
     if reward.is_some() {
         l.reward = reward;
         // What an agent says of its own session is its word, not an outcome ([`SAID`]): an eval's training session's
         // reward is its grader's.
         let said = if split(&l) == Some(TRAIN) { "" } else { SAID };
-        l.reward_reason = Some(format!(
-            "{said}{}",
-            text(args, "reason")
-                .map(|r| head(r, 500))
-                .unwrap_or_default()
-        ));
+        l.reward_reason = Some(
+            format!(
+                "{said}{}",
+                text(args, "reason")
+                    .map(|r| head(r, 500))
+                    .unwrap_or_default()
+            )
+            .into(),
+        );
     }
     // The PRs its agent merged: merged, for this session and the asker's others that opened or pushed to them. Only
     // the repositories with a CI job send what became of a PR (`pr_event`); an agent that merges on the person's
@@ -5206,7 +5215,7 @@ pub async fn judge(
     {
         verdicts["tasks"] = t;
     }
-    fs.verdicts = Some(verdicts.to_string());
+    fs.verdicts = Some(verdicts.to_string().into());
     // Its reward follows the settled outcome, as every sweep keeps it ([`sync_outcome`]).
     sync_outcome(&mut fresh);
     put(store, scope, &fresh.asker.clone(), fresh.clone());
@@ -5279,7 +5288,7 @@ fn sync_outcome(l: &mut Logged) -> bool {
         changed = true;
     }
     if changed {
-        l.session.as_mut().expect("a session").verdicts = Some(v.to_string());
+        l.session.as_mut().expect("a session").verdicts = Some(v.to_string().into());
     }
     if (l.reward.is_none() || judge_rewarded(l)) && l.rating.is_none() {
         let reward = ok.map(|ok| if ok { 1.0 } else { -1.0 });
@@ -5291,9 +5300,9 @@ fn sync_outcome(l: &mut Logged) -> bool {
                 by.unwrap_or("")
             )
         });
-        if l.reward != reward || l.reward_reason != reason {
+        if l.reward != reward || l.reward_reason.as_deref() != reason.as_deref() {
             l.reward = reward;
-            l.reward_reason = reason;
+            l.reward_reason = reason.map(crate::SharedStr::from);
             changed = true;
         }
     }
@@ -5827,7 +5836,7 @@ pub(crate) async fn grade_tasks(
         return Ok(Some(false));
     }
     v["tasks"] = json!({"of": e, "graded": graded, "v": GRADER});
-    fs.verdicts = Some(v.to_string());
+    fs.verdicts = Some(v.to_string().into());
     put(store, scope, &fresh.asker.clone(), fresh);
     Ok(Some(true))
 }
@@ -6525,7 +6534,7 @@ pub async fn outcomes(store: &Store, scope: &Scope) -> Result<Outcomes> {
         }
         o.started += 1;
         *o.by_harness
-            .entry(s.harness.clone().unwrap_or_default())
+            .entry(s.harness.as_deref().unwrap_or_default().to_string())
             .or_default() += 1;
         if s.arm == HOLDOUT {
             o.holdout += 1;
@@ -6713,7 +6722,7 @@ mod tests {
         }
         Logged {
             session: Some(SessionPart {
-                verdicts: Some(v.to_string()),
+                verdicts: Some(v.to_string().into()),
                 ended_at: Some(1),
                 ..Default::default()
             }),
@@ -6754,7 +6763,7 @@ mod tests {
             &[false, false, true],
         );
         l.reward = Some(1.0);
-        l.reward_reason = Some(format!("{}{JUDGE_READ}transcript", crate::qa_log::JUDGED));
+        l.reward_reason = Some(format!("{}{JUDGE_READ}transcript", crate::qa_log::JUDGED).into());
         assert!(sync_outcome(&mut l));
         let v = verdicts_of(&l);
         assert_eq!(v["outcome"], "failed");
@@ -6768,7 +6777,7 @@ mod tests {
         // Nothing settles it: unclear, and no reward of the server's.
         let mut l = session(json!({"outcome": "succeeded"}), &[]);
         l.reward = Some(1.0);
-        l.reward_reason = Some(format!("{}{JUDGE_READ}transcript", crate::qa_log::JUDGED));
+        l.reward_reason = Some(format!("{}{JUDGE_READ}transcript", crate::qa_log::JUDGED).into());
         assert!(sync_outcome(&mut l));
         assert_eq!(verdicts_of(&l)["outcome"], "unclear");
         assert_eq!((l.reward, l.reward_reason.as_deref()), (None, None));

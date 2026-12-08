@@ -68,21 +68,21 @@ impl std::error::Error for Refused {}
 pub struct Logged {
     pub answer_id: String,
     pub asker: String,
-    pub goal: Option<String>,
+    pub goal: Option<SharedStr>,
     /// Shared with the entry's other rows decoded at once (`Pool`): a session's every row repeats it.
     pub question: SharedStr,
-    pub answer: Option<String>,
-    pub rating: Option<String>,
+    pub answer: Option<SharedStr>,
+    pub rating: Option<SharedStr>,
     pub cited: Vec<String>,
     /// The episodes the cited facts come from.
     pub episodes: Vec<String>,
     /// When it was first logged (µs).
     pub asked_at: i64,
     /// `run` for a run's entry (`record_run`); none for an answer.
-    pub kind: Option<String>,
+    pub kind: Option<SharedStr>,
     /// A run's reward, -1 to 1, once its outcome is known (`reward_run`), and why.
     pub reward: Option<f64>,
-    pub reward_reason: Option<String>,
+    pub reward_reason: Option<SharedStr>,
     /// A session's (`kind` `session`, [`crate::sessions`]): what it ran in, its arm, the advice served and
     /// withheld, the conversation so far, when it ended, the judge's verdicts and its transcript's ACL.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,32 +105,35 @@ pub fn internal(l: &Logged) -> bool {
 /// A session's own part of its entry.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct SessionPart {
-    pub harness: Option<String>,
+    pub harness: Option<SharedStr>,
     /// `advice`, or `holdout` (advice routed but withheld, for comparison).
-    pub arm: String,
+    pub arm: SharedStr,
     pub served: Vec<String>,
     pub withheld: Vec<String>,
     /// The episode holding the conversation so far, while the session is open.
     #[serde(skip)]
-    pub conversation: Option<String>,
+    pub conversation: Option<SharedStr>,
     pub ended_at: Option<i64>,
     /// The judge's verdicts as JSON, once judged.
-    pub verdicts: Option<String>,
+    pub verdicts: Option<SharedStr>,
     #[serde(skip)]
     pub acl: Vec<String>,
     /// How it ended, once it has ([`Ended`]; read it with [`SessionPart::ended`]).
-    pub ended_by: Option<String>,
+    pub ended_by: Option<SharedStr>,
     /// The advice ops fired mid-run (`crate::sessions::fire`), each `<kind>:<tool>:<situation>:<op>`.
     #[serde(default)]
     pub fires: Vec<String>,
     /// The branch its writes land on, where its org gives each session one (`session_branches`): made on its
     /// first write, merged into main once it ends ([`crate::sessions::branch_of`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>,
+    pub branch: Option<SharedStr>,
     /// The version of each note it was served: note key → the note document's episode id when served
     /// ([`crate::sessions::judge`] reads that one, not the note as it is now).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub served_versions: BTreeMap<String, String>,
+    ///
+    /// Shared with the session's other rows decoded at once that hold the same (`Pool`): it rarely changes after the
+    /// session's first steps.
+    #[serde(default, skip_serializing_if = "no_versions")]
+    pub served_versions: Arc<BTreeMap<String, String>>,
     /// What each advice lookup in it came to, its newest [`crate::advice_lookups::MAX`]: served, or why not
     /// (`crate::advice_lookups`).
     ///
@@ -145,15 +148,15 @@ pub struct SessionPart {
     /// The harness's own id for the conversation it ran in (`start_session`'s `thread`): the sessions one
     /// conversation was split into (at a compaction, or after it went idle) share it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thread: Option<String>,
+    pub thread: Option<SharedStr>,
     /// Where an eval runs it (`start_session`'s `split`): `train`, which teaches advice by the reward its caller
     /// gives, or `test`, which reads advice and teaches nothing ([`crate::sessions::split`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub split: Option<String>,
+    pub split: Option<SharedStr>,
     /// The repository it ran in, by name, lowercased (`start_session`'s `repo`, [`crate::advice::repo_key`]): a
     /// line of advice learned only from sessions in one repository is served only in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo: Option<String>,
+    pub repo: Option<SharedStr>,
     /// The skills its agent loaded itself (a Claude Code `Skill` call), by name, read from its transcript as it
     /// ended ([`crate::skill_review::uses_in`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -161,7 +164,7 @@ pub struct SessionPart {
     /// What its model calls used, as its hook client read them from the harness's transcript at its end
     /// ([`crate::session_usage`]): none where none was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub usage: Option<crate::session_usage::Usage>,
+    pub usage: Option<Box<crate::session_usage::Usage>>,
     /// The connectors' costly answers its agent read, by connector and tool, counted from its trace as it ended
     /// ([`crate::extract::answers::tally`]): names and counts alone, what Home's connector panel sums.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -170,7 +173,11 @@ pub struct SessionPart {
     /// kinds of task as the decisions model picked it from its first request, a situation's key
     /// (`category/situation`) or a category's slug alone; empty where none fitted. None until asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub topic: Option<String>,
+    pub topic: Option<SharedStr>,
+}
+
+fn no_versions(v: &Arc<BTreeMap<String, String>>) -> bool {
+    v.is_empty()
 }
 
 impl SessionPart {
@@ -278,7 +285,7 @@ pub async fn log(store: &Store, scope: &Scope, who: &Principal, args: &Value) ->
                 scope,
                 who.user(),
                 &Logged {
-                    rating: Some(rating),
+                    rating: Some(rating.into()),
                     ..Arc::unwrap_or_clone(was)
                 },
             )
@@ -301,7 +308,7 @@ async fn checked(
     let mut l = checked_all(store, scope, who, &[args], None)
         .await?
         .remove(0);
-    l.rating = rating;
+    l.rating = rating.map(SharedStr::from);
     Ok(l)
 }
 
@@ -415,9 +422,9 @@ async fn checked_all(
             Logged {
                 answer_id: uuid::Uuid::new_v4().to_string(),
                 asker: who.user().to_string(),
-                goal: f.goal.map(String::from),
+                goal: f.goal.map(SharedStr::from),
                 question: f.question.into(),
-                answer: f.answer.map(String::from),
+                answer: f.answer.map(SharedStr::from),
                 cited: f.cited.into_iter().collect(),
                 episodes: episodes.into_iter().collect(),
                 asked_at: now_micros(),
@@ -802,7 +809,7 @@ pub async fn log_runs(
         if let Some((reward, reason)) = r.reward {
             rewarded.push(Logged {
                 reward: Some(reward),
-                reward_reason: reason.map(String::from),
+                reward_reason: reason.map(SharedStr::from),
                 ..l.clone()
             });
         }
@@ -876,12 +883,12 @@ pub async fn reward_all(
         };
         let rating = match (*person, *r > 0.0) {
             (false, _) => was.rating.clone(),
-            (true, true) => Some("helpful".to_string()),
-            (true, false) => Some("not_helpful".to_string()),
+            (true, true) => Some("helpful".into()),
+            (true, false) => Some("not_helpful".into()),
         };
         let row = Logged {
             reward: Some(*r),
-            reward_reason: reason.map(String::from),
+            reward_reason: reason.map(SharedStr::from),
             rating,
             ..Logged::clone(was)
         };
@@ -985,7 +992,7 @@ pub async fn review(
     }
     let row = Logged {
         reward: Some(reward),
-        reward_reason: Some(format!("{REVIEWED}{reason}")),
+        reward_reason: Some(format!("{REVIEWED}{reason}").into()),
         ..Arc::unwrap_or_clone(was)
     };
     store.write_qa(scope, actor, &row).await?;
@@ -1129,7 +1136,7 @@ pub async fn judged(store: &Store, scope: &Scope, judgements: &[Judgement]) -> R
                 JUDGE,
                 &Logged {
                     reward: j.reward,
-                    reward_reason: Some(j.reason.clone()),
+                    reward_reason: Some(j.reason.as_str().into()),
                     ..Logged::clone(was)
                 },
             )
@@ -1362,6 +1369,11 @@ fn opt_bytes(o: &Option<String>) -> usize {
     o.as_ref().map_or(0, string_bytes)
 }
 
+/// A text a row may share with others ([`Pool`]): its share of the bytes ([`SharedStr::heap_share`]).
+fn shared_bytes(o: &Option<SharedStr>) -> usize {
+    o.as_ref().map_or(0, SharedStr::heap_share)
+}
+
 fn strings_bytes(v: &[String], capacity: usize) -> usize {
     alloc(capacity * std::mem::size_of::<String>()) + v.iter().map(string_bytes).sum::<usize>()
 }
@@ -1373,14 +1385,14 @@ pub fn logged_bytes(l: &Logged) -> usize {
     alloc(16 + std::mem::size_of::<Logged>())
         + string_bytes(&l.answer_id)
         + string_bytes(&l.asker)
-        + opt_bytes(&l.goal)
+        + shared_bytes(&l.goal)
         + l.question.heap_share()
-        + opt_bytes(&l.answer)
-        + opt_bytes(&l.rating)
+        + shared_bytes(&l.answer)
+        + shared_bytes(&l.rating)
         + strings_bytes(&l.cited, l.cited.capacity())
         + strings_bytes(&l.episodes, l.episodes.capacity())
-        + opt_bytes(&l.kind)
-        + opt_bytes(&l.reward_reason)
+        + shared_bytes(&l.kind)
+        + shared_bytes(&l.reward_reason)
         + l.session.as_ref().map_or(0, session_bytes)
 }
 
@@ -1396,27 +1408,37 @@ fn session_bytes(p: &SessionPart) -> usize {
             + opt_bytes(&k.error);
         own.div_ceil(Arc::strong_count(k))
     };
-    opt_bytes(&p.harness)
-        + string_bytes(&p.arm)
+    shared_bytes(&p.harness)
+        + p.arm.heap_share()
         + strings_bytes(&p.served, p.served.capacity())
         + strings_bytes(&p.withheld, p.withheld.capacity())
-        + opt_bytes(&p.conversation)
-        + opt_bytes(&p.verdicts)
+        + shared_bytes(&p.conversation)
+        + shared_bytes(&p.verdicts)
         + strings_bytes(&p.acl, p.acl.capacity())
-        + opt_bytes(&p.ended_by)
+        + shared_bytes(&p.ended_by)
         + strings_bytes(&p.fires, p.fires.capacity())
-        + opt_bytes(&p.branch)
-        + json_bytes(&p.served_versions)
+        + shared_bytes(&p.branch)
+        + versions_bytes(&p.served_versions)
         + alloc(p.lookups.capacity() * std::mem::size_of::<usize>())
         + p.lookups.iter().map(lookup).sum::<usize>()
         + json_bytes(&p.prs)
-        + opt_bytes(&p.thread)
-        + opt_bytes(&p.split)
-        + opt_bytes(&p.repo)
+        + shared_bytes(&p.thread)
+        + shared_bytes(&p.split)
+        + shared_bytes(&p.repo)
         + strings_bytes(&p.skills, p.skills.capacity())
         + json_bytes(&p.usage)
         + json_bytes(&p.answers)
-        + opt_bytes(&p.topic)
+        + shared_bytes(&p.topic)
+}
+
+/// A served-versions map's share of its bytes (one tree node of about 544 bytes per 11 entries, and its text) over the
+/// rows holding it; none for an empty one.
+fn versions_bytes(v: &Arc<BTreeMap<String, String>>) -> usize {
+    match v.is_empty() {
+        true => 0,
+        false => (alloc(40) + v.len().div_ceil(11) * 544 + json_bytes(&**v))
+            .div_ceil(Arc::strong_count(v)),
+    }
 }
 
 /// The rarer parts of a row (a map, PRs, usage) by their serialized length, near enough for what they hold; none
@@ -1564,7 +1586,11 @@ async fn decoded(
 /// Equal values held once by the rows of one decode ([`decoded`]: every batch it decodes, a whole log on a server's
 /// first read or after a rewrite). A session rewrites its row at every step, each row with the question it began with
 /// and every lookup made so far: a long session's rows held the same text and the same lookups again and again (a
-/// production deployment's log: 146k rows of 41k entries, about 4.3 KB a row). Rows of one commit share its id.
+/// production deployment's log: 146k rows of 41k entries, about 4.3 KB a row). Rows of one commit share its id. A
+/// row's other texts (its kind, answer, reward's reason, harness, arm, verdicts, thread, ...) and its served-versions
+/// map are shared by the rows holding the same: an entry's rows repeat them from step to step, and every session row
+/// names its kind and arm. With the entry itself in the allocator's 512-byte class (896 when every text was a
+/// `String`), a 125k-row log held 232 MB decoded rather than 322.
 #[derive(Default)]
 struct Pool {
     /// Each entry's question as last decoded, by its id (hashed): compared rather than hashed, as it may be long.
@@ -1572,6 +1598,8 @@ struct Pool {
     texts: HashSet<SharedStr>,
     /// By when each began and how long it took, then compared whole.
     lookups: HashMap<(i64, u64), Vec<Arc<crate::advice_lookups::Lookup>>>,
+    /// Each served-versions map by its JSON as stored (none, or one that doesn't parse, as the empty map's).
+    versions: HashMap<String, Arc<BTreeMap<String, String>>>,
 }
 
 impl Pool {
@@ -1592,6 +1620,21 @@ impl Pool {
         }
         let new = SharedStr::from(s);
         self.texts.insert(new.clone());
+        new
+    }
+
+    fn opt(&mut self, s: &Option<String>) -> Option<SharedStr> {
+        s.as_deref().map(|s| self.text(s))
+    }
+
+    fn versions(&mut self, json: Option<&str>) -> Arc<BTreeMap<String, String>> {
+        let json = json.unwrap_or_default();
+        if let Some(held) = self.versions.get(json) {
+            return held.clone();
+        }
+        let new: Arc<BTreeMap<String, String>> =
+            Arc::new(serde_json::from_str(json).unwrap_or_default());
+        self.versions.insert(json.to_string(), new.clone());
         new
     }
 
@@ -1679,38 +1722,35 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                 logged: Arc::new(Logged {
                     answer_id: id[i].clone(),
                     asker: asker[i].clone(),
-                    goal: g[i].clone(),
+                    goal: pool.opt(&g[i]),
                     question: pool.question(&id[i], question.value(i)),
-                    answer: answer[i].clone(),
-                    rating: rating[i].clone(),
+                    answer: pool.opt(&answer[i]),
+                    rating: pool.opt(&rating[i]),
                     cited: exact(split_list(&cited[i])),
                     episodes: exact(split_list(&episodes[i])),
                     asked_at: asked[i].unwrap_or_default(),
-                    kind: kind[i].clone(),
+                    kind: pool.opt(&kind[i]),
                     reward: reward[i],
-                    reward_reason: reward_reason[i].clone(),
+                    reward_reason: pool.opt(&reward_reason[i]),
                     updated_at: at,
                     session: (kind[i].as_deref() == Some("session")).then(|| SessionPart {
-                        harness: harness[i].clone(),
-                        arm: arm[i].clone().unwrap_or_else(|| "advice".into()),
+                        harness: pool.opt(&harness[i]),
+                        arm: pool.text(arm[i].as_deref().unwrap_or("advice")),
                         served: exact(served[i].as_deref().map(split_list).unwrap_or_default()),
                         withheld: exact(withheld[i].as_deref().map(split_list).unwrap_or_default()),
-                        conversation: conversation[i].clone(),
+                        conversation: pool.opt(&conversation[i]),
                         ended_at: ended[i],
-                        verdicts: verdicts[i].clone(),
+                        verdicts: pool.opt(&verdicts[i]),
                         acl: exact(acl[i].as_deref().map(split_list).unwrap_or_default()),
-                        ended_by: ended_by[i].clone(),
+                        ended_by: pool.opt(&ended_by[i]),
                         fires: exact(
                             fires[i]
                                 .as_deref()
                                 .and_then(|f| serde_json::from_str(f).ok())
                                 .unwrap_or_default(),
                         ),
-                        branch: branch[i].clone(),
-                        served_versions: served_versions[i]
-                            .as_deref()
-                            .and_then(|v| serde_json::from_str(v).ok())
-                            .unwrap_or_default(),
+                        branch: pool.opt(&branch[i]),
+                        served_versions: pool.versions(served_versions[i].as_deref()),
                         lookups: pool.lookups(
                             lookups[i]
                                 .as_deref()
@@ -1723,9 +1763,9 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                                 .and_then(|v| serde_json::from_str(v).ok())
                                 .unwrap_or_default(),
                         ),
-                        thread: thread[i].clone(),
-                        split: split[i].clone(),
-                        repo: repo[i].clone(),
+                        thread: pool.opt(&thread[i]),
+                        split: pool.opt(&split[i]),
+                        repo: pool.opt(&repo[i]),
                         skills: exact(
                             skills[i]
                                 .as_deref()
@@ -1734,12 +1774,13 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                         ),
                         usage: usage[i]
                             .as_deref()
-                            .and_then(|v| serde_json::from_str(v).ok()),
+                            .and_then(|v| serde_json::from_str(v).ok())
+                            .map(Box::new),
                         answers: answers[i]
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok())
                             .unwrap_or_default(),
-                        topic: topic[i].clone(),
+                        topic: pool.opt(&topic[i]),
                     }),
                 }),
             });
@@ -1905,7 +1946,7 @@ impl Pass {
                     }
                     if let Some((_, _, r, why)) = review {
                         m.reward = Some(*r);
-                        m.reward_reason = Some(why.clone());
+                        m.reward_reason = Some(why.as_str().into());
                     }
                     Arc::new(m)
                 });
@@ -2027,6 +2068,7 @@ impl StoreQaLog for Store {
         };
         let sp =
             |l: &Logged, f: &dyn Fn(&SessionPart) -> Option<String>| l.session.as_ref().and_then(f);
+        let own = |o: &Option<SharedStr>| o.as_deref().map(String::from);
         let before = self.generation(&ns, QA_LOG);
         // Own ends that don't count of sessions that show something: whether a row of each that counts was logged
         // before this append ([`narrows`]), from the log as this server holds it now, before the rows are added.
@@ -2059,10 +2101,10 @@ impl StoreQaLog for Store {
                 ("commit_id", col(&|_| id.clone())),
                 ("answer_id", col(&|l| l.answer_id.clone())),
                 ("asker", col(&|l| l.asker.clone())),
-                ("goal", opt(&|l| l.goal.clone())),
+                ("goal", opt(&|l| own(&l.goal))),
                 ("question", col(&|l| l.question.to_string())),
-                ("answer", opt(&|l| l.answer.clone())),
-                ("rating", opt(&|l| l.rating.clone())),
+                ("answer", opt(&|l| own(&l.answer))),
+                ("rating", opt(&|l| own(&l.rating))),
                 ("cited", col(&|l| l.cited.join(","))),
                 ("episodes", col(&|l| l.episodes.join(","))),
                 ("asked_at", ts(rows.iter().map(|l| Some(l.asked_at)))),
@@ -2076,22 +2118,22 @@ impl StoreQaLog for Store {
                         rows.iter().map(|l| l.reward).collect::<Vec<_>>(),
                     )) as ArrayRef,
                 ),
-                ("reward_reason", opt(&|l| l.reward_reason.clone())),
-                ("kind", opt(&|l| l.kind.clone())),
-                ("harness", opt(&|l| sp(l, &|s| s.harness.clone()))),
-                ("arm", opt(&|l| sp(l, &|s| Some(s.arm.clone())))),
+                ("reward_reason", opt(&|l| own(&l.reward_reason))),
+                ("kind", opt(&|l| own(&l.kind))),
+                ("harness", opt(&|l| sp(l, &|s| own(&s.harness)))),
+                ("arm", opt(&|l| sp(l, &|s| Some(s.arm.to_string())))),
                 ("served", opt(&|l| sp(l, &|s| Some(s.served.join(","))))),
                 ("withheld", opt(&|l| sp(l, &|s| Some(s.withheld.join(","))))),
-                ("conversation", opt(&|l| sp(l, &|s| s.conversation.clone()))),
+                ("conversation", opt(&|l| sp(l, &|s| own(&s.conversation)))),
                 (
                     "ended_at",
                     ts(rows
                         .iter()
                         .map(|l| l.session.as_ref().and_then(|s| s.ended_at))),
                 ),
-                ("verdicts", opt(&|l| sp(l, &|s| s.verdicts.clone()))),
+                ("verdicts", opt(&|l| sp(l, &|s| own(&s.verdicts)))),
                 ("acl", opt(&|l| sp(l, &|s| Some(s.acl.join(","))))),
-                ("ended_by", opt(&|l| sp(l, &|s| s.ended_by.clone()))),
+                ("ended_by", opt(&|l| sp(l, &|s| own(&s.ended_by)))),
                 (
                     "fires",
                     opt(&|l| {
@@ -2101,7 +2143,7 @@ impl StoreQaLog for Store {
                         })
                     }),
                 ),
-                ("branch", opt(&|l| sp(l, &|s| s.branch.clone()))),
+                ("branch", opt(&|l| sp(l, &|s| own(&s.branch)))),
                 (
                     "served_versions",
                     opt(&|l| {
@@ -2130,9 +2172,9 @@ impl StoreQaLog for Store {
                         })
                     }),
                 ),
-                ("thread", opt(&|l| sp(l, &|s| s.thread.clone()))),
-                ("split", opt(&|l| sp(l, &|s| s.split.clone()))),
-                ("repo", opt(&|l| sp(l, &|s| s.repo.clone()))),
+                ("thread", opt(&|l| sp(l, &|s| own(&s.thread)))),
+                ("split", opt(&|l| sp(l, &|s| own(&s.split)))),
+                ("repo", opt(&|l| sp(l, &|s| own(&s.repo)))),
                 (
                     "skills",
                     opt(&|l| {
@@ -2161,7 +2203,7 @@ impl StoreQaLog for Store {
                         })
                     }),
                 ),
-                ("topic", opt(&|l| sp(l, &|s| s.topic.clone()))),
+                ("topic", opt(&|l| sp(l, &|s| own(&s.topic)))),
             ],
             OnConflict::Recommit,
         );

@@ -1379,7 +1379,7 @@ impl Writes<'_> {
                 answer_id: id.clone(),
                 asker: self.actor.to_string(),
                 question: key.into(),
-                answer: Some(why.to_string()),
+                answer: Some(why.into()),
                 cited: facts.iter().map(|f| f.fact_id.clone()).collect(),
                 episodes,
                 asked_at: now_micros(),

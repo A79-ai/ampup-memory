@@ -1168,7 +1168,7 @@ async fn mark(store: &Store, scope: &Scope, person: &str, week: Week, m: &Mark) 
                 answer_id: sent_id(&person, week),
                 asker: person.clone(),
                 question: format!("weekly digest {}", week.label()).into(),
-                answer: Some(serde_json::to_string(m)?),
+                answer: Some(serde_json::to_string(m)?.into()),
                 asked_at: m.first,
                 kind: Some(KIND.into()),
                 ..Default::default()

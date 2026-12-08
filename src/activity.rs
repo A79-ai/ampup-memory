@@ -377,7 +377,7 @@ fn serving<'a>(entries: impl Iterator<Item = &'a Logged>, since: i64) -> Value {
         } else {
             "people"
         };
-        let harness = s.harness.clone().unwrap_or_else(|| "unknown".into());
+        let harness = s.harness.as_deref().unwrap_or("unknown").to_string();
         all.session(l);
         callers.entry(caller).or_default().session(l);
         people.entry(l.asker.clone()).or_default().session(l);

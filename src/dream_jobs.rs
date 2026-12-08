@@ -273,7 +273,7 @@ async fn write(store: &Store, scope: &Scope, job: &Job) -> Result<()> {
                     Mode::Reconcile => "Fact reconciliation",
                 }
                 .into(),
-                answer: Some(serde_json::to_string(job)?),
+                answer: Some(serde_json::to_string(job)?.into()),
                 episodes: job.inputs.iter().map(|i| i.episode_id.clone()).collect(),
                 asked_at: job.created_at,
                 kind: Some(KIND.into()),

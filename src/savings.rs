@@ -180,7 +180,7 @@ fn read(l: &Logged, since: i64) -> Option<(usize, Option<String>, Sess)> {
         _ => 0,
     };
     let kind = kind_of(s).cloned();
-    let usage = s.usage.as_ref();
+    let usage = s.usage.as_deref();
     let priced = usage.map(crate::pricing::cost);
     let corrected = crate::sessions::graded_tasks(l)
         .filter(|(_, g)| !g.is_empty())
