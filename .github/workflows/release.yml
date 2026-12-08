@@ -29,12 +29,13 @@ name: Release
 # Ubuntu 24.04), and ampup-memory-client, what the plugins run, needs only 2.28 (Debian 10, RHEL 8, Ubuntu 20.04 and
 # later): it is built with cargo-zigbuild against glibc 2.28's symbols, and the build fails if it asks for a newer one.
 # Built on the runner like the server, it needed 2.39 and wouldn't start on Debian 12 or Ubuntu 22.04. Intel
-# macOS (13.4 or newer) is built only when its ONNX Runtime can be: ort ships no prebuilt library for Intel Macs, so
-# .github/scripts/onnxruntime-x86_64-apple-darwin.sh builds one from github.com/microsoft/onnxruntime, and that
-# repository answers 404 since 2026-11-18, which failed every release (the publish job needs every build). The Intel
-# build is off until the source is reachable again: put its two matrix entries back (build, and macos-15-intel under
-# verify) and it is cross-compiled on the Apple Silicon runner, checked there under Rosetta and installed on an Intel
-# runner, as before. v0.2.3 is the last release with an Intel macOS build.
+# macOS (13.4 or newer): ort ships no prebuilt ONNX Runtime for Intel Macs, so
+# .github/scripts/onnxruntime-x86_64-apple-darwin.sh builds one from github.com/microsoft/onnxruntime, and the build is
+# cross-compiled on the Apple Silicon runner, checked there under Rosetta and installed on an Intel runner. That
+# repository couldn't be cloned on 2026-11-18 and 19 (v0.2.4, v0.2.5), which failed the whole release, as the publish
+# job needed every build, and the Intel build was turned off (v0.2.3 is the last release with one) until the source
+# was back. Now the Intel build and its install check may fail without stopping the release (continue-on-error): the
+# release then has no Intel macOS archive or wheel, and the run says which job failed.
 #
 # macOS builds are signed with a Developer ID and notarized when the signing secrets are set
 # (.github/scripts/macos-sign.sh names them); without them they're unsigned, and install.sh clears the quarantine
@@ -63,6 +64,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     environment: release # the signing secrets (above)
     timeout-minutes: 180
+    # Intel macOS builds ONNX Runtime from source: its failing never holds the other platforms' release (the header).
+    continue-on-error: ${{ matrix.target == 'x86_64-apple-darwin' }}
     strategy:
       fail-fast: false
       matrix:
@@ -70,8 +73,7 @@ jobs:
           - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04 }
           - { target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
           - { target: aarch64-apple-darwin, runner: macos-15 }
-          # Intel macOS is off while ONNX Runtime's source is unreachable (the header says how to put it back):
-          # - { target: x86_64-apple-darwin, runner: macos-15 }
+          - { target: x86_64-apple-darwin, runner: macos-15 }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: What this release is
@@ -355,24 +357,30 @@ jobs:
         run: |
           prerelease=""
           case "$GITHUB_REF_NAME" in *-v*-*|v*-*) prerelease="--prerelease" ;; esac
+          # The repository's "Latest" release is the server's, what README and install.sh install: a client release,
+          # published after the server's from the same commit, took it. Nothing reads /releases/latest (install.sh
+          # and the plugin's list the releases), so this is the badge alone.
+          latest=""
           case "$GITHUB_REF_NAME" in
-            client-v*) title="ampup-memory-client ${GITHUB_REF_NAME#client-}" ;;
+            client-v*) title="ampup-memory-client ${GITHUB_REF_NAME#client-}"; latest="--latest=false" ;;
             *) title="ampup-memory $GITHUB_REF_NAME" ;;
           esac
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* install.sh --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/* install.sh $prerelease --generate-notes --title "$title"
+            gh release create "$GITHUB_REF_NAME" dist/* install.sh $prerelease $latest --generate-notes --title "$title"
           fi
 
   verify:
     name: Install on ${{ matrix.runner }}
     needs: publish
     runs-on: ${{ matrix.runner }}
+    # As the Intel build may fail (the header), so may its install.
+    continue-on-error: ${{ matrix.runner == 'macos-15-intel' }}
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15] # and macos-15-intel with the Intel build (header)
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
     # As a stranger installs it: install.sh from this tag, downloading from this repository's public releases with
     # no token.
     env:

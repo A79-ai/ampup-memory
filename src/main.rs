@@ -189,10 +189,12 @@ enum Cmd {
     SearchBatch { input: PathBuf, output: PathBuf },
     /// Read service: POST /query, /search, /episode and /mcp
     Serve {
+        /// org, org:<org>, team:<id>, team:<org>/<team> or user:<id>; a number here is the port
+        /// (`serve --local 18999`)
         #[arg(default_value = "org")]
         scope: String,
-        #[arg(default_value_t = 8080)]
-        port: u16,
+        /// The port [default: 8080]
+        port: Option<u16>,
         /// Groups every caller reads as when the service does not identify callers
         groups: Option<String>,
         /// Run on this machine with no cloud and no Docker: tables, index and catalog under DIR
@@ -217,6 +219,9 @@ enum Cmd {
             requires = "local"
         )]
         keyed_port: Option<u16>,
+        /// The port, as PORT names it
+        #[arg(long = "port", value_name = "PORT", conflicts_with = "port")]
+        port_flag: Option<u16>,
     },
     /// What `serve --local` reads by itself, with the credentials already on this machine (no account, no webhook):
     /// `add github OWNER/REPO [--since DATE]` (its issues and pull requests, through GITHUB_TOKEN or `gh auth
@@ -1642,7 +1647,9 @@ fn main() -> Result<()> {
     let _ = memstore::metrics::ALLOCATED.set(jemalloc_allocated);
     #[cfg(not(feature = "dylib"))]
     heap_profile::start();
-    let cli = match front_command(Cli::parse()) {
+    let mut cli = Cli::parse();
+    serve_port(&mut cli.command)?;
+    let cli = match front_command(cli) {
         Ok(cli) => cli,
         Err(done) => return done,
     };
@@ -1699,6 +1706,45 @@ fn main() -> Result<()> {
         memstore::report::failure("exit", e);
     }
     done
+}
+
+/// `serve`'s port, from PORT, --port, or a number where a first-time user puts one: `serve --local 18999` (which
+/// --local would take as its directory) and `serve --local --background 18999` (which would be the scope; no scope
+/// is a number). Afterwards `port` is always set.
+fn serve_port(cmd: &mut Cmd) -> Result<()> {
+    let Cmd::Serve {
+        scope,
+        port,
+        port_flag,
+        local,
+        ..
+    } = cmd
+    else {
+        return Ok(());
+    };
+    let mut named = port.or(*port_flag);
+    let mut take = |n: &str| -> Result<()> {
+        let p: u16 = n.parse()?;
+        anyhow::ensure!(
+            named.is_none(),
+            "{n} is taken as the port, and a port is named already"
+        );
+        named = Some(p);
+        Ok(())
+    };
+    if let Some(dir) = local.as_deref()
+        && dir.parse::<u16>().is_ok()
+        && !std::path::Path::new(dir).is_dir()
+    {
+        take(dir)?;
+        *local = Some("~/.ampup-memory".into());
+    }
+    if scope.parse::<u16>().is_ok() {
+        take(scope)?;
+        *scope = "org".into();
+    }
+    *port = Some(named.unwrap_or(8080));
+    Ok(())
 }
 
 /// The front and its commands (`front`, `connect`, `devices`, `ca`, `personal`): a process of their own that reaches the engine
@@ -2703,7 +2749,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             return memstore::service::background(
                 &dir,
                 scope,
-                *port,
+                port.unwrap_or(8080),
                 groups.as_deref(),
                 *keyed_port,
             )
@@ -2718,7 +2764,14 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
             ..
         } => {
             let groups = groups.as_deref().map_or(vec![], memstore::split_list);
-            return serve_local(dir, *port, Scope::parse(scope)?, groups, *keyed_port).await;
+            return serve_local(
+                dir,
+                port.unwrap_or(8080),
+                Scope::parse(scope)?,
+                groups,
+                *keyed_port,
+            )
+            .await;
         }
         Cmd::Service(c) => {
             return match c {
@@ -3837,7 +3890,7 @@ async fn run(cmd: Cmd, direct: bool) -> Result<()> {
                 "--local is served before a catalog is opened"
             );
             memstore::server::serve_with(
-                port,
+                port.unwrap_or(8080),
                 Scope::parse(&scope)?,
                 groups,
                 memstore::server::Options {
