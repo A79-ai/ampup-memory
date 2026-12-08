@@ -1182,9 +1182,23 @@ function Files({
 }
 
 /** The sessions that used it, newest first. */
-/** The sessions that used the skill; each one the reader may read opens its trace (`onTrace`). */
+/** The sessions that used the skill the reader may read (their own; an admin, everyone's): memstore names the rest
+ * by none of their words, and they're left out. */
+const yoursToRead = (d: Pick<Detail, "uses">) =>
+  (d.uses?.sessions ?? []).filter((u) => u.task != null);
+
+/** The sessions that used the skill the reader may read, each opening its trace (`onTrace`). */
 function Sessions({ d, onTrace }: { d: Detail; onTrace: (id: string) => void }) {
-  const rows = d.uses?.sessions ?? [];
+  const rows = yoursToRead(d);
+  if (!rows.length && (d.uses?.sessions.length ?? 0) > 0)
+    return (
+      <div className="card rs-pad">
+        <Empty icon="clock" title="None of your sessions used it yet">
+          Others' sessions used it; you see your own here, and an admin sees
+          everyone's.
+        </Empty>
+      </div>
+    );
   if (!rows.length)
     return (
       <div className="card rs-pad">
@@ -1210,28 +1224,20 @@ function Sessions({ d, onTrace }: { d: Detail; onTrace: (id: string) => void }) 
           {rows.map((u) => (
             <tr key={u.id}>
               <td>
-                {u.person ? (
-                  <span className="rs-person">
-                    <i className="rs-avatar">{initials(u.person)}</i>
-                    {u.mine ? "You" : u.person}
-                  </span>
-                ) : (
-                  <span className="muted">Someone in the org</span>
-                )}
+                <span className="rs-person">
+                  <i className="rs-avatar">{initials(u.person ?? "")}</i>
+                  {u.mine ? "You" : u.person}
+                </span>
               </td>
               <td className="rs-task">
-                {u.task ? (
-                  <button
-                    type="button"
-                    className="lr-title-link rs-session-link"
-                    title="Open its trace"
-                    onClick={() => onTrace(u.id)}
-                  >
-                    {u.task}
-                  </button>
-                ) : (
-                  <span className="muted">Not shown to you</span>
-                )}
+                <button
+                  type="button"
+                  className="lr-title-link rs-session-link"
+                  title="Open its trace"
+                  onClick={() => onTrace(u.id)}
+                >
+                  {u.task}
+                </button>
               </td>
               <td>
                 <span
@@ -1378,7 +1384,7 @@ function SkillPage({
       </div>
     );
   const p = d.proposal;
-  const sessions = d.uses?.sessions.length ?? d.graded.uses;
+  const sessions = d.uses ? yoursToRead(d).length : d.graded.uses;
   return (
     <div className="rs-page">
       <button type="button" className="ap-link ad-back" onClick={onBack}>
