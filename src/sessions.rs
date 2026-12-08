@@ -4789,36 +4789,87 @@ pub async fn end(
             .into(),
         );
     }
-    // The PRs its agent merged: merged, for this session and the asker's others that opened or pushed to them. Only
-    // the repositories with a CI job send what became of a PR (`pr_event`); an agent that merges on the person's
-    // word shows it in the transcript.
-    let merges = transcript
-        .as_deref()
-        .map(crate::session_prs::merges_in)
-        .unwrap_or_default();
+    // What its transcript shows became of PRs, for this session and the asker's others that opened or pushed to
+    // them. Only the repositories with a CI job send what became of a PR (`pr_event`); an agent that merges on the
+    // person's word shows it in the transcript: a merge it ran, a state a view showed, a branch it landed with git.
+    let t = transcript.as_deref().unwrap_or_default();
+    let merges = crate::session_prs::merges_in(t);
+    let states = crate::session_prs::states_in(t);
+    let landed = crate::session_prs::landed_in(t);
     // The asker's own sessions only, all a merge reads (`repo_of`, `reach`): not a copy of the whole log.
     crate::phases::mark("end: merges");
-    let others = match merges.is_empty() {
+    let others = match merges.is_empty() && states.is_empty() && landed.is_empty() {
         true => vec![],
         false => list_where(store, scope, |l| l.asker == asker).await?,
     };
-    let event = crate::session_prs::Event {
-        kind: "merged".into(),
-        at: now_micros(),
+    let s = l.session.as_mut().expect("a session");
+    // The repository of the PR this session linked by number `n`, when it linked one in a single repository.
+    let own = |n: u64| {
+        let mut repos: Vec<String> = s
+            .prs
+            .iter()
+            .filter(|p| p.number == Some(n))
+            .map(|p| p.repo.to_ascii_lowercase())
+            .collect();
+        repos.sort();
+        repos.dedup();
+        match repos.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        }
+    };
+    let mut found: Vec<(String, u64, &str)> = vec![];
+    for (repo, n) in merges {
+        if let Some(repo) = repo
+            .or_else(|| own(n))
+            .or_else(|| repo_of(&others, asker, n))
+        {
+            found.push((repo, n, "merged"));
+        }
+    }
+    // A view that named no repository viewed the PR of the directory the agent was in: only this session's own PR of
+    // that number is surely the one.
+    for (repo, n, kind) in states {
+        if let Some(repo) = repo.or_else(|| own(n)) {
+            found.push((repo, n, kind));
+        }
+    }
+    let at = now_micros();
+    let event = |kind: &str| crate::session_prs::Event {
+        kind: kind.into(),
+        at,
         by: None,
     };
-    let merged: Vec<(String, u64)> = merges
-        .into_iter()
-        .filter_map(|(repo, n)| Some((repo.or_else(|| repo_of(&others, asker, n))?, n)))
-        .collect();
-    let s = l.session.as_mut().expect("a session");
-    for (repo, n) in &merged {
+    // A branch landed with git: this session's PRs on it, and through their numbers the asker's others'.
+    for (repo, branch) in &landed {
+        for p in s.prs.iter_mut().filter(|p| {
+            p.repo.eq_ignore_ascii_case(repo) && p.branch.as_deref() == Some(branch.as_str())
+        }) {
+            crate::session_prs::note(p, event("merged"));
+            if let Some(n) = p.number {
+                found.push((p.repo.clone(), n, "merged"));
+            }
+        }
+    }
+    // Each PR once; one merged is merged, whatever else a view showed of it.
+    let mut outcomes: Vec<(String, u64, &str)> = vec![];
+    for (repo, n, kind) in found {
+        match outcomes
+            .iter_mut()
+            .find(|(r, m, _)| *m == n && r.eq_ignore_ascii_case(&repo))
+        {
+            Some(o) if kind == "merged" => o.2 = kind,
+            Some(_) => {}
+            None => outcomes.push((repo, n, kind)),
+        }
+    }
+    for (repo, n, kind) in &outcomes {
         for p in s.prs.iter_mut().filter(|p| p.is(repo, *n, None)) {
-            crate::session_prs::note(p, event.clone());
+            crate::session_prs::note(p, event(kind));
         }
     }
     put(store, scope, asker, l.clone());
-    for (repo, n) in &merged {
+    for (repo, n, kind) in &outcomes {
         let reached = reach(
             store,
             scope,
@@ -4827,11 +4878,11 @@ pub async fn end(
             repo,
             *n,
             None,
-            &event,
+            &event(kind),
             Some(&id),
         );
         eprintln!(
-            "sessions {scope}: {repo}#{n} merged in session {id}: {reached} other sessions of {asker}"
+            "sessions {scope}: {repo}#{n} {kind} in session {id}: {reached} other sessions of {asker}"
         );
     }
     Ok(l)
