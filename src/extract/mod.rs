@@ -1485,6 +1485,13 @@ impl Extractor {
                 _ => replace = true,
             }
         }
+        // Where the work asks for it, a reply the training log kept to this very request ([`train_log::Ctx::replays`]):
+        // asked once, it isn't paid for again after a restart.
+        if let Some(t) = train_log::replayed(&self.backend, &self.model, &body.to_string()).await
+            && usable(&t)
+        {
+            return Ok((t, true));
+        }
         // An org past its allowance or its expiry asks no model: what this call was for waits (the refusal isn't
         // a `Refused`, so nothing is given up for it) until the month turns or the allowance is raised.
         model_gate()?;

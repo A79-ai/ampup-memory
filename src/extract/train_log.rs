@@ -160,6 +160,8 @@ struct Inner {
     also: Mutex<Vec<String>>,
     /// The lines a routing call asks about, by key ([`Ctx::routing`]).
     lines: Option<Lines>,
+    /// Whether a request this log kept a usable reply to is answered from it ([`Ctx::replays`]).
+    replay: bool,
 }
 
 /// What a routing call asks of each line: `ask` and then the line's text, each question named `line<i>` for the
@@ -201,7 +203,19 @@ impl Ctx {
             calls: Mutex::new(vec![]),
             also: Mutex::new(vec![]),
             lines: None,
+            replay: false,
         }))
+    }
+
+    /// The same work, its requests answered from this log where it kept a usable reply to the very same request in the
+    /// same scope ([`replayed`]): for work a restart would otherwise pay for again (a learn's reflections, which are
+    /// kept nowhere else that a reader could reach). A record is kept only while what it read is (its markers), so a
+    /// reply read from a forgotten run is never replayed.
+    pub fn replays(mut self) -> Ctx {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.replay = true;
+        }
+        self
     }
 
     /// Routing work: a decisions model asked of lines (an index of kinds of task) whether `ask`, followed by each
@@ -224,6 +238,7 @@ impl Ctx {
                 ask: ask.to_string(),
                 keys,
             }),
+            replay: false,
         }))
     }
 
@@ -346,6 +361,30 @@ fn by_line_key(body: &Value, ask: &str, keys: &[String]) -> Option<Value> {
     }
     b.as_object_mut()?.insert("ask".into(), json!(ask));
     Some(b)
+}
+
+/// The reply this log kept to the request `body` (as sent to `backend`'s `model`) asked inside the [`Ctx`] under way,
+/// where that work replays ([`Ctx::replays`]): a whole reply its caller could use. None anywhere else, where the log
+/// keeps none, or when it can't be read in time.
+pub(crate) async fn replayed(backend: &str, model: &str, body: &str) -> Option<String> {
+    let sink = SINK.as_ref()?;
+    let ctx = CTX.try_with(Ctx::clone).ok().filter(|c| c.0.replay)?;
+    let org = ctx.0.org.as_deref()?;
+    let id = id_of(&ctx.0.scope, backend, model, body);
+    let at = key(org, ctx.0.role, &id, "record.json");
+    let read = sink.op.read(&at);
+    let b = tokio::time::timeout(std::time::Duration::from_secs(WRITE_SECS), read)
+        .await
+        .ok()?
+        .ok()?;
+    let v: Value = serde_json::from_slice(&b.to_vec()).ok()?;
+    let whole = matches!(
+        v["finish"].as_str(),
+        Some("stop" | "end_turn" | "stop_sequence")
+    );
+    (v["usable"] == true && whole && v["scope"].as_str() == Some(ctx.0.scope.as_str()))
+        .then(|| v["reply"].as_str().map(String::from))
+        .flatten()
 }
 
 /// Logs one call made inside a [`Ctx`]; one made outside any isn't logged.

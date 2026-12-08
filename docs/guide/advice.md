@@ -159,6 +159,17 @@ Rules that matter:
 - **On its own.** Where an org's or team's admins set `advice: true`, `serve` learns every `AMPUP_MEMORY_ADVICE_SECS`
   (600) once `AMPUP_MEMORY_ADVICE_MIN_NEW` (10) new rewarded runs are in. `serve --local` learns in its own scope
   without the setting. `AMPUP_MEMORY_ADVICE_LEARN=off` stops the timer; `AMPUP_MEMORY_ADVICE=off` stops learning.
+- **Refusals don't stop a learn.** A sort batch the model refuses (a content filter, a reply with no JSON) is set
+  aside, its run ids logged, and the learn goes on. Those runs are sorted at the next learn in a batch of their own;
+  refused again, each alone; refused again alone, a run is parked (with why, in the map) and sorted again only by a
+  resort. More than 4 batches refused one after another stop the learn as before, setting none aside. A note refused
+  3 times for the same runs waits until they change. A refused link keeps the links as they were. An API that is down still
+  stops the learn. Each learn logs one line of what it set aside and parked; `advice_status` counts parked runs.
+- **A restart doesn't start a learn over.** A learn commits as it goes: the map after each sort batch, then each
+  note as it is written, the map marked unfinished until the end. After a restart the timer picks the learn up at its
+  next round, however few runs are new, and skips what was done: sorted runs, notes written from the same runs, links
+  made from the same situations. Where the training log keeps the scope's calls, reflections are read back from it
+  rather than asked for again.
 - **By hand.** `ampup-memory advice <scope> [--acl …] [--min-wrong N] [--local DIR]`, or `/admin {"op":
   "learn_advice", "org", "team"?}` on a server. The admin op learns from every rewarded run not sorted yet, read as
   the log is now (the server that learns may not be the one the runs were recorded on), and learns again, up to 5
