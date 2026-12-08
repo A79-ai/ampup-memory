@@ -489,49 +489,110 @@ async fn list(sink: &Sink, prefix: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// The markers of `org` (every org with `None`), for the sweep.
-pub async fn markers(org: Option<&str>) -> Result<Vec<Marker>> {
+/// The markers of `org` (every org with `None`), for the sweep, read one at a time as they are listed
+/// ([`Markers::next`]). Only the orgs' marker directories are listed, not the calls' records and outcomes beside them,
+/// and nothing listed is kept: a log of millions of objects once held every path and then every marker for the whole
+/// sweep, which on a large log outlasted the hour between sweeps.
+pub async fn markers(org: Option<&str>) -> Result<Markers> {
     let sink = sink()?;
-    let prefix = match org {
+    let orgs = match org {
         Some(o) => {
             crate::check_name("org", o)?;
-            format!("{RECIPE}/{o}/{BY}/")
+            vec![o.to_string()]
         }
-        None => format!("{RECIPE}/"),
+        None => {
+            // `v1/<org>/`, one level down.
+            let top = format!("{RECIPE}/");
+            let mut orgs = vec![];
+            let mut it = sink
+                .op
+                .lister_with(&top)
+                .await
+                .with_context(|| format!("list {top}"))?;
+            while let Some(e) = it.try_next().await? {
+                let p: Vec<&str> = e.path().split('/').collect();
+                if e.metadata().is_dir() && p.len() == 3 && !p[1].is_empty() {
+                    orgs.push(p[1].to_string());
+                }
+            }
+            orgs
+        }
     };
-    let mut out = vec![];
-    for path in list(sink, &prefix).await? {
-        // v1/<org>/_by/<scope>/<kind>/<ref>/<role>.<call>
-        let p: Vec<&str> = path.split('/').collect();
-        if p.len() != 7 || p[2] != BY {
-            continue;
+    Ok(Markers {
+        sink,
+        orgs: orgs.into_iter(),
+        listing: None,
+    })
+}
+
+/// The markers still to read: what [`markers`] lists, an org at a time.
+pub struct Markers {
+    sink: &'static Sink,
+    /// The orgs not yet listed.
+    orgs: std::vec::IntoIter<String>,
+    /// The listing of the org under way.
+    listing: Option<opendal::Lister>,
+}
+
+impl Markers {
+    /// The next marker, or `None` when every org's are read. A marker whose body can't be read or names no scope is
+    /// passed over.
+    pub async fn next(&mut self) -> Result<Option<Marker>> {
+        loop {
+            let Some(it) = self.listing.as_mut() else {
+                let Some(org) = self.orgs.next() else {
+                    return Ok(None);
+                };
+                let prefix = format!("{RECIPE}/{org}/{BY}/");
+                let it = self
+                    .sink
+                    .op
+                    .lister_with(&prefix)
+                    .recursive(true)
+                    .await
+                    .with_context(|| format!("list {prefix}"))?;
+                self.listing = Some(it);
+                continue;
+            };
+            let Some(e) = it.try_next().await? else {
+                self.listing = None;
+                continue;
+            };
+            if !e.metadata().is_file() {
+                continue;
+            }
+            let path = e.path();
+            // v1/<org>/_by/<scope>/<kind>/<ref>/<role>.<call>
+            let p: Vec<&str> = path.split('/').collect();
+            if p.len() != 7 || p[2] != BY {
+                continue;
+            }
+            let Some((role, call)) = p[6].split_once('.') else {
+                continue;
+            };
+            let body: Value = match self.sink.op.read(path).await {
+                Ok(b) => serde_json::from_slice(&b.to_vec()).unwrap_or_default(),
+                Err(_) => continue,
+            };
+            let Some(scope) = body["scope"].as_str().and_then(|s| Scope::parse(s).ok()) else {
+                continue;
+            };
+            return Ok(Some(Marker {
+                org: p[1].to_string(),
+                scope,
+                kind: p[4].to_string(),
+                id: p[5].to_string(),
+                role: role.to_string(),
+                call: call.to_string(),
+                acl: body["acl"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| a.as_str().map(String::from))
+                    .collect(),
+            }));
         }
-        let Some((role, call)) = p[6].split_once('.') else {
-            continue;
-        };
-        let body: Value = match sink.op.read(&path).await {
-            Ok(b) => serde_json::from_slice(&b.to_vec()).unwrap_or_default(),
-            Err(_) => continue,
-        };
-        let Some(scope) = body["scope"].as_str().and_then(|s| Scope::parse(s).ok()) else {
-            continue;
-        };
-        out.push(Marker {
-            org: p[1].to_string(),
-            scope,
-            kind: p[4].to_string(),
-            id: p[5].to_string(),
-            role: role.to_string(),
-            call: call.to_string(),
-            acl: body["acl"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|a| a.as_str().map(String::from))
-                .collect(),
-        });
     }
-    Ok(out)
 }
 
 /// Removes a call: its directory (record and outcomes) and the marker `m`. The call's other markers, under what else it
