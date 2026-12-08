@@ -133,7 +133,7 @@ root-cause analysis on the OpenTelemetry demo shop, with faults injected through
 | OpenViking given the practice runs | 7.9% | +1.6 [−2.4, +6.3] ‡ | 11 / 7 | $0.0256 |
 | Mem0 Platform given the practice runs | 8.3% | +2.0 [−1.2, +5.5] ‡ | 13 / 8 | not measured |
 
-‡ Not run beside its baseline, so not a like-for-like comparison. OpenViking given the practice runs: different sessions (2026-10-22-full-orca-arms vs 2026-11-04-orca-openviking-runs-f1, 2026-11-04-orca-openviking-runs-f2). Mem0 Platform given the practice runs: ran 15 days later (Nov 6 vs Oct 22), through claude -p at medium effort instead of OpenRouter, and 134 of 293 tasks hit the 1-hour timeout.
+‡ Not run beside its baseline, so not a like-for-like comparison. OpenViking given the practice runs: different sessions. Mem0 Platform given the practice runs: ran 15 days later (Nov 6 vs Oct 22), through claude -p at medium effort instead of OpenRouter, and 134 of 293 tasks hit the 1-hour timeout.
 <!-- generated:end orca-bench-arms -->
 
 - **Invented root causes.** 28.5% of reports with no memory, 7.1% with notes.
@@ -164,7 +164,7 @@ root-cause analysis on the OpenTelemetry demo shop, with faults injected through
 | Haiku with notes vs Haiku alone | 12.9% | 55.3% | +42.4 [+28.2, +56.3] | 60 / 4 | $0.0288 → $0.021 |
 | Haiku with notes vs Sonnet 5.5 alone | 40.2% | 55.3% | +15.2 [−3.1, +32.6] ‡ | 42 / 22 | $0.517 → $0.021 |
 
-‡ Not run beside its baseline, so not a like-for-like comparison. Haiku with notes vs Sonnet 5.5 alone: different sessions (orca-bench/runs/sonnet-arms-1 (2026-10-16), re-judged 2026-10-21 vs 2026-10-21-mini-orca-passages-split).
+‡ Not run beside its baseline, so not a like-for-like comparison. Haiku with notes vs Sonnet 5.5 alone: different sessions.
 <!-- generated:end orca-bench-larger -->
 
 **Caveats.**
@@ -270,7 +270,7 @@ session, over the requests both scored.
 | Sonnet 5.5 with notes vs Opus 5.5 reading the files | 90.8% | 87.9% | −2.9 [−6.4, +0.4] ‡ | 25 / 38 | $0.287 → $0.0886 |
 | Learned notes vs the compiled procedures they started from | 62.9% | 72.3% | +9.4 [+5.2, +13.5] ‡ | 77 / 32 | $0.00741 → $0.0096 |
 
-‡ Not run beside its baseline, so not a like-for-like comparison. Haiku with notes vs Sonnet 5.5 reading the files: different sessions (sonnet-test-480 vs main-test-480). Sonnet 5.5 with notes vs Opus 5.5 reading the files: different sessions (opus-test-480 vs sonnet-climb-test-480). Learned notes vs the compiled procedures they started from: 90 of the 480 round-4 tasks ran in climb-test-check-r4, the procedures arm in climb-test-check; the other 390 share climb-test-rest.
+‡ Not run beside its baseline, so not a like-for-like comparison. Haiku with notes vs Sonnet 5.5 reading the files: different sessions. Sonnet 5.5 with notes vs Opus 5.5 reading the files: different sessions. Learned notes vs the compiled procedures they started from: 90 of the 480 tasks ran in separate sessions for the two arms; the other 390 shared one session.
 <!-- generated:end dolphinbench-larger -->
 
   Claude Sonnet 5.5 reading the files cost 15.9× what Haiku with notes cost per task.
@@ -345,7 +345,7 @@ Its data is CC BY-NC 4.0, so no task content is copied here.
 | SQL + OpenViking given the practice runs | 61.8% | +4.2 [+0.6, +7.9] ‡ | 27 / 13 |  |  | $0.00726 |
 | SQL + OpenViking search | 57.3% | −0.3 [−4.2, +3.6] ‡ | 21 / 22 |  |  | $0.00564 |
 
-‡ Not run beside its baseline, so not a like-for-like comparison. SQL + Mem0 Platform given the practice runs: different sessions (advice-haiku-held vs mem0-held-or). SQL + OpenViking given the practice runs: different sessions (advice-haiku-held vs openviking-held). SQL + OpenViking search: different sessions (advice-haiku-held vs openviking-held).
+‡ Not run beside its baseline, so not a like-for-like comparison. SQL + Mem0 Platform given the practice runs: different sessions. SQL + OpenViking given the practice runs: different sessions. SQL + OpenViking search: different sessions.
 <!-- generated:end crmarena-pro-arms -->
 
 - **Cost.** The notes arm cost 49.6% less per question than SQL only. Its cost is the answering agent's alone.
@@ -359,7 +359,7 @@ Its data is CC BY-NC 4.0, so no task content is copied here.
 | Haiku with notes vs Opus 5.5 alone | 67.3% | 76.7% | +9.4 [+5.2, +13.6] ‡ | 42 / 11 | $0.067 → $0.00333 |
 | Sonnet 5.5 with notes vs Sonnet 5.5 alone | 67.6% | 78.2% | +10.6 [+6.4, +14.8] ‡ | 45 / 10 | $0.0459 → $0.0399 |
 
-‡ Not run beside its baseline, so not a like-for-like comparison. Haiku with notes vs Sonnet 5.5 alone: different sessions (sonnet-sub-held vs advice-haiku-held); different connection (Claude Code subscription (claude -p) vs OpenRouter API). Haiku with notes vs Opus 5.5 alone: different sessions (opus-sub-held vs advice-haiku-held); different connection (Claude Code subscription (claude -p) vs OpenRouter API). Sonnet 5.5 with notes vs Sonnet 5.5 alone: different sessions (sonnet-sub-held vs sonnet-sub-advice-held).
+‡ Not run beside its baseline, so not a like-for-like comparison. Haiku with notes vs Sonnet 5.5 alone: different sessions; different connection (Claude Code subscription (claude -p) vs OpenRouter API). Haiku with notes vs Opus 5.5 alone: different sessions; different connection (Claude Code subscription (claude -p) vs OpenRouter API). Sonnet 5.5 with notes vs Sonnet 5.5 alone: different sessions.
 <!-- generated:end crmarena-pro-larger -->
 
 **Caveats.**
@@ -426,7 +426,7 @@ heat, cool, clean and place objects in a house the agent can only read about.
 | Mem0 Platform given the training runs | 89.6% | +10.4 [+4.5, +17.0] ‡ | 16 / 2 |  | $0.00633 |
 | OpenViking given the training runs | 86.6% | +7.5 [+2.2, +13.3] ‡ | 13 / 3 |  | $0.0076 |
 
-‡ Not run beside its baseline, so not a like-for-like comparison. Mem0 Platform given the training runs: different sessions (2026-10-31-frozen vs 2026-11-06-mem0-runs-openrouter). OpenViking given the training runs: different sessions (2026-10-31-frozen vs 2026-11-04-openviking-runs).
+‡ Not run beside its baseline, so not a like-for-like comparison. Mem0 Platform given the training runs: different sessions. OpenViking given the training runs: different sessions.
 <!-- generated:end alfworld-arms -->
 
 - **Against search over the same runs.** AmpUp Memory advice scored +14.9 [+6.6, +24.2] over searching the training
@@ -442,7 +442,7 @@ heat, cool, clean and place objects in a house the agent can only read about.
 | OpenViking, with its own learning | 82.8% | −9.0 [−17.5, −1.5] | 3 / 15 | $0.0106 |
 | Mem0 Platform given the training runs | 97.0% | +5.2 [+1.4, +9.6] ‡ | 10 / 3 | $0.00767 |
 
-‡ Not run beside its baseline, so not a like-for-like comparison. Mem0 Platform given the training runs: different sessions (2026-11-04-openviking-learned vs 2026-11-06-mem0-runs).
+‡ Not run beside its baseline, so not a like-for-like comparison. Mem0 Platform given the training runs: different sessions.
 <!-- generated:end alfworld-claude-p -->
 
   There, Mem0 (97.0%) and AmpUp Memory (97.8%) are within noise of each other. Claude Sonnet 5.5 alone solved 99.3%
@@ -532,7 +532,7 @@ Its repository states no license, so nothing is copied here.
 | Sonnet 5.5 alone vs Haiku with notes, 217 issues | 30.6% | 35.5% | +4.8 [+0.5, +9.2] ‡ | 29 / 13 | $0.025 → $0.178 |
 | Sonnet 5.5 alone vs Haiku with notes, all 354 | 36.2% | 40.7% | +4.5 [+1.4, +7.6] ‡ | 37 / 15 | $0.0226 → $0.163 |
 
-‡ Not run beside its baseline, so not a like-for-like comparison. Sonnet 5.5 alone vs Haiku with notes, 217 issues: different sessions (2026-10-22-full-swe-arms vs 2026-10-22-full-swe-sonnet-sub); different connection (OpenRouter API vs Claude Code subscription (claude -p)). Sonnet 5.5 alone vs Haiku with notes, all 354: different sessions (2026-10-22-full-swe-arms vs 2026-10-22-full-swe-sonnet-sub); different connection (OpenRouter API vs Claude Code subscription (claude -p)).
+‡ Not run beside its baseline, so not a like-for-like comparison. Sonnet 5.5 alone vs Haiku with notes, 217 issues: different sessions; different connection (OpenRouter API vs Claude Code subscription (claude -p)). Sonnet 5.5 alone vs Haiku with notes, all 354: different sessions; different connection (OpenRouter API vs Claude Code subscription (claude -p)).
 <!-- generated:end swe-context-bench-larger -->
 
 **Caveats.**
