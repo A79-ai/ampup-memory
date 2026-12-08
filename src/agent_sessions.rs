@@ -18,6 +18,10 @@
 //!   model found none fitted.
 //! - Left out: sessions ended discarded or empty, and an eval's split sessions. A program's (`automated`) and a
 //!   backfilled past one are listed, marked.
+//! - **Worth a look** (`insights`) are the window's kinds of task that stand out, over every row it holds (not the
+//!   narrowed ones, as `kinds`): the costliest at the median, the one that goes wrong most, and one whose sessions
+//!   were handed no advice. A situation first, else its kind; none for a kind with fewer than [`INSIGHT_MIN`]
+//!   sessions saying so, or that stands out by less than [`COSTLIER`] or [`WORSE`]. Counts alone: the page words them.
 
 use std::collections::BTreeMap;
 
@@ -40,6 +44,12 @@ const TITLE: usize = 200;
 /// The longest search text.
 const Q_MAX: usize = 200;
 const DAY_MICROS: i64 = 86_400_000_000;
+/// The fewest sessions saying so before a kind of task is named as worth a look.
+const INSIGHT_MIN: usize = 3;
+/// How many times the median session a kind's median must cost to be named the costliest.
+const COSTLIER: f64 = 1.5;
+/// How far under the window's share that went well a kind's share must fall to be named.
+const WORSE: f64 = 0.15;
 
 /// One conversation: its parts, oldest first.
 struct Row<'a> {
@@ -259,6 +269,123 @@ fn model_cost(model: &str, m: &ModelUsage) -> Option<f64> {
     all.then_some(c)
 }
 
+/// What a kind of task's sessions came to, for [`insights`].
+#[derive(Default)]
+struct Kind {
+    sessions: usize,
+    /// What each priced session cost.
+    costs: Vec<f64>,
+    with_outcome: usize,
+    went_well: usize,
+    /// Sessions not held out, and of those, the ones handed advice.
+    offered: usize,
+    advised: usize,
+}
+
+fn median(v: &mut [f64]) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    Some(match n % 2 {
+        1 => v[n / 2],
+        _ => (v[n / 2 - 1] + v[n / 2]) / 2.0,
+    })
+}
+
+/// The window's kinds of task worth a look (see the module's notes), each `{type, kind, ...counts}`: `cost` (its
+/// median against the window's), `went_wrong` (how many went well against the window's share) and `no_advice`.
+fn insights(
+    rows: &[Row],
+    topics: &crate::advice::Topics,
+    named: &dyn Fn(&str) -> Value,
+) -> Vec<Value> {
+    // By situation, and by its kind of task (a situation's key is `<kind>/<situation>`).
+    let mut situations: BTreeMap<&str, Kind> = BTreeMap::new();
+    let mut categories: BTreeMap<&str, Kind> = BTreeMap::new();
+    let mut costs = vec![];
+    let (mut with_outcome, mut went_well) = (0usize, 0usize);
+    for r in rows {
+        let cost = r
+            .usage()
+            .as_ref()
+            .map(priced)
+            .and_then(|(c, all)| all.then_some(c));
+        let ok = r.outcome().0;
+        costs.extend(cost);
+        if let Some(ok) = ok {
+            with_outcome += 1;
+            went_well += ok as usize;
+        }
+        let Some(k) = r.kind(topics).filter(|k| !k.is_empty()) else {
+            continue;
+        };
+        let mut levels = vec![&mut categories];
+        let category = match k.split_once('/') {
+            Some((c, _)) => {
+                levels.push(&mut situations);
+                c
+            }
+            None => k,
+        };
+        for (i, level) in levels.into_iter().enumerate() {
+            let e = level.entry(if i == 0 { category } else { k }).or_default();
+            e.sessions += 1;
+            e.costs.extend(cost);
+            if let Some(ok) = ok {
+                e.with_outcome += 1;
+                e.went_well += ok as usize;
+            }
+            if !r.holdout() {
+                e.offered += 1;
+                e.advised += !r.notes().is_empty() as usize;
+            }
+        }
+    }
+    let overall = median(&mut costs);
+    let rate = (with_outcome >= INSIGHT_MIN).then(|| went_well as f64 / with_outcome as f64);
+    let mut out = vec![];
+    // Each kind of insight from the situations, else from the kinds of task.
+    for level in [&mut situations, &mut categories] {
+        if out.iter().all(|i: &Value| i["type"] != "cost")
+            && let Some(m) = overall.filter(|m| *m > 0.0)
+            && let Some((k, med, n)) = level
+                .iter_mut()
+                .filter(|(_, e)| e.costs.len() >= INSIGHT_MIN)
+                .filter_map(|(k, e)| Some((*k, median(&mut e.costs)?, e.costs.len())))
+                .filter(|(_, med, _)| *med >= COSTLIER * m)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            out.push(json!({"type": "cost", "kind": named(k), "priced": n,
+                            "median_usd": med, "overall_median_usd": m}));
+        }
+        if out.iter().all(|i: &Value| i["type"] != "went_wrong")
+            && let Some(rate) = rate
+            && let Some((k, e)) = level
+                .iter()
+                .filter(|(_, e)| e.with_outcome >= INSIGHT_MIN)
+                .filter(|(_, e)| (e.went_well as f64 / e.with_outcome as f64) <= rate - WORSE)
+                .min_by(|a, b| {
+                    let r = |e: &Kind| e.went_well as f64 / e.with_outcome as f64;
+                    r(a.1).total_cmp(&r(b.1))
+                })
+        {
+            out.push(json!({"type": "went_wrong", "kind": named(k), "with_outcome": e.with_outcome,
+                            "went_well": e.went_well, "overall": {"with_outcome": with_outcome, "went_well": went_well}}));
+        }
+        if out.iter().all(|i: &Value| i["type"] != "no_advice")
+            && let Some((k, e)) = level
+                .iter()
+                .filter(|(_, e)| e.offered >= INSIGHT_MIN && e.advised == 0)
+                .max_by_key(|(_, e)| e.offered)
+        {
+            out.push(json!({"type": "no_advice", "kind": named(k), "sessions": e.offered}));
+        }
+    }
+    out
+}
+
 /// The answer to `/browse {op: "agent_sessions", harness, days?, q?, outcome?, arm?, kind?, limit?, after?}` for
 /// `reader`'s own sessions.
 pub async fn run(
@@ -359,6 +486,8 @@ pub async fn run(
             v
         })
         .collect();
+
+    let insights = insights(&rows, &topics, &named);
 
     let rows: Vec<Row> = rows
         .into_iter()
@@ -521,6 +650,7 @@ pub async fn run(
         },
         "by_day": by_day,
         "kinds": kinds,
+        "insights": insights,
         "rows": listed,
         "next": next,
     }))

@@ -14,7 +14,16 @@ import { useChoice, useOption } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
 import { noteName } from "./Trace";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
-import { StatTiles, TraceTable, type AgentRow, type Day, type Named, type Totals } from "./traceStats";
+import {
+  Insights,
+  StatTiles,
+  TraceTable,
+  type AgentRow,
+  type Day,
+  type Insight,
+  type Named,
+  type Totals,
+} from "./traceStats";
 import {
   FilterSection,
   ListBar,
@@ -57,6 +66,8 @@ type Answer = {
   by_day?: Day[];
   /** The kinds of task over the window, most sessions first. */
   kinds?: (Named & { sessions: number })[];
+  /** The kinds of task that stand out over the window (a server before it sent none). */
+  insights?: Insight[];
   rows: AgentRow[];
   next: string | null;
 };
@@ -390,7 +401,7 @@ export function Traces({
           <p className="ap-muted">{lede}</p>
         </div>
       </header>
-      {mine && names && !names.length ? (
+      {mine && names && !names.length && !named ? (
         <p className="ap-pad ap-muted">
           No sessions of yours yet. They show here once an agent with AmpUp Memory's hooks ends one.
         </p>
@@ -473,6 +484,7 @@ export function Traces({
             </SortFilter>
           </ListBar>
           <StatTiles totals={own.answer!.totals} days={own.answer!.days} byDay={own.answer!.by_day!} />
+          <Insights list={own.answer!.insights ?? []} onTopic={(k) => setKind(k)} />
           <section className="trs-list" aria-label="Sessions">
             {own.raw?.length ? (
               <TraceTable rows={own.raw} onTrace={onTrace} />
