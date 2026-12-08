@@ -11730,6 +11730,7 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "dream_now",
     "forget_user",
     "forget_source",
+    "forget_repo_seeds",
     "export_org",
     "purge_retracted",
     "retention",
@@ -13894,6 +13895,54 @@ async fn directory_change(
             Ok(done)
         });
         return deleting.await.context("the delete stopped")?;
+    }
+    if req["op"] == "forget_repo_seeds" {
+        // What repository seeding (removed) left in one scope, deleted for good: each person's copy of a repository's
+        // docs and pull requests, and the advice notes seeded from them (`crate::advice::repo_seed_leftovers`). A dry
+        // run unless `dry_run` is false: it answers how much would go. An org's admins in their own org, the operator
+        // anywhere, as `forget_source`.
+        let actor = Actor {
+            user: who.user().to_string(),
+            superuser,
+            via: via.clone(),
+            owner: false,
+            file_keys: Default::default(),
+        };
+        let org = req["org"]
+            .as_str()
+            .ok_or_else(|| Invalid("which org?".into()))?
+            .to_string();
+        let team = req["team"].as_str().map(String::from);
+        let dry_run = req["dry_run"] != false;
+        crate::offboard::may_delete_in(&store, &actor, &org).await?;
+        let scope = match team.as_deref() {
+            Some(t) => Scope::team(&org, t)?,
+            None => Scope::org(&org)?,
+        };
+        let (targets, found) = crate::advice::repo_seed_leftovers(&store, &scope).await?;
+        if targets.is_empty() {
+            return Ok(json!({"scope": scope.to_string(), "dry_run": dry_run, "found": found}));
+        }
+        let done = crate::offboard::forget_sources(
+            &store,
+            &actor,
+            &org,
+            team.as_deref(),
+            &targets,
+            "repository seeding",
+            dry_run,
+        )
+        .await?;
+        if !dry_run {
+            eprintln!(
+                "forget_repo_seeds in org {org} team {team:?} by {}: {found} {done}",
+                actor.user
+            );
+            renew_store_without(state, &scope);
+        }
+        return Ok(
+            json!({"scope": scope.to_string(), "dry_run": dry_run, "found": found, "done": done}),
+        );
     }
     if req["op"] == "forget_user"
         || req["op"] == "export_org"

@@ -4424,6 +4424,13 @@ pub async fn purge_retracted(store: &Store, actor: &Actor, org: &str) -> Result<
     Ok(json!({"org": org, "purged": total}))
 }
 
+/// Whether `actor` may delete what `org` holds ([`forget_sources`]'s check): an org admin in their own org, the operator
+/// anywhere. For a caller that must look before it names what to delete.
+pub async fn may_delete_in(store: &Store, actor: &Actor, org: &str) -> Result<()> {
+    let dir = Directory::load(store).await?;
+    may_manage(&dir, actor, org, "delete sources")
+}
+
 /// `forget_source`: delete for good every episode of one scope (`org`, or its `team`) that `targets` name by source (an
 /// exact source, or a source prefix), as an import undone: the episodes and their bodies, every fact citing any of them
 /// and what was drawn from them ([`Erasure`]), the scope's search indexes, and every version of each record (one a
