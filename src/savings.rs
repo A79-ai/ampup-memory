@@ -153,6 +153,16 @@ fn state(share: f64, holdout: usize) -> &'static str {
     }
 }
 
+/// A session's kind of task: the first team situation it was routed, the note it was served or, held out, the one
+/// it was withheld. A person's own notes are served in both arms, so they never name it. None where none was routed.
+pub(crate) fn kind_of(s: &crate::qa_log::SessionPart) -> Option<&String> {
+    let team = |k: &&String| !k.starts_with("mine:");
+    match s.arm.as_str() {
+        crate::sessions::HOLDOUT => s.withheld.iter().find(team),
+        _ => s.served.iter().find(team),
+    }
+}
+
 /// `l` as the comparison reads it: its arm (0 advice, 1 holdout), kind and figures; none for a session that isn't
 /// one a person ran and ended in the window.
 fn read(l: &Logged, since: i64) -> Option<(usize, Option<String>, Sess)> {
@@ -169,13 +179,7 @@ fn read(l: &Logged, since: i64) -> Option<(usize, Option<String>, Sess)> {
         crate::sessions::HOLDOUT => 1,
         _ => 0,
     };
-    // A person's own notes are served in both arms: the kind is the team's situation routed.
-    let team = |k: &&String| !k.starts_with("mine:");
-    let kind = match arm {
-        1 => s.withheld.iter().find(team),
-        _ => s.served.iter().find(team),
-    }
-    .cloned();
+    let kind = kind_of(s).cloned();
     let usage = s.usage.as_ref();
     let priced = usage.map(crate::pricing::cost);
     let corrected = crate::sessions::graded_tasks(l)

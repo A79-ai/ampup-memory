@@ -1956,6 +1956,33 @@ fn task_runs(l: &crate::qa_log::Logged, body: &str, graded: &[(usize, usize, boo
         .collect()
 }
 
+/// Each team situation's key, as a session's `served` and `withheld` name it, with its (category, situation) names:
+/// a key merged into another names the one it went into. Empty where the team has no map yet.
+pub(crate) async fn situation_names(
+    session: &Session,
+    store: &Store,
+    who: &Principal,
+) -> Result<HashMap<String, (String, String)>> {
+    let Some(map) = read_map(session, store, who, &Space::team()).await? else {
+        return Ok(HashMap::new());
+    };
+    let mut names: HashMap<String, (String, String)> = map
+        .categories
+        .iter()
+        .flat_map(|(c, cat)| {
+            cat.situations
+                .keys()
+                .map(move |s| (key(c, s), (c.clone(), s.clone())))
+        })
+        .collect();
+    for (from, m) in &map.merged {
+        if let Some(n) = names.get(&m.into).cloned() {
+            names.entry(from.clone()).or_insert(n);
+        }
+    }
+    Ok(names)
+}
+
 /// The map as `who` may read it, if any.
 async fn read_map(
     session: &Session,

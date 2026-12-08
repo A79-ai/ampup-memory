@@ -1,0 +1,510 @@
+//! One agent's sessions as a list: `/browse {op: "agent_sessions", harness}`, Studio's page for `sessions/<agent>`.
+//!
+//! A row per conversation the reader had with that agent (a harness ends a session at a compaction or when idle and
+//! opens the next for the same conversation: those parts share a `thread` and make one row), newest first, with
+//! what it was about, how it went and what it cost; and over the whole window the rows match, a day-by-day count and
+//! the totals the page's boxes show.
+//!
+//! - **Whose.** The reader's own sessions alone, whoever reads: each row carries what its person asked.
+//! - **Usage is a part's own.** A hook sends a part's usage from where that part began ([`crate::session_usage`]),
+//!   so a row's is the sum of its parts'. Only Claude Code's transcripts carry usage, and a part ended without its
+//!   hook has none: a row's cost is null where none of its parts sent any, or where a model in it has no list price
+//!   (`priced` false). The totals' cost is the priced rows' (`priced` of `with_usage`).
+//! - **How it went** is the latest part's settled outcome ([`crate::sessions::settled`]): what became of its pull
+//!   requests, else the person's rating, else how they answered its requests. None where nothing says.
+//! - **Kind of task** is the first team situation its first part was routed ([`crate::savings::kind_of`]), named
+//!   as the team's advice map names it. None where none was routed.
+//! - Left out: sessions ended discarded or empty, and an eval's split sessions. A program's (`automated`) and a
+//!   backfilled past one are listed, marked.
+
+use std::collections::{BTreeMap, HashMap};
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use crate::browse::{Reader, bad};
+use crate::qa_log::Logged;
+use crate::session_usage::{ModelUsage, Usage};
+use crate::{Session, Store, now_micros};
+
+/// The days a window may span.
+pub const MAX_DAYS: u64 = 365;
+/// Rows on a page, unless the request asks for fewer or more.
+const PAGE: usize = 50;
+/// The most rows a page holds.
+const PAGE_MAX: usize = 200;
+/// The longest title a row carries, in characters.
+const TITLE: usize = 200;
+/// The longest search text.
+const Q_MAX: usize = 200;
+const DAY_MICROS: i64 = 86_400_000_000;
+
+/// One conversation: its parts, oldest first.
+struct Row<'a> {
+    parts: Vec<&'a Logged>,
+}
+
+impl<'a> Row<'a> {
+    fn first(&self) -> &'a Logged {
+        self.parts[0]
+    }
+
+    fn title(&self) -> String {
+        let t = self
+            .parts
+            .iter()
+            .find_map(|p| {
+                p.goal
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|g| !g.is_empty())
+                    .or(Some(p.question.trim()).filter(|q| !q.is_empty()))
+            })
+            .unwrap_or_default();
+        let mut out: String = t.chars().take(TITLE).collect();
+        if t.chars().count() > TITLE {
+            out.push('…');
+        }
+        out
+    }
+
+    /// The latest settled outcome among its parts, and what settled it.
+    fn outcome(&self) -> (Option<bool>, Option<&'static str>) {
+        self.parts
+            .iter()
+            .rev()
+            .map(|p| crate::sessions::settled(p))
+            .find(|(ok, _)| ok.is_some())
+            .unwrap_or((None, None))
+    }
+
+    /// Whether a part is still open.
+    fn running(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| p.session.as_ref().is_some_and(|s| s.ended_at.is_none()))
+    }
+
+    /// Its parts' usage summed; none where no part sent any.
+    fn usage(&self) -> Option<Usage> {
+        let mut sent = self
+            .parts
+            .iter()
+            .filter_map(|p| p.session.as_ref()?.usage.as_ref())
+            .peekable();
+        sent.peek()?;
+        let mut all = Usage::default();
+        for u in sent {
+            all.tool_calls = all.tool_calls.saturating_add(u.tool_calls);
+            for (m, x) in &u.models {
+                let e = all.models.entry(m.clone()).or_default();
+                e.input = e.input.saturating_add(x.input);
+                e.cache_write = e.cache_write.saturating_add(x.cache_write);
+                e.cache_read = e.cache_read.saturating_add(x.cache_read);
+                e.output = e.output.saturating_add(x.output);
+                e.calls = e.calls.saturating_add(x.calls);
+            }
+        }
+        Some(all)
+    }
+
+    fn holdout(&self) -> bool {
+        self.first()
+            .session
+            .as_ref()
+            .is_some_and(|s| s.arm == crate::sessions::HOLDOUT)
+    }
+
+    fn kind(&self) -> Option<&'a String> {
+        crate::savings::kind_of(self.first().session.as_ref()?)
+    }
+
+    /// The team notes its parts were served (or, held out, withheld), each once, in the order they came.
+    fn notes(&self) -> Vec<&'a String> {
+        let mut out: Vec<&String> = vec![];
+        for p in &self.parts {
+            let Some(s) = p.session.as_ref() else {
+                continue;
+            };
+            let list = match s.arm == crate::sessions::HOLDOUT {
+                true => &s.withheld,
+                false => &s.served,
+            };
+            for k in list.iter().filter(|k| !k.starts_with("mine:")) {
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// What a request narrows the rows to.
+struct Narrow {
+    q: Option<String>,
+    outcome: Option<String>,
+    arm: Option<String>,
+    kind: Option<String>,
+}
+
+impl Narrow {
+    fn of(req: &Value) -> Result<Self> {
+        let text = |k: &str, max: usize| -> Result<Option<String>> {
+            match &req[k] {
+                Value::Null => Ok(None),
+                Value::String(s) if s.trim().is_empty() => Ok(None),
+                Value::String(s) if s.chars().count() <= max => Ok(Some(s.trim().to_string())),
+                _ => Err(bad(format!("{k} is text, at most {max} characters"))),
+            }
+        };
+        let one_of = |k: &str, allowed: &[&str]| -> Result<Option<String>> {
+            match text(k, 40)? {
+                Some(v) if allowed.contains(&v.as_str()) => Ok(Some(v)),
+                Some(_) => Err(bad(format!("{k} is one of {}", allowed.join(", ")))),
+                None => Ok(None),
+            }
+        };
+        Ok(Narrow {
+            q: text("q", Q_MAX)?.map(|q| q.to_lowercase()),
+            outcome: one_of("outcome", &["went_well", "went_wrong", "none", "running"])?,
+            arm: one_of("arm", &["advice", "holdout"])?,
+            kind: text("kind", 1024)?,
+        })
+    }
+
+    fn keeps(&self, r: &Row, names: &HashMap<String, (String, String)>) -> bool {
+        if let Some(q) = &self.q {
+            let kind = r.kind().and_then(|k| names.get(k));
+            let hay = [
+                Some(r.title()),
+                r.first().session.as_ref().and_then(|s| s.repo.clone()),
+                kind.map(|(c, s)| format!("{c} {s}")),
+            ];
+            if !hay
+                .iter()
+                .flatten()
+                .any(|h| h.to_lowercase().contains(q.as_str()))
+            {
+                return false;
+            }
+        }
+        if let Some(o) = &self.outcome {
+            let ok = r.outcome().0;
+            let keep = match o.as_str() {
+                "went_well" => ok == Some(true),
+                "went_wrong" => ok == Some(false),
+                "running" => r.running(),
+                _ => ok.is_none() && !r.running(),
+            };
+            if !keep {
+                return false;
+            }
+        }
+        if let Some(a) = &self.arm
+            && (a == "holdout") != r.holdout()
+        {
+            return false;
+        }
+        if let Some(k) = &self.kind
+            && r.kind() != Some(k)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Whether part `l` is one of `harness`'s sessions the list shows: a session of that agent (its harness's first
+/// part: `claude-code:sdk` is Claude Code's), asked something, not ended discarded, not an eval's.
+fn shown(l: &Logged, harness: &str) -> bool {
+    let Some(s) = l.session.as_ref() else {
+        return false;
+    };
+    s.harness
+        .as_deref()
+        .is_some_and(|h| h.split(':').next() == Some(harness))
+        && !crate::sessions::discarded(l)
+        && crate::sessions::split(l).is_none()
+        && (!l.question.trim().is_empty() || l.goal.is_some() || !l.episodes.is_empty())
+}
+
+/// What `usage` cost at list price, and whether every model in it has one.
+fn priced(usage: &Usage) -> (f64, bool) {
+    crate::pricing::cost(usage)
+}
+
+fn model_cost(model: &str, m: &ModelUsage) -> Option<f64> {
+    let one = Usage {
+        models: BTreeMap::from([(model.to_string(), *m)]),
+        tool_calls: 0,
+    };
+    let (c, all) = priced(&one);
+    all.then_some(c)
+}
+
+/// The answer to `/browse {op: "agent_sessions", harness, days?, q?, outcome?, arm?, kind?, limit?, after?}` for
+/// `reader`'s own sessions.
+pub async fn run(
+    store: &Store,
+    session: &Session,
+    reader: Reader<'_>,
+    req: &Value,
+) -> Result<Value> {
+    let harness = req["harness"]
+        .as_str()
+        .filter(|h| {
+            !h.is_empty()
+                && h.len() <= 40
+                && h.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        })
+        .ok_or_else(|| bad("harness is an agent's name, as its sessions folder names it"))?;
+    let days = match &req["days"] {
+        Value::Null => 30,
+        v => v
+            .as_u64()
+            .filter(|d| (1..=MAX_DAYS).contains(d))
+            .ok_or_else(|| bad("days is a whole number of days, 1 to 365"))?,
+    };
+    let limit = req["limit"]
+        .as_u64()
+        .map_or(PAGE, |n| n as usize)
+        .clamp(1, PAGE_MAX);
+    // The last row a page showed, `<asked_at>:<id>`: the next page carries on past it.
+    let after: Option<(i64, String)> = match &req["after"] {
+        Value::Null => None,
+        v => Some(
+            v.as_str()
+                .and_then(|a| a.split_once(':'))
+                .and_then(|(t, id)| Some((t.parse().ok()?, id.to_string())))
+                .ok_or_else(|| bad("after is the `next` a page gave"))?,
+        ),
+    };
+    let narrow = Narrow::of(req)?;
+    let who = reader.who;
+    let me = crate::auth::acl::norm_id(who.user());
+    let scope = session.scope();
+    let now = now_micros();
+    let today = now.div_euclid(DAY_MICROS) * DAY_MICROS;
+    let first_day = today - (days as i64 - 1) * DAY_MICROS;
+    let since = first_day;
+
+    let log = crate::sessions::list(store, scope).await?;
+    // The reader's own parts of this agent's sessions, by conversation.
+    let mut by: BTreeMap<String, Vec<&Logged>> = BTreeMap::new();
+    for l in log.iter().map(|l| &**l) {
+        if crate::auth::acl::norm_id(&l.asker) != me || !shown(l, harness) {
+            continue;
+        }
+        let key = l
+            .session
+            .as_ref()
+            .and_then(|s| s.thread.clone())
+            .unwrap_or_else(|| l.answer_id.clone());
+        by.entry(key).or_default().push(l);
+    }
+    let mut rows: Vec<Row> = by
+        .into_values()
+        .map(|mut parts| {
+            parts.sort_by(|a, b| (a.asked_at, &a.answer_id).cmp(&(b.asked_at, &b.answer_id)));
+            Row { parts }
+        })
+        .filter(|r| r.first().asked_at >= since)
+        .collect();
+    rows.sort_by(|a, b| {
+        (b.first().asked_at, &b.first().answer_id).cmp(&(a.first().asked_at, &a.first().answer_id))
+    });
+
+    let names = crate::advice::situation_names(session, store, who).await?;
+    let named = |k: &String| {
+        let (c, s) = names
+            .get(k)
+            .cloned()
+            .unwrap_or_else(|| (String::new(), k.clone()));
+        json!({"key": k, "category": c, "situation": s})
+    };
+
+    // The kinds over the whole window (a filter's options stay put as the rows narrow).
+    let mut kinds: BTreeMap<&String, usize> = BTreeMap::new();
+    for r in &rows {
+        if let Some(k) = r.kind() {
+            *kinds.entry(k).or_default() += 1;
+        }
+    }
+    let mut kinds: Vec<(&String, usize)> = kinds.into_iter().collect();
+    kinds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let kinds: Vec<Value> = kinds
+        .into_iter()
+        .map(|(k, n)| {
+            let mut v = named(k);
+            v["sessions"] = json!(n);
+            v
+        })
+        .collect();
+
+    let rows: Vec<Row> = rows
+        .into_iter()
+        .filter(|r| narrow.keeps(r, &names))
+        .collect();
+
+    // Totals and the days, over every row the narrowing kept.
+    #[derive(Default, Clone)]
+    struct Day {
+        sessions: u64,
+        with_outcome: u64,
+        went_well: u64,
+        with_usage: u64,
+        /// Of `with_usage`, those every model of which has a list price: `cost` is theirs.
+        priced: u64,
+        cost: f64,
+        tool_calls: u64,
+    }
+    let n_days = days as usize;
+    let mut each = vec![Day::default(); n_days];
+    let mut total = Day::default();
+    let (mut tokens, mut turns) = (0u64, 0u64);
+    // Per arm: sessions, with an outcome, went well.
+    let mut arms = [[0u64; 3]; 2];
+    for r in &rows {
+        let i = ((r.first().asked_at - first_day).div_euclid(DAY_MICROS))
+            .clamp(0, n_days as i64 - 1) as usize;
+        let ok = r.outcome().0;
+        let usage = r.usage();
+        let cost = usage.as_ref().map(priced);
+        for d in [&mut each[i], &mut total] {
+            d.sessions += 1;
+            if let Some(ok) = ok {
+                d.with_outcome += 1;
+                d.went_well += ok as u64;
+            }
+            if let (Some(u), Some((c, all))) = (&usage, cost) {
+                d.with_usage += 1;
+                d.tool_calls += u.tool_calls;
+                if all {
+                    d.priced += 1;
+                    d.cost += c;
+                }
+            }
+        }
+        if let Some(u) = &usage {
+            tokens = tokens.saturating_add(u.tokens());
+            turns = turns.saturating_add(u.calls());
+        }
+        // The arms as the savings report counts them: a person's ended sessions only.
+        if !crate::sessions::automated(r.first())
+            && !crate::sessions::backfilled(r.first())
+            && !r.running()
+        {
+            let a = &mut arms[r.holdout() as usize];
+            a[0] += 1;
+            if let Some(ok) = ok {
+                a[1] += 1;
+                a[2] += ok as u64;
+            }
+        }
+    }
+    let by_day: Vec<Value> = each
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let day = chrono::DateTime::from_timestamp_micros(first_day + i as i64 * DAY_MICROS)
+                .map(|t| t.format("%Y-%m-%d").to_string());
+            json!({"day": day, "sessions": d.sessions, "with_outcome": d.with_outcome,
+                   "went_well": d.went_well, "with_usage": d.with_usage, "priced": d.priced,
+                   "cost_usd": (d.priced > 0).then_some(d.cost), "tool_calls": d.tool_calls})
+        })
+        .collect();
+    let arm = |a: [u64; 3]| json!({"sessions": a[0], "with_outcome": a[1], "went_well": a[2]});
+
+    // The page.
+    let start = match &after {
+        None => 0,
+        Some((t, id)) => rows
+            .iter()
+            .position(|r| (r.first().asked_at, &r.first().answer_id) < (*t, id))
+            .unwrap_or(rows.len()),
+    };
+    let page: Vec<&Row> = rows.iter().skip(start).take(limit).collect();
+    let next = (start + page.len() < rows.len())
+        .then(|| {
+            page.last()
+                .map(|r| format!("{}:{}", r.first().asked_at, r.first().answer_id))
+        })
+        .flatten();
+    let notes = crate::browse::hook_notes(store, session, who, harness).await?;
+    let listed: Vec<Value> = page
+        .iter()
+        .map(|r| {
+            let f = r.first();
+            let s = f.session.as_ref();
+            let (ok, by) = r.outcome();
+            let usage = r.usage();
+            // A cost only where every model in it has a list price: a part-priced sum would read low.
+            let (cost, all) = usage.as_ref().map(priced).unzip();
+            let cost = cost.zip(all).and_then(|(c, all)| all.then_some(c));
+            let thread = s.and_then(|s| s.thread.clone());
+            let models: serde_json::Map<String, Value> = usage
+                .iter()
+                .flat_map(|u| &u.models)
+                .map(|(m, x)| {
+                    (
+                        m.clone(),
+                        json!({"input": x.input, "cache_write": x.cache_write, "cache_read": x.cache_read,
+                               "output": x.output, "calls": x.calls, "cost_usd": model_cost(m, x)}),
+                    )
+                })
+                .collect();
+            let last = r.parts.last().expect("a part");
+            json!({
+                "id": f.answer_id,
+                "thread": thread,
+                "episode_id": thread.as_ref().and_then(|t| notes.get(t)),
+                "title": r.title(),
+                "asked_at": f.asked_at,
+                "ended_at": last.session.as_ref().and_then(|s| s.ended_at),
+                "parts": r.parts.len(),
+                "repo": s.and_then(|s| s.repo.clone()),
+                "harness": s.and_then(|s| s.harness.clone()),
+                "automated": crate::sessions::automated(f),
+                "backfilled": crate::sessions::backfilled(f),
+                "running": r.running(),
+                "arm": if r.holdout() { "holdout" } else { "advice" },
+                "kind": r.kind().map(named),
+                "notes": r.notes().into_iter().map(named).collect::<Vec<_>>(),
+                "outcome": match ok { Some(true) => "went_well", Some(false) => "went_wrong", None => "none" },
+                "outcome_by": by,
+                "prs": r.parts.iter().filter_map(|p| p.session.as_ref()).map(|s| s.prs.len()).sum::<usize>(),
+                "tool_calls": usage.as_ref().map(|u| u.tool_calls),
+                "turns": usage.as_ref().map(|u| u.calls()),
+                "tokens": usage.as_ref().map(|u| u.tokens()),
+                "cost_usd": cost,
+                "priced": all,
+                "models": usage.is_some().then_some(models),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "harness": harness,
+        "days": days,
+        "of": "you",
+        "priced_as": crate::pricing::PRICED_AS,
+        "totals": {
+            "sessions": total.sessions,
+            "with_outcome": total.with_outcome,
+            "went_well": total.went_well,
+            "with_usage": total.with_usage,
+            "priced": total.priced,
+            "cost_usd": (total.priced > 0).then_some(total.cost),
+            "tokens": tokens,
+            "turns": turns,
+            "tool_calls": total.tool_calls,
+            "advice": arm(arms[0]),
+            "holdout": arm(arms[1]),
+        },
+        "by_day": by_day,
+        "kinds": kinds,
+        "rows": listed,
+        "next": next,
+    }))
+}
