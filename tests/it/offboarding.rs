@@ -2987,6 +2987,39 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         |r| r.as_ref().is_some_and(|r| r.contains("xqteamgone")),
     )
     .await;
+    // A lens of t1's read ike's note in initech: its fact lives in initech, tagged for t1 (`Store::commit_lens_extracted`).
+    let initech = Scope::org("initech").unwrap();
+    let ike_org = remember(s, "?org=initech", &ike, "xqikeorg owner note").await;
+    let mut lensed = Fact::new("deal:xqteamlens", "owner", "xqteamlens");
+    lensed.source_episodes = vec![ike_org.as_str().into()];
+    lensed.tags.push("lens-t1".into());
+    let read = memstore::Extraction {
+        episode_id: ike_org.clone(),
+        extractor: "lens:t1_notes@v1".into(),
+        facts: 1,
+        tokens: None,
+        usd: None,
+    };
+    store
+        .commit_lens_extracted(&initech, "t1_notes@v1", "test", &[lensed], &[read], None)
+        .await
+        .unwrap();
+    let t1_lens = memstore::Principal::new("ike@initech.com", &["t1"]).with_lens("lens-t1");
+    let lens_read = async || -> usize {
+        store
+            .read(&initech, &t1_lens, None)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|f| f.is_lens())
+            .count()
+    };
+    assert_eq!(
+        lens_read().await,
+        1,
+        "t1's lens reader didn't read its fact"
+    );
+    assert!(!in_files("xqteamlens").is_empty());
     let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "start_session",
         "arguments": {"context": "xqheldteam deploy the t1 api"}}});
     let (status, held) = post(&format!("{s}/mcp?org=initech&team=t1"), &ike, &call).await;
@@ -3074,6 +3107,27 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
     for t in ["xqteamgone", "xqheldteam"] {
         assert!(in_files(t).is_empty(), "{t}: {:?}", in_files(t));
     }
+    // The old t1's lens fact went with it: the t1 made again, whose lens tag is the same, reads none of it, and
+    // the org's next purge takes it out of every file, ike's own note staying.
+    let t0 = Instant::now();
+    while lens_read().await != 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "t1 made again reads the old t1's lens fact"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let (ok, out, err) = memstore(&home, &["org", "purge", "initech"]);
+    assert!(ok, "{out}{err}");
+    assert!(
+        in_files("xqteamlens").is_empty(),
+        "{:?}",
+        in_files("xqteamlens")
+    );
+    assert!(
+        !in_files("xqikeorg").is_empty(),
+        "the purge took ike's note"
+    );
     // The new t1 remembers from here, and keeps it through the ledger's compaction below.
     let kept = remember(s, "?org=initech&team=t1", &ike, "xqteamnew the new t1 note").await;
     until(
