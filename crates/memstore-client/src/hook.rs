@@ -629,10 +629,18 @@ impl Client {
 
     /// `get_advice` as the hooks call it, on `/mcp/hook`: the server takes the arguments that keep or record what
     /// the call carries (`event`, `decide`, `remembered`, `keep`, `max_chars`) there only, never on the `/mcp` an
-    /// agent's host calls. A server from before that route answers 404 (or 405): it is asked on `/mcp` instead.
+    /// agent's host calls.
     async fn hook_advice(&self, args: Value) -> Result<String> {
         self.unless_capped("get_advice")?;
-        let call = tool_call("get_advice", &args);
+        self.hook_tool("get_advice", args).await
+    }
+
+    /// Tool `name` as the hooks call it, on `/mcp/hook`, where the server knows the call for a hook's and not an
+    /// agent's: a `get_advice` that may keep what it carries, a `search_memory` that is recall served unasked (not
+    /// counted as what an agent asked for, `crate::fact_reuse` on the server). A server from before that route
+    /// answers 404 (or 405): it is asked on `/mcp` instead.
+    async fn hook_tool(&self, name: &str, args: Value) -> Result<String> {
+        let call = tool_call(name, &args);
         let v = match self.post(HOOK_MCP, &call).await {
             Err(e)
                 if [": 404", ": 405"]
@@ -643,8 +651,8 @@ impl Client {
             }
             v => v?,
         };
-        self.capped_in("get_advice", &v)?;
-        self.capped_by("get_advice", tool_answer("get_advice", &v))
+        self.capped_in(name, &v)?;
+        self.capped_by(name, tool_answer(name, &v))
     }
 
     /// A client for where an outbox item was going (its server, org, team and scope), signed in with that
@@ -4441,7 +4449,7 @@ fn head_and_tail(text: &str, max: usize, head: usize) -> String {
     format!("{first}\n[… {left} characters left out …]\n{last}")
 }
 
-/// Where the hooks call `get_advice` ([`Client::hook_advice`]).
+/// Where the hooks call `get_advice` and recall with `search_memory` ([`Client::hook_tool`]).
 const HOOK_MCP: &str = "/mcp/hook";
 
 /// `get_advice` in the session this harness opened. A session the server says has ended, or isn't
@@ -5798,8 +5806,9 @@ async fn recall(
     // Facts as JSON, never the compact text: that quotes what others wrote, and a hook's context goes into
     // every prompt unasked. The facts alone, or {hits, passages, note}; a server that answers something else
     // (an error) adds nothing.
+    // On the hooks' route: the server counts it as recall, not as a search the agent made.
     let text = client
-        .tool(
+        .hook_tool(
             "search_memory",
             json!({"query": query, "k": RECALL, "max_chars": max.max(1_000), "format": "json",
                    "judge": judge}),
