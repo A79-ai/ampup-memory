@@ -158,29 +158,32 @@ pub async fn run(
     }
     let full = full_kept(store, session, reader, &want, limit, days).await?;
     crate::phases::mark("lessons read");
-    let matching: Vec<&Value> = full
+    let matching: Vec<&Lesson> = full
         .lessons
         .iter()
-        .filter(|v| {
-            only.is_none_or(|k| v["key"] == k)
-                && since.is_none_or(|t| v["learned_at"].as_i64().is_some_and(|at| at >= t))
+        .filter(|l| {
+            only.is_none_or(|k| l.key.as_deref() == Some(k))
+                && since.is_none_or(|t| l.learned_at.is_some_and(|at| at >= t))
         })
         .collect();
     if only.is_some() && matching.is_empty() {
         return Err(crate::browse::NotFound.into());
     }
     let groups = groups_of(&matching);
-    let shown: Vec<&Value> = matching.into_iter().filter(|v| show.holds(v)).collect();
-    let from = after.map_or(0, |a| shown.partition_point(|v| order(v) <= a));
+    let shown: Vec<&Lesson> = matching.into_iter().filter(|l| show.holds(l)).collect();
+    let from = after.map_or(0, |a| shown.partition_point(|l| order(l) <= a));
     let to = page.map_or(shown.len(), |n| (from + n).min(shown.len()));
     let next = (to < shown.len()).then(|| cursor(shown[to - 1]));
     let mut lessons: Vec<Value> = shown[from..to]
         .iter()
-        .map(|v| match trail {
-            Some(n) => cut_trails(v, n),
-            None => (*v).clone(),
+        .map(|l| {
+            let mut v = l.value()?;
+            if let Some(n) = trail {
+                cut_trails(&mut v, n);
+            }
+            Ok(v)
         })
-        .collect();
+        .collect::<Result<_>>()?;
     // Each lesson's votes, read now (a vote is never kept with the lessons): how many said it helped and didn't, and
     // the reader's own.
     let target = |v: &Value| {
@@ -208,9 +211,8 @@ pub async fn run(
     }))
 }
 
-/// `v` with at most `n` of each trail's entries, the newest, and how many it left out (`cut`).
-fn cut_trails(v: &Value, n: usize) -> Value {
-    let mut v = v.clone();
+/// Leaves `v` at most `n` of each trail's entries, the newest, and says how many it left out (`cut`).
+fn cut_trails(v: &mut Value, n: usize) {
     for side in ["learned_from", "served_in"] {
         if let Some(t) = v[side]["trail"].as_array_mut()
             && t.len() > n
@@ -220,7 +222,6 @@ fn cut_trails(v: &Value, n: usize) -> Value {
             v[side]["cut"] = json!(cut);
         }
     }
-    v
 }
 
 /// Whose lessons a request reads: `space`, `person`'s (only an admin names someone else), and whether as
@@ -267,11 +268,12 @@ enum Show {
 }
 
 impl Show {
-    fn holds(&self, v: &Value) -> bool {
+    fn holds(&self, l: &Lesson) -> bool {
         match self {
             Show::All => true,
-            Show::Team => v["owner"].is_null(),
-            Show::Owner(o) => v["owner"].as_str().is_some_and(|w| norm_id(w) == *o),
+            // A lesson's `owner` is a person's id or null (the team's).
+            Show::Team => l.owner.is_none(),
+            Show::Owner(o) => l.owner.as_deref().is_some_and(|w| norm_id(w) == *o),
         }
     }
 }
@@ -279,17 +281,17 @@ impl Show {
 /// A lesson's place in the order lessons are listed in: newest first, then by key, then by whose.
 type Order = (std::cmp::Reverse<i64>, String, String);
 
-fn order(v: &Value) -> Order {
+fn order(l: &Lesson) -> Order {
     (
-        std::cmp::Reverse(v["learned_at"].as_i64().unwrap_or_default()),
-        v["key"].as_str().unwrap_or_default().to_string(),
-        v["owner"].as_str().unwrap_or_default().to_string(),
+        std::cmp::Reverse(l.learned_at.unwrap_or_default()),
+        l.key.as_deref().unwrap_or_default().to_string(),
+        l.owner.as_deref().unwrap_or_default().to_string(),
     )
 }
 
-/// A page's `next`: where the next page starts, after the lesson `v`.
-fn cursor(v: &Value) -> String {
-    let (at, key, owner) = order(v);
+/// A page's `next`: where the next page starts, after the lesson `l`.
+fn cursor(l: &Lesson) -> String {
+    let (at, key, owner) = order(l);
     format!("{}|{owner}|{key}", at.0)
 }
 
@@ -305,14 +307,14 @@ fn cursor_of(s: &str) -> Option<Order> {
 
 /// The lessons by whose they are (the team's, `owner` null, or a person's own): how many, and the runs they were
 /// learned from, the sessions they were served in and how many it helped, summed: a page's tiles and tabs.
-fn groups_of(lessons: &[&Value]) -> Vec<Value> {
+fn groups_of(lessons: &[&Lesson]) -> Vec<Value> {
     let mut by: BTreeMap<Option<&str>, [u64; 4]> = BTreeMap::new();
-    for v in lessons {
-        let g = by.entry(v["owner"].as_str()).or_default();
+    for l in lessons {
+        let g = by.entry(l.owner.as_deref()).or_default();
         g[0] += 1;
-        g[1] += v["learned_from"]["runs"].as_u64().unwrap_or_default();
-        g[2] += v["served_in"]["sessions"].as_u64().unwrap_or_default();
-        g[3] += v["served_in"]["helped"].as_u64().unwrap_or_default();
+        g[1] += l.runs;
+        g[2] += l.sessions;
+        g[3] += l.helped;
     }
     by.into_iter()
         .map(|(owner, [n, runs, sessions, helped])| {
@@ -324,8 +326,83 @@ fn groups_of(lessons: &[&Value]) -> Vec<Value> {
 /// Every lesson a reader reads of `space` (and `person`'s), with trails of `limit` entries, in the order they are
 /// listed, and the people whose own lessons are among them.
 struct Full {
-    lessons: Vec<Value>,
+    lessons: Vec<Lesson>,
     owners: BTreeSet<String>,
+}
+
+/// One lesson as [`Full`] keeps it: what a read filters, orders, pages and sums it by, read from it as the lesson's
+/// value says it, and the value itself as its JSON text. As a tree of values, each trail entry was an object of its
+/// own (a 640-byte B-tree node or more, with its keys and strings allocated one by one): a reader's lessons were
+/// about 8 MB, and every reader keeps their own. As text they are a fraction of that; a read parses back only the
+/// lessons on its page (a kept one was cloned before), the same value.
+struct Lesson {
+    /// `key`.
+    key: Option<String>,
+    /// `owner`: a person's id, or none for the team's (null).
+    owner: Option<String>,
+    /// `learned_at`.
+    learned_at: Option<i64>,
+    /// `learned_from.runs`, `served_in.sessions` and `served_in.helped`, 0 where none.
+    runs: u64,
+    sessions: u64,
+    helped: u64,
+    body: Body,
+}
+
+/// A lesson's value, kept as its JSON text, or, the rare lesson whose text doesn't parse back to the same value (a
+/// number with more digits than parsing reads back exactly), as the value itself.
+enum Body {
+    Text(Box<str>),
+    Value(Value),
+}
+
+impl Lesson {
+    fn of(v: Value) -> Result<Lesson> {
+        let (key, owner, learned_at) = (
+            v["key"].as_str().map(String::from),
+            v["owner"].as_str().map(String::from),
+            v["learned_at"].as_i64(),
+        );
+        let (runs, sessions, helped) = (
+            v["learned_from"]["runs"].as_u64().unwrap_or_default(),
+            v["served_in"]["sessions"].as_u64().unwrap_or_default(),
+            v["served_in"]["helped"].as_u64().unwrap_or_default(),
+        );
+        let text = serde_json::to_string(&v)?;
+        let body = match serde_json::from_str::<Value>(&text)? == v {
+            true => Body::Text(text.into_boxed_str()),
+            false => Body::Value(v),
+        };
+        Ok(Lesson {
+            key,
+            owner,
+            learned_at,
+            runs,
+            sessions,
+            helped,
+            body,
+        })
+    }
+
+    /// The lesson's value, as it was worked out.
+    fn value(&self) -> Result<Value> {
+        Ok(match &self.body {
+            Body::Text(t) => serde_json::from_str(t)?,
+            Body::Value(v) => v.clone(),
+        })
+    }
+
+    /// Roughly the heap bytes it holds.
+    fn bytes(&self) -> usize {
+        let heap = |n: usize| if n == 0 { 0 } else { n.div_ceil(16) * 16 };
+        let text = |s: &Option<String>| s.as_ref().map_or(0, |s| heap(s.capacity()));
+        text(&self.key)
+            + text(&self.owner)
+            + match &self.body {
+                Body::Text(t) => heap(t.len()),
+                Body::Value(v) => crate::kept_answers::value_bytes(v),
+            }
+    }
 }
 
 static FULL: std::sync::LazyLock<crate::kept_answers::Kept<Full>> =
@@ -333,7 +410,8 @@ static FULL: std::sync::LazyLock<crate::kept_answers::Kept<Full>> =
         crate::kept_answers::Kept::summary(200)
             .however_old()
             .sized("lessons", |f| {
-                crate::kept_answers::values_bytes(&f.lessons)
+                f.lessons.capacity() * std::mem::size_of::<Lesson>()
+                    + f.lessons.iter().map(Lesson::bytes).sum::<usize>()
                     + f.owners.iter().map(|o| o.capacity() + 64).sum::<usize>()
             })
     });
@@ -689,6 +767,7 @@ async fn full(
             }
         }
     }
+    let mut out: Vec<Lesson> = out.into_iter().map(Lesson::of).collect::<Result<_>>()?;
     out.sort_by_key(order);
     let took = build_started.elapsed();
     if took >= SLOW_BUILD {
