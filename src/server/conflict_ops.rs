@@ -377,7 +377,7 @@ async fn list(
     let (session, facts) = conflicted(store, who, scope).await?;
     let vis = session.vis();
     crate::phases::mark("conflicts read");
-    let open: HashMap<&str, &Fact> = facts.iter().map(|f| (f.fact_id.as_str(), f)).collect();
+    let open: HashMap<&str, &Fact> = facts.iter().map(|f| (f.fact_id.as_str(), &**f)).collect();
     let entity = req["entity"].as_str().filter(|e| !e.is_empty());
     let predicate = req["predicate"].as_str().filter(|p| !p.is_empty());
     let mut pairs: Vec<(String, &Fact, &Fact)> = vec![];
@@ -506,13 +506,17 @@ async fn list(
 /// once on a return visit within the hour while the next is worked out, never past a loss. A resolution made here
 /// drops them ([`crate::kept_answers::changed`]); one listed after it was settled elsewhere is refused on
 /// `resolve_conflict`, which reads both facts again.
-static CONFLICTED: std::sync::LazyLock<crate::kept_answers::Kept<Vec<Fact>>> =
+///
+/// Each fact is the store's decoded row where this server holds the facts table's rows decoded ([`from_rows`]),
+/// shared with them and with every other reader's list, unless this reader's view of it differs
+/// ([`crate::Vis::annotate_shared`]): every reader kept a copy of each fact of their own, about 2 MB a reader.
+static CONFLICTED: std::sync::LazyLock<crate::kept_answers::Kept<Vec<Arc<Fact>>>> =
     std::sync::LazyLock::new(|| {
         crate::kept_answers::Kept::summary(500).sized("conflicts", |l| {
-            // A fact's heap bytes count its own size: only the list's spare slots beside them.
-            (l.capacity() - l.len()) * std::mem::size_of::<Fact>()
+            // Each fact's pointer, and its share of the fact among those holding it.
+            l.capacity() * std::mem::size_of::<Arc<Fact>>()
                 + l.iter()
-                    .map(crate::fact_rows::fact_heap_bytes)
+                    .map(|f| crate::fact_rows::fact_heap_bytes(f).div_ceil(Arc::strong_count(f)))
                     .sum::<usize>()
         })
     });
@@ -524,7 +528,7 @@ async fn conflicted(
     store: &Store,
     who: &Principal,
     scope: &Scope,
-) -> Result<(Session, Arc<Vec<Fact>>)> {
+) -> Result<(Session, Arc<Vec<Arc<Fact>>>)> {
     let mark = crate::kept_answers::Mark::read(store, scope).await?;
     let session = store.pin_lagging(scope, MAIN).await?;
     crate::phases::mark("conflicts pinned");
@@ -552,7 +556,11 @@ const CHUNK: usize = 500;
 /// the rows of the facts recorded in conflict are decoded, each read as [`Session::read`] reads it. Otherwise from
 /// the search index, a chunk of ids a lookup, which on object storage loads the index's id lookup first (seconds on
 /// a server that just started), and never the whole table here.
-async fn open_conflicted(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
+async fn open_conflicted(
+    store: &Store,
+    session: &Session,
+    who: &Principal,
+) -> Result<Vec<Arc<Fact>>> {
     let ns = session.scope().namespace();
     let mut facts = match store.holds(&ns, crate::FACTS) {
         true => from_rows(store, session, who).await?,
@@ -560,7 +568,7 @@ async fn open_conflicted(store: &Store, session: &Session, who: &Principal) -> R
     };
     if conflicts_oracle() {
         let from_index = from_index(store, session, who).await?;
-        let key = |f: &Fact| format!("{f:?}");
+        let key = |f: &Arc<Fact>| format!("{f:?}");
         let (mut a, mut b): (Vec<String>, Vec<String>) = (
             facts.iter().map(key).collect(),
             from_index.iter().map(key).collect(),
@@ -595,7 +603,7 @@ fn conflicts_oracle() -> bool {
 }
 
 /// The facts recorded in conflict, open now, that `who` may read, through the search index.
-async fn from_index(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
+async fn from_index(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Arc<Fact>>> {
     let ids: Vec<String> = session.vis().conflicted().map(String::from).collect();
     let reads = ids
         .chunks(CHUNK)
@@ -604,11 +612,14 @@ async fn from_index(store: &Store, session: &Session, who: &Principal) -> Result
         .await?
         .into_iter()
         .flatten()
+        .map(Arc::new)
         .collect())
 }
 
-/// The facts recorded in conflict, open now, that `who` may read, from the facts table's rows this server holds.
-async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Fact>> {
+/// The facts recorded in conflict, open now, that `who` may read, from the facts table's rows this server holds: each
+/// the rows' decoded fact where it holds them ([`crate::fact_rows::shed_rows`]), as [`Session::read_decoded`] reads
+/// them.
+async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<Vec<Arc<Fact>>> {
     use arrow_array::{Array, cast::AsArray};
     let ids: HashSet<String> = session.vis().conflicted().map(String::from).collect();
     if ids.is_empty() {
@@ -619,8 +630,9 @@ async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<
         .await?
         .rows;
     // Every row's id is looked at, off the request threads: a large org holds hundreds of thousands.
-    let found: Vec<(String, Fact)> = tokio::task::spawn_blocking(move || -> Result<_> {
+    let found: Vec<(Arc<str>, Arc<Fact>)> = tokio::task::spawn_blocking(move || -> Result<_> {
         let mut out = vec![];
+        let owned = |(c, f): (String, Fact)| (Arc::<str>::from(c), Arc::new(f));
         for b in rows.iter() {
             let Some(fid) = b
                 .column_by_name("fact_id")
@@ -630,7 +642,8 @@ async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<
                 out.extend(
                     crate::decode_facts(b, "source_episodes")
                         .into_iter()
-                        .filter(|(_, f)| ids.contains(&f.fact_id)),
+                        .filter(|(_, f)| ids.contains(&f.fact_id))
+                        .map(owned),
                 );
                 continue;
             };
@@ -640,7 +653,21 @@ async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<
             if mask.true_count() == 0 {
                 continue;
             }
-            out.extend(crate::decode_facts_where(b, "source_episodes", &mask)?);
+            match crate::fact_rows::shed_rows(b) {
+                // The rows as decoded ([`crate::decode_facts_where`] reads a copy of the same).
+                Some(decoded) => out.extend(
+                    decoded
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| mask.is_valid(*i) && mask.value(*i))
+                        .map(|(_, row)| row.clone()),
+                ),
+                None => out.extend(
+                    crate::decode_facts_where(b, "source_episodes", &mask)?
+                        .into_iter()
+                        .map(owned),
+                ),
+            }
         }
         Ok(out)
     })
@@ -649,7 +676,7 @@ async fn from_rows(store: &Store, session: &Session, who: &Principal) -> Result<
     Ok(found
         .into_iter()
         .filter(|(commit, f)| f.valid_to.is_none() && vis.allows(commit, f, who, Some(i64::MAX)))
-        .map(|(_, f)| vis.annotate(f, who))
+        .map(|(_, f)| vis.annotate_shared(&f, who))
         .collect())
 }
 
