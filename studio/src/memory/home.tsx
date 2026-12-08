@@ -1,7 +1,6 @@
 import "./home.css";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ApiError, browse, call } from "./api";
-import { ago, when } from "./format";
 import { appliedSaid, DreamSaid, dreamState } from "./review";
 import { needsMe, review, type DreamList } from "./review-api";
 import type { Branch, Child, Focus, Listing, Selection } from "./types";
@@ -139,8 +138,12 @@ interface ConnectorAnswers {
  * out. */
 const ASK_AGAIN = 5;
 
-/** The days the reuse panel counts back over: as Home's chart. */
-const REUSE_DAYS = 30;
+/** The days Home's figures count back over ("this month"). */
+const MONTH_DAYS = 30;
+/** The days the reuse panel counts back over: as Home's. */
+const REUSE_DAYS = MONTH_DAYS;
+/** How many of the month's most used Home lists. */
+const MOST_SHOWN = 5;
 
 /**
  * The parts Home asks for, each in a read of its own, all at once: what Home or the page around it shows (the lessons
@@ -308,7 +311,32 @@ interface FactsPage {
   facts: { entity: string; sources?: { episode_id: string; source?: string | null }[] }[];
 }
 interface AdviceUsage {
-  advice: { used: number; people: number; ratified: boolean; held?: boolean; mine?: boolean }[];
+  advice: {
+    key: string;
+    situation?: string;
+    used: number;
+    people?: number;
+    ratified: boolean;
+    held?: boolean;
+    mine?: boolean;
+    owner?: string | null;
+  }[];
+}
+
+/** A figure and its range (the middle 80% of resamples; none while too few sessions). */
+type Spread = { low: number | null; mid: number; high: number | null };
+type Arms<T> = { advice: T; holdout: T };
+
+/** `/browse {op: "savings"}` (the memory's admins): advice against the sessions held out from it. */
+interface Savings {
+  days: number;
+  state: "off" | "waiting" | "early" | "estimate";
+  holdout: { share: number; sessions: Arms<number>; early_below: number };
+  saved: { cost_usd: Spread; per_session: { cost_usd: Arms<number | null> } } | null;
+  quality: {
+    state: string;
+    success_rate: Arms<number | null> & { diff: Spread | null };
+  } | null;
 }
 interface Activity {
   people: { user: string; sessions: number; runs: number; answers: number }[];
@@ -469,6 +497,14 @@ export function Home({
     }),
   );
   const activity = activityGot.data;
+  // The last 30 days' use of each piece of advice: Served and Most used this month.
+  const monthGot = useGot(key, true, () =>
+    browse<AdviceUsage>({ op: "advice_usage", days: MONTH_DAYS }, sel),
+  );
+  const month = monthGot.data;
+  // What memory changed for cost and outcomes, advice against the sessions held out from it (the admins').
+  const savingsGot = useGot(key, admin, () => browse<Savings>({ op: "savings", days: MONTH_DAYS }, sel));
+  const savings = savingsGot.data;
   // What reuse saved (the admins'): its own read, not a Home part, so a server without it only leaves the panel out.
   const reuseGot = useGot(key, admin, () => browse<Reuse>({ op: "reuse", days: REUSE_DAYS }, sel));
   const reuse = reuseGot.data;
@@ -554,23 +590,19 @@ export function Home({
     .map((c) => ({ c, at: c.latest ?? c.occurred_at ?? 0 }))
     .sort((a, b) => b.at - a.at);
 
-  const ask = can.agent ? { kind: "agent" as const } : { kind: "ask" as const, question: "" };
   const actions = (
     <div className="hm-actions" aria-label="Quick actions">
-      {addToMemory}
-      <Out to={connect?.sources} icon="database" label="Connect a source" />
-      <a className="btn" href={href(ask)}>
-        <Icon name="chat" size={14} /> Ask
-      </a>
       <a className="btn hm-search" href={href({ kind: "search", query: "" })}>
         <Icon name="search" size={14} /> Search
       </a>
+      {addToMemory}
     </div>
   );
 
   const needs: (NeedRow | false | undefined)[] = [
     waiting !== undefined && {
       key: "held",
+      short: ["thing to approve", "things to approve"],
       href: href({ kind: "held" }),
       n: waiting,
       one: "thing an app asked to remember waits for your approval",
@@ -578,6 +610,7 @@ export function Home({
     },
     mine !== undefined && {
       key: "proposals",
+      short: ["proposal to review", "proposals to review"],
       href: href({ kind: "review" }, { tab: "proposals", filter: "mine" }),
       n: mine,
       one: "proposal needs your review",
@@ -585,6 +618,7 @@ export function Home({
     },
     dream !== undefined && {
       key: "dream",
+      short: ["dream decision", "dream decisions"],
       // The whole org's, as Org review lists them.
       href: href({ kind: "review" }, { tab: "org" }),
       n: dream.counts.waiting,
@@ -593,6 +627,7 @@ export function Home({
     },
     conflicts !== undefined && {
       key: "conflicts",
+      short: ["conflict on what you own", "conflicts on what you own"],
       href: href({ kind: "review" }, { tab: "conflicts", mine: "1" }),
       n: conflicts.total,
       one: "conflict on what you own",
@@ -601,6 +636,7 @@ export function Home({
     admin &&
       !!served && {
         key: "advice",
+        short: ["advice to ratify", "advice to ratify"],
         href: href({ kind: "advice" }),
         n: served.waiting,
         one: "piece of team advice served this week waits for ratifying",
@@ -609,177 +645,204 @@ export function Home({
   ];
   const banners = needs.filter((r): r is NeedRow => !!r && r.n > 0);
 
-  // The last 30 days, a bar each: the facts learned (everyone who reads the memory) and, for the org's admins, the
-  // sessions, runs and answers begun. From a server before the month was counted, none.
-  const days = useMemo(() => {
-    const facts = one?.month?.facts;
-    if (!facts?.length) return null;
-    const asks = new Map((admin ? (one?.activity?.by_day ?? []) : []).map(([d, n]) => [d, n]));
-    return facts.map(([day, n]) => ({ day, facts: n, asks: asks.get(day) ?? 0 }));
+  // A day a bar over the last 30 days, for the Served figure: the sessions begun (the org's admins), else the facts
+  // learned (everyone who reads the memory). From a server before the month was counted, none.
+  const daily = useMemo(() => {
+    const by = admin && one?.activity?.by_day?.length ? one.activity.by_day : one?.month?.facts;
+    if (!by?.length) return null;
+    return { what: by === one?.month?.facts ? "new facts" : "sessions", days: by };
   }, [one, admin]);
-  const withAsks = admin && !!one?.activity?.by_day;
 
-  // The memory's totals, one figure each: the folders a reader fills first (notes are left out: Advice is
-  // what the reader acts on). Each opens the page that lists it: entities on Facts, advice on Advice (its lessons,
-  // where the transport reads them), and episodes on the host's Sources, as no memory page lists them (without
-  // one, the figure is no link).
-  const totals: { name: "sources" | "entities" | "advice"; label: string; to?: string }[] = [
-    { name: "sources", label: "Episodes", to: connect?.sources },
-    { name: "entities", label: "Entities", to: href({ kind: "facts" }) },
-    {
-      name: "advice",
-      label: "Advice",
-      to: href(can.lessons ? { kind: "learned" } : { kind: "advice" }),
-    },
-  ];
+  // The month's advice by use, the most used first: what led agents' work.
+  const used = useMemo(
+    () => (month?.advice ?? []).filter((a) => a.used > 0).sort((a, b) => b.used - a.used),
+    [month],
+  );
+  const times = month ? used.reduce((n, a) => n + a.used, 0) : undefined;
+  const effect = admin ? effectOf(savings) : null;
+  const skillsAt = href(can.repoSkills ? { kind: "repo-skills" } : { kind: "folder", path: ["skills"] });
+  const adviceAt = href(can.lessons ? { kind: "learned" } : { kind: "advice" });
+
+  const header = (
+    <header className="hm-head">
+      <p className="hm-scope">
+        <span className="hm-scope-name">{scope}</span>
+        <span className="hm-period">Last {MONTH_DAYS} days</span>
+        {updating && (
+          <span
+            className="hm-updating"
+            role="status"
+            title="Shown from your last visit while the memory is read again"
+          >
+            · updating
+          </span>
+        )}
+        {why && kept && (
+          <span className="hm-updating" role="status" title={why}>
+            · from your last visit, couldn't refresh.{" "}
+            <button type="button" className="link" onClick={retry}>
+              Try again
+            </button>
+          </span>
+        )}
+      </p>
+      {!empty && actions}
+    </header>
+  );
+
+  // On a filled memory the header is in the main column, beside the statistics; otherwise above the rest.
+  const filled = !(why && !kept) && !empty;
 
   return (
     <div className="hm">
-      <header className="hm-head">
-        <div>
-          <h1 className="hm-title">{scope}</h1>
-          <p className="subtitle">
-            What your memory holds, and its last 30 days
-            {updating && (
-              <span
-                className="hm-updating"
-                role="status"
-                title="Shown from your last visit while the memory is read again"
-              >
-                · updating
-              </span>
-            )}
-            {why && kept && (
-              <span className="hm-updating" role="status" title={why}>
-                · from your last visit, couldn't refresh.{" "}
-                <button type="button" className="link" onClick={retry}>
-                  Try again
-                </button>
-              </span>
-            )}
-          </p>
-        </div>
-        {!empty && actions}
-      </header>
+      {!filled && header}
 
       {why && !kept && (
         <ErrorState title="Couldn't read this memory's numbers" message={why} onRetry={retry} />
       )}
 
-      {/* Only what waits on the reader, one full-width banner each; nothing at all when nothing does. */}
-      {banners.length > 0 && (
-        <ul className="hm-banners" aria-label="Needs you">
-          {banners.map((r) => (
-            <Need key={r.key} row={r} />
-          ))}
-        </ul>
-      )}
-      {dream && <DreamSummary list={dream} href={href} />}
-
       {why && !kept ? null : empty ? (
-        <NewMemory addToMemory={addToMemory} connect={connect} />
-      ) : (
         <>
-          <div className="hm-stats">
-            {totals.map(({ name, label, to }) =>
-              // Counting: no counts yet, or (episodes and entities, counted in the background) not this one yet. A
-              // folder the memory doesn't have counts 0.
-              counts && !((name === "sources" || name === "entities") && counts[name] == null) ? (
-                <Stat
-                  key={name}
-                  href={to}
-                  label={label}
-                  n={count(name)}
-                  note="in memory"
+          <Waiting rows={banners} all={can.review ? href({ kind: "review" }) : undefined} />
+          <NewMemory addToMemory={addToMemory} connect={connect} />
+        </>
+      ) : (
+        // One column on a narrow page: the headline and what waits, the statistics as boxes, then what was used most.
+        // On a wide one the statistics are a column on the right, beside the rest.
+        <div className="hm-grid">
+          {header}
+          <div className="hm-top">
+            <Headline times={times} effect={effect} />
+            <Waiting rows={banners} all={can.review ? href({ kind: "review" }) : undefined} />
+            {dream && <DreamSummary list={dream} href={href} />}
+          </div>
+
+          <aside className="hm-rail" aria-labelledby="hm-rail">
+            <div className="hm-rail-head">
+              <h2 id="hm-rail">This month</h2>
+              <span className="hm-when">Last {MONTH_DAYS} days</span>
+            </div>
+
+            <section className="hm-box" aria-labelledby="hm-know">
+              <h3 className="hm-box-h" id="hm-know">
+                In memory
+              </h3>
+              {/* Advice and skills are counted with the root at once (only episodes and entities are counted in the
+                  background), and a folder the memory doesn't have counts 0. */}
+              {counts ? (
+                <InMemory
+                  advice={count("advice")}
+                  skills={count("skills")}
+                  adviceAt={adviceAt}
+                  skillsAt={skillsAt}
+                  traces={counts.sessions ?? undefined}
+                  episodes={counts.sources ?? undefined}
+                  entities={counts.entities ?? undefined}
+                  weekFacts={weekFacts?.count}
+                  episodesAt={connect?.sources}
+                  factsAt={href({ kind: "facts" })}
                 />
               ) : (
-                <StatSkeleton key={name} />
-              ),
-            )}
-          </div>
-
-          {admin && reuse && (reuse.asked.reread_usd ?? 0) >= SHOWN_FROM_USD && <Saved r={reuse} />}
-          {paid && paid.connectors.length > 0 && (
-            <ConnectorsPaid
-              p={paid}
-              sources={recent.map((r) => r.c.name)}
-              connectAt={connect?.sources}
-            />
-          )}
-
-          <div className="hm-panels">
-            <section className="hm-panel" aria-labelledby="hm-month">
-              <h2 className="hm-panel-h" id="hm-month">
-                Last 30 days
-                {days && (
-                  <span className="hm-legend">
-                    <span className="hm-key hm-key-facts" /> New facts
-                    {withAsks && (
-                      <>
-                        <span className="hm-key hm-key-asks" /> Sessions
-                      </>
-                    )}
-                  </span>
-                )}
-              </h2>
-              {days ? (
-                <DailyChart days={days} asks={withAsks} />
-              ) : done("week", factsGot) ? (
-                <p className="hm-quiet-line">Nothing to chart yet</p>
-              ) : (
-                <div className="sk hm-chart-sk" aria-hidden="true" />
+                <BoxSkeleton />
               )}
             </section>
 
-            <section className="hm-panel" aria-labelledby="hm-sources">
-              <h2 className="hm-panel-h" id="hm-sources">
-                Sources
-                {connect?.sources && (
-                  <a className="hm-all" href={connect.sources}>
-                    View all <Icon name="chevron" size={12} />
-                  </a>
-                )}
+            <section className="hm-box" aria-labelledby="hm-served">
+              <h3 className="hm-box-h" id="hm-served">
+                Served
+              </h3>
+              {times !== undefined ? (
+                <>
+                  <p className="hm-big">
+                    <span className="hm-big-n">{times.toLocaleString()}</span>
+                    <span className="hm-big-of">{times === 1 ? "time" : "times"}</span>
+                  </p>
+                  <p className="hm-line">
+                    {used.length.toLocaleString()} {used.length === 1 ? "piece" : "pieces"} of advice
+                    {asked?.served != null && asked.of ? (
+                      <>
+                        {"; this week in "}
+                        <b>
+                          {asked.served.toLocaleString()} of {asked.of.toLocaleString()}
+                        </b>{" "}
+                        sessions ({Math.round((asked.served / asked.of) * 100)}%), across {asked.people}{" "}
+                        {asked.people === 1 ? "teammate" : "teammates"}
+                      </>
+                    ) : null}
+                  </p>
+                  {daily && <Bars what={daily.what} days={daily.days} />}
+                </>
+              ) : monthGot.done ? (
+                <p className="hm-quiet-line">Couldn't count what was served</p>
+              ) : (
+                <BoxSkeleton />
+              )}
+            </section>
+
+            {admin && savingsGot.done && effect && (
+              <section className="hm-box" aria-labelledby="hm-effect">
+                <h3 className="hm-box-h" id="hm-effect">
+                  Saved
+                </h3>
+                <Effect e={effect} />
+              </section>
+            )}
+
+            {admin && reuse && (reuse.asked.reread_usd ?? 0) >= SHOWN_FROM_USD && <Saved r={reuse} />}
+          </aside>
+
+          <section className="hm-panel hm-most" aria-labelledby="hm-most">
+            <div className="hm-most-head">
+              <h2 className="hm-panel-h" id="hm-most">
+                Most used this month
               </h2>
-              {recent.length > 0 ? (
-                <ul className="hm-sources" aria-label="Sources">
-                  {recent.slice(0, 6).map(({ c, at }) => (
-                    <SourceRow key={c.name} c={c} at={at} since={since} to={connect?.sources} />
+              <span className="hm-most-all">
+                <a href={adviceAt}>All advice →</a>
+                <a href={skillsAt}>All skills →</a>
+              </span>
+            </div>
+            {month ? (
+              used.length > 0 ? (
+                <ul className="hm-most-rows" aria-label="Most used this month">
+                  {used.slice(0, MOST_SHOWN).map((a) => (
+                    <MostRow
+                      key={`${a.key}@${a.owner ?? ""}`}
+                      a={a}
+                      max={used[0]?.used ?? 1}
+                      href={
+                        can.lessons && !a.mine
+                          ? href({ kind: "learned", lesson: a.key })
+                          : href({ kind: "advice" })
+                      }
+                    />
                   ))}
                 </ul>
-              ) : done("week", sourcesGot) ? (
-                <p className="hm-quiet-line">No sources yet</p>
               ) : (
-                <div className="hm-sources" aria-hidden="true">
-                  {[0, 1, 2, 3].map((i) => (
-                    <span key={i} className="sk hm-source-sk" />
-                  ))}
-                </div>
-              )}
-            </section>
-          </div>
-        </>
+                <p className="hm-quiet-line">Nothing was served from memory in the last {MONTH_DAYS} days</p>
+              )
+            ) : monthGot.done ? (
+              <p className="hm-quiet-line">Couldn't read what was used</p>
+            ) : (
+              <div className="hm-most-rows" aria-hidden="true">
+                {[0, 1, 2, 3].map((i) => (
+                  <span key={i} className="sk hm-source-sk" />
+                ))}
+              </div>
+            )}
+          </section>
+
+          {paid && paid.connectors.length > 0 && (
+            <div className="hm-rest">
+              <ConnectorsPaid
+                p={paid}
+                sources={recent.map((r) => r.c.name)}
+                connectAt={connect?.sources}
+              />
+            </div>
+          )}
+        </div>
       )}
     </div>
-  );
-}
-
-/** Where a figure will be, while its read is out: its shape, shimmering. */
-function StatSkeleton() {
-  return (
-    <div className="hm-stat hm-stat-sk" aria-hidden="true">
-      <span className="sk sk-label" />
-      <span className="sk sk-n" />
-    </div>
-  );
-}
-
-/** A link out of Studio, to the host's page; nothing where the host gives none. */
-function Out({ to, icon, label }: { to?: string; icon: string; label: string }) {
-  if (!to) return null;
-  return (
-    <a className="btn" href={to}>
-      <Icon name={icon} size={14} /> {label}
-    </a>
   );
 }
 
@@ -789,23 +852,8 @@ interface NeedRow {
   n: number;
   one: string;
   many: string;
-}
-
-/** One thing waiting on the reader, as a full-width banner into where it waits. */
-function Need({ row: { href, n, one, many } }: { row: NeedRow }) {
-  return (
-    <li className="hm-banner">
-      <a href={href}>
-        <Icon name="alert" size={14} />
-        <span>
-          <span className="hm-fig">{n.toLocaleString()}</span> {n === 1 ? one : many}
-        </span>
-        <span className="hm-banner-go">
-          Review <Icon name="chevron" size={12} />
-        </span>
-      </a>
-    </li>
-  );
+  /** As a chip says it, after its number: one, many. */
+  short: [string, string];
 }
 
 /**
@@ -853,11 +901,11 @@ const SHOWN_FROM_USD = 1;
 function Saved({ r }: { r: Reuse }) {
   const a = r.asked;
   return (
-    <section className="hm-panel hm-saved" aria-labelledby="hm-saved">
-      <h2 className="hm-panel-h" id="hm-saved">
+    <section className="hm-box hm-saved" aria-labelledby="hm-saved">
+      <h3 className="hm-box-h" id="hm-saved">
         Saved by reuse
         <span className="hm-when">last {r.days} days</span>
-      </h2>
+      </h3>
       <div className="hm-saved-fig">
         <span className="hm-stat-label hm-label-tip">
           Re-reading avoided
@@ -1073,133 +1121,319 @@ function ConnectorsPaid({
   );
 }
 
-/** A figure, opening the page that lists what it counts; with nowhere to open, just the figure. */
-function Stat({ href, label, n, note }: { href?: string; label: string; n: number; note?: string }) {
-  const parts = (
-    <>
-      <span className="hm-stat-label">{label}</span>
-      <span className="hm-n">{n.toLocaleString()}</span>
-      {note && <span className="hm-note">{note}</span>}
-    </>
-  );
-  return href ? (
-    <a className="hm-stat" href={href}>
-      {parts}
-    </a>
-  ) : (
-    <div className="hm-stat">{parts}</div>
+/**
+ * What the holdout comparison says, as Home shows it, or nothing to show: none while no session is held out, nor while
+ * neither cost nor outcomes compare. `worse`: tasks succeeded less often with memory, which then leads the figure
+ * instead of the dollars, at any sample size.
+ */
+type Effect = {
+  saved: Savings["saved"];
+  rate: { advice: number; holdout: number } | null;
+  worse: boolean;
+  early: boolean;
+  held: number;
+  state: Savings["state"];
+};
+
+function effectOf(s: Savings | undefined): Effect | null {
+  if (!s || s.state === "off") return null;
+  const r = s.quality?.success_rate;
+  const rate = r && r.advice != null && r.holdout != null ? { advice: r.advice, holdout: r.holdout } : null;
+  return {
+    saved: s.saved,
+    rate,
+    worse: !!rate && rate.advice < rate.holdout,
+    early: s.state === "early",
+    held: s.holdout.sessions.holdout,
+    state: s.state,
+  };
+}
+
+/** Dollars as a headline says them: whole from $10, else to the cent. */
+function dollars(n: number): string {
+  return Math.abs(n) >= 10 ? `${n < 0 ? "−" : ""}$${Math.round(Math.abs(n)).toLocaleString()}` : usd(n);
+}
+
+const pct = (r: number) => `${Math.round(r * 100)}%`;
+
+/** The page's one sentence: how often agents used memory this month, and what it saved where that is known. */
+function Headline({ times, effect }: { times?: number; effect: Effect | null }) {
+  if (times === undefined)
+    return (
+      <h1 className="hm-lede" aria-busy="true">
+        <span className="sk hm-lede-sk" />
+      </h1>
+    );
+  const saved = effect && !effect.worse && effect.saved && effect.saved.cost_usd.mid > 0 ? effect.saved.cost_usd.mid : null;
+  return (
+    <h1 className="hm-lede">
+      {times === 0
+        ? "Your agents haven't used memory in the last 30 days."
+        : `Your agents used memory ${times.toLocaleString()} ${times === 1 ? "time" : "times"} this month${
+            saved != null ? ` and saved about ${dollars(saved)}` : ""
+          }.`}
+    </h1>
   );
 }
 
-/**
- * A bar a day, oldest on the left: the day's new facts stacked on its sessions (`asks`, the admins'), sized against
- * the busiest day. Hovering a bar (or focusing it) shows a card with its date and each count.
- */
-function DailyChart({
-  days,
-  asks,
-}: {
-  days: { day: number; facts: number; asks: number }[];
-  asks: boolean;
-}) {
-  const [on, setOn] = useState<number | null>(null);
-  const max = Math.max(1, ...days.map((d) => d.facts + (asks ? d.asks : 0)));
-  const date = (us: number) =>
-    new Date(us / 1000).toLocaleDateString(undefined, {
-      month: "short",
-      day: "numeric",
-      timeZone: "UTC",
-    });
-  const height = (d: { facts: number; asks: number }) =>
-    ((d.facts + (asks ? d.asks : 0)) / max) * 100;
-  const picked = on === null ? null : days[on];
+/** What waits on the reader: a chip each, into where it waits; nothing at all when nothing does. */
+function Waiting({ rows, all }: { rows: NeedRow[]; all?: string }) {
+  if (!rows.length) return null;
   return (
-    <figure className="hm-chart">
-      <div
-        className="hm-cols"
-        role="group"
-        aria-label="New facts and sessions, a bar for each of the last 30 days"
-        onMouseLeave={() => setOn(null)}
-      >
-        {days.map((d, i) => (
-          <div
-            key={d.day}
-            className={`hm-col ${on === i ? "on" : ""}`}
-            tabIndex={0}
-            aria-label={`${date(d.day)}: ${d.facts} new facts${asks ? `, ${d.asks} sessions` : ""}`}
-            onMouseEnter={() => setOn(i)}
-            onFocus={() => setOn(i)}
-            onBlur={() => setOn(null)}
-          >
-            <div className="hm-stack" style={{ height: `${height(d)}%` }}>
-              {d.facts > 0 && <span className="hm-seg hm-seg-facts" style={{ flexGrow: d.facts }} />}
-              {asks && d.asks > 0 && <span className="hm-seg hm-seg-asks" style={{ flexGrow: d.asks }} />}
-            </div>
-          </div>
-        ))}
-        {picked && on !== null && (
-          // Above a short bar, kept inside the chart at either end; beside a tall one, at the chart's top (on its
-          // right, or its left in the chart's right half), so it never leaves the panel or covers the bar.
-          <div
-            className="hm-tip"
-            role="tooltip"
-            style={
-              height(picked) > 45
-                ? on < days.length / 2
-                  ? { top: 0, left: `calc(${((on + 1) / days.length) * 100}% + 8px)` }
-                  : { top: 0, right: `calc(${((days.length - on) / days.length) * 100}% + 8px)` }
-                : {
-                    left: `${((on + 0.5) / days.length) * 100}%`,
-                    bottom: `calc(${height(picked)}% + 14px)`,
-                    transform: `translateX(${on < 3 ? "-12%" : on > days.length - 4 ? "-88%" : "-50%"})`,
-                  }
-            }
-          >
-            <div className="hm-tip-date">{date(picked.day)}</div>
-            {asks && (
-              <div className="hm-tip-row">
-                <span className="hm-key hm-key-asks" /> Sessions
-                <b>{picked.asks.toLocaleString()}</b>
-              </div>
-            )}
-            <div className="hm-tip-row">
-              <span className="hm-key hm-key-facts" /> New facts
-              <b>{picked.facts.toLocaleString()}</b>
-            </div>
-          </div>
+    <section className="hm-wait" aria-labelledby="hm-wait">
+      <h2 className="hm-wait-h" id="hm-wait">
+        Waiting on you
+      </h2>
+      {rows.map(({ key, href, n, one, many, short }) => (
+        <a key={key} className="hm-chip" href={href} title={`${n.toLocaleString()} ${n === 1 ? one : many}`}>
+          <b className="hm-fig">{n.toLocaleString()}</b> {n === 1 ? short[0] : short[1]}
+        </a>
+      ))}
+      {all && (
+        <a className="hm-wait-all" href={all}>
+          Review all <Icon name="chevron" size={12} />
+        </a>
+      )}
+    </section>
+  );
+}
+
+/** Where a box's figures will be, while its read is out. */
+function BoxSkeleton() {
+  return (
+    <div className="hm-box-sk" aria-hidden="true">
+      <span className="sk sk-n" />
+      <span className="sk sk-label" />
+    </div>
+  );
+}
+
+/** What agents are given: the advice and the skills, split, and what the memory learned them from. */
+function InMemory({
+  advice,
+  skills,
+  adviceAt,
+  skillsAt,
+  traces,
+  episodes,
+  entities,
+  weekFacts,
+  episodesAt,
+  factsAt,
+}: {
+  advice: number;
+  skills: number;
+  adviceAt: string;
+  skillsAt: string;
+  traces?: number;
+  episodes?: number;
+  entities?: number;
+  weekFacts?: number;
+  episodesAt?: string;
+  factsAt: string;
+}) {
+  const all = advice + skills;
+  const share = all ? (advice / all) * 100 : 0;
+  return (
+    <>
+      <p className="hm-big">
+        <span className="hm-big-n">{all.toLocaleString()}</span>
+        <span className="hm-big-of">skills and advice</span>
+      </p>
+      {all > 0 && (
+        <div className="hm-split" aria-hidden="true">
+          <span className="hm-split-a" style={{ width: `${share}%` }} />
+          <span className="hm-split-s" style={{ width: `${100 - share}%` }} />
+        </div>
+      )}
+      <p className="hm-keys">
+        <a href={adviceAt}>
+          <span className="hm-key hm-key-a" aria-hidden="true" />
+          <b className="hm-fig">{advice.toLocaleString()}</b> advice
+        </a>
+        <a href={skillsAt}>
+          <span className="hm-key hm-key-s" aria-hidden="true" />
+          <b className="hm-fig">{skills.toLocaleString()}</b> {skills === 1 ? "skill" : "skills"}
+        </a>
+      </p>
+      {traces != null && (
+        <p className="hm-line">
+          Learned from <b>{traces.toLocaleString()}</b> {traces === 1 ? "trace" : "traces"}
+        </p>
+      )}
+      <p className="hm-small">
+        {episodes != null && (
+          <>
+            {episodesAt ? <a href={episodesAt}>{episodes.toLocaleString()} episodes</a> : `${episodes.toLocaleString()} episodes`}
+            {" · "}
+          </>
         )}
+        {entities != null && <a href={factsAt}>{entities.toLocaleString()} entities</a>}
+        {weekFacts != null && <> {"·"} {weekFacts.toLocaleString()} new facts this week</>}
+      </p>
+    </>
+  );
+}
+
+/** A bar a day, oldest on the left, today's dark; each bar's day and count on hover. */
+function Bars({ what, days }: { what: string; days: [number, number][] }) {
+  const max = Math.max(1, ...days.map(([, n]) => n));
+  const date = (us: number) =>
+    new Date(us / 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+  const first = days[0];
+  const last = days[days.length - 1];
+  if (!first || !last) return null;
+  const What = what.charAt(0).toUpperCase() + what.slice(1);
+  return (
+    <figure className="hm-bars">
+      <div
+        className="hm-bars-cols"
+        role="img"
+        aria-label={`${What} each day over the last ${days.length} days, ${last[1]} today`}
+      >
+        {days.map(([day, n], i) => (
+          <span
+            key={day}
+            className={`hm-bar ${i === days.length - 1 ? "hm-bar-now" : ""}`}
+            style={{ height: `${Math.max(n ? 4 : 0, (n / max) * 100)}%` }}
+            title={`${date(day)}: ${n.toLocaleString()} ${what}`}
+          />
+        ))}
       </div>
-      <figcaption className="hm-axis">
-        <span>30 days ago</span>
-        <span>Today</span>
+      <figcaption className="hm-bars-axis">
+        <span>{date(first[0])}</span>
+        <span>
+          {What} a day · today, {last[1].toLocaleString()}
+        </span>
       </figcaption>
     </figure>
   );
 }
 
-/** A source on Home's list: its episodes and when it last wrote, opening the host's Sources where there is one. */
-function SourceRow({ c, at, since, to }: { c: Child; at: number; since: number; to?: string }) {
-  const fresh = at >= since;
-  const parts = (
+/** How it's measured, beside the Saved figure. */
+function EffectHow({ e }: { e: Effect }) {
+  return (
+    <InfoTip label="How it's measured">
+      <p>
+        A share of sessions, picked at random as they open, is served none of the team&rsquo;s advice. Per kind of task,
+        the median cost of one of those less the median of one with advice, times the sessions with advice; added up
+        over the last 30 days at list price.
+      </p>
+      <p>
+        Success is what came of each session (its pull requests, the person&rsquo;s rating, or whether they accepted
+        its work). {e.held.toLocaleString()} {e.held === 1 ? "session was" : "sessions were"} held out.
+      </p>
+    </InfoTip>
+  );
+}
+
+/** The holdout comparison: dollars saved against the sessions held out from memory, or, where tasks succeeded less
+ * often with memory, that first. */
+function Effect({ e }: { e: Effect }) {
+  const s = e.saved;
+  const per = s?.per_session.cost_usd;
+  const widest = per && per.advice != null && per.holdout != null ? Math.max(per.advice, per.holdout) : 0;
+  const rateLine = e.rate && (
     <>
-      <span className={`hm-dot ${fresh ? "hm-dot-on" : ""}`} aria-hidden="true" />
-      <span className="hm-source-name mono">{c.name}</span>
-      <span className="hm-when">{at ? ago(at) : ""}</span>
-      <span className="hm-fig">{(c.count ?? 1).toLocaleString()}</span>
+      Tasks succeeded {pct(e.rate.advice)} of the time with memory, {pct(e.rate.holdout)} without.
     </>
   );
-  const title = at ? when(at) : undefined;
+  if (e.worse && e.rate)
+    return (
+      <>
+        <p className="hm-big">
+          <span className="hm-big-n hm-bad">{pct(e.rate.advice)}</span>
+          <span className="hm-big-of">of tasks succeeded with memory, {pct(e.rate.holdout)} without</span>
+        </p>
+        {s && (
+          <p className="hm-line">
+            Cost {s.cost_usd.mid >= 0 ? "saved" : "added"}: about {dollars(Math.abs(s.cost_usd.mid))}
+          </p>
+        )}
+        <p className="hm-small hm-split-line">
+          <span>Tasks went worse with memory: look before counting the savings</span>
+          <EffectHow e={e} />
+        </p>
+      </>
+    );
+  if (!s)
+    return (
+      <>
+        <p className="hm-line">Not measurable yet: the sessions held out from memory haven&rsquo;t been priced.</p>
+        {rateLine && <p className="hm-small">{rateLine}</p>}
+        <p className="hm-small hm-split-line">
+          <span>
+            {e.held.toLocaleString()} {e.held === 1 ? "session" : "sessions"} held out so far
+          </span>
+          <EffectHow e={e} />
+        </p>
+      </>
+    );
+  const range = s.cost_usd.low != null && s.cost_usd.high != null ? s.cost_usd : null;
+  return (
+    <>
+      <p className="hm-big">
+        <span className={`hm-big-n ${s.cost_usd.mid >= 0 ? "hm-good" : "hm-bad"}`}>
+          {s.cost_usd.mid < 0 && "−"}
+          {dollars(Math.abs(s.cost_usd.mid))}
+        </span>
+        <span className="hm-big-of">{s.cost_usd.mid >= 0 ? "vs. without memory" : "more than without memory"}</span>
+      </p>
+      {per && per.advice != null && per.holdout != null && widest > 0 && (
+        <div className="hm-arms">
+          <span>With memory</span>
+          <span className="hm-arm hm-arm-a" style={{ width: `${(per.advice / widest) * 100}%` }} aria-hidden="true" />
+          <b className="hm-fig">{usd(per.advice)}</b>
+          <span>Without</span>
+          <span className="hm-arm hm-arm-h" style={{ width: `${(per.holdout / widest) * 100}%` }} aria-hidden="true" />
+          <b className="hm-fig">{usd(per.holdout)}</b>
+        </div>
+      )}
+      <p className="hm-small">
+        Cost a session.{rateLine && <> {rateLine}</>}
+        {e.early && <> Early: few sessions held out so far.</>}
+      </p>
+      <p className="hm-small hm-split-line">
+        <span>
+          {range ? (
+            <>
+              Likely {dollars(range.low!)} to {dollars(range.high!)}
+            </>
+          ) : (
+            "No range yet"
+          )}
+        </span>
+        <EffectHow e={e} />
+      </p>
+    </>
+  );
+}
+
+/** One of the month's most used: what it is, how often it was used against the most used, and by how many. */
+function MostRow({ a, max, href }: { a: AdviceUsage["advice"][number]; max: number; href: string }) {
+  const name = a.situation || a.key.split("/").pop() || a.key;
   return (
     <li>
-      {to ? (
-        <a className="hm-source" href={to} title={title}>
-          {parts}
-        </a>
-      ) : (
-        <span className="hm-source" title={title}>
-          {parts}
+      <a className="hm-most-row" href={href}>
+        <span className="hm-most-name">
+          <span className={`hm-tag ${a.mine ? "hm-tag-mine" : ""}`}>{a.mine ? "Yours" : "Advice"}</span>
+          <span className="hm-most-title">{name}</span>
         </span>
-      )}
+        <span className="hm-most-use">
+          <span className="hm-most-bar" aria-hidden="true">
+            <span style={{ width: `${(a.used / max) * 100}%` }} />
+          </span>
+          <span className="hm-most-n">
+            <b className="hm-fig">{a.used.toLocaleString()}</b> {a.used === 1 ? "time" : "times"}
+            {a.people != null && (
+              <>
+                {" · "}
+                {a.people.toLocaleString()} {a.people === 1 ? "teammate" : "teammates"}
+              </>
+            )}
+          </span>
+        </span>
+      </a>
     </li>
   );
 }

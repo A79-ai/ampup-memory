@@ -1,19 +1,40 @@
-/* Studio's Home (home.tsx): what changed, what was answered, what needs the reader. In the memory's tokens. */
+/* Studio's Home (home.tsx): how often agents used memory this month, what it saved, what waits on the reader, and
+   the statistics in a column on the right (boxes above Most used on a narrow page). In the memory's tokens. */
 
 .memory {
   .hm {
-    max-width: 1120px;
+    max-width: 1240px;
+    container: hm / inline-size;
   }
   .hm-head {
     display: flex;
     flex-wrap: wrap;
     align-items: flex-end;
     justify-content: space-between;
-    gap: var(--s4);
-    margin-bottom: var(--s6);
+    align-items: center;
+    gap: var(--s3);
+    margin-bottom: var(--s5);
   }
-  .hm-head .subtitle {
-    margin: var(--s1) 0 0;
+  /* The memory read and the window, before the actions. */
+  .hm-scope {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s2) var(--s3);
+    margin: 0;
+    color: var(--muted);
+  }
+  .hm-scope-name {
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .hm-period {
+    padding: 5px 12px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-sm);
+    background: var(--surface);
+    font-size: var(--t-sm);
+    color: var(--ink);
   }
   /* Beside the subtitle while the numbers shown are the last visit's and the memory is read again. */
   .hm-updating {
@@ -62,71 +83,6 @@
     gap: 4px;
     white-space: nowrap;
   }
-  .hm-title {
-    margin: 0;
-    font-size: var(--t-2xl);
-    font-weight: 650;
-    letter-spacing: -0.02em;
-    line-height: 1.2;
-    overflow-wrap: anywhere;
-  }
-  /* What waits on the reader: a full-width banner each, only when something does. */
-  .hm-banners {
-    list-style: none;
-    margin: 0 0 var(--s5);
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: var(--s2);
-  }
-  .hm-banner a {
-    display: flex;
-    align-items: center;
-    gap: var(--s3);
-    padding: var(--s3) var(--s4);
-    border: 1px solid var(--warn);
-    border-radius: var(--r-lg);
-    background: var(--warn-soft);
-    color: var(--ink);
-    font-size: var(--t-sm);
-    font-weight: 600;
-    text-decoration: none;
-  }
-  .hm-banner a > .icon {
-    color: var(--warn);
-  }
-  .hm-banner-go {
-    margin-left: auto;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    color: var(--ink-2);
-    font-weight: 500;
-    white-space: nowrap;
-  }
-  .hm-banner a:hover .hm-banner-go {
-    color: var(--ink);
-  }
-  /* The figures: one row of plain cards, a label over a big number. */
-  .hm-stats {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: var(--s4);
-    margin-bottom: var(--s5);
-  }
-  .hm-stat {
-    display: flex;
-    flex-direction: column;
-    gap: var(--s2);
-    padding: var(--s4) var(--s5);
-    background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: var(--r-lg);
-    color: var(--ink);
-    text-decoration: none;
-    transition: border-color 0.12s;
-  }
-  a.hm-stat:hover,
   .hm-panel:hover {
     border-color: var(--line-strong);
   }
@@ -153,15 +109,436 @@
     font-family: var(--mono);
     font-variant-numeric: tabular-nums;
   }
-  .hm-stat:focus-visible,
-  .hm-banner a:focus-visible,
-  .hm-source:focus-visible {
+  .hm-chip:focus-visible,
+  .hm-most-row:focus-visible,
+  .hm-wait-all:focus-visible {
     outline: none;
     box-shadow: var(--focus);
   }
+
+  /* The page: one column, the statistics as boxes between what waits and Most used; from 880px wide, the statistics
+     are a column on the right and the rest beside it. */
+  .hm-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--s6);
+    align-items: start;
+  }
+  .hm-grid > .hm-head {
+    margin-bottom: 0;
+  }
+  .hm-top {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s5);
+    min-width: 0;
+  }
+  .hm-top .hm-dream {
+    margin-bottom: 0;
+  }
+  .hm-lede {
+    margin: 0;
+    max-width: 30ch;
+    font-size: clamp(24px, 2.6vw, 32px);
+    font-weight: 600;
+    line-height: 1.18;
+    letter-spacing: -0.02em;
+    text-wrap: balance;
+  }
+  /* What waits on the reader: one band, a chip each. */
+  .hm-wait {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s2);
+    padding: 10px var(--s4);
+    border-radius: var(--r);
+    background: var(--warn-soft);
+    color: var(--ink);
+  }
+  .hm-wait-h {
+    margin: 0 var(--s2) 0 0;
+    font-size: var(--t-base);
+    font-weight: 600;
+  }
+  .hm-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 34px;
+    padding: 0 12px;
+    border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--surface) 70%, var(--warn-soft));
+    font-size: var(--t-sm);
+    color: var(--ink);
+    text-decoration: none;
+  }
+  .hm-chip:hover {
+    border-color: var(--warn);
+  }
+  .hm-chip b {
+    font-weight: 600;
+  }
+  .hm-wait-all {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-weight: 600;
+    color: var(--ink);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  /* The statistics. Narrow: a row of boxes, each its own card. */
+  .hm-rail {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+    gap: var(--s4);
+    min-width: 0;
+  }
+  .hm-rail-head {
+    display: none;
+  }
+  .hm-box {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+    padding: var(--s5);
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+  }
+  .hm-box-h {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--s2);
+    margin: 0;
+    font-size: var(--t-sm);
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .hm-big {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 10px;
+    margin: 0;
+  }
+  .hm-big-n {
+    font-size: 40px;
+    font-weight: 600;
+    letter-spacing: -0.03em;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+  .hm-big-of {
+    color: var(--muted);
+  }
+  .hm-good {
+    color: var(--ok);
+  }
+  .hm-bad {
+    color: var(--error);
+  }
+  .hm-line {
+    margin: 0;
+    font-size: var(--t-sm);
+    color: var(--ink-2);
+  }
+  .hm-line b {
+    font-weight: 600;
+  }
+  .hm-small {
+    margin: 0;
+    font-size: var(--t-xs);
+    color: var(--muted);
+  }
+  .hm-small a,
+  .hm-keys a {
+    color: inherit;
+  }
+  .hm-split-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s2);
+    font-size: var(--t-sm);
+  }
+  /* In memory: advice and skills, split. */
+  .hm-split {
+    display: flex;
+    height: 10px;
+    border-radius: 5px;
+    overflow: hidden;
+    background: var(--accent-soft);
+  }
+  .hm-split-a,
+  .hm-key-a {
+    background: var(--ink);
+  }
+  .hm-split-s,
+  .hm-key-s {
+    background: var(--line-strong);
+  }
+  .hm-keys {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px var(--s4);
+    margin: 0;
+    font-size: var(--t-sm);
+  }
+  .hm-keys a {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    text-decoration: none;
+  }
+  .hm-keys a:hover {
+    text-decoration: underline;
+  }
+  .hm-keys b {
+    font-weight: 600;
+  }
+  /* Served: a bar a day. */
+  .hm-bars {
+    margin: 4px 0 0;
+  }
+  .hm-bars-cols {
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 56px;
+  }
+  .hm-bar {
+    flex: 1 1 0;
+    min-width: 0;
+    border-radius: 2px 2px 0 0;
+    background: color-mix(in srgb, var(--line-strong) 60%, var(--line));
+  }
+  .hm-bar-now {
+    background: var(--ink);
+  }
+  .hm-bars-axis {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--s2);
+    margin-top: 6px;
+    font-size: var(--t-xs);
+    color: var(--muted);
+  }
+  /* Saved: what a session cost with memory and without. */
+  .hm-arms {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
+    align-items: center;
+    gap: 6px 10px;
+    font-size: var(--t-sm);
+    color: var(--ink-2);
+  }
+  .hm-arm {
+    height: 8px;
+    border-radius: 4px;
+  }
+  .hm-arm-a {
+    background: var(--ok);
+  }
+  .hm-arm-h {
+    background: var(--line-strong);
+  }
+  .hm-arms b {
+    font-family: inherit;
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  /* Most used this month: a row each, its use against the most used. */
+  .hm-most {
+    padding-top: var(--s2);
+    padding-bottom: var(--s3);
+  }
+  .hm-most-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s2);
+    padding: var(--s3) 0 var(--s2);
+  }
+  .hm-most-head .hm-panel-h {
+    margin: 0;
+  }
+  .hm-most-all {
+    display: flex;
+    gap: var(--s4);
+    font-size: var(--t-sm);
+  }
+  .hm-most-all a {
+    color: var(--ink);
+  }
+  .hm-most-rows {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+  }
+  .hm-most-rows > .sk {
+    margin: var(--s2) 0;
+  }
+  .hm-most-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px var(--s5);
+    padding: var(--s3) 0;
+    border-top: 1px solid var(--line);
+    color: var(--ink);
+    text-decoration: none;
+  }
+  .hm-most-row:hover .hm-most-title {
+    text-decoration: underline;
+  }
+  .hm-most-name {
+    flex: 1 1 260px;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .hm-tag {
+    padding: 1px 9px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    font-size: var(--t-xs);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .hm-tag-mine {
+    background: var(--ok-soft);
+  }
+  .hm-most-title {
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .hm-most-use {
+    flex: 0 1 340px;
+    display: flex;
+    align-items: center;
+    gap: var(--s3);
+    font-size: var(--t-sm);
+    color: var(--ink-2);
+  }
+  .hm-most-bar {
+    flex: 1;
+    min-width: 40px;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--sunken);
+    display: flex;
+  }
+  .hm-most-bar > span {
+    background: var(--ink);
+    border-radius: 3px;
+  }
+  .hm-most-n {
+    white-space: nowrap;
+  }
+  .hm-most-n b {
+    font-weight: 600;
+    color: var(--ink);
+  }
+
+  /* Wide: the statistics in a column on the right, the page's whole height, and the rest beside it. A host whose page
+     pads Home says by how much (--hm-bleed-top, -right, -bottom), and the column reaches over that padding to the
+     page's edges; how far down the window its top is (--hm-rail-from) lets it fill the window on a short page. */
+  @container hm (min-width: 880px) {
+    .hm-grid {
+      grid-template-columns: minmax(0, 1fr) minmax(280px, 320px);
+      grid-template-rows: auto auto auto auto 1fr;
+      grid-template-areas:
+        "head rail"
+        "top rail"
+        "most rail"
+        "rest rail"
+        ". rail";
+      column-gap: var(--s8);
+      align-items: start;
+    }
+    .hm-grid > .hm-head {
+      grid-area: head;
+      margin-bottom: 0;
+    }
+    .hm-top {
+      grid-area: top;
+    }
+    .hm-most {
+      grid-area: most;
+    }
+    .hm-rest {
+      grid-area: rest;
+    }
+    .hm-rail {
+      grid-area: rail;
+      align-self: stretch;
+      display: flex;
+      flex-direction: column;
+      gap: 0;
+      box-sizing: border-box;
+      min-height: calc(100dvh - var(--hm-rail-from, 0px));
+      margin: calc(-1 * var(--hm-bleed-top, 0px)) calc(-1 * var(--hm-bleed-right, 0px))
+        calc(-1 * var(--hm-bleed-bottom, 0px)) 0;
+      padding: 28px 22px 32px;
+      background: var(--surface);
+      border-left: 1px solid var(--line);
+    }
+    .hm-rail-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 4px 10px;
+      margin-bottom: var(--s6);
+    }
+    .hm-rail-head h2 {
+      margin: 0;
+      font-size: var(--t-md);
+      font-weight: 600;
+    }
+    .hm-box {
+      padding: var(--s6) 0 0;
+      margin-top: var(--s6);
+      border: 0;
+      border-top: 1px solid var(--line);
+      border-radius: 0;
+      background: none;
+    }
+    .hm-rail-head + .hm-box {
+      margin-top: 0;
+      padding-top: 0;
+      border-top: 0;
+    }
+  }
   /* What reuse saved (the admins'): one panel over the two, one figure. */
-  .hm-saved {
-    margin-bottom: var(--s5);
+  /* Saved by reuse, in the rail: its label and figure as the rail's others. */
+  .hm-saved .hm-stat-label {
+    font-family: inherit;
+    font-size: var(--t-sm);
+    letter-spacing: normal;
+    text-transform: none;
+    color: var(--ink-2);
+  }
+  .hm-saved .hm-n {
+    font-family: inherit;
+    font-size: 28px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--ok);
   }
   .hm-saved-fig {
     display: flex;
@@ -313,13 +690,6 @@
   .hm-paid-act {
     justify-self: end;
   }
-  /* Two panels under the figures: where this week's facts came from, and the sources by their newest. */
-  .hm-panels {
-    display: grid;
-    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-    gap: var(--s4);
-    align-items: stretch;
-  }
   .hm-panel {
     min-width: 0;
     padding: var(--s5) var(--s6);
@@ -337,179 +707,10 @@
     font-weight: 650;
     color: var(--ink);
   }
-  .hm-all {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: var(--t-sm);
-    font-weight: 500;
-    color: var(--muted);
-    text-decoration: none;
-  }
-  .hm-all:hover {
-    color: var(--ink);
-  }
-  .hm-sources {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: var(--s1);
-  }
-
-  a.hm-source:hover {
-    background: var(--sunken);
-  }
-
-
-
-
-  /* The last 30 days: a bar a day, the day's new facts (light) on its sessions (the theme's slate). */
-  .hm-legend {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--s2);
-    font-family: var(--mono);
-    font-size: var(--t-xs);
-    font-weight: 500;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
   .hm-key {
     width: 9px;
     height: 9px;
     border-radius: 2px;
-  }
-  .hm-key-asks {
-    margin-left: var(--s2);
-  }
-  .hm-key-facts,
-  .hm-seg-facts {
-    background: color-mix(in srgb, var(--k-code) 28%, transparent);
-  }
-  .hm-key-asks,
-  .hm-seg-asks {
-    background: var(--k-code);
-  }
-  .hm-chart {
-    margin: 0;
-  }
-  .hm-cols {
-    display: flex;
-    align-items: flex-end;
-    gap: 4px;
-    height: 180px;
-    padding-bottom: var(--s2);
-    border-bottom: 1px solid var(--line);
-  }
-  .hm-col {
-    flex: 1 1 0;
-    min-width: 0;
-    height: 100%;
-    display: flex;
-    align-items: flex-end;
-    border-radius: 3px;
-  }
-  .hm-col:hover,
-  .hm-col.on {
-    background: var(--sunken);
-  }
-  .hm-col:focus-visible {
-    outline: none;
-    box-shadow: var(--focus);
-  }
-  .hm-cols {
-    position: relative;
-  }
-  /* The hovered day's card: its date, then each count with its key. */
-  .hm-tip {
-    position: absolute;
-    z-index: 2;
-    min-width: 168px;
-    padding: var(--s3) var(--s4);
-    border: 1px solid var(--line);
-    border-radius: var(--r-lg);
-    background: var(--surface);
-    box-shadow: var(--shadow-lg);
-    pointer-events: none;
-    font-size: var(--t-sm);
-  }
-  .hm-tip-date {
-    margin-bottom: var(--s2);
-    color: var(--ink);
-    font-weight: 600;
-  }
-  .hm-tip-row {
-    display: flex;
-    align-items: center;
-    gap: var(--s2);
-    color: var(--muted);
-    line-height: 1.8;
-  }
-  .hm-tip-row b {
-    margin-left: auto;
-    padding-left: var(--s4);
-    color: var(--ink);
-    font-family: var(--mono);
-    font-weight: 500;
-  }
-  .hm-stack {
-    width: 100%;
-    min-height: 2px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .hm-stack:empty {
-    background: var(--line);
-    border-radius: 2px;
-  }
-  .hm-seg {
-    flex-basis: 0;
-    min-height: 2px;
-    border-radius: 3px;
-  }
-  .hm-axis {
-    display: flex;
-    justify-content: space-between;
-    margin-top: var(--s2);
-    font-family: var(--mono);
-    font-size: var(--t-xs);
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--faint);
-  }
-  .hm-source {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto 4em;
-    align-items: center;
-    gap: var(--s3);
-    padding: var(--s2);
-    margin: 0 calc(-1 * var(--s2));
-    border-radius: var(--r);
-    color: var(--ink);
-    text-decoration: none;
-    font-size: var(--t-md);
-  }
-  .hm-source .hm-fig {
-    text-align: right;
-    color: var(--ink-2);
-  }
-  .hm-source-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .hm-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--line-strong);
-  }
-  .hm-dot-on {
-    background: var(--ok);
   }
   .hm-when {
     font-size: var(--t-sm);
@@ -547,20 +748,12 @@
     font-size: var(--t-sm);
   }
   @media (max-width: 600px) {
-    .hm-stats {
-      grid-template-columns: minmax(0, 1fr);
-    }
     .hm-paid-row {
       grid-template-columns: 32px minmax(0, 1fr) auto;
     }
     .hm-paid-act {
       grid-column: 2 / -1;
       justify-self: start;
-    }
-  }
-  @media (max-width: 900px) {
-    .hm-panels {
-      grid-template-columns: minmax(0, 1fr);
     }
   }
 }
@@ -575,22 +768,26 @@
 
 /* While Home's reads are out: each tile's and each row's place, shimmering (the .sk shimmer is memory.css's). */
 .memory {
-  .hm-stat-sk {
-    justify-content: center;
+  .hm-box-sk {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s3);
   }
-  .hm-stat-sk .sk-label {
-    height: 10px;
-    width: 40%;
+  .hm-box-sk .sk-n {
+    height: 36px;
+    width: 45%;
   }
-  .hm-stat-sk .sk-n {
-    height: 28px;
-    width: 55%;
-  }
-  .hm-chart-sk {
-    height: 180px;
+  .hm-box-sk .sk-label {
+    height: 12px;
+    width: 70%;
   }
   .hm-source-sk {
     height: 28px;
+  }
+  .hm-lede-sk {
+    display: block;
+    height: 34px;
+    width: 80%;
   }
 }
 
