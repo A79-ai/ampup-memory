@@ -179,9 +179,10 @@ record runs in a scope can steer what its notes say. Learn advice in scopes whos
 notes (`get_episode {document: "advice/…"}`) before relying on them. A judged reward is a model's opinion of the
 trace's end, not the outcome.
 
-### Curation (opt-in)
+### Curation (on by default)
 
-`advice_curation: true` (or `AMPUP_MEMORY_ADVICE_CURATION=on`) adds three things to each learn:
+Curation runs in each learn, for the team's advice and each person's own. `advice_curation: false` on an org or
+team (or `AMPUP_MEMORY_ADVICE_CURATION=off` on the server) turns it off. It adds three things:
 
 - **Withhold by reward.** A note is withheld when the runs served it score lower than its situation's other runs,
   with at least `AMPUP_MEMORY_ADVICE_RETIRE_MIN` (8) runs a side, a margin of `AMPUP_MEMORY_ADVICE_RETIRE_MARGIN` (0.2) and

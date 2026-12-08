@@ -104,7 +104,7 @@
 //! Tasks, traces and procedures go to the models between two lines of a fence they can't guess: data, not
 //! instructions. A caller is served only the notes, maps and skills they may read.
 //!
-//! **Curation** ([`crate::advice_curate`], where a scope turns on `advice_curation`; off by default). Each learn
+//! **Curation** ([`crate::advice_curate`], on by default; a scope's `advice_curation: false` turns it off). Each learn
 //! then also withholds a note whose served runs did worse than the rest of its situation's (by the rewards somebody
 //! gave, not the judge's), changes an existing note by small edits instead of writing it whole again (refusing one
 //! that would drop more than a quarter of it), and merges situations that are the same task (where there is a
