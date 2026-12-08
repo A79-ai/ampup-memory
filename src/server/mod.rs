@@ -9335,7 +9335,7 @@ async fn handle(
         let args: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         // Where no notes can be written or served, nothing is kept: it would serve no advice. Said to whoever asks,
         // first.
-        if let Some(why) = crate::repo_advice::why_not() {
+        if let Some(why) = crate::repo_skill::why_not() {
             return Ok(reply(StatusCode::OK, json!({"advises": false, "why": why})));
         }
         if args["check"].as_bool() == Some(true) {
@@ -9351,23 +9351,22 @@ async fn handle(
             }
         };
         let done =
-            crate::repo_advice::keep(&store, &scope, &who, &acl, &provenance(&who, ""), &args)
-                .await;
+            crate::repo_skill::keep(&store, &scope, &who, &acl, &provenance(&who, ""), &args).await;
         return Ok(match done {
             Ok(kept) => {
                 // Written again only when a doc changed or several pull requests are new, or where the person has no
                 // skill from the repository yet (an earlier write failed, or its notes predate skills); in the
                 // background, after the answer: a learning model's call takes a minute or more.
-                let has = crate::repo_advice::has_skills(&store, &scope, &who, &kept.repo)
+                let has = crate::repo_skill::has_skills(&store, &scope, &who, &kept.repo)
                     .await
                     .unwrap_or(false);
                 let writing = match crate::extract::Extractor::advice_from_env() {
                     Ok(Some(cx)) if !kept.sources.is_empty() && (kept.rewrite || !has) => {
                         state.background(
-                            "repo_advice",
+                            "repo_skill",
                             crate::log_org::with(
                                 scope.org_name(),
-                                crate::repo_advice::write_notes(
+                                crate::repo_skill::write_notes(
                                     store.clone(),
                                     scope.clone(),
                                     who.clone(),
@@ -9382,21 +9381,21 @@ async fn handle(
                     }
                     _ => false,
                 };
-                reply(StatusCode::OK, crate::repo_advice::answer(&kept, writing))
+                reply(StatusCode::OK, crate::repo_skill::answer(&kept, writing))
             }
-            Err(e) if e.downcast_ref::<crate::repo_advice::Limited>().is_some() => reply(
+            Err(e) if e.downcast_ref::<crate::repo_skill::Limited>().is_some() => reply(
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({"error": e.to_string()}),
             ),
             Err(e) => match (
-                e.downcast_ref::<crate::repo_advice::Refused>(),
+                e.downcast_ref::<crate::repo_skill::Refused>(),
                 e.downcast_ref::<crate::runs::Refused>(),
             ) {
                 (Some(r), _) => reply(StatusCode::BAD_REQUEST, json!({"error": r.to_string()})),
                 (_, Some(r)) => reply(StatusCode::FORBIDDEN, json!({"error": r.to_string()})),
                 _ => {
                     eprintln!("repository advice failed: {e:#}");
-                    crate::report::failure("repo_advice", &e);
+                    crate::report::failure("repo_skill", &e);
                     reply(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({"error": "repository advice failed"}),

@@ -112,8 +112,8 @@ pub mod aider;
 pub mod index;
 #[path = "obsidian.rs"]
 pub mod obsidian;
-#[path = "repo_advice.rs"]
-mod repo_advice;
+#[path = "repo_skill.rs"]
+mod repo_skill;
 #[path = "team_skills.rs"]
 mod team_skills;
 #[path = "transcripts.rs"]
@@ -2152,7 +2152,7 @@ async fn run_event(event: &str, harness: Harness) -> Result<()> {
             )?;
             // In the copy, once a day a repository: what it says about its work, for advice from its first session.
             if detached {
-                match repo_advice::seed(&client, &input).await {
+                match repo_skill::seed(&client, &input).await {
                     Ok(line) => say(harness, &input, harness.event(true), &[line])?,
                     Err(e) => warn(format!("the repository's material wasn't sent: {e:#}")),
                 }

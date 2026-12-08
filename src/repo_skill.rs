@@ -5,7 +5,7 @@
 //!
 //! A new person's memory has nothing to advise from: notes are learned from rewarded sessions, and a team's from
 //! several people's. The repository holds much of the same knowledge in writing, so the hooks send it once a day
-//! per repository (`ampup-memory-client`'s `repo_advice`) and the learning model writes, in one call, a note for
+//! per repository (`ampup-memory-client`'s `repo_skill`) and the learning model writes, in one call, a note for
 //! each of [`SITUATIONS`] the material says something specific about: the kinds of task advice routing matches most
 //! coding requests to (implementing a change, investigating a failure, reviewing or opening a pull request,
 //! planning, explaining code, running the project locally), each filled with this repository's commands,

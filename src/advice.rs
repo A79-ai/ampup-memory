@@ -5094,7 +5094,7 @@ fn index(map: &Map, with_note: &BTreeSet<String>) -> String {
     out
 }
 
-/// A note written from what a repository says ([`crate::repo_advice`]), for one kind of task.
+/// A note written from what a repository says ([`crate::repo_skill`]), for one kind of task.
 pub struct Seeded {
     pub category: String,
     /// The category's description, where the map has none for it yet.
@@ -7138,7 +7138,7 @@ async fn offered(
 
 /// Takes off `candidates` another repository's note for a kind of task that `repo`, the repository the session runs
 /// in, has a note of its own for. Notes written from a repository are filed under `<repo> repository`
-/// ([`crate::repo_advice`]), so a person working in two has two "open a pull request" notes, each with its own
+/// ([`crate::repo_skill`]), so a person working in two has two "open a pull request" notes, each with its own
 /// repository's commands; read without the repository, a request ("merge it when able") fits both, and on one
 /// production person's replayed sessions the router served the other repository's merge procedure. Another
 /// repository's note for a kind of task this one has none for stays on the list.

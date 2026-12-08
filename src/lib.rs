@@ -100,7 +100,7 @@ pub mod prune;
 pub mod public_capabilities;
 pub mod qa_log;
 pub mod recall_judge;
-pub mod repo_advice;
+pub mod repo_skill;
 pub mod report;
 pub mod retract_cli;
 pub mod runs;
