@@ -9094,10 +9094,13 @@ async fn handle(
     // `/search`, `/query`, `/episode` and `/browse` all read: an ingest key gets none of them. The one exception is
     // the org's connector's own work on `/skills/review` (the revisions it opens pull requests for, and what came of
     // them), which that route checks is the org's own ingest key's.
-    let connector_op = skill_review_route
+    let connector_op = (skill_review_route
         && serde_json::from_slice::<Value>(&body)
             .ok()
-            .is_some_and(|v| matches!(v["op"].as_str(), Some("connector_list" | "pr")));
+            .is_some_and(|v| matches!(v["op"].as_str(), Some("connector_list" | "pr"))))
+        // And what became of a pull request, for the org's sessions that opened or pushed to it (`/sessions/prs`):
+        // the GitHub App's webhook sends it through the org's connector, which writes it and reads nothing.
+        || (path == "/sessions/prs" && org_connector(&via, &scope));
     if !via.may_read() && !connector_op {
         let who = who.as_ref().map_or("-", |w| w.user());
         eprintln!("refused {path} for {who}: an ingest key (app {app})");
@@ -9447,7 +9450,9 @@ async fn handle(
             sel_org.as_deref(),
             sel_team.as_deref(),
         );
-        if !via.may_read() || writes != Writes::Scope || !view.is_main() {
+        // The org's connector reads no session, but says what became of a PR for all of the org's that link it.
+        let connector = path == "/sessions/prs" && org_connector(&via, &scope);
+        if !(via.may_read() || connector) || writes != Writes::Scope || !view.is_main() {
             return Ok(reply(
                 StatusCode::FORBIDDEN,
                 json!({"error": format!("sessions on {scope} aren't kept here: keep them where its memory is read and written, on main")}),
@@ -9509,8 +9514,11 @@ async fn handle(
         let began = Instant::now();
         let done = match path.as_str() {
             "/sessions/end" => end_session(&state, &store, &scope, &who, &via, &args).await,
-            // What became of a PR, for the caller's sessions that opened or pushed to it.
-            "/sessions/prs" => crate::sessions::pr_event(&store, &scope, &who, &args).await,
+            // What became of a PR, for the caller's sessions that opened or pushed to it; the org connector's, for
+            // every session of the org's memory that did.
+            "/sessions/prs" => {
+                crate::sessions::pr_event(&store, &scope, &who, &args, connector).await
+            }
             _ => match start_session(&state, &session, &store, &who, &via, &args, false).await {
                 Ok((l, served)) => {
                     // The scripts its task's API has (`crate::advice_scripts`), after its advice.
@@ -10000,11 +10008,7 @@ async fn handle(
         }
         // The org's connector (its own ingest key, the org's and no team's): it opens the pull requests, so it lists
         // what is to be opened and says what came of each; it reads nothing else here.
-        let connector = via.key.as_ref().is_some_and(|k| {
-            k.role == crate::people::directory::KeyRole::Ingest
-                && k.team.is_none()
-                && scope.org_name() == Some(k.org.as_str())
-        });
+        let connector = org_connector(&via, &scope);
         // A skill's page lists the sessions that used it: each person's, and everyone's to whoever reads every
         // session's on the advice page.
         let sees_all =
@@ -21754,6 +21758,18 @@ fn reads_only_why(who: &Principal, via: &SignIn, scope: Option<&Scope>) -> Strin
         ),
         (false, None) => format!("{} only reads: it is a reader key", who.user()),
     }
+}
+
+/// Whether `via` is the org's connector in `scope`: the org's own ingest key (the org's, no team's), in the org's own
+/// memory. It opens the pull requests for the org's skills' revisions and says what came of them (`/skills/review`'s
+/// connector ops), and says what became of any pull request for the org's sessions that link it (`/sessions/prs`);
+/// it reads nothing.
+fn org_connector(via: &SignIn, scope: &Scope) -> bool {
+    via.key.as_ref().is_some_and(|k| {
+        k.role == crate::people::directory::KeyRole::Ingest
+            && k.team.is_none()
+            && scope.org_name() == Some(k.org.as_str())
+    })
 }
 
 /// Where `remember_memory` and `/remember` write for this caller. An org's or team's memory the directory gave

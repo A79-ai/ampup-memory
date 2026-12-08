@@ -42,6 +42,10 @@
 //!   ingest key, sets any org's limits and reads back the orgs it created, and does nothing else: no deleting,
 //!   no other org, no existing name, no other key role, no members, settings or schema, and no route but
 //!   `/admin`, not even one that only reads; an org's own admin can't set its limits.
+//! - what became of a pull request (`/sessions/prs`) reaches every session of an org that links it only through the
+//!   org's own connector (its ingest key, as the GitHub App's webhook sends it), once however often it is sent: a
+//!   member's event reaches their own sessions alone, and another org's connector, a team's ingest key and the
+//!   connector acting for someone reach none of the org's.
 
 use std::time::{Duration, Instant};
 
@@ -3183,4 +3187,210 @@ async fn a_repo_skill_reaches_only_its_readers_and_only_admins_review_it() {
     assert!(body["changed"].as_u64().unwrap_or(0) >= 1, "{body}");
     let (status, body) = post(&s, "/skills/review?org=acme", &bob, &get_rotate).await;
     assert_eq!(status, 200, "{body}");
+}
+
+/// What became of a pull request reaches every session of the org that opened or pushed to it, whoever's, only
+/// through the org's connector (its own ingest key, as the control plane's GitHub App webhook sends it): GitHub
+/// doesn't say which member's session opened a PR. A member's event reaches their own sessions alone, as it did;
+/// the same event sent again adds nothing; and another org's connector, a team's ingest key, and the connector
+/// acting for a member (`x-memstore-as`) reach none of the org's sessions. Sessions are committed every second here,
+/// so the log the operator reads shows what each one holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pr_s_outcome_reaches_the_org_s_sessions_only_through_its_connector() {
+    if !crate::own_process(
+        "security_review::a_pr_s_outcome_reaches_the_org_s_sessions_only_through_its_connector",
+    ) {
+        return;
+    }
+    unsafe {
+        std::env::set_var("AMPUP_MEMORY_SESSION_FLUSH_SECS", "1");
+    }
+    let (s, issuer, _dir) = start_with(false).await;
+    let (alice, bob) = (
+        id_token(&issuer, "alice@acme.com"),
+        id_token(&issuer, "bob@acme.com"),
+    );
+    for who in [&alice, &bob] {
+        let (status, body) = post(&s, "/me", who, &json!({})).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    // A session of `who`'s that ended with `transcript`: its id.
+    let session = |who: String, transcript: &'static str| {
+        let s = s.clone();
+        async move {
+            let (status, started) = post(
+                &s,
+                "/sessions?org=acme",
+                &who,
+                &json!({"harness": "claude-code"}),
+            )
+            .await;
+            assert_eq!(status, 200, "{started}");
+            let (status, body) = post(
+                &s,
+                "/sessions/end?org=acme",
+                &who,
+                &json!({"session_id": started["session_id"], "repo": "acme/app", "task": "Ship it",
+                        "transcript": transcript}),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            started["session_id"].as_str().unwrap().to_string()
+        }
+    };
+    let opened = "User: Ship it\n  tool Bash {\"command\":\"gh pr create --fill\"}\n    -> https://github.com/acme/app/pull/7\nClaude: Opened #7.";
+    let pushed = "User: Ship it\n  tool Bash {\"command\":\"git push -u origin feat-x\"}\n    -> To github.com:acme/app.git  * [new branch] feat-x -> feat-x\nClaude: Pushed.";
+    let alices = session(alice.clone(), opened).await;
+    let alices_push = session(alice.clone(), pushed).await;
+    let bobs = session(bob.clone(), opened).await;
+    // A session's PR links as the log the operator reads holds them: `number|branch:kind+kind` each.
+    let links = |id: String| {
+        let s = s.clone();
+        async move {
+            let (status, body) = post(
+                &s,
+                "/admin",
+                ADMIN_KEY,
+                &json!({"op": "activity", "org": "acme", "id": id}),
+            )
+            .await;
+            assert_eq!(status, 200, "{body}");
+            body["entries"][0]["session"]["prs"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|p| {
+                    let kinds: Vec<&str> = p["events"]
+                        .as_array()
+                        .map(|e| e.iter().filter_map(|e| e["kind"].as_str()).collect())
+                        .unwrap_or_default();
+                    format!(
+                        "{}#{}:{}",
+                        p["repo"].as_str().unwrap_or_default(),
+                        p["number"]
+                            .as_u64()
+                            .map_or(p["branch"].as_str().unwrap_or("?").to_string(), |n| n
+                                .to_string()),
+                        kinds.join("+")
+                    )
+                })
+                .collect::<Vec<String>>()
+        }
+    };
+    // Each session holds `want`, once its rows are committed.
+    let holds = |want: Vec<(String, &'static str)>| async move {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            let mut all = true;
+            for (id, w) in &want {
+                all &= links(id.clone()).await == [w.to_string()];
+            }
+            if all {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    };
+    assert!(
+        holds(vec![
+            (alices.clone(), "acme/app#7:"),
+            (alices_push.clone(), "acme/app#feat-x:"),
+            (bobs.clone(), "acme/app#7:")
+        ])
+        .await,
+        "{:?} {:?} {:?}",
+        links(alices.clone()).await,
+        links(alices_push.clone()).await,
+        links(bobs.clone()).await
+    );
+
+    // Bob's event reaches his own session, never Alice's.
+    let closed7 = json!({"repo": "acme/app", "number": 7, "event": "closed"});
+    let (status, body) = post(&s, "/sessions/prs?org=acme", &bob, &closed7).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["sessions"], 1, "{body}");
+
+    let feed = "msk_acme_feed_for_session_pr_outcomes_0001";
+    let globex_feed = "msk_globex_feed_for_session_pr_outcomes_01";
+    let team_feed = "msk_acme_eng_feed_for_session_pr_outcomes1";
+    for change in [
+        json!({"op": "create_key", "org": "acme", "name": "feed", "role": "ingest", "key": feed}),
+        json!({"op": "create_key", "org": "globex", "name": "feed", "role": "ingest", "key": globex_feed}),
+        json!({"op": "create_team", "org": "acme", "team": "eng"}),
+        json!({"op": "create_key", "org": "acme", "team": "eng", "name": "engfeed", "role": "ingest", "key": team_feed}),
+    ] {
+        let (status, body) = post(&s, "/admin", ADMIN_KEY, &change).await;
+        assert_eq!(status, 200, "{change}: {body}");
+    }
+
+    // Refused: another org's connector naming acme, acme's team's ingest key (in its team, or naming the org), and
+    // acme's connector acting for Alice. Globex's connector in its own org reaches none of acme's sessions.
+    let reverted7 = json!({"repo": "acme/app", "number": 7, "event": "reverted", "by": 8});
+    for (who, bearer, path) in [
+        (
+            "globex's connector in acme",
+            globex_feed,
+            "/sessions/prs?org=acme",
+        ),
+        (
+            "acme's team key in its team",
+            team_feed,
+            "/sessions/prs?org=acme&team=eng",
+        ),
+        (
+            "acme's team key in acme",
+            team_feed,
+            "/sessions/prs?org=acme",
+        ),
+    ] {
+        let (status, body) = post(&s, path, bearer, &reverted7).await;
+        assert_eq!(status, 403, "{who}: {body}");
+    }
+    let (status, body) = post(&s, "/sessions/prs", globex_feed, &reverted7).await;
+    assert!(
+        status == 403 || body["sessions"] == 0,
+        "globex's connector in globex: {status} {body}"
+    );
+    let r = CLIENT
+        .post(format!("{s}/sessions/prs?org=acme"))
+        .bearer_auth(feed)
+        .header("x-memstore-as", "alice@acme.com")
+        .body(reverted7.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 403, "{}", r.text().await.unwrap());
+
+    // Acme's connector: the merge reaches Alice's session and Bob's, once however often it is sent.
+    let merged7 = json!({"repo": "acme/app", "number": 7, "event": "merged"});
+    let (status, body) = post(&s, "/sessions/prs?org=acme", feed, &merged7).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["sessions"], 2, "{body}");
+    let (status, body) = post(&s, "/sessions/prs?org=acme", feed, &merged7).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["sessions"], 0, "{body}");
+    // A PR on the branch Alice pushed, its repository cased as GitHub may: her link learns its number with the merge.
+    let merged9 = json!({"repo": "ACME/App", "number": 9, "branch": "feat-x", "event": "merged"});
+    let (status, body) = post(&s, "/sessions/prs?org=acme", feed, &merged9).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["sessions"], 1, "{body}");
+    // Committed: Alice's session has the merge alone (none of the refused callers' reverts, nor Bob's close), once;
+    // Bob's his close and the merge.
+    assert!(
+        holds(vec![
+            (alices.clone(), "acme/app#7:merged"),
+            (alices_push.clone(), "acme/app#9:merged"),
+            (bobs.clone(), "acme/app#7:closed+merged")
+        ])
+        .await,
+        "{:?} {:?} {:?}",
+        links(alices.clone()).await,
+        links(alices_push.clone()).await,
+        links(bobs.clone()).await
+    );
+    // It still reads nothing: its answer is a count, and it opens no session.
+    let (status, body) = post(&s, "/sessions?org=acme", feed, &json!({"harness": "x"})).await;
+    assert_eq!(status, 403, "{body}");
 }
