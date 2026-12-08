@@ -431,6 +431,13 @@ a.lr-pr:hover {
   border-right: 1px solid var(--line);
   min-width: 0;
 }
+/* No lesson picked: the list is the page. */
+.ad-split.ad-list-only {
+  grid-template-columns: minmax(0, 1fr);
+}
+.ad-split.ad-list-only > .ad-list {
+  border-right: 0;
+}
 .ad-tools {
   display: flex;
   gap: 8px;

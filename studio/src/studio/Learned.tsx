@@ -2669,7 +2669,8 @@ function useFill(ref: React.RefObject<HTMLDivElement | null>, on: boolean) {
 
 /**
  * Advice: every lesson the reader may read, filtered by whose (`?show=`: `team`, `mine`, or for an admin a person),
- * as a list to search, sort and filter beside the one picked (`#/learned/<lessonId>`; none: the first).
+ * as a list to search, sort and filter; the one picked (`#/learned/<lessonId>`) opens beside it, and with none
+ * picked the list is the page.
  */
 export function Learned({
   sel,
@@ -2686,8 +2687,6 @@ export function Learned({
   onLesson: (id: string) => void;
   /** Opens a run's or session's transcript. */
   onTrace: (id: string) => void;
-  /** Opens a team lesson on the Serving tab. */
-  onAdvice?: (key: string) => void;
 }) {
   const [n, setN] = useState(0);
   const { range, setRange, days, person } = useAdviceScope(admin);
@@ -2697,7 +2696,9 @@ export function Learned({
   const [sort, setSort] = useState<SortBy>("helpful");
   const [desc, setDesc] = useState(true);
   const [filter, setFilter] = useState<Filter>("all");
-  const [listOnly, setListOnly] = useState(!lesson);
+  // Narrow, a picked lesson takes the page; its back button returns to the list until another is picked.
+  const [listOnly, setListOnly] = useState(false);
+  useEffect(() => setListOnly(false), [lesson]);
   // The view; `n` reads it again (after a change), the last read kept on screen until the new one comes.
   const view = JSON.stringify([
     sel.org,
@@ -2790,7 +2791,8 @@ export function Learned({
     );
   }, [all, query, filter, sort, desc]);
 
-  const picked = (lesson && all.find((l) => lessonId(l) === lesson)) || list[0];
+  const picked = lesson ? all.find((l) => lessonId(l) === lesson) : undefined;
+  const open = !!picked && !listOnly;
 
   const groups = v?.groups ?? [];
   const whose = (owner: string | null) =>
@@ -2870,18 +2872,6 @@ export function Learned({
               </dd>
             </div>
             <div>
-              <dt>Sessions it helped</dt>
-              <dd>
-                {totals.sessions
-                  ? `${Math.round((100 * totals.helped) / totals.sessions)}%`
-                  : "—"}{" "}
-                <small>
-                  {totals.helped.toLocaleString()} of{" "}
-                  {totals.sessions.toLocaleString()}
-                </small>
-              </dd>
-            </div>
-            <div>
               <dt>Advice learned</dt>
               <dd>
                 {totals.lessons.toLocaleString()}{" "}
@@ -2898,7 +2888,7 @@ export function Learned({
           </dl>
           <div
             ref={split}
-            className={`ad-split ad-fill${picked && !listOnly ? " picked" : ""}`}
+            className={`ad-split ad-fill${open ? " picked" : ""}${picked ? "" : " ad-list-only"}`}
           >
             <aside className="ad-list" aria-label="Advice">
               <div className="ad-tools">
@@ -2973,7 +2963,7 @@ export function Learned({
                 </p>
               )}
             </aside>
-            {picked ? (
+            {picked && (
               <Detail
                 key={lessonId(picked)}
                 sel={sel}
@@ -2986,8 +2976,6 @@ export function Learned({
                 onBack={() => setListOnly(true)}
                 onChanged={() => setN((x) => x + 1)}
               />
-            ) : (
-              <p className="ap-muted ad-pad">Pick advice to read it.</p>
             )}
           </div>
         </>

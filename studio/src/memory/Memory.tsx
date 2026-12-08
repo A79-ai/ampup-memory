@@ -30,7 +30,6 @@ import {
   Owners,
   People,
 } from "../studio/Admin";
-import { AdviceHelps } from "../studio/AdviceHelps";
 import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
 import { FactsPage } from "../studio/FactsPage";
@@ -511,7 +510,7 @@ const SECTIONS: { group: string; items: Item[] }[] = [
   {
     group: "Impact",
     items: [
-      // Advice: every note by the sessions it helped (`#/advice`, studio/AdviceHelps.tsx).
+      // Advice: every note as a list (`#/advice`, studio/Learned.tsx).
       {
         id: "advice",
         label: "Advice",
@@ -1154,7 +1153,7 @@ export function MemoryStudio({
               onUser={toPerson}
               onEpisode={(id) => go({ kind: "episode", id })}
               onOpen={(id) => go({ kind: "conversation", id })}
-              onAdvice={(note) => inAdvice({ kind: "advice" }, { note })}
+              onAdvice={(lesson) => inAdvice({ kind: "learned", lesson })}
             />
           ) : section === "people" ? (
             <>
@@ -1172,30 +1171,20 @@ export function MemoryStudio({
                 onTrace={(id) => go({ kind: "conversation", id })}
               />
             </>
-          ) : (section === "learned" && focus?.kind === "learned" && focus.lesson) ? (
-            // A lesson's own page: the runs it was learned from, its history and edits (studio/Learned.tsx).
+          ) : section === "advice" || section === "serving" || section === "learned" ? (
+            // Advice (studio/Learned.tsx): every note as a list, none opened (`#/advice`); a note picked opens beside
+            // it (`#/learned/<note>`). `#/serving` was a tab of it and opens it still.
             <Learned
               key={memoryKey}
               sel={sel}
               admin={admin}
-              lesson={focus.lesson}
+              lesson={focus?.kind === "learned" ? focus.lesson : undefined}
               onLesson={(lesson) => {
                 // Picking a lesson keeps whose lessons are shown.
                 const show = optionsOf(location.hash).get("show");
                 inAdvice({ kind: "learned", lesson }, { show });
               }}
               onTrace={(id) => go({ kind: "conversation", id })}
-              onAdvice={(note) => inAdvice({ kind: "advice" }, { note })}
-            />
-          ) : section === "advice" || section === "serving" || section === "learned" ? (
-            // Advice, one page (studio/AdviceHelps.tsx): every note by the sessions it helped, and a note picked.
-            // `#/learned` and `#/serving` were its tabs and open it still.
-            <AdviceHelps
-              sel={sel}
-              admin={admin}
-              everyone={can.everyone}
-              onTrace={(id) => go({ kind: "conversation", id })}
-              onLearned={(lesson) => inAdvice({ kind: "learned", lesson })}
             />
           ) : section === "gaps" ? (
             <NotAnswered
