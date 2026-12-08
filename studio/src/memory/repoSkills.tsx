@@ -13,11 +13,13 @@ import { SessionTable, WentChip } from "../studio/sessionTable";
 import {
   CloseButton,
   FilterSection,
+  ListBar,
   Pick,
   SearchBox,
   Seg,
   SortFilter,
   splitClass,
+  TileFilter,
   useFill,
 } from "../studio/listKit";
 
@@ -107,7 +109,8 @@ type Use = {
   task?: string | null;
   mine?: boolean;
 };
-type Day = { day: number; succeeded: number; failed: number; unknown: number };
+/** One day of sessions (`day`, its start in µs) and how they went. */
+export type Day = { day: number; succeeded: number; failed: number; unknown: number };
 type Version = { episode_id: string; at: number; body: string; live: boolean };
 type Detail = Omit<Summary, "proposal"> & {
   body: string;
@@ -590,16 +593,6 @@ function howUsed(d: Pick<Detail, "origin">) {
 /** How the sessions that used it went: the totals, and the last 30 days, day by day. */
 function Activity({ d }: { d: Detail }) {
   const g = d.graded;
-  const days = d.uses?.daily ?? [];
-  const most = Math.max(
-    1,
-    ...days.map((x) => x.succeeded + x.failed + x.unknown),
-  );
-  const label = (micros: number) =>
-    new Date(micros / 1000).toLocaleDateString(undefined, {
-      month: "short",
-      day: "numeric",
-    });
   if (g.uses === 0)
     return (
       <section className="card rs-activity">
@@ -613,19 +606,62 @@ function Activity({ d }: { d: Detail }) {
       </section>
     );
   return (
+    <ActivityCard
+      kpis={[
+        [g.uses, "Sessions"],
+        [g.people, "People"],
+        [g.succeeded, "Succeeded", "ok"],
+        [g.failed, "Failed", "bad"],
+        [g.unknown, "Not graded", "none"],
+        [d.feedback.positive, "👍 votes"],
+        [down(d.feedback), "👎 votes"],
+      ]}
+      days={d.uses?.daily ?? []}
+      note={
+        <>
+          A session succeeded or failed by what became of its pull requests,
+          else by what the person did next. Agents vote with{" "}
+          <code>feedback_memory</code> on <code>skill:{d.name}</code>.
+        </>
+      }
+    />
+  );
+}
+
+/**
+ * A card of how sessions went: its counts, then the last 30 days, day by day, each day's bar split by how its
+ * sessions went. A skill's page draws it (its uses), and an advice note's (the sessions it was served in), inside a
+ * `.memory` (these styles are its).
+ */
+export function ActivityCard({
+  kpis,
+  days,
+  note,
+}: {
+  /** Each count, its label and its color, when it is one of the bar's. */
+  kpis: [number, string, ("ok" | "bad" | "none")?][];
+  days: Day[];
+  note: React.ReactNode;
+}) {
+  const most = Math.max(
+    1,
+    ...days.map((x) => x.succeeded + x.failed + x.unknown),
+  );
+  const label = (micros: number) =>
+    new Date(micros / 1000).toLocaleDateString(undefined, {
+      month: "short",
+      day: "numeric",
+    });
+  return (
     <section className="card rs-activity">
       <div className="rs-card-head">
         <h4>Activity</h4>
         <span className="muted">Last 30 days</span>
       </div>
       <div className="rs-kpis">
-        <Kpi n={g.uses} label="Sessions" />
-        <Kpi n={g.people} label="People" />
-        <Kpi n={g.succeeded} label="Succeeded" dot="ok" />
-        <Kpi n={g.failed} label="Failed" dot="bad" />
-        <Kpi n={g.unknown} label="Not graded" dot="none" />
-        <Kpi n={d.feedback.positive} label="👍 votes" />
-        <Kpi n={down(d.feedback)} label="👎 votes" />
+        {kpis.map(([n, text, dot]) => (
+          <Kpi key={text} n={n} label={text} dot={dot} />
+        ))}
       </div>
       {days.length > 0 && (
         <>
@@ -665,11 +701,7 @@ function Activity({ d }: { d: Detail }) {
           </div>
         </>
       )}
-      <p className="muted rs-note">
-        A session succeeded or failed by what became of its pull requests, else
-        by what the person did next. Agents vote with{" "}
-        <code>feedback_memory</code> on <code>skill:{d.name}</code>.
-      </p>
+      <p className="muted rs-note">{note}</p>
     </section>
   );
 }
@@ -1748,6 +1780,73 @@ export function RepoSkills({
       )}
       {list && (
         <>
+          <ListBar open={!!skill && !listOnly}>
+            <SearchBox value={q} onChange={setQ} label="Search skills" />
+            <SortFilter
+              narrowed={proposed || !!type || !!source}
+              onClear={() => {
+                setType(null);
+                setSource(null);
+                if (proposed) onOpen({ kind: "repo-skills" });
+              }}
+            >
+              <FilterSection title="Show">
+                <Seg
+                  label="Show"
+                  items={[
+                    ["all", `All ${allCount}`],
+                    ["attention", `Needs attention ${attentionCount}`],
+                  ]}
+                  on={proposed ? "attention" : "all"}
+                  set={(v) =>
+                    onOpen({
+                      kind:
+                        v === "attention"
+                          ? "skill-proposals"
+                          : "repo-skills",
+                    })
+                  }
+                />
+              </FilterSection>
+              <FilterSection title="Type">
+                <Pick
+                  label="Type"
+                  items={[
+                    ["", "Every type"],
+                    ...TYPES.map(
+                      (x): [string, string] => [
+                        x.id,
+                        `${x.label} (${typeCount(x.id)})`,
+                      ],
+                    ),
+                  ]}
+                  on={type ?? ""}
+                  set={(v) => {
+                    setType(v || null);
+                    setSource(null);
+                  }}
+                />
+              </FilterSection>
+              {repos.length > 0 && (
+                <FilterSection title="Repo">
+                  <Pick
+                    label="Repo"
+                    items={[
+                      ["", "Every repo"],
+                      ...repos.map(
+                        (r): [string, string] => [
+                          r,
+                          `${r} (${bySource[r] ?? 0})`,
+                        ],
+                      ),
+                    ]}
+                    on={source && repos.includes(source) ? source : ""}
+                    set={(v) => setSource(v || null)}
+                  />
+                </FilterSection>
+              )}
+            </SortFilter>
+          </ListBar>
           <dl className="lv-tiles">
             <div>
               <dt>Used</dt>
@@ -1793,89 +1892,25 @@ export function RepoSkills({
                 )}
               </dd>
             </div>
-            <div>
-              <dt>Needs attention</dt>
-              <dd>
-                {attentionCount}{" "}
-                <small>
-                  {attentionCount === 1 ? "revision" : "revisions"} proposed
-                </small>
-              </dd>
-            </div>
+            <TileFilter
+              label="Needs attention"
+              on={proposed}
+              toggle={() =>
+                onOpen({ kind: proposed ? "repo-skills" : "skill-proposals" })
+              }
+            >
+              {attentionCount}{" "}
+              <small>
+                {attentionCount === 1 ? "revision" : "revisions"} proposed
+              </small>
+            </TileFilter>
           </dl>
           <div ref={split} className={splitClass(!!skill, !!skill && !listOnly)}>
             <aside
-              className="lv-list rs-col-list"
+              className="lv-list lv-cols-skills rs-col-list"
               aria-label="Skills"
               ref={column}
             >
-              <div className="lv-tools">
-                <SearchBox value={q} onChange={setQ} label="Search skills" />
-                <SortFilter
-                  narrowed={proposed || !!type || !!source}
-                  onClear={() => {
-                    setType(null);
-                    setSource(null);
-                    if (proposed) onOpen({ kind: "repo-skills" });
-                  }}
-                >
-                  <FilterSection title="Show">
-                    <Seg
-                      label="Show"
-                      items={[
-                        ["all", `All ${allCount}`],
-                        ["attention", `Needs attention ${attentionCount}`],
-                      ]}
-                      on={proposed ? "attention" : "all"}
-                      set={(v) =>
-                        onOpen({
-                          kind:
-                            v === "attention"
-                              ? "skill-proposals"
-                              : "repo-skills",
-                        })
-                      }
-                    />
-                  </FilterSection>
-                  <FilterSection title="Type">
-                    <Pick
-                      label="Type"
-                      items={[
-                        ["", "Every type"],
-                        ...TYPES.map(
-                          (x): [string, string] => [
-                            x.id,
-                            `${x.label} (${typeCount(x.id)})`,
-                          ],
-                        ),
-                      ]}
-                      on={type ?? ""}
-                      set={(v) => {
-                        setType(v || null);
-                        setSource(null);
-                      }}
-                    />
-                  </FilterSection>
-                  {repos.length > 0 && (
-                    <FilterSection title="Repo">
-                      <Pick
-                        label="Repo"
-                        items={[
-                          ["", "Every repo"],
-                          ...repos.map(
-                            (r): [string, string] => [
-                              r,
-                              `${r} (${bySource[r] ?? 0})`,
-                            ],
-                          ),
-                        ]}
-                        on={source && repos.includes(source) ? source : ""}
-                        set={(v) => setSource(v || null)}
-                      />
-                    </FilterSection>
-                  )}
-                </SortFilter>
-              </div>
               {!proposed && !words && !type && !source && allCount === 0 && (
                 <div className="lv-pad">
                   <NoRepos sel={sel} admin={mayReview} conn={conn} />
@@ -1900,6 +1935,16 @@ export function RepoSkills({
                       : `No skills under ${sourceLabel(source ?? type!)} yet.`}
                   </p>
                 )}
+              {shown.length > 0 && (
+                <div className="lv-thead" aria-hidden>
+                  <span>Skill</span>
+                  <span>Source</span>
+                  <span className="lv-c-num">Used</span>
+                  <span className="lv-c-num">Went well</span>
+                  <span>Status</span>
+                  <span>Last used</span>
+                </div>
+              )}
               {shown.length > 0 && (
                 <ul className="lv-items">
                   {shown.map((s) => (
@@ -1940,7 +1985,19 @@ export function RepoSkills({
   );
 }
 
-/** A skill in the list: its name, where it's from, how much it's used and how that went, and when last. */
+/**
+ * A row's description. The engine sends at most 200 characters of it, cut where they end (mid-word, often): a cut
+ * one is shown to its last whole word, with "…".
+ */
+function rowDescription(d: string): string {
+  const chars = [...d];
+  if (chars.length < 200) return d;
+  const kept = chars.join("");
+  const end = kept.lastIndexOf(" ");
+  return `${(end > 0 ? kept.slice(0, end) : kept).replace(/[\s,;:.\u2014\u2013-]+$/, "")}…`;
+}
+
+/** A skill in the list: its name, what it is for, where it's from, how much it's used and how that went, and when last. */
 function SkillItem({
   s,
   on,
@@ -1961,7 +2018,14 @@ function SkillItem({
         onClick={pick}
       >
         <span className="lv-item-top">
-          <span className="lv-item-title">{s.title ?? s.name}</span>
+          <span className="lv-item-main">
+            <span className="lv-item-title">{s.title ?? s.name}</span>
+            {s.description && (
+              <span className="lv-item-desc">
+                {rowDescription(s.description)}
+              </span>
+            )}
+          </span>
           <span
             className="lv-item-ago"
             title={g.last_used ? when(g.last_used) : undefined}
@@ -1970,16 +2034,26 @@ function SkillItem({
           </span>
         </span>
         <span className="lv-item-meta">
-          <span className="lv-tag rs-item-src" title={s.path ?? undefined}>
-            <SourceMark origin={s.origin} size={12} />
-            {s.origin === "repo" && s.repo ? s.repo : typeLabel(s.origin)}
+          <span className="lv-c">
+            <span className="lv-tag rs-item-src" title={s.path ?? undefined}>
+              <SourceMark origin={s.origin} size={12} />
+              {s.origin === "repo" && s.repo ? s.repo : typeLabel(s.origin)}
+            </span>
           </span>
-          <span className="ap-muted">
-            used {g.uses.toLocaleString()}{" "}
-            {g.uses === 1 ? "time" : "times"}
-            {ok !== null ? ` · ${ok}% went well` : ""}
+          <span className="lv-c lv-c-num ap-muted">
+            <span className="lv-k">used </span>
+            {g.uses.toLocaleString()}
+            <span className="lv-k"> {g.uses === 1 ? "time" : "times"}</span>
           </span>
-          {badge(s.proposal)}
+          {ok !== null ? (
+            <span className="lv-c lv-c-num ap-muted">
+              <span className="lv-k">· </span>
+              {ok}%<span className="lv-k"> went well</span>
+            </span>
+          ) : (
+            <span className="lv-c lv-c-t lv-c-num ap-muted">—</span>
+          )}
+          <span className="lv-c lv-c-end">{badge(s.proposal)}</span>
         </span>
       </button>
     </li>

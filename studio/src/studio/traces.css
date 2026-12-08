@@ -21,15 +21,21 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* What a session was about, beside its advice, a dot between them. */
-.trc-topic::after {
-  content: " ·";
+/* Its advice: one part of the row (one column of the table), taking what the person leaves. */
+.trc-advice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
 }
-.trc-topic {
-  max-width: 50%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+@container lv-list (min-width: 820px) {
+  .lv-list .trc-who {
+    max-width: none;
+  }
+  .lv-list .lv-item-meta > .lv-c.trc-advice {
+    display: flex;
+  }
 }
 
 /* The reader's own sessions as numbers (traceStats.tsx): tiles over the window, each with its days as bars, then a

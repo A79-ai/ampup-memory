@@ -2576,12 +2576,6 @@
   margin-bottom: var(--s4);
 }
 
-/* Traces' tabs (Yours, Team), on a line of their own above the page. */
-.memory.traces-bar {
-  background: none;
-  margin-bottom: var(--s4);
-}
-
 /* The pickers drawn in a host's own place: a block as wide as that place, not a grid sized to them. */
 .memory-studio.studio-pickers-root {
   display: block;

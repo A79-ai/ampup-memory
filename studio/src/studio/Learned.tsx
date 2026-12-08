@@ -6,11 +6,12 @@ import { browse, call } from "../memory/api";
 import { ago, when } from "../memory/format";
 import { Icon } from "../memory/ui";
 import { Modal } from "../memory/modal";
-import { counted, Diff } from "../memory/repoSkills";
+import { ActivityCard, counted, Diff, type Day } from "../memory/repoSkills";
 import { useOption } from "../memory/hashOptions";
+import { useOrgLabel } from "../memory/orgLabel";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
-import { CloseButton, FilterSection, SearchBox, Seg, SortFilter, splitClass, useFill } from "./listKit";
+import { CloseButton, FilterSection, ListBar, SearchBox, Seg, SortFilter, splitClass, TileFilter, useFill } from "./listKit";
 import { Avatar, Person, personLabel, SessionTable, WentChip } from "./sessionTable";
 
 // Studio's Learned page: each lesson AmpUp Memory learned from how runs went (memstore's `/lessons`, through
@@ -1018,19 +1019,58 @@ function AdviceFilter({
   );
 }
 
+/**
+ * Who a row's note was learned from, by email: the person, or the newest of them and how many more (the list reads
+ * one entry of each note's trail). A note written by an admin or compiled from a repository's docs says so instead.
+ */
+function learnedFrom(l: Lesson, me: string): { lead: string; text: string } | null {
+  if (l.written_by) return { lead: "", text: "written by an admin" };
+  const repo = seededRepo(l);
+  if (repo) return { lead: "", text: `compiled from ${repo}'s docs` };
+  const f = l.learned_from;
+  const first = f.trail[0]?.user || (l.space === "mine" ? l.owner : null);
+  if (!first)
+    return f.people > 0 ? { lead: "learned from ", text: plural(f.people, "person", "people") } : null;
+  const more = f.people - 1;
+  return {
+    lead: "learned from ",
+    text: `${same(first, me) ? "you" : first}${more > 0 ? ` and ${plural(more, "other")}` : ""}`,
+  };
+}
+
+/** The list's column headings, shown when it is wide enough to be a table (learned.css). */
+function AdviceHead() {
+  return (
+    <div className="lv-thead" aria-hidden>
+      <span>Advice</span>
+      <span>Belongs to</span>
+      <span>Learned from</span>
+      <span className="lv-c-num">Served</span>
+      <span>Status</span>
+      <span>Learned</span>
+    </div>
+  );
+}
+
 function ListItem({
   l,
   me,
+  team,
   on,
   pick,
 }: {
   l: Lesson;
   me: string;
+  /** Whose a team note is: the team picked, or the org. */
+  team: string;
   on: boolean;
   pick: () => void;
 }) {
   const served = l.served_in.sessions;
   const ratified = l.ratified ?? l.evidence?.ratified;
+  const from = learnedFrom(l, me);
+  // A person's own note is theirs (the reader's, "you"); a team note, the team's.
+  const owner = l.space === "mine" ? (l.owner && !same(l.owner, me) ? l.owner : "you") : null;
   return (
     <li>
       <button
@@ -1045,28 +1085,124 @@ function ListItem({
           </span>
         </span>
         <span className="lv-item-meta">
-          {l.space === "mine" ? (
-            l.owner && !same(l.owner, me) ? (
-              <Avatar id={l.owner} />
+          <span className="lv-c ap-muted">
+            <span className="lv-k">belongs to </span>
+            {owner ? (
+              <span className="lv-tag" title={l.owner ?? undefined}>
+                {owner}
+              </span>
             ) : (
-              <span className="lv-tag">Yours</span>
-            )
-          ) : (
-            <span className="lv-tag lv-tag-team">Team</span>
-          )}
-          <span className="ap-muted">
-            {served ? `served ${plural(served, "time")}` : "not served yet"}
+              <span className="lv-tag lv-tag-team">{team}</span>
+            )}
           </span>
-          {l.status === "held" ? (
-            <span className="lv-chip lv-chip-held">Held</span>
-          ) : needsReview(l) ? (
-            <span className="lv-chip">Needs review</span>
-          ) : l.space === "team" && ratified ? (
-            <span className="lv-chip lv-chip-ok">Ratified</span>
-          ) : null}
+          <span className="lv-c ap-muted" title={from?.text}>
+            {from && (
+              <>
+                <span className="lv-k">· {from.lead}</span>
+                {from.text}
+              </>
+            )}
+          </span>
+          <span className="lv-c lv-c-num ap-muted">
+            {served ? (
+              <>
+                <span className="lv-k">· served </span>
+                {served.toLocaleString()}
+                <span className="lv-k"> {served === 1 ? "time" : "times"}</span>
+              </>
+            ) : (
+              <>
+                <span className="lv-k">· not served yet</span>
+                <span className="lv-t">—</span>
+              </>
+            )}
+          </span>
+          <span className="lv-c lv-c-end">
+            {l.status === "held" ? (
+              <span className="lv-chip lv-chip-held">Held</span>
+            ) : needsReview(l) ? (
+              <span className="lv-chip">Needs review</span>
+            ) : l.space === "team" && ratified ? (
+              <span className="lv-chip lv-chip-ok">Ratified</span>
+            ) : null}
+          </span>
         </span>
       </button>
     </li>
+  );
+}
+
+/** The 30 days a note's activity charts, each its local midnight (µs), oldest first. */
+function lastDays(n = 30): number[] {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  return Array.from({ length: n }, (_, i) => {
+    const d = new Date(today);
+    d.setDate(today.getDate() - (n - 1 - i));
+    return d.getTime() * 1000;
+  });
+}
+
+/**
+ * How the sessions a note was served in went over the last 30 days, as a skill's page charts its uses: the counts,
+ * then a bar a day split by how they went. Read on its own (the note's served-in trail over 30 days, as many entries
+ * as the server lists); sessions it counts and doesn't list (another person's, past its 200) are counted, not charted.
+ */
+function NoteActivity({ sel, l, person }: { sel: Selection; l: Lesson; person: string }) {
+  const [got, setGot] = useState<{ key: string; l: Lesson | null } | null>(null);
+  const key = JSON.stringify([sel.org, sel.team, sel.branch, l.key, l.owner, person]);
+  useEffect(() => {
+    let live = true;
+    call<Lessons>(sel, "lessons", { key: l.key, limit: 200, ...scoped(30, person) }).then(
+      (w) =>
+        live &&
+        setGot({ key, l: w.lessons.find((x) => x.key === l.key && same(x.owner, l.owner)) ?? null }),
+      () => live && setGot({ key, l: null }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [key]);
+  const n = got?.key === key ? got.l : undefined;
+  if (!n) return null;
+  const s = n.served_in;
+  const starts = lastDays();
+  const days: Day[] = starts.map((day) => ({ day, succeeded: 0, failed: 0, unknown: 0 }));
+  for (const e of s.trail) {
+    let i = starts.length - 1;
+    while (i > 0 && e.at < starts[i]!) i--;
+    if (e.at < starts[0]!) continue;
+    const g = good(e.outcome);
+    const d = days[i]!;
+    if (g === true) d.succeeded++;
+    else if (g === false) d.failed++;
+    else d.unknown++;
+  }
+  const unlisted = Math.max(0, s.sessions - s.trail.length);
+  return (
+    <div className="memory lv-activity">
+      <ActivityCard
+        kpis={[
+          [s.sessions, "Sessions"],
+          [s.people, "People"],
+          [s.good, "Succeeded", "ok"],
+          [s.bad, "Failed", "bad"],
+          [Math.max(0, s.sessions - s.good - s.bad), "Not graded", "none"],
+          [s.helped, "Helped"],
+          [n.votes?.up ?? 0, "👍 votes"],
+          [n.votes?.down ?? 0, "👎 votes"],
+        ]}
+        days={s.sessions ? days : []}
+        note={
+          <>
+            {s.sessions
+              ? "The sessions it was served in. A session succeeded or failed by what became of its pull requests, else by what the person did next."
+              : "Not served in the last 30 days. Each session it is served in is graded by what became of its pull requests, else by what the person did next, and shows here day by day."}
+            {unlisted > 0 && ` ${plural(unlisted, "session")} counted here aren't charted: the server doesn't list them.`}
+          </>
+        }
+      />
+    </div>
   );
 }
 
@@ -2376,7 +2512,12 @@ function Detail({
             ))}
           </div>
           <div className="lv-panel" role="tabpanel">
-            {tab === "overview" && <Overview key={id} l={l} />}
+            {tab === "overview" && (
+              <>
+                <Overview key={id} l={l} />
+                <NoteActivity sel={sel} l={l} person={person} />
+              </>
+            )}
             {tab === "learned" && repo && (
               <CompiledFrom key={id} sel={sel} l={l} repo={repo} me={me} />
             )}
@@ -2553,6 +2694,9 @@ export function Learned({
       { lessons: 0, runs: 0, sessions: 0, helped: 0 },
     );
   const review = all.filter(needsReview).length;
+  // Whose a team note is, as its row says it: the team picked, or the org.
+  const orgName = useOrgLabel(sel.org);
+  const teamName = sel.team || orgName;
   const split = useRef<HTMLDivElement>(null);
   useFill(
     split,
@@ -2594,6 +2738,21 @@ export function Learned({
         </div>
       ) : (
         <>
+          <ListBar open={open}>
+            <SearchBox value={query} onChange={setQuery} label="Search advice" />
+            <AdviceFilter
+              sort={sort}
+              setSort={setSort}
+              desc={desc}
+              setDesc={setDesc}
+              filter={filter}
+              setFilter={setFilter}
+              show={show}
+              setShow={setShow}
+              range={range}
+              setRange={setRange}
+            />
+          </ListBar>
           <dl className="lv-tiles">
             <div>
               <dt>Served</dt>
@@ -2609,34 +2768,21 @@ export function Learned({
                 <small>from {totals.runs.toLocaleString()} runs</small>
               </dd>
             </div>
-            <div>
-              <dt>Needs review</dt>
-              <dd>
-                {cur?.done ? review.toLocaleString() : "…"}{" "}
-                <small>advice to ratify</small>
-              </dd>
-            </div>
+            <TileFilter
+              label="Needs review"
+              on={filter === "review"}
+              toggle={() => setFilter(filter === "review" ? "all" : "review")}
+            >
+              {cur?.done ? review.toLocaleString() : "…"}{" "}
+              <small>advice to ratify</small>
+            </TileFilter>
           </dl>
           <div
             ref={split}
             className={splitClass(!!picked, open)}
           >
-            <aside className="lv-list" aria-label="Advice">
-              <div className="lv-tools">
-                <SearchBox value={query} onChange={setQuery} label="Search advice" />
-                <AdviceFilter
-                  sort={sort}
-                  setSort={setSort}
-                  desc={desc}
-                  setDesc={setDesc}
-                  filter={filter}
-                  setFilter={setFilter}
-                  show={show}
-                  setShow={setShow}
-                  range={range}
-                  setRange={setRange}
-                />
-              </div>
+            <aside className="lv-list lv-cols-advice" aria-label="Advice">
+              {list.length ? <AdviceHead /> : null}
               {list.length ? (
                 <ul className="lv-items">
                   {list.map((l) => (
@@ -2644,6 +2790,7 @@ export function Learned({
                       key={lessonId(l)}
                       l={l}
                       me={me}
+                      team={teamName}
                       on={picked === l}
                       pick={() => {
                         setListOnly(false);

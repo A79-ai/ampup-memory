@@ -1,6 +1,6 @@
 // Studio's Traces page: sessions as a list, newest first, each with the advice it was given, laid out as Advice is
 // (listKit.tsx): a list to search and filter, each session opening its trace as a page of its own. One page for its
-// three views (`whose`), only where the rows come from differs:
+// three views (`whose`, an admin's to pick in its Filter), only where the rows come from differs:
 // - `mine` (`#/sessions`): the reader's own sessions with an agent, memstore's `/browse {op: "agent_sessions"}`;
 //   where the server doesn't answer that op, the agent's sessions folder, each opening its episode.
 // - `all` and `team` (`#/people`, an org admin's): every person's sessions from the answer log (`/admin {op:
@@ -17,6 +17,7 @@ import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import { StatTiles, TraceTable, type AgentRow, type Day, type Named, type Totals } from "./traceStats";
 import {
   FilterSection,
+  ListBar,
   Pick,
   SearchBox,
   Seg,
@@ -27,6 +28,11 @@ import {
 
 /** Whose sessions: the reader's own, everyone's, or the team's person by person. */
 export type Whose = "mine" | "all" | "team";
+const WHOSE: [Whose, string][] = [
+  ["all", "All"],
+  ["mine", "Mine"],
+  ["team", "Team"],
+];
 
 /** A session as its row shows it. */
 type Row = {
@@ -37,8 +43,6 @@ type Row = {
   user?: string;
   held: boolean;
   notes: { key: string; name: string }[];
-  /** What it was about (`agent_sessions`' `kind`): the kind of task's situation, or the kind alone. */
-  topic?: { name: string; of: string };
   /** A folder's session (no `agent_sessions`): it opens its episode, not a trace. */
   episode?: string;
 };
@@ -162,9 +166,6 @@ function useMine(
           at: r.asked_at,
           held: r.arm === "holdout",
           notes: r.notes.map((x) => ({ key: x.key, name: x.situation || x.category || x.key })),
-          topic: r.kind
-            ? { name: r.kind.situation || r.kind.category || r.kind.key, of: r.kind.category }
-            : undefined,
         }),
       ),
     [cur, data, extra],
@@ -255,17 +256,6 @@ function useEveryone(sel: Selection, on: boolean, days: Days, user: string): Sou
   };
 }
 
-/** What a session was about, where its advice doesn't already say: the advice it was served names its topic. */
-function TopicOf({ r }: { r: Row }) {
-  const t = r.topic;
-  if (!t || r.notes[0]?.name === t.name) return null;
-  return (
-    <span className="ap-muted trc-topic" title={t.of && t.of !== t.name ? `${t.of}: ${t.name}` : t.name}>
-      {t.name}
-    </span>
-  );
-}
-
 /** A session's advice, what its row says besides what was asked, what about, by whom and when. */
 function AdviceOf({ r }: { r: Row }) {
   if (r.episode) return null;
@@ -291,6 +281,7 @@ export function Traces({
   onUser,
   onTrace,
   onAgent,
+  onWhose,
 }: {
   sel: Selection;
   whose: Whose;
@@ -305,6 +296,8 @@ export function Traces({
   onTrace: (id: string) => void;
   /** Lists another agent's sessions (`mine`). */
   onAgent: (agent: string) => void;
+  /** An org admin's: lists another's sessions (the Filter's Whose). None, the reader has only their own. */
+  onWhose?: (whose: Whose) => void;
 }) {
   const mine = whose === "mine";
   // The agents the reader has sessions with: the folders under `sessions/` (the ended days aside).
@@ -386,6 +379,8 @@ export function Traces({
         ? "Everyone's sessions and runs, newest first, with the advice each was given."
         : "The team's sessions and runs, person by person, with the advice each was given.";
   const people = mine ? [] : all.people;
+  // Whose each session is, a column of its own: in everyone's list, no person picked.
+  const who = whose !== "mine" && !user;
 
   return (
     <div className="studio ap lr ad trc">
@@ -481,6 +476,63 @@ export function Traces({
         </>
       ) : (
         <>
+          <ListBar open={false}>
+            <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
+            <SortFilter
+              narrowed={
+                (!!onWhose && whose !== "all") ||
+                !!arm ||
+                days !== 30 ||
+                !!user ||
+                (!!named && named !== names?.[0])
+              }
+              onClear={() => {
+                setArm(null);
+                setDays(30);
+                // Everyone's, as Advice's Clear: the person and the agent go with the view.
+                if (onWhose && whose !== "all") return onWhose("all");
+                if (user) onUser(undefined);
+                if (mine && names?.[0] && agent !== names[0]) onAgent(names[0]);
+              }}
+            >
+              {onWhose && (
+                <FilterSection title="Whose">
+                  <Seg label="Whose" items={WHOSE} on={whose} set={(w) => w !== whose && onWhose(w)} />
+                </FilterSection>
+              )}
+              {whose === "team" && (
+                <FilterSection title="Person">
+                  <Pick
+                    label="Person"
+                    items={[["", "Everyone"], ...people.map((p): [string, string] => [p, p])]}
+                    on={user}
+                    set={(p) => onUser(p || undefined)}
+                  />
+                </FilterSection>
+              )}
+              {mine && (names?.length ?? 0) > 1 && (
+                <FilterSection title="Agent">
+                  <Pick
+                    label="Agent"
+                    items={names!.map((a): [string, string] => [a, humanize(a)])}
+                    on={agent}
+                    set={onAgent}
+                  />
+                </FilterSection>
+              )}
+              <FilterSection title="Advice">
+                <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
+              </FilterSection>
+              <FilterSection title="Period">
+                <Seg
+                  label="Period"
+                  items={PERIODS}
+                  on={String(days)}
+                  set={(v) => setDays(Number(v) as Days)}
+                />
+              </FilterSection>
+            </SortFilter>
+          </ListBar>
           <dl className="lv-tiles">
             {src.tiles.map(([label, value, small]) => (
               <div key={label}>
@@ -492,51 +544,19 @@ export function Traces({
             ))}
           </dl>
           <div ref={split} className={splitClass(false, false)}>
-            <aside className="lv-list" aria-label="Sessions" ref={column}>
-              <div className="lv-tools">
-                <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
-                <SortFilter
-                  narrowed={!!arm || days !== 30 || !!user || (!!named && named !== names?.[0])}
-                  onClear={() => {
-                    setArm(null);
-                    setDays(30);
-                    if (user) onUser(undefined);
-                    if (mine && names?.[0] && agent !== names[0]) onAgent(names[0]);
-                  }}
-                >
-                  {whose === "team" && (
-                    <FilterSection title="Person">
-                      <Pick
-                        label="Person"
-                        items={[["", "Everyone"], ...people.map((p): [string, string] => [p, p])]}
-                        on={user}
-                        set={(p) => onUser(p || undefined)}
-                      />
-                    </FilterSection>
-                  )}
-                  {mine && (names?.length ?? 0) > 1 && (
-                    <FilterSection title="Agent">
-                      <Pick
-                        label="Agent"
-                        items={names!.map((a): [string, string] => [a, humanize(a)])}
-                        on={agent}
-                        set={onAgent}
-                      />
-                    </FilterSection>
-                  )}
-                  <FilterSection title="Advice">
-                    <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
-                  </FilterSection>
-                  <FilterSection title="Period">
-                    <Seg
-                      label="Period"
-                      items={PERIODS}
-                      on={String(days)}
-                      set={(v) => setDays(Number(v) as Days)}
-                    />
-                  </FilterSection>
-                </SortFilter>
-              </div>
+            <aside
+              className={`lv-list lv-cols-traces${who ? " lv-cols-who" : ""}`}
+              aria-label="Sessions"
+              ref={column}
+            >
+              {rows.length > 0 && (
+                <div className="lv-thead" aria-hidden>
+                  <span>Session</span>
+                  {who && <span>Person</span>}
+                  <span>Advice</span>
+                  <span>When</span>
+                </div>
+              )}
               {rows.length ? (
                 <ul className="lv-items">
                   {rows.map((r) => (
@@ -554,11 +574,10 @@ export function Traces({
                           ) : null}
                         </span>
                         <span className="lv-item-meta">
-                          {r.user && whose !== "mine" && !user && (
-                            <span className="ap-muted trc-who">{r.user}</span>
-                          )}
-                          <TopicOf r={r} />
-                          <AdviceOf r={r} />
+                          {who && <span className="lv-c ap-muted trc-who">{r.user ?? ""}</span>}
+                          <span className="lv-c trc-advice">
+                            <AdviceOf r={r} />
+                          </span>
                         </span>
                       </button>
                     </li>
