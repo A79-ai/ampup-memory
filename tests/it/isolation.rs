@@ -983,6 +983,25 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         "carol's named session untouched by the others naming it: {:?}",
         hers[0]
     );
+    // Her agent session's own page (`/admin {op: "conversation"}`), with what its advice is known to do and what
+    // memory's reads saved it (`advice_effect`, `savings`), is hers to read: a member of her org and another org's
+    // member are refused it whole.
+    let read = json!({"op": "conversation", "org": "acme", "id": agent_sid});
+    let (status, raw) = post(&format!("{s}/admin"), &carol, &read).await;
+    assert!(
+        status == 200 && raw.contains(agent_mark) && raw.contains("advice_effect"),
+        "carol's own agent session: {status} {raw}"
+    );
+    for who in ["bob@acme.com", "erin@globex.com"] {
+        let (status, raw) = post(&format!("{s}/admin"), &person(who), &read).await;
+        assert!(
+            (400..500).contains(&status)
+                && !raw.contains(agent_mark)
+                && !raw.contains("advice_effect")
+                && !raw.contains("savings"),
+            "{who} read carol's agent session: {status} {raw}"
+        );
+    }
     let session_episode = logged
         .iter()
         .find(|l| l.answer_id == sid)

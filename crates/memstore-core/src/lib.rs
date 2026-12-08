@@ -15306,6 +15306,9 @@ fn qa_log_schema() -> Result<Schema> {
         // The name its harness gave the conversation (Claude Code's own title, or the person's `/rename`), as its
         // hook client read it from the transcript: what Studio shows it by.
         ("name", false, PrimitiveType::String),
+        // What memory's reads stood in for in it (JSON: per kind of read, the reads, facts served and used, and the
+        // episodes the facts came from by id with their uses), as Home's reuse counts them: counts and ids alone.
+        ("reuse", false, PrimitiveType::String),
     ])
 }
 
