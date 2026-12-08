@@ -3240,7 +3240,8 @@ fn reader(asker: &str, acl: &[String]) -> Principal {
 
 /// Writes `kept` as session `id`'s conversation on its row as it stands now, as fire writes it: a step or an end
 /// that landed during the commit keeps its changes. `reopen` reopens a session the server ended idle
-/// ([`reopen_idle`]); any other ended session is refused, never brought back.
+/// ([`reopen_idle`]); any other ended session is refused, never brought back. A `name` its hook sent with it
+/// ([`name_arg`]) is the session's name from then on.
 async fn write_conversation(
     store: &Store,
     scope: &Scope,
@@ -3248,6 +3249,7 @@ async fn write_conversation(
     id: &str,
     kept: Option<String>,
     reopen: bool,
+    name: Option<String>,
 ) -> Result<()> {
     let mut fresh = Box::pin(find(store, scope, who, id)).await?;
     if reopen {
@@ -3258,6 +3260,9 @@ async fn write_conversation(
         return Err(refuse(format!("session {id} has ended")));
     }
     fs.conversation = kept.map(crate::SharedStr::from);
+    if name.is_some() {
+        fs.name = name.map(crate::SharedStr::from);
+    }
     put(store, scope, who.user(), fresh);
     Ok(())
 }
@@ -3285,7 +3290,9 @@ fn reopen_idle(l: &mut Logged) -> bool {
 
 /// Keeps `conversation` as session `id`'s conversation so far, with no model call: a harness's Stop hook sends it
 /// every few minutes, so a long session the server ends idle still has its conversation, and a session it ended
-/// idle while its owner was away reopens ([`reopen_idle`]).
+/// idle while its owner was away reopens ([`reopen_idle`]). The name its harness gave the conversation so far
+/// (`name`, [`name_arg`]) is kept with it.
+#[allow(clippy::too_many_arguments)]
 pub async fn keep(
     store: &Store,
     scope: &Scope,
@@ -3294,6 +3301,7 @@ pub async fn keep(
     id: &str,
     conversation: &str,
     part: Option<Part>,
+    name: Option<String>,
 ) -> Result<()> {
     let mut l = Box::pin(find(store, scope, who, id)).await?;
     reopen_idle(&mut l);
@@ -3314,7 +3322,7 @@ pub async fn keep(
     .await?
     {
         let kept = s.conversation.as_deref().map(String::from);
-        Box::pin(write_conversation(store, scope, who, id, kept, true)).await?;
+        Box::pin(write_conversation(store, scope, who, id, kept, true, name)).await?;
     }
     Ok(())
 }
@@ -3907,7 +3915,10 @@ pub async fn revisit(
     .await?
     {
         let kept = s.conversation.as_deref().map(String::from);
-        Box::pin(write_conversation(store, scope, who, &id, kept, false)).await?;
+        Box::pin(write_conversation(
+            store, scope, who, &id, kept, false, None,
+        ))
+        .await?;
     }
     let Some(k) = last else {
         return Ok(None);
@@ -4692,6 +4703,10 @@ pub async fn end(
         Ok(None) => {}
         Err(e) => eprintln!("sessions {scope}: session {id} ended with usage left out: {e}"),
     }
+    // The name its harness gave the conversation, from its hook client: an end naming none keeps the one it had.
+    if let Some(n) = name_arg(args) {
+        s.name = Some(n.into());
+    }
     // The PRs it opened or pushed to, which what becomes of them grades ([`pr_event`]).
     if let Some(t) = &transcript {
         crate::session_prs::merge(&mut s.prs, crate::session_prs::links_in(t));
@@ -5007,6 +5022,25 @@ fn connector_names(args: &Value) -> BTreeMap<String, String> {
 
 /// The most connector names one end keeps.
 const MOST_CONNECTOR_NAMES: usize = 50;
+
+/// The longest session name kept, in characters.
+const NAME_MAX: usize = 120;
+
+/// The name a hook says its harness gave the conversation (`name`: Claude Code's own title, or the person's
+/// `/rename`), as a session keeps it: on one line, without control characters, at most [`NAME_MAX`] characters,
+/// redacted. None where it says none, and from anyone but the hook client (the server drops it from others' calls).
+pub(crate) fn name_arg(args: &Value) -> Option<String> {
+    let n: String = text(args, "name")?
+        .chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect();
+    let n = n.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut = match n.char_indices().nth(NAME_MAX) {
+        Some((i, _)) => format!("{}…", &n[..i]),
+        None => n,
+    };
+    Some(crate::hook::redact(&cut)).filter(|n| !n.is_empty())
+}
 
 /// The repository `end_session` names (`repo`, the hook's `owner/name` from the checkout's origin), if it reads as
 /// one: two parts of letters, digits, `.`, `_` and `-`. Anything else names none, and the session ends all the same.

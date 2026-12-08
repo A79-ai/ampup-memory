@@ -4297,6 +4297,8 @@ fn trace_within(entries: &[Value], from: usize, to: usize, harness: Harness) -> 
         .into_iter()
         .filter(|(id, _)| marked(id))
         .collect();
+    // The conversation's name, whenever it was given: before this session began too.
+    seg.name = title_of(&entries);
     seg
 }
 
@@ -4403,6 +4405,10 @@ async fn keep_session(client: &Client, input: &Value, harness: Harness) -> Resul
     if part {
         args["conversation_from"] = json!(from);
         args["conversation_to"] = json!(to);
+    }
+    // The name the harness gave the conversation so far, so an open session shows by it.
+    if let Some(n) = title_of(&entries) {
+        args["name"] = json!(redact(&n));
     }
     let call = tool_call("get_advice", &args);
     let kept = in_session(client, input, args).await;
@@ -4706,6 +4712,10 @@ fn end_args(input: &Value, harness: Harness, id: &str, seg: Option<Segment>) -> 
         }
         if let Some(t) = seg.prompts.iter().find(|p| !said_for_user(p)) {
             args["task"] = json!(redact(t));
+        }
+        // The name the harness gave the conversation, which the memory shows it by.
+        if let Some(n) = seg.name {
+            args["name"] = json!(redact(&n));
         }
     }
     // A run whose transcript never existed (`--no-session-persistence`, such as a summarizer's) had no
@@ -5139,6 +5149,29 @@ struct Segment {
     /// The names its MCP servers gave themselves, by server id, for the servers whose answers its trace marks
     /// ([`index::named_servers`]): what the memory calls those connectors.
     connectors: std::collections::BTreeMap<String, String>,
+    /// The name the harness gave the conversation ([`title_of`]): none where it gave none.
+    name: Option<String>,
+}
+
+/// The longest session name sent, in characters.
+const NAME_MAX: usize = 120;
+
+/// The name the harness gave the conversation in `entries`: Claude Code writes its own title as `ai-title` lines
+/// (`aiTitle`, again and again as it renames it) and the person's `/rename` as `custom-title` lines (`customTitle`).
+/// The person's last name wins over the harness's last; on one line, without control characters, at most
+/// [`NAME_MAX`] characters. None where neither names it (another harness's transcript).
+fn title_of(entries: &[Value]) -> Option<String> {
+    let last = |kind: &str, key: &str| {
+        entries.iter().rev().find_map(|v| {
+            let t = v[key].as_str().filter(|_| v["type"] == kind)?;
+            let t: String = t
+                .chars()
+                .filter(|c| !c.is_control() || c.is_whitespace())
+                .collect();
+            Some(one_line(&t, NAME_MAX)).filter(|t| !t.is_empty())
+        })
+    };
+    last("custom-title", "customTitle").or_else(|| last("ai-title", "aiTitle"))
 }
 
 /// The most models one session's usage names: past it, the rest are left out.
@@ -5518,6 +5551,7 @@ fn segment(entries: &[Value], harness: Harness) -> Segment {
         said: 0,
         usage: harness.claude_lines().then(|| usage_of(entries)).flatten(),
         connectors: Default::default(),
+        name: title_of(entries),
     };
     // Each line, and whether a cut keeps it ([`fit`]): every request, the agent's last answer before each and at
     // the end, and every call that opened, pushed to or merged a PR.

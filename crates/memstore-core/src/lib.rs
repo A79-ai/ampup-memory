@@ -15303,6 +15303,9 @@ fn qa_log_schema() -> Result<Schema> {
         // Its place in its conversation, where the hooks cut one conversation into one session per task (JSON: the
         // session of the task before it, and the transcript entries it covers, `from` and `to`).
         ("span", false, PrimitiveType::String),
+        // The name its harness gave the conversation (Claude Code's own title, or the person's `/rename`), as its
+        // hook client read it from the transcript: what Studio shows it by.
+        ("name", false, PrimitiveType::String),
     ])
 }
 
