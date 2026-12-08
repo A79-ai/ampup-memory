@@ -2201,3 +2201,26 @@
     }
   }
 }
+
+/* Skills laid out as Advice is (listKit.tsx): the list, and the skill picked beside it. */
+.rs-item-src {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rs-detail .rs-page {
+  max-width: none;
+}
+.rs-detail-bar {
+  display: flex;
+  justify-content: flex-end;
+}
+@media (max-width: 860px) {
+  .rs-detail-bar {
+    justify-content: flex-start;
+  }
+}

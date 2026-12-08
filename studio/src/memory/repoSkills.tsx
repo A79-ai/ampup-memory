@@ -9,6 +9,16 @@ import { useOrgLabel } from "./orgLabel";
 import { Modal } from "./modal";
 import { ImportSkills } from "./importSkills";
 import { useOption } from "./hashOptions";
+import {
+  CloseButton,
+  FilterSection,
+  Pick,
+  SearchBox,
+  Seg,
+  SortFilter,
+  splitClass,
+  useFill,
+} from "../studio/listKit";
 
 // Skills (memstore's `/skills/review`): a connected repository's own SKILL.md files and the ones the memory compiled,
 // how the sessions that loaded each one went (what became of their pull requests, the person's next moves), the
@@ -1248,10 +1258,14 @@ function SkillPage({
   sel,
   skill,
   onBack,
+  onClose,
 }: {
   sel: Selection;
   skill: string;
+  /** Narrow, back to the list. */
   onBack: () => void;
+  /** Closes the skill, back to the list alone. */
+  onClose: () => void;
 }) {
   const [d, setD] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1339,9 +1353,12 @@ function SkillPage({
   if (!d)
     return (
       <div className="rs-page">
-        <button type="button" className="rs-crumb" onClick={onBack}>
-          ← Skills
-        </button>
+        <div className="rs-detail-bar">
+          <button type="button" className="ap-link ad-back" onClick={onBack}>
+            ← All skills
+          </button>
+          <CloseButton onClose={onClose} />
+        </div>
         {error ? (
           <p className="rs-error">{error}</p>
         ) : (
@@ -1353,8 +1370,8 @@ function SkillPage({
   const sessions = d.uses?.sessions.length ?? d.graded.uses;
   return (
     <div className="rs-page">
-      <button type="button" className="rs-crumb" onClick={onBack}>
-        ← Skills
+      <button type="button" className="ap-link ad-back" onClick={onBack}>
+        ← All skills
       </button>
       <div className="rs-head">
         <div className="rs-head-main">
@@ -1396,6 +1413,7 @@ function SkillPage({
             {reviewing ? "Reviewing…" : p ? "Review again" : "Review now"}
           </button>
         )}
+        <CloseButton onClose={onClose} />
       </div>
       {reviewing && (
         <p className="muted rs-note">
@@ -1599,7 +1617,6 @@ export function RepoSkills({
   const scope = JSON.stringify([sel.org, sel.team, sel.branch]);
   const shownScope = useRef(scope);
   useEffect(() => {
-    if (skill) return;
     clearTimeout(again.current.timer);
     again.current = { tries: 0, scrolled: false };
     if (shownScope.current !== scope) setList(null);
@@ -1607,7 +1624,7 @@ export function RepoSkills({
     setNext(null);
     void read(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scope, skill, proposed, searched, type, source]);
+  }, [scope, proposed, searched, type, source]);
   // No repository's skill yet: is the host's connector connected (its first syncs are reading them) or not (connect
   // it)? Asked again with each look below, so the count of repos it syncs follows a connection made just now.
   const noRepoSkills =
@@ -1626,7 +1643,7 @@ export function RepoSkills({
   // Connected and still none: look every 15 s whether one has arrived, by its count alone (one row), and read the
   // list again only once one has, so a list scrolled through isn't cut back to its first page meanwhile.
   usePoll(
-    conn !== null && noRepoSkills && !skill && !proposed,
+    conn !== null && noRepoSkills && !proposed,
     15_000,
     () =>
       Promise.all([
@@ -1644,31 +1661,25 @@ export function RepoSkills({
     [sel.org, sel.team, sel.branch],
   );
   // The next page as the end of the list comes into view.
-  const end = useRef<HTMLDivElement | null>(null);
+  const end = useRef<HTMLLIElement | null>(null);
+  const column = useRef<HTMLElement | null>(null);
+  const split = useRef<HTMLDivElement>(null);
+  // Narrow, a picked skill takes the page; its back link returns to the list until another is picked.
+  const [listOnly, setListOnly] = useState(false);
+  useEffect(() => setListOnly(false), [skill]);
+  useFill(split, list !== null);
   useEffect(() => {
     const el = end.current;
     if (!el || next === null || loading) return;
+    // The list scrolls in its own column: the next page as its end nears in that column.
     const seen = new IntersectionObserver(
       (es) => es.some((e) => e.isIntersecting) && void read(next),
-      { rootMargin: "400px" },
+      { root: column.current, rootMargin: "400px" },
     );
     seen.observe(el);
     return () => seen.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [next, loading, list]);
-
-  if (skill)
-    return (
-      <SkillPage
-        sel={sel}
-        skill={skill}
-        onBack={() =>
-          onOpen(
-            proposed ? { kind: "skill-proposals" } : { kind: "repo-skills" },
-          )
-        }
-      />
-    );
 
   const all = list ?? [];
   const paged = counts !== null;
@@ -1721,23 +1732,25 @@ export function RepoSkills({
   // How many of each type the filter offers: as the engine counts them, else of the skills read.
   const typeCount = (o: Summary["origin"]) =>
     byType ? (byType[o] ?? 0) : all.filter((s) => s.origin === o).length;
+  const shut = () =>
+    onOpen(proposed ? { kind: "skill-proposals" } : { kind: "repo-skills" });
   return (
-    <div className="studio ap lr rs-list">
-      <header className="ap-head">
-        <h1>Skills</h1>
-        <span className="ap-muted">
-          Instructions your agents follow to do a task the same way every time,
-          graded by how their sessions went.
-        </span>
-        <div className="rs-list-actions">
-          <button
-            type="button"
-            className="rs-add"
-            onClick={() => setImporting(true)}
-          >
-            <Icon name="plus" size={14} /> Add skill
-          </button>
+    <div className="studio ap lr ad rs-list">
+      <header className="ad-top">
+        <div>
+          <h1>Skills</h1>
+          <p className="ap-muted">
+            Instructions your agents follow to do a task the same way every
+            time, graded by how their sessions went.
+          </p>
         </div>
+        <button
+          type="button"
+          className="rs-add"
+          onClick={() => setImporting(true)}
+        >
+          <Icon name="plus" size={14} /> Add skill
+        </button>
       </header>
       {importing && (
         <ImportSkills
@@ -1751,345 +1764,241 @@ export function RepoSkills({
         <p className="ap-pad ap-muted">Reading the skills…</p>
       )}
       {list && (
-        <dl className="ap-tiles rs-tiles">
-          <div>
-            <dt>Used</dt>
-            <dd>
-              {uses.toLocaleString()}{" "}
-              <span className="ap-muted ap-small">
-                {uses === 1 ? "time" : "times"} · {recent.toLocaleString()} in
-                7 days
-              </span>
-            </dd>
-          </div>
-          <div>
-            <dt>Sessions that went well</dt>
-            <dd>
-              {well + wrong ? (
-                <>
-                  {Math.round((100 * well) / (well + wrong))}%{" "}
-                  <span className="ap-muted ap-small">
-                    {well.toLocaleString()} of{" "}
-                    {(well + wrong).toLocaleString()}
-                  </span>
-                </>
-              ) : (
-                "—"
-              )}
-            </dd>
-          </div>
-          <div>
-            <dt>
-              {source
-                ? sourceLabel(source)
-                : type
-                  ? typeLabel(type)
-                  : "Skills"}
-            </dt>
-            <dd>
-              {allCount.toLocaleString()}{" "}
-              {!source && sources.length > 0 && (
-                <span className="ap-muted ap-small">
-                  from {sources.length}{" "}
-                  {sources.length === 1 ? "source" : "sources"}
-                </span>
-              )}
-            </dd>
-          </div>
-          <button
-            type="button"
-            className={`ap-tile-btn ${proposed ? "on" : ""}`}
-            aria-pressed={proposed}
-            onClick={() =>
-              onOpen({ kind: proposed ? "repo-skills" : "skill-proposals" })
-            }
-          >
-            <dt>Needs attention</dt>
-            <dd>
-              {attentionCount}{" "}
-              <span className="ap-muted ap-small">
-                {attentionCount === 1 ? "revision" : "revisions"} proposed
-              </span>
-            </dd>
-          </button>
-        </dl>
-      )}
-      <div className="rs-list-bar">
-        <div className="rs-seg" role="tablist">
-          <button
-            role="tab"
-            aria-selected={!proposed}
-            className={!proposed ? "on" : ""}
-            onClick={() => onOpen({ kind: "repo-skills" })}
-          >
-            All <span className="rs-seg-n">{allCount}</span>
-          </button>
-          <button
-            role="tab"
-            aria-selected={proposed}
-            className={proposed ? "on" : ""}
-            onClick={() => onOpen({ kind: "skill-proposals" })}
-          >
-            Needs attention <span className="rs-seg-n">{attentionCount}</span>
-          </button>
-        </div>
-        <div className="rs-list-tools">
-          <label className="rs-search">
-            <Icon name="search" size={15} />
-            <input
-              type="search"
-              placeholder="Search skills"
-              value={q}
-              onChange={(e) => setQ(e.target.value)}
-              aria-label="Search skills"
-            />
-          </label>
-          <FilterMenu
-            type={type}
-            source={source}
-            typeCount={typeCount}
-            repos={repos.map((r) => [r, bySource[r] ?? 0])}
-            onType={(t) => {
-              setType(t);
-              setSource(null);
-            }}
-            onSource={setSource}
-          />
-        </div>
-      </div>
-      {list && !proposed && !words && !type && !source && allCount === 0 && (
-        <div className="lr-list">
-          <NoRepos sel={sel} admin={mayReview} conn={conn} />
-        </div>
-      )}
-      {list && shown.length === 0 && proposed && !words && (
-        <p className="ap-pad ap-muted">
-          Nothing needs attention. Skills are reviewed as sessions use them; one
-          shows here when its review proposes a change.
-        </p>
-      )}
-      {list &&
-        shown.length === 0 &&
-        (words || ((type || source) && !proposed)) && (
-          <p className="ap-pad ap-muted">
-            {words
-              ? `No skill matches “${q}”.`
-              : `No skills under ${sourceLabel(source ?? type!)} yet.`}
-          </p>
-        )}
-      {shown.length > 0 && (
-        <div className={sideCard ? "rs-list-grid" : undefined}>
-          <table className="rs-skills">
-            <colgroup>
-              <col />
-              <col className="rs-c-repo" />
-              <col className="rs-c-uses" />
-              <col className="rs-c-ok" />
-              <col className="rs-c-last" />
-            </colgroup>
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th className="rs-c-repo">Repo</th>
-                <th className="rs-skills-n">
-                  Uses <span className="ap-muted">(last 7 days)</span>
-                </th>
-                <th className="rs-skills-n">Success</th>
-                <th className="rs-skills-n">Last used</th>
-              </tr>
-            </thead>
-            <tbody>
-              {shown.map((s) => {
-                const g = s.graded;
-                const judged = g.succeeded + g.failed;
-                const ok = judged ? Math.round((100 * g.succeeded) / judged) : null;
-                return (
-                  <tr
-                    key={s.key}
-                    className="rs-skill"
-                    onClick={() => open(s)}
-                  >
-                    <td>
-                      <div className="rs-skill-name">
-                        <span className="rs-skill-icon">
-                          <SourceMark origin={s.origin} size={16} />
-                        </span>
-                        <div className="rs-skill-text">
-                          <div className="rs-skill-title">
-                            <button
-                              type="button"
-                              className="lr-title-link"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                open(s);
-                              }}
-                            >
-                              {s.title ?? s.name}
-                            </button>
-                            {badge(s.proposal)}
-                          </div>
-                          {described(s.description) && (
-                            <div className="rs-skill-desc">
-                              {described(s.description)}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </td>
-                    <td className="rs-c-repo" title={s.path ?? undefined}>
-                      <span className="rs-skill-repo">
-                        <SourceMark origin={s.origin} size={14} />
-                        <span>
-                          {s.origin === "repo" && s.repo
-                            ? s.repo
-                            : typeLabel(s.origin)}
-                        </span>
-                      </span>
-                    </td>
-                    <td className="rs-skills-n">
-                      {g.uses.toLocaleString()}{" "}
-                      <span className="ap-muted">({g.recent ?? 0})</span>
-                    </td>
-                    <td
-                      className={`rs-skills-n ${ok !== null && ok < 75 ? "ap-bad" : ""}`}
-                      title={
-                        judged
-                          ? `${g.succeeded} went well, ${g.failed} went wrong`
-                          : "No graded sessions yet"
-                      }
-                    >
-                      {ok === null ? <span className="ap-muted">—</span> : `${ok}%`}
-                    </td>
-                    <td
-                      className="rs-skills-n ap-muted"
-                      title={g.last_used ? when(g.last_used) : undefined}
-                    >
-                      {g.last_used ? ago(g.last_used) : "Never"}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-          {sideCard && (
-            <div className="lr-list">
-              <NoRepos sel={sel} admin={mayReview} conn={conn} compact />
+        <>
+          <dl className="ad-tiles">
+            <div>
+              <dt>Used</dt>
+              <dd>
+                {uses.toLocaleString()}{" "}
+                <small>
+                  {uses === 1 ? "time" : "times"} · {recent.toLocaleString()}{" "}
+                  in 7 days
+                </small>
+              </dd>
             </div>
-          )}
-        </div>
-      )}
-      {/* Reaching it reads the next page. */}
-      <div ref={end} aria-hidden />
-      {loading && list && (
-        <p className="ap-pad ap-muted ap-small">Reading more…</p>
+            <div>
+              <dt>Sessions that went well</dt>
+              <dd>
+                {well + wrong ? (
+                  <>
+                    {Math.round((100 * well) / (well + wrong))}%{" "}
+                    <small>
+                      {well.toLocaleString()} of{" "}
+                      {(well + wrong).toLocaleString()}
+                    </small>
+                  </>
+                ) : (
+                  "—"
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt>
+                {source
+                  ? sourceLabel(source)
+                  : type
+                    ? typeLabel(type)
+                    : "Skills"}
+              </dt>
+              <dd>
+                {allCount.toLocaleString()}{" "}
+                {!source && sources.length > 0 && (
+                  <small>
+                    from {sources.length}{" "}
+                    {sources.length === 1 ? "source" : "sources"}
+                  </small>
+                )}
+              </dd>
+            </div>
+            <div>
+              <dt>Needs attention</dt>
+              <dd>
+                {attentionCount}{" "}
+                <small>
+                  {attentionCount === 1 ? "revision" : "revisions"} proposed
+                </small>
+              </dd>
+            </div>
+          </dl>
+          <div ref={split} className={splitClass(!!skill, !!skill && !listOnly)}>
+            <aside
+              className="ad-list rs-col-list"
+              aria-label="Skills"
+              ref={column}
+            >
+              <div className="ad-tools">
+                <SearchBox value={q} onChange={setQ} label="Search skills" />
+                <SortFilter
+                  narrowed={proposed || !!type || !!source}
+                  onClear={() => {
+                    setType(null);
+                    setSource(null);
+                    if (proposed) onOpen({ kind: "repo-skills" });
+                  }}
+                >
+                  <FilterSection title="Show">
+                    <Seg
+                      label="Show"
+                      items={[
+                        ["all", `All ${allCount}`],
+                        ["attention", `Needs attention ${attentionCount}`],
+                      ]}
+                      on={proposed ? "attention" : "all"}
+                      set={(v) =>
+                        onOpen({
+                          kind:
+                            v === "attention"
+                              ? "skill-proposals"
+                              : "repo-skills",
+                        })
+                      }
+                    />
+                  </FilterSection>
+                  <FilterSection title="Type">
+                    <Pick
+                      label="Type"
+                      items={[
+                        ["", "Every type"],
+                        ...TYPES.map(
+                          (x): [string, string] => [
+                            x.id,
+                            `${x.label} (${typeCount(x.id)})`,
+                          ],
+                        ),
+                      ]}
+                      on={type ?? ""}
+                      set={(v) => {
+                        setType(v || null);
+                        setSource(null);
+                      }}
+                    />
+                  </FilterSection>
+                  {repos.length > 0 && (
+                    <FilterSection title="Repo">
+                      <Pick
+                        label="Repo"
+                        items={[
+                          ["", "Every repo"],
+                          ...repos.map(
+                            (r): [string, string] => [
+                              r,
+                              `${r} (${bySource[r] ?? 0})`,
+                            ],
+                          ),
+                        ]}
+                        on={source && repos.includes(source) ? source : ""}
+                        set={(v) => setSource(v || null)}
+                      />
+                    </FilterSection>
+                  )}
+                </SortFilter>
+              </div>
+              {!proposed && !words && !type && !source && allCount === 0 && (
+                <div className="ad-pad">
+                  <NoRepos sel={sel} admin={mayReview} conn={conn} />
+                </div>
+              )}
+              {sideCard && (
+                <div className="ad-pad">
+                  <NoRepos sel={sel} admin={mayReview} conn={conn} compact />
+                </div>
+              )}
+              {shown.length === 0 && proposed && !words && (
+                <p className="ap-muted ad-pad">
+                  Nothing needs attention. Skills are reviewed as sessions use
+                  them; one shows here when its review proposes a change.
+                </p>
+              )}
+              {shown.length === 0 &&
+                (words || ((type || source) && !proposed)) && (
+                  <p className="ap-muted ad-pad">
+                    {words
+                      ? `No skill matches “${q}”.`
+                      : `No skills under ${sourceLabel(source ?? type!)} yet.`}
+                  </p>
+                )}
+              {shown.length > 0 && (
+                <ul className="ad-items">
+                  {shown.map((s) => (
+                    <SkillItem
+                      key={s.key}
+                      s={s}
+                      on={s.key === skill}
+                      pick={() => {
+                        setListOnly(false);
+                        open(s);
+                      }}
+                    />
+                  ))}
+                  {/* Reaching it reads the next page. */}
+                  <li ref={end} aria-hidden />
+                </ul>
+              )}
+              {loading && (
+                <p className="ap-muted ap-small ad-pad">Reading more…</p>
+              )}
+            </aside>
+            {skill && (
+              <article className="ad-detail rs-detail" aria-label="Skill">
+                <SkillPage
+                  key={skill}
+                  sel={sel}
+                  skill={skill}
+                  onBack={() => setListOnly(true)}
+                  onClose={shut}
+                />
+              </article>
+            )}
+          </div>
+        </>
       )}
     </div>
   );
 }
 
-/** The list's filter: a skill's type (where it comes from) and, of a repository's, which repository. One of each at
- * a time, as the engine filters a page by one. */
-function FilterMenu({
-  type,
-  source,
-  typeCount,
-  repos,
-  onType,
-  onSource,
+/** A skill in the list: its name, where it's from, how much it's used and how that went, and when last. */
+function SkillItem({
+  s,
+  on,
+  pick,
 }: {
-  type: Summary["origin"] | null;
-  source: string | null;
-  typeCount: (o: Summary["origin"]) => number;
-  repos: [string, number][];
-  onType: (t: Summary["origin"] | null) => void;
-  onSource: (s: string | null) => void;
+  s: Row;
+  on: boolean;
+  pick: () => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const box = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: MouseEvent) =>
-      box.current && !box.current.contains(e.target as Node) && setOpen(false);
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    document.addEventListener("mousedown", away);
-    document.addEventListener("keydown", esc);
-    return () => {
-      document.removeEventListener("mousedown", away);
-      document.removeEventListener("keydown", esc);
-    };
-  }, [open]);
-  const on = (type ? 1 : 0) + (source ? 1 : 0);
+  const g = s.graded;
+  const judged = g.succeeded + g.failed;
+  const ok = judged ? Math.round((100 * g.succeeded) / judged) : null;
   return (
-    <div className="rs-filter" ref={box}>
+    <li>
       <button
-        type="button"
-        className={`rs-filter-btn ${on ? "is-on" : ""}`}
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        onClick={() => setOpen(!open)}
+        className={`ad-item${on ? " on" : ""}`}
+        aria-current={on || undefined}
+        onClick={pick}
       >
-        <Icon name="filter" size={15} /> Filter
-        {on > 0 && <span className="rs-filter-n">{on}</span>}
+        <span className="ad-item-top">
+          <span className="ad-item-title">{s.title ?? s.name}</span>
+          <span
+            className="ad-item-ago"
+            title={g.last_used ? when(g.last_used) : undefined}
+          >
+            {g.last_used ? ago(g.last_used) : "never used"}
+          </span>
+        </span>
+        <span className="ad-item-meta">
+          <span className="ad-tag rs-item-src" title={s.path ?? undefined}>
+            <SourceMark origin={s.origin} size={12} />
+            {s.origin === "repo" && s.repo ? s.repo : typeLabel(s.origin)}
+          </span>
+          <span className="ap-muted">
+            used {g.uses.toLocaleString()}{" "}
+            {g.uses === 1 ? "time" : "times"}
+            {ok !== null ? ` · ${ok}% went well` : ""}
+          </span>
+          {badge(s.proposal)}
+        </span>
       </button>
-      {open && (
-        <div className="rs-filter-pop" role="dialog" aria-label="Filter skills">
-          <div className="rs-filter-sec">
-            <div className="rs-filter-head">Source</div>
-            {TYPES.map((t) => (
-              <label key={t.id} className="rs-filter-opt">
-                <input
-                  type="checkbox"
-                  checked={type === t.id}
-                  onChange={() => onType(type === t.id ? null : t.id)}
-                />
-                <SourceMark origin={t.id} size={15} />
-                <span className="rs-filter-label">{t.label}</span>
-                <span className="rs-filter-count">{typeCount(t.id)}</span>
-              </label>
-            ))}
-          </div>
-          {repos.length > 0 && (
-            <div className="rs-filter-sec">
-              <div className="rs-filter-head">Repo</div>
-              <div className="rs-filter-scroll">
-                {repos.map(([r, n]) => (
-                  <label key={r} className="rs-filter-opt" title={r}>
-                    <input
-                      type="checkbox"
-                      checked={source === r}
-                      onChange={() => onSource(source === r ? null : r)}
-                    />
-                    <SourceMark origin="repo" size={15} />
-                    <span className="rs-filter-label">{r}</span>
-                    <span className="rs-filter-count">{n}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          )}
-          <div className="rs-filter-foot">
-            <button
-              type="button"
-              className="ap-link ap-muted"
-              disabled={!on}
-              onClick={() => {
-                onType(null);
-                onSource(null);
-              }}
-            >
-              Clear
-            </button>
-            <button
-              type="button"
-              className="rs-add rs-add-sm"
-              onClick={() => setOpen(false)}
-            >
-              Done
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
+    </li>
   );
 }
 

@@ -34,7 +34,7 @@ import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
 import { FactsPage } from "../studio/FactsPage";
 import { Trace } from "../studio/Trace";
-import { AgentSessions } from "../studio/AgentSessions";
+import { Traces } from "../studio/Traces";
 import {
   NAVIGATE,
   optionsOf,
@@ -1077,6 +1077,7 @@ export function MemoryStudio({
             schema={schema?.types}
             entity={focus?.kind === "facts" ? focus.entity : undefined}
             onPick={(entity) => go({ kind: "facts", entity })}
+            onClose={() => go({ kind: "facts" })}
             onFocus={go}
           />
         </section>
@@ -1250,7 +1251,14 @@ export function MemoryStudio({
     focus?.kind === "skill" &&
     focus.path[0] === "skills" &&
     focus.path.length === 3;
-  const crumbs = reveal && reveal.length > 0 && (
+  // Traces: the sessions folder, or one agent's (not the ended days), is a page of its own, with no crumbs.
+  const tracesPath = focus?.kind === "folder" ? focus.path : ["sessions"];
+  const tracesView =
+    section === "sessions" &&
+    tracesPath[0] === "sessions" &&
+    (tracesPath.length === 1 ||
+      (tracesPath.length === 2 && tracesPath[1] !== "ended"));
+  const crumbs = !tracesView && reveal && reveal.length > 0 && (
     <nav className="crumbs" aria-label="Location">
       <button onClick={() => go({ kind: "folder", path: [] })}>Memory</button>
       {reveal.map((seg, i) => (
@@ -1622,23 +1630,19 @@ export function MemoryStudio({
                       schema={types}
                     />
                   );
-                  // One agent's sessions (`sessions/<agent>`, not the ended days): the list with what each cost and
-                  // how it went, or the folder where the server can't list them so.
-                  const agent =
-                    section === "sessions" &&
-                    focus?.kind === "folder" &&
-                    focus.path.length === 2 &&
-                    focus.path[1] !== "ended"
-                      ? focus.path[1]
-                      : null;
-                  return agent ? (
-                    <AgentSessions
-                      key={`${selKey}:${agent}`}
+                  // Traces (`sessions`, or one agent's, `sessions/<agent>`; not the ended days): the reader's sessions
+                  // as a list, each with the advice it was given, the one picked traced beside it.
+                  return tracesView ? (
+                    <Traces
+                      key={selKey}
                       sel={sel}
-                      harness={agent}
-                      title={humanize(agent)}
-                      onOpen={(id) => go({ kind: "episode", id })}
-                      fallback={folder}
+                      agent={tracesPath[1]}
+                      onEpisode={(id) => go({ kind: "episode", id })}
+                      onUser={(user) => go({ kind: "people", user })}
+                      onAdvice={(lesson) => go({ kind: "learned", lesson })}
+                      onAgent={(a) =>
+                        go({ kind: "folder", path: ["sessions", a] })
+                      }
                     />
                   ) : (
                     folder

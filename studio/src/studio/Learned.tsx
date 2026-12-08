@@ -1,6 +1,6 @@
 import "./advice-page.css";
 import "./learned.css";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText } from "../transport";
 import { browse, call } from "../memory/api";
 import { ago, when } from "../memory/format";
@@ -10,6 +10,7 @@ import { counted, Diff } from "../memory/repoSkills";
 import { useOption } from "../memory/hashOptions";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
+import { CloseButton, FilterSection, SearchBox, Seg, SortFilter, splitClass, useFill } from "./listKit";
 
 // Studio's Learned page: each lesson AmpUp Memory learned from how runs went (memstore's `/lessons`, through
 // `Transport.call(sel, "lessons")`), its text first, then the runs it was learned from and the sessions it was
@@ -982,35 +983,8 @@ const helpedShare = (l: Lesson) =>
 const net = (l: Lesson) => (l.votes?.up ?? 0) - (l.votes?.down ?? 0);
 
 /** One row of choices, as a segmented control. */
-function Seg<T extends string | null>({
-  label,
-  items,
-  on,
-  set,
-}: {
-  label: string;
-  items: [T, string][];
-  on: T;
-  set: (v: T) => void;
-}) {
-  return (
-    <div className="ad-sf-seg" role="radiogroup" aria-label={label}>
-      {items.map(([id, text]) => (
-        <button
-          key={String(id)}
-          role="radio"
-          aria-checked={on === id}
-          onClick={() => set(id)}
-        >
-          {text}
-        </button>
-      ))}
-    </div>
-  );
-}
-
 /** How the list is sorted (and which way), and which notes it shows: whose, how served, over which period. */
-function SortFilter({
+function AdviceFilter({
   sort,
   setSort,
   desc,
@@ -1033,104 +1007,34 @@ function SortFilter({
   range: Range;
   setRange: (r: Range) => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: MouseEvent) =>
-      box.current && !box.current.contains(e.target as Node) && setOpen(false);
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    document.addEventListener("mousedown", away);
-    document.addEventListener("keydown", esc);
-    return () => {
-      document.removeEventListener("mousedown", away);
-      document.removeEventListener("keydown", esc);
-    };
-  }, [open]);
   // A person an admin picked is neither: All stays lit only for everyone's.
   const whose = show === "mine" || show === "team" ? show : null;
-  const narrowed = filter !== "all" || !!show || range !== "30";
   return (
-    <div className="ad-sf" ref={box}>
-      <button
-        className={`ad-sf-btn${narrowed ? " on" : ""}`}
-        aria-expanded={open}
-        aria-haspopup="dialog"
-        onClick={() => setOpen((o) => !o)}
-      >
-        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden>
-          <path
-            d="M2 4h12M4.5 8h7M7 12h2"
-            stroke="currentColor"
-            strokeWidth="1.5"
-            strokeLinecap="round"
-          />
-        </svg>
-        {SORTS.find(([id]) => id === sort)?.[1] ?? "Sort & filter"}
-      </button>
-      {open && (
-        <div className="ad-sf-pop" role="dialog" aria-label="Sort and filter">
-          <div className="ad-sf-h">Sort by</div>
-          <div role="radiogroup" aria-label="Sort by" className="ad-sf-sorts">
-            {SORTS.map(([id, label, what]) => (
-              <div key={id} className="ad-sf-sort">
-                <button
-                  role="radio"
-                  aria-checked={sort === id}
-                  className="ad-sf-radio"
-                  onClick={() => setSort(id)}
-                >
-                  <span className="ad-sf-dot" aria-hidden />
-                  {label}
-                </button>
-                <span className="ap-muted ad-sf-what">{what}</span>
-                <button
-                  className={`ad-sf-dir${sort === id ? " on" : ""}`}
-                  aria-label={`${label}: ${sort === id && !desc ? "lowest first" : "highest first"}`}
-                  title={
-                    sort === id && !desc ? "Lowest first" : "Highest first"
-                  }
-                  onClick={() => {
-                    if (sort === id) setDesc(!desc);
-                    else {
-                      setSort(id);
-                      setDesc(true);
-                    }
-                  }}
-                >
-                  {sort === id && !desc ? "↑" : "↓"}
-                </button>
-              </div>
-            ))}
-          </div>
-          <hr />
-          <div className="ad-sf-h">Whose</div>
-          <Seg label="Whose" items={WHOSE} on={whose} set={setShow} />
-          <div className="ad-sf-h">Serving</div>
-          <Seg label="Serving" items={FILTERS} on={filter} set={setFilter} />
-          <div className="ad-sf-h">Period</div>
-          <Seg label="Period" items={PERIODS} on={range} set={setRange} />
-          <hr />
-          <div className="ad-sf-foot">
-            <button
-              className="ap-link ad-sf-clear"
-              onClick={() => {
-                setSort("helpful");
-                setDesc(true);
-                setFilter("all");
-                setShow(null);
-                setRange("30");
-              }}
-            >
-              Clear
-            </button>
-            <button className="ad-sf-done" onClick={() => setOpen(false)}>
-              Done
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
+    <SortFilter
+      sorts={SORTS}
+      sort={sort}
+      setSort={setSort}
+      desc={desc}
+      setDesc={setDesc}
+      narrowed={filter !== "all" || !!show || range !== "30"}
+      onClear={() => {
+        setSort("helpful");
+        setDesc(true);
+        setFilter("all");
+        setShow(null);
+        setRange("30");
+      }}
+    >
+      <FilterSection title="Whose">
+        <Seg label="Whose" items={WHOSE} on={whose} set={setShow} />
+      </FilterSection>
+      <FilterSection title="Serving">
+        <Seg label="Serving" items={FILTERS} on={filter} set={setFilter} />
+      </FilterSection>
+      <FilterSection title="Period">
+        <Seg label="Period" items={PERIODS} on={range} set={setRange} />
+      </FilterSection>
+    </SortFilter>
   );
 }
 
@@ -2476,9 +2380,7 @@ function Detail({
             ) : null}
           </>
         )}
-        <button className="ad-close" aria-label="Close" title="Close" onClick={onClose}>
-          <Icon name="close" size={16} />
-        </button>
+        <CloseButton onClose={onClose} />
       </div>
       {l.title && l.title !== l.situation && (
         <p className="ad-sub">{inline(l.title)}</p>
@@ -2579,53 +2481,6 @@ function Detail({
  * The space a page keeps under the split: the bottom padding, border and margin of it and of everything it sits in,
  * and whatever follows it there.
  */
-function below(el: HTMLElement): number {
-  let n = 0;
-  for (
-    let e: HTMLElement | null = el;
-    e && e !== document.body;
-    e = e.parentElement
-  ) {
-    const cs = getComputedStyle(e);
-    // Not the split's own margin: that is what pulls this space in (useFill).
-    if (e !== el)
-      n +=
-        (parseFloat(cs.marginBottom) || 0) +
-        (parseFloat(cs.paddingBottom) || 0) +
-        (parseFloat(cs.borderBottomWidth) || 0);
-    for (let s = e.nextElementSibling; s; s = s.nextElementSibling)
-      if (
-        getComputedStyle(s).position !== "fixed" &&
-        getComputedStyle(s).position !== "absolute"
-      )
-        n += (s as HTMLElement).offsetHeight;
-  }
-  return n;
-}
-
-function useFill(ref: React.RefObject<HTMLDivElement | null>, on: boolean) {
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el || !on) return;
-    // To the window's foot: the padding under it (the page's, its host's) is pulled in under it rather than left
-    // as a band below the columns, so their borders run to the bottom and the page still doesn't scroll.
-    const fit = () => {
-      const top = el.getBoundingClientRect().top + window.scrollY;
-      const under = below(el);
-      el.style.setProperty("--ad-fill", `${Math.max(420, window.innerHeight - top)}px`);
-      el.style.setProperty("--ad-under", `${under}px`);
-    };
-    fit();
-    const ro = new ResizeObserver(fit);
-    if (el.parentElement) ro.observe(el.parentElement);
-    window.addEventListener("resize", fit);
-    return () => {
-      ro.disconnect();
-      window.removeEventListener("resize", fit);
-    };
-  }, [on]);
-}
-
 /**
  * Advice: every lesson the reader may read, filtered by whose (`?show=`: `team`, `mine`, or for an admin a person),
  * as a list to search, sort and filter; the one picked (`#/learned/<lessonId>`) opens beside it, and with none
@@ -2839,36 +2694,12 @@ export function Learned({
           </dl>
           <div
             ref={split}
-            className={`ad-split ad-fill${open ? " picked" : ""}${picked ? "" : " ad-list-only"}`}
+            className={splitClass(!!picked, open)}
           >
             <aside className="ad-list" aria-label="Advice">
               <div className="ad-tools">
-                <label className="ad-search">
-                  <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden>
-                    <circle
-                      cx="7"
-                      cy="7"
-                      r="4.5"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                    />
-                    <path
-                      d="M10.5 10.5L14 14"
-                      stroke="currentColor"
-                      strokeWidth="1.5"
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                  <input
-                    type="search"
-                    placeholder="Search advice"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    aria-label="Search advice"
-                  />
-                </label>
-                <SortFilter
+                <SearchBox value={query} onChange={setQuery} label="Search advice" />
+                <AdviceFilter
                   sort={sort}
                   setSort={setSort}
                   desc={desc}
