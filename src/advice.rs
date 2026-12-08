@@ -5651,9 +5651,11 @@ async fn learn_space(
             Err(e) => eprintln!("advice {scope}: learning scripts failed: {e:#}"),
         }
     }
-    let session = store.pin(scope, crate::MAIN).await?;
+    // Main's state is pinned for each step that reads through it, never across a model call: a learn takes minutes,
+    // and a state held that long keeps a replaced generation of main (a full build's) alive beside the new one. A step
+    // may read a newer state than the one before it did; each reads only through its own pin, as the audience.
     let who = reader(acl);
-    let mut map = read_map(&session, store, &who, space)
+    let mut map = read_map(&store.pin(scope, crate::MAIN).await?, store, &who, space)
         .await?
         .unwrap_or_default();
     drop_seeded(&mut map);
@@ -5714,7 +5716,7 @@ async fn learn_space(
     });
     let tally = item_tallies(&sessions.await?, false);
     let today = chrono::Utc::now().date_naive();
-    let catalog = skills(&session, store, &who).await?;
+    let catalog = skills(&store.pin(scope, crate::MAIN).await?, store, &who).await?;
     let mut done = Learned {
         runs: runs.len(),
         judge_only: runs.iter().filter(|r| judged(r)).count(),
@@ -5800,6 +5802,8 @@ async fn learn_space(
     };
     // Candidates whose trial they won ([`Trial`]): each replaces its note once the pass writes its documents.
     let mut kept_trials: Vec<(String, String)> = vec![];
+    // Read through until the notes are asked of the model, and let go then.
+    let session = store.pin(scope, crate::MAIN).await?;
     for ((c, s), rs) in &groups {
         let trained = eval && rs.iter().all(|r| r.train);
         let min_people = if trained { 1 } else { min_people };
@@ -6129,6 +6133,7 @@ async fn learn_space(
             (served, avoid),
         ));
     }
+    drop(session);
     // A note kept only while its situation may hold one: a situation that lost its runs or its people
     // (forgotten, retracted), or has none left, is taken out of the map, so no note outlives what it was written from.
     // A note an admin wrote stays until an admin removes it ([`write_admin`]).
@@ -6390,6 +6395,7 @@ async fn learn_space(
     // had ids gets them, and one holding items agents kept doing anyway loses them ([`curb`]; the budget is the
     // writer's to keep). A note an admin held stays as they held it, and one an admin wrote as they wrote it.
     let mut tidied = vec![];
+    let session = store.pin(scope, crate::MAIN).await?;
     for k in map.notes.keys().filter(|k| !stamped.contains(*k)) {
         let Some((_, _, b)) = session.document(store, &who, &space.note(k), None).await? else {
             continue;
@@ -6424,6 +6430,7 @@ async fn learn_space(
             tidied.push(k.clone());
         }
     }
+    drop(session);
     for k in tidied {
         // Tidied, not written: how many runs it rests on stays as its last write said.
         let runs = map.wrote.get(&k).map_or(0, |w| w.runs);
