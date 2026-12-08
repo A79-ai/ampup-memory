@@ -7261,20 +7261,17 @@ impl Store {
             .await?;
         let mut out: HashMap<String, Vec<(String, i64)>> = HashMap::new();
         for b in rows.iter() {
-            let (commit, ep, by, facts) = (
-                strings(b, "commit_id"),
-                strings(b, "episode_id"),
-                strings(b, "extractor"),
-                longs(b, "facts"),
-            );
-            for i in 0..b.num_rows() {
-                if ids.contains(&ep[i])
-                    && vis.committed.contains(&commit[i])
-                    && !by[i].starts_with(LENS_ACTOR)
+            // Read in place, copying only what it keeps ([`extraction_columns`]).
+            let ((commit, ep, by), facts) = (extraction_columns(b), longs(b, "facts"));
+            for (i, &found) in facts.iter().enumerate() {
+                let (ep, by) = (ep.value(i), by.value(i));
+                if ids.contains(ep)
+                    && vis.committed.contains(commit.value(i))
+                    && !by.starts_with(LENS_ACTOR)
                 {
-                    out.entry(ep[i].clone())
+                    out.entry(ep.to_string())
                         .or_default()
-                        .push((by[i].clone(), facts[i].unwrap_or(0)));
+                        .push((by.to_string(), found.unwrap_or(0)));
                 }
             }
         }
@@ -7317,18 +7314,15 @@ impl Store {
             self.side_rows(&ns, EXTRACTIONS)
         )?;
         let own = after_model(extractor);
-        let mut read: HashSet<String> = HashSet::new();
+        let mut read: HashSet<&str> = HashSet::new();
         for b in rows.iter() {
-            let (commit, ep, by, facts) = (
-                strings(b, "commit_id"),
-                strings(b, "episode_id"),
-                strings(b, "extractor"),
-                longs(b, "facts"),
-            );
-            for i in 0..b.num_rows() {
-                let same = by[i] == extractor || own.is_some() && after_model(&by[i]) == own;
-                if same && facts[i] != Some(FAILED_TRY) && vis.committed.contains(&commit[i]) {
-                    read.insert(ep[i].clone());
+            // Read in place ([`extraction_columns`]): the episodes read are borrowed from the cached rows.
+            let ((commit, ep, by), facts) = (extraction_columns(b), longs(b, "facts"));
+            for (i, &found) in facts.iter().enumerate() {
+                let by = by.value(i);
+                let same = by == extractor || own.is_some() && after_model(by) == own;
+                if same && found != Some(FAILED_TRY) && vis.committed.contains(commit.value(i)) {
+                    read.insert(ep.value(i));
                 }
             }
         }
@@ -7339,7 +7333,9 @@ impl Store {
             };
             let earlier = vs
                 .iter()
-                .filter(|(at, id)| id != &e.episode_id && *at <= e.occurred_at && read.contains(id))
+                .filter(|(at, id)| {
+                    id != &e.episode_id && *at <= e.occurred_at && read.contains(id.as_str())
+                })
                 .max();
             if let Some((_, id)) = earlier {
                 out.insert(e.episode_id.clone(), id.clone());
@@ -7378,18 +7374,19 @@ impl Store {
         };
         let ns = scope.namespace();
         let rows = self.side_rows(&ns, EXTRACTIONS).await?;
-        let mut readers: HashSet<String> = HashSet::from([extractor.to_string()]);
+        let mut readers: HashSet<&str> = HashSet::from([extractor]);
         for b in rows.iter() {
-            let by = strings(b, "extractor");
+            // Read in place ([`extraction_columns`]): each reader's id is borrowed from the cached rows.
+            let by = extraction_columns(b).2;
             readers.extend(
                 (0..b.num_rows())
-                    .filter(|&i| after_model(&by[i]) == Some(own))
-                    .map(|i| by[i].clone()),
+                    .map(|i| by.value(i))
+                    .filter(|by| after_model(by) == Some(own)),
             );
         }
         let mut done = HashSet::new();
         for r in readers {
-            done.extend(self.reads(scope, branch, &r, false).await?);
+            done.extend(self.reads(scope, branch, r, false).await?);
         }
         Ok(done)
     }
@@ -7414,29 +7411,26 @@ impl Store {
             false => None,
         };
         let times = ledger.as_ref().map(Ledger::times);
-        let mut done = HashSet::new();
-        let mut failed: HashMap<String, usize> = HashMap::new();
+        let mut done: HashSet<String> = HashSet::new();
+        let mut failed: HashMap<&str, usize> = HashMap::new();
         for b in rows.iter() {
-            let (commit, ep, by, facts) = (
-                strings(b, "commit_id"),
-                strings(b, "episode_id"),
-                strings(b, "extractor"),
-                longs(b, "facts"),
-            );
-            for i in 0..b.num_rows() {
-                if by[i] != extractor || !vis.committed.contains(&commit[i]) {
+            // Read in place, copying only the episodes it keeps ([`extraction_columns`]).
+            let ((commit, ep, by), facts) = (extraction_columns(b), longs(b, "facts"));
+            for (i, &found) in facts.iter().enumerate() {
+                let (commit, ep) = (commit.value(i), ep.value(i));
+                if by.value(i) != extractor || !vis.committed.contains(commit) {
                     continue;
                 }
                 if let Some(times) = &times
-                    && let Some(back) = vis.revived.get(&ep[i])
-                    && times.get(commit[i].as_str()).is_none_or(|t| t < back)
+                    && let Some(back) = vis.revived.get(ep)
+                    && times.get(commit).is_none_or(|t| t < back)
                 {
                     continue;
                 }
-                if facts[i] == Some(FAILED_TRY) {
-                    *failed.entry(ep[i].clone()).or_default() += 1;
-                } else {
-                    done.insert(ep[i].clone());
+                if found == Some(FAILED_TRY) {
+                    *failed.entry(ep).or_default() += 1;
+                } else if !done.contains(ep) {
+                    done.insert(ep.to_string());
                 }
             }
         }
@@ -7444,7 +7438,7 @@ impl Store {
             failed
                 .into_iter()
                 .filter(|(_, n)| *n >= EXTRACT_TRIES)
-                .map(|(ep, _)| ep),
+                .map(|(ep, _)| ep.to_string()),
         );
         Ok(done)
     }
@@ -17107,6 +17101,14 @@ fn after_model(id: &str) -> Option<&str> {
 pub fn strings(b: &RecordBatch, col: &str) -> Vec<String> {
     let a = text(b, col).expect(col);
     (0..a.len()).map(|i| a.value(i).to_string()).collect()
+}
+
+/// The commit, episode and extractor of a batch of cached extraction records, read in place (coded or not:
+/// [`coded`]). The cache holds a file of them as one batch (1.2M rows on a large org), so copying each row's text
+/// out ([`strings`]) held some 300 MB at once on every read of who read what; a reader copies only what it keeps.
+fn extraction_columns(b: &RecordBatch) -> (Text<'_>, Text<'_>, Text<'_>) {
+    let col = |c: &str| text(b, c).expect(c);
+    (col("commit_id"), col("episode_id"), col("extractor"))
 }
 
 /// A text column of `b` as stored, for a read of its rows that copies only what it keeps ([`strings`] copies every
