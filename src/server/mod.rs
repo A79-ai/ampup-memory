@@ -9104,7 +9104,34 @@ async fn handle(
             return Ok(reply(limit_status(&l), l.body()));
         }
         crate::usage::METER.op(crate::usage::Op::Ask { byok: state.byok }, who.user());
-        // Its tools read the scopes this one's `reads` setting names, as search_memory and get_episode do.
+        // Asked at a time, its tools read the memory as it stood then, as `x-memstore-at` would pin it.
+        let session = match &ask.at {
+            None => session,
+            Some(_) if view.at.is_some() => {
+                return Ok(reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": "at is given twice: in the body and as x-memstore-at (or ?at=)"}),
+                ));
+            }
+            Some(at) => match crate::workspace::read_session(
+                &store,
+                &scope,
+                view.branch.as_deref(),
+                Some(at),
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    return Ok(reply(
+                        StatusCode::BAD_REQUEST,
+                        json!({"error": e.to_string()}),
+                    ));
+                }
+            },
+        };
+        // Its tools read the scopes this one's `reads` setting names, as search_memory and get_episode do (a run at a
+        // time reads its own scope alone, as a pinned read does).
         let reads = Reads::of(&state, &store, session)
             .await
             .members_lenses(&store, who.user(), &via)
