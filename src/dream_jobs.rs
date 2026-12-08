@@ -778,7 +778,7 @@ where
                         Ok(mut gate) => {
                             let since = gate.since(crate::now_micros());
                             eprintln!(
-                                "dream {scope}: scheduled: a pass is due unless one ran since {}",
+                                "dream {scope}: scheduled: a pass is due unless one since {} finished with nothing left",
                                 chrono::DateTime::from_timestamp_micros(since)
                                     .map_or_else(|| since.to_string(), |t| t.to_rfc3339())
                             );

@@ -25,7 +25,9 @@
 //!    scope's memory before it is rewritten. It never holds back what follows: a failure, or a pass past its budget
 //!    (`AMPUP_MEMORY_DREAM_BUDGET`, default `10m`, and never past the night's), is logged and the rewrite and the sweep
 //!    run anyway; no model call starts past 85% of it, so what the pass did by then is committed (and a pass commits
-//!    in batches as it goes, so one cut off keeps what it committed before). Deletion never
+//!    in batches as it goes, so one cut off keeps what it committed before). A pass cut off, or one that left work,
+//!    doesn't end the night's dreaming: once the window has closed, the dream's hourly look goes on with it until
+//!    nothing is left or the scope's day of calls is spent (`AMPUP_MEMORY_DREAM_CALLS_PER_DAY`). Deletion never
 //!    waits on it either: forget and retract take effect on request, not here;
 //! 2. the rewrites: the scope's tables listed once, and each past its threshold compacted (`compaction`), what
 //!    cites episodes first and the episodes last; the files a rewrite replaced are deleted as it lands, and what an
@@ -325,7 +327,8 @@ impl Config {
 
 /// The pre-rewrite dream step: a pass over a scope's memory before the night's rewrite of it, within `budget`
 /// ([`run_dream`] bounds it). It is the dream's own gated step (`crate::dream::tick`: releases when something was
-/// taken away, and a pass when none has run since tonight's opening and enough new facts wait), only on the scopes `AMPUP_MEMORY_DREAM_ON` names, so off by default; it answers
+/// taken away, and a pass when none has finished with nothing left since tonight's opening, the day has calls left
+/// and enough new facts wait), only on the scopes `AMPUP_MEMORY_DREAM_ON` names, so off by default; it answers
 /// what it did as counts for the night's line. Whatever it returns, or however long it takes, the rewrite and the
 /// sweep run after it ([`run_dream`] catches its failure).
 pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Result<Value> {
@@ -345,7 +348,8 @@ pub async fn dream_step(store: &Store, scope: &Scope, budget: Duration) -> Resul
             // (`AMPUP_MEMORY_DREAM_COMMIT_EVERY`, `AMPUP_MEMORY_DREAM_COMMIT_SECS`), and the next goes on after them.
             let mut gate = crate::dream::Gate::from_env()?;
             gate.budget.until = Some(Instant::now() + budget.mul_f64(0.85));
-            // A pass a night: due once none has run since tonight's opening, however late the last one ran.
+            // Due once none has finished since tonight's opening, however late the last one ran: one cut off (a
+            // restart midway) is gone on with.
             gate.window = running();
             Ok(crate::dream::tick(store, scope, &ex, &gate).await?.counts())
         }

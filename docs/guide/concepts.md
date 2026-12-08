@@ -165,7 +165,7 @@ entry, so a membership change touches one caller, never the episodes. See [secur
 | Learn advice | `ampup-memory advice` | `AMPUP_MEMORY_ADVICE_SECS` (600 s) |
 | End idle sessions, judge ended ones | | `AMPUP_MEMORY_SESSION_SWEEP_SECS` (60 s) |
 | Summarise subjects | `ampup-memory aggregate` | `AMPUP_MEMORY_AGGREGATE_SECS` (3600 s) |
-| Dream (reconcile facts) | `ampup-memory dream` | hourly, on scopes `AMPUP_MEMORY_DREAM_ON` names |
+| Dream (reconcile facts) | `ampup-memory dream` | nightly, then hourly while a backlog waits (up to `AMPUP_MEMORY_DREAM_CALLS_PER_DAY`), on scopes `AMPUP_MEMORY_DREAM_ON` names |
 | Compact tables, expire snapshots | `ampup-memory compact-ledger`, `ampup-memory maintain` | nightly window `AMPUP_MEMORY_MAINTAIN_WINDOW` |
 
 With no model configured, none of the model-backed work runs: memory is all there is, and no model is called.
