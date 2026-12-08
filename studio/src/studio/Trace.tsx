@@ -81,6 +81,9 @@ interface Conversation {
     usage?: Usage | null;
     verdicts?: {
       outcome?: string;
+      /** Who settled `outcome`: "people" where the server settled it from what happened and what people did, its
+       * judge's own reading then kept as `judge_outcome`; absent where it is the judge's. */
+      outcome_by?: string;
       reason?: string;
       notes?: Record<string, { helped?: boolean | null; applied?: boolean | null; why?: string }>;
     };
@@ -152,6 +155,7 @@ interface Usage {
   models?: Record<string, ModelUsage> | null;
   tool_calls?: number | null;
   tool_errors?: number | null;
+  /** The model's calls (each assistant message), not the conversation's turns: never shown as turns. */
   turns?: number | null;
 }
 
@@ -291,13 +295,51 @@ const verdictOf = (v?: { helped?: boolean | null; applied?: boolean | null }): V
         ? "redundant"
         : "unjudged";
 
-/** How the session went, by whose word: the person's rating, else the judge's (a reward stands beside both). */
+/** How the reason of a reward the server settled from how the session went starts (memstore's `qa_log::JUDGED`
+ * then `sessions::OUTCOME_READ`), what settled it following: "what became of its pull requests", "the person's
+ * rating" or "how the person answered its requests". */
+const OUTCOME_READ = /^judged: how the session went, by (.+)$/;
+
+/** A reward's reason as a person reads it, or nothing when it is only the engine's mark. The server marks the reasons
+ * it writes itself (`qa_log::JUDGED`, `REVIEWED`, `sessions::SAID`): how the session went (said by `wentOf`
+ * instead), and the session judge's reading (`the judge's reading of the session's transcript`), are its own words,
+ * not a reason; a judge's, a reviewer's or the agent's own reason is theirs, shown after the mark is taken off. Any
+ * other reason is the caller's, as written. */
+function rewardWhy(reason: string | null | undefined): string | null {
+  const r = reason?.trim();
+  if (!r) return null;
+  if (OUTCOME_READ.test(r) || /^judged: the judge's reading of /.test(r)) return null;
+  const marked: [string, (w: string) => string][] = [
+    ["judged: can't tell: ", (w) => `The judge couldn't tell: ${w}`],
+    ["judged: ", (w) => `The judge: ${w}`],
+    ["reviewed: ", (w) => `The reviewer: ${w}`],
+    ["said at its end: ", (w) => `The agent, at its end: ${w}`],
+  ];
+  for (const [mark, say] of marked)
+    if (r.startsWith(mark)) {
+      const w = r.slice(mark.length).trim();
+      return w ? say(w) : null;
+    }
+  return r;
+}
+
+/** How the session went, by whose word: the person's rating, else the outcome the server settled from what happened
+ * (its PRs, the rating, how its requests were answered: `outcome_by` "people"), else the judge's. */
 function wentOf(c: Conversation): { label: string; tone: "ok" | "bad" | "quiet"; by: string } {
   if (c.rating === "helpful") return { label: "Went well", tone: "ok", by: "rated by the person" };
   if (c.rating === "not_helpful") return { label: "Went wrong", tone: "bad", by: "rated by the person" };
-  const o = c.session?.verdicts?.outcome;
-  if (o === "succeeded") return { label: "Went well", tone: "ok", by: "by the judge" };
-  if (o === "failed") return { label: "Went wrong", tone: "bad", by: "by the judge" };
+  const v = c.session?.verdicts;
+  const o = v?.outcome;
+  const settledBy = OUTCOME_READ.exec(c.reward_reason?.trim() ?? "")?.[1];
+  const by =
+    v?.outcome_by === "people"
+      ? settledBy
+        ? `by ${settledBy}`
+        : "by what happened"
+      : "by the judge";
+  if (o === "succeeded") return { label: "Went well", tone: "ok", by };
+  if (o === "failed") return { label: "Went wrong", tone: "bad", by };
+  if (v?.outcome_by === "people") return { label: "Not confirmed", tone: "quiet", by: "not settled yet" };
   return { label: "Not confirmed", tone: "quiet", by: o ? "the judge couldn't tell" : "not judged yet" };
 }
 
@@ -1172,6 +1214,7 @@ export function Trace({
   const helped = said.filter((x) => x.v === "helped").length;
   const judged = said.filter((x) => x.v !== "unjudged").length;
   const went = wentOf(c);
+  const rewardSaid = rewardWhy(c.reward_reason);
   const person = c.user.split("@")[0] || c.user;
 
   // What it is: the name its harness gave it, else its first message as a heading.
@@ -1221,6 +1264,14 @@ export function Trace({
     },
   );
   const prRepos = [...new Set(links.map((p) => p.repo))];
+  // The repository it ran in, said once where it is also one it changed: `owner/name` alike whatever the case, and a
+  // bare name (no owner kept) alike with the `owner/name` of that name.
+  const sameRepo = (a: string, b: string) => {
+    const [x, y] = [a.toLowerCase(), b.toLowerCase()];
+    return x === y || (!x.includes("/") && y.endsWith(`/${x}`)) || (!y.includes("/") && x.endsWith(`/${y}`));
+  };
+  const changedRanIn = !!ranIn && prRepos.some((r) => sameRepo(r, ranIn));
+  const changedElse = ranIn ? prRepos.filter((r) => !sameRepo(r, ranIn)) : prRepos;
   const merged = prs.filter((p) => prState(p) === "merged").length;
   const showWent = !!(verdicts?.outcome || c.rating || c.reward != null);
 
@@ -1699,21 +1750,21 @@ export function Trace({
               <span className={`tr-pill tr-pill-${went.tone}`}>{went.label}</span>{" "}
               <span className="tr-muted tr-small">{went.by}</span>
               {verdicts?.reason && <p className="tr-text">{verdicts.reason}</p>}
-              {c.reward_reason && <p className="tr-text tr-muted">{c.reward_reason}</p>}
+              {rewardSaid && <p className="tr-text tr-muted">{rewardSaid}</p>}
             </div>
           )}
           {(ranIn || links.length > 0) && (
             <div className="tr-where">
               {ranIn && (
                 <>
-                  <span>Ran in</span>
+                  <span>{changedRanIn ? "Ran in and changed" : "Ran in"}</span>
                   <RepoChip repo={ranIn} />
                 </>
               )}
-              {prRepos.length > 0 && (
+              {changedElse.length > 0 && (
                 <>
-                  <span>changed</span>
-                  {prRepos.map((r) => (
+                  <span>{!ranIn ? "Changed" : changedRanIn ? "also changed" : "changed"}</span>
+                  {changedElse.map((r) => (
                     <RepoChip key={r} repo={r} />
                   ))}
                 </>

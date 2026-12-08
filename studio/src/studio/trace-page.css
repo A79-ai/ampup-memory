@@ -207,17 +207,19 @@ a.tr-url:hover {
 .tr-bar > div {
   min-width: 2px;
 }
+/* Four steps of ink on the card, each at least 16 L* from its neighbours and the last 19 from the card, in both themes
+   (light: 14, 43, 64, 81 on 100; dark: 93, 72, 52, 36 on 13). The legend's swatches take the same classes. */
 .tr-bar-cache_read {
   background: var(--ink);
 }
 .tr-bar-cache_write {
-  background: color-mix(in srgb, var(--ink) 55%, var(--sheet));
+  background: color-mix(in srgb, var(--ink) 70%, var(--sheet));
 }
 .tr-bar-output {
-  background: color-mix(in srgb, var(--ink) 28%, var(--sheet));
+  background: color-mix(in srgb, var(--ink) 45%, var(--sheet));
 }
 .tr-bar-input {
-  background: color-mix(in srgb, var(--ink) 12%, var(--sheet));
+  background: color-mix(in srgb, var(--ink) 25%, var(--sheet));
 }
 .tr-legend {
   display: flex;
