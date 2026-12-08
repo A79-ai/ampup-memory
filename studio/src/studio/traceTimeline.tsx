@@ -56,17 +56,20 @@ function said(s: Step): string {
 export function TraceTimeline({
   all,
   breaks,
-  given,
+  given = new Map(),
   linked,
+  compact = false,
   onPick,
 }: {
   all: Step[];
   /** The first step of each later part of the conversation, drawn with a gap before it. */
   breaks: number[];
   /** Advice the hooks gave with no step of its own, by the first step of the turn given it: the notes' names. */
-  given: Map<number, string[]>;
+  given?: Map<number, string[]>;
   /** The step linked to (1-based), drawn picked. */
   linked?: number;
+  /** Smaller, for a row of the Traces table. */
+  compact?: boolean;
   /** Opens step `i` (0-based) in the conversation. */
   onPick: (i: number) => void;
 }) {
@@ -89,7 +92,7 @@ export function TraceTimeline({
   const readOf = (i: number) =>
     dots.has(i) ? `${said(all[i]!)} · advice given: ${dots.get(i)!.join(", ")}` : said(all[i]!);
   return (
-    <div className="tl" onMouseLeave={() => setAt(null)}>
+    <div className={compact ? "tl tl-compact" : "tl"} onMouseLeave={() => setAt(null)}>
       <div className="tl-strip" role="list" aria-label={`The ${all.length} steps of the session, in order`}>
         {all.map((s, i) => {
           const cut = s.kind === "system" && s.label === "cut";
