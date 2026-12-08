@@ -1,0 +1,5 @@
+#!/bin/sh
+# Search the knowledge base (OpenViking) over this system's source code, configuration and documentation.
+# Arm: openviking (OpenRouter-built index).
+if [ $# -eq 0 ]; then echo 'usage: kb_search "<what you are looking for>"' >&2; exit 2; fi
+curl -sS -m 120 --retry 4 --retry-connrefused --retry-delay 2 --get --data-urlencode "q=$*" http://kb.internal:8766/search

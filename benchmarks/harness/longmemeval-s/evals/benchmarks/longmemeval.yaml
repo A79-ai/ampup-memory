@@ -1,0 +1,47 @@
+name: longmemeval
+description: >
+  LongMemEval-S: questions about a user's past conversations (about 48 sessions, 115k tokens each), on the 399
+  sealed test questions. Every arm has the same answerer, prompt and official judge; only the memory differs.
+adapter: longmemeval   # evals/adapters/longmemeval
+dataset:
+  path: data/longmemeval/longmemeval_s_cleaned.json   # not committed: `python3 -m evals.adapters.longmemeval fetch`
+  url: https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/main/longmemeval_s_cleaned.json
+  sha256: d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442
+tasks:
+  # the earlier internal harness lme.py's split, made again from the dataset (`... longmemeval split --check`)
+  ids: data/longmemeval/test.txt
+  splits:
+    pilot: data/longmemeval/pilot.txt
+    dev: data/longmemeval/dev.txt
+    test: data/longmemeval/test.txt
+    mini: evals/splits/longmemeval/mini.txt   # 20 per question type (evals/minis.py)
+    smoke: [0ddfec37, 0ddfec37_abs]   # two pilot questions that share three sessions
+    # three mini questions for a learned-OpenViking smoke (only mini questions have collections): the first is the one
+    # whose answer phrase the leak scan redacts (evals/builds/longmemeval/learned/leaks.json)
+    smoke-mini: [15745da0, 6b168ec8, 031748ae]
+  sealed: {split: test, n: 399, sha256: 62188555edcc41e10c01426fd7e13d2d8b61b6da4fa90760588eb51cc50ba7bb}
+sources: each question's own sessions (data/longmemeval/), one memstore team scope per question
+unit: task
+metrics: {primary: correct, also: [context_tokens]}
+baseline: none        # the full history in context
+# `evals run --size`: mini by default, full for numbers the paper reports (evals/MINI.md)
+sizes:
+  mini: {split: mini, runs: 1}     # 20 questions per type, 120; MDE about 14.5 points
+  full: {split: all, runs: 1}      # the 399 sealed questions
+remote:            # mini and full runs on spot VMs (evals/vms.yaml, evals/remote.py)
+  pool: lme
+  dataset: true    # the dataset isn't in the repo: shipped through the bucket once per content, sha-checked on each VM
+  mini: {vms: 6, workers: 16}      # 120 questions, 20 a VM
+  full: {vms: 10, workers: 16}     # 399 questions, 40 a VM
+# Judged after the run, on the laptop: LongMemEval's own prompt (get_anscheck_prompt, adapters/longmemeval/judge.py),
+# its reply read as LongMemEval's evaluate_qa.py reads it ("yes" anywhere in it), and its one model call made by the
+# Codex CLI on the ChatGPT sign-in (adapters/longmemeval/codex_judge.py; `python -m evals judge longmemeval`, which
+# `remote watch` runs). In the run a row is pending and no judge model is called. DEVIATION: the official judge model
+# is GPT-4o (gpt-4o-2024-08-06), which the sign-in can't serve, so GPT-6.1 Sol judges. On test-1's recorded answers
+# (the 120 mini questions x 4 arms) it agrees with GPT-4o on 97.1% of 480 verdicts (Cohen's kappa 0.93), is 1.7-3.3
+# points more lenient per arm, mostly on preference questions, and moves no arm's difference from `none` by more than
+# 1.7 points (results/longmemeval/test-1/calibration/; the adapter README's "The judge"). Compare arms within one
+# judge, not with runs GPT-4o judged (test-1, pilot-4).
+judge: {kind: official LongMemEval prompt (get_anscheck_prompt), model: gpt-6.1-sol, via: codex, reasoning_effort: high,
+        official_model: gpt-4o-2024-08-06, passes: 1}
+retry: {on: infra, max_attempts: 3, rejudge: never}

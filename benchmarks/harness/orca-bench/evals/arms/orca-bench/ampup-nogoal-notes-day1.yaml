@@ -1,0 +1,28 @@
+name: ampup-nogoal-notes-day1
+kind: goal_blind
+levels: [1]
+description: >
+  ampup-nogoal-notes at an earlier point of experience (BRIEF-skills B): the same passage search and the same
+  notes-only rule, but the notes are memstore d449757's after it learned, one day at a time, from the first learn day
+  of each fold's practice runs (orca-bench/runs/ampup-curve-1: the neutral goal's pristine compiled store, the
+  table's practice-run payloads, `memstore advice` after each day), routed by Haiku 5.5 as the table's arms were, the
+  router's shortened keys repaired, and cut to the note by orca-bench/runs/ampup-split-1/split.py, a root-cause time
+  of the task's own that a note quotes masked (curve.py mask). A task routed to a situation with no note, or to a
+  procedure, gets no advice.
+build: {kind: workspace, spec: orca-bench/memstore, scope: org}
+serve:
+  gateway: orca-bench/runs/memstore-arm-1/kb/kb_proxy_memstore.py
+  mode: passages                              # 10 files, one passage each, as long as the openviking arm's answers
+  groups: bench
+  ranking: {recency: false, diverse: false}
+  port: 8787                                  # its own gateway, so each arm's log is its own
+  bin: orca-bench/runs/ampup-curve-1/kb/bin-ampup-nogoal-notes-day1
+  insert: orca-bench/runs/ampup-split-1/kb/kb_section_passages.md
+  host: kb.internal:host-gateway
+# One file per task, `<task>.md`, printed by get_advice. Pinned by sha256 (evals.specs.content_hash of the folder).
+advice:
+  kind: files
+  path: orca-bench/runs/ampup-curve-1/nogoal/day1/notes
+  sha256: d21c8fe14e521b4f4b8d28e1cb61ffb24864e2113badf1e4d5db41b5f5548199   # 132 files, the 132 mini tasks; 7 get no advice
+  command: get_advice
+  insert: orca-bench/runs/ampup-nogoal-1/get_advice.md

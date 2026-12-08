@@ -1,0 +1,34 @@
+name: openviking-runs
+benchmark: orca-bench
+system: openviking
+description: >
+  ORCA-bench's generic memory given the graded practice runs: the `openviking` arm's index of the 464-file corpus
+  (orca-bench/openviking-or, its pinned archive, not ingested again) plus the 454 graded practice runs memstore's advice
+  was learned from, each one document (the task, what the agent did, the report, the grader's verdict and reason, as
+  memstore recorded it) summarised by Claude Opus 5.5, memstore's learner, in one collection per day fold:
+  viking://resources/orca-runs-1 (238 runs, served to fold 1's scored tasks) and orca-runs-2 (216, fold 2's). It stores
+  and retrieves them; nothing is learned from their outcomes (evals/builds/openviking_runs_ingest.py).
+openviking:
+  version: 0.4.23
+  collection: viking://resources/orca-otel-corpus
+  runs: {orca-runs-1: 238, orca-runs-2: 216}
+  embedding: {provider: openai, model: openai/text-embedding-3-small, api_base: "https://openrouter.ai/api/v1",
+              dimension: 1536}
+  vlm: {provider: litellm, model: openrouter/anthropic/claude-opus-5.5}   # the runs' summaries, through claude -p
+  base: {spec: orca-bench/openviking-or, sha256: 2084128ff8337dbce9d767edcf864af0815c518ad456dc47c556def32ebd987a}
+workspace_archive:
+  url: ${EVALS_DURABLE_URL}/orca-bench/openviking-runs/ws-c04c43b3.tar.gz
+  sha256: c04c43b338c1c405eeae50604d2692d44e1721c09aaedaed0e543c8ee5a64482
+  bytes: 39396222
+sources:
+  runs_fold1: {manifest: orca-bench/runs/ampup-goal-1/runs/fold1.jsonl}
+  runs_fold2: {manifest: orca-bench/runs/ampup-goal-1/runs/fold2.jsonl}
+  folds: {manifest: orca-bench/runs/ampup-goal-1/split}
+cost:
+  model_calls:
+    - {model: openai/text-embedding-3-small, via: openrouter, calls: 2692, tokens_in: 124058, usd: 0.0025}
+  subscription: "Opus 5.5 summaries through claude -p on a second Claude Code account (ov-work/runs-index-shim.jsonl)"
+made_with: >
+  2026-11-04: python3 -m evals.builds.openviking_learned records orca-bench (the 454 runs as memstore recorded them),
+  then evals/builds/openviking_runs_ingest.py --base <openviking-or archive> --collection-prefix orca-runs
+  --collection-field fold, the VLM Opus 5.5 through evals/claude_shim.py; 679 s.

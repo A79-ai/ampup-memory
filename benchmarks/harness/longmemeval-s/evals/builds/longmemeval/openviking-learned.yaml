@@ -1,0 +1,50 @@
+name: openviking-learned
+benchmark: longmemeval
+system: openviking
+description: >
+  LongMemEval-S's generic memory with the practice runs AmpUp learned from: the pinned OpenViking workspace
+  (longmemeval/openviking: each mini question's sessions in viking://resources/lme-or/<question id>, never ingested
+  again) plus the account lme-dev, trained with OpenViking's own training framework on exactly the records AmpUp's
+  recorder posted for Haiku's 101 dev practice runs (evals/builds/openviking_learned_tau2_lme.py). The build is that
+  workspace, archived with its sha256.
+openviking:
+  version: 0.4.23
+  collection: viking://resources/lme-or   # the sessions, in account `default`, as longmemeval/openviking
+  questions: 120
+  sessions: 5768
+  embedding: {provider: openai, model: openai/text-embedding-3-small, api_base: "https://openrouter.ai/api/v1",
+              dimension: 1536}
+  vlm: {provider: litellm, model: openrouter/anthropic/claude-haiku-5.5}   # training's model; `find` calls none
+base: {build: longmemeval/openviking, id: 5e9e120cb62425ad,
+       archive: 9b4505f6f01ec93b7723fe468a51b3762b01e2ba42b17badbce0566f0add8628}
+sources:
+  runs: {manifest: evals/advice/longmemeval/ampup-goal-1/runs}
+  recorder: {manifest: evals/advice/longmemeval/ampup-goal-1/advice_runs.py}
+learned:   # what training left in the workspace (evals/builds/longmemeval/learned/: each experience as served, commits)
+  rollouts: 101
+  accounts:
+    1: {account: lme-dev, user: lme, uri: "viking://user/lme/memories/experiences", experiences: 21,
+        trained_on: evals/advice/longmemeval/ampup-goal-1/runs/fold1.jsonl}
+workspace_archive:
+  url: ${EVALS_DURABLE_URL}/longmemeval/openviking-learned/ws-16e9e977.tar.gz
+  sha256: 16e9e977775ca71eea62a20fec900768dafc90dbc1b38d4efd39fa273c578cf2
+cost:   # training, once (every call metered through a pass-through to OpenRouter: its charge per reply); the
+        # documents are the base build's, never paid for again; restoring calls no model
+  model_calls:
+    - {model: anthropic/claude-haiku-5.5, via: openrouter, calls: 177, tokens_in: 1296630, tokens_out: 170761,
+       usd_per_m: {in: 0.10, out: 0.50}, usd: 0.2150}
+    - {model: openai/text-embedding-3-small, via: openrouter, calls: 281, tokens_in: 209164, usd_per_m_in: 0.02,
+       usd: 0.0042}
+  usd: 0.22
+  usd_basis: OpenRouter's charge, metered per call (learned/usage.jsonl)
+made_with: >
+  2026-10-21 on the laptop (11:45-11:51 PDT): the base build's workspace restored (sha256 9b4505f6…) and copied, then
+  `python3 -m evals.builds.openviking_learned_tau2_lme train lme --ws <copy> --dir <dir> --concurrency 8 --chunk 32 --retries 3
+  --spend`: openviking-server 0.4.23 (server.agent_evolution.enabled, Claude Haiku 5.5 and text-embedding-3-small
+  through the meter), and evals/builds/openviking_train_tau2_lme.py under OpenViking's own Python committing the 101 rollouts
+  with OpenViking's SessionCommitPolicyTrainer into account lme-dev (user lme). 96 committed at once; 5 failed when
+  OpenViking's experience merge couldn't parse Haiku's reply ("create requires complete memory fields; missing:
+  supersedes") and committed on their first retry, with fresh session ids (so their trajectories are there twice;
+  only experiences are served). `ov wait` drained the queues. Then `finish lme`: the workspace archived as training
+  left it (sorted entries, owner 0, temp/upload left out: 269,571,562 bytes), served read-only, its 21 experiences
+  exported to learned/lme-dev/ and leak-scanned (learned/leaks.json).

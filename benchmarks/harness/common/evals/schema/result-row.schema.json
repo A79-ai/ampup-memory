@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/A79-ai/ampup-memory/benchmarks/harness/common/evals/schema/result-row.schema.json",
+  "title": "Result row",
+  "description": "One task, scored once, for one arm and one model. Rows live at results/<benchmark>/<group>/<arm>.jsonl; evals/results.py writes and validates them.",
+  "type": "object",
+  "required": ["benchmark", "split", "task", "unit", "arm", "model", "run", "session", "metrics"],
+  "additionalProperties": false,
+  "properties": {
+    "benchmark": {"type": "string", "description": "orca-bench, tau2-banking, longmemeval, dolphinbench, ..."},
+    "split": {"type": "string", "description": "The task set the task belongs to, e.g. test, dev, banking-97."},
+    "task": {"type": "string", "description": "The benchmark's own task id."},
+    "unit": {"type": "string", "description": "Resampling unit for the bootstrap: the task itself, or a group of tasks that aren't independent (an ORCA-bench incident)."},
+    "attrs": {"type": "object", "description": "Task attributes that tables filter on (tier, control, report39, ...)."},
+    "arm": {"type": "string", "description": "The memory setup. For imported results, the name the run used."},
+    "build": {"type": ["string", "null"], "description": "Memory build id (EV2); null for results imported from before builds were pinned."},
+    "model": {"type": "string", "description": "The agent's model, as the harness named it."},
+    "run": {"type": "integer", "description": "Repeat index of this task for this arm and model, from 0."},
+    "session": {"type": "string", "description": "The set of runs launched together. Comparisons across sessions are flagged."},
+    "metrics": {
+      "type": "object",
+      "description": "Outcome metrics by name. Null means no result (the row is left out of statistics for that metric).",
+      "additionalProperties": {"type": ["number", "null"]}
+    },
+    "grader": {"type": ["object", "null"], "description": "What graded the task: judge model, passes, verdicts, and a reference to the grader's output."},
+    "cost_usd": {"type": ["number", "null"]},
+    "tokens_in": {"type": ["integer", "null"]},
+    "tokens_out": {"type": ["integer", "null"]},
+    "steps": {"type": ["integer", "null"], "description": "Agent turns or tool calls, as the harness counts them."},
+    "latency_s": {"type": ["number", "null"], "description": "Wall time of the agent's work on the task."},
+    "error": {"type": ["string", "null"], "description": "What went wrong, if anything. A row with an error may still have metrics."},
+    "retries": {"type": "integer", "description": "Other attempts at this task for this arm that the row replaced."},
+    "trace": {"type": ["string", "null"], "description": "Path of the trace, from the repo root."},
+    "setup": {"type": ["object", "null"], "description": "Settings fixed for the whole run: effort, user simulator, retrieval config, backend."},
+    "source": {"type": ["object", "null"], "description": "Where the row came from: importer and path."}
+  }
+}

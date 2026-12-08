@@ -1,0 +1,25 @@
+{
+  "id": "dolphinbench",
+  "statement": "Act for one person as their assistant: when they ask for something to be sent, posted, scheduled, booked, ordered, written, updated or deployed, do it the way they have said it should be done (the right people, channel, place, date, values and wording) as of the request's date.",
+  "owner": "evals",
+  "status": "active",
+  "schema": {
+    "types": {},
+    "guidance": [
+      "A skill is one kind of thing this person asks their assistant to do: post or send an update, reply to someone, schedule or move a meeting, book travel, order food or coffee, write or update a document, review or ship a change. One situation per skill, named as the request would name it.",
+      "In each step keep the person's own choices exactly as they wrote them: the people (full name, email address, handle), the channel, venue, time, format, wording and numbers. Copy names and identifiers character for character.",
+      "A standing rule ('always', 'never', 'only', 'unless', 'from now on', 'by default') is a step or an edge case of the situation it governs, with its conditions and exceptions.",
+      "When the person changes a rule, a default or a fact, the later statement governs from its date: keep both with their dates and say which one applies now.",
+      "Turn relative dates ('next Friday', 'end of the month') into absolute dates from the message's date.",
+      "A fact a task depends on (who someone is, their address or account, a plan, a number) goes into the steps of the skill that needs it. Leave out what changes no action."
+    ]
+  },
+  "budget": {"read": 7500},
+  "compile": true,
+  "refs": {
+    "questions": "DolphinBench v1 (mem0ai/dolphinbench 81cb6f8): the 600 tests, 200 per persona",
+    "measure": "a test passes when every check on the agent's app calls passes (DolphinBench's tool_trace grader)",
+    "split": "evals/splits/dolphinbench/mini.txt (90), then all 600",
+    "written_from": "DolphinBench's docs/methodology.md and the apps' tool list, without reading its tests or facts"
+  }
+}

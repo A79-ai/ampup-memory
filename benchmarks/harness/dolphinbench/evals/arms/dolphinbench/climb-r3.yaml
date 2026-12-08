@@ -1,0 +1,16 @@
+name: climb-r3
+kind: goal_specific
+description: >
+  The advice climb's round 3: the aip arm plus advice learned (Claude Opus 5.5) pooled from 120 train runs: v0's
+  aip runs and round 2's (climb-r2-practice, which made different mistakes with round 2's notes). Each validation
+  test's note was routed once (get_advice, Claude Haiku 5.5) and is served before its first turn.
+build: {kind: goal, benchmark: dolphinbench, id: 69e797f228, goal: dolphinbench}
+serve:
+  tools: [get_advice, search_memory, get_episode]
+  prefetch: [get_advice, search_memory]
+  env: {MEMSTORE_ADVICE_ROUTE: openrouter}
+  notes: results/dolphinbench/climb-r3/advice/served
+  notes_sha256: e87de2811688fd9d3adb37091ced8d211540b5a736f8f77a83333ed5c8f4d755
+  instructions: >-
+    What {name} told you in earlier conversations is in your memory: the memstore tools. Search it whenever the
+    request may depend on something {name} said before.

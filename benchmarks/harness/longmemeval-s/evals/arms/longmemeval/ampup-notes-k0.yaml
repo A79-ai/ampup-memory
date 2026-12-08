@@ -1,0 +1,18 @@
+name: ampup-notes-k0
+kind: retrieval
+description: >
+  The 0-runs point of the AmpUp notes curve (evals/advice/longmemeval/ampup-curve-1, BRIEF-skills C), and the full
+  run's one cold arm (BRIEF-full.md: memstore search alone): the AmpUp arms' passage search, and the advice memstore's
+  notes-only rule serves before any practice run is recorded: no situation has a note, so every question is told "No
+  advice for this kind of question.", whatever the goal. Its search, budget and prompt are ampup-goal's.
+# The full store (every sealed question's sessions, passage-indexed, no facts): on the mini's questions it serves what
+# the mini's store, longmemeval/goal-blind, served (evals/advice/longmemeval/full-1/README.md). The curve session
+# (2026-10-22-mini-lme-skills-curve) read longmemeval/goal-blind and evals/advice/longmemeval/ampup-curve-1/k0/notes.
+build: {kind: workspace, spec: longmemeval/passages-full}
+# The best sessions first, each as its best-matching 1,500-character window, until 11,400 characters are shown (the
+# last window centred on its match and cut to fit), then in date order: the `openviking` arm's budget (APPLES.md 8).
+serve: {passages: 12, window_chars: 1500, chars: 11400}
+advice:
+  kind: files
+  path: evals/advice/longmemeval/full-1/k0/notes
+  sha256: 27b1ddb106befde14c88d9a0c3afe863f65ef24fd77a4e5dfb16601a81f8d812   # 399 files, the sealed questions; 399 get no advice

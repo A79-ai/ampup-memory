@@ -1,0 +1,33 @@
+name: openviking-runs
+benchmark: dolphinbench
+system: openviking
+description: >
+  DolphinBench's generic memory given the graded practice runs: the `openviking` build's index of each persona's
+  history (summaries by Haiku 5.5) plus, per persona, the same 60 graded practice runs round 4's advice was learned from
+  (results/dolphinbench/climb-r4/advice/runs/pooled.jsonl: 20 climb-train tests x 3 runs), each one document (the
+  request, what the agent did, the outcome, the grader's verdict and reason) summarised by Claude Opus 5.5, memstore's
+  learner, in viking://resources/dolphinbench-runs-<persona> (evals/builds/openviking_runs_ingest.py). It stores and
+  retrieves them; nothing is learned from their outcomes. No scored test is a practice test.
+openviking:
+  version: 0.4.23
+  collections: {alex: 58, morgan: 45, riley: 59}   # the history, as dolphinbench/openviking
+  runs: {alex: 60, morgan: 60, riley: 60}          # viking://resources/dolphinbench-runs-<persona>
+  embedding: {provider: openai, model: openai/text-embedding-3-small, api_base: "https://openrouter.ai/api/v1",
+              dimension: 1536}
+  # the runs' summaries: Opus 5.5 answered by claude -p (evals/claude_shim.py) under this OpenRouter model name
+  vlm: {provider: litellm, model: openrouter/anthropic/claude-opus-5.5}
+  base: {spec: dolphinbench/openviking, sha256: 5683bb36fb81c8e488ba3a9a71b592bd03531df9eee4c5962dd6d15c0452c7b7}
+workspace_archive:
+  url: ${EVALS_DURABLE_URL}/dolphinbench/openviking-runs/ws-80e86aa3.tar.gz   # upload pending
+  sha256: 80e86aa323e82a6241b86556e131ef51a3ef6c34bc7f97003767984e5796a5f6
+  bytes: 36634146
+sources:
+  runs: {manifest: results/dolphinbench/climb-r4/advice/runs/pooled.jsonl}
+cost:
+  model_calls:
+    - {model: openai/text-embedding-3-small, via: openrouter, calls: 850, tokens_in: 298693, usd: 0.006}
+  subscription: "Opus 5.5 summaries through claude -p, one shim for the three benchmarks' runs (ov-work/runs-index-shim.jsonl)"
+made_with: >
+  2026-11-04: evals/builds/openviking_runs_ingest.py --base <dolphinbench/openviking archive> --collection-prefix
+  dolphinbench-runs --collection-field fold, the VLM Opus 5.5 through evals/claude_shim.py on a second Claude Code
+  account; 553 s.

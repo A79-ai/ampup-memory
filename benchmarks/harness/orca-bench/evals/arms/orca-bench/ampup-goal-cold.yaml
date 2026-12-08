@@ -1,0 +1,29 @@
+name: ampup-goal-cold
+kind: goal_specific
+levels: [1, 3]
+description: >
+  Search plus compiled procedures only (k = 0, evals/advice/GOAL-EXPERIMENTS.md E1): ampup-goal-passages's search
+  half exactly (memstore `find: passages` over the same store, the 10 best files with one passage each), plus
+  get_advice printing what memstore's router chose for the task among the procedures compiled for the on-call goal (oncall)
+  alone, with no runs and no learned note: the pristine compiled store of ampup-goal-1, routed cold by Haiku 5.5
+  (MEMSTORE_ADVICE_EVIDENCE=0), the router's shortened keys repaired (orca-bench/runs/ampup-cold-1/README.md).
+  Against ampup-goal-passages it is the learned notes and their routing; against the other cold arm, the goal alone.
+build: {kind: workspace, spec: orca-bench/memstore, scope: org}
+serve:
+  gateway: orca-bench/runs/memstore-arm-1/kb/kb_proxy_memstore.py
+  mode: passages                              # 10 files, one passage each, as long as the openviking arm's answers
+  groups: bench
+  ranking: {recency: false, diverse: false}
+  port: 8777                                  # its own gateway, so each arm's log is its own
+  bin: orca-bench/runs/ampup-cold-1/kb/bin-ampup-goal-cold
+  insert: orca-bench/runs/ampup-split-1/kb/kb_section_passages.md
+  host: kb.internal:host-gateway
+# One file per task, `<task>.md`, printed by get_advice: what memstore's POST /advice answered for the task's
+# question on the compiled store with no runs, starting `Situation: \`skill:<goal>/<slug>\``, or the no-advice answer.
+# Pinned by sha256 (evals.specs.content_hash of the folder).
+advice:
+  kind: files
+  path: orca-bench/runs/ampup-cold-1/goal/served
+  sha256: e8665ff2756785bc6e00e18b60994192a50c0f618f186a19d073f96f45069478   # 293 files, every task: 0 without advice; 22 of the router's shortened keys repaired
+  command: get_advice
+  insert: orca-bench/runs/ampup-goal-1/get_advice.md   # the same delivery as every AmpUp arm

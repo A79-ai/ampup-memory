@@ -1,0 +1,42 @@
+name: dolphinbench
+description: >
+  DolphinBench (mem0, dolphinbench.ai, arXiv 2609.24971): an assistant acting for one user through simulated
+  email, Slack, calendar, CRM and other apps, on 600 requests that need something the user's history
+  established. Three personas, about 500k tokens of dated user messages each (13,539 messages); 200 tests each.
+  A test passes only if every check on the app calls the agent made passes.
+adapter: dolphinbench   # evals/adapters/dolphinbench: Codex CLI as the harness, DolphinBench's own apps and grader
+dataset:
+  repo: https://github.com/mem0ai/dolphinbench.git   # not committed: `python3 -m evals.adapters.dolphinbench fetch`
+  commit: 81cb6f8405b40a9e76089cef650806a80af06ea2
+  manifest_sha256: 40107f293243a6cb3941c16e75ce2e3495ed31c68a1015b8537efeb8dfec2ae9
+tasks:
+  ids: evals/splits/dolphinbench/all.txt      # <persona>-<test id>, 200 per persona
+  splits:
+    mini: evals/splits/dolphinbench/mini.txt  # 30 per persona, drawn once with a fixed seed (the adapter's mini())
+    smoke: evals/splits/dolphinbench/smoke.txt  # each persona's test 001
+    # The advice climb's split (evals/adapters/dolphinbench/climb.py): 20/20/160 per persona, no fact or source
+    # message in two parts. Advice is learned on train, versions kept on validation, the best scored once on test.
+    climb-train: evals/splits/dolphinbench/climb-train.txt
+    climb-val: evals/splits/dolphinbench/climb-val.txt
+    climb-test: evals/splits/dolphinbench/climb-test.txt
+    climb-test-check: evals/splits/dolphinbench/climb-test-check.txt   # 30 a persona of climb-test, run first
+    climb-test-rest: evals/splits/dolphinbench/climb-test-rest.txt     # the other 390, run after the check
+    climb-test-notes-rest: evals/splits/dolphinbench/climb-test-notes-rest.txt   # the 480 less the 166 cost-notes-test-480 scored before the disk filled
+    mini-climb-heldout: evals/splits/dolphinbench/mini-climb-heldout.txt   # the mini less its 8 climb-train tests
+    climb-smoke: evals/splits/dolphinbench/climb-smoke.txt   # 2 validation tests with a note: a version's plumbing only
+  sealed: {split: all, n: 600, sha256: bd94d8226a911ffb37778372113bdfca3c53c73e52ca225720cb9b047aeff44f}
+sources: each persona's history (registry/personas/<persona>/life_sim.yaml), one memstore team scope per persona
+unit: task
+metrics: {primary: passed, also: [checks_passed]}
+baseline: files       # the agent with the persona's whole history as files and no memory
+sizes:
+  mini: {split: mini, runs: 1}    # 90 tests; MDE about 13-15 points
+  full: {split: all, runs: 1}     # all 600
+judge:
+  kind: DolphinBench's own grader (graders/mechanical.py), semantic checks by its LLM judge
+  # DolphinBench's judge is gpt-5.6-sol. On the ChatGPT sign-in it hit its limit (429) after a few hundred calls,
+  # so GPT-6 Sol grades instead: the grader's prompts and effort are unchanged, only the model differs.
+  model: gpt-6-sol
+  reasoning_effort: medium
+  dolphinbench_judge: gpt-5.6-sol
+retry: {on: infra, max_attempts: 3, rejudge: never}

@@ -1,0 +1,16 @@
+name: openviking
+kind: goal_blind
+description: >
+  Generic memory: OpenViking's search over the same 1,006 historical cases, one collection with a folder per
+  repository, ingested through OpenRouter (Claude Haiku 5.5 summaries, text-embedding-3-small;
+  swe-context-bench/openviking). `find` is kept to the task's repository's folder; a case is read in full. Same
+  gateway and tools as the memstore arm, so only the memory system differs.
+memory: true
+memory_protocol: cases-v1
+build: {kind: openviking, spec: swe-context-bench/openviking}
+serve:
+  gateway: evals/adapters/drivers/swe_memory_gateway.py
+  url: http://host.docker.internal:9500/openviking/mcp
+  preflight_url: http://127.0.0.1:9500/openviking/build
+  token_file: swe-context-bench/.cache/gateway-openviking-token
+  search: {pool: 20}

@@ -1,0 +1,14 @@
+{
+ "name": "goal",
+ "base": "evals/advice/tau2-banking/ampup-goal-1",
+ "rewards": "grader",
+ "sample": null,
+ "seed": 20261021,
+ "cold": true,
+ "router_repair": true,
+ "judge_model": null,
+ "judge_only": false,
+ "goal_file": null,
+ "created": "2026-10-22",
+ "note": "\u03c4\u00b2 ampup-goal-cold: search plus the goal-compiled procedures only (k = 0), router repaired, routed by Haiku 5.5 through claude -p (evals/claude_shim.py)"
+}

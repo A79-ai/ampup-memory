@@ -1,0 +1,32 @@
+{
+  "id": "longmemeval",
+  "statement": "Remember a user across about 50 sessions: answer what they said, preferred, did and changed, as of the question's date.",
+  "owner": "evals",
+  "status": "active",
+  "schema": {
+    "types": {
+      "topic": {"description": "The specific thing a fact is about, in 1-4 words, with the same name for the same thing in every session: the user, the user's car, yoga class, sister Emma, the Seoul trip.", "predicates": {
+        "user_fact": {"type": "text", "card": "many", "description": "A fact about the user: work, education, family, pets, possessions, places, health, numbers; with its specifics"},
+        "preference": {"type": "text", "card": "many", "description": "What the user likes, dislikes, wants, avoids, or their habits and goals"},
+        "event": {"type": "text", "card": "many", "description": "Something the user did, bought, attended or plans, with the absolute date if known"},
+        "assistant_said": {"type": "text", "card": "many", "description": "A specific answer, recommendation, list or number the assistant gave, with its specifics"},
+        "update": {"type": "text", "card": "many", "description": "Something that changed from before (moved, switched, a new count): the new state and, if stated, the old one"}}}
+    },
+    "guidance": [
+      "Only claims the session states outright. No guesses.",
+      "Turn relative dates ('yesterday', 'last month') into absolute ones using the session's date.",
+      "Keep each value short, but keep the exact specifics: names, titles, numbers, quantities, places and dates.",
+      "Put first the facts the user is most likely to ask about later.",
+      "An update closes the fact it replaces, kept and marked no longer true: the answer is the newest value as of the question's date.",
+      "Keep the session date on every fact; questions ask in which order, how long ago and what changed."
+    ]
+  },
+  "budget": {
+    "read": 5000
+  },
+  "refs": {
+    "questions": "LongMemEval-S, the 399 sealed test questions",
+    "measure": "the official judge's correct",
+    "split": "sealed test"
+  }
+}

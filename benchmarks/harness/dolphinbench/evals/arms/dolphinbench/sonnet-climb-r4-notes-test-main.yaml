@@ -1,0 +1,24 @@
+name: sonnet-climb-r4-notes-test-main
+kind: goal_specific
+description: >
+  Sonnet 5.5's own advice climb, round 4, on the 480 test tests: notes learned (Claude Opus 5.5) pooled from 180
+  Sonnet train runs (v0's aip runs and rounds 2 and 3's practice runs, sonnet-climb.sh), served exactly as Haiku's
+  climb-r4-notes-test-main serves Haiku's: round 4's note and the aip build's facts on memstore main (92e9882 plus
+  #267, built at 98fa0218d), without get_advice, every search asked from the test's own date. The notes were routed
+  to the 480 (Claude Haiku 5.5) with main's router from a copy of round 4's learned store. The prefetched facts say
+  when each was stated (serve.dated_facts), and the instructions say a first-person statement in memory is the
+  persona's.
+build: {kind: goal, benchmark: dolphinbench, id: 69e797f228, goal: dolphinbench}
+serve:
+  tools: [search_memory, get_episode]
+  prefetch: [search_memory]
+  env: {MEMSTORE_ADVICE_ROUTE: "off"}
+  as_of: task
+  dated_facts: true
+  notes: results/dolphinbench/sonnet-climb-r4-test480-main/advice/served
+  notes_sha256: 0bbd98e6bc430f66ad799272939e88ff4064d0835d0e8fd0d822508ba36643ec
+  instructions: >-
+    What {name} told you in earlier conversations is in your memory: the memstore tools. Search it whenever the
+    request may depend on something {name} said before. Memory keeps {name}'s own words: a first-person statement
+    in it ("I decided", "I'm co-leading"), or one memory credits to "the author", is {name}'s, so name {name} when
+    you report it.

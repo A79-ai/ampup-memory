@@ -1,0 +1,5 @@
+#!/bin/sh
+# Search the memory about this system: passages, with the file each comes from.
+# Arm: ampup-nogoal-notes-day1 (memstore passage search, beside get_advice: notes only, learned from the first learn day). Each arm's scripts differ in size, so Docker's build cache can't mix them up.
+if [ $# -eq 0 ]; then echo 'usage: kb_search "<what you are looking for>"' >&2; exit 2; fi
+curl -sS -m 120 --retry 4 --retry-connrefused --retry-delay 2 --get --data-urlencode "q=$*" http://kb.internal:8787/search

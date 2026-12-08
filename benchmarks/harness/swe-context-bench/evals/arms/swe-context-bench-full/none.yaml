@@ -1,0 +1,4 @@
+name: none
+kind: none
+description: Codex with the issue and history-free repository; no past-task memory.
+memory: false

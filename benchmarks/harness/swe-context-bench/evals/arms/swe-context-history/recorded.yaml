@@ -1,0 +1,6 @@
+name: recorded
+kind: none
+description: >
+  The recorded historical attempts themselves (results/swe-context-history/full-v5): Codex 0.161.0 with GPT-6 Luna at
+  medium, 900 s, no memory, one per historical task. Nothing runs again; each saved patch is graded.
+memory: false

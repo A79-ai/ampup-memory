@@ -1,0 +1,41 @@
+name: openviking
+benchmark: orca-bench
+system: openviking
+description: >
+  ORCA-bench's OpenViking arm: the same 464-file corpus as one OpenViking collection. OpenViking writes an
+  LLM summary of every file and folder and searches by their embeddings, so indexing the corpus again gives
+  another index. The build is the workspace the recorded run searched, archived with its sha256; a
+  re-ingest is a different build.
+openviking:
+  version: 0.4.23
+  collection: viking://resources/orca-otel-corpus
+  embedding: {provider: openai, model: text-embedding-3-small, dimension: 1536}   # queries are embedded too
+workspace_archive:
+  url: ${EVALS_DURABLE_URL}/orca-bench/openviking-arm-1/ws-9a68336d.tar.gz
+  sha256: 9a68336d67985b1189dc1df7701b96f9a27f0686839b38e8bfedfaa9fdeaf679
+sources:
+  corpus:
+    kind: orca-corpus
+    manifest: orca-bench/runs/openviking-arm-1/kb/corpus_manifest.tsv
+made_with: >
+  orca-bench/runs/openviking-arm-1/kb/build_corpus.py, then `ov add-resource <corpus>
+  --to viking://resources/orca-otel-corpus --wait` on OpenViking 0.4.23, summaries from gpt-5.6-terra,
+  embeddings from text-embedding-3-small (orca-bench/runs/openviking-arm-1/README.md)
+recorded: openviking-arm-1, 2026-10-14; the workspace was copied from the bench VM's kb/ws on 2026-10-15
+# Its summaries and embeddings were made by calling OpenAI directly, so no run reads it (evals/keys.py check_arms). It is
+# kept to restore and replay against the recorded run, which serve it through OpenRouter (evals/builds/openviking.py).
+recorded_only: >
+  openviking-arm-1's index, summarised by GPT-5.6 Terra and embedded by OpenAI's API, both called directly; the
+  openviking arm reads orca-bench/openviking-or, the same corpus ingested through OpenRouter
+cost:   # making the index, once, outside this repo; restoring it calls no model
+  calls_models: true
+  model_calls:
+    - {model: gpt-5.6-terra, role: summaries}
+    - {model: text-embedding-3-small, role: embeddings}
+  usd: null
+  basis: "made by openviking-arm-1 on the bench VM, not metered (orca-bench/runs/openviking-arm-1/README.md)"
+replay:
+  - arm: openviking
+    kind: orca-openviking-gateway
+    gateway: orca-bench/runs/openviking-arm-1/kb/kb_proxy.py
+    log: orca-bench/runs/openviking-arm-1/kb/requests.jsonl

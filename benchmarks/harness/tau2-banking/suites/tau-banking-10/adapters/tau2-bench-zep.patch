@@ -1,0 +1,227 @@
+diff --git a/data/tau2/domains/banking_knowledge/prompts/classic_rag_zep_no_grep.md b/data/tau2/domains/banking_knowledge/prompts/classic_rag_zep_no_grep.md
+new file mode 100644
+index 0000000..56e04ae
+--- /dev/null
++++ b/data/tau2/domains/banking_knowledge/prompts/classic_rag_zep_no_grep.md
+@@ -0,0 +1,5 @@
++{{component:policy_header}}
++
++**Search the knowledge base** for relevant information when appropriate using the provided `KB_search` tool (uses Zep hybrid semantic + BM25 search with a cross-encoder reranker).
++
++{{component:additional_instructions}}
+diff --git a/pyproject.toml b/pyproject.toml
+index 050282c..eab1eea 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -63,6 +63,8 @@ voice = [
+ knowledge = [
+     "rank-bm25>=0.2.2",
+     "openai>=1.0.0",
++    "zep-cloud>=3.30.0",
++    "websockets>=15.0.1",
+ ]
+ gym = [
+     "gymnasium>=1.2.2",
+diff --git a/scripts/zep_ingest.py b/scripts/zep_ingest.py
+new file mode 100644
+index 0000000..3a95814
+--- /dev/null
++++ b/scripts/zep_ingest.py
+@@ -0,0 +1,64 @@
++"""Ingest the banking_knowledge KB into a Zep graph: one episode per doc.
++
++Usage: ZEP_API_KEY=... uv run python scripts/zep_ingest.py
++Idempotent: skips doc_ids already present. Blocks until every episode is processed.
++"""
++
++import glob
++import json
++import os
++import time
++
++from zep_cloud.client import Zep
++from zep_cloud.core.api_error import ApiError
++
++GRAPH_ID = os.environ.get("ZEP_GRAPH_ID", "tau-banking-kb")
++DOCS = "data/tau2/domains/banking_knowledge/documents/*.json"
++
++client = Zep(api_key=os.environ["ZEP_API_KEY"])
++try:
++    client.graph.create(graph_id=GRAPH_ID, name="tau-bench banking KB")
++except Exception as e:  # already exists
++    print("graph create:", str(e)[:120])
++
++
++def episodes():
++    return client.graph.episode.get_by_graph_id(GRAPH_ID, lastn=2000).episodes or []
++
++
++have = {(e.metadata or {}).get("doc_id") for e in episodes()}
++docs = [json.load(open(f)) for f in sorted(glob.glob(DOCS))]
++todo = [d for d in docs if d["id"] not in have]
++print(f"{len(docs)} docs, {len(have)} already ingested, adding {len(todo)}")
++
++
++def add(**kw):
++    while True:
++        try:
++            return client.graph.add(**kw)
++        except ApiError as e:
++            if e.status_code != 429:
++                raise
++            wait = int((e.headers or {}).get("retry-after", 30))
++            print(f"  rate limited, sleeping {wait}s")
++            time.sleep(wait)
++
++
++for i, d in enumerate(todo, 1):
++    add(
++        graph_id=GRAPH_ID,
++        type="text",
++        data=f"# {d['title']}\n\n{d['content']}",
++        source_description="banking knowledge base document",
++        metadata={"doc_id": d["id"], "title": d["title"]},
++    )
++    if i % 50 == 0:
++        print(f"  added {i}/{len(todo)}")
++
++while True:
++    eps = episodes()
++    done = sum(1 for e in eps if e.processed)
++    print(f"processed {done}/{len(eps)} (need {len(docs)})")
++    if len(eps) >= len(docs) and done == len(eps):
++        break
++    time.sleep(30)
+diff --git a/src/tau2/config.py b/src/tau2/config.py
+index c285d64..7f36116 100644
+--- a/src/tau2/config.py
++++ b/src/tau2/config.py
+@@ -21,11 +21,11 @@ DEFAULT_LLM_TEMPERATURE_USER = 0.0
+ DEFAULT_LLM_ARGS_AGENT = {"temperature": DEFAULT_LLM_TEMPERATURE_AGENT}
+ DEFAULT_LLM_ARGS_USER = {"temperature": DEFAULT_LLM_TEMPERATURE_USER}
+ 
+-DEFAULT_LLM_NL_ASSERTIONS = "gpt-4.1-2025-04-14"
++DEFAULT_LLM_NL_ASSERTIONS = "openrouter/openai/gpt-4.1"
+ DEFAULT_LLM_NL_ASSERTIONS_TEMPERATURE = 0.0
+ DEFAULT_LLM_NL_ASSERTIONS_ARGS = {"temperature": DEFAULT_LLM_NL_ASSERTIONS_TEMPERATURE}
+ 
+-DEFAULT_LLM_ENV_INTERFACE = "gpt-4.1-2025-04-14"
++DEFAULT_LLM_ENV_INTERFACE = "openrouter/openai/gpt-4.1"
+ DEFAULT_LLM_ENV_INTERFACE_TEMPERATURE = 0.0
+ DEFAULT_LLM_ENV_INTERFACE_ARGS = {"temperature": DEFAULT_LLM_ENV_INTERFACE_TEMPERATURE}
+ 
+diff --git a/src/tau2/domains/banking_knowledge/retrieval.py b/src/tau2/domains/banking_knowledge/retrieval.py
+index f727fa2..60b2cd4 100644
+--- a/src/tau2/domains/banking_knowledge/retrieval.py
++++ b/src/tau2/domains/banking_knowledge/retrieval.py
+@@ -298,7 +298,7 @@ PromptBuilder = Callable[[Path, KnowledgeBase, Optional["Task"]], str]
+ class PipelineSpec:
+     """Specification for a KB_search pipeline."""
+ 
+-    type: Literal["embedding", "bm25"]
++    type: Literal["embedding", "bm25", "zep"]
+     embedder_type: Optional[str] = None  # e.g. "openrouter"
+     embedder_model: Optional[str] = None  # e.g. "qwen3-embedding-8b"
+     top_k: int = 10
+@@ -573,6 +573,13 @@ RETRIEVAL_VARIANTS: Dict[str, RetrievalVariant] = {
+         kb_search=PipelineSpec(type="bm25", reranker=True),
+         supports_top_k=True,
+     ),
++    "zep": RetrievalVariant(
++        name="zep",
++        prompt_template=PROMPTS_DIR / "classic_rag_zep_no_grep.md",
++        build_prompt=standard_prompt,
++        kb_search=PipelineSpec(type="zep"),
++        supports_top_k=True,
++    ),
+     "grep_only": RetrievalVariant(
+         name="grep_only",
+         prompt_template=PROMPTS_DIR / "grep_only.md",
+@@ -716,6 +723,19 @@ def _create_kb_pipeline(
+             top_k=spec.top_k,
+             postprocessors=postprocessors,
+         )
++    elif spec.type == "zep":
++        from tau2.knowledge.pipeline import RetrievalPipeline
++
++        pipeline = RetrievalPipeline(
++            {
++                "document_preprocessors": [],
++                "input_preprocessors": [],
++                "retriever": {"type": "zep", "params": {"top_k": spec.top_k}},
++                "postprocessors": postprocessors or [],
++            }
++        )
++        pipeline.index_documents(get_or_create_docs(knowledge_base))
++        return pipeline
+     else:
+         raise ValueError(f"Unknown pipeline type: {spec.type!r}")
+ 
+diff --git a/src/tau2/knowledge/retrievers/__init__.py b/src/tau2/knowledge/retrievers/__init__.py
+index a102abd..9a3d4d8 100644
+--- a/src/tau2/knowledge/retrievers/__init__.py
++++ b/src/tau2/knowledge/retrievers/__init__.py
+@@ -2,10 +2,12 @@ from tau2.knowledge.retrievers.base import BaseRetriever
+ from tau2.knowledge.retrievers.bm25_retriever import BM25Retriever
+ from tau2.knowledge.retrievers.cosine_retriever import CosineRetriever
+ from tau2.knowledge.retrievers.grep_retriever import GrepRetriever
++from tau2.knowledge.retrievers.zep_retriever import ZepRetriever
+ 
+ __all__ = [
+     "BaseRetriever",
+     "BM25Retriever",
+     "CosineRetriever",
+     "GrepRetriever",
++    "ZepRetriever",
+ ]
+diff --git a/src/tau2/knowledge/retrievers/zep_retriever.py b/src/tau2/knowledge/retrievers/zep_retriever.py
+new file mode 100644
+index 0000000..e50134c
+--- /dev/null
++++ b/src/tau2/knowledge/retrievers/zep_retriever.py
+@@ -0,0 +1,45 @@
++import os
++from typing import Any, Dict, List, Tuple
++
++from tau2.knowledge.registry import register_retriever
++from tau2.knowledge.retrievers.base import BaseRetriever
++
++ZEP_GRAPH_ID = os.environ.get("ZEP_GRAPH_ID", "tau-banking-kb")
++
++
++@register_retriever("zep")
++class ZepRetriever(BaseRetriever):
++    """Ranks KB docs with Zep episode search; each episode is one doc (metadata.doc_id).
++
++    Raw doc text is returned by the pipeline, not Zep's extracted facts, so exact
++    figures (APYs, fees, steps) survive. Ingest with scripts/zep_ingest.py first.
++    """
++
++    def __init__(self, query_key: str = "query", top_k: int = 10, **kwargs):
++        super().__init__(query_key=query_key, top_k=top_k, **kwargs)
++        from zep_cloud.client import Zep
++
++        self.query_key = query_key
++        self.top_k = top_k
++        self.client = Zep(api_key=os.environ["ZEP_API_KEY"])
++
++    def retrieve(
++        self, input_data: Dict[str, Any], state: Dict[str, Any]
++    ) -> List[Tuple[str, float]]:
++        query = input_data.get(self.query_key)
++        if not query or not query.strip():
++            return []
++        res = self.client.graph.search(
++            graph_id=ZEP_GRAPH_ID,
++            query=query[:400],  # Zep caps query length
++            scope="episodes",
++            reranker="cross_encoder",
++            limit=self.top_k,
++        )
++        out, seen = [], set()
++        for ep in res.episodes or []:
++            doc_id = (ep.metadata or {}).get("doc_id")
++            if doc_id and doc_id not in seen:
++                seen.add(doc_id)
++                out.append((doc_id, float(ep.score or ep.relevance or 0.0)))
++        return out

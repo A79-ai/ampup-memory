@@ -1,0 +1,3777 @@
+{
+"003c01ccc301d321": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-02-hard",
+"tier": "medium"
+},
+"00f1ed66bed187cc": {
+"control": true,
+"qid": "d4-d3dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"012b090e03561719": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-00-hard",
+"tier": "medium"
+},
+"017d56ad7ab64e7d": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"01b0fb63038a7e95": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"027219673b6651d8": {
+"control": true,
+"qid": "d5-d4dep-cartFailure-on-03-easy",
+"tier": "easy"
+},
+"028addf4cba1a9fd": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-univ00-universal",
+"tier": "hard"
+},
+"032b3bef243e177f": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"04118f9b8bac73fb": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"0435b211da31eba8": {
+"control": false,
+"qid": "d5-ic2-loadGeneratorFloodHomepage-on-01-hard",
+"tier": "medium"
+},
+"044cfd219942f595": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"0453e0a24c74aeed": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-univ00-universal",
+"tier": "hard"
+},
+"04669238ff372b96": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-00-hard",
+"tier": "medium"
+},
+"04993a7bb1f891b1": {
+"control": true,
+"qid": "d4-cc2-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"04ecdc9dafcf4a4b": {
+"control": true,
+"qid": "d3-ic1-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"05216f608f940a48": {
+"control": false,
+"qid": "d1-i2-adFailure-on-01-hard",
+"tier": "medium"
+},
+"05c28061a8de6033": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"062fd23da44fb919": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-univ00-universal",
+"tier": "hard"
+},
+"064fbaf753846fb3": {
+"control": false,
+"qid": "d6-big-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"06ff1d74dd280058": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-univ00-universal",
+"tier": "hard"
+},
+"0759640d6b82d83b": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-08-easy",
+"tier": "easy"
+},
+"07adcc56023eab00": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"07b5647f674e3e80": {
+"control": false,
+"qid": "d4-cc2-adHighCpu-on-univ00-universal",
+"tier": "hard"
+},
+"081213a986e7267a": {
+"control": true,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-univ00-universal",
+"tier": "hard"
+},
+"0849e477b2204be8": {
+"control": false,
+"qid": "d6-big-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"090706b58f7585c6": {
+"control": true,
+"qid": "d3-ic1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"090791badf30c8e7": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-01-hard",
+"tier": "medium"
+},
+"0917c64e0798e7ce": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"095892d82524f666": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-00-hard",
+"tier": "medium"
+},
+"097d246486d40761": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"0992564c55ed9682": {
+"control": true,
+"qid": "d5-ic2-imageSlowLoad-on-03-easy",
+"tier": "easy"
+},
+"0a3995c855d2f771": {
+"control": true,
+"qid": "d4-cc2-adHighCpu-on-03-easy",
+"tier": "easy"
+},
+"0a3cc054157eb44e": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"0a68b947a557cd3a": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-04-easy",
+"tier": "easy"
+},
+"0ad1264c098a14d2": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"0b11ad211fa1ca56": {
+"control": true,
+"qid": "d2-d1dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"0b4a97abdc07b088": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"0b4fa349e4cadb1f": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"0bd16bf8217204b6": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-01-hard",
+"tier": "medium"
+},
+"0bd478eb7dfe0bbe": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"0c0e2f6901a36a7f": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"0cb6548585750bd9": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"0f71d32208069324": {
+"control": false,
+"qid": "d5-d4dep-cartFailure-on-03-easy",
+"tier": "easy"
+},
+"10591c0162f7c35b": {
+"control": true,
+"qid": "d5-d4dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"10610e48c31558eb": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"112b6f2f2ee1774c": {
+"control": false,
+"qid": "d1-i2-adFailure-on-03-easy",
+"tier": "easy"
+},
+"113530b95428c04d": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"11c5624ad95bf952": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-00-hard",
+"tier": "medium"
+},
+"126fdff4057e12b2": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"131beeab761d636f": {
+"control": false,
+"qid": "d6-big-cartFailure-on-univ00-universal",
+"tier": "hard"
+},
+"13492317719d937b": {
+"control": true,
+"qid": "d2-d1dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"136c344ce2c9c661": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"137aa09d9d958ab5": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"13fdbcbdcb7dbb78": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-04-easy",
+"tier": "easy"
+},
+"140757f04b9a9f8c": {
+"control": true,
+"qid": "d5-ic2-imageSlowLoad-on-03-easy",
+"tier": "easy"
+},
+"142c039321201845": {
+"control": true,
+"qid": "d6-big-productCatalogFailure-on-05-easy",
+"tier": "easy"
+},
+"14d0b57e3d0667f5": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-01-hard",
+"tier": "medium"
+},
+"14d231d7fe24c9e1": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"14e6195d84ace82d": {
+"control": false,
+"qid": "d1-i2-adFailure-on-01-hard",
+"tier": "medium"
+},
+"152ce82d3b815d4e": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"15c7cf239f13dafa": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-04-easy",
+"tier": "easy"
+},
+"163095103f24077a": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"163ae4f54798d72d": {
+"control": true,
+"qid": "d2-d1dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"16d4bbc43b641824": {
+"control": false,
+"qid": "d1-i2-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"16fdbbe1ba664568": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"176d51a284b486fc": {
+"control": true,
+"qid": "d1-c1-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"18a01a653c6461ec": {
+"control": false,
+"qid": "d6-big-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"1a9a41a9e41cd4f8": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"1b8ef2c9d2b1f6f7": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-01-hard",
+"tier": "medium"
+},
+"1c59e959b6d5045b": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"1c5dd99099b19275": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"1c65c899764cddbb": {
+"control": true,
+"qid": "d6-big-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"1d0c8746b31dc3f0": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-02-hard",
+"tier": "medium"
+},
+"1d3432265fe561bf": {
+"control": false,
+"qid": "d6-big-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"1da050c79305a022": {
+"control": true,
+"qid": "d2-d1dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"1da2964241f84181": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-01-hard",
+"tier": "medium"
+},
+"1dafc1c7a20c89a4": {
+"control": true,
+"qid": "d4-cc2-adHighCpu-on-univ00-universal",
+"tier": "hard"
+},
+"1e0728bc51238c41": {
+"control": false,
+"qid": "d3-d2dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"1ee0d879acda3a52": {
+"control": true,
+"qid": "d1-i2-adFailure-on-01-hard",
+"tier": "medium"
+},
+"20727a279a7cd8fb": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-01-hard",
+"tier": "medium"
+},
+"20840baf002981ab": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"209553a0586c9a52": {
+"control": true,
+"qid": "d6-big-recommendationCacheFailure-on-01-hard",
+"tier": "medium"
+},
+"21fb76e0646ef944": {
+"control": true,
+"qid": "d5-ic2-loadGeneratorFloodHomepage-on-01-hard",
+"tier": "medium"
+},
+"2258fae96908c2e3": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-03-easy",
+"tier": "easy"
+},
+"22f0b19bb80cbb1a": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-03-easy",
+"tier": "easy"
+},
+"231c16b47462b87c": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"23c5cb27fee69d1e": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-00-hard",
+"tier": "medium"
+},
+"240eefb7cfecc7f5": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"2442b670e3e6e1ca": {
+"control": true,
+"qid": "d2-d1dep-paymentFailure-10%-04-easy",
+"tier": "easy"
+},
+"246f9b18e1db811c": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-00-hard",
+"tier": "medium"
+},
+"2497ec313141f45e": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-02-hard",
+"tier": "medium"
+},
+"24a71c2d2575ab33": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"24ac224bed16b628": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"24c6eca23a23aabe": {
+"control": true,
+"qid": "d6-big-cartFailure-on-univ00-universal",
+"tier": "hard"
+},
+"24f0566d90ffac05": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"2508e406a045a476": {
+"control": false,
+"qid": "d6-big-cartFailure-on-univ00-universal",
+"tier": "hard"
+},
+"2511170e47968cba": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"2537958fea6a7aab": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"25463b885fbb6a2c": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"254aa1ad20516912": {
+"control": true,
+"qid": "d2-cc1-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"2567e10a8c58b46c": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"25fd738827ee7cc9": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"260497c50c59e055": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"2606b3effc33e512": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"261f555e9ecb1078": {
+"control": false,
+"qid": "d1-i2-adFailure-on-03-easy",
+"tier": "easy"
+},
+"275044997538cae5": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"278da1e3033bbb22": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-04-easy",
+"tier": "easy"
+},
+"28481a622833d4cc": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"284ae5fb449cc543": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"288f0f34df9767dc": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"29776e4553654bd2": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-02-hard",
+"tier": "medium"
+},
+"2998637d9823da81": {
+"control": false,
+"qid": "d6-big-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"29e12786c0c25d81": {
+"control": true,
+"qid": "d3-d2dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"2b4a4c50d7169601": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"2ba4d4baf5ecc3ba": {
+"control": false,
+"qid": "d5-d4dep-cartFailure-on-03-easy",
+"tier": "easy"
+},
+"2bb6e089cab7dfe2": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-03-easy",
+"tier": "easy"
+},
+"2bed1742f89f0660": {
+"control": true,
+"qid": "d5-d4dep-paymentUnreachable-on-03-easy",
+"tier": "easy"
+},
+"2c1838a8951178c9": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"2c20e87cb7001f9c": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-00-hard",
+"tier": "medium"
+},
+"2cc6c0eb12ac965d": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-01-hard",
+"tier": "medium"
+},
+"2d3f85c283a416e0": {
+"control": true,
+"qid": "d4-cc2-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"2d46b7caf3c842a9": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-04-easy",
+"tier": "easy"
+},
+"2e0ac28db77731d8": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"2e68e86f08ba23ad": {
+"control": false,
+"qid": "d3-d2dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"2ec85098503a5822": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"2f0a96c873ca570c": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-00-hard",
+"tier": "medium"
+},
+"2f4573007d173457": {
+"control": false,
+"qid": "d4-d3dep-paymentUnreachable-on-04-easy",
+"tier": "easy"
+},
+"2f7769a94e9e0252": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"2f7d2ffb66613cc9": {
+"control": false,
+"qid": "d1-i1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"2fdc29997dcb2ca4": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-03-easy",
+"tier": "easy"
+},
+"30024f163506dadb": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"30025f6d0ae47f13": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"300b7c9d14c9fe9c": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"301aba4cd59be084": {
+"control": true,
+"qid": "d1-i2-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"3085d7dfdcb99366": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-univ00-universal",
+"tier": "hard"
+},
+"3191a06634cf014b": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"31be5a694dffa4a9": {
+"control": true,
+"qid": "d3-d2dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"31d0b19b771481a3": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-03-easy",
+"tier": "easy"
+},
+"31da4c558505b3bb": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"322b5eceb1c6b668": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"325a53527d3a8bb1": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"328b0eaad56e3c4c": {
+"control": false,
+"qid": "d4-d3dep-paymentUnreachable-on-04-easy",
+"tier": "easy"
+},
+"3327d2f8d7860b10": {
+"control": false,
+"qid": "d1-i2-adFailure-on-01-hard",
+"tier": "medium"
+},
+"3335c9a8e405b9c3": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"33a689c8f2d8405f": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"33bab2e8ed82c1ba": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"34014a171441c525": {
+"control": true,
+"qid": "d4-cc2-adHighCpu-on-03-easy",
+"tier": "easy"
+},
+"340830753c841f41": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-03-easy",
+"tier": "easy"
+},
+"35453d4f23e2cdf5": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-04-easy",
+"tier": "easy"
+},
+"355c2498095ba8dd": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"3568b959457be5ea": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"35bd783b1b01aeeb": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"35ed3ad99e4dd8fe": {
+"control": false,
+"qid": "d4-d3dep-paymentUnreachable-on-04-easy",
+"tier": "easy"
+},
+"36408d5b04724e51": {
+"control": false,
+"qid": "d5-ic2-loadGeneratorFloodHomepage-on-01-hard",
+"tier": "medium"
+},
+"36eccbd4dd67d75c": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"3727fcd067afa1e4": {
+"control": false,
+"qid": "d3-d2dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"379a9965b85b7341": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"38646cde95be6186": {
+"control": false,
+"qid": "d4-d3dep-paymentUnreachable-on-04-easy",
+"tier": "easy"
+},
+"3881f0ff10f21577": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-08-easy",
+"tier": "easy"
+},
+"38b393f4b9fee541": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-04-easy",
+"tier": "easy"
+},
+"38b46399f2e19570": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"393cd1890e3e590d": {
+"control": false,
+"qid": "d4-cc2-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"39991af0b1e14c3c": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"39fc1273f5622257": {
+"control": true,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"3a7cb9f20860c9e1": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-03-easy",
+"tier": "easy"
+},
+"3a94074b870dffde": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-univ00-universal",
+"tier": "hard"
+},
+"3aa3496336421541": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"3aa67d51cde59d4e": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-01-hard",
+"tier": "medium"
+},
+"3ba6510a1e722e16": {
+"control": false,
+"qid": "d4-cc2-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"3be0543aa5920b21": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"3c4fb94b93b5a112": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"3c567a1f8328fbd7": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"3c56d727bd95ab60": {
+"control": true,
+"qid": "d3-d2dep-paymentFailure-50%-04-easy",
+"tier": "easy"
+},
+"3c62fe96cb6389ef": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-univ00-universal",
+"tier": "hard"
+},
+"3cbf905acc2cdb2d": {
+"control": false,
+"qid": "d6-big-cartFailure-on-univ00-universal",
+"tier": "hard"
+},
+"3da495c1870d15da": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"3df8e15bdb7ab609": {
+"control": true,
+"qid": "d4-cc2-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"3dfafade85c9b837": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"3f3f37d7b2e06b8c": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-03-easy",
+"tier": "easy"
+},
+"3f7c4e14070956b3": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"3ff8c3d14218582c": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"40611165499352c4": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-univ00-universal",
+"tier": "hard"
+},
+"408d934042c0dadb": {
+"control": true,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"409290481ca38490": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"40adbd374f99ee46": {
+"control": false,
+"qid": "d1-i2-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"40bdd4e385d74736": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"40f4e2eec10f1c76": {
+"control": true,
+"qid": "d5-d4dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"4106714ae2da115d": {
+"control": true,
+"qid": "d3-d2dep-productCatalogFailure-on-08-easy",
+"tier": "easy"
+},
+"416649f589ea8a3a": {
+"control": true,
+"qid": "d3-d2dep-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"41ddea479865408d": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-04-easy",
+"tier": "easy"
+},
+"4251e9a34cd2ab37": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"4297a040a50b8769": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-03-easy",
+"tier": "easy"
+},
+"42ab6d8f835f104a": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-02-hard",
+"tier": "medium"
+},
+"4329acab360428bd": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"43309f85c45c5657": {
+"control": false,
+"qid": "d4-cc2-adHighCpu-on-univ00-universal",
+"tier": "hard"
+},
+"43c746de4328db83": {
+"control": false,
+"qid": "d5-d4dep-cartFailure-on-03-easy",
+"tier": "easy"
+},
+"44162c63e93db308": {
+"control": false,
+"qid": "d1-i2-adFailure-on-01-hard",
+"tier": "medium"
+},
+"4440e458be92981c": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"44903f3df928b9d1": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"44d0153911f0c42e": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-00-hard",
+"tier": "medium"
+},
+"4521e43328f216ec": {
+"control": true,
+"qid": "d5-d4dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"453ea58c2281f0e5": {
+"control": false,
+"qid": "d6-big-cartFailure-on-univ00-universal",
+"tier": "hard"
+},
+"456d513768b6b703": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-04-easy",
+"tier": "easy"
+},
+"46009900aa7c024c": {
+"control": true,
+"qid": "d6-big-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"466705f0f351f329": {
+"control": false,
+"qid": "d1-i2-adFailure-on-03-easy",
+"tier": "easy"
+},
+"46c563cf3ca12217": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-00-hard",
+"tier": "medium"
+},
+"46e48fab2dd76cb6": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"47204eaad5b78947": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"47432ce2b6d50f41": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"4785acbfbddce053": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-03-easy",
+"tier": "easy"
+},
+"478d11413469a319": {
+"control": false,
+"qid": "d1-i2-adFailure-on-03-easy",
+"tier": "easy"
+},
+"47c96422795b3e55": {
+"control": false,
+"qid": "d5-ic2-loadGeneratorFloodHomepage-on-01-hard",
+"tier": "medium"
+},
+"47d3dc49eea31361": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-00-hard",
+"tier": "medium"
+},
+"4897d3bc73a836dc": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-00-hard",
+"tier": "medium"
+},
+"48990f68aae22c56": {
+"control": true,
+"qid": "d4-cc2-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"48f2d328117d3642": {
+"control": false,
+"qid": "d4-d3dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"49413c4c3c991ed4": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"494d2778ec85a8f4": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"4969437e72303ca7": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"4a49afbadcc59924": {
+"control": true,
+"qid": "d2-d1dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"4a7ebe4c985726f0": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"4a9213ce812214ba": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"4af4063db5f96e1a": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"4b2ed3c3cdcd2b73": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"4bc3ed679d1f7768": {
+"control": true,
+"qid": "d6-big-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"4bde361822297c8d": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"4d1809f97c25f06d": {
+"control": false,
+"qid": "d1-i2-adFailure-on-03-easy",
+"tier": "easy"
+},
+"4d4507b18d4dad5f": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"4dab015c01a1dab1": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"4e8c20393217b992": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-02-hard",
+"tier": "medium"
+},
+"4ea63b623ad939a8": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"4f15ebb0ecb274da": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"4f1fa36980928123": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"4fb37198d4cf1ac5": {
+"control": false,
+"qid": "d4-cc2-adHighCpu-on-01-hard",
+"tier": "medium"
+},
+"4fcbc06e09bce498": {
+"control": true,
+"qid": "d5-ic2-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"4ff49a9309c0e0ed": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"503bf1fad77f95b5": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"50d8ecbc4fd126d0": {
+"control": false,
+"qid": "d6-big-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"513dca0bf1e4a4c9": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"51b2ea0266c3e286": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-01-hard",
+"tier": "medium"
+},
+"5232e1cea063802e": {
+"control": true,
+"qid": "d6-big-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"52774a94a263616e": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"52aed31d63c6ecc3": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-05-easy",
+"tier": "easy"
+},
+"52e51f91043c778f": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"5313ccc4dee4a12e": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"5329396db50afc84": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"5373e6a798f7f076": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-03-easy",
+"tier": "easy"
+},
+"53b6050b9c357086": {
+"control": false,
+"qid": "d1-i2-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"53c2514551d6c581": {
+"control": true,
+"qid": "d5-d4dep-paymentFailure-50%-00-hard",
+"tier": "medium"
+},
+"55465e9c81fd5310": {
+"control": true,
+"qid": "d6-big-productCatalogFailure-on-01-hard",
+"tier": "medium"
+},
+"5550bcdb5268abee": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-02-hard",
+"tier": "medium"
+},
+"56096187f06453fd": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-00-hard",
+"tier": "medium"
+},
+"562b7b960c3d4bd8": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-08-easy",
+"tier": "easy"
+},
+"56451f03d4855196": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-04-easy",
+"tier": "easy"
+},
+"56558706ab9e4ba6": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"565fd756e6ec4732": {
+"control": true,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"56932d8210a0aa68": {
+"control": false,
+"qid": "d4-d3dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"56a2441fcebc19fe": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"580093644d4a03d0": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-05-easy",
+"tier": "easy"
+},
+"583936eecbdda829": {
+"control": false,
+"qid": "d4-d3dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"584601fae0da1fbd": {
+"control": false,
+"qid": "d5-ic2-loadGeneratorFloodHomepage-on-01-hard",
+"tier": "medium"
+},
+"585b2c0c582ef8d8": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-03-easy",
+"tier": "easy"
+},
+"5872f600f43877ea": {
+"control": false,
+"qid": "d1-i2-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"58b51fe547bb1ea1": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"596307abb91b3b91": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-01-hard",
+"tier": "medium"
+},
+"59a215c5084d371f": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"5a5eae156ff0f12a": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-02-hard",
+"tier": "medium"
+},
+"5a6b3bd78b4d605b": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"5b04c7ee1ee43c8e": {
+"control": true,
+"qid": "d3-d2dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"5b71925cf2820c86": {
+"control": true,
+"qid": "d3-ic1-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"5ba3c97e1a7eeeb3": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-univ00-universal",
+"tier": "hard"
+},
+"5c353e11d0b10df7": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"5c97bf3be03fa41f": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-univ00-universal",
+"tier": "hard"
+},
+"5cbc318a5ef5658c": {
+"control": false,
+"qid": "d1-i1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"5d4f4191adec2445": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-04-easy",
+"tier": "easy"
+},
+"5db3d24702f08c4f": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-00-hard",
+"tier": "medium"
+},
+"5ddc3c25bad687a2": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"5ddfffde73a753c5": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"5e2754d5c7bf96a4": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-03-easy",
+"tier": "easy"
+},
+"5e8d89f976944b53": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-03-easy",
+"tier": "easy"
+},
+"5e96733123dad8a1": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-04-easy",
+"tier": "easy"
+},
+"5eaa215541cb26bf": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-00-hard",
+"tier": "medium"
+},
+"5f95d2b2ec6988f8": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"5fc425a7d080df05": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-01-hard",
+"tier": "medium"
+},
+"5fceee5964b6401a": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"5fcfbb0686804f4d": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"6120c1a59822c725": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"616b07e7ca151fb7": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-00-hard",
+"tier": "medium"
+},
+"61830b471e27258d": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-univ00-universal",
+"tier": "hard"
+},
+"628bf3a9b93f3087": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"62dd85b16d90f3c7": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"6367a86f6550455f": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"63fb0368f1f7ca60": {
+"control": false,
+"qid": "d4-cc2-adHighCpu-on-univ00-universal",
+"tier": "hard"
+},
+"64aba8b62d7646c2": {
+"control": true,
+"qid": "d5-ic2-adFailure-on-04-easy",
+"tier": "easy"
+},
+"64cf7fe4df659e47": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-03-easy",
+"tier": "easy"
+},
+"64e9ae87459b5d2d": {
+"control": true,
+"qid": "d2-cc1-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"650e31b4aab20b70": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"652039c1bda36735": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"663481b26622cacc": {
+"control": false,
+"qid": "d4-d3dep-paymentUnreachable-on-04-easy",
+"tier": "easy"
+},
+"6639aae8dd760b1b": {
+"control": false,
+"qid": "d1-i2-adFailure-on-03-easy",
+"tier": "easy"
+},
+"66b6de8ca5be11a0": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-01-hard",
+"tier": "medium"
+},
+"6715af22a9a10553": {
+"control": true,
+"qid": "d2-d1dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"67285df87c53539d": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"674484ff0d4e9986": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"679528b5f5dcb799": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-00-hard",
+"tier": "medium"
+},
+"67a201356d086b39": {
+"control": true,
+"qid": "d2-d1dep-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"67bbc2676bb5f5e8": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"68971c233c49da84": {
+"control": true,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"68c8cd17367262d8": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-04-easy",
+"tier": "easy"
+},
+"68ea06ed68c6db46": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"68ecdc9f8bbf695b": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"68f8707b4a3b0abc": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-04-easy",
+"tier": "easy"
+},
+"691810ba154c68fd": {
+"control": true,
+"qid": "d2-cc1-adFailure-on-03-easy",
+"tier": "easy"
+},
+"69318d16d5e1b1f4": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-03-easy",
+"tier": "easy"
+},
+"696fca7f9020c2ba": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"69a05ee2eba87342": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"69cc211d662b0cd4": {
+"control": false,
+"qid": "d4-d3dep-paymentUnreachable-on-04-easy",
+"tier": "easy"
+},
+"69d507c619da2ff6": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-01-hard",
+"tier": "medium"
+},
+"69faf24f25609891": {
+"control": false,
+"qid": "d5-ic2-loadGeneratorFloodHomepage-on-01-hard",
+"tier": "medium"
+},
+"6b4ae6570b37361d": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-univ00-universal",
+"tier": "hard"
+},
+"6b66b8ec3af4ec48": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-05-easy",
+"tier": "easy"
+},
+"6bb175c845d672c2": {
+"control": true,
+"qid": "d4-d3dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"6c4078bdf39ea5bb": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"6c75a094ae1d07fa": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"6ca2bad3256679c6": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-01-hard",
+"tier": "medium"
+},
+"6cb943cb44b8633b": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-04-easy",
+"tier": "easy"
+},
+"6dc3d0f199898a9c": {
+"control": true,
+"qid": "d2-cc1-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"6df41d91287fddf4": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-00-hard",
+"tier": "medium"
+},
+"6e5a4d8d47e01d8f": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"6ea494b307394b2e": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-04-easy",
+"tier": "easy"
+},
+"6ed27ffc49cf6d49": {
+"control": true,
+"qid": "d1-i1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"6ed3acc3d72aa58e": {
+"control": true,
+"qid": "d2-cc1-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"6f08b382cf4c7c32": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"6f745138b5283b8b": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-univ00-universal",
+"tier": "hard"
+},
+"701e915cf705cdf6": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"703878d2c995e6f2": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-01-hard",
+"tier": "medium"
+},
+"7057f74232fdd953": {
+"control": true,
+"qid": "d2-cc1-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"7062bcd1f02d9953": {
+"control": true,
+"qid": "d1-c1-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"70aac111ac9386a2": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"70bc234e22c44e43": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"7106e9bdb512f556": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"713ef15805febdcf": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"715c53d704a7507e": {
+"control": true,
+"qid": "d4-cc2-adHighCpu-on-01-hard",
+"tier": "medium"
+},
+"7264a243ceefc696": {
+"control": false,
+"qid": "d4-cc2-adHighCpu-on-01-hard",
+"tier": "medium"
+},
+"72babba4f855ec55": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-02-hard",
+"tier": "medium"
+},
+"7340de0977f22481": {
+"control": false,
+"qid": "d6-big-cartFailure-on-univ00-universal",
+"tier": "hard"
+},
+"73c5bcb87bf5a043": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-00-hard",
+"tier": "medium"
+},
+"73ed9f192c0fe5e5": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-00-hard",
+"tier": "medium"
+},
+"74202c80d0c798de": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-00-hard",
+"tier": "medium"
+},
+"743e2de72e3253a2": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"757dfac0ede39829": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"75af44fe2ffbd2c1": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-08-easy",
+"tier": "easy"
+},
+"76303b2a0ffee409": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-04-easy",
+"tier": "easy"
+},
+"76694b5532d00911": {
+"control": true,
+"qid": "d3-ic1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"766f851b67aa557d": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-00-hard",
+"tier": "medium"
+},
+"774bc6d9adc510a6": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"77e0011c70bc1882": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-05-easy",
+"tier": "easy"
+},
+"77e1383a77362371": {
+"control": true,
+"qid": "d1-i1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"77e8b40a47ed312f": {
+"control": false,
+"qid": "d4-d3dep-paymentUnreachable-on-04-easy",
+"tier": "easy"
+},
+"78a416dc398301ce": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"794536bb14d174a9": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-02-hard",
+"tier": "medium"
+},
+"79527d2b6e4d7477": {
+"control": true,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"79874aa8b00f76ed": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"79ae123d82e71421": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-04-easy",
+"tier": "easy"
+},
+"79c8d97bbeb02620": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"7a7d0c12a7d7fce7": {
+"control": false,
+"qid": "d5-d4dep-cartFailure-on-03-easy",
+"tier": "easy"
+},
+"7b02d5a63a5cd736": {
+"control": true,
+"qid": "d4-d3dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"7b124e4f794ea22d": {
+"control": true,
+"qid": "d3-d2dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"7b44d5dd19ab3442": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-01-hard",
+"tier": "medium"
+},
+"7b65ba9e3ee35d98": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-03-easy",
+"tier": "easy"
+},
+"7bc9f7baf2f4c7c4": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-01-hard",
+"tier": "medium"
+},
+"7be0e30896da6467": {
+"control": true,
+"qid": "d5-ic2-loadGeneratorFloodHomepage-on-01-hard",
+"tier": "medium"
+},
+"7c0141f8767dadea": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-02-hard",
+"tier": "medium"
+},
+"7c04fd0e4407bea1": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"7d03a32423bc3ea6": {
+"control": false,
+"qid": "d4-d3dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"7d234e094effceba": {
+"control": true,
+"qid": "d5-d4dep-paymentFailure-50%-00-hard",
+"tier": "medium"
+},
+"7d28f059e7cef6c6": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"7d98d5960f80ba82": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"7deb9f2a4431ce4a": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"7eeba94b60b65e81": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-02-hard",
+"tier": "medium"
+},
+"7f19dfca3828b3d5": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-03-easy",
+"tier": "easy"
+},
+"7f208280ce78fcf2": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"7f3859c7ea73c606": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-univ00-universal",
+"tier": "hard"
+},
+"7fae8f8a89c43e3c": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"80471d6b47b9b114": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"8047e99cb622bf3d": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"805620615b43c67e": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-03-easy",
+"tier": "easy"
+},
+"822715ce2cb22d99": {
+"control": false,
+"qid": "d3-d2dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"828a9a69fc0cb1de": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"82e83129b09c5d81": {
+"control": false,
+"qid": "d6-big-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"82fe9dfc59df4705": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"83059a4f4bdcf6e1": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"83378e6a16af5849": {
+"control": false,
+"qid": "d1-i2-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"837069446ccffec0": {
+"control": true,
+"qid": "d5-d4dep-paymentUnreachable-on-03-easy",
+"tier": "easy"
+},
+"83b8263e60fdde97": {
+"control": true,
+"qid": "d2-d1dep-paymentFailure-10%-04-easy",
+"tier": "easy"
+},
+"842a5b1a55824f72": {
+"control": false,
+"qid": "d1-i2-adFailure-on-03-easy",
+"tier": "easy"
+},
+"84383c6f497eb867": {
+"control": true,
+"qid": "d3-d2dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"8449192c8724e8f7": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"8483692cdf1a48dc": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"85504ba9e68813bb": {
+"control": true,
+"qid": "d5-ic2-adFailure-on-02-hard",
+"tier": "medium"
+},
+"856699949ca8f724": {
+"control": true,
+"qid": "d4-d3dep-paymentFailure-50%-02-hard",
+"tier": "medium"
+},
+"856c9b3eeafe479b": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"85c6b324877c0a2b": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-02-hard",
+"tier": "medium"
+},
+"8622243445a059a1": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"866dab3f6361c75c": {
+"control": false,
+"qid": "d4-cc2-adHighCpu-on-univ00-universal",
+"tier": "hard"
+},
+"868f035b13f0e168": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"8734bc033c76b715": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"8747025ef701a978": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-01-hard",
+"tier": "medium"
+},
+"87483adfed995211": {
+"control": false,
+"qid": "d1-i2-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"874fc083707261d5": {
+"control": true,
+"qid": "d4-d3dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"87e603d5e22063f1": {
+"control": false,
+"qid": "d3-d2dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"88064b0da6d7f1db": {
+"control": false,
+"qid": "d5-d4dep-cartFailure-on-03-easy",
+"tier": "easy"
+},
+"880a7fd57cf36fb7": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"88c9be538fca61cb": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-univ00-universal",
+"tier": "hard"
+},
+"88e38ea34c04a972": {
+"control": true,
+"qid": "d5-ic2-adFailure-on-02-hard",
+"tier": "medium"
+},
+"892dbb6e5165421f": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"896acafb230747e4": {
+"control": true,
+"qid": "d1-c1-adManualGc-on-00-hard",
+"tier": "medium"
+},
+"898b4f79d62377e3": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"89ee0420a3af124e": {
+"control": false,
+"qid": "d6-big-cartFailure-on-univ00-universal",
+"tier": "hard"
+},
+"8a07f1134bc5871a": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-univ00-universal",
+"tier": "hard"
+},
+"8a1776e24fc57f9e": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-05-easy",
+"tier": "easy"
+},
+"8a346699f57585eb": {
+"control": true,
+"qid": "d6-big-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"8abce3527b1b3e57": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-univ00-universal",
+"tier": "hard"
+},
+"8b08d03a82f891db": {
+"control": true,
+"qid": "d3-d2dep-paymentFailure-50%-04-easy",
+"tier": "easy"
+},
+"8b0f90d847e50b7e": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-00-hard",
+"tier": "medium"
+},
+"8b1ceddb8266f879": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-02-hard",
+"tier": "medium"
+},
+"8b5edf01e15e3123": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-04-easy",
+"tier": "easy"
+},
+"8b88049816c837a6": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"8bcc0563a2eb3546": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-03-easy",
+"tier": "easy"
+},
+"8be7b3f4f667ef71": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-01-hard",
+"tier": "medium"
+},
+"8c0f686148b0fa08": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"8c4234f695728680": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"8c5c60a7fbfe7ebb": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-05-easy",
+"tier": "easy"
+},
+"8c62f776885730cc": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-00-hard",
+"tier": "medium"
+},
+"8d03505b76635eb8": {
+"control": false,
+"qid": "d5-d4dep-cartFailure-on-03-easy",
+"tier": "easy"
+},
+"8d437d2ec8f1d59e": {
+"control": true,
+"qid": "d5-d4dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"8e401e0f5789fec3": {
+"control": true,
+"qid": "d3-d2dep-productCatalogFailure-on-08-easy",
+"tier": "easy"
+},
+"8e6c21e47d04367b": {
+"control": true,
+"qid": "d4-cc2-adHighCpu-on-01-hard",
+"tier": "medium"
+},
+"8ec4c8149820d54a": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"8f06b5ef697786ab": {
+"control": true,
+"qid": "d2-d1dep-cartFailure-on-00-hard",
+"tier": "medium"
+},
+"8f1aff7f6f45e083": {
+"control": true,
+"qid": "d1-i2-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"9028cba597029fa6": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"905341e84442b6c4": {
+"control": false,
+"qid": "d6-big-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"90a1f44b085817f9": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"915e93202d854b42": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"918b35fdf19f46a0": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"9193ba7169667509": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"91cdf0317503978e": {
+"control": false,
+"qid": "d1-i2-adFailure-on-01-hard",
+"tier": "medium"
+},
+"91f8f7e85638329b": {
+"control": false,
+"qid": "d1-i1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"922f86ed3b28a7f6": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"9345dec4e4abe3ad": {
+"control": false,
+"qid": "d1-i2-adFailure-on-01-hard",
+"tier": "medium"
+},
+"934889d025950f1b": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"939ec8f99e575a1b": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"943a7df51705ecca": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"94d0e203814699e8": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"9638ef1f55d61ec8": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-04-easy",
+"tier": "easy"
+},
+"964f772aef7e0c69": {
+"control": false,
+"qid": "d5-ic2-loadGeneratorFloodHomepage-on-01-hard",
+"tier": "medium"
+},
+"96d99eedda3f8f57": {
+"control": true,
+"qid": "d2-d1dep-paymentFailure-50%-03-easy",
+"tier": "easy"
+},
+"96dc474c1edba007": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"96e32879d2845db8": {
+"control": false,
+"qid": "d3-d2dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"96f31ac926f9d7c6": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"9735faf529cbb909": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-00-hard",
+"tier": "medium"
+},
+"9752ad3447f4b543": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-02-hard",
+"tier": "medium"
+},
+"980460a56a00965a": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-00-hard",
+"tier": "medium"
+},
+"98891aa1e1b0e618": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"98cbfca310c96244": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"98df766e072d69e8": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-04-easy",
+"tier": "easy"
+},
+"990e97986d019a6c": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"991d4197cd0983e2": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"997839cd6b04d40e": {
+"control": false,
+"qid": "d1-i2-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"99e15327a4560bce": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-03-easy",
+"tier": "easy"
+},
+"9a57b68d877602f8": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-univ00-universal",
+"tier": "hard"
+},
+"9a64f09f9c49246f": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"9a908c09f0aa9e0b": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"9a9a728b646fd382": {
+"control": true,
+"qid": "d3-d2dep-productCatalogFailure-on-00-hard",
+"tier": "medium"
+},
+"9ab109e735a4cdf0": {
+"control": true,
+"qid": "d1-c1-adManualGc-on-00-hard",
+"tier": "medium"
+},
+"9b2f5a932edf95f2": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-03-easy",
+"tier": "easy"
+},
+"9b45b074aeb882c8": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"9b5b839517789eeb": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"9bcad1955c8454d5": {
+"control": true,
+"qid": "d5-ic2-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"9bcc4cbdfef1fb0f": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-01-hard",
+"tier": "medium"
+},
+"9bcd6e737fbc97bc": {
+"control": false,
+"qid": "d5-ic2-loadGeneratorFloodHomepage-on-01-hard",
+"tier": "medium"
+},
+"9bdcf561ef5292ea": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-01-hard",
+"tier": "medium"
+},
+"9be671e526997c55": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"9c323484f741dc1d": {
+"control": false,
+"qid": "d4-d3dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"9c87463e3ea7435d": {
+"control": true,
+"qid": "d4-d3dep-paymentUnreachable-on-04-easy",
+"tier": "easy"
+},
+"9ce0f28ff7e81419": {
+"control": true,
+"qid": "d2-d1dep-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"9d5325618da155a3": {
+"control": true,
+"qid": "d5-d4dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"9d9f788ab42e57f3": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"9df770ce2f9e70c9": {
+"control": true,
+"qid": "d2-cc1-adFailure-on-01-hard",
+"tier": "medium"
+},
+"9e6536a0f13dbe63": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"9e976d4922c3ce97": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"9eb9a7e3822e46a4": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"9ec31539903ad7c9": {
+"control": true,
+"qid": "d6-big-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"9f1eef6e490b1a85": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"9f8264400707e8c9": {
+"control": false,
+"qid": "d5-d4dep-cartFailure-on-03-easy",
+"tier": "easy"
+},
+"a014a3abea4ae8e5": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"a07eb5fb31e9b33d": {
+"control": false,
+"qid": "d4-cc2-adHighCpu-on-univ00-universal",
+"tier": "hard"
+},
+"a0e1b97a5921ccb0": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"a111b0d8991b565c": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"a1af79c83c48078a": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-03-easy",
+"tier": "easy"
+},
+"a1fdb5425688fd4c": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"a45c37f83286a08f": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-04-easy",
+"tier": "easy"
+},
+"a4901cd00066934f": {
+"control": true,
+"qid": "d1-c1-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"a5828c133bd26afc": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"a597e7df1841b4f3": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-00-hard",
+"tier": "medium"
+},
+"a6e80493583c333b": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"a7110ad85fc23162": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-01-hard",
+"tier": "medium"
+},
+"a7cc81450649c54f": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"a84c58ff4fa8ffe8": {
+"control": false,
+"qid": "d1-i2-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"a87f86c603b7c6f0": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-03-easy",
+"tier": "easy"
+},
+"a9b3c411b21322a9": {
+"control": false,
+"qid": "d4-d3dep-paymentUnreachable-on-04-easy",
+"tier": "easy"
+},
+"aacf1ea1f8afaf4c": {
+"control": true,
+"qid": "d4-cc2-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"aad888fafafc0d9f": {
+"control": false,
+"qid": "d4-cc2-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"ab1e5c65cb00431e": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"abb2b4ddbd553366": {
+"control": true,
+"qid": "d1-i2-adFailure-on-03-easy",
+"tier": "easy"
+},
+"ac329d9cd0c626f2": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"ad148e9cd49203f4": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-08-easy",
+"tier": "easy"
+},
+"ad4e3a07bf8a3412": {
+"control": false,
+"qid": "d5-ic2-loadGeneratorFloodHomepage-on-01-hard",
+"tier": "medium"
+},
+"ad659bc9db5c017c": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-00-hard",
+"tier": "medium"
+},
+"ad7d479a7ce308e9": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-04-easy",
+"tier": "easy"
+},
+"ad948f902467cd25": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-05-easy",
+"tier": "easy"
+},
+"adcf274b82537efe": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"ae124030f71b4169": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"ae8f316d33008a44": {
+"control": false,
+"qid": "d1-i2-adFailure-on-01-hard",
+"tier": "medium"
+},
+"af3ed413d2dab58f": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-03-easy",
+"tier": "easy"
+},
+"af6900639f210a9d": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-08-easy",
+"tier": "easy"
+},
+"af80f304b91d32c3": {
+"control": false,
+"qid": "d6-big-cartFailure-on-univ00-universal",
+"tier": "hard"
+},
+"afa59b9c8f0428a9": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"afa9b448461f7a30": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-univ00-universal",
+"tier": "hard"
+},
+"afb6e43e42cfdb52": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"affe2da465b5ec4b": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"b0284075e13fc62c": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"b028f12bb49b3829": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-08-easy",
+"tier": "easy"
+},
+"b035f319fbdc277d": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"b07bd4eb89155f3c": {
+"control": false,
+"qid": "d1-i1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"b0c2c59edde4bdfd": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-00-hard",
+"tier": "medium"
+},
+"b11b58c1b6160f3e": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-00-hard",
+"tier": "medium"
+},
+"b13009ae3e4124e8": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-03-easy",
+"tier": "easy"
+},
+"b1d3f06ef8973cfd": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"b236e29ebc6e3f81": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-00-hard",
+"tier": "medium"
+},
+"b2b6c868c47809bd": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"b2f589396c603b25": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-04-easy",
+"tier": "easy"
+},
+"b35d3f85322be7aa": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"b3c201fff7956e27": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-02-hard",
+"tier": "medium"
+},
+"b4cfb89dee149dba": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"b5253a6e4221ad9f": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"b5fc085007dd6a50": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-02-hard",
+"tier": "medium"
+},
+"b686ffb366c675e7": {
+"control": true,
+"qid": "d2-cc1-adFailure-on-01-hard",
+"tier": "medium"
+},
+"b68e1454e5dbf4d4": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"b7ad64c77fde4154": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"b7f047b9695cce25": {
+"control": false,
+"qid": "d5-d4dep-cartFailure-on-03-easy",
+"tier": "easy"
+},
+"b80f1fc794a974f0": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"b8196836cd9cc529": {
+"control": true,
+"qid": "d2-d1dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"b83ad56f99a0a4bb": {
+"control": true,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"b8a9a14e74ffba9f": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"b8f76486444ea3e8": {
+"control": false,
+"qid": "d3-d2dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"badeb2f6f07eae82": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"bb4a194e8fa38186": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"bc2b8eb9ae2e447d": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"bcfa1c0b219e31cd": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-01-hard",
+"tier": "medium"
+},
+"bd1816d395afe46d": {
+"control": true,
+"qid": "d4-d3dep-paymentUnreachable-on-04-easy",
+"tier": "easy"
+},
+"bd70df7f209de2f1": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"bdc012520c9d47db": {
+"control": false,
+"qid": "d1-i1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"bdcc4a034e1e751e": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"bf924febdc2db9c3": {
+"control": true,
+"qid": "d5-ic2-adFailure-on-04-easy",
+"tier": "easy"
+},
+"c0fa2f3d42858ee2": {
+"control": true,
+"qid": "d3-d2dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"c10bc1383a2fce66": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-04-easy",
+"tier": "easy"
+},
+"c128851fe62dfede": {
+"control": false,
+"qid": "d1-i2-adFailure-on-01-hard",
+"tier": "medium"
+},
+"c1c6978e22d30acc": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"c2579e6ace7a89d3": {
+"control": true,
+"qid": "d5-d4dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"c2bd2754493b6f18": {
+"control": false,
+"qid": "d6-big-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"c31df76bd97f8560": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-04-easy",
+"tier": "easy"
+},
+"c33c3dd703f440bd": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"c396e571400dd1bf": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"c4116a7f1321fe41": {
+"control": true,
+"qid": "d4-d3dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"c49d1f399e7d8019": {
+"control": true,
+"qid": "d2-cc1-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"c50a4794c7cd66e5": {
+"control": true,
+"qid": "d5-d4dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"c55a9fa40d223884": {
+"control": false,
+"qid": "d4-cc2-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"c5ec62361402dccd": {
+"control": true,
+"qid": "d2-d1dep-paymentFailure-50%-03-easy",
+"tier": "easy"
+},
+"c5f916483bd91c7d": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-04-easy",
+"tier": "easy"
+},
+"c6038662fc3837c6": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-univ00-universal",
+"tier": "hard"
+},
+"c6230ecaaa589df4": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"c6358d0867c077c7": {
+"control": true,
+"qid": "d6-big-paymentFailure-100%-04-easy",
+"tier": "easy"
+},
+"c65d892e0044ea22": {
+"control": false,
+"qid": "d1-i1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"c6a287b04b395ddd": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"c6b31d502761d3b4": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-00-hard",
+"tier": "medium"
+},
+"c6cc486b6a534625": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-03-easy",
+"tier": "easy"
+},
+"c6cfa16b0ffacf95": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-03-easy",
+"tier": "easy"
+},
+"c6e9c2c5e13f3db3": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"c79d8b474a0e2f48": {
+"control": true,
+"qid": "d2-d1dep-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"c7cb3ed6ba8a5beb": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-02-hard",
+"tier": "medium"
+},
+"c856c6b547f4fe55": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"c8ec342e36ff2bdc": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"c9044cb70e100515": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"c90f10a2dc492c20": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-08-easy",
+"tier": "easy"
+},
+"c9436519d4cf5d72": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"c94828c8d6cd0a27": {
+"control": true,
+"qid": "d4-cc2-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"c98b26e4c1f77703": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"c9dd1574a145ecda": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"caad52e147626889": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-00-hard",
+"tier": "medium"
+},
+"caf0b8790bc94611": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-01-hard",
+"tier": "medium"
+},
+"cbbf778e70fb5b0f": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"cc30006bbb632e39": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"cc51aee545657846": {
+"control": false,
+"qid": "d6-big-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"cc9aa4506eeb6f55": {
+"control": true,
+"qid": "d3-d2dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"ccbb35e4585f2907": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-04-easy",
+"tier": "easy"
+},
+"ccc1f06104773dc4": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"ccd93e3b6ef2813e": {
+"control": false,
+"qid": "d4-cc2-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"cd4d8ed02aed6b01": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-03-easy",
+"tier": "easy"
+},
+"cdad85c615431012": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"cdd2fbd15ac1156b": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-00-hard",
+"tier": "medium"
+},
+"ce253103de3511af": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"cee83d97ca134c9c": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"d01a100f4c513ec0": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"d036c5b2a879e1e3": {
+"control": false,
+"qid": "d4-cc2-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"d0c458349e173ebd": {
+"control": true,
+"qid": "d3-d2dep-productCatalogFailure-on-00-hard",
+"tier": "medium"
+},
+"d15fe86ed89877ba": {
+"control": false,
+"qid": "d1-i2-adFailure-on-03-easy",
+"tier": "easy"
+},
+"d16349b622b5be7d": {
+"control": true,
+"qid": "d4-d3dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"d1640e72882506a7": {
+"control": false,
+"qid": "d4-cc2-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"d1a243c127f31087": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-01-hard",
+"tier": "medium"
+},
+"d1b569a7a4620ce2": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"d1fb69b6f7d59b94": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-04-easy",
+"tier": "easy"
+},
+"d253b427d0fcfcc0": {
+"control": false,
+"qid": "d4-cc2-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"d25b0a368cdec895": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"d2dd7bf648e41867": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"d2f67a9da9062f72": {
+"control": false,
+"qid": "d6-big-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"d2f7dc9c4d9737c3": {
+"control": true,
+"qid": "d2-cc1-adFailure-on-03-easy",
+"tier": "easy"
+},
+"d30f934191d5f618": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-03-easy",
+"tier": "easy"
+},
+"d362974d83110352": {
+"control": false,
+"qid": "d4-cc2-adHighCpu-on-01-hard",
+"tier": "medium"
+},
+"d4a5981cccbbaa9b": {
+"control": false,
+"qid": "d4-cc2-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"d4d2b6a8a0e00241": {
+"control": false,
+"qid": "d1-i1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"d537bb2bf71074c4": {
+"control": true,
+"qid": "d1-i2-adFailure-on-01-hard",
+"tier": "medium"
+},
+"d58f12214f9047d1": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-05-easy",
+"tier": "easy"
+},
+"d5e4025fe550258b": {
+"control": true,
+"qid": "d2-d1dep-cartFailure-on-00-hard",
+"tier": "medium"
+},
+"d6c189261b6a78b8": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-univ00-universal",
+"tier": "hard"
+},
+"d6c3b6f4f705e26f": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"d7383bbfdb55c25c": {
+"control": true,
+"qid": "d4-d3dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"d7444bd595d2d9de": {
+"control": false,
+"qid": "d6-big-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"d7d9e22912253f64": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"d7d9f9e87f8b57ac": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"d86236025fc832b3": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-01-hard",
+"tier": "medium"
+},
+"d881ec3a373b1004": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"d943b4bdabff5d37": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"d96f7ec883db2f15": {
+"control": false,
+"qid": "d4-d3dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"d9e98dc83477701f": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"da30422c04da51ea": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"da9cff8ea9080de2": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"dae844ba3c2a50fe": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-04-easy",
+"tier": "easy"
+},
+"db7893230a43f3d5": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-03-easy",
+"tier": "easy"
+},
+"dbbed0a31b253de3": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"dcc103499c7abaea": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-00-hard",
+"tier": "medium"
+},
+"dd1a07b9fb30285b": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"dd78142c99e357d2": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-04-easy",
+"tier": "easy"
+},
+"de23bd305a221127": {
+"control": false,
+"qid": "d2-d1dep-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"dea8aeceadec3763": {
+"control": true,
+"qid": "d2-d1dep-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"dee93a074e2079e0": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-univ00-universal",
+"tier": "hard"
+},
+"df3d02001d738240": {
+"control": false,
+"qid": "d4-cc2-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"dfc5f675615dda40": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"dff7c1f30b384e13": {
+"control": true,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-univ00-universal",
+"tier": "hard"
+},
+"e031d0acb0e6e063": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"e05edb895dc4bcb5": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-00-hard",
+"tier": "medium"
+},
+"e0baf513dfac6e46": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-00-hard",
+"tier": "medium"
+},
+"e1c1022e83f0f5b4": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-10%-04-easy",
+"tier": "easy"
+},
+"e1e5a020e0d223ae": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-03-easy",
+"tier": "easy"
+},
+"e1fdc5616c43d003": {
+"control": true,
+"qid": "d6-big-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"e29c63107e9511da": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-00-hard",
+"tier": "medium"
+},
+"e3cf05c1efc4d964": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"e4079703931a1026": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"e40dc67e75fb516d": {
+"control": true,
+"qid": "d1-c1-adManualGc-on-03-easy",
+"tier": "easy"
+},
+"e4d54b90f6e689aa": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"e4f14d1a8439d0a2": {
+"control": false,
+"qid": "d1-i2-adFailure-on-01-hard",
+"tier": "medium"
+},
+"e6bcba5c25d3fd1e": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"e6ce9a78b56da3e5": {
+"control": false,
+"qid": "d6-big-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"e6fdad04a9c84a4f": {
+"control": true,
+"qid": "d3-d2dep-paymentFailure-10%-03-easy",
+"tier": "easy"
+},
+"e7397a569b7fd4fe": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-08-easy",
+"tier": "easy"
+},
+"e78377ce377405c9": {
+"control": true,
+"qid": "d5-d4dep-paymentUnreachable-on-00-hard",
+"tier": "medium"
+},
+"e7af75fb033dee0c": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"e8178d79e9ad5890": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-00-hard",
+"tier": "medium"
+},
+"e941bc61eaf95e4f": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-00-hard",
+"tier": "medium"
+},
+"e95291433884577b": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-03-easy",
+"tier": "easy"
+},
+"e954d729f530d850": {
+"control": false,
+"qid": "d4-d3dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"e9c7e16f8afd1cff": {
+"control": false,
+"qid": "d1-i1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"e9d403cff1f7f10a": {
+"control": true,
+"qid": "d4-d3dep-paymentFailure-50%-02-hard",
+"tier": "medium"
+},
+"e9d67c6af0e01d57": {
+"control": false,
+"qid": "d3-ic1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"e9df889e5be1aba5": {
+"control": false,
+"qid": "d6-big-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"ea4f32224e45fabb": {
+"control": false,
+"qid": "d4-d3dep-paymentUnreachable-on-04-easy",
+"tier": "easy"
+},
+"eab6647d06c95946": {
+"control": false,
+"qid": "d4-cc2-adHighCpu-on-01-hard",
+"tier": "medium"
+},
+"eae21e247dd76223": {
+"control": true,
+"qid": "d3-d2dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"eaf05fd4c77e668f": {
+"control": false,
+"qid": "d4-cc2-adHighCpu-on-01-hard",
+"tier": "medium"
+},
+"eb24047069990a9e": {
+"control": false,
+"qid": "d4-cc2-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"ebac1afb524c8799": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"ebd9d6849b51c47a": {
+"control": true,
+"qid": "d6-big-paymentFailure-100%-univ00-universal",
+"tier": "hard"
+},
+"ed13bc3c60591e2d": {
+"control": false,
+"qid": "d6-big-cartFailure-on-univ00-universal",
+"tier": "hard"
+},
+"ed153bb3f031d4a9": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"ed3a89dd58fb8bce": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"ed3d25bf6b365cd8": {
+"control": false,
+"qid": "d4-d3dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"ed478e1a01c4fcc8": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-50%-00-hard",
+"tier": "medium"
+},
+"ed9e4c9bfa8d8c32": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-00-hard",
+"tier": "medium"
+},
+"edcaa94c947ba911": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"ee04b820f2efab58": {
+"control": false,
+"qid": "d1-i2-adFailure-on-03-easy",
+"tier": "easy"
+},
+"ee1a543781afce02": {
+"control": false,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-03-easy",
+"tier": "easy"
+},
+"ee2d26144ebb271f": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-04-easy",
+"tier": "easy"
+},
+"eec35c24f28712b1": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-04-easy",
+"tier": "easy"
+},
+"ef08833af5bc3b33": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"ef15656e6e85ed45": {
+"control": false,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"ef751631fe4336e2": {
+"control": true,
+"qid": "d5-d4dep-cartFailure-on-03-easy",
+"tier": "easy"
+},
+"eff917dc9d96212b": {
+"control": false,
+"qid": "d4-cc2-adHighCpu-on-01-hard",
+"tier": "medium"
+},
+"f0f25323daccb956": {
+"control": true,
+"qid": "d3-ic1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"f172c63874598287": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"f19b140c68910db3": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"f2c38e88518574e5": {
+"control": false,
+"qid": "d6-big-cartFailure-on-05-easy",
+"tier": "easy"
+},
+"f2dfec5f70d9faf2": {
+"control": true,
+"qid": "d6-big-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"f2e9bb821694a6b9": {
+"control": true,
+"qid": "d1-n1-loadGeneratorFloodHomepage-on-00-hard",
+"tier": "medium"
+},
+"f3075d73e934644a": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"f3340276b32b66e6": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"f344f1c6d570aae9": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-univ00-universal",
+"tier": "hard"
+},
+"f392c648da337581": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-00-hard",
+"tier": "medium"
+},
+"f395f6eb080e90fc": {
+"control": false,
+"qid": "d5-ic2-loadGeneratorFloodHomepage-on-01-hard",
+"tier": "medium"
+},
+"f3c85d6689a1b47e": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"f3f2c90b4e1898df": {
+"control": false,
+"qid": "d3-d2dep-paymentUnreachable-on-univ00-universal",
+"tier": "hard"
+},
+"f436f38af468d9d3": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-03-easy",
+"tier": "easy"
+},
+"f48377ea454c0ab5": {
+"control": false,
+"qid": "d2-d1dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"f4da8a610901b049": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-03-easy",
+"tier": "easy"
+},
+"f5acfa88c9170855": {
+"control": false,
+"qid": "d6-big-paymentFailure-100%-univ00-universal",
+"tier": "hard"
+},
+"f621a4bdd2c316e4": {
+"control": false,
+"qid": "d5-ic2-adFailure-on-04-easy",
+"tier": "easy"
+},
+"f6f9405c2bfabc63": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-03-easy",
+"tier": "easy"
+},
+"f720db37eb885b7e": {
+"control": false,
+"qid": "d5-ic2-imageSlowLoad-on-univ00-universal",
+"tier": "hard"
+},
+"f7a33e9fff862496": {
+"control": true,
+"qid": "d5-d4dep-paymentFailure-10%-univ00-universal",
+"tier": "hard"
+},
+"f7ceda71e3873669": {
+"control": true,
+"qid": "d5-d4dep-paymentUnreachable-on-00-hard",
+"tier": "medium"
+},
+"f7eccb4d1a9efa8d": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-00-hard",
+"tier": "medium"
+},
+"f8bc89bc079a258a": {
+"control": false,
+"qid": "d4-d3dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"f99fe696b3cf7c6d": {
+"control": false,
+"qid": "d6-big-productCatalogFailure-on-05-easy",
+"tier": "easy"
+},
+"f9c3edc54fd6cbb7": {
+"control": false,
+"qid": "d3-d2dep-paymentFailure-50%-04-easy",
+"tier": "easy"
+},
+"fa235c55e099e6dd": {
+"control": false,
+"qid": "d6-big-paymentFailure-50%-01-hard",
+"tier": "medium"
+},
+"fa93192436f98b32": {
+"control": false,
+"qid": "d2-cc1-adFailure-on-01-hard",
+"tier": "medium"
+},
+"faae917de6f68844": {
+"control": false,
+"qid": "d1-c1-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"fb526a3c885af78c": {
+"control": false,
+"qid": "d2-d1dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"fba9c565fa20a6c4": {
+"control": false,
+"qid": "d4-cc2-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"fc276c675d47b561": {
+"control": true,
+"qid": "d4-cc2-adHighCpu-on-univ00-universal",
+"tier": "hard"
+},
+"fc902c91c7b4dea5": {
+"control": false,
+"qid": "d5-d4dep-paymentUnreachable-on-00-hard",
+"tier": "medium"
+},
+"fd118def51d7025b": {
+"control": true,
+"qid": "d2-d1dep-paymentFailure-50%-univ00-universal",
+"tier": "hard"
+},
+"fd9673c333f5a5ba": {
+"control": false,
+"qid": "d2-cc1-adManualGc-on-01-hard",
+"tier": "medium"
+},
+"fd9c1633e885d93b": {
+"control": false,
+"qid": "d1-i1-imageSlowLoad-on-00-hard",
+"tier": "medium"
+},
+"fdb365232589a8ae": {
+"control": true,
+"qid": "d4-d3dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"fdc254438efe2668": {
+"control": false,
+"qid": "d6-big-adManualGc-on-univ00-universal",
+"tier": "hard"
+},
+"fe0b4b036b5e4c63": {
+"control": true,
+"qid": "d1-i2-adFailure-on-03-easy",
+"tier": "easy"
+},
+"fe410c3504062f06": {
+"control": false,
+"qid": "d5-d4dep-paymentFailure-10%-01-hard",
+"tier": "medium"
+},
+"fe64740f96519a29": {
+"control": true,
+"qid": "d6-big-recommendationCacheFailure-on-univ00-universal",
+"tier": "hard"
+},
+"fe7e3bdf12c8b94a": {
+"control": false,
+"qid": "d4-d3dep-productCatalogFailure-on-11-easy",
+"tier": "easy"
+},
+"fe8b3488bec9be79": {
+"control": false,
+"qid": "d3-d2dep-productCatalogFailure-on-univ00-universal",
+"tier": "hard"
+},
+"fedbb6ae5863ce1d": {
+"control": false,
+"qid": "d6-big-recommendationCacheFailure-on-univ00-universal",
+"tier": "hard"
+},
+"ff449a321f0b8a03": {
+"control": true,
+"qid": "d6-big-adManualGc-on-04-easy",
+"tier": "easy"
+},
+"ffd47c3390fd9dc3": {
+"control": false,
+"qid": "d5-d4dep-cartFailure-on-03-easy",
+"tier": "easy"
+},
+"fffc4f0ed7444887": {
+"control": false,
+"qid": "d6-big-adManualGc-on-univ00-universal",
+"tier": "hard"
+}
+}

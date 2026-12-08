@@ -1,0 +1,21 @@
+{
+  "name": "orca-system",
+  "version": 1,
+  "description": "ORCA-bench's system, the OpenTelemetry Astronomy Shop: one entity per component (a service, a platform piece or a documented topic), named as its code and docs name it, with the kinds goal-blind extraction writes from its 464 source, config and doc files (memstore-arm-1's 6,332 facts).",
+  "mode": "open",
+  "default_type": "component",
+  "types": {
+    "component": {
+      "description": "A service (checkout, payment, cart), a platform piece (flagd, otel-collector, kafka) or a documented topic, by the name the code and docs use.",
+      "predicates": {
+        "how_it_works": {"type": "text", "card": "many"},
+        "dependency": {"type": "text", "card": "many", "description": "Who it calls or is called by, over what"},
+        "config": {"type": "text", "card": "many", "description": "Limits, timeouts, settings, flag variants"},
+        "telemetry": {"type": "text", "card": "many", "description": "The metrics, logs and spans it emits"},
+        "failure_mode": {"type": "text", "card": "many"},
+        "how_to_enable": {"type": "text", "card": "many"},
+        "feature_flag": {"type": "text", "card": "many"}
+      }
+    }
+  }
+}

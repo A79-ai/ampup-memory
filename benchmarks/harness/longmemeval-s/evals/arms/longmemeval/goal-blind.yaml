@@ -1,0 +1,11 @@
+name: goal-blind
+kind: goal_blind
+description: >
+  memstore with no goal: the facts memstore's goal-blind extraction found in the question's sessions
+  (MEMSTORE_EXTRACT_GOAL_BLIND=1, Claude Haiku 5.5), in the question's own scope of the build's local store. The top
+  40 facts for the question in date order, then the best-matching 1,500-character window of up to three sessions
+  behind them. The memory side of "Haiku + AmpUp, no goal".
+# A `serve --local` store with one team scope per question, served by one any-scope server (the adapter README's
+# "Serving the memstore arms"); shipped to each VM and served there from its own copy.
+build: {kind: workspace, spec: longmemeval/goal-blind}
+serve: {facts: 40, snippet_chars: 1500, excerpts: 3}

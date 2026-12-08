@@ -1,0 +1,19 @@
+name: openviking
+kind: goal_blind   # generic memory, as τ²'s and ORCA's OpenViking arms are
+description: >
+  Generic memory: OpenViking 0.4.23 over the question's own sessions. The build (longmemeval/openviking-full) ingested
+  each question's history into its own collection, viking://resources/lme-or/<question id>, through OpenRouter:
+  OpenViking split each session into passages of at most about 6,000 characters, summarised every passage and
+  folder with Claude Haiku 5.5 and embedded them with text-embedding-3-small. Per question, one `find` with the
+  question's text, scoped to its collection: the top passages, whole and best first, until the row's search arm's
+  budget is spent (11,400 characters, what `goal-blind` serves: its 40 facts and 3 excerpts came to a median of
+  11,341 characters on the mini in test-1; the last passage cut to fit), shown in date order, each headed by its
+  session's date. Before the search the collection is checked to hold exactly the question's own sessions; a
+  collection that doesn't is an infra failure, never a wrong answer.
+# Every sealed question's collection: the mini build's 120 as they were, and the other 279 ingested the same way
+# (longmemeval/openviking-full). The mini sessions read longmemeval/openviking.
+build: {kind: openviking, spec: longmemeval/openviking-full}
+# Generic memory gets the budget of the row's search-only arm, `goal-blind` (the table's apples-to-apples rule), in
+# characters: its served context's median on the mini (test-1: 11,341; 10,174 to 12,788). Changing it needs no
+# rebuild. The `passages` arm shows 18,000.
+serve: {chars: 11400, passages: 12}

@@ -1,0 +1,49 @@
+name: orca-bench
+description: >
+  ORCA-bench: find the root cause of an incident in a running microservice system from its
+  telemetry. 293 tasks drawn from 50 incidents; 40 are healthy controls.
+adapter: orca      # Harbor and terminus-2 on the bench VM (evals/adapters/orca.py)
+tasks:
+  ids: orca-bench/runs/memory-arms-1/subset_ids.txt
+  meta: orca-bench/task_meta.json
+  splits:
+    pilot: orca-bench/runs/memory-arms-1/pilot_ids.txt
+    main: orca-bench/runs/memory-arms-1/main_ids.txt
+    # A reproduction check: a Medium task both recorded arms solved (none and gofe), a Hard task only gofe
+    # solved, and a healthy control neither raised a false alarm on.
+    mini: evals/splits/orca-bench/mini.txt   # the 132 Medium incident tasks (evals/minis.py)
+    fold1-score: orca-bench/runs/ampup-goal-1/split/fold1_score.txt   # memstore's day folds: the tasks each fold's advice served
+    fold2-score: orca-bench/runs/ampup-goal-1/split/fold2_score.txt
+    smoke: ["3327d2f8d7860b10", "1e0728bc51238c41", "0992564c55ed9682"]
+    # (The private harness also had splits for unpublished experiments: a Claude Code memory arm and train mode.)
+  sealed: {split: all, n: 293, sha256: 8456b4973333fb0b81083b8bd1cdf3b2806226a06d18716bac69ac51c88a5f6f}
+sources: the system's source code, configuration and docs (464 files)
+unit: incident     # the task's qid; about eight tasks share one
+metrics: {primary: accuracy, also: [hallucinate, depth, false_alarm, empty]}
+baseline: none
+# `evals run --size`: mini by default, full for numbers the paper reports (evals/MINI.md)
+sizes:
+  mini: {split: mini, runs: 1}     # 132 Medium tasks over both day folds; MDE about 11 points
+  full: {split: all, runs: 1}      # 253 Medium and Hard tasks and the 40 controls; MDE about 7.5
+remote:            # mini and full runs on spot copies of the bench VM (evals/vms.yaml, evals/remote.py)
+  pool: orca
+  mini: {vms: 25, workers: 12}     # an incident a VM (25), 12 trials at a time on each (16 on a cold disk failed tmux)
+  full: {vms: 50, workers: 12}
+# Graded after the run, on the laptop, by each task's own check_prediction.py with its judge call made through the
+# Codex CLI (orca-bench/scripts/judge_codex.py). The ChatGPT sign-in can't serve the grader's default, GPT-5.4, so
+# GPT-6.1 Sol judges: compare arms within a session, not with runs GPT-5.4 graded. The in-run judge calls nothing.
+judge: {kind: rubric judge, model: gpt-6.1-sol, via: codex, reasoning_effort: high,
+        tasks_dir: "${AMPUP_BENCH_CHECKOUTS}/orca-bench/tasks/orca-bench",
+        python: "${AMPUP_BENCH_CHECKOUTS}/orca-bench/ORCA-bench/.venv/bin/python"}
+budget: {max_steps: 150}       # terminus-2's max_turns, as the memory arms ran
+harness:
+  # The bench host: a Linux VM with ORCA-bench, Harbor, the task packages and the telemetry cache under `root`.
+  # From another machine the adapter reaches it with `gcloud compute ssh` (your project, zone and VM name below);
+  # on the host itself (EVALS_ON_VM=1) it runs the same commands directly and reads none of these.
+  vm: {name: "${ORCA_BENCH_VM}", project: "${EVALS_GCP_PROJECT}", zone: "${ORCA_BENCH_ZONE}"}   # started and stopped by hand
+  root: /opt/orca                 # ORCA-bench checkout and Harbor venv, jobs/ (its .env.full isn't read)
+  tasks: /opt/orca/tasks/full     # the 755 public task packages; arm packages are made from them on the VM
+  snapshot: be93ba8e48d4          # the telemetry snapshot cache every task mounts
+  agent: terminus-2
+  preinstall_tmux: true           # in every arm, as the memory arms ran (make_arm_tasks.py --preinstall-tmux)
+retry: {on: infra, max_attempts: 3, rejudge: on judge error only}

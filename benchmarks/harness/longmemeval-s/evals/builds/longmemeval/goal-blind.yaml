@@ -1,0 +1,37 @@
+name: goal-blind
+benchmark: longmemeval
+system: memstore
+description: >
+  LongMemEval-S's memstore memory with no goal, for the Haiku table's mini: each of the 120 mini questions' sessions
+  in a team scope of its own (`team:q_<id>`), with the facts memstore's goal-blind extraction finds in them
+  (MEMSTORE_EXTRACT_GOAL_BLIND=1, Claude Haiku 5.5 through OpenRouter, one call at a time). Passages and facts are
+  indexed inside the store, scope by scope. It is the search half of both AmpUp arms (APPLES.md); the dev practice
+  runs are `none` and read no memory.
+workspace: longmemeval
+# A `serve --local` store (evals/builds/memstore.py), made on the laptop at <stores>/<id> and served from a copy at the
+# same path on each VM by ONE server that reads any scope a request names (MEMSTORE_SERVE_ANY_SCOPE=1,
+# `?scope=team:q_<id>`): evals/adapters/longmemeval/README.md, "Serving the memstore arms".
+store: local
+stores: ${AMPUP_BENCH_HOME}/lme
+keep_corpus: false   # the adapter maps an episode back to its session from the dataset itself
+memstore:
+  env:
+    MEMSTORE_EMBED: local                               # bge-small-en-v1.5 on the CPU, as every local store
+    MEMSTORE_EXTRACT: openrouter                        # one call at a time
+    MEMSTORE_EXTRACT_MODEL: anthropic/claude-haiku-5.5
+    MEMSTORE_EXTRACT_GOAL_BLIND: "1"                    # no goal: every episode, with the goal-blind prompt
+loads:
+  - prepare: lme-corpus
+    ids: {mini: evals/splits/longmemeval/mini.txt}   # mini runs only (APPLES.md): the 120 scored questions
+    dataset_sha256: d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442
+# `memstore extract <scope> --local` for every scope, through orca-bench/runs/ampup-goal-1/tools/meter.py (a
+# pass-through to openrouter.ai that logs each reply's charge), with memstore's model-call cache outside the store
+# (${AMPUP_BENCH_HOME}/model-cache, shared by every build on the laptop, or MEMSTORE_MODEL_CACHE). The build stops once the meter's total passes max_usd, and
+# `python -m evals build longmemeval/goal-blind --resume` carries on where it stopped.
+extract:
+  parallel: 16          # MEMSTORE_EXTRACT_PARALLEL: calls in flight within a scope
+  passes: 3             # a scope with episodes whose reply didn't parse is extracted again, up to 3 runs
+  max_usd: 25
+index_workers: 3       # scopes indexed side by side (one `serve <scope> --local` each), after extraction
+serve_any_scope: true  # then every scope is read through one any-scope server, as a run reads it, before archiving
+estimate: "about $5.5: $0.00106 a session (3 dev questions measured) over the mini's 5,768 sessions"

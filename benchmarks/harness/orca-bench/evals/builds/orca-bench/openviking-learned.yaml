@@ -1,0 +1,51 @@
+name: openviking-learned
+benchmark: orca-bench
+system: openviking
+description: >
+  ORCA-bench's generic memory given the practice runs AmpUp learned from: the `openviking` arm's index of the 464-file
+  corpus (orca-bench/openviking-or, its pinned archive, not ingested again) plus the experiences OpenViking 0.4.23's own
+  trainer (session/train, SessionCommitPolicyTrainer) distilled from the 454 graded practice runs AmpUp's recorder
+  posted, each run exactly as posted, one OpenViking user space per day fold: orca-fold1 learned only fold 1's 238 runs
+  and serves the tasks fold 1 scores, orca-fold2 the reverse. The build is that workspace after training, archived
+  with its sha256; training again would be another build. No run restores it: evals.builds.openviking_learned
+  `render` reads it once to write the arm's served advice (orca-bench/runs/openviking-learned/served), which is
+  pinned in the arm.
+openviking:
+  version: 0.4.23
+  collection: viking://resources/orca-otel-corpus
+  embedding: {provider: openai, model: openai/text-embedding-3-small, api_base: "https://openrouter.ai/api/v1",
+              dimension: 1536}
+  vlm: {provider: litellm, model: openrouter/anthropic/claude-haiku-5.5}   # the trainer's model; `find` calls none
+  base: {spec: orca-bench/openviking-or, sha256: 2084128ff8337dbce9d767edcf864af0815c518ad456dc47c556def32ebd987a}
+  experiences:   # viking://user/<user>/memories/experiences, account = user (auth_mode dev); the gateway fixes both
+    users: {1: orca-fold1, 2: orca-fold2}
+    count: {orca-fold1: 32, orca-fold2: 31}
+    exported: orca-bench/runs/openviking-learned/experiences   # the same, without OpenViking's metadata block
+  trainer: {kind: SessionCommitPolicyTrainer, memory_types: [cases, trajectories, experiences],
+            policy_snapshot_id: ampup-practice-runs}
+workspace_archive:
+  url: ${EVALS_DURABLE_URL}/orca-bench/openviking-learned/ws-a5db6325.tar.gz
+  sha256: a5db6325dcfb228606268760162cd3ecf65c913102d679e88503d826a2b98aca
+sources:
+  corpus:
+    kind: orca-corpus
+    manifest: orca-bench/runs/openviking-arm-1/kb/corpus_manifest.tsv
+  runs_fold1: {manifest: orca-bench/runs/ampup-goal-1/runs/fold1.jsonl}   # sha256 of each run as AmpUp posted it
+  runs_fold2: {manifest: orca-bench/runs/ampup-goal-1/runs/fold2.jsonl}
+  folds: {manifest: orca-bench/runs/ampup-goal-1/split}                  # AmpUp's day folds
+cost:   # training, once; restoring it calls no model
+  model_calls:
+    - {model: anthropic/claude-haiku-5.5, via: openrouter, calls: 1857, tokens_in: 43432531, tokens_out: 6214435,
+       usd: 7.4505}                                  # OpenRouter's charge, call by call (tools/meter.py)
+    - {model: openai/text-embedding-3-small, via: openrouter, calls: 2631, tokens_in: 2132185, usd: 0.0426}
+  usd: 7.49
+  base_usd: 0.39   # orca-bench/openviking-or's index, paid once and reused
+  attempts: 0.15   # the 10-rollout smoke (fold 1, $0.123) and a 3-rollout one, not in the archive
+made_with: >
+  2026-10-21 on the laptop: `python3 -m evals.builds.openviking_learned records orca-bench` (454 records, each checked
+  against its sha256 in runs/fold<k>.jsonl), then evals/builds/openviking_train.py under OpenViking's own Python
+  (--concurrency 10, both folds side by side, 5,415 s; then --resume for the 10 rollouts whose commit had failed,
+  257 s): the base archive unpacked, openviking-server 0.4.23 with Agent Evolution on and every model call through
+  tools/meter.py to OpenRouter, one SessionCommitPolicyTrainer rollout per record; 92 commit attempts failed and were
+  retried (Haiku's batch-merge output unparseable in OpenViking's policy optimizer, or OpenRouter disconnects); 454 of
+  454 committed; the queue drained, the server stopped and `ws/` archived.

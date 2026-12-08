@@ -1,0 +1,14 @@
+name: files
+kind: retrieval
+description: >
+  The baseline: the persona's whole history as a folder of files in the agent's working folder, one markdown file
+  per month with each message under its date and id, read with Codex's read-only shell. No memory system.
+build: null
+serve:
+  files: history
+  shell: true
+  instructions: >-
+    Your earlier conversations with {name} are in the folder history/ in your working folder: one markdown file
+    per month, each message under its date. Search and read them with the shell whenever the request may depend
+    on something {name} said before. The folder is read-only and holds only the history: do the request with
+    the app tools, not by writing files.
