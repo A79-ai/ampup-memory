@@ -36,7 +36,7 @@ Reference rows from other sessions:
 - Sonnet 5.5: `files` 46.0%, and `memstore` (search only, no advice) 40.9%.
 - Opus 5.5: `files` 50.5%.
 
-Sonnet and Opus costs are list price × tokens: $0.46, $0.55 and $0.92 per conversation. The paper describes Sonnet's "+ AmpUp Memory" row as advice-learned. The run is `memstore` search only.
+Sonnet and Opus costs are list price × tokens: $0.46, $0.55 and $0.92 per conversation. Sonnet's "+ AmpUp Memory" row is `memstore` search only, with no learned advice.
 
 ## Upstream data and harness (not included)
 

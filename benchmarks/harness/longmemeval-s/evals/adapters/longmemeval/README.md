@@ -2,7 +2,7 @@
 
 ## Through the runner (EV3)
 
-`python -m evals run longmemeval` runs the benchmark's four arms, one per column of the paper's Table 1, with
+`python -m evals run longmemeval` runs the benchmark's four arms, one per arm of the published table, with
 the same answerer, prompt and official judge prompt. Only the memory differs. Everything it reads is in this repo:
 
 - **Dataset.** LongMemEval's public `longmemeval_s_cleaned.json` goes in `data/longmemeval/`. It isn't
@@ -133,7 +133,7 @@ memory arms read build `99bf49a04931f046`
 [`results/longmemeval/test-1/`](../../../results/longmemeval/test-1/).
 
 The sessions' manifests pin this repo at `26cac1760`, where the adapter was before its commits were rebased
-onto main for merging. That commit is kept on the private repo's branch `archive/ev3-longmemeval-as-run`; its adapter is `asrun_test1.py` here. The arms then
+onto main for merging. That commit is kept on a private branch; its adapter is `asrun_test1.py` here. The arms then
 named their build `{kind: memory}`, now `{kind: goal}`; it is the same build and the same snapshots.
 
 | Arm | Correct | Context tokens, median | Paired with `goal` (95% CI, sign test) |

@@ -96,8 +96,8 @@ Mem0 OSS: `../locomo/scripts/mem0-oss/run.sh longmemeval <name>`.
 
 ## What can't be rerun exactly, and why
 
-- **test-1's ref is outside the original brief.** It ran at a commit kept only on the private repo's
-  `archive/ev3-longmemeval-as-run` branch (manifest label `archive-as-run:`). Its adapter, spec, arms and goal are
+- **test-1 ran at a commit that is not on main.** It is kept on a private branch (manifest label
+  `archive-as-run:`). Its adapter, spec, arms and goal are
   here (`asrun_test1.py`, reference only; `longmemeval-test1.yaml`; `evals/arms/longmemeval-test1/`;
   `evals/goals/longmemeval-test1.json`). Its arms named a build kind (`memory`) this harness lacks; they now read the
   same snapshots as `{kind: goal}`, and its in-run judge is `gpt4o_judge.py` after the run.
@@ -110,5 +110,5 @@ Mem0 OSS: `../locomo/scripts/mem0-oss/run.sh longmemeval <name>`.
   the Codex CLI on a ChatGPT sign-in.
 - **The Mem0-harness runs** used `claude -p` on a Claude Code subscription (`claude_api.py`); the AmpUp arm's files
   (`mem0-harness/goals`, `run_lme.sh`, `lme_corpus.py`, the 2026-11-27 notes) come from a private side branch
-  (manifest label `locomo-mem0-harness-branch:`), outside the original brief.
+  from a branch that is not on main.
 - Mentions like "memstore d449757" in comments name commits of the then-private engine.
