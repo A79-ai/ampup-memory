@@ -620,12 +620,18 @@ export function Home({
   const withAsks = admin && !!one?.activity?.by_day;
 
   // The memory's totals, one figure each: the folders a reader fills first (notes are left out: Advice is
-  // what the reader acts on).
-  const totals = [
-    { name: "sources", label: "Episodes" },
-    { name: "entities", label: "Entities" },
-    { name: "advice", label: "Advice" },
-  ] as const;
+  // what the reader acts on). Each opens the page that lists it: entities on Facts, advice on Advice (its lessons,
+  // where the transport reads them), and episodes on the host's Sources, as no memory page lists them (without
+  // one, the figure is no link).
+  const totals: { name: "sources" | "entities" | "advice"; label: string; to?: string }[] = [
+    { name: "sources", label: "Episodes", to: connect?.sources },
+    { name: "entities", label: "Entities", to: href({ kind: "facts" }) },
+    {
+      name: "advice",
+      label: "Advice",
+      to: href(can.lessons ? { kind: "learned" } : { kind: "advice" }),
+    },
+  ];
 
   return (
     <div className="hm">
@@ -675,13 +681,13 @@ export function Home({
       ) : (
         <>
           <div className="hm-stats">
-            {totals.map(({ name, label }) =>
+            {totals.map(({ name, label, to }) =>
               // Counting: no counts yet, or (episodes and entities, counted in the background) not this one yet. A
               // folder the memory doesn't have counts 0.
               counts && !((name === "sources" || name === "entities") && counts[name] == null) ? (
                 <Stat
                   key={name}
-                  href={href({ kind: "folder", path: [name] })}
+                  href={to}
                   label={label}
                   n={count(name)}
                   note="in memory"
@@ -728,14 +734,16 @@ export function Home({
             <section className="hm-panel" aria-labelledby="hm-sources">
               <h2 className="hm-panel-h" id="hm-sources">
                 Sources
-                <a className="hm-all" href={href({ kind: "folder", path: ["sources"] })}>
-                  View all <Icon name="chevron" size={12} />
-                </a>
+                {connect?.sources && (
+                  <a className="hm-all" href={connect.sources}>
+                    View all <Icon name="chevron" size={12} />
+                  </a>
+                )}
               </h2>
               {recent.length > 0 ? (
                 <ul className="hm-sources" aria-label="Sources">
                   {recent.slice(0, 6).map(({ c, at }) => (
-                    <SourceRow key={c.name} c={c} at={at} since={since} href={href} />
+                    <SourceRow key={c.name} c={c} at={at} since={since} to={connect?.sources} />
                   ))}
                 </ul>
               ) : done("week", sourcesGot) ? (
@@ -1065,13 +1073,21 @@ function ConnectorsPaid({
   );
 }
 
-function Stat({ href, label, n, note }: { href: string; label: string; n: number; note?: string }) {
-  return (
-    <a className="hm-stat" href={href}>
+/** A figure, opening the page that lists what it counts; with nowhere to open, just the figure. */
+function Stat({ href, label, n, note }: { href?: string; label: string; n: number; note?: string }) {
+  const parts = (
+    <>
       <span className="hm-stat-label">{label}</span>
       <span className="hm-n">{n.toLocaleString()}</span>
       {note && <span className="hm-note">{note}</span>}
+    </>
+  );
+  return href ? (
+    <a className="hm-stat" href={href}>
+      {parts}
     </a>
+  ) : (
+    <div className="hm-stat">{parts}</div>
   );
 }
 
@@ -1161,20 +1177,29 @@ function DailyChart({
   );
 }
 
-function SourceRow({ c, at, since, href }: { c: Child; at: number; since: number; href: HrefOf }) {
+/** A source on Home's list: its episodes and when it last wrote, opening the host's Sources where there is one. */
+function SourceRow({ c, at, since, to }: { c: Child; at: number; since: number; to?: string }) {
   const fresh = at >= since;
-  const to: Focus =
-    c.kind === "episode" && c.episode_id
-      ? { kind: "episode", id: c.episode_id }
-      : { kind: "folder", path: c.path };
+  const parts = (
+    <>
+      <span className={`hm-dot ${fresh ? "hm-dot-on" : ""}`} aria-hidden="true" />
+      <span className="hm-source-name mono">{c.name}</span>
+      <span className="hm-when">{at ? ago(at) : ""}</span>
+      <span className="hm-fig">{(c.count ?? 1).toLocaleString()}</span>
+    </>
+  );
+  const title = at ? when(at) : undefined;
   return (
     <li>
-      <a className="hm-source" href={href(to)} title={at ? when(at) : undefined}>
-        <span className={`hm-dot ${fresh ? "hm-dot-on" : ""}`} aria-hidden="true" />
-        <span className="hm-source-name mono">{c.name}</span>
-        <span className="hm-when">{at ? ago(at) : ""}</span>
-        <span className="hm-fig">{(c.count ?? 1).toLocaleString()}</span>
-      </a>
+      {to ? (
+        <a className="hm-source" href={to} title={title}>
+          {parts}
+        </a>
+      ) : (
+        <span className="hm-source" title={title}>
+          {parts}
+        </span>
+      )}
     </li>
   );
 }
