@@ -643,12 +643,15 @@ pub fn transcripts_of(log: &[Arc<Logged>], user: &str) -> std::collections::Hash
 
 /// Entry `id` of `log` with its transcript (its end, past [`TRANSCRIPT_MAX`] characters), for an org's admin
 /// (`/admin {op: "conversation"}`): read whatever its ACL, since the admins read their people's activity.
+/// A session's also carries what memory saved it ([`savings`]) and what its advice is known to do
+/// ([`advice_effect`]): `admin` says whether its situation is compared over everyone's sessions or the reader's own.
 /// None: no such entry.
 pub async fn transcript(
     store: &Store,
     scope: &Scope,
     log: &[Arc<Logged>],
     id: &str,
+    admin: bool,
 ) -> Result<Option<Value>> {
     let Some(l) = log
         .iter()
@@ -694,5 +697,122 @@ pub async fn transcript(
         v["transcript_text"] = json!(tail);
         v["transcript_cut"] = json!(n > TRANSCRIPT_MAX);
     }
+    // Figures that never cost the transcript: one that doesn't read is left out.
+    if let Some(s) = &l.session {
+        match savings(store, scope, l, s).await {
+            Ok(Some(x)) => v["session"]["savings"] = x,
+            Ok(None) => {}
+            Err(e) => eprintln!("conversation {id} in {scope}: savings left out: {e:#}"),
+        }
+        match advice_effect(store, scope, l, s, admin).await {
+            Ok(x) => v["session"]["advice_effect"] = x,
+            Err(e) => eprintln!("conversation {id} in {scope}: advice effect left out: {e:#}"),
+        }
+    }
     Ok(Some(v))
+}
+
+/// What memory's reads saved session `l`, as Home's reuse prices them ([`crate::fact_reuse::session`]): what its row
+/// kept as it ended, or for an open one what this server holds of its person's reads since it began. None for one
+/// that ended before these were kept.
+async fn savings(
+    store: &Store,
+    scope: &Scope,
+    l: &Logged,
+    s: &crate::qa_log::SessionPart,
+) -> Result<Option<Value>> {
+    let kinds = match (&s.reuse, s.ended_at) {
+        (Some(r), _) => r.clone(),
+        (None, None) => crate::fact_reuse::of_session(
+            scope,
+            &l.asker,
+            l.asked_at - crate::served_checks::EARLY,
+            crate::now_micros(),
+        ),
+        (None, Some(_)) => return Ok(None),
+    };
+    crate::fact_reuse::session(store, scope, &kinds)
+        .await
+        .map(Some)
+}
+
+/// The days a session's situation is compared over ([`advice_effect`]): the savings report's default.
+const SITUATION_DAYS: i64 = 30;
+
+/// Whether `k` names a team situation: not a person's own note, a compiled skill or another scope's line.
+fn team_key(k: &str) -> bool {
+    !k.starts_with("mine:") && !k.starts_with(crate::advice::SKILL) && !k.contains('#')
+}
+
+/// What the advice session `l` was served, withheld or looked up is known to do over `scope`'s sessions: each such
+/// team note's evidence ([`crate::sessions::evidence`]: each person's latest judged session with it), with its value
+/// in points of success rate over the holdout once each side has `min_sessions` decided; and its situation (the
+/// first it was routed, [`crate::savings::kind_of`], else its first lookup's) given advice against held out over the
+/// last [`SITUATION_DAYS`], as the savings report reads sessions: everyone's for an `admin`, else the reader's own.
+async fn advice_effect(
+    store: &Store,
+    scope: &Scope,
+    l: &Logged,
+    s: &crate::qa_log::SessionPart,
+    admin: bool,
+) -> Result<Value> {
+    let mut keys: Vec<&str> = vec![];
+    let looked: Vec<&str> = s.lookups.iter().filter_map(|x| x.key.as_deref()).collect();
+    for k in s
+        .served
+        .iter()
+        .chain(&s.withheld)
+        .map(String::as_str)
+        .chain(looked.iter().copied())
+    {
+        if team_key(k) && !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    let bar = match store.directory_behind().await {
+        Ok(d) => crate::sessions::min_evidence(Some(&d.dir), scope),
+        Err(_) => crate::sessions::min_evidence(None, scope),
+    };
+    let tallies = match keys.is_empty() {
+        true => BTreeMap::new(),
+        false => crate::sessions::evidence(store, scope).await?,
+    };
+    let points = |v: Option<f64>| v.map(|v| (v * 1000.0).round() / 10.0);
+    let notes: Vec<Value> = keys
+        .iter()
+        .map(|k| {
+            let t = tallies.get(*k).cloned().unwrap_or_default();
+            let decided = (
+                t.served_succeeded + t.served_failed,
+                t.withheld_succeeded + t.withheld_failed,
+            );
+            json!({"key": k,
+                   "served": s.served.iter().any(|x| x == k),
+                   "withheld": s.withheld.iter().any(|x| x == k),
+                   "looked_up": looked.iter().filter(|x| *x == k).count(),
+                   "evidence": t,
+                   "decided": {"served": decided.0, "withheld": decided.1},
+                   "sessions": decided.0 + decided.1,
+                   "value_points": points(t.value(bar)),
+                   "checked_value_points": points(t.checked_value()),
+                   "ratified": t.ratified(bar),
+                   "proven": t.proven()})
+        })
+        .collect();
+    let kind = crate::savings::kind_of(s)
+        .map(String::as_str)
+        .or_else(|| looked.iter().copied().find(|k| team_key(k)));
+    let situation = match kind {
+        Some(k) => {
+            let all = crate::sessions::list(store, scope).await?;
+            let since = crate::now_micros() - SITUATION_DAYS * DAY_MICROS;
+            let mut v = crate::savings::arms_of(&all, k, since, |o| admin || o.asker == l.asker);
+            v["key"] = json!(k);
+            v["days"] = json!(SITUATION_DAYS);
+            v["of"] = json!(if admin { "everyone" } else { "you" });
+            v
+        }
+        None => Value::Null,
+    };
+    Ok(json!({"min_sessions": bar, "notes": notes, "situation": situation}))
 }

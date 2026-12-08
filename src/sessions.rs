@@ -4707,6 +4707,18 @@ pub async fn end(
     if let Some(n) = name_arg(args) {
         s.name = Some(n.into());
     }
+    // What memory's reads stood in for in it: its person's reads this server served from its start to its end
+    // (`crate::fact_reuse::of_session`). One backfilled ran long before any read here. An end that replaces an
+    // idle one, after a restart took the reads, keeps what the first end kept.
+    if occurred.is_none() {
+        let from = l.asked_at - crate::served_checks::EARLY;
+        let to = s.ended_at.unwrap_or_else(now_micros);
+        let r = crate::fact_reuse::of_session(scope, &l.asker, from, to);
+        let reads = crate::fact_reuse::reads_in;
+        if s.reuse.as_ref().is_none_or(|old| reads(old) <= reads(&r)) {
+            s.reuse = Some(r);
+        }
+    }
     // The PRs it opened or pushed to, which what becomes of them grades ([`pr_event`]).
     if let Some(t) = &transcript {
         crate::session_prs::merge(&mut s.prs, crate::session_prs::links_in(t));

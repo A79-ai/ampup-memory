@@ -12844,7 +12844,7 @@ async fn directory_change(
                     && (l.asker == who.user() || (admin && crate::runs::is_import(&l.asker)))
             });
             let found = match theirs {
-                true => crate::activity::transcript(&store, &scope, &log, id).await?,
+                true => crate::activity::transcript(&store, &scope, &log, id, admin).await?,
                 false => None,
             };
             let Some(mut v) = found else {
@@ -12918,7 +12918,7 @@ async fn directory_change(
         let log = crate::qa_log::list(&store, &scope, None).await?;
         let mut v = if req["op"] == "conversation" {
             let id = req["id"].as_str().unwrap_or_default();
-            let Some(v) = crate::activity::transcript(&store, &scope, &log, id).await? else {
+            let Some(v) = crate::activity::transcript(&store, &scope, &log, id, true).await? else {
                 return Err(Refused(format!("no entry {id:?} in {scope}'s answer log")).into());
             };
             eprintln!("conversation: {} read {id} in {scope}", who.user());

@@ -183,6 +183,11 @@ pub struct SessionPart {
     /// client read it from the transcript ([`crate::sessions::name_arg`]): none where it gave none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<SharedStr>,
+    /// What memory's reads stood in for in it, by kind of read, as Home's reuse counts them
+    /// ([`crate::fact_reuse::of_session`]): counts and episode ids alone, kept as it ends. None where it ended before
+    /// these were kept, or hasn't ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse: Option<BTreeMap<String, crate::fact_reuse::Kind>>,
 }
 
 /// A session's place in its conversation, as one task of several ([`crate::task_turns`]).
@@ -1461,6 +1466,7 @@ fn session_bytes(p: &SessionPart) -> usize {
         + shared_bytes(&p.topic)
         + json_bytes(&p.span)
         + shared_bytes(&p.name)
+        + json_bytes(&p.reuse)
 }
 
 /// A served-versions map's share of its bytes (one tree node of about 544 bytes per 11 entries, and its text) over the
@@ -1727,7 +1733,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
         let (served_versions, lookups, prs) = (oo("served_versions"), oo("lookups"), oo("prs"));
         let (thread, split, skills) = (oo("thread"), oo("split"), oo("skills"));
         let (repo, usage, answers) = (oo("repo"), oo("usage"), oo("answers"));
-        let (topic, span, name) = (oo("topic"), oo("span"), oo("name"));
+        let (topic, span, name, reuse) = (oo("topic"), oo("span"), oo("name"), oo("reuse"));
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -1817,6 +1823,9 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok()),
                         name: pool.opt(&name[i]),
+                        reuse: reuse[i]
+                            .as_deref()
+                            .and_then(|v| serde_json::from_str(v).ok()),
                     }),
                 }),
             });
@@ -2251,6 +2260,16 @@ impl StoreQaLog for Store {
                     }),
                 ),
                 ("name", opt(&|l| sp(l, &|s| own(&s.name)))),
+                (
+                    "reuse",
+                    opt(&|l| {
+                        sp(l, &|s| {
+                            s.reuse
+                                .as_ref()
+                                .map(|r| serde_json::to_string(r).unwrap_or_default())
+                        })
+                    }),
+                ),
             ],
             OnConflict::Recommit,
         );

@@ -198,6 +198,32 @@ fn read(l: &Logged, since: i64) -> Option<(usize, Option<String>, Sess)> {
     ))
 }
 
+/// Kind `kind`'s sessions of `all` that `keep` keeps, ended since `since`, as the comparison reads them: per arm, how
+/// many, how many have an outcome and how many of those went well (`{advice, holdout}`, Traces' `Arm`s).
+pub(crate) fn arms_of(
+    all: &[std::sync::Arc<Logged>],
+    kind: &str,
+    since: i64,
+    keep: impl Fn(&Logged) -> bool,
+) -> Value {
+    let mut arms = [[0usize; 3]; 2];
+    for l in all.iter().filter(|l| keep(l)) {
+        let Some((arm, Some(k), s)) = read(l, since) else {
+            continue;
+        };
+        if k != kind {
+            continue;
+        }
+        arms[arm][0] += 1;
+        if let Some(ok) = s.ok {
+            arms[arm][1] += 1;
+            arms[arm][2] += ok as usize;
+        }
+    }
+    let arm = |a: [usize; 3]| json!({"sessions": a[0], "with_outcome": a[1], "went_well": a[2]});
+    json!({"advice": arm(arms[0]), "holdout": arm(arms[1])})
+}
+
 /// The kinds with at least one session `has` in each arm, each arm's such sessions.
 fn compare(kinds: &Kinds, has: impl Fn(&Sess) -> bool) -> Kinds {
     kinds
