@@ -155,6 +155,35 @@ pub struct Extract {
     /// read so a schema version that set it still parses, never applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_subjects_per_episode: Option<u32>,
+    /// What becomes of the scope's episodes `sources` doesn't name ([`Others`]).
+    #[serde(default, skip_serializing_if = "Others::is_empty")]
+    pub others: Others,
+}
+
+/// `extract.others`: the scope's episodes `sources` doesn't name, which the schema's own types are not filled from
+/// (a sales memory's pull requests, sessions and engineering channels). Unset, they are read with the schema
+/// offered, as before.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Others {
+    /// A built-in schema (`engineering`) whose types and guidance they are read with, in place of this schema's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_with: Option<String>,
+    /// Source prefixes (`slack:acme:thread:C012`) whose episodes are read for no facts at all: a channel of no team's
+    /// work. `sources` claims first, so a prefix here never drops what it names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skip: Vec<String>,
+}
+
+impl Others {
+    pub fn is_empty(&self) -> bool {
+        self == &Others::default()
+    }
+
+    /// Whether `source` is one never read for facts.
+    pub fn skips(&self, source: &str) -> bool {
+        self.skip.iter().any(|p| source.starts_with(p.as_str()))
+    }
 }
 
 /// `extract.writer`: the id the episodes' writer is known by (`person:me`), and the names they go by.
@@ -550,6 +579,14 @@ impl Schema {
     pub fn check(&self) -> Result<()> {
         ensure!(!self.name.trim().is_empty(), "schema needs a name");
         if let Some(x) = &self.extract {
+            if let Some(w) = &x.others.read_with {
+                ensure!(
+                    builtin(w).is_some(),
+                    "schema {}: extract.others.read_with {w:?} is not a built-in schema ({})",
+                    self.name,
+                    BUILTIN.join(", ")
+                );
+            }
             for t in [&x.sources.from, &x.sources.to].into_iter().flatten() {
                 ensure!(
                     parse_time(t).is_some(),

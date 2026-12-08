@@ -3386,8 +3386,16 @@ async fn run_with(
         false => HashSet::new(),
     };
     let arrived = &arrived;
+    // What the schema's `extract.others.skip` names is read for nothing: a channel of no team's work.
+    let others = schema
+        .as_deref()
+        .and_then(|s| s.extract.as_ref())
+        .map(|x| x.others.clone())
+        .unwrap_or_default();
+    let others = &others;
     let keep: &(dyn Fn(&Episode) -> bool + Send + Sync) = &|e| {
         !goals::claimed(active.first(), e)
+            && !others.skips(&e.source)
             && !e.source.starts_with("goal:")
             && (only.is_none_or(|ids| starter(e, ids)) && typed(scope, e)
                 || records && ended_record(e, arrived))

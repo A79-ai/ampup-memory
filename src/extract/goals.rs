@@ -367,18 +367,33 @@ impl Offer {
             reconcile: false,
         };
         let mut o = Self::schema_offer(base, kind, contract, String::new())?;
-        // A schema that names its sources (a sales memory's calls, emails and CRM) is filled from those alone. An
-        // episode they don't name, here because nothing claimed it (a pull request, a session's record), is read
-        // with its own type's catalog, its types and guidance, not the schema's: offered deals, objections and next
-        // steps, and told the memory is for knowing where deals stand, a pull request wrote its title and a
-        // session its plans as the schema's facts. What it writes is still checked against the whole schema.
-        // A catalog's `finding` is a compile step's, not extraction's: offered it, a pull request wrote every
-        // statement as a finding of its own, with its kind and area as two more facts.
-        if x.is_some_and(|x| !x.sources.prefixes.is_empty()) {
-            let own = |t: &str| t != "finding" && o.adds.types.contains_key(t);
-            o.offered.types.retain(|t, _| own(t));
-            o.offered.guidance = o.adds.guidance.clone();
-            o.discover.retain(|t| own(t));
+        // An episode the schema's sources don't name, here because nothing claimed it, is read with the types of
+        // the built-in schema `extract.others.read_with` names, and its guidance, in place of the schema's own: a
+        // sales memory's pull requests, sessions and engineering channels are read as engineering, not offered
+        // deals and next steps and told the memory is for knowing where deals stand (a pull request wrote its
+        // title, a session its plans, as the schema's facts). A type both declare is offered as the schema
+        // declares it. What the episode writes is checked against the schema with those types laid over it.
+        if let Some(name) = x.and_then(|x| x.others.read_with.as_deref()) {
+            let json = crate::query::schema::builtin(name)
+                .with_context(|| format!("schema {}: no built-in schema {name}", base.name))?;
+            let with = Schema::parse(json)?;
+            // `finding` is a compile step's, not extraction's: offered it, a pull request wrote every statement
+            // as a finding of its own, with its kind and area as two more facts.
+            let mut types = with.types.clone();
+            types.remove("finding");
+            let laid = Schema {
+                types: types.clone(),
+                ..with.clone()
+            };
+            o.checked = overlay(Some(&o.checked), &laid)?;
+            o.adds = overlay(Some(&o.adds), &laid)?;
+            o.offered.types = types
+                .into_iter()
+                .map(|(t, d)| (t.clone(), base.types.get(&t).cloned().unwrap_or(d)))
+                .collect();
+            o.offered.guidance = with.guidance.clone();
+            let offered = &o.offered.types;
+            o.discover.retain(|t| offered.contains_key(t));
         }
         o.actor = format!(
             "extract:{}@{}/schema:{}/{}",

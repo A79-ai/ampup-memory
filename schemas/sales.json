@@ -302,6 +302,7 @@
     "One person may have several ids: person:<email> from calls, calendars and emails, and contact:, lead: or rep: from the CRM. Search by their email to find them all."
   ],
   "extract": {
+    "others": {"read_with": "engineering"},
     "sources": {"prefixes": ["ampup:meeting:", "email:hubspot:", "slack:ampup:thread:", "mcp:remember_memory:", "hubspot:", "salesforce:", "dynamicsCRM:", "email:", "gong:", "fireflies:", "fathom:", "granola:", "calendar:"]},
     "aggregates": {"elements": {"meddpicc.champion": ["advocate"], "meddpicc.competition": ["competitor", "current_tool"], "meddpicc.decision_criteria": ["decision_criterion", "requirement"], "meddpicc.decision_process": ["decision_process_step", "decision_date", "decision_maker"], "meddpicc.economic_buyer": ["economic_buyer"], "meddpicc.identify_pain": ["pain", "compelling_event"], "meddpicc.metrics": ["close_rate", "avg_deal_size", "team_size", "desired_outcome"]}, "every": 1, "items": {"commitment": ["open", "done", "dropped"], "meeting_plan": ["proposed", "confirmed", "held", "superseded", "cancelled"], "objection": ["open", "handled"]}, "max_wait_minutes": 5, "plans": ["next_meeting", "due", "starts_at"], "subject": "deal"},
     "outcomes": ["slack:ampup:thread:", "mcp:remember_memory:"]
