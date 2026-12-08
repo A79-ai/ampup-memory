@@ -90,8 +90,8 @@
 //!
 //! Gated, capped and undoable. The server runs a pass per scope a night, in the nightly maintenance window (once none
 //! has run since the window last opened, [`Gate::since`]: the clock, not the last pass, so it never drifts out; the
-//! hourly look runs it once the window has closed if the night had none; without a window, at most once per
-//! `AMPUP_MEMORY_DREAM_SECS`), over the audiences with 20 new facts each (`AMPUP_MEMORY_DREAM_FACTS`), each within its
+//! hourly look runs it once the window has closed if the night had none; a Kubernetes CronJob's pass keeps to the same
+//! nights whenever it fires, [`Gate::scheduled`]; without a window, at most once per `AMPUP_MEMORY_DREAM_SECS`), over the audiences with 20 new facts each (`AMPUP_MEMORY_DREAM_FACTS`), each within its
 //! own budget of model calls ([`Budget`]), and only on the scopes `AMPUP_MEMORY_DREAM_ON` names: off by default. A
 //! look with nothing to do reads no facts ([`look`]). What the code refused of what the model proposed is counted by
 //! rule ([`Report::refused_by`]). Everything a pass commits,
@@ -395,15 +395,23 @@ pub struct Gate {
     pub facts: usize,
     pub budget: Budget,
     /// The nightly maintenance window this server runs (`crate::server::maintenance::running`), which passes keep
-    /// to: a scope is due once no pass has run since the window last opened. None (a scheduled job, a server that
-    /// runs no window): once none has run for `every`.
+    /// to: a scope is due once no pass has run since the window last opened. A scheduled job's is the window its
+    /// environment names ([`Gate::scheduled`]). None (a server that runs no window): once none has run for `every`.
     pub window: Option<crate::server::maintenance::Window>,
     /// The hourly look's gate: no pass while the window is open, which is the night step's to run. It runs one only
     /// when the night had none (the pod restarted, the window closed before reaching the scope).
     pub fallback: bool,
+    /// How long before the window opens a night already begins: zero in the server, whose night step starts once the
+    /// window is open; [`SCHEDULED_LEAD`] for a scheduled job ([`Gate::scheduled`]), which may start a little early.
+    pub lead: Duration,
 }
 
 const DAY: Duration = Duration::from_secs(86_400);
+
+/// How early a scheduled job may start and still be that night's pass ([`Gate::lead`]): a CronJob fired a little
+/// before the window opens (a clock's skew, a UTC schedule an hour off a local window across a change of summer time)
+/// counts for the coming night, not the one before, which already had its pass.
+pub const SCHEDULED_LEAD: Duration = Duration::from_secs(2 * 3600);
 
 impl Gate {
     /// `AMPUP_MEMORY_DREAM_SECS` (default a day), `AMPUP_MEMORY_DREAM_FACTS` (an audience's, default 20) and the
@@ -415,20 +423,39 @@ impl Gate {
             budget: Budget::from_env()?,
             window: None,
             fallback: false,
+            lead: Duration::ZERO,
+        })
+    }
+
+    /// The gate of a pass a scheduler starts (`AMPUP_MEMORY_DREAM_SCHEDULER=kubernetes`: a CronJob's tick, run by a
+    /// worker pod): the server's nightly gate ([`Gate::since`]), on the window the worker's environment names
+    /// (`AMPUP_MEMORY_MAINTAIN_WINDOW`, as `serve` reads it; `always` or `off`: `every` since the last pass), whatever
+    /// time the schedule fires. So a job that starts late still runs when the night had no pass, a second job the
+    /// same night finds the first's commits and skips, and one up to [`SCHEDULED_LEAD`] early is the coming night's.
+    pub fn scheduled() -> Result<Self> {
+        Ok(Gate {
+            window: Some(crate::server::maintenance::Window::from_env()?),
+            lead: SCHEDULED_LEAD,
+            ..Gate::from_env()?
         })
     }
 
     /// The pass due at `now` (microseconds) is one since this: the window's most recent opening, where there is a
     /// window and `every` is a day (`every` past a day: the opening that many days back, so two days is every other
     /// night), else `every` ago. Anchored on the clock, not on the last pass, which ends a while after it starts: a
-    /// gate of "a day since the last pass" moved the pass an hour or so later each day, out of the window.
+    /// gate of "a day since the last pass" moved the pass an hour or so later each day, out of the window. With a
+    /// [`Gate::lead`], a night begins that long before its opening: the opening is the most recent one by `now` plus
+    /// the lead, and a pass counts for it from the lead before it.
     pub fn since(&self, now: i64) -> i64 {
         let rolling = now - self.every.as_micros() as i64;
         let back = self.every.saturating_sub(DAY).as_micros() as i64;
+        let lead = self.lead.as_micros() as i64;
         self.window
             .as_ref()
-            .and_then(|w| w.last_opening(chrono::DateTime::from_timestamp_micros(now - back)?))
-            .map_or(rolling, |o| o.timestamp_micros().max(rolling))
+            .and_then(|w| {
+                w.last_opening(chrono::DateTime::from_timestamp_micros(now + lead - back)?)
+            })
+            .map_or(rolling, |o| (o.timestamp_micros() - lead).max(rolling))
     }
 
     /// Whether a pass waits at `now` for the night step: the hourly look's, while the window is open.

@@ -773,8 +773,15 @@ where
             }
             let response = if mode == Mode::Reconcile {
                 let pass = if scheduled {
-                    match crate::dream::Gate::from_env() {
+                    // The server's nightly gate, on the window: a pass a night however the schedule's times fall.
+                    match crate::dream::Gate::scheduled() {
                         Ok(mut gate) => {
+                            let since = gate.since(crate::now_micros());
+                            eprintln!(
+                                "dream {scope}: scheduled: a pass is due unless one ran since {}",
+                                chrono::DateTime::from_timestamp_micros(since)
+                                    .map_or_else(|| since.to_string(), |t| t.to_rfc3339())
+                            );
                             gate.budget.until = Some(
                                 std::time::Instant::now()
                                     + Duration::from_secs_f64(
