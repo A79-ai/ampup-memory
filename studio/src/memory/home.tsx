@@ -663,32 +663,39 @@ export function Home({
   const skillsAt = href(can.repoSkills ? { kind: "repo-skills" } : { kind: "folder", path: ["skills"] });
   const adviceAt = href(can.lessons ? { kind: "learned" } : { kind: "advice" });
 
+  const header = (
+    <header className="hm-head">
+      <p className="hm-scope">
+        <span className="hm-scope-name">{scope}</span>
+        <span className="hm-period">Last {MONTH_DAYS} days</span>
+        {updating && (
+          <span
+            className="hm-updating"
+            role="status"
+            title="Shown from your last visit while the memory is read again"
+          >
+            · updating
+          </span>
+        )}
+        {why && kept && (
+          <span className="hm-updating" role="status" title={why}>
+            · from your last visit, couldn't refresh.{" "}
+            <button type="button" className="link" onClick={retry}>
+              Try again
+            </button>
+          </span>
+        )}
+      </p>
+      {!empty && actions}
+    </header>
+  );
+
+  // On a filled memory the header is in the main column, beside the statistics; otherwise above the rest.
+  const filled = !(why && !kept) && !empty;
+
   return (
     <div className="hm">
-      <header className="hm-head">
-        <p className="hm-scope">
-          <span className="hm-scope-name">{scope}</span>
-          <span className="hm-period">Last {MONTH_DAYS} days</span>
-          {updating && (
-            <span
-              className="hm-updating"
-              role="status"
-              title="Shown from your last visit while the memory is read again"
-            >
-              · updating
-            </span>
-          )}
-          {why && kept && (
-            <span className="hm-updating" role="status" title={why}>
-              · from your last visit, couldn't refresh.{" "}
-              <button type="button" className="link" onClick={retry}>
-                Try again
-              </button>
-            </span>
-          )}
-        </p>
-        {!empty && actions}
-      </header>
+      {!filled && header}
 
       {why && !kept && (
         <ErrorState title="Couldn't read this memory's numbers" message={why} onRetry={retry} />
@@ -703,6 +710,7 @@ export function Home({
         // One column on a narrow page: the headline and what waits, the statistics as boxes, then what was used most.
         // On a wide one the statistics are a column on the right, beside the rest.
         <div className="hm-grid">
+          {header}
           <div className="hm-top">
             <Headline times={times} effect={effect} />
             <Waiting rows={banners} all={can.review ? href({ kind: "review" }) : undefined} />

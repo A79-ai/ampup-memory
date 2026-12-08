@@ -124,6 +124,9 @@
     gap: var(--s6);
     align-items: start;
   }
+  .hm-grid > .hm-head {
+    margin-bottom: 0;
+  }
   .hm-top {
     display: flex;
     flex-direction: column;
@@ -451,17 +454,25 @@
     color: var(--ink);
   }
 
-  /* Wide: the statistics in one card on the right, the length of the page; the rest beside it. */
+  /* Wide: the statistics in a column on the right, the page's whole height, and the rest beside it. A host whose page
+     pads Home says by how much (--hm-bleed-top, -right, -bottom), and the column reaches over that padding to the
+     page's edges; how far down the window its top is (--hm-rail-from) lets it fill the window on a short page. */
   @container hm (min-width: 880px) {
     .hm-grid {
       grid-template-columns: minmax(0, 1fr) minmax(280px, 320px);
-      grid-template-rows: auto auto auto 1fr;
+      grid-template-rows: auto auto auto auto 1fr;
       grid-template-areas:
+        "head rail"
         "top rail"
         "most rail"
         "rest rail"
         ". rail";
       column-gap: var(--s8);
+      align-items: start;
+    }
+    .hm-grid > .hm-head {
+      grid-area: head;
+      margin-bottom: 0;
     }
     .hm-top {
       grid-area: top;
@@ -474,13 +485,17 @@
     }
     .hm-rail {
       grid-area: rail;
+      align-self: stretch;
       display: flex;
       flex-direction: column;
       gap: 0;
-      padding: var(--s6) var(--s5);
+      box-sizing: border-box;
+      min-height: calc(100dvh - var(--hm-rail-from, 0px));
+      margin: calc(-1 * var(--hm-bleed-top, 0px)) calc(-1 * var(--hm-bleed-right, 0px))
+        calc(-1 * var(--hm-bleed-bottom, 0px)) 0;
+      padding: 28px 22px 32px;
       background: var(--surface);
-      border: 1px solid var(--line);
-      border-radius: var(--r-lg);
+      border-left: 1px solid var(--line);
     }
     .hm-rail-head {
       display: flex;
@@ -488,7 +503,7 @@
       align-items: baseline;
       justify-content: space-between;
       gap: 4px 10px;
-      margin-bottom: var(--s5);
+      margin-bottom: var(--s6);
     }
     .hm-rail-head h2 {
       margin: 0;
