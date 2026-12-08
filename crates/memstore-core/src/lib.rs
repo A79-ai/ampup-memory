@@ -3547,6 +3547,99 @@ impl Vis {
         .find_map(|(differs, what)| differs.then(|| what.to_string()))
     }
 
+    /// This state, main's periodic full build ([`Store::full_build_later`]), holding each part that is equal to
+    /// `held`'s (the state made from the last one, from the same tables) as `held` holds it: the same entries,
+    /// shared rather than a second copy. A request pinned to `held` or a state made from it (an advice learn, for
+    /// minutes) keeps its parts alive, and without this both whole states stay in memory until it lets go. Every
+    /// part is equal to this state's, so a reader reads exactly what it reads here; a part that differs stays this
+    /// state's. The index goes with the episode-type ordinals it numbers. None when no part is taken.
+    fn with_parts_of(&self, held: &Vis) -> Option<Vis> {
+        let mut taken = false;
+        macro_rules! part {
+            ($f:ident) => {{
+                match self.$f == held.$f {
+                    true => {
+                        taken = true;
+                        held.$f.clone()
+                    }
+                    false => self.$f.clone(),
+                }
+            }};
+        }
+        let acls_same = self.acls == held.acls;
+        let (acls, index, kind_ordinals) = match acls_same
+            && self.index.len() == held.index.len()
+            && self.index.grants() == held.index.grants()
+        {
+            true => {
+                taken = true;
+                (
+                    held.acls.clone(),
+                    held.index.clone(),
+                    held.kind_ordinals.clone(),
+                )
+            }
+            false => (
+                match acls_same {
+                    true => {
+                        taken = true;
+                        held.acls.clone()
+                    }
+                    false => self.acls.clone(),
+                },
+                self.index.clone(),
+                self.kind_ordinals.clone(),
+            ),
+        };
+        let documents = match self.documents.of == held.documents.of
+            && self.documents.versions == held.documents.versions
+        {
+            true => {
+                taken = true;
+                held.documents.clone()
+            }
+            false => self.documents.clone(),
+        };
+        let mut next = Vis {
+            committed: part!(committed),
+            acls,
+            index,
+            quotes: part!(quotes),
+            schema: self.schema.clone(),
+            schemas: self.schemas.clone(),
+            closures: part!(closures),
+            merges: part!(merges),
+            approved: part!(approved),
+            conflicts: part!(conflicts),
+            restated: part!(restated),
+            documents,
+            kinds: part!(kinds),
+            kind_ordinals,
+            retracted: part!(retracted),
+            superseded: part!(superseded),
+            revived: part!(revived),
+            released: part!(released),
+            retracted_facts: part!(retracted_facts),
+            retraction_targets: part!(retraction_targets),
+            forgotten: part!(forgotten),
+            retention: self.retention.clone(),
+            fresh_until: self.fresh_until,
+            heads: self.heads.clone(),
+            actors: part!(actors),
+            removals: self.removals,
+            source_acls: part!(source_acls),
+            replaced_acls: part!(replaced_acls),
+            replaced_aged: part!(replaced_aged),
+            ledger_print: self.ledger_print,
+            built_at: self.built_at,
+            full_at: self.full_at,
+            build: self.build,
+            own: Default::default(),
+        };
+        next.counted();
+        taken.then_some(next)
+    }
+
     /// Whether this state lost anything a reader could read in `prev`, the state it follows: an episode,
     /// a fact or a commit `prev` held and this one doesn't, an episode's ACL changed (narrowed, or
     /// forgotten), or another retention or schema. Only additions since: false.
@@ -11549,6 +11642,10 @@ impl Store {
             .unwrap()
             .insert(key.clone(), (stamp, next.clone()));
         drop((building, gate));
+        // What was found of the state this one replaces holds it no longer.
+        if let Some(r) = self.vis_refresh.lock().unwrap().get_mut(key) {
+            r.checked = None;
+        }
         let differs = tokio::task::spawn_blocking(move || held.same_as(&next))
             .await
             .ok()
@@ -12023,7 +12120,16 @@ impl Store {
                     // Told against the state made from the same tables, cached now, rather than holding the one
                     // it was made from (a whole state of its own) for as long as the full build waits and runs.
                     let made = next.clone();
-                    self.full_build_later(key.clone(), stamp.clone(), move || full(Some(made)));
+                    self.full_build_later(key.clone(), stamp.clone(), move || {
+                        let (fresh, mut steps) = full(Some(made.clone()))?;
+                        // Each part equal to the made state's is that state's: one copy of it stays in memory
+                        // whoever still holds the made state (a request pinned to it for minutes) once this one
+                        // is put in place.
+                        let at = Instant::now();
+                        let fresh = fresh.with_parts_of(&made).map_or(fresh, Arc::new);
+                        steps.push(("parts kept from the made state", at.elapsed().as_millis()));
+                        Ok((fresh, steps))
+                    });
                 }
                 metrics::VIS_BUILDS.with_label_values(&[made]).inc();
                 let took = build_started.elapsed().as_millis();
