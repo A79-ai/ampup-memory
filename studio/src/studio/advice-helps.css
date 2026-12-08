@@ -242,3 +242,33 @@ button.ah-row:hover .ah-q {
   display: block;
   margin-top: 4px;
 }
+/* Placeholder rows while the list is read, the size of the rows that replace them. */
+.ah-ghost {
+  align-items: center;
+}
+.ah-ghost-bar {
+  display: block;
+  height: 14px;
+  margin: 3px 0;
+  border-radius: 4px;
+  background: linear-gradient(90deg, var(--line) 25%, color-mix(in srgb, var(--line) 45%, transparent) 50%, var(--line) 75%);
+  background-size: 300% 100%;
+  animation: ah-shimmer 1.3s ease-in-out infinite;
+}
+.ah-ghost-n {
+  width: 64px;
+  flex: none;
+}
+@keyframes ah-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ah-ghost-bar {
+    animation: none;
+  }
+}

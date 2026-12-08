@@ -62,7 +62,6 @@ interface Lesson {
 interface Lessons {
   reader: { user: string; everyone: boolean };
   lessons: Lesson[];
-  next?: string | null;
 }
 
 const verdictOf = (s: Served): Verdict =>
@@ -138,29 +137,15 @@ export function AdviceHelps({
   const view = JSON.stringify([sel.org, sel.team, sel.branch, days, person]);
   const [got, setGot] = useState<{ view: string; data?: Lessons; error?: unknown } | null>(null);
   const [retry, setRetry] = useState(0);
+  // Every note in one read (no `page`: `/lessons` answers them all), shown once it is whole: read a page at a time,
+  // the list grew, re-sorted and re-counted under the reader as each page came, and took three times as long in
+  // all (one read of 463 notes, about a second; five pages one after another, over three).
   useEffect(() => {
     let live = true;
-    (async () => {
-      try {
-        const ask = (after?: string) =>
-          call<Lessons>(sel, "lessons", {
-            page: 100,
-            trail: 1,
-            ...(after ? { after } : {}),
-            ...scoped(days, person),
-          });
-        let data = await ask();
-        if (!live) return;
-        setGot({ view, data });
-        while (live && data.next) {
-          const page = await ask(data.next);
-          data = { ...data, lessons: [...data.lessons, ...page.lessons], next: page.next };
-          if (live) setGot({ view, data });
-        }
-      } catch (error) {
-        if (live) setGot({ view, error });
-      }
-    })();
+    call<Lessons>(sel, "lessons", { trail: 1, ...scoped(days, person) }).then(
+      (data) => live && setGot({ view, data }),
+      (error: unknown) => live && setGot({ view, error }),
+    );
     return () => {
       live = false;
     };
@@ -200,7 +185,19 @@ export function AdviceHelps({
           <button onClick={() => setRetry((x) => x + 1)}>Try again</button>
         </p>
       ) : !cur?.data ? (
-        <p className="ah-muted">Reading advice…</p>
+        <section className="ah-card" aria-busy="true">
+          <h2>
+            Most served <span className="ah-muted">· reading…</span>
+          </h2>
+          <ul className="ah-rows" aria-hidden="true">
+            {Array.from({ length: 12 }, (_, i) => (
+              <li key={i} className="ah-row ah-static ah-ghost">
+                <span className="ah-ghost-bar" style={{ width: `${62 - ((i * 13) % 30)}%` }} />
+                <span className="ah-ghost-bar ah-ghost-n" />
+              </li>
+            ))}
+          </ul>
+        </section>
       ) : (
         <AdviceList lessons={all} onPick={(l) => setNote(lessonId(l))} />
       )}
