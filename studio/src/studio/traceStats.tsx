@@ -1,0 +1,395 @@
+// The reader's own sessions with an agent as numbers (Traces.tsx's `mine` view, from `/browse {op:
+// "agent_sessions"}`): tiles over the window, each with its days as bars, then a table of the sessions, each
+// opening to what its models cost and the advice it was handed. A figure nothing has said yet reads "—" with why,
+// never 0: a new memory has sessions before it has outcomes, usage or a holdout to compare.
+import "./traces.css";
+import { Fragment, useState } from "react";
+import { when } from "../memory/format";
+import { WentChip } from "./sessionTable";
+
+export type Named = { key: string; category: string; situation: string };
+export type Arm = { sessions: number; with_outcome: number; went_well: number };
+export type ModelUse = {
+  input: number;
+  cache_write: number;
+  cache_read: number;
+  output: number;
+  calls: number;
+  cost_usd: number | null;
+};
+export type AgentRow = {
+  id: string;
+  title: string;
+  asked_at: number;
+  arm: "advice" | "holdout";
+  notes: Named[];
+  kind?: Named | null;
+  outcome?: "went_well" | "went_wrong" | "none";
+  outcome_by?: string | null;
+  running?: boolean;
+  automated?: boolean;
+  backfilled?: boolean;
+  repo?: string | null;
+  prs?: number;
+  episode_id?: string | null;
+  tool_calls?: number | null;
+  turns?: number | null;
+  tokens?: number | null;
+  cost_usd?: number | null;
+  priced?: boolean | null;
+  models?: Record<string, ModelUse> | null;
+};
+export type Totals = {
+  sessions: number;
+  with_outcome?: number;
+  went_well?: number;
+  with_usage?: number;
+  priced?: number;
+  cost_usd?: number | null;
+  tokens?: number;
+  turns?: number;
+  tool_calls?: number;
+  advice: Arm;
+  holdout: Arm;
+};
+export type Day = {
+  day: string | null;
+  sessions: number;
+  with_outcome: number;
+  went_well: number;
+  with_usage: number;
+  priced: number;
+  cost_usd: number | null;
+  tool_calls: number;
+};
+
+/** The fewest sessions with an outcome, in each arm, before the two are set beside each other. */
+const COMPARE_MIN = 3;
+
+const pct = (a: number, b: number) => `${Math.round((100 * a) / b)}%`;
+
+/** Dollars as a person reads them: cents under $10, whole dollars past it. */
+export function money(usd: number): string {
+  if (usd > 0 && usd < 0.01) return "<$0.01";
+  return usd < 10 ? `$${usd.toFixed(2)}` : `$${Math.round(usd).toLocaleString()}`;
+}
+
+/** A count as a person reads it: 2.1M, 870k, 940. */
+export function count(n: number): string {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e4) return `${Math.round(n / 1e3)}k`;
+  return n.toLocaleString();
+}
+
+/** How long ago, as a table's narrow column says it: 12m, 18h, 3d, 5w. */
+function since(us: number): string {
+  const m = Math.max(0, (Date.now() * 1000 - us) / 60e6);
+  if (m < 60) return `${Math.max(1, Math.round(m))}m`;
+  if (m < 48 * 60) return `${Math.round(m / 60)}h`;
+  if (m < 14 * 1440) return `${Math.round(m / 1440)}d`;
+  return `${Math.round(m / 10080)}w`;
+}
+
+const perDay = (n: number, days: number) => {
+  const x = n / days;
+  return x >= 10 || x === 0 ? Math.round(x).toLocaleString() : x.toFixed(1);
+};
+
+/** A day's bars; a day with nothing to say is a stub, the last day is the one lit. */
+function Bars({ values, label }: { values: (number | null)[]; label: string }) {
+  const max = Math.max(0, ...values.map((v) => v ?? 0));
+  return (
+    <span className="trs-bars" role="img" aria-label={label}>
+      {values.map((v, i) => (
+        <span
+          key={i}
+          className={v === null ? "trs-bar trs-bar-none" : i === values.length - 1 ? "trs-bar trs-bar-last" : "trs-bar"}
+          style={{
+            height: v === null || max === 0 ? undefined : `${Math.max(6, (100 * v) / max)}%`,
+          }}
+        />
+      ))}
+    </span>
+  );
+}
+
+type Tile = {
+  label: string;
+  value: string;
+  small: string;
+  /** What the small line reads as: better, worse, or neither. */
+  tone?: "ok" | "bad";
+  bars?: React.ReactNode;
+  title?: string;
+};
+
+/** The tiles over the window: sessions a day, how many went well, spend a day, tool calls a session, and sessions
+ * given advice against those held out. */
+export function StatTiles({ totals: t, days, byDay }: { totals: Totals; days: number; byDay: Day[] }) {
+  const withOutcome = t.with_outcome ?? 0;
+  const withUsage = t.with_usage ?? 0;
+  const priced = t.priced ?? 0;
+  // The window's days, oldest first, at most 30 bars: a 90-day window shows its last 30.
+  const shown = byDay.slice(-30);
+  const tiles: Tile[] = [
+    {
+      label: "Sessions / day",
+      value: perDay(t.sessions, days),
+      small: `${t.sessions.toLocaleString()} in ${days} days`,
+      bars: <Bars values={shown.map((d) => d.sessions)} label="Sessions each day" />,
+    },
+    withOutcome
+      ? {
+          label: "Went well",
+          value: pct(t.went_well ?? 0, withOutcome),
+          small: `of ${withOutcome.toLocaleString()} with an outcome`,
+          bars: (
+            <Bars
+              values={shown.map((d) => (d.with_outcome ? d.went_well / d.with_outcome : null))}
+              label="Share that went well each day"
+            />
+          ),
+          title: "Settled by what became of its pull requests, the person's rating, or how they answered its requests.",
+        }
+      : { label: "Went well", value: "—", small: "no outcome settled yet" },
+    priced && t.cost_usd != null
+      ? {
+          label: "Spend / day",
+          value: money(t.cost_usd / days),
+          small: `${money(t.cost_usd / priced)} a session`,
+          bars: <Bars values={shown.map((d) => d.cost_usd)} label="Spend each day" />,
+          title: `At list price, over the ${priced.toLocaleString()} sessions whose usage was sent and priced.`,
+        }
+      : {
+          label: "Spend / day",
+          value: "—",
+          small: withUsage ? "no model with a list price" : "no usage sent yet",
+        },
+    withUsage
+      ? {
+          label: "Tool calls / session",
+          value: perDay(t.tool_calls ?? 0, withUsage),
+          small: `${count(Math.round((t.tokens ?? 0) / withUsage))} tokens a session`,
+          bars: (
+            <Bars
+              values={shown.map((d) => (d.with_usage ? d.tool_calls / d.with_usage : null))}
+              label="Tool calls a session each day"
+            />
+          ),
+        }
+      : {
+          label: "Tool calls / session",
+          value: "—",
+          small: "no usage sent yet",
+        },
+    compare(t.advice, t.holdout),
+  ];
+  return (
+    <dl className="trs-tiles">
+      {tiles.map((x) => (
+        <div key={x.label} title={x.title}>
+          <dt>{x.label}</dt>
+          <dd>
+            <span className="trs-fig">
+              <span className="trs-value">{x.value}</span>
+              <small className={x.tone ? `trs-${x.tone}` : undefined}>{x.small}</small>
+            </span>
+            {x.bars}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+/** Sessions given advice against those held out: how many of each went well, once each arm has enough. */
+function compare(a: Arm, h: Arm): Tile {
+  const label = "Advice vs held out";
+  if (!h.sessions) return { label, value: "—", small: "no session held out yet" };
+  if (a.with_outcome < COMPARE_MIN || h.with_outcome < COMPARE_MIN)
+    return {
+      label,
+      value: "—",
+      small: `${h.with_outcome} held out with an outcome so far`,
+      title: `Set beside each other once each side has ${COMPARE_MIN} sessions with an outcome.`,
+    };
+  const ra = a.went_well / a.with_outcome;
+  const rh = h.went_well / h.with_outcome;
+  return {
+    label,
+    value: `${Math.round(100 * ra)}% vs ${Math.round(100 * rh)}%`,
+    small: "went well",
+    tone: ra > rh ? "ok" : ra < rh ? "bad" : undefined,
+    title: `Given advice: ${a.went_well} of ${a.with_outcome} went well. Held out: ${h.went_well} of ${h.with_outcome}.`,
+  };
+}
+
+const topicName = (k: Named) => k.situation || k.category || k.key;
+
+function Outcome({ r }: { r: AgentRow }) {
+  if (r.running) return <WentChip went="open" />;
+  if (r.outcome === "went_well") return <WentChip went={true} />;
+  if (r.outcome === "went_wrong") return <WentChip went={false} />;
+  return <span className="ap-muted ap-small">—</span>;
+}
+
+function AdviceCell({ r }: { r: AgentRow }) {
+  if (r.arm === "holdout") return <span className="lv-tag">Held out</span>;
+  if (!r.notes.length) return <span className="ap-muted ap-small">None</span>;
+  return (
+    <span title={r.notes.map(topicName).join("\n")}>{r.notes.length === 1 ? "1 note" : `${r.notes.length} notes`}</span>
+  );
+}
+
+const num = (n: number | null | undefined, f: (n: number) => string = (n) => n.toLocaleString()) =>
+  n == null ? <span className="ap-muted">—</span> : f(n);
+
+/** What a session's models used and cost, and how much of what they read came from the cache. */
+function Models({ models }: { models: Record<string, ModelUse> }) {
+  const list = Object.entries(models).sort((a, b) => (b[1].cost_usd ?? 0) - (a[1].cost_usd ?? 0));
+  const read = list.reduce((s, [, m]) => s + m.input + m.cache_write + m.cache_read, 0);
+  const cached = list.reduce((s, [, m]) => s + m.cache_read, 0);
+  return (
+    <div className="trs-detail-col">
+      <span className="trs-label">Models</span>
+      {list.map(([name, m]) => (
+        <div key={name} className="trs-model">
+          <span
+            title={`${m.calls.toLocaleString()} calls · ${(m.input + m.cache_write + m.cache_read + m.output).toLocaleString()} tokens`}
+          >
+            {name}
+          </span>
+          <span className="trs-mono">{m.cost_usd == null ? "unpriced" : money(m.cost_usd)}</span>
+        </div>
+      ))}
+      {read > 0 && <span className="ap-muted ap-small">{pct(cached, read)} of input read from the cache</span>}
+    </div>
+  );
+}
+
+function Detail({ r, onTrace }: { r: AgentRow; onTrace: () => void }) {
+  return (
+    <div className="trs-detail">
+      {r.models && Object.keys(r.models).length ? (
+        <Models models={r.models} />
+      ) : (
+        <div className="trs-detail-col">
+          <span className="trs-label">Models</span>
+          <span className="ap-muted">No usage was sent for this session.</span>
+        </div>
+      )}
+      <div className="trs-detail-col">
+        <span className="trs-label">How it went</span>
+        <span>
+          {r.running
+            ? "Still open."
+            : r.outcome === "went_well"
+              ? "Went well"
+              : r.outcome === "went_wrong"
+                ? "Went wrong"
+                : "Nothing has said yet."}
+          {r.outcome_by && r.outcome !== "none" ? `, by ${r.outcome_by}.` : r.outcome !== "none" ? "." : ""}
+        </span>
+        {(r.prs ?? 0) > 0 && (
+          <span className="ap-muted ap-small">
+            {r.prs === 1 ? "1 pull request" : `${r.prs} pull requests`}
+            {r.repo ? ` in ${r.repo}` : ""}
+          </span>
+        )}
+        {!r.prs && r.repo && <span className="ap-muted ap-small">In {r.repo}</span>}
+      </div>
+      <div className="trs-detail-col">
+        <span className="trs-label">Advice</span>
+        {r.arm === "holdout" ? (
+          <span>Held out, to compare: {r.notes.length ? `${r.notes.length} withheld` : "none withheld"}.</span>
+        ) : r.notes.length ? (
+          <ul className="trs-notes">
+            {r.notes.map((n) => (
+              <li key={n.key}>{topicName(n)}</li>
+            ))}
+          </ul>
+        ) : (
+          <span className="ap-muted">None served.</span>
+        )}
+        <button className="ap-link trs-open" onClick={onTrace}>
+          Open the full trace
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** The sessions as a table, newest first; a row opens beneath itself to what it cost and the advice it had. */
+export function TraceTable({ rows, onTrace }: { rows: AgentRow[]; onTrace: (id: string) => void }) {
+  const [open, setOpen] = useState<string | null>(null);
+  return (
+    <table className="lv-table trs-table">
+      <thead>
+        <tr>
+          <th>When</th>
+          <th>Request</th>
+          <th>Topic</th>
+          <th>Outcome</th>
+          <th className="lv-num" title="Model replies">
+            Turns
+          </th>
+          <th className="lv-num">Tools</th>
+          <th className="lv-num">Tokens</th>
+          <th className="lv-num">Cost</th>
+          <th>Advice</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((r) => {
+          const on = open === r.id;
+          return (
+            <Fragment key={r.id}>
+              <tr className={on ? "trs-row trs-row-open" : "trs-row"} onClick={() => setOpen(on ? null : r.id)}>
+                <td className="ap-muted ap-small trs-when" title={when(r.asked_at)}>
+                  {since(r.asked_at)}
+                </td>
+                <td className="trs-req">
+                  <button
+                    className="trs-req-btn"
+                    aria-expanded={on}
+                    title={r.title}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setOpen(on ? null : r.id);
+                    }}
+                  >
+                    {r.title || "(no request)"}
+                  </button>
+                  {(r.automated || r.backfilled) && (
+                    <span className="ap-muted ap-small"> · {r.automated ? "a program's" : "backfilled"}</span>
+                  )}
+                </td>
+                <td className="ap-muted ap-small trs-topic" title={r.kind ? topicName(r.kind) : undefined}>
+                  {r.kind ? topicName(r.kind) : "—"}
+                </td>
+                <td>
+                  <Outcome r={r} />
+                </td>
+                <td className="lv-num trs-mono">{num(r.turns)}</td>
+                <td className="lv-num trs-mono">{num(r.tool_calls)}</td>
+                <td className="lv-num trs-mono">{num(r.tokens, count)}</td>
+                <td className="lv-num trs-mono">{num(r.cost_usd, money)}</td>
+                <td>
+                  <AdviceCell r={r} />
+                </td>
+              </tr>
+              {on && (
+                <tr className="trs-detail-row">
+                  <td colSpan={9}>
+                    <Detail r={r} onTrace={() => onTrace(r.id)} />
+                  </td>
+                </tr>
+              )}
+            </Fragment>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+}

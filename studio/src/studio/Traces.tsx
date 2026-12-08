@@ -14,6 +14,7 @@ import { useChoice, useOption } from "../memory/hashOptions";
 import type { Listing, Selection } from "../memory/types";
 import { noteName } from "./Trace";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
+import { StatTiles, TraceTable, type AgentRow, type Day, type Named, type Totals } from "./traceStats";
 import {
   FilterSection,
   Pick,
@@ -45,18 +46,13 @@ type Tile = [label: string, value: number | null, small: string];
 
 const plural = (n: number, what: string) => `${n.toLocaleString()} ${what}${n === 1 ? "" : "s"}`;
 
-type Named = { key: string; category: string; situation: string };
-type AgentRow = {
-  id: string;
-  title: string;
-  asked_at: number;
-  arm: "advice" | "holdout";
-  notes: Named[];
-  kind?: Named | null;
-};
 type Answer = {
   days: number;
-  totals: { sessions: number; advice: { sessions: number }; holdout: { sessions: number } };
+  totals: Totals;
+  /** The window's days, oldest first (a server before it sent none). */
+  by_day?: Day[];
+  /** The kinds of task over the window, most sessions first. */
+  kinds?: (Named & { sessions: number })[];
   rows: AgentRow[];
   next: string | null;
 };
@@ -68,6 +64,13 @@ const ARMS: [string, string][] = [
   ["", "Any"],
   ["advice", "Given advice"],
   ["holdout", "Held out"],
+];
+const OUTCOMES: [string, string][] = [
+  ["", "Any"],
+  ["went_well", "Went well"],
+  ["went_wrong", "Went wrong"],
+  ["none", "Unclear"],
+  ["running", "Still open"],
 ];
 
 /** What a source hands the list: its rows, the next page, its tiles, and what it narrows by itself. */
@@ -82,13 +85,33 @@ type Source = {
   tiles: Tile[];
   /** Whether the server searches and filters by advice (else the list does). */
   narrowed: boolean;
+  /** The reader's own sessions as the server answered them, with what each used and cost (`mine`). */
+  answer?: Answer;
+  raw?: AgentRow[];
 };
 
 /** The reader's own sessions with an agent (`agent_sessions`), or that agent's folder where the server has no op. */
-function useMine(sel: Selection, on: boolean, agent: string, days: Days, q: string, arm: string): Source {
+function useMine(
+  sel: Selection,
+  on: boolean,
+  agent: string,
+  days: Days,
+  q: string,
+  arm: string,
+  outcome: string,
+  kind: string,
+): Source {
   const req = useMemo(
-    () => ({ op: "agent_sessions", harness: agent, days, ...(q ? { q } : {}), ...(arm ? { arm } : {}) }),
-    [agent, days, q, arm],
+    () => ({
+      op: "agent_sessions",
+      harness: agent,
+      days,
+      ...(q ? { q } : {}),
+      ...(arm ? { arm } : {}),
+      ...(outcome ? { outcome } : {}),
+      ...(kind ? { kind } : {}),
+    }),
+    [agent, days, q, arm, outcome, kind],
   );
   const key = `${JSON.stringify([sel.org, sel.team, sel.branch])}:${JSON.stringify(req)}`;
   const [n, setN] = useState(0);
@@ -128,6 +151,7 @@ function useMine(sel: Selection, on: boolean, agent: string, days: Days, q: stri
   const [busy, setBusy] = useState(false);
   const extra = more?.key === key ? more : null;
   const next = extra ? extra.next : (data?.next ?? null);
+  const raw = useMemo(() => [...(data?.rows ?? []), ...(extra?.rows ?? [])], [data, extra]);
   const rows = useMemo(
     () =>
       cur?.filed ??
@@ -177,6 +201,8 @@ function useMine(sel: Selection, on: boolean, agent: string, days: Days, q: stri
           ["Advice served", null, "not counted by this server yet"],
         ],
     narrowed: !!data,
+    answer: data,
+    raw,
   };
 }
 
@@ -305,6 +331,8 @@ export function Traces({
 
   const [days, setDays] = useChoice("days", WINDOWS, 30);
   const [arm, setArm] = useOption("arm");
+  const [outcome, setOutcome] = useOption("outcome");
+  const [kind, setKind] = useOption("topic");
   const [typed, setTyped] = useState("");
   const [q, setQ] = useState("");
   useEffect(() => {
@@ -312,7 +340,10 @@ export function Traces({
     return () => clearTimeout(t);
   }, [typed]);
 
-  const own = useMine(sel, mine, agent, days, q, arm);
+  const own = useMine(sel, mine, agent, days, q, arm, outcome, kind);
+  // Where the server says what each session used and cost (it sends its days), the page is a table.
+  const table = mine && !!own.answer?.by_day;
+  const kinds = own.answer?.kinds ?? [];
   const all = useEveryone(sel, !mine, days, whose === "team" ? user : "");
   const src = mine ? own : all;
 
@@ -346,7 +377,7 @@ export function Traces({
   }, [src.more.next, src.more.busy, rows]);
 
   const split = useRef<HTMLDivElement>(null);
-  useFill(split, src.ready && !src.error && !src.blocked);
+  useFill(split, src.ready && !src.error && !src.blocked && !table);
 
   const lede =
     whose === "mine"
@@ -379,6 +410,75 @@ export function Traces({
         </p>
       ) : !src.ready ? (
         <p className="ap-pad ap-muted">Reading the sessions…</p>
+      ) : table ? (
+        <>
+          <StatTiles totals={own.answer!.totals} days={own.answer!.days} byDay={own.answer!.by_day!} />
+          <section className="trs-list" aria-label="Sessions">
+            <div className="lv-tools">
+              <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
+              <SortFilter
+                narrowed={!!arm || !!outcome || !!kind || days !== 30 || (!!named && named !== names?.[0])}
+                onClear={() => {
+                  setArm(null);
+                  setOutcome(null);
+                  setKind(null);
+                  setDays(30);
+                  if (names?.[0] && agent !== names[0]) onAgent(names[0]);
+                }}
+              >
+                {(names?.length ?? 0) > 1 && (
+                  <FilterSection title="Agent">
+                    <Pick
+                      label="Agent"
+                      items={names!.map((a): [string, string] => [a, humanize(a)])}
+                      on={agent}
+                      set={onAgent}
+                    />
+                  </FilterSection>
+                )}
+                {kinds.length > 0 && (
+                  <FilterSection title="Topic">
+                    <Pick
+                      label="Topic"
+                      items={[
+                        ["", "Any"],
+                        ...kinds.map((k): [string, string] => [
+                          k.key,
+                          `${k.situation || k.category || k.key} (${k.sessions})`,
+                        ]),
+                      ]}
+                      on={kind}
+                      set={(v) => setKind(v || null)}
+                    />
+                  </FilterSection>
+                )}
+                <FilterSection title="Outcome">
+                  <Seg label="Outcome" items={OUTCOMES} on={outcome} set={(v) => setOutcome(v || null)} />
+                </FilterSection>
+                <FilterSection title="Advice">
+                  <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
+                </FilterSection>
+                <FilterSection title="Period">
+                  <Seg label="Period" items={PERIODS} on={String(days)} set={(v) => setDays(Number(v) as Days)} />
+                </FilterSection>
+              </SortFilter>
+            </div>
+            {own.raw?.length ? (
+              <TraceTable rows={own.raw} onTrace={onTrace} />
+            ) : (
+              <p className="ap-muted lv-pad">
+                {typed || arm || outcome || kind ? "Nothing matches." : `No sessions in the last ${days} days.`}
+              </p>
+            )}
+            {src.more.next && (
+              <p className="lv-pad">
+                <button className="ap-btn2" onClick={src.more.load} disabled={src.more.busy}>
+                  {src.more.busy ? "Reading more…" : "Show more"}
+                </button>
+              </p>
+            )}
+          </section>
+        </>
       ) : (
         <>
           <dl className="lv-tiles">

@@ -31,3 +31,218 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* The reader's own sessions as numbers (traceStats.tsx): tiles over the window, each with its days as bars, then a
+   table whose rows open beneath themselves. */
+.trs-tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 14px 24px 18px;
+}
+.trs-tiles > div {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.trs-tiles dt {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.trs-tiles dd {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0;
+}
+.trs-fig {
+  display: flex;
+  flex: 0 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 64%;
+}
+.trs-fig:only-child {
+  max-width: none;
+}
+.trs-value {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.trs-fig small {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+}
+.trs-fig small.trs-ok {
+  color: var(--ok);
+}
+.trs-fig small.trs-bad {
+  color: var(--error);
+}
+.trs-bars {
+  display: flex;
+  flex: 1 1 0;
+  align-items: flex-end;
+  gap: 1px;
+  min-width: 40px;
+  max-width: 96px;
+  height: 36px;
+  overflow: hidden;
+}
+.trs-bar {
+  flex: 1 1 0;
+  min-width: 0;
+  background: var(--line-strong, var(--line));
+  border-radius: 2px 2px 0 0;
+}
+.trs-bar-none {
+  height: 2px;
+  background: var(--line);
+}
+.trs-bar-last {
+  background: var(--ink);
+}
+
+.trs-list .lv-tools {
+  padding: 0 24px 12px;
+}
+.trs-table {
+  table-layout: fixed;
+}
+.trs-table th:nth-child(1) {
+  width: 64px;
+}
+.trs-when {
+  white-space: nowrap;
+}
+.trs-table th:nth-child(3) {
+  width: 18%;
+}
+.trs-table th:nth-child(4) {
+  width: 104px;
+}
+.trs-table th:nth-child(5),
+.trs-table th:nth-child(6) {
+  width: 60px;
+}
+.trs-table th:nth-child(7),
+.trs-table th:nth-child(8) {
+  width: 72px;
+}
+.trs-table th:nth-child(9) {
+  width: 84px;
+}
+.trs-table th:first-child,
+.trs-table td:first-child {
+  padding-left: 24px;
+}
+.trs-table th:last-child,
+.trs-table td:last-child {
+  padding-right: 24px;
+}
+.trs-row {
+  cursor: pointer;
+}
+.trs-row:hover,
+.trs-row-open {
+  background: var(--surface-2, var(--surface));
+}
+.trs-row-open > td {
+  border-bottom-color: transparent;
+}
+.trs-req,
+.trs-topic {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.trs-req-btn {
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 500;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.trs-mono {
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.trs-detail-row > td {
+  padding: 4px 24px 18px;
+  background: var(--surface-2, var(--surface));
+}
+.trs-detail {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px;
+}
+.trs-detail-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  font-size: 13px;
+}
+.trs-label {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.trs-model {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.trs-model > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.trs-notes {
+  margin: 0;
+  padding-left: 16px;
+}
+.trs-open {
+  align-self: flex-start;
+  margin-top: 4px;
+}
+@media (max-width: 900px) {
+  .trs-detail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .trs-table th:nth-child(3),
+  .trs-table td:nth-child(3),
+  .trs-table th:nth-child(5),
+  .trs-table td:nth-child(5),
+  .trs-table th:nth-child(7),
+  .trs-table td:nth-child(7) {
+    display: none;
+  }
+}
+.trs-table .lv-tag {
+  white-space: nowrap;
+}
