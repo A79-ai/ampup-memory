@@ -75,6 +75,27 @@ pub fn routed(s: &crate::qa_log::SessionPart) -> Option<&String> {
     }
 }
 
+/// The topic of one row of the answer log, if it has one: the situation its advice was routed to, else the one the
+/// advice learn sorted it into, else the label it was given ([`label`]). A situation's key, or a kind of task's slug.
+pub(crate) fn of<'a>(l: &'a Logged, t: &'a crate::advice::Topics) -> Option<&'a str> {
+    let s = l.session.as_ref()?;
+    routed(s)
+        .map(String::as_str)
+        .or_else(|| t.sorted.get(&l.answer_id).map(String::as_str))
+        .or_else(|| s.topic.as_deref().filter(|k| !k.is_empty()))
+}
+
+/// `k`'s names, a topic's key: its kind of task and situation (none for a kind alone), the key itself for one the
+/// map no longer names.
+pub(crate) fn named(t: &crate::advice::Topics, k: &str) -> serde_json::Value {
+    let (c, s) = t
+        .names
+        .get(k)
+        .cloned()
+        .unwrap_or_else(|| (String::new(), k.to_string()));
+    json!({"key": k, "category": c, "situation": s})
+}
+
 /// The kinds a session may be given: all but those named after a repository in `repos` (a kind the learn made of
 /// one repository's work, which says where, not what).
 fn offered(kinds: Vec<KindOfTask>, repos: &BTreeSet<String>) -> Vec<KindOfTask> {

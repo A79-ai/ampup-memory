@@ -63,12 +63,13 @@ fn active(l: &Logged) -> i64 {
 /// newest `limit` entries; for no `user`, everyone's (`how` narrows them, and says where the page starts: its `next`
 /// says where the one after starts). `gaps` counts the entries in the window not answered well, by why ([`gap`]),
 /// all of them, not only the `limit` listed.
-pub fn view(
+pub(crate) fn view(
     entries: &[Arc<Logged>],
     user: Option<&str>,
     since: i64,
     limit: usize,
     how: &Listing,
+    topics: Option<&crate::advice::Topics>,
 ) -> Value {
     #[derive(Default)]
     struct Person {
@@ -149,10 +150,34 @@ pub fn view(
     } else {
         BTreeMap::new()
     };
+    // A conversation's topic, for its parts that have none of their own (a harness splits one at a compaction).
+    let threads: BTreeMap<(&str, &str), &str> = match topics {
+        Some(t) => {
+            let mut by = BTreeMap::new();
+            let mut oldest: Vec<&&Logged> = recent.iter().collect();
+            oldest.sort_by_key(|l| l.asked_at);
+            for l in oldest {
+                let thread = l.session.as_ref().and_then(|s| s.thread.as_deref());
+                if let (Some(th), Some(k)) = (thread, crate::session_topics::of(l, t)) {
+                    by.entry((l.asker.as_str(), th)).or_insert(k);
+                }
+            }
+            by
+        }
+        None => BTreeMap::new(),
+    };
     let shown: Vec<Value> = page
         .iter()
         .map(|l| {
             let mut v = entry(l);
+            if let Some(t) = topics {
+                let thread = l.session.as_ref().and_then(|s| s.thread.as_deref());
+                let k = crate::session_topics::of(l, t)
+                    .or_else(|| threads.get(&(l.asker.as_str(), thread?)).copied());
+                if let Some(k) = k {
+                    v["topic"] = crate::session_topics::named(t, k);
+                }
+            }
             if how.gaps_only
                 && let Some(why) = gap(l)
             {

@@ -731,10 +731,10 @@ a.lr-pr:hover {
   --lv-cols: minmax(0, 3fr) minmax(0, 1.2fr) 72px 110px;
 }
 .lv-cols-traces {
-  --lv-cols: minmax(0, 3fr) minmax(0, 2fr) 96px;
+  --lv-cols: minmax(0, 3fr) minmax(0, 1.4fr) minmax(0, 1.8fr) 96px;
 }
 .lv-cols-traces.lv-cols-who {
-  --lv-cols: minmax(0, 2.8fr) minmax(0, 1.1fr) minmax(0, 2fr) 96px;
+  --lv-cols: minmax(0, 2.6fr) minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1.7fr) 96px;
 }
 @container lv-list (min-width: 820px) {
   .lv-list .lv-thead {

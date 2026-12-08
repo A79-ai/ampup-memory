@@ -43,6 +43,8 @@ type Row = {
   user?: string;
   held: boolean;
   notes: { key: string; name: string }[];
+  /** What it was about (an activity entry's `topic`): its key, and the kind of task's situation or the kind alone. */
+  topic?: { key: string; name: string };
   /** A folder's session (no `agent_sessions`): it opens its episode, not a trace. */
   episode?: string;
 };
@@ -228,6 +230,9 @@ function useEveryone(sel: Selection, on: boolean, days: Days, user: string): Sou
             user: e.user,
             held: !served.length && (e.session?.arm === "holdout" || !!e.session?.withheld?.length),
             notes: served.map((key) => ({ key, name: noteName(key) })),
+            topic: e.topic
+              ? { key: e.topic.key, name: e.topic.situation || e.topic.category || e.topic.key }
+              : undefined,
           };
         }),
     [pages.entries],
@@ -346,10 +351,23 @@ export function Traces({
     const w = typed.trim().toLowerCase();
     return src.rows.filter(
       (r) =>
-        (!w || `${r.title} ${r.user ?? ""}`.toLowerCase().includes(w)) &&
-        (!arm || (arm === "holdout" ? r.held : !r.held && r.notes.length > 0)),
+        (!w || `${r.title} ${r.user ?? ""} ${r.topic?.name ?? ""}`.toLowerCase().includes(w)) &&
+        (!arm || (arm === "holdout" ? r.held : !r.held && r.notes.length > 0)) &&
+        (!kind || (!!r.topic && (r.topic.key === kind || r.topic.key.startsWith(`${kind}/`)))),
     );
-  }, [src.rows, src.narrowed, typed, arm]);
+  }, [src.rows, src.narrowed, typed, arm, kind]);
+  // Everyone's topics, of the sessions listed so far (the server counts only the reader's own): most sessions first.
+  const listedKinds = useMemo(() => {
+    if (mine) return [];
+    const by = new Map<string, { key: string; name: string; sessions: number }>();
+    for (const r of all.rows) {
+      if (!r.topic) continue;
+      const k = by.get(r.topic.key) ?? { ...r.topic, sessions: 0 };
+      k.sessions += 1;
+      by.set(r.topic.key, k);
+    }
+    return [...by.values()].sort((a, b) => b.sessions - a.sessions || a.name.localeCompare(b.name));
+  }, [mine, all.rows]);
 
   // The next page as the end of the list nears in its column.
   const column = useRef<HTMLElement | null>(null);
@@ -498,12 +516,14 @@ export function Traces({
               narrowed={
                 (!!onWhose && whose !== "all") ||
                 !!arm ||
+                (!mine && !!kind) ||
                 days !== 30 ||
                 !!user ||
                 (!!named && named !== names?.[0])
               }
               onClear={() => {
                 setArm(null);
+                setKind(null);
                 setDays(30);
                 // Everyone's, as Advice's Clear: the person and the agent go with the view.
                 if (onWhose && whose !== "all") return onWhose("all");
@@ -533,6 +553,19 @@ export function Traces({
                     items={names!.map((a): [string, string] => [a, humanize(a)])}
                     on={agent}
                     set={onAgent}
+                  />
+                </FilterSection>
+              )}
+              {listedKinds.length > 0 && (
+                <FilterSection title="Topic">
+                  <Pick
+                    label="Topic"
+                    items={[
+                      ["", "Any"],
+                      ...listedKinds.map((k): [string, string] => [k.key, `${k.name} (${k.sessions})`]),
+                    ]}
+                    on={kind}
+                    set={(v) => setKind(v || null)}
                   />
                 </FilterSection>
               )}
@@ -569,6 +602,7 @@ export function Traces({
                 <div className="lv-thead" aria-hidden>
                   <span>Session</span>
                   {who && <span>Person</span>}
+                  <span>Topic</span>
                   <span>Advice</span>
                   <span>When</span>
                 </div>
@@ -591,6 +625,9 @@ export function Traces({
                         </span>
                         <span className="lv-item-meta">
                           {who && <span className="lv-c ap-muted trc-who">{r.user ?? ""}</span>}
+                          <span className="lv-c ap-muted trc-topic" title={r.topic?.name}>
+                            {r.topic?.name ?? ""}
+                          </span>
                           <span className="lv-c trc-advice">
                             <AdviceOf r={r} />
                           </span>
@@ -602,7 +639,7 @@ export function Traces({
                 </ul>
               ) : (
                 <p className="ap-muted lv-pad">
-                  {typed || arm ? "Nothing matches." : `No sessions in the last ${days} days.`}
+                  {typed || arm || kind ? "Nothing matches." : `No sessions in the last ${days} days.`}
                 </p>
               )}
               {src.more.busy && <p className="ap-muted ap-small lv-pad">Reading more…</p>}
