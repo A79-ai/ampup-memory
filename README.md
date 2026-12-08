@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" alt="AmpUp Memory logo" width="96" height="96"></p>
+
 # AmpUp Memory
 
 [![CI](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/A79-ai/ampup-memory/actions/workflows/ci.yml?query=branch%3Amain)
