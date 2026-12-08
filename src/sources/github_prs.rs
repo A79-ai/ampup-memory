@@ -539,7 +539,9 @@ fn pr_body(repo: &str, pr: &PullRequest, reviews: &[&Review], comments: &[&Comme
         pr.url
     )];
     let desc = clip(
-        py_strip(&crlf(pr.body.as_deref().unwrap_or_default())),
+        py_strip(&super::as_people_wrote(&crlf(
+            pr.body.as_deref().unwrap_or_default(),
+        ))),
         DESCRIPTION_MAX,
     );
     if !desc.is_empty() {

@@ -7179,6 +7179,73 @@ impl Store {
         Ok(out)
     }
 
+    /// For each of `eps`, the newest earlier version of its source still current on `branch` that a reader with
+    /// `extractor`'s prompt read (whatever its model, as [`Store::to_extract_where_on`] counts reads; a version it
+    /// gave up on is not read). A record whose versions stand beside each other (a session's transcript at each of
+    /// its ends, an issue as of each update) keeps what was read of the earlier one, so its newer version need
+    /// only be read for what it adds. A version a newer one replaced (`replaces_source`) is not current: what was
+    /// read of it is hidden with it, and the newer version is read whole.
+    pub async fn read_earlier(
+        &self,
+        scope: &Scope,
+        branch: &str,
+        extractor: &str,
+        eps: &[Episode],
+    ) -> Result<HashMap<String, String>> {
+        if eps.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let sources: HashSet<&str> = eps.iter().map(|e| e.source.as_str()).collect();
+        let (heads, _) = self.episode_heads(scope, branch).await?;
+        let mut versions: HashMap<&str, Vec<(i64, String)>> = HashMap::new();
+        for e in &heads {
+            if let Some(s) = sources.get(e.source.as_str()) {
+                versions
+                    .entry(s)
+                    .or_default()
+                    .push((e.occurred_at, e.episode_id.clone()));
+            }
+        }
+        if versions.values().all(|v| v.len() < 2) {
+            return Ok(HashMap::new());
+        }
+        let ns = scope.namespace();
+        let (vis, rows) = tokio::try_join!(
+            self.visibility(scope, branch),
+            self.side_rows(&ns, EXTRACTIONS)
+        )?;
+        let own = after_model(extractor);
+        let mut read: HashSet<String> = HashSet::new();
+        for b in rows.iter() {
+            let (commit, ep, by, facts) = (
+                strings(b, "commit_id"),
+                strings(b, "episode_id"),
+                strings(b, "extractor"),
+                longs(b, "facts"),
+            );
+            for i in 0..b.num_rows() {
+                let same = by[i] == extractor || own.is_some() && after_model(&by[i]) == own;
+                if same && facts[i] != Some(FAILED_TRY) && vis.committed.contains(&commit[i]) {
+                    read.insert(ep[i].clone());
+                }
+            }
+        }
+        let mut out = HashMap::new();
+        for e in eps {
+            let Some(vs) = versions.get(e.source.as_str()) else {
+                continue;
+            };
+            let earlier = vs
+                .iter()
+                .filter(|(at, id)| id != &e.episode_id && *at <= e.occurred_at && read.contains(id))
+                .max();
+            if let Some((_, id)) = earlier {
+                out.insert(e.episode_id.clone(), id.clone());
+            }
+        }
+        Ok(out)
+    }
+
     /// The episodes `extractor` has already read on main, or given up on.
     pub async fn extracted(&self, scope: &Scope, extractor: &str) -> Result<HashSet<String>> {
         self.extracted_on(scope, MAIN, extractor).await

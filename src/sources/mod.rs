@@ -352,3 +352,45 @@ where
     }
     Ok(())
 }
+
+/// A pull request's or issue's description as people wrote it: without the blocks a bot keeps there between its
+/// markers (`<!-- name -->` … `<!-- /name -->`: a review bot's footer, whose link it rewrites on every edit), and
+/// without other HTML comments. A bot that changes only those writes no new version, so nothing is read again.
+pub(super) fn as_people_wrote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("<!--") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 4..];
+        let Some(j) = after.find("-->") else {
+            // An unclosed comment: the rest is the comment.
+            rest = "";
+            break;
+        };
+        let name = after[..j].trim();
+        rest = &after[j + 3..];
+        if !name.is_empty() && !name.starts_with('/') && !name.contains(char::is_whitespace) {
+            let close = format!("<!-- /{name} -->");
+            if let Some(k) = rest.find(&close) {
+                rest = &rest[k + close.len()..];
+            }
+        }
+    }
+    out.push_str(rest);
+    // The lines left blank where a block was, as one.
+    let mut tidy = String::with_capacity(out.len());
+    let mut blank = 0;
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            blank += 1;
+            if blank > 1 {
+                continue;
+            }
+        } else {
+            blank = 0;
+        }
+        tidy.push_str(line.trim_end());
+        tidy.push('\n');
+    }
+    tidy.trim_end().to_string()
+}
