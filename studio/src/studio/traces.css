@@ -243,9 +243,11 @@
   margin: 0;
   padding-left: 16px;
 }
+/* A button, light on dark, so it shows beside the row's details (a link's colour was lost among them). */
 .trs-open {
   align-self: flex-start;
-  margin-top: 4px;
+  margin-top: 8px;
+  color: var(--accent-ink) !important;
 }
 @media (max-width: 900px) {
   .trs-detail {

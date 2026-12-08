@@ -611,14 +611,14 @@ a.lr-pr:hover {
   border-color: var(--muted);
   color: var(--ink) !important;
 }
+/* Its choices on one line, or more when they don't fit the popover (Traces' five outcomes): never cut off. */
 .lv-sf-seg {
   display: flex;
+  flex-wrap: wrap;
   gap: 2px;
   padding: 3px;
-  overflow-x: auto;
-  border-radius: 999px;
+  border-radius: 17px;
   background: var(--code-bg);
-  scrollbar-width: none;
 }
 .lv-sf-seg button {
   flex: 1 0 auto;
