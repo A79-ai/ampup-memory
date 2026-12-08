@@ -8,6 +8,7 @@
 .tl-strip {
   display: flex;
   align-items: flex-end;
+  justify-content: safe center;
   gap: 1px;
   height: 42px;
   padding: 10px 0 0;
@@ -105,6 +106,7 @@
 .tl-read {
   display: flex;
   align-items: center;
+  justify-content: center;
   flex-wrap: wrap;
   gap: 6px 16px;
   min-height: 20px;
@@ -116,7 +118,7 @@
   white-space: nowrap;
 }
 .tl-read-t {
-  flex: 1 1 0;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
