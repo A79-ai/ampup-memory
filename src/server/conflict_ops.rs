@@ -509,7 +509,8 @@ async fn list(
 static CONFLICTED: std::sync::LazyLock<crate::kept_answers::Kept<Vec<Fact>>> =
     std::sync::LazyLock::new(|| {
         crate::kept_answers::Kept::summary(500).sized("conflicts", |l| {
-            l.capacity() * std::mem::size_of::<Fact>()
+            // A fact's heap bytes count its own size: only the list's spare slots beside them.
+            (l.capacity() - l.len()) * std::mem::size_of::<Fact>()
                 + l.iter()
                     .map(crate::fact_rows::fact_heap_bytes)
                     .sum::<usize>()
