@@ -2066,7 +2066,9 @@ function Served({
   onTrace: (id: string) => void;
 }) {
   const s = l.served_in;
-  const e = l.evidence;
+  // The team's tallies come only to a reader of everyone's; anyone else's evidence is whether it's ratified, and
+  // the counts are their own sessions (`served_in`).
+  const e = l.evidence && typeof l.evidence.served === "number" ? l.evidence : undefined;
   const served = e?.served ?? s.sessions;
   const applied = e?.applied ?? s.trail.filter((r) => r.applied).length;
   const helped = e?.helped ?? s.helped;

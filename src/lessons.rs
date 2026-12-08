@@ -15,7 +15,8 @@
 //! the label they gave where it came from.
 //!
 //! What a caller reads is what they may read elsewhere: their own lessons and the team's, and in a trail the runs
-//! and sessions that are their own; everyone else's are only counted. An org's admins on the org's own memory, where
+//! and sessions that are their own; everyone else's runs are only counted, and everyone else's sessions not even
+//! that: a lesson's served-in counts (sessions, helped, outcomes) are the caller's own sessions. An org's admins on the org's own memory, where
 //! the org shows its people's activity ([`crate::browse::Reader::every_session`], as `notes/` and the advice trail
 //! decide it), read every person's own lessons and every trail entry in full.
 //!
@@ -665,10 +666,14 @@ async fn full(
                 let ratified =
                     crate::advice::team_ratified(l.approved, l.needs_backing.is_some(), earned);
                 v["ratified"] = json!(ratified);
-                if let Some(t) = tallies.get(&l.key) {
+                // The team's tallies are everyone's sessions: a reader who doesn't read everyone's is told only
+                // whether it's ratified, and counts their own (`served_in`).
+                if let Some(t) = tallies.get(&l.key).filter(|_| reader.every_session) {
                     let mut e = json!(t);
                     e["ratified"] = json!(ratified);
                     v["evidence"] = e;
+                } else if tallies.contains_key(&l.key) {
+                    v["evidence"] = json!({"ratified": ratified});
                 }
                 if let Some(r) = recurrence.get(&l.key) {
                     v["recurrence"] = crate::advice_recur::view(r);
@@ -1017,7 +1022,9 @@ fn lesson(
     learned.truncate(limit);
 
     // Served in: the sessions it was handed in (a person's own lesson, only theirs), newest first.
-    let (mut sessions, mut helped, mut good, mut bad_, mut served_hidden) = (0, 0, 0, 0, 0);
+    let (mut sessions, mut helped, mut good, mut bad_) = (0, 0, 0, 0);
+    // Other people's sessions aren't counted for a reader who can't read them (above), so none are hidden.
+    let served_hidden = 0;
     // How the judge read the lesson in the sessions it didn't help: applied, but the agent would have done the same
     // without it (`redundant`), or never applied, its situation not the session's (`not_applied`). The rest of
     // `sessions` the judge hasn't read yet. `items_helped`: of the sessions it helped, how many credited each of its
@@ -1039,6 +1046,11 @@ fn lesson(
             continue;
         };
         if x.asked_at < since || owner.is_some_and(|o| norm_id(x.asker.trim()) != *o) {
+            continue;
+        }
+        // A reader who doesn't read everyone's counts only their own sessions: what it was served in, helped and how
+        // those went are theirs alone, not the team's (an org's admins count everyone's).
+        if !readable(&x.asker) {
             continue;
         }
         sessions += 1;
@@ -1069,10 +1081,6 @@ fn lesson(
             "good" => good += 1,
             "bad" => bad_ += 1,
             _ => {}
-        }
-        if !readable(&x.asker) {
-            served_hidden += 1;
-            continue;
         }
         // Where in the session it was handed: the first lookup that routed it there, else the first that only passed
         // on its learned preferences (`recalled`: handed with a session's first ask, not routed to its task, so the
@@ -1324,5 +1332,88 @@ mod tests {
             as_usage: true,
         };
         assert!(people_of(&log, me, true, &team).is_empty());
+    }
+
+    fn note(key: &str) -> Listed {
+        Listed {
+            key: key.into(),
+            category: "code".into(),
+            situation: "review a pull request".into(),
+            when: String::new(),
+            skills: vec![],
+            note: Some(("n1".into(), 1, "Read the diff first.".into())),
+            runs: 0,
+            wrong: 0,
+            withheld: None,
+            held: false,
+            needs_backing: None,
+            approved: false,
+            conversation: false,
+            merged_into: None,
+            admin: None,
+            seeded: None,
+            wrote: None,
+            edits: vec![],
+        }
+    }
+
+    fn served(id: &str, by: &str, key: &str, helped: bool) -> Logged {
+        let verdicts = json!({"notes": {key: {"helped": helped, "applied": true}}}).to_string();
+        Logged {
+            answer_id: id.into(),
+            asker: by.into(),
+            asked_at: 10,
+            kind: Some("session".into()),
+            session: Some(crate::qa_log::SessionPart {
+                served: vec![key.into()],
+                verdicts: Some(verdicts),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_member_counts_only_their_own_sessions_and_an_admin_everyones() {
+        let key = "code/review-a-pull-request";
+        let log = [
+            served("s1", "ann@acme.com", key, true),
+            served("s2", "bob@acme.com", key, true),
+            served("s3", "bob@acme.com", key, false),
+        ]
+        .map(Arc::new);
+        let trails = Trails::of(&log);
+        let runs = BTreeMap::new();
+        let read = |user: &str, every_session: bool| {
+            let who = Principal::new(user, &[]);
+            let reader = Reader {
+                who: &who,
+                every_session,
+            };
+            lesson(&note(key), None, &runs, &trails, user, reader, 12, 0).unwrap()["served_in"]
+                .clone()
+        };
+        // Ann, a member: her one session, which it helped; Bob's aren't counted, not even as hidden.
+        let ann = read("ann@acme.com", false);
+        assert_eq!(
+            (
+                ann["sessions"].as_u64(),
+                ann["helped"].as_u64(),
+                ann["people"].as_u64(),
+                ann["hidden"].as_u64()
+            ),
+            (Some(1), Some(1), Some(1), Some(0))
+        );
+        assert_eq!(ann["trail"].as_array().map(Vec::len), Some(1));
+        // An org's admin: every one of them.
+        let admin = read("admin@acme.com", true);
+        assert_eq!(
+            (
+                admin["sessions"].as_u64(),
+                admin["helped"].as_u64(),
+                admin["people"].as_u64()
+            ),
+            (Some(3), Some(2), Some(2))
+        );
     }
 }
