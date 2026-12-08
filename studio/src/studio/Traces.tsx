@@ -36,6 +36,8 @@ type Row = {
   user?: string;
   held: boolean;
   notes: { key: string; name: string }[];
+  /** What it was about (`agent_sessions`' `kind`): the kind of task's situation, or the kind alone. */
+  topic?: { name: string; of: string };
   /** A folder's session (no `agent_sessions`): it opens its episode, not a trace. */
   episode?: string;
 };
@@ -44,7 +46,14 @@ type Tile = [label: string, value: number | null, small: string];
 const plural = (n: number, what: string) => `${n.toLocaleString()} ${what}${n === 1 ? "" : "s"}`;
 
 type Named = { key: string; category: string; situation: string };
-type AgentRow = { id: string; title: string; asked_at: number; arm: "advice" | "holdout"; notes: Named[] };
+type AgentRow = {
+  id: string;
+  title: string;
+  asked_at: number;
+  arm: "advice" | "holdout";
+  notes: Named[];
+  kind?: Named | null;
+};
 type Answer = {
   days: number;
   totals: { sessions: number; advice: { sessions: number }; holdout: { sessions: number } };
@@ -129,6 +138,9 @@ function useMine(sel: Selection, on: boolean, agent: string, days: Days, q: stri
           at: r.asked_at,
           held: r.arm === "holdout",
           notes: r.notes.map((x) => ({ key: x.key, name: x.situation || x.category || x.key })),
+          topic: r.kind
+            ? { name: r.kind.situation || r.kind.category || r.kind.key, of: r.kind.category }
+            : undefined,
         }),
       ),
     [cur, data, extra],
@@ -217,7 +229,18 @@ function useEveryone(sel: Selection, on: boolean, days: Days, user: string): Sou
   };
 }
 
-/** A session's advice, the one thing its row says besides what was asked, by whom and when. */
+/** What a session was about, where its advice doesn't already say: the advice it was served names its topic. */
+function TopicOf({ r }: { r: Row }) {
+  const t = r.topic;
+  if (!t || r.notes[0]?.name === t.name) return null;
+  return (
+    <span className="ap-muted trc-topic" title={t.of && t.of !== t.name ? `${t.of}: ${t.name}` : t.name}>
+      {t.name}
+    </span>
+  );
+}
+
+/** A session's advice, what its row says besides what was asked, what about, by whom and when. */
 function AdviceOf({ r }: { r: Row }) {
   if (r.episode) return null;
   if (r.held) return <span className="ad-tag">Held out, to compare</span>;
@@ -434,6 +457,7 @@ export function Traces({
                           {r.user && whose !== "mine" && !user && (
                             <span className="ap-muted trc-who">{r.user}</span>
                           )}
+                          <TopicOf r={r} />
                           <AdviceOf r={r} />
                         </span>
                       </button>
