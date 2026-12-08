@@ -20,6 +20,7 @@ use super::{
 };
 use crate::episode_types;
 use crate::extract::Extractor;
+use crate::people::directory::Directory;
 use crate::query::schema::{self, Schema};
 use crate::{Episode, Extraction, FAILED_TRY, Fact, MAIN, Scope, Store};
 
@@ -643,8 +644,59 @@ fn judged_text(offer: &Offer, ep: &Episode) -> Option<String> {
 /// one it skips is recorded under its skip key, one it gives no answer for stays undecided. With no judge, every
 /// selected episode is read. An earlier lens's skips don't take an episode from this one: each lens judges by its
 /// own goals.
+///
+/// The team is the one the directory has when the run starts: a team the org doesn't have is refused, and a team
+/// purged while the run read (made again since or not) takes what the run wrote for it ([`settle`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
+    store: &Store,
+    org: &Scope,
+    team: &str,
+    ready: &Ready,
+    earlier: &[String],
+    ex: &Extractor,
+    judge: Option<&Judge>,
+    opts: &RunOpts,
+) -> Result<LensRun> {
+    let made = team_made(store, org, team).await?;
+    anyhow::ensure!(
+        made.is_some(),
+        "{org} has no team {team}: a lens reads for a team it has"
+    );
+    let out = read_batches(store, org, team, ready, earlier, ex, judge, opts).await;
+    // Only a run that may have written a fact asks again: one that stopped partway may have, too.
+    if out.as_ref().map_or(true, |r| r.facts > 0) {
+        settle(store, org, team, made).await?;
+    }
+    out
+}
+
+/// When team `team` of `org` was made, as the directory says now; none where the org has no such team. A team
+/// purged and made again under its name was made later.
+pub async fn team_made(store: &Store, org: &Scope, team: &str) -> Result<Option<i64>> {
+    let dir = Directory::fresh(store).await?;
+    Ok(org
+        .org_name()
+        .and_then(|o| dir.orgs.get(o))
+        .filter(|o| o.teams.contains_key(team))
+        .map(|o| o.team_made_at.get(team).copied().unwrap_or(0)))
+}
+
+/// After a lens of `team` wrote into `org` in a run that started when the team was the one made at `made`: where
+/// it no longer is (purged meanwhile: gone, or another team under its name), every fact tagged for the team is
+/// retracted ([`Store::retract_lens`]), as its purge retracted those written before it. The purge takes the team
+/// from the directory before it retracts, so a lens's write lands before the purge's retraction or is seen here.
+/// A team made again has had no lens of its own run yet where one server runs the lenses in turn, so nothing of
+/// the new team's goes. Returns how many facts were retracted.
+pub async fn settle(store: &Store, org: &Scope, team: &str, made: Option<i64>) -> Result<usize> {
+    if made.is_some() && team_made(store, org, team).await? == made {
+        return Ok(0);
+    }
+    store.retract_lens(org, team, "purge_team").await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_batches(
     store: &Store,
     org: &Scope,
     team: &str,

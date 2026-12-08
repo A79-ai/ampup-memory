@@ -3004,6 +3004,10 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         .commit_lens_extracted(&initech, "t1_notes@v1", "test", &[lensed], &[read], None)
         .await
         .unwrap();
+    let old_made = memstore::extract::goals::lens::team_made(&store, &initech, "t1")
+        .await
+        .unwrap();
+    assert!(old_made.is_some(), "t1 isn't in the directory");
     let t1_lens = memstore::Principal::new("ike@initech.com", &["t1"]).with_lens("lens-t1");
     let lens_read = async || -> usize {
         store
@@ -3117,8 +3121,47 @@ async fn an_org_is_exported_a_person_forgotten_and_an_org_deleted_for_good() {
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+    // A lens run of the old t1's, still reading when its team was purged, writes after: what it wrote goes once the
+    // run finds its team is no longer the one it started for, and a team the org doesn't have is read for by none.
+    let settle = memstore::extract::goals::lens::settle;
+    let mut late = Fact::new("deal:xqteamlate", "owner", "xqteamlate");
+    late.source_episodes = vec![ike_org.as_str().into()];
+    late.tags.push("lens-t1".into());
+    let read = memstore::Extraction {
+        episode_id: ike_org.clone(),
+        extractor: "lens:t1_calls@v1".into(),
+        facts: 1,
+        tokens: None,
+        usd: None,
+    };
+    store
+        .commit_lens_extracted(&initech, "t1_calls@v1", "test", &[late], &[read], None)
+        .await
+        .unwrap();
+    let made_now = memstore::extract::goals::lens::team_made(&store, &initech, "t1")
+        .await
+        .unwrap();
+    assert!(
+        made_now.is_some() && made_now != old_made,
+        "t1 made again: {made_now:?}"
+    );
+    assert_eq!(settle(&store, &initech, "t1", made_now).await.unwrap(), 0);
+    assert_eq!(lens_read().await, 1, "the late lens fact wasn't written");
+    assert_eq!(settle(&store, &initech, "t1", old_made).await.unwrap(), 1);
+    assert_eq!(
+        lens_read().await,
+        0,
+        "t1 made again reads what the old t1's lens wrote after the purge"
+    );
+    let no_team = memstore::extract::goals::lens::team_made(&store, &initech, "t9")
+        .await
+        .unwrap();
+    assert_eq!(no_team, None);
     let (ok, out, err) = memstore(&home, &["org", "purge", "initech"]);
     assert!(ok, "{out}{err}");
+    for t in ["xqteamlens", "xqteamlate"] {
+        assert!(in_files(t).is_empty(), "{t}: {:?}", in_files(t));
+    }
     assert!(
         in_files("xqteamlens").is_empty(),
         "{:?}",
