@@ -297,7 +297,7 @@ fn typed_in(q: &Value, schema: Option<&crate::query::schema::Schema>) -> bool {
 /// facts (`facts`; the type a word, made again only when the scope's schema defines it, [`typed_in`]), the advice list
 /// by its space (the rest only filters what is kept), the advice page over some days, the lessons (their space, days,
 /// page, trail entries and how they are shown), what the sources taught (`top`, and `prefixes` only when each is a
-/// connector's kind alone, [`connector_kind`]), the Skills list (its origin, whether only those
+/// connector's kind alone, [`connector_kind`]), what reuse saved over a window (`reuse`), the Skills list (its origin, whether only those
 /// proposed), and the org's activity as Traces and Not answered list it (`light`, its window, page size and whether
 /// only what wasn't answered: never one person's, one entry, a team's or a later page). Anything else isn't recorded.
 fn replayable(req: &Value) -> Option<Value> {
@@ -351,6 +351,8 @@ fn replayable(req: &Value) -> Option<Value> {
             );
         }
         "advice_usage" => only(&["days"], &[]),
+        // What reuse saved (the memory's admins'): its window alone.
+        "reuse" => only(&["days"], &[]),
         "lessons" => {
             only(
                 &[
