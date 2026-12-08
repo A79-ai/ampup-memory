@@ -21514,6 +21514,7 @@ fn said_redacted(mut args: Value) -> Value {
         "transcript",
         "outcome",
         "reason",
+        "name",
     ] {
         if let Some(v) = o.get_mut(k) {
             mask(v);

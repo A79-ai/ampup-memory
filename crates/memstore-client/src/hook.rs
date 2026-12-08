@@ -4298,7 +4298,7 @@ fn trace_within(entries: &[Value], from: usize, to: usize, harness: Harness) -> 
         .filter(|(id, _)| marked(id))
         .collect();
     // The conversation's name, whenever it was given: before this session began too.
-    seg.name = title_of(&entries);
+    seg.name = title_of(entries);
     seg
 }
 
