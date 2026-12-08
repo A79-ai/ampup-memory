@@ -379,6 +379,11 @@ pub enum OrgCmd {
         /// edits, merge situations that are the same task (default true, or the server's AMPUP_MEMORY_ADVICE_CURATION)
         #[arg(long)]
         advice_curation: Option<bool>,
+        /// How hard curation merges duplicated situations: conservative (default: only ones sure to be one task,
+        /// never undone) or aggressive (same intent or an overlapping lesson, each merge undoable with
+        /// unmerge_advice) ("" unsets it; the server's AMPUP_MEMORY_ADVICE_MERGE otherwise)
+        #[arg(long)]
+        advice_merge: Option<String>,
         /// Route advice for sessions a program runs (a harness named `:sdk`: `claude -p`, an SDK run) (default
         /// true: a program's sessions teach as people's do)
         #[arg(long)]
@@ -1310,6 +1315,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
             freshness,
             conflicts,
             advice_curation,
+            advice_merge,
             advice_automated,
             advice_eval,
             profile,
@@ -1375,6 +1381,7 @@ pub async fn run(cmd: &PeopleCmd, store: Option<&Store>) -> Result<()> {
                 freshness: *freshness,
                 conflicts: *conflicts,
                 advice_curation: *advice_curation,
+                advice_merge: advice_merge.clone(),
                 advice_automated: *advice_automated,
                 advice_eval: *advice_eval,
                 profile: *profile,

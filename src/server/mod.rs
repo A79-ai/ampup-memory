@@ -26,6 +26,7 @@ use crate::{audit, auth, metrics};
 use reads::Reads;
 
 mod advice_calls;
+mod advice_merge_ops;
 mod agent_run;
 mod cards;
 pub mod cell;
@@ -11713,6 +11714,8 @@ const LOCAL_ADMIN_OPS: &[&str] = &[
     "write_advice",
     "edit_own_advice",
     "learn_advice",
+    "merge_advice",
+    "unmerge_advice",
     "advice_status",
     "advice_scripts",
     "set_entity_owner",
@@ -12254,6 +12257,9 @@ async fn directory_change(
         }
         let platform = req["platform"].as_str().unwrap_or_default().to_string();
         return tenants::template_op(state, who.user(), &platform, true, &req).await;
+    }
+    if req["op"] == "merge_advice" || req["op"] == "unmerge_advice" {
+        return advice_merge_ops::handle(state, &store, who, via, superuser, &req).await;
     }
     if req["op"] == "decisions" {
         return decision_ops::handle(state, &store, who, via, &req)
@@ -18697,6 +18703,15 @@ async fn apply_advice_requests(st: &State, store: &Store, scope: &Scope) -> bool
                 }
                 None => Err(Refused("a write request holds no note".into()).into()),
             },
+            "unmerge" => {
+                let space = match r.own {
+                    true => crate::advice::Space::mine(&r.by),
+                    false => crate::advice::Space::team(),
+                };
+                crate::advice::unmerge(store, scope, &r.acl, &space, &r.keys)
+                    .await
+                    .map(|done| format!("unmerged {done:?}"))
+            }
             other => Err(Refused(format!("no advice op {other:?}")).into()),
         };
         // The lease lost meanwhile: what it did wasn't committed; the next holder applies it.
