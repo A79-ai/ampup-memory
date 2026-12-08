@@ -9,6 +9,7 @@ import { useOrgLabel } from "./orgLabel";
 import { Modal } from "./modal";
 import { ImportSkills } from "./importSkills";
 import { useOption } from "./hashOptions";
+import { SessionTable, WentChip } from "../studio/sessionTable";
 import {
   CloseButton,
   FilterSection,
@@ -1208,65 +1209,30 @@ function Sessions({ d, onTrace }: { d: Detail; onTrace: (id: string) => void }) 
         </Empty>
       </div>
     );
+  // The reader, as their own rows name them: marked "(you)".
+  const me = rows.find((u) => u.mine)?.person ?? "";
   return (
-    <div className="card rs-table-wrap">
-      <table className="rs-table">
-        <thead>
-          <tr>
-            <th>Person</th>
-            <th>Session</th>
-            <th>Outcome</th>
-            <th>Graded by</th>
-            <th className="rs-right">When</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((u) => (
-            <tr key={u.id}>
-              <td>
-                <span className="rs-person">
-                  <i className="rs-avatar">{initials(u.person ?? "")}</i>
-                  {u.mine ? "You" : u.person}
-                </span>
-              </td>
-              <td className="rs-task">
-                <button
-                  type="button"
-                  className="lr-title-link rs-session-link"
-                  title="Open its trace"
-                  onClick={() => onTrace(u.id)}
-                >
-                  {u.task}
-                </button>
-              </td>
-              <td>
-                <span
-                  className={`rs-badge ${u.outcome === "succeeded" ? "is-keep" : u.outcome === "failed" ? "is-bad" : ""}`}
-                >
-                  {u.outcome === "succeeded"
-                    ? "Succeeded"
-                    : u.outcome === "failed"
-                      ? "Failed"
-                      : "Not graded"}
-                </span>
-              </td>
-              <td className="muted">{u.graded_by ?? "Nothing yet"}</td>
-              <td className="muted rs-right">{ago(u.at)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <div className="ad-served">
+      <SessionTable
+        rows={rows.map((u) => ({
+          id: u.id,
+          question: u.task ?? "",
+          user: u.person,
+          at: u.at,
+          chip:
+            u.outcome === "unknown" ? undefined : (
+              <WentChip went={u.outcome === "succeeded"} />
+            ),
+          gradedBy: u.graded_by ?? null,
+        }))}
+        me={me}
+        chip="Outcome"
+        onTrace={onTrace}
+      />
     </div>
   );
 }
 
-const initials = (who: string) =>
-  (who.split("@")[0] ?? who)
-    .split(/[._-]+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((p) => p[0]!.toUpperCase())
-    .join("") || "?";
 
 function SkillPage({
   sel,
