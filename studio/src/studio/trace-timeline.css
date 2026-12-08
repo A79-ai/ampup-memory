@@ -1,0 +1,148 @@
+/* A session's steps on one line (traceTimeline.tsx). */
+.tl {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0 14px;
+}
+.tl-strip {
+  display: flex;
+  align-items: flex-end;
+  gap: 1px;
+  height: 42px;
+  padding: 10px 0 0;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+.tl-slot {
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  flex: 1 1 0;
+  min-width: 3px;
+  max-width: 14px;
+  height: 100%;
+}
+.tl-given::before {
+  content: "";
+  position: absolute;
+  top: -8px;
+  left: 50%;
+  width: 6px;
+  height: 6px;
+  margin-left: -3px;
+  border-radius: 50%;
+  background: var(--ok);
+}
+.tl-break {
+  margin-left: 6px;
+  border-left: 1px dashed var(--muted);
+  padding-left: 6px;
+  max-width: 26px;
+}
+.tl-strip .tl-mark {
+  display: block;
+  width: 100%;
+  min-width: 3px;
+  height: 40%;
+  padding: 0;
+  border: 0;
+  border-radius: 2px 2px 0 0;
+  cursor: pointer;
+  background: var(--muted);
+  opacity: 0.55;
+}
+.tl-strip .tl-mark:hover,
+.tl-strip .tl-mark:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 1px var(--ink);
+  opacity: 1;
+}
+.tl-strip .tl-mark.tl-on {
+  box-shadow: 0 0 0 2px var(--ink);
+}
+.tl .tl-user {
+  background: var(--ink);
+  opacity: 1;
+  height: 100%;
+}
+.tl .tl-assistant {
+  background: var(--muted);
+  opacity: 1;
+  height: 66%;
+}
+.tl .tl-tool {
+  background: var(--muted);
+  opacity: 0.55;
+  height: 40%;
+}
+.tl .tl-error {
+  background: var(--error);
+  opacity: 1;
+  height: 100%;
+}
+.tl .tl-advice {
+  background: var(--ok);
+  opacity: 1;
+  height: 100%;
+}
+.tl .tl-memory {
+  background: var(--ok);
+  opacity: 0.6;
+  height: 66%;
+}
+.tl .tl-system {
+  background: var(--line);
+  opacity: 1;
+  height: 24%;
+}
+.tl-strip .tl-mark.tl-cut {
+  background: repeating-linear-gradient(90deg, var(--muted) 0 1px, transparent 1px 3px);
+  height: 100%;
+  min-width: 10px;
+}
+.tl-read {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  min-height: 20px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.tl-read-n {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.tl-read-t {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.tl-read .tl-read-n + .tl-sw {
+  margin-right: -10px;
+}
+.tl-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.tl-key-n {
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.tl-sw {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  flex: none;
+}
+.tl .tl-read .tl-sw {
+  height: 9px;
+}

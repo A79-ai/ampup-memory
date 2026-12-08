@@ -21,6 +21,7 @@ import {
 } from "./traceSteps";
 import { LookupList, OUTCOMES, type Lookup } from "./lookups";
 import { PrList, type SessionPr } from "./prs";
+import { TraceTimeline } from "./traceTimeline";
 import { isSearch, searchArgs, Why } from "../memory/why";
 
 // One session from the answer log (`admin {op: "conversation"}`), read to answer one question first: what did
@@ -707,6 +708,20 @@ export function Trace({
       if (isOpen(firstOf(t))) openCount++;
     }
   const lessonOf = (k: string) => (k.startsWith("mine:") ? `${k}@${c.user}` : k);
+  // A step picked on the timeline: its turn and its fold open, the link names it, and the page goes to it.
+  const pick = (i: number) => {
+    for (const g of segments)
+      for (const t of turns(all, g.from, g.to)) {
+        const lo = firstOf(t);
+        if (i < lo || i > (t.steps[t.steps.length - 1] ?? lo)) continue;
+        if (!isOpen(lo)) flip(lo);
+        for (const p of pieces(t))
+          if ("run" in p && p.run.includes(i)) setOpened((o) => new Set(o).add(p.run[0]!));
+      }
+    setLanded(`${id}:${i + 1}`);
+    setView((old) => ({ ...old, step: i + 1 }));
+    setJump(i);
+  };
 
   const turnsOf = (g: Segment) => {
     const ts = turns(all, g.from, g.to);
@@ -1002,6 +1017,13 @@ export function Trace({
         {c.transcript_cut && (
           <p className="tr-muted tr-small">Its beginning is cut: the last 200,000 characters.</p>
         )}
+        <TraceTimeline
+          all={all}
+          breaks={segments.slice(1).map((g) => g.from)}
+          given={new Map([...givenIn].map(([lo, ks]) => [lo, ks.map(noteName)]))}
+          linked={linked ?? undefined}
+          onPick={pick}
+        />
         {many
           ? segments.map((g, k) => (
               <div key={g.part.id} className="tr-part">
