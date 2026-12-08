@@ -31,10 +31,11 @@ A session is one conversation, start to end.
 
 ### Judging
 
-How a session went is settled first, from what happened and what the person did, never from a model's reading:
-what became of its pull requests, else the person's rating, else how they answered each request (their next
-message accepted or corrected it, graded by the decisions model). That outcome (succeeded, failed or unclear) is
-the session's reward, 1 or -1, when nobody else gave one, and it is kept in step as PRs land and grades come in.
+How a session went is settled first, from what happened and what the person did, never from a model's reading: what
+became of its pull requests, else the person's rating, else how they answered each request (their next message
+accepted or corrected it, graded by the grading model, Claude Haiku 5.5 by default). That outcome (succeeded, failed
+or unclear) is the session's reward, 1 or -1, when nobody else gave one, and it is kept in step as PRs land and
+grades come in.
 
 Then a judge model reads the session's notes and transcript (fenced as data), is told that outcome, and gives
 credit for it: per note, whether the agent applied it and whether it helped, and per item whether it helped, was
@@ -376,6 +377,7 @@ ampup-memory compile org --sources kb: --local ./store                    # a la
 | AIP graphs | the compile model | `AMPUP_MEMORY_AIP_MODEL` |
 | Routing `get_advice` | Claude Haiku 5.5 | `AMPUP_MEMORY_ADVICE_ROUTE_MODEL` |
 | Judging sessions and runs | Claude Haiku 5.5 | `AMPUP_MEMORY_JUDGE_MODEL` |
+| Grading each request by the person's next message | Claude Haiku 5.5 | `AMPUP_MEMORY_GRADE_MODEL` |
 
 The learning models run rarely; what they write is read on every later task. Per-call work runs on the small model.
 Backends and credentials are in [configuration.md](configuration.md#models).
