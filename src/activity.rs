@@ -704,7 +704,7 @@ pub async fn transcript(
             Ok(None) => {}
             Err(e) => eprintln!("conversation {id} in {scope}: savings left out: {e:#}"),
         }
-        match advice_effect(store, scope, l, s, admin).await {
+        match advice_effect(store, scope, log, l, s, admin).await {
             Ok(x) => v["session"]["advice_effect"] = x,
             Err(e) => eprintln!("conversation {id} in {scope}: advice effect left out: {e:#}"),
         }
@@ -713,8 +713,8 @@ pub async fn transcript(
 }
 
 /// What memory's reads saved session `l`, as Home's reuse prices them ([`crate::fact_reuse::session`]): what its row
-/// kept as it ended, or for an open one what this server holds of its person's reads since it began. None for one
-/// that ended before these were kept.
+/// kept as it ended, or for an open one what this server holds of its person's reads since it began. None where
+/// none is known: one that ended before these were kept, or whose reads this server didn't serve.
 async fn savings(
     store: &Store,
     scope: &Scope,
@@ -723,14 +723,14 @@ async fn savings(
 ) -> Result<Option<Value>> {
     let kinds = match (&s.reuse, s.ended_at) {
         (Some(r), _) => r.clone(),
-        (None, None) => crate::fact_reuse::of_session(
-            scope,
-            &l.asker,
-            l.asked_at - crate::served_checks::EARLY,
-            crate::now_micros(),
-        ),
+        (None, None) => {
+            crate::fact_reuse::of_session(scope, &l.asker, l.asked_at, crate::now_micros())
+        }
         (None, Some(_)) => return Ok(None),
     };
+    if crate::fact_reuse::reads_in(&kinds) == 0 {
+        return Ok(None);
+    }
     crate::fact_reuse::session(store, scope, &kinds)
         .await
         .map(Some)
@@ -752,6 +752,7 @@ fn team_key(k: &str) -> bool {
 async fn advice_effect(
     store: &Store,
     scope: &Scope,
+    log: &[Arc<Logged>],
     l: &Logged,
     s: &crate::qa_log::SessionPart,
     admin: bool,
@@ -804,9 +805,8 @@ async fn advice_effect(
         .or_else(|| looked.iter().copied().find(|k| team_key(k)));
     let situation = match kind {
         Some(k) => {
-            let all = crate::sessions::list(store, scope).await?;
             let since = crate::now_micros() - SITUATION_DAYS * DAY_MICROS;
-            let mut v = crate::savings::arms_of(&all, k, since, |o| admin || o.asker == l.asker);
+            let mut v = crate::savings::arms_of(log, k, since, |o| admin || o.asker == l.asker);
             v["key"] = json!(k);
             v["days"] = json!(SITUATION_DAYS);
             v["of"] = json!(if admin { "everyone" } else { "you" });

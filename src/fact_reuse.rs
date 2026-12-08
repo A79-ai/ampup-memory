@@ -20,8 +20,9 @@
 //!   `saved` counts only what agents asked for (`asked`); what recall served is answered beside it, never added in.
 //!
 //! - **A session's own** ([`of_session`], [`session`]). Each read is also held, per scope and caller, on the server
-//!   that served it, for [`SESSION_HOLD`]: a session's figure is its person's reads from a little before its start
-//!   ([`crate::served_checks::EARLY`]) to its end, the link `crate::served_checks` uses (a read names no session).
+//!   that served it, for [`SESSION_HOLD`]: a session's figure is its person's reads from its start (a hook's recall
+//!   from a little before, [`crate::served_checks::EARLY`]) to its end, the link `crate::served_checks` uses (a read
+//!   names no session). A person's sessions open at once each count the reads made while they were.
 //!   Counted by the same rules applied to those reads alone (an episode and a fact once per kind and UTC day), kept
 //!   on the session's row as it ends (`reuse`), and priced as Home prices, by the same function ([`priced`]), but
 //!   in the conversation's own scope only. A read on another server, or before a restart, isn't in it.
@@ -262,16 +263,22 @@ fn hold_for_session(
     });
 }
 
-/// What `caller`'s reads of `scope` held here served between `from` and `to` (µs), by kind, counted as the book
-/// counts (an episode and a fact once per kind and UTC day), over those reads alone: a session's figure.
-pub fn of_session(scope: &Scope, caller: &str, from: i64, to: i64) -> BTreeMap<String, Kind> {
+/// What `caller`'s reads of `scope` held here served from `start` to `to` (µs), by kind, counted as the book counts
+/// (an episode and a fact once per kind and UTC day), over those reads alone: a session's figure. A hook's recall
+/// from a little before `start` counts too ([`crate::served_checks::EARLY`]: it runs beside the session's start); an
+/// agent's own read only from `start`, so one session's searches aren't the next's.
+pub fn of_session(scope: &Scope, caller: &str, start: i64, to: i64) -> BTreeMap<String, Kind> {
     let all = SERVED.lock().unwrap();
     let mut out: BTreeMap<String, Kind> = BTreeMap::new();
     let Some(reads) = all.get(&(scope.namespace(), caller.to_string())) else {
         return out;
     };
     let mut seen: HashSet<(i64, &str, &str, &str)> = HashSet::new();
-    for r in reads.iter().filter(|r| r.at >= from && r.at <= to) {
+    let from = |kind: &str| match UNASKED.contains(&kind) {
+        true => start - crate::served_checks::EARLY,
+        false => start,
+    };
+    for r in reads.iter().filter(|r| r.at >= from(&r.kind) && r.at <= to) {
         let day = day_of(r.at);
         let k = out.entry(r.kind.clone()).or_default();
         k.reads += 1;
