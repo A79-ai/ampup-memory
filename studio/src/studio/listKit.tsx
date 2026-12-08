@@ -1,0 +1,253 @@
+// The list Advice is laid out as (Learned.tsx), for every page laid out so (Skills, Facts, Traces): a search and a
+// "Sort & filter" button over a list, the one picked opening beside it with a close in its corner, the two columns
+// running to the window's foot. The styles are learned.css's `ad-` ones.
+import "./advice-page.css";
+import "./learned.css";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Icon } from "../memory/ui";
+
+/** The list's search box. */
+export function SearchBox({
+  value,
+  onChange,
+  label,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  /** What it searches, as its placeholder says it ("Search advice"). */
+  label: string;
+}) {
+  return (
+    <label className="ad-search">
+      <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden>
+        <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" strokeWidth="1.5" />
+        <path d="M10.5 10.5L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      </svg>
+      <input
+        type="search"
+        placeholder={label}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        aria-label={label}
+      />
+    </label>
+  );
+}
+
+/** A row of choices, one on. */
+export function Seg<T extends string | null>({
+  label,
+  items,
+  on,
+  set,
+}: {
+  label: string;
+  items: [T, string][];
+  on: T;
+  set: (v: T) => void;
+}) {
+  return (
+    <div className="ad-sf-seg" role="radiogroup" aria-label={label}>
+      {items.map(([id, text]) => (
+        <button key={String(id)} role="radio" aria-checked={on === id} onClick={() => set(id)}>
+          {text}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** A choice among more than a row holds (a type, a repository): a menu. */
+export function Pick({
+  label,
+  items,
+  on,
+  set,
+}: {
+  label: string;
+  /** Each choice's value and words; `""` is every one. */
+  items: [string, string][];
+  on: string;
+  set: (v: string) => void;
+}) {
+  return (
+    <select className="ad-sf-select" aria-label={label} value={on} onChange={(e) => set(e.target.value)}>
+      {items.map(([id, text]) => (
+        <option key={id} value={id}>
+          {text}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+/** One section of the popover: its heading, then its choices. */
+export function FilterSection({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <>
+      <div className="ad-sf-h">{title}</div>
+      {children}
+    </>
+  );
+}
+
+/**
+ * The "Sort & filter" button and the popover it opens under itself: the sorts (each highest first, or lowest), then
+ * the filters a page gives (`children`), then Clear and Done.
+ */
+export function SortFilter<S extends string>({
+  sorts,
+  sort,
+  setSort,
+  desc,
+  setDesc,
+  narrowed,
+  onClear,
+  children,
+}: {
+  /** Each sort's id, name and what it counts; none, the list keeps the order it comes in. */
+  sorts?: [S, string, string][];
+  sort?: S;
+  setSort?: (s: S) => void;
+  desc?: boolean;
+  setDesc?: (d: boolean) => void;
+  /** Whether a filter is on (the button is lit). */
+  narrowed: boolean;
+  onClear: () => void;
+  children?: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) =>
+      box.current && !box.current.contains(e.target as Node) && setOpen(false);
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("mousedown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open]);
+  const sorted = sorts?.length ? sorts : null;
+  return (
+    <div className="ad-sf" ref={box}>
+      <button
+        className={`ad-sf-btn${narrowed ? " on" : ""}`}
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        onClick={() => setOpen((o) => !o)}
+      >
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden>
+          <path d="M2 4h12M4.5 8h7M7 12h2" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+        </svg>
+        {sorted ? (sorted.find(([id]) => id === sort)?.[1] ?? "Sort & filter") : "Filter"}
+      </button>
+      {open && (
+        <div className="ad-sf-pop" role="dialog" aria-label={sorted ? "Sort and filter" : "Filter"}>
+          {sorted && setSort && setDesc && (
+            <>
+              <div className="ad-sf-h">Sort by</div>
+              <div role="radiogroup" aria-label="Sort by" className="ad-sf-sorts">
+                {sorted.map(([id, label, what]) => (
+                  <div key={id} className="ad-sf-sort">
+                    <button
+                      role="radio"
+                      aria-checked={sort === id}
+                      className="ad-sf-radio"
+                      onClick={() => setSort(id)}
+                    >
+                      <span className="ad-sf-dot" aria-hidden />
+                      {label}
+                    </button>
+                    <span className="ap-muted ad-sf-what">{what}</span>
+                    <button
+                      className={`ad-sf-dir${sort === id ? " on" : ""}`}
+                      aria-label={`${label}: ${sort === id && !desc ? "lowest first" : "highest first"}`}
+                      title={sort === id && !desc ? "Lowest first" : "Highest first"}
+                      onClick={() => {
+                        if (sort === id) setDesc(!desc);
+                        else {
+                          setSort(id);
+                          setDesc(true);
+                        }
+                      }}
+                    >
+                      {sort === id && !desc ? "↑" : "↓"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+              {children && <hr />}
+            </>
+          )}
+          {children}
+          <hr />
+          <div className="ad-sf-foot">
+            <button className="ap-link ad-sf-clear" onClick={onClear}>
+              Clear
+            </button>
+            <button className="ad-sf-done" onClick={() => setOpen(false)}>
+              Done
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** The close in an open item's corner (wide; narrow, its "← All …" link does it). */
+export function CloseButton({ onClose }: { onClose: () => void }) {
+  return (
+    <button className="ad-close" aria-label="Close" title="Close" onClick={onClose}>
+      <Icon name="close" size={16} />
+    </button>
+  );
+}
+
+/** How much of the page below `el` is not its own: what follows it and its containers' bottom padding. */
+function below(el: HTMLElement): number {
+  let n = 0;
+  for (let e: HTMLElement | null = el; e && e !== document.body; e = e.parentElement) {
+    const cs = getComputedStyle(e);
+    // Not the split's own margin: that is what pulls this space in (useFill).
+    if (e !== el)
+      n +=
+        (parseFloat(cs.marginBottom) || 0) +
+        (parseFloat(cs.paddingBottom) || 0) +
+        (parseFloat(cs.borderBottomWidth) || 0);
+    for (let s = e.nextElementSibling; s; s = s.nextElementSibling)
+      if (getComputedStyle(s).position !== "fixed" && getComputedStyle(s).position !== "absolute")
+        n += (s as HTMLElement).offsetHeight;
+  }
+  return n;
+}
+
+/** The split (`.ad-split.ad-fill`) runs to the window's foot, each column scrolling on its own. */
+export function useFill(ref: React.RefObject<HTMLDivElement | null>, on: boolean) {
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || !on) return;
+    // To the window's foot: the padding under it (the page's, its host's) is pulled in under it rather than left
+    // as a band below the columns, so their borders run to the bottom and the page still doesn't scroll.
+    const fit = () => {
+      const top = el.getBoundingClientRect().top + window.scrollY;
+      el.style.setProperty("--ad-fill", `${Math.max(420, window.innerHeight - top)}px`);
+      el.style.setProperty("--ad-under", `${below(el)}px`);
+    };
+    fit();
+    const ro = new ResizeObserver(fit);
+    if (el.parentElement) ro.observe(el.parentElement);
+    window.addEventListener("resize", fit);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", fit);
+    };
+  }, [on]);
+}
+
+/** The split's classes: an item open beside the list (`open`), or the list alone (none picked). */
+export const splitClass = (picked: boolean, open: boolean, extra = "") =>
+  `ad-split ad-fill${open ? " picked" : ""}${picked ? "" : " ad-list-only"}${extra ? ` ${extra}` : ""}`;

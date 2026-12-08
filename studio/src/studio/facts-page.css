@@ -1,20 +1,17 @@
-/* Studio's Facts page (FactsPage.tsx): Advice's layout (learned.css), with a type and a sort picker under the search. */
-.fp-filters {
+/* Studio's Facts page (FactsPage.tsx): Advice's layout (learned.css), its list's Sort & filter (listKit.tsx). */
+/* The entity's close, in its column's corner (wide); narrow, "All entities" instead. */
+.fp-detail-bar {
   display: flex;
-  gap: 8px;
-  padding: 0 14px 8px;
+  justify-content: flex-end;
+  margin-bottom: -30px;
+  position: relative;
+  z-index: 1;
 }
-.fp-filters select {
-  flex: 1;
-  min-width: 0;
-  height: 32px;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface);
-  color: var(--ink);
-  font: inherit;
-  font-size: 13px;
+@media (max-width: 860px) {
+  .fp-detail-bar {
+    justify-content: flex-start;
+    margin-bottom: 0;
+  }
 }
 /* The entity's page as the Explorer draws it, in Advice's detail column. */
 .fp-entity {

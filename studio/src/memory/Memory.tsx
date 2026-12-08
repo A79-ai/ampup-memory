@@ -8,7 +8,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { ApiError, browse, me as loadMe } from "./api";
-import { displayName, humanize } from "./format";
+import { displayName } from "./format";
 import { Agent } from "./agent";
 import { ALL_PARTS, Ask, type AskParts } from "./ask";
 import { Inspector } from "./inspector";
@@ -25,16 +25,12 @@ import { Home, type HomeSummary } from "./home";
 import { AddToMemory, AddToMemoryDialog } from "./addToMemory";
 import { ImportActivity } from "./importActivity";
 import { RepoSkills, SkillReviewCard } from "./repoSkills";
-import {
-  NotAnswered,
-  Owners,
-  People,
-} from "../studio/Admin";
+import { NotAnswered, Owners } from "../studio/Admin";
 import { SCOPE_OPTIONS } from "../studio/adviceScope";
 import { Learned } from "../studio/Learned";
 import { FactsPage } from "../studio/FactsPage";
 import { Trace } from "../studio/Trace";
-import { AgentSessions } from "../studio/AgentSessions";
+import { Traces } from "../studio/Traces";
 import {
   NAVIGATE,
   optionsOf,
@@ -475,8 +471,8 @@ const SECTIONS: { group: string; items: Item[] }[] = [
         to: { kind: "agent" },
         reads: true,
       },
-      // What the memory answered: the reader's own sessions, and for the org's admins everyone's (where Traces opens
-      // for them) and the team's person by person, tabs of the same section with each conversation's trace.
+      // What the memory answered: Traces opens on the reader's own sessions (the list, Traces.tsx), and for the org's
+      // admins everyone's and the team's person by person are tabs of the same section.
       {
         id: "sessions",
         label: "Traces",
@@ -771,12 +767,6 @@ export function MemoryStudio({
   const visible = SECTIONS.map((g) => ({
     ...g,
     items: g.items
-      // An admin's Traces opens on everyone's sessions (All); anyone else's, on their own.
-      .map((i) =>
-        i.id === "sessions" && admin
-          ? { ...i, to: { kind: "people" } as Focus }
-          : i,
-      )
       // Skills opens on every skill, a repository's and the compiled ones, where the host grades them.
       .map((i) =>
         i.id === "skills" && can.repoSkills
@@ -1077,6 +1067,7 @@ export function MemoryStudio({
             schema={schema?.types}
             entity={focus?.kind === "facts" ? focus.entity : undefined}
             onPick={(entity) => go({ kind: "facts", entity })}
+            onClose={() => go({ kind: "facts" })}
             onFocus={go}
           />
         </section>
@@ -1156,19 +1147,26 @@ export function MemoryStudio({
               onAdvice={(lesson) => inAdvice({ kind: "learned", lesson })}
             />
           ) : section === "people" ? (
+            // Everyone's sessions (All), or the team's person by person (Team): the Traces page as the reader's
+            // own is, only its rows read from the answer log.
             <>
               <TracesTabs
                 on={optionsOf(hash).get("show") === "team" ? "team" : "all"}
                 go={go}
                 team
               />
-              <People
+              <Traces
+                key={memoryKey}
                 sel={sel}
+                whose={optionsOf(hash).get("show") === "team" ? "team" : "all"}
                 user={focus?.kind === "people" ? focus.user : undefined}
-                everyone={optionsOf(hash).get("show") !== "team"}
-                onUser={toPerson}
                 onEpisode={(id) => go({ kind: "episode", id })}
-                onTrace={(id) => go({ kind: "conversation", id })}
+                onUser={(user) => {
+                  go({ kind: "people", user });
+                  setOptions({ show: "team" });
+                }}
+                onAdvice={(lesson) => inAdvice({ kind: "learned", lesson })}
+                onAgent={() => undefined}
               />
             </>
           ) : section === "advice" || section === "serving" || section === "learned" ? (
@@ -1250,7 +1248,14 @@ export function MemoryStudio({
     focus?.kind === "skill" &&
     focus.path[0] === "skills" &&
     focus.path.length === 3;
-  const crumbs = reveal && reveal.length > 0 && (
+  // Traces: the sessions folder, or one agent's (not the ended days), is a page of its own, with no crumbs.
+  const tracesPath = focus?.kind === "folder" ? focus.path : ["sessions"];
+  const tracesView =
+    section === "sessions" &&
+    tracesPath[0] === "sessions" &&
+    (tracesPath.length === 1 ||
+      (tracesPath.length === 2 && tracesPath[1] !== "ended"));
+  const crumbs = !tracesView && reveal && reveal.length > 0 && (
     <nav className="crumbs" aria-label="Location">
       <button onClick={() => go({ kind: "folder", path: [] })}>Memory</button>
       {reveal.map((seg, i) => (
@@ -1622,23 +1627,23 @@ export function MemoryStudio({
                       schema={types}
                     />
                   );
-                  // One agent's sessions (`sessions/<agent>`, not the ended days): the list with what each cost and
-                  // how it went, or the folder where the server can't list them so.
-                  const agent =
-                    section === "sessions" &&
-                    focus?.kind === "folder" &&
-                    focus.path.length === 2 &&
-                    focus.path[1] !== "ended"
-                      ? focus.path[1]
-                      : null;
-                  return agent ? (
-                    <AgentSessions
-                      key={`${selKey}:${agent}`}
+                  // Traces (`sessions`, or one agent's, `sessions/<agent>`; not the ended days): the reader's sessions
+                  // as a list, each with the advice it was given, the one picked traced beside it.
+                  return tracesView ? (
+                    <Traces
+                      key={selKey}
                       sel={sel}
-                      harness={agent}
-                      title={humanize(agent)}
-                      onOpen={(id) => go({ kind: "episode", id })}
-                      fallback={folder}
+                      whose="mine"
+                      agent={tracesPath[1]}
+                      onEpisode={(id) => go({ kind: "episode", id })}
+                      onUser={(user) => {
+                        go({ kind: "people", user });
+                        if (user) setOptions({ show: "team" });
+                      }}
+                      onAdvice={(lesson) => go({ kind: "learned", lesson })}
+                      onAgent={(a) =>
+                        go({ kind: "folder", path: ["sessions", a] })
+                      }
                     />
                   ) : (
                     folder

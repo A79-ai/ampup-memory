@@ -188,7 +188,7 @@ const GIVEN = new Set(OUTCOMES.filter((o) => o.given).map((o) => o.id));
 
 /** A note's key as people read it: `code-review/review-a-pull-request` as "Review a pull request", a compiled
  * skill's (`team:ampup/eng#skill:run-the-evals~847aa47c`) as "Run the evals". */
-function noteName(key: string): string {
+export function noteName(key: string): string {
   const last = (key.split(/[/#:]/).pop() ?? key).replace(/~[0-9a-f]+$/, "");
   const t = last.replace(/-s-/g, "'s ").replace(/-/g, " ").trim();
   return t.charAt(0).toUpperCase() + t.slice(1);
