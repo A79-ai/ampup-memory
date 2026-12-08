@@ -47,9 +47,18 @@ That puts `ampup-memory` (server and CLI) and `ampup-memory-client` (hooks for c
 the newest [release](https://github.com/A79-ai/ampup-memory/releases), for macOS on Apple Silicon (13.4 or newer;
 Intel Macs get a build again from the next release) or Linux on arm64/x86_64 (glibc 2.39 or newer). It needs only `curl` (or `wget`) and `tar`.
 `AMPUP_MEMORY_INSTALL=client` installs the client alone (on Linux it needs only glibc 2.28 or newer). The command was
-`memstore` before the rename; the installer leaves `memstore` as a link to it. The
-[`ampup-memory-cli`](https://pypi.org/project/ampup-memory-cli/) package on PyPI holds the client alone for now: the
-0.2.x server wheels are larger than PyPI's 100 MiB limit.
+`memstore` before the rename; the installer leaves `memstore` as a link to it.
+
+Or from PyPI, as [`ampup-memory-cli`](https://pypi.org/project/ampup-memory-cli/) (the same platforms):
+
+```bash
+uv tool install ampup-memory-cli     # or: pipx install ampup-memory-cli
+ampup-memory serve --local
+```
+
+The server is too big for PyPI's 100 MiB file limit, so on its first run `ampup-memory` downloads it from the
+matching GitHub release (once, into `~/.ampup-memory/bin/`) and refuses it unless it matches the sha256 the package
+was built with.
 
 AmpUp also runs it for you: [hosted AmpUp Memory](https://memory.ampup.ai/?utm_source=github&utm_medium=readme) needs
 no install beyond the plugin, and its Starter plan is free for 30 days

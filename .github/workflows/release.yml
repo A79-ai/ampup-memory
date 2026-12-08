@@ -5,7 +5,9 @@ name: Release
 # - `v*` (the server): the ampup-memory CLI as a GitHub release of this repository, per platform a tarball of
 #   ampup-memory and ampup-memory-client with its checksum, and install.sh, which anyone can run with no sign-in:
 #     curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh | sh
-#   and on PyPI as `ampup-memory-cli`, a wheel per platform with both binaries (the pypi job at the end):
+#   and on PyPI as `ampup-memory-cli`, a wheel per platform (the pypi job at the end) with ampup-memory-client and,
+#   as the server's binary is over PyPI's 100 MiB file limit, a launcher in its place, which downloads this release's
+#   archive on its first run and refuses it unless it matches the sha256 baked into the wheel (harness/wheel.py):
 #     uv tool install ampup-memory-cli    (or pipx install, pip install; uvx --from ampup-memory-cli ampup-memory ...)
 # - `client-v*` (the client): ampup-memory-client alone (what the Claude Code, Cursor and Codex plugins run, a few
 #   MB), per platform, installed with AMPUP_MEMORY_INSTALL=client.
@@ -17,7 +19,9 @@ name: Release
 #
 # Push a tag to release it (git tag v0.1.0 && git push origin v0.1.0); a tag with a `-` in it (v0.2.0-rc.1) is a
 # pre-release. Run it by hand (workflow_dispatch) on a tag to build and publish that tag again: files already on its
-# release are replaced. Only the workflow's own GITHUB_TOKEN is used, and only the publish job may write.
+# release are replaced, except a server release's archives once its wheels are on PyPI (they hold the archives'
+# sha256s, and no build is byte for byte the one before). Only the workflow's own GITHUB_TOKEN is used, and only the
+# publish job may write.
 #
 # Each build is checked as it comes off the runner (.github/scripts/release-check.sh: ampup-memory serves a local
 # store, and ampup-memory-client is its client), and once published, installed with install.sh and checked again.
@@ -232,13 +236,16 @@ jobs:
             ampup-memory-*${{ matrix.target }}.tar.gz*
             memstore-client-${{ matrix.target }}.tar.gz*
           retention-days: 1 # only carries the build to this run's publish job; the release keeps the files
-      # A server release as a Python package too: ampup-memory-cli, a wheel per platform with both binaries in it
-      # (and ampup-memory-client again as memstore-client, its old name, as the client's wheel had it), installed in
-      # a fresh venv and checked as the build was, before the pypi job below may upload it (PyPI never takes a
-      # version twice).
+      # A server release as a Python package too: ampup-memory-cli, a wheel per platform with ampup-memory-client (and
+      # again as memstore-client, its old name, as the client's wheel had it) and, for ampup-memory, a launcher that
+      # downloads the archive above from the release on its first run, with its sha256 baked in (harness/wheel.py: the
+      # server's binary is over PyPI's 100 MiB file limit). Installed in a fresh venv and checked as the build was,
+      # the launcher reading the archive from here (AMPUP_MEMORY_INSTALL_FROM: the release isn't published yet) and
+      # checking it as it will the download, before the pypi job below may upload it (PyPI never takes a version twice).
       - name: Wheel
         if: steps.kind.outputs.kind == 'server'
         env:
+          TARGET: ${{ matrix.target }}
           VERSION: ${{ steps.kind.outputs.version }}
         run: |
           # The platform tag, from the binary itself: Linux's glibc floor (the server's, above: the wheel holds both),
@@ -255,10 +262,13 @@ jobs:
               ;;
           esac
           wheel=$(python3 harness/wheel.py target/release/ampup-memory-client ampup-memory-cli "$GITHUB_REF_NAME" \
-            "$platform" wheels --with="$bin" --alias=memstore-client LICENSE NOTICE THIRD-PARTY-NOTICES.txt)
+            "$platform" wheels --server="ampup-memory-$TARGET.tar.gz.sha256" --alias=memstore-client \
+            LICENSE NOTICE THIRD-PARTY-NOTICES.txt)
           ls -l "$wheel"
+          export AMPUP_MEMORY_INSTALL_FROM=$PWD
           # Into a fresh venv; a build for another architecture than the runner's (the Intel Mac's) into a directory,
-          # as pip won't install it as such, its binaries then run under Rosetta.
+          # as pip won't install it as such (the launcher's package imported from there), its binaries then run under
+          # Rosetta.
           if [ "${platform##*_}" = "$(uname -m)" ]; then
             python3 -m venv "$RUNNER_TEMP/venv"
             "$RUNNER_TEMP/venv/bin/pip" install -q "$wheel"
@@ -266,6 +276,7 @@ jobs:
           else
             python3 -m pip install -q --only-binary=:all: --platform "$platform" --target "$RUNNER_TEMP/wheel" "$wheel"
             installed=$RUNNER_TEMP/wheel/bin
+            export PYTHONPATH=$RUNNER_TEMP/wheel
           fi
           for b in ampup-memory ampup-memory-client memstore-client; do
             test "$("$installed/$b" --version 2>/dev/null | cut -d' ' -f2)" = "$VERSION"
@@ -366,7 +377,25 @@ jobs:
             *) title="ampup-memory $GITHUB_REF_NAME" ;;
           esac
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/* install.sh --clobber
+            files=(dist/* install.sh)
+            # A server release whose wheels are on PyPI keeps the archives it has: each wheel refuses any archive but
+            # the one whose sha256 it was built with (harness/wheel.py). Archives it lacks (a build that failed the
+            # first time) are added.
+            if [[ $GITHUB_REF_NAME == v* ]] &&
+              curl -fsS -o /dev/null "https://pypi.org/pypi/ampup-memory-cli/${GITHUB_REF_NAME#v}/json" 2>/dev/null; then
+              have=$(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name')
+              new=()
+              for f in "${files[@]}"; do
+                archive=$(basename "$f" .sha256)
+                if [[ $archive == ampup-memory-*.tar.gz ]] && grep -qxF "$archive" <<<"$have"; then
+                  echo "keeping the release's $(basename "$f"): ampup-memory-cli ${GITHUB_REF_NAME#v} on PyPI holds its sha256"
+                else
+                  new+=("$f")
+                fi
+              done
+              files=("${new[@]}")
+            fi
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
           else
             gh release create "$GITHUB_REF_NAME" dist/* install.sh $prerelease $latest --generate-notes --title "$title"
           fi
@@ -453,9 +482,8 @@ jobs:
     env:
       # 0.1.x on PyPI is the client alone, numbered by the client's releases: the server's start at 0.2.0.
       PYPI_FROM: "0.2.0"
-      # At most a release a week: each is ~85 MiB a platform, and PyPI caps the project's total (10 GiB unless it
-      # raises it). The GitHub release and install.sh have every one.
-      PYPI_MIN_DAYS: "7"
+      # Every release (PYPI_MIN_DAYS unset): a wheel is a few MB, the server's binary being downloaded from the
+      # release on first run, so PyPI's cap on the project's total (10 GiB) is far off.
       # PyPI's per-file limit for the project: raise it here when PyPI raises it.
       PYPI_FILE_LIMIT_MIB: "100"
     steps:
