@@ -1138,18 +1138,6 @@ export function MemoryStudio({
         {nav}
         <section className="studio-goals">
           {focus?.kind === "conversation" ? (
-            <>
-            <button
-              type="button"
-              className="ap-link trc-page-back"
-              onClick={() =>
-                history.length > 1
-                  ? history.back()
-                  : go({ kind: "folder", path: ["sessions"] })
-              }
-            >
-              ← Back
-            </button>
             <Trace
               sel={sel}
               id={focus.id}
@@ -1158,7 +1146,6 @@ export function MemoryStudio({
               onOpen={(id) => go({ kind: "conversation", id })}
               onAdvice={(lesson) => inAdvice({ kind: "learned", lesson })}
             />
-            </>
           ) : section === "people" ? (
             // Everyone's sessions (All), or the team's person by person (Team): the Traces page as the reader's
             // own is, only its rows read from the answer log.
