@@ -193,7 +193,8 @@ const DEFAULT_BRANCHES: [&str; 2] = ["main", "master"];
 /// answering `MERGED`, or `{"state":"MERGED"}`. Read only where the state can only be that PR's: each view in the
 /// call names the one PR (its number or URL, never `$n`), asks for its `state` in JSON and for nothing that could
 /// carry free text (its body, title, comments); no other command in it prints a PR's or an issue's state (`gh pr
-/// list`, `gh issue`, `graphql`) or names a state itself (`echo MERGED`, `select(.state=="MERGED")`). The last
+/// list`, `gh issue`, `graphql`) or names a state itself (`echo MERGED`, `select(.state=="MERGED")`); and its result
+/// shows as many states as views asked for one (a state more came from a command past where the trace cut). The last
 /// state a PR's views showed decides (a PR closed, reopened and still open was not closed), and once merged it
 /// stays merged. The repository is the one a view names (`--repo`, `-R`, a PR's URL); `None` when none does, for
 /// the caller to match against the session's own PRs.
@@ -223,16 +224,21 @@ pub fn states_in(t: &str) -> Vec<(Option<String>, u64, &'static str)> {
         {
             continue;
         }
-        let Some((repo, number)) = viewed(&cmd) else {
+        let Some((repo, number, asks)) = viewed(&cmd) else {
             continue;
         };
         let result = lines
             .get(i + 1)
             .and_then(|l| l.trim_start().strip_prefix("-> "))
             .unwrap_or_default();
-        let Some(state) = last_state(result) else {
+        // As many states as views that asked for one: a state more is another command's (a view or an echo past
+        // where the trace cut the command), which leaves whose it is unknown.
+        let (shown, Some(state)) = last_state(result) else {
             continue;
         };
+        if shown != asks {
+            continue;
+        }
         match seen.iter_mut().find(|(r, n, ..)| {
             *n == number
                 && (r.is_none()
@@ -259,12 +265,12 @@ pub fn states_in(t: &str) -> Vec<(Option<String>, u64, &'static str)> {
         .collect()
 }
 
-/// The one PR every `gh pr view` in command `cmd` is of, as `(repo, number)`, when at least one asks for its state:
-/// none when a view names no PR it can read (the current branch's, `$n`, a branch), names another, or asks for
-/// something with free text in it.
-fn viewed(cmd: &str) -> Option<(Option<String>, u64)> {
+/// The one PR every `gh pr view` in command `cmd` is of, as `(repo, number, views)`, `views` how many ask for its
+/// state, when at least one does: none when a view names no PR it can read (the current branch's, `$n`, a branch),
+/// names another, or asks for something with free text in it.
+fn viewed(cmd: &str) -> Option<(Option<String>, u64, usize)> {
     let mut pr: Option<(Option<String>, u64)> = None;
-    let mut state = false;
+    let mut asks = 0;
     let views: Vec<&str> = cmd
         .split("gh pr view")
         .skip(1)
@@ -278,11 +284,14 @@ fn viewed(cmd: &str) -> Option<(Option<String>, u64)> {
         .collect();
     for view in &views {
         // One cut short where the trace cut the command (`gh pr view 12 --js…`): the same as a whole one after it
-        // (the hook adds a cut step again, whole), or else unreadable.
+        // (the hook adds a cut step again, whole) when what it shows names the same PR, or else unreadable.
         if let Some((shown, _)) = view.split_once('…') {
-            match views
-                .iter()
-                .any(|v| !v.contains('…') && v.starts_with(shown.trim()))
+            let shown = shown.trim_start();
+            let named = shown.contains(char::is_whitespace);
+            match named
+                && views
+                    .iter()
+                    .any(|v| !v.contains('…') && v.starts_with(shown))
             {
                 true => continue,
                 false => return None,
@@ -351,7 +360,7 @@ fn viewed(cmd: &str) -> Option<(Option<String>, u64)> {
         if fields.iter().any(|f| FREE_TEXT.contains(f)) {
             return None;
         }
-        state |= fields.contains(&"state");
+        asks += usize::from(fields.contains(&"state"));
         match &mut pr {
             None => pr = Some((repo, number)),
             Some((r, n)) => {
@@ -366,14 +375,16 @@ fn viewed(cmd: &str) -> Option<(Option<String>, u64)> {
             }
         }
     }
-    pr.filter(|_| state)
+    let (repo, number) = pr?;
+    (asks > 0).then_some((repo, number, asks))
 }
 
-/// The PR state a view's output last shows: gh's `MERGED`, `CLOSED` or `OPEN` as a word of its own, or as the value
-/// of a JSON `"state"`.
-fn last_state(result: &str) -> Option<&'static str> {
+/// How many PR states a view's output shows, and the last: gh's `MERGED`, `CLOSED` or `OPEN` as a word of its own,
+/// or as the value of a JSON `"state"`.
+fn last_state(result: &str) -> (usize, Option<&'static str>) {
     let words: Vec<&str> = result.split_whitespace().collect();
     let mut last = None;
+    let mut shown = 0;
     let state = |s: &str| match s {
         "MERGED" => Some("merged"),
         "CLOSED" => Some("closed"),
@@ -383,6 +394,7 @@ fn last_state(result: &str) -> Option<&'static str> {
     for (i, w) in words.iter().enumerate() {
         if let Some(s) = state(w) {
             last = Some(s);
+            shown += 1;
             continue;
         }
         for (at, m) in w.match_indices("\"state\":") {
@@ -399,10 +411,11 @@ fn last_state(result: &str) -> Option<&'static str> {
                 .collect();
             if let Some(s) = state(&v) {
                 last = Some(s);
+                shown += 1;
             }
         }
     }
-    last
+    (shown, last)
 }
 
 /// The branches transcript `t` shows the agent merging into a default branch itself, with git, as `(repo, branch)`,
