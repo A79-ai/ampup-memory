@@ -44,8 +44,8 @@ curl -fsSL https://raw.githubusercontent.com/A79-ai/ampup-memory/main/install.sh
 ```
 
 That puts `ampup-memory` (server and CLI) and `ampup-memory-client` (hooks for coding agents) in `~/.local/bin`, from
-the newest [release](https://github.com/A79-ai/ampup-memory/releases), for macOS on Apple Silicon or Intel (13.4 or
-newer) or Linux on arm64/x86_64 (glibc 2.39 or newer). It needs only `curl` (or `wget`) and `tar`.
+the newest [release](https://github.com/A79-ai/ampup-memory/releases), for macOS on Apple Silicon (13.4 or newer;
+Intel Macs get a build again from the next release) or Linux on arm64/x86_64 (glibc 2.39 or newer). It needs only `curl` (or `wget`) and `tar`.
 `AMPUP_MEMORY_INSTALL=client` installs the client alone (on Linux it needs only glibc 2.28 or newer). The command was
 `memstore` before the rename; the installer leaves `memstore` as a link to it. The
 [`ampup-memory-cli`](https://pypi.org/project/ampup-memory-cli/) package on PyPI holds the client alone for now: the
