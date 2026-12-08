@@ -1436,6 +1436,8 @@ pub fn sweep(store: &Store, scope: &Scope) {
         // The time the next look counts from: this one's, unless it read a later plan, deferred, or planned.
         let mut next_from = looked_at;
         let recheck = || crate::now_micros() - micros(PLAN_EVERY - BUILD_RECHECK);
+        // Named in a memory jump's line while it runs ([`crate::running`]).
+        let _running = crate::running::running(format!("prune {scope}"));
         let run = async {
             // A plan another process (or this one, before a restart) started within the day: none again until a day
             // after it. Unread, none either: looked at again soon.

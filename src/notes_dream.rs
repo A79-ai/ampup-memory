@@ -75,6 +75,8 @@ pub fn sweep(store: &Store, scope: &Scope) {
     let (store, scope) = (store.clone(), scope.clone());
     let org = scope.org_name().map(str::to_string);
     tokio::spawn(crate::log_org::with(org.as_deref(), async move {
+        // Named in a memory jump's line while it runs ([`crate::running`]).
+        let _running = crate::running::running(format!("notes dream retire {scope}"));
         match retire(&store, &scope).await {
             Ok(0) => {}
             Ok(n) => {

@@ -737,6 +737,8 @@ async fn pass(
     let started = Utc::now();
     let clock = Instant::now();
     let deadline = c.deadline(night, started);
+    // Named in a memory jump's line while it runs ([`crate::running`]), each scope as it starts.
+    let running = crate::running::running("maintenance night: system tables");
     let store = st.writing_store();
     let mut counts: HashMap<&'static str, usize> = HashMap::new();
     let mut line = |ended: Ended, l: &Value| {
@@ -750,6 +752,7 @@ async fn pass(
         line(ended, &l);
         first = false;
     }
+    running.step("maintenance night: scopes");
     // Which orgs asked for the scheduled purge: none tonight if the directory can't be read.
     let dir = match crate::people::directory::Directory::load(&store).await {
         Ok(d) => Some(d),
@@ -818,6 +821,7 @@ async fn pass(
             line(Ended::OutOfBudget, &l);
             continue;
         }
+        running.step(format!("maintenance night {scope}"));
         let (ended, mut l) = crate::log_org::with(
             scope.org_name(),
             turn(&store, Some(&scope), c, night, deadline, purges(&scope)),

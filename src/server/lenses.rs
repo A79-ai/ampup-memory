@@ -69,6 +69,8 @@ pub(super) async fn run_every(st: Arc<State>, ex: Extractor) {
         if !st.writer.holds() {
             continue;
         }
+        // Named in a memory jump's line while it runs ([`crate::running`]).
+        let _round = crate::running::running("lenses round");
         let store = st.writing_store();
         let dir = match Directory::load(&store).await {
             Ok(d) => d,

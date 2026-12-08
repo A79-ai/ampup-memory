@@ -286,9 +286,12 @@ where
     W: Fn(Value) -> BoxFuture<'static, Result<usize>>,
 {
     loop {
+        // Named in a memory jump's line while it runs ([`crate::running`]).
+        let running = crate::running::running("sources round");
         if let Err(e) = round(&dir, &acl, &write).await {
             eprintln!("sources: {e:#}");
         }
+        drop(running);
         tokio::time::sleep(TICK).await;
     }
 }

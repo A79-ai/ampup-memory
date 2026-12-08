@@ -583,9 +583,8 @@ async fn keys_held(texts: Option<&Dataset>, keys: &[String]) -> Result<HashSet<S
 pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize)> {
     store.check_fence()?;
     crate::workspace::check_index(store, scope).await?;
-    // Named in a memory jump's line while it runs ([`crate::running`]).
-    let _running =
-        crate::running::running(format!("deduplicated passage index of {scope}: update"));
+    // Named in a memory jump's line while it runs ([`crate::running`]), each step as it starts.
+    let running = crate::running::running(format!("deduplicated passage index of {scope}: update"));
     UNFINISHED.lock().unwrap().remove(&scope.namespace());
     let started = std::time::Instant::now();
     let budget = std::time::Duration::from_secs(search::index_knob(
@@ -660,6 +659,9 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
     static CHECKED: std::sync::LazyLock<Mutex<HashSet<String>>> =
         std::sync::LazyLock::new(Default::default);
     if CHECKED.lock().unwrap().insert(o_uri.clone()) {
+        running.step(format!(
+            "deduplicated passage index of {scope}: rows written twice"
+        ));
         for (u, key) in [(&o_uri, search::PASSAGE_KEY), (&t_uri, &["key"][..])] {
             if let Some(mut d) = open(u).await? {
                 store.check_fence()?;
@@ -668,6 +670,9 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         }
     }
     if fresh.is_empty() && stale == 0 {
+        running.step(format!(
+            "deduplicated passage index of {scope}: old versions"
+        ));
         record_coverage(store, scope, heads).await?;
         for (part, name) in [
             (&t_uri, "texts"),
@@ -680,6 +685,7 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         }
         return Ok((0, 0, 0));
     }
+    running.step(format!("deduplicated passage index of {scope}: write"));
     let total: usize = fresh
         .iter()
         .flat_map(|(_, b)| b.iter())
@@ -866,6 +872,9 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             n_reused + n_embedded,
         );
     }
+    running.step(format!(
+        "deduplicated passage index of {scope}: texts' indexes"
+    ));
     if let Some(mut ds) = open(&t_uri).await? {
         search::build_index(
             &mut ds,
@@ -894,8 +903,14 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
             &ScalarIndexParams::for_builtin(BuiltinIndexType::BTree),
         )
         .await?;
+        running.step(format!(
+            "deduplicated passage index of {scope}: texts' compaction"
+        ));
         search::tidy(&mut ds, search::Tidy::Update).await?;
     }
+    running.step(format!(
+        "deduplicated passage index of {scope}: occurrences' indexes"
+    ));
     if let Some(mut ds) = open(&o_uri).await? {
         for (col, kind, index_type) in [
             ("data_file", BuiltinIndexType::BTree, IndexType::BTree),
@@ -917,6 +932,9 @@ pub async fn update(store: &Store, scope: &Scope) -> Result<(usize, usize, usize
         search::tidy(&mut ds, search::Tidy::Update).await?;
     }
     // Occurrences are all written: the texts the cleared ones named and no other does go.
+    running.step(format!(
+        "deduplicated passage index of {scope}: orphans, marks and old versions"
+    ));
     let dropped = drop_orphans(&t_uri, &o_uri, gone).await?;
     let marks = RecordBatch::try_new(
         search::files_schema(),

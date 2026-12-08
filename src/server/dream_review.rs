@@ -1384,6 +1384,7 @@ async fn now(state: &Arc<State>, store: &Store, scope: &Scope, who: &Principal) 
     eprintln!("dream now: {} started a pass over {scope}", who.user());
     let (store, scope) = (store.clone(), scope.clone());
     state.background("dream", async move {
+        let _running = crate::running::running(format!("dream now {scope}"));
         let pass = dream::pass(&store, &scope, &ex, &budget, false);
         match crate::log_org::with(scope.org_name(), pass).await {
             Ok(r) => eprintln!("dream now over {scope}: {}", r.counts()),

@@ -284,6 +284,8 @@ pub(super) fn watch_directory(st: &Arc<State>, c: Config) -> Result<()> {
             if !st.writer.holds() {
                 continue;
             }
+            // Named in a memory jump's line while it runs ([`crate::running`]).
+            let _round = crate::running::running("directory_compaction round");
             let store = st.writing_store();
             if !exists {
                 match store.has_table(&ident).await {
@@ -372,6 +374,8 @@ pub(super) fn watch_facts_tail(st: &Arc<State>, window: super::maintenance::Wind
             if !st.writer.holds() || open() {
                 continue;
             }
+            // Named in a memory jump's line while it runs ([`crate::running`]), each scope as it starts.
+            let round = crate::running::running("facts_tail_compaction round");
             let store = st.writing_store();
             let mut first = true;
             for scope in walk.next(&st, &store).await {
@@ -381,6 +385,7 @@ pub(super) fn watch_facts_tail(st: &Arc<State>, window: super::maintenance::Wind
                 if !st.writer.holds() || open() {
                     break;
                 }
+                round.step(format!("facts_tail_compaction {scope}"));
                 let r = crate::log_org::with(
                     scope.org_name(),
                     facts_tail(&store, &scope, files, base_bytes),
@@ -617,11 +622,14 @@ pub(super) fn watch_scopes(
             if !st.writer.holds() || window.open_at(chrono::Utc::now(), None).is_some() {
                 continue;
             }
+            // Named in a memory jump's line while it runs ([`crate::running`]), each scope as it starts.
+            let round = crate::running::running("day_compaction round");
             let store = st.writing_store();
             for scope in walk.next(&st, &store).await {
                 if !st.writer.holds() {
                     break;
                 }
+                round.step(format!("day_compaction {scope}"));
                 let (settled, throttled) =
                     crate::log_org::with(scope.org_name(), day_turn(&store, &scope, &c, &tables))
                         .await;

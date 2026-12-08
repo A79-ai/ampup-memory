@@ -11,6 +11,12 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// A running thing: what it is, the last phase it reached ([`at`]), and since when.
 type Entry = (String, &'static str, Instant);
 static NOW: LazyLock<Mutex<HashMap<u64, Entry>>> = LazyLock::new(Default::default);
+/// What stopped running lately, newest last, at most [`ENDED_KEPT`]: what it was, how long it ran, and when it
+/// stopped. A memory jump is noticed up to a quarter second after it, and what took the memory may have just ended
+/// (a commit that landed, a round that finished), so its line names those too ([`ended`]).
+static ENDED: Mutex<VecDeque<(String, Duration, Instant)>> = Mutex::new(VecDeque::new());
+/// The most ended things kept: a fixed few, for the memory jump's line alone.
+const ENDED_KEPT: usize = 32;
 
 tokio::task_local! {
     /// The running thing a task's [`crate::phases::mark`]s belong to ([`within`]).
@@ -91,16 +97,59 @@ const MAX_LABEL: usize = 120;
 impl Running {
     /// Says it has moved on to `what`, timed from now.
     pub fn step(&self, what: impl Into<String>) {
-        if let Some(e) = NOW.lock().unwrap().get_mut(&self.0) {
-            *e = (label(what.into()), "", Instant::now());
+        let what = label(what.into());
+        let was = NOW
+            .lock()
+            .unwrap()
+            .get_mut(&self.0)
+            .map(|e| std::mem::replace(e, (what, "", Instant::now())));
+        if let Some(was) = was {
+            note_ended(was);
         }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        NOW.lock().unwrap().remove(&self.0);
+        let was = NOW.lock().unwrap().remove(&self.0);
+        if let Some(was) = was {
+            note_ended(was);
+        }
     }
+}
+
+/// Keeps `e`, which just stopped running (or moved on to its next step), among the last [`ENDED_KEPT`].
+fn note_ended((what, _, at): Entry) {
+    let mut ended = ENDED.lock().unwrap();
+    if ended.len() >= ENDED_KEPT {
+        ended.pop_front();
+    }
+    ended.push_back((what, at.elapsed(), Instant::now()));
+}
+
+/// What stopped running within `within`, the latest first, as `what (ran 8.1 s, 0.9 s ago)`, at most `most`.
+fn ended(within: Duration, most: usize) -> String {
+    let ended = ENDED.lock().unwrap();
+    let recent: Vec<_> = ended
+        .iter()
+        .rev()
+        .filter(|(_, _, at)| at.elapsed() <= within)
+        .collect();
+    let mut out: Vec<String> = recent
+        .iter()
+        .take(most)
+        .map(|(w, ran, at)| {
+            format!(
+                "{w} (ran {:.1} s, {:.1} s ago)",
+                ran.as_secs_f64(),
+                at.elapsed().as_secs_f64()
+            )
+        })
+        .collect();
+    if recent.len() > most {
+        out.push(format!("and {} more", recent.len() - most));
+    }
+    out.join("; ")
 }
 
 /// Everything running now, the longest running first, as `what (12 s)`, at most `most` of them.
@@ -128,7 +177,8 @@ fn now(most: usize) -> String {
 }
 
 /// Every quarter second, the memory allocated (`allocated`, in bytes); when it rose by at least `jump` within the
-/// last 5 s, a line with what ran then, at most one each 10 s. Runs for the process's life.
+/// last 5 s, a line with what runs then and what stopped within those 5 s, at most one each 10 s. Runs for the
+/// process's life.
 pub async fn watch_jumps(allocated: fn() -> Option<usize>, jump: usize) {
     const EVERY: Duration = Duration::from_millis(250);
     const WINDOW: Duration = Duration::from_secs(5);
@@ -150,11 +200,13 @@ pub async fn watch_jumps(allocated: fn() -> Option<usize>, jump: usize) {
         if bytes >= from + jump && said.elapsed() >= Duration::from_secs(10) {
             said = at;
             eprintln!(
-                "memory jump: allocated {} MB -> {} MB in {:.1} s; running: {}",
+                "memory jump: allocated {} MB -> {} MB in {:.1} s; running: {}; ended in the last {} s: {}",
                 from >> 20,
                 bytes >> 20,
                 (at - from_at).as_secs_f64(),
-                now(12)
+                now(24),
+                WINDOW.as_secs(),
+                ended(WINDOW, 12)
             );
         }
     }
