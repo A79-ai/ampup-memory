@@ -16,6 +16,7 @@ import { noteName } from "./Trace";
 import { asked, plainQuestion, usePages, type Entry } from "./Admin";
 import {
   FilterSection,
+  ListBar,
   Pick,
   SearchBox,
   Seg,
@@ -381,6 +382,50 @@ export function Traces({
         <p className="ap-pad ap-muted">Reading the sessions…</p>
       ) : (
         <>
+          <ListBar open={false}>
+            <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
+            <SortFilter
+              narrowed={!!arm || days !== 30 || !!user || (!!named && named !== names?.[0])}
+              onClear={() => {
+                setArm(null);
+                setDays(30);
+                if (user) onUser(undefined);
+                if (mine && names?.[0] && agent !== names[0]) onAgent(names[0]);
+              }}
+            >
+              {whose === "team" && (
+                <FilterSection title="Person">
+                  <Pick
+                    label="Person"
+                    items={[["", "Everyone"], ...people.map((p): [string, string] => [p, p])]}
+                    on={user}
+                    set={(p) => onUser(p || undefined)}
+                  />
+                </FilterSection>
+              )}
+              {mine && (names?.length ?? 0) > 1 && (
+                <FilterSection title="Agent">
+                  <Pick
+                    label="Agent"
+                    items={names!.map((a): [string, string] => [a, humanize(a)])}
+                    on={agent}
+                    set={onAgent}
+                  />
+                </FilterSection>
+              )}
+              <FilterSection title="Advice">
+                <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
+              </FilterSection>
+              <FilterSection title="Period">
+                <Seg
+                  label="Period"
+                  items={PERIODS}
+                  on={String(days)}
+                  set={(v) => setDays(Number(v) as Days)}
+                />
+              </FilterSection>
+            </SortFilter>
+          </ListBar>
           <dl className="lv-tiles">
             {src.tiles.map(([label, value, small]) => (
               <div key={label}>
@@ -393,50 +438,6 @@ export function Traces({
           </dl>
           <div ref={split} className={splitClass(false, false)}>
             <aside className="lv-list" aria-label="Sessions" ref={column}>
-              <div className="lv-tools">
-                <SearchBox value={typed} onChange={setTyped} label="Search sessions" />
-                <SortFilter
-                  narrowed={!!arm || days !== 30 || !!user || (!!named && named !== names?.[0])}
-                  onClear={() => {
-                    setArm(null);
-                    setDays(30);
-                    if (user) onUser(undefined);
-                    if (mine && names?.[0] && agent !== names[0]) onAgent(names[0]);
-                  }}
-                >
-                  {whose === "team" && (
-                    <FilterSection title="Person">
-                      <Pick
-                        label="Person"
-                        items={[["", "Everyone"], ...people.map((p): [string, string] => [p, p])]}
-                        on={user}
-                        set={(p) => onUser(p || undefined)}
-                      />
-                    </FilterSection>
-                  )}
-                  {mine && (names?.length ?? 0) > 1 && (
-                    <FilterSection title="Agent">
-                      <Pick
-                        label="Agent"
-                        items={names!.map((a): [string, string] => [a, humanize(a)])}
-                        on={agent}
-                        set={onAgent}
-                      />
-                    </FilterSection>
-                  )}
-                  <FilterSection title="Advice">
-                    <Seg label="Advice" items={ARMS} on={arm} set={(v) => setArm(v || null)} />
-                  </FilterSection>
-                  <FilterSection title="Period">
-                    <Seg
-                      label="Period"
-                      items={PERIODS}
-                      on={String(days)}
-                      set={(v) => setDays(Number(v) as Days)}
-                    />
-                  </FilterSection>
-                </SortFilter>
-              </div>
               {rows.length ? (
                 <ul className="lv-items">
                   {rows.map((r) => (

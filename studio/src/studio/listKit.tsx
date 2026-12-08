@@ -1,10 +1,19 @@
 // The list Advice is laid out as (Learned.tsx), for every page laid out so (Skills, Facts, Traces): a search and a
-// "Sort & filter" button over a list, the one picked opening beside it with a close in its corner, the two columns
-// running to the window's foot. The styles are learned.css's `ad-` ones.
+// "Sort & filter" button over the page's tiles (they count what the filter leaves) and the list under them, the one
+// picked opening beside it with a close in its corner, the two columns running to the window's foot. The styles are
+// learned.css's `ad-` ones.
 import "./advice-page.css";
 import "./learned.css";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Icon } from "../memory/ui";
+
+/**
+ * The page's search and "Sort & filter", over its tiles: what they pick is what the tiles count. Narrow, with an item
+ * open in the list's place, it hides, as the list does.
+ */
+export function ListBar({ open, children }: { open: boolean; children: React.ReactNode }) {
+  return <div className={`lv-tools lv-bar${open ? " picked" : ""}`}>{children}</div>;
+}
 
 /** The list's search box. */
 export function SearchBox({

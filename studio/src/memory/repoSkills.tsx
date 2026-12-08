@@ -13,6 +13,7 @@ import { SessionTable, WentChip } from "../studio/sessionTable";
 import {
   CloseButton,
   FilterSection,
+  ListBar,
   Pick,
   SearchBox,
   Seg,
@@ -1748,6 +1749,73 @@ export function RepoSkills({
       )}
       {list && (
         <>
+          <ListBar open={!!skill && !listOnly}>
+            <SearchBox value={q} onChange={setQ} label="Search skills" />
+            <SortFilter
+              narrowed={proposed || !!type || !!source}
+              onClear={() => {
+                setType(null);
+                setSource(null);
+                if (proposed) onOpen({ kind: "repo-skills" });
+              }}
+            >
+              <FilterSection title="Show">
+                <Seg
+                  label="Show"
+                  items={[
+                    ["all", `All ${allCount}`],
+                    ["attention", `Needs attention ${attentionCount}`],
+                  ]}
+                  on={proposed ? "attention" : "all"}
+                  set={(v) =>
+                    onOpen({
+                      kind:
+                        v === "attention"
+                          ? "skill-proposals"
+                          : "repo-skills",
+                    })
+                  }
+                />
+              </FilterSection>
+              <FilterSection title="Type">
+                <Pick
+                  label="Type"
+                  items={[
+                    ["", "Every type"],
+                    ...TYPES.map(
+                      (x): [string, string] => [
+                        x.id,
+                        `${x.label} (${typeCount(x.id)})`,
+                      ],
+                    ),
+                  ]}
+                  on={type ?? ""}
+                  set={(v) => {
+                    setType(v || null);
+                    setSource(null);
+                  }}
+                />
+              </FilterSection>
+              {repos.length > 0 && (
+                <FilterSection title="Repo">
+                  <Pick
+                    label="Repo"
+                    items={[
+                      ["", "Every repo"],
+                      ...repos.map(
+                        (r): [string, string] => [
+                          r,
+                          `${r} (${bySource[r] ?? 0})`,
+                        ],
+                      ),
+                    ]}
+                    on={source && repos.includes(source) ? source : ""}
+                    set={(v) => setSource(v || null)}
+                  />
+                </FilterSection>
+              )}
+            </SortFilter>
+          </ListBar>
           <dl className="lv-tiles">
             <div>
               <dt>Used</dt>
@@ -1809,73 +1877,6 @@ export function RepoSkills({
               aria-label="Skills"
               ref={column}
             >
-              <div className="lv-tools">
-                <SearchBox value={q} onChange={setQ} label="Search skills" />
-                <SortFilter
-                  narrowed={proposed || !!type || !!source}
-                  onClear={() => {
-                    setType(null);
-                    setSource(null);
-                    if (proposed) onOpen({ kind: "repo-skills" });
-                  }}
-                >
-                  <FilterSection title="Show">
-                    <Seg
-                      label="Show"
-                      items={[
-                        ["all", `All ${allCount}`],
-                        ["attention", `Needs attention ${attentionCount}`],
-                      ]}
-                      on={proposed ? "attention" : "all"}
-                      set={(v) =>
-                        onOpen({
-                          kind:
-                            v === "attention"
-                              ? "skill-proposals"
-                              : "repo-skills",
-                        })
-                      }
-                    />
-                  </FilterSection>
-                  <FilterSection title="Type">
-                    <Pick
-                      label="Type"
-                      items={[
-                        ["", "Every type"],
-                        ...TYPES.map(
-                          (x): [string, string] => [
-                            x.id,
-                            `${x.label} (${typeCount(x.id)})`,
-                          ],
-                        ),
-                      ]}
-                      on={type ?? ""}
-                      set={(v) => {
-                        setType(v || null);
-                        setSource(null);
-                      }}
-                    />
-                  </FilterSection>
-                  {repos.length > 0 && (
-                    <FilterSection title="Repo">
-                      <Pick
-                        label="Repo"
-                        items={[
-                          ["", "Every repo"],
-                          ...repos.map(
-                            (r): [string, string] => [
-                              r,
-                              `${r} (${bySource[r] ?? 0})`,
-                            ],
-                          ),
-                        ]}
-                        on={source && repos.includes(source) ? source : ""}
-                        set={(v) => setSource(v || null)}
-                      />
-                    </FilterSection>
-                  )}
-                </SortFilter>
-              </div>
               {!proposed && !words && !type && !source && allCount === 0 && (
                 <div className="lv-pad">
                   <NoRepos sel={sel} admin={mayReview} conn={conn} />

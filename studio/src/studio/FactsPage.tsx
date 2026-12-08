@@ -6,7 +6,7 @@ import { errorText } from "../transport";
 import { browse } from "../memory/api";
 import { ago, displayName, humanize, when } from "../memory/format";
 import { Inspector } from "../memory/inspector";
-import { CloseButton, FilterSection, Pick, SearchBox, SortFilter, splitClass, useFill } from "./listKit";
+import { CloseButton, FilterSection, ListBar, Pick, SearchBox, SortFilter, splitClass, useFill } from "./listKit";
 import type {
   Child,
   Focus,
@@ -18,8 +18,8 @@ import type {
 // Studio's Facts page: what the memory knows, rolled up by the entity each fact is about. The list is every entity
 // the reader may read (`/browse {op: "ls"}` at `entities`, then at each `entities/<type>`), each with how many facts
 // it holds; the one picked (`#/facts/<type>/<key>`) is read beside it as the Explorer reads it. Laid out as Advice
-// is: tiles, then a list to search, sort and filter by type (listKit.tsx), and the entity picked beside it; with none
-// picked, the list is the page.
+// is: a search, sort and filter by type (listKit.tsx) over the tiles, then the list, and the entity picked beside it;
+// with none picked, the list is the page.
 
 /** An entity as the list shows it: `entities/<type>/<key>`, its name, how many facts it holds. */
 type Row = {
@@ -223,6 +223,39 @@ export function FactsPage({
         </p>
       ) : (
         <>
+          <ListBar open={!!picked && !listOnly}>
+            <SearchBox value={query} onChange={setQuery} label="Search entities" />
+            <SortFilter
+              sorts={SORTS}
+              sort={sort}
+              setSort={setSort}
+              desc={desc}
+              setDesc={setDesc}
+              narrowed={!!type}
+              onClear={() => {
+                setSort("facts");
+                setDesc(true);
+                setType("");
+              }}
+            >
+              <FilterSection title="Type">
+                <Pick
+                  label="Type"
+                  items={[
+                    ["", "All types"],
+                    ...types.map(
+                      (t): [string, string] => [
+                        t.name,
+                        `${humanize(t.name)} (${t.entities.toLocaleString()})`,
+                      ],
+                    ),
+                  ]}
+                  on={type}
+                  set={setType}
+                />
+              </FilterSection>
+            </SortFilter>
+          </ListBar>
           <dl className="lv-tiles">
             <div>
               <dt>Facts</dt>
@@ -258,39 +291,6 @@ export function FactsPage({
           </dl>
           <div ref={split} className={splitClass(!!picked, !!picked && !listOnly)}>
             <aside className="lv-list fp-list" aria-label="Entities">
-              <div className="lv-tools">
-                <SearchBox value={query} onChange={setQuery} label="Search entities" />
-                <SortFilter
-                  sorts={SORTS}
-                  sort={sort}
-                  setSort={setSort}
-                  desc={desc}
-                  setDesc={setDesc}
-                  narrowed={!!type}
-                  onClear={() => {
-                    setSort("facts");
-                    setDesc(true);
-                    setType("");
-                  }}
-                >
-                  <FilterSection title="Type">
-                    <Pick
-                      label="Type"
-                      items={[
-                        ["", "All types"],
-                        ...types.map(
-                          (t): [string, string] => [
-                            t.name,
-                            `${humanize(t.name)} (${t.entities.toLocaleString()})`,
-                          ],
-                        ),
-                      ]}
-                      on={type}
-                      set={setType}
-                    />
-                  </FilterSection>
-                </SortFilter>
-              </div>
               {list.length ? (
                 <ul className="lv-items">
                   {list.slice(0, shown).map((r) => {

@@ -369,8 +369,9 @@ a.lr-pr:hover {
   }
 }
 
-/* Advice as a list beside the one picked (Learned): tiles, then a searchable list on the left and the note on the
-   right, its Overview, where it was learned from, where it was served and its versions under tabs. */
+/* Advice as a list beside the one picked (Learned): its search and filter over the tiles (which count what they
+   leave), then the list on the left and the note on the right, its Overview, where it was learned from, where it was
+   served and its versions under tabs. */
 .lv-top {
   display: flex;
   align-items: flex-start;
@@ -470,6 +471,10 @@ a.lr-pr:hover {
 /* The popover opens under the list's tools (sticky, so its containing block). */
 .lv-tools {
   z-index: 4;
+}
+/* Over the tiles, the page's width, its edges on theirs. */
+.lv-tools.lv-bar {
+  padding: 14px 24px 0;
 }
 .lv-sf-btn {
   display: flex;
@@ -949,7 +954,8 @@ a.lr-pr:hover {
   .lv-list {
     border-right: 0;
   }
-  .lv-split.picked .lv-list {
+  .lv-split.picked .lv-list,
+  .lv-bar.picked {
     display: none;
   }
   .lv-split:not(.picked) .lv-detail {

@@ -10,7 +10,7 @@ import { counted, Diff } from "../memory/repoSkills";
 import { useOption } from "../memory/hashOptions";
 import type { DocVersion, Selection } from "../memory/types";
 import { RangeSeg, useAdviceScope } from "./adviceScope";
-import { CloseButton, FilterSection, SearchBox, Seg, SortFilter, splitClass, useFill } from "./listKit";
+import { CloseButton, FilterSection, ListBar, SearchBox, Seg, SortFilter, splitClass, useFill } from "./listKit";
 import { Avatar, Person, personLabel, SessionTable, WentChip } from "./sessionTable";
 
 // Studio's Learned page: each lesson AmpUp Memory learned from how runs went (memstore's `/lessons`, through
@@ -2594,6 +2594,21 @@ export function Learned({
         </div>
       ) : (
         <>
+          <ListBar open={open}>
+            <SearchBox value={query} onChange={setQuery} label="Search advice" />
+            <AdviceFilter
+              sort={sort}
+              setSort={setSort}
+              desc={desc}
+              setDesc={setDesc}
+              filter={filter}
+              setFilter={setFilter}
+              show={show}
+              setShow={setShow}
+              range={range}
+              setRange={setRange}
+            />
+          </ListBar>
           <dl className="lv-tiles">
             <div>
               <dt>Served</dt>
@@ -2622,21 +2637,6 @@ export function Learned({
             className={splitClass(!!picked, open)}
           >
             <aside className="lv-list" aria-label="Advice">
-              <div className="lv-tools">
-                <SearchBox value={query} onChange={setQuery} label="Search advice" />
-                <AdviceFilter
-                  sort={sort}
-                  setSort={setSort}
-                  desc={desc}
-                  setDesc={setDesc}
-                  filter={filter}
-                  setFilter={setFilter}
-                  show={show}
-                  setShow={setShow}
-                  range={range}
-                  setRange={setRange}
-                />
-              </div>
               {list.length ? (
                 <ul className="lv-items">
                   {list.map((l) => (
