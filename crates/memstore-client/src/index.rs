@@ -695,6 +695,9 @@ fn read_session(path: &Path, since: f64) -> Option<Session> {
         if let Some(u) = &seg.usage {
             args["usage"] = u.clone();
         }
+        if let Some(n) = &seg.name {
+            args["name"] = json!(redact(n));
+        }
         args
     });
     let root = Some(super::repo_root(&json!({ "cwd": cwd }))).filter(|r| r.is_dir());

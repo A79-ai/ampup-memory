@@ -179,6 +179,10 @@ pub struct SessionPart {
     /// that is its conversation whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub span: Option<Span>,
+    /// The name its harness gave the conversation (Claude Code's own title, or the person's `/rename`), as its hook
+    /// client read it from the transcript ([`crate::sessions::name_arg`]): none where it gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<SharedStr>,
 }
 
 /// A session's place in its conversation, as one task of several ([`crate::task_turns`]).
@@ -1456,6 +1460,7 @@ fn session_bytes(p: &SessionPart) -> usize {
         + json_bytes(&p.answers)
         + shared_bytes(&p.topic)
         + json_bytes(&p.span)
+        + shared_bytes(&p.name)
 }
 
 /// A served-versions map's share of its bytes (one tree node of about 544 bytes per 11 entries, and its text) over the
@@ -1722,7 +1727,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
         let (served_versions, lookups, prs) = (oo("served_versions"), oo("lookups"), oo("prs"));
         let (thread, split, skills) = (oo("thread"), oo("split"), oo("skills"));
         let (repo, usage, answers) = (oo("repo"), oo("usage"), oo("answers"));
-        let (topic, span) = (oo("topic"), oo("span"));
+        let (topic, span, name) = (oo("topic"), oo("span"), oo("name"));
         let ended = if has("ended_at") {
             timestamps(b, "ended_at")
         } else {
@@ -1811,6 +1816,7 @@ fn decode(rows: &[arrow_array::RecordBatch], pool: &mut Pool) -> Vec<Row> {
                         span: span[i]
                             .as_deref()
                             .and_then(|v| serde_json::from_str(v).ok()),
+                        name: pool.opt(&name[i]),
                     }),
                 }),
             });
@@ -2244,6 +2250,7 @@ impl StoreQaLog for Store {
                         })
                     }),
                 ),
+                ("name", opt(&|l| sp(l, &|s| own(&s.name)))),
             ],
             OnConflict::Recommit,
         );

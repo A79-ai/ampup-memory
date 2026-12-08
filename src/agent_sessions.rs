@@ -74,9 +74,19 @@ impl<'a> Row<'a> {
         self.parts[0]
     }
 
-    fn title(&self) -> String {
-        let t = self
-            .parts
+    /// The name its harness gave the conversation, as its newest part that has one says.
+    fn name(&self) -> Option<&'a str> {
+        self.parts
+            .iter()
+            .rev()
+            .find_map(|p| p.session.as_ref()?.name.as_deref())
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+    }
+
+    /// What it was asked: its first goal, else its first question.
+    fn asked(&self) -> &'a str {
+        self.parts
             .iter()
             .find_map(|p| {
                 p.goal
@@ -85,7 +95,12 @@ impl<'a> Row<'a> {
                     .filter(|g| !g.is_empty())
                     .or(Some(p.question.trim()).filter(|q| !q.is_empty()))
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// What a row is titled: its [`Row::name`], else what it was asked.
+    fn title(&self) -> String {
+        let t = self.name().unwrap_or_else(|| self.asked());
         let mut out: String = t.chars().take(TITLE).collect();
         if t.chars().count() > TITLE {
             out.push('…');
@@ -218,6 +233,7 @@ impl Narrow {
             let kind = r.kind(t).and_then(|k| t.names.get(k));
             let hay = [
                 Some(r.title()),
+                r.name().map(|_| r.asked().chars().take(TITLE).collect()),
                 r.first()
                     .session
                     .as_ref()
@@ -658,6 +674,7 @@ pub async fn run(
                 "thread": thread,
                 "episode_id": thread.as_ref().and_then(|t| notes.get(t)),
                 "title": r.title(),
+                "name": r.name(),
                 "asked_at": f.asked_at,
                 "ended_at": last.session.as_ref().and_then(|s| s.ended_at),
                 "parts": r.parts.len(),

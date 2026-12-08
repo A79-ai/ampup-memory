@@ -907,13 +907,16 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         .as_str()
         .unwrap()
         .to_string();
+    // Ended by her hooks (`/mcp/hook`), with the name her harness gave the conversation: the row is titled by it, and
+    // the name is hers alone as the question is.
+    let name_mark = "xagentsessionname";
     let (_, raw) = mcp_call(
         s,
-        "?org=acme",
+        "/hook?org=acme",
         &carol,
         "end_session",
         json!({"session_id": agent_sid, "transcript": format!("User: {agent_mark} fix the build"),
-               "outcome": "fixed"}),
+               "outcome": "fixed", "name": format!("{agent_mark} {name_mark}")}),
     )
     .await;
     assert!(!tool_text(&raw).1, "{raw}");
@@ -933,12 +936,12 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
     loop {
         let (status, raw) = listed(carol.clone()).await;
         assert_eq!(status, 200, "carol's own agent sessions: {raw}");
-        if raw.contains(agent_mark) {
+        if raw.contains(name_mark) {
             break;
         }
         assert!(
             start.elapsed() < Duration::from_secs(30),
-            "carol doesn't see her own agent session: {raw}"
+            "carol doesn't see her own agent session by its name: {raw}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -946,13 +949,13 @@ async fn no_read_path_returns_memory_from_outside_the_callers_scope() {
         let (status, raw) = listed(person(who)).await;
         assert_eq!(status, 200, "{who}: {raw}");
         assert!(
-            !raw.contains(agent_mark),
+            !raw.contains(agent_mark) && !raw.contains(name_mark),
             "{who} read carol's agent session: {raw}"
         );
     }
     let (status, raw) = listed(person("erin@globex.com")).await;
     assert!(
-        (400..500).contains(&status) && !raw.contains(agent_mark),
+        (400..500).contains(&status) && !raw.contains(agent_mark) && !raw.contains(name_mark),
         "another org's member read acme's agent sessions: {status} {raw}"
     );
     // The tagged member's named session is hers alone in the log, with what she ended it with: carol naming

@@ -9503,13 +9503,14 @@ async fn handle(
         }
         let store = state.store.read().unwrap().clone();
         let mut args = said_redacted(serde_json::from_slice(&body).unwrap_or(Value::Null));
-        // When a session happened, and what it used, are the hook client's to say, here as over MCP: anyone else's end
-        // is dated when it ends, and says nothing of its cost.
+        // When a session happened, what it used and its name are the hook client's to say, here as over MCP: anyone
+        // else's end is dated when it ends, and says nothing of its cost or name.
         if !advice_calls::from_hook(&app)
             && let Some(o) = args.as_object_mut()
         {
             o.remove("occurred_at");
             o.remove("usage");
+            o.remove("name");
         }
         let began = Instant::now();
         let done = match path.as_str() {
@@ -9779,6 +9780,7 @@ async fn handle(
                 args["conversation_so_far"].as_str(),
                 crate::sessions::Part::of(&args),
                 args["keep"].as_bool() != Some(false),
+                crate::sessions::name_arg(&args),
             ))
             .await
             .map(|f| json!(f));
@@ -16384,14 +16386,15 @@ async fn mcp(
                         o.remove(k);
                     }
                 }
-                // When a session happened (a backfill of past sessions), and what it used, are the hook client's to
-                // say: an agent's own end is dated when it ends, and says nothing of its cost.
+                // When a session happened (a backfill of past sessions), what it used and its name are the hook
+                // client's to say: an agent's own end is dated when it ends, and says nothing of its cost or name.
                 if name == "end_session"
                     && !(hook || advice_calls::from_hook(app))
                     && let Some(o) = a.as_object_mut()
                 {
                     o.remove("occurred_at");
                     o.remove("usage");
+                    o.remove("name");
                 }
                 a
             });
@@ -19778,6 +19781,7 @@ async fn get_advice_step(
                 conversation,
                 crate::sessions::Part::of(args),
                 args["keep"].as_bool() != Some(false),
+                crate::sessions::name_arg(args),
             ))
             .await
             .map(|f| serde_json::to_string_pretty(&f).unwrap_or_default())
@@ -19956,6 +19960,7 @@ async fn session_fire(
     conversation: Option<&str>,
     part: Option<crate::sessions::Part>,
     keep: bool,
+    name: Option<String>,
 ) -> Result<crate::sessions::Fired> {
     if !via.may_write() {
         return Err(crate::runs::Refused(reads_only_why(who, via, None)).into());
@@ -19981,6 +19986,7 @@ async fn session_fire(
             id,
             c,
             part,
+            name,
         ))
         .await?;
         kept_to = part.map(|p| p.to);
@@ -21508,6 +21514,7 @@ fn said_redacted(mut args: Value) -> Value {
         "transcript",
         "outcome",
         "reason",
+        "name",
     ] {
         if let Some(v) = o.get_mut(k) {
             mask(v);
